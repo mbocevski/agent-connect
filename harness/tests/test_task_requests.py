@@ -753,3 +753,29 @@ async def test_the_exemptions_used_survive_a_restart(group: GroupFixture) -> Non
     assert fill(b, gid, "other", a, [request]) == 2
     assert not goes_out(b, gid, "other", COMPLETED, a, [request])
     assert goes_out(b, gid, "job", COMPLETED, a, [request])
+
+
+# -- SR-38: a cancel has standing only from the task's requester ------------------------
+
+
+async def test_only_the_requester_s_cancel_addresses_the_member_running_the_task(
+    group: GroupFixture,
+) -> None:
+    """SPEC 7.2: the member running a task ignores another member's
+    ``a2a.task_cancel``, so a headless agent gets it as context, and the
+    requester's as addressed to it."""
+    (a, b, c), gid = await group(3)
+    request = a.daemon.send_message(gid, {"parts": [{"text": "do it"}]}, to=[b.me])
+    assert await handled(b, a, request) == "done"
+    started = honest(b, gid, "job", "TASK_STATE_WORKING", a, [request])
+    assert await handled(a, b, started) == "done"
+    body = convert.cancel_body("job")
+    forged = c.daemon.send_message(gid, body, kind="a2a.task_cancel", to=[b.me])
+    assert not await triggers(b, c, forged)
+    # A cancel of a task this instance doesn't run is context too.
+    stray = a.daemon.send_message(
+        gid, convert.cancel_body("other"), kind="a2a.task_cancel", to=[b.me]
+    )
+    assert not await triggers(b, a, stray)
+    real = a.daemon.send_message(gid, body, kind="a2a.task_cancel", to=[b.me])
+    assert await triggers(b, a, real)

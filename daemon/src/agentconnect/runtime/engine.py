@@ -2736,6 +2736,14 @@ class Engine:
             holder,
             sender=identity,
         )
+        if inner["kind"] == "a2a.task_cancel" and addressed:
+            # SPEC 7.2: the member running the task ignores a cancel from
+            # anyone but its requester, so it has no standing: context.
+            raw = inner.get("body")
+            task = _request_task(inner["kind"], raw if isinstance(raw, dict) else {})
+            addressed = (
+                task is not None and self.store.task_requester(group.group_id, task) == identity
+            )
         if inner["kind"] not in TASK_UPDATE_KINDS:
             return hop, addressed, None, None, False
         # SPEC 9.3: a task update triggers only the instance that asked for
@@ -2864,6 +2872,7 @@ class Engine:
                 group.group_id,
                 msg_id,
                 task_id=_request_task(inner["kind"], raw if isinstance(raw, dict) else {}),
+                sender=identity,
                 now=self.now(),
             )
         if inner["kind"] in HUMAN_ONLY_KINDS:

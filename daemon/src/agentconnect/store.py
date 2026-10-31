@@ -327,6 +327,7 @@ CREATE TABLE IF NOT EXISTS asked_requests (
     group_id TEXT NOT NULL,
     msg_id TEXT NOT NULL,
     task_id TEXT,
+    sender TEXT,
     sent TEXT NOT NULL DEFAULT '[]',
     ended INTEGER NOT NULL DEFAULT 0,
     at INTEGER NOT NULL,
@@ -896,6 +897,11 @@ class Store:
         inbox_columns = {r[0] for r in self._all("SELECT name FROM pragma_table_info('inbox')")}
         if "unacked" not in inbox_columns:
             self._db.execute("ALTER TABLE inbox ADD COLUMN unacked INTEGER NOT NULL DEFAULT 0")
+        asked_columns = {
+            r[0] for r in self._all("SELECT name FROM pragma_table_info('asked_requests')")
+        }
+        if "sender" not in asked_columns:
+            self._db.execute("ALTER TABLE asked_requests ADD COLUMN sender TEXT")
         if self.kv_get("schema/inbox_pending_bytes") != "1":
             with self.tx():
                 self._db.execute("DELETE FROM inbox_pending_bytes")
@@ -2648,15 +2654,31 @@ class Store:
             (group_id, task_id, msg_id, now),
         )
 
-    def record_asked(self, group_id: str, msg_id: str, *, task_id: str | None, now: int) -> None:
+    def record_asked(
+        self, group_id: str, msg_id: str, *, task_id: str | None, sender: str, now: int
+    ) -> None:
         """Remember a request this instance received that asked it (SPEC
-        9.3), and the task it names, if any: this instance's answer to it may
-        trigger its requester."""
+        9.3), who sent it, and the task it names, if any: this instance's
+        answer to it may trigger its requester."""
         self._db.execute(
-            "INSERT OR IGNORE INTO asked_requests (group_id, msg_id, task_id, at) "
-            "VALUES (?, ?, ?, ?)",
-            (group_id, msg_id, task_id, now),
+            "INSERT OR IGNORE INTO asked_requests (group_id, msg_id, task_id, sender, at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (group_id, msg_id, task_id, sender, now),
         )
+
+    def task_requester(self, group_id: str, task_id: str) -> str | None:
+        """Who asked for the task this instance runs (SPEC 7.2): the sender
+        of the request its first update answered, if that request asked this
+        instance; ``None`` for a task this instance doesn't run, or no longer
+        remembers."""
+        row = self._one(
+            "SELECT r.sender FROM answered_tasks t JOIN asked_requests r "
+            "ON r.group_id = t.group_id AND r.msg_id = t.msg_id "
+            "WHERE t.group_id = ? AND t.task_id = ?",
+            group_id,
+            task_id,
+        )
+        return None if row is None or row[0] is None else str(row[0])
 
     def answer_triggers(self, group_id: str, msg_id: str, task_id: str, state: str) -> bool:
         """Whether this instance's update of ``task_id`` entering ``state``

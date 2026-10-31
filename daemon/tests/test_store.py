@@ -325,6 +325,29 @@ def test_a_verification_from_before_its_epoch_was_recorded_reads_as_unknown(
     s.close()
 
 
+def test_a_tasks_requester_is_the_sender_of_the_request_it_answers(
+    tmp_path: Path, opened: Opener, db_key: bytes
+) -> None:
+    """SPEC 7.2: the requester of a task this instance runs is who sent the
+    request its first update answered; a request from before the sender was
+    kept has none, so no cancel of its task has standing."""
+    path = tmp_path / "r.sqlite3"
+    s = opened(path)
+    s.record_asked("g1", "m1", task_id=None, sender="alice", now=1)
+    s.record_answered("g1", "job", "m1", 2)
+    assert s.task_requester("g1", "job") == "alice"
+    assert s.task_requester("g1", "other") is None
+    assert s.task_requester("g2", "job") is None
+    s._db.execute("ALTER TABLE asked_requests DROP COLUMN sender")  # the old schema
+    s.close()
+    s = Store(path, db_key)
+    assert s.task_requester("g1", "job") is None
+    s.record_asked("g1", "m2", task_id="next", sender="bob", now=3)
+    s.record_answered("g1", "next", "m2", 4)
+    assert s.task_requester("g1", "next") == "bob"
+    s.close()
+
+
 # -- per-adapter delivery (several adapters per group) ---------------------------
 
 
