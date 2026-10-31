@@ -147,6 +147,10 @@ An embedded runtime has no standing rules ([isolation.md](isolation.md#standing-
 it runs inside the agent's process, so every connection stays a person's to approve.
 To use rules, attach to a separate daemon that runs as its own OS user.
 
+A request marked "possession not proven" has no signature from its KeyPackage's
+key: the sender holds the link and may not be the identity shown, so ask the
+person first ([groups.md](groups.md)). `policy.auto_approve` doesn't approve one.
+
 While the agent isn't running there is nothing to approve against: join
 requests wait at the relay until it starts.
 
