@@ -999,7 +999,7 @@ def _odd_answer(world: World, *, store: bool) -> None:
             publish(body)
         return httpx.Response(201, content=b"created")
 
-    world.directory._publish = odd  # ty: ignore[invalid-assignment]
+    world.directory._publish = odd
 
 
 async def test_an_unreadable_accept_is_checked_against_the_listing(world: World) -> None:
@@ -1050,12 +1050,12 @@ async def test_a_lost_registration_answer_never_forgets_the_door(world: World) -
         msg = "answer lost"
         raise httpx.ReadTimeout(msg)
 
-    world.doors._create = create_then_drop  # ty: ignore[invalid-assignment]
+    world.doors._create = create_then_drop
     for _ in range(4):
         with pytest.raises(ApiError) as e:
             await world.publish()
         assert e.value.code == "relay"
-    world.doors._create = create  # ty: ignore[invalid-assignment]
+    world.doors._create = create
     assert sorted(world.doors_in("closing")) == sorted(world.doors.created)
     assert all(world.mgr.door(i) is None for i in world.doors.created)
     await world.mgr.step()
@@ -1073,7 +1073,7 @@ async def test_directory_codes_and_owner_states_are_never_passed_through(world: 
         published(listing, status)
         return httpx.Response(status, json={"seq": listing.seq, "owner_state": EVIL})
 
-    world.directory._published = odd_state  # ty: ignore[invalid-assignment]
+    world.directory._published = odd_state
     out = await world.publish()
     assert out["owner_state"] == "unknown"
     world.directory.faults.fail("POST", "/v0/listings", 400, EVIL, EVIL)
@@ -1337,7 +1337,7 @@ async def test_the_worker_passes_a_few_times_a_minute_at_most(world: World) -> N
         passes += 1
         return await step()
 
-    world.mgr.step = counted  # ty: ignore[invalid-assignment]
+    world.mgr.step = counted
     worker = asyncio.ensure_future(world.mgr.run())
     try:
         for _ in range(180):
