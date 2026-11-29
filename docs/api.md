@@ -1298,7 +1298,7 @@ Response:
 
 ### `POST /v0/trust/rules/preview`
 
-What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode ([isolation.md](isolation.md)).
+What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)).
 
 Needs the **human token**.
 

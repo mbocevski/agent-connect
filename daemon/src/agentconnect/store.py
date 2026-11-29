@@ -111,19 +111,20 @@ def audit_class(group_id: str, decision: str, kind: str, reason: str) -> str:
     * ``security``: in a group, content that reached the agent or left it
       (a delivered message or task update, a changed Agent Card), a hold, a
       hold's outcome, and the refusals in :data:`SECURITY_DROPS`. For a
-      knock (no group yet), the human's approval or rejection.
+      knock (no group yet), the human's approval or rejection. A change to
+      a standing rule (``rule_changed``), so no stranger's rows trim it.
     * ``decision``: a delivered control that changes state (close, pause,
       resume, floor) or task cancel, and a knock's hold and expiry.
     * ``routine``: the other deliveries (an unchanged card, a leave notice,
       capabilities).
     * ``drop``: every other refusal.
     """
+    if decision == "rule_changed" or (decision == "hold_for_approval" and group_id):
+        return "security"
     if decision == "drop":
         return "security" if group_id and reason in SECURITY_DROPS else "drop"
     if decision in HOLD_OUTCOMES:
         return "security" if group_id or decision != "expired" else "decision"
-    if decision == "hold_for_approval":
-        return "security" if group_id else "decision"
     if decision in DELIVERED:
         if kind in CONTENT_KINDS or (kind == "a2a.agent_card" and reason == "card_changed"):
             return "security"

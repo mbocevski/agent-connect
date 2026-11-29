@@ -216,6 +216,9 @@ class Config:
     knock_ledger_capacity: int = ac.DEFAULT_LEDGER_CAPACITY
     groups_leave_timeout_secs: int = MAX_LEAVE_TIMEOUT_SECS
     groups_cleanup_departed_roles: bool = True
+    # The file this was read from, if any: standing rules count only when it
+    # is root's (agentconnect.isolation.config_is_root_owned).
+    config_file: Path | None = None
 
     def directory(self, host: str) -> DirectoryConfig | None:
         """The pinned directory ``host`` names (in any host form), if any."""
@@ -789,7 +792,7 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
 CONFIG_ENV_EXTRA: tuple[tuple[str, str], ...] = (("AC_CONFIG", "The path of the TOML file."),)
 
 # Config fields with no key in the file (set in code, mostly by tests).
-CONFIG_FIELDS_WITHOUT_KEY = frozenset({"relay_rest_url"})
+CONFIG_FIELDS_WITHOUT_KEY = frozenset({"relay_rest_url", "config_file"})
 
 
 def _check_relay_url(url: str) -> str:
@@ -1228,6 +1231,18 @@ def _no_rule_tables(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _read_file(path: Path) -> tuple[dict[str, Any], Path | None]:
+    """The file's tables and its absolute path; none of either if it is missing."""
+    if not path.exists():
+        return {}, None
+    try:
+        data = _no_rule_tables(tomllib.loads(path.read_text(encoding="utf-8")))
+    except tomllib.TOMLDecodeError as e:
+        msg = f"{path}: {e}"
+        raise ConfigError(msg) from None
+    return data, path.absolute()
+
+
 def load_config(
     path: Path | None = None,
     environ: Mapping[str, str] = os.environ,
@@ -1241,13 +1256,7 @@ def load_config(
     if path is None:
         env_path = environ.get("AC_CONFIG", "")
         path = Path(env_path) if env_path else default_config_path(environ)
-    data: dict[str, Any] = {}
-    if use_file and path.exists():
-        try:
-            data = _no_rule_tables(tomllib.loads(path.read_text(encoding="utf-8")))
-        except tomllib.TOMLDecodeError as e:
-            msg = f"{path}: {e}"
-            raise ConfigError(msg) from None
+    data, config_file = _read_file(path) if use_file else ({}, None)
     relay = _section(data, "relay")
     daemon = _section(data, "daemon")
     policy = _section(data, "policy")
@@ -1283,6 +1292,7 @@ def load_config(
         "webhook_allow_remote": _typed(webhook, "allow_remote", bool, False),
         "webhook_timeout": _typed(webhook, "timeout_secs", int, 120),
         "sse_retention": _typed(sse, "retention_secs", int, 3600),
+        "config_file": config_file,
     }
     values.update(_a2a(data) | _isolation(data) | _policy(policy) | _sdk(data))
     values.update(_listing(data, environ), directories=_directories(data))

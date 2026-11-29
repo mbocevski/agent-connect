@@ -283,7 +283,21 @@ that this daemon may approve matching connections on its own, count only in this
 mode. In a same-user install the agent can read the human token, so a rule would
 turn one injection into a standing connection. Creating, widening or enabling a
 rule there answers `409 needs_isolation`, whatever the token, and connections stay
-a person's to approve, one at a time. A database with rules opened outside this
+a person's to approve, one at a time.
+
+The mode counts for rules only when the start-up check passed and the daemon read
+its configuration from a file that root owns, in directories that only root can
+change, as the install above sets it up (`root:agentconnect 0640`). An agent
+running as the daemon's user could otherwise write `[isolation] enabled = true`
+into a config file it owns, with its own group and directories, and the start-up
+check would pass for one OS user. With no config file, or one the daemon's user
+can change, rules answer `409 needs_isolation` as on a same-user install.
+
+What this can't catch: an agent run as the daemon's own user, next to a config
+file root owns. It can read `human-token` and change rules within their ceilings,
+and each change is still a `rule_changed` event and an audit row. The daemon
+can't tell that user from itself, so run agents as their own users (ADR-007,
+Decision 9). A database with rules opened outside this
 mode keeps them and doesn't use them, and the human hears so once per start
 (`rules_inert`). Narrowing still works everywhere: `agentconnect trust rule
 disable` and `trust rule remove`.

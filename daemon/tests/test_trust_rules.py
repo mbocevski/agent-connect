@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import random
 import re
 from collections.abc import AsyncIterator
@@ -27,6 +28,7 @@ import agentconnect_sdk
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config, ConfigError, load_config
 from agentconnect.identity import Seeded
+from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.mcp.tools import TOOLS
 from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
@@ -98,8 +100,8 @@ class Daemon:
         return rule
 
     def isolated(self, on: bool = True) -> None:
-        engine = self.rt._engine
-        engine.config = engine.config.with_overrides(isolation=on)
+        """The mode as the start-up check finds it, with a config file root owns."""
+        self.rt._engine.rules.gate = PeerGate(enabled=on, config_locked=on)
 
     async def apply(self, body: dict[str, Any]) -> Any:
         preview = await self.call("human", "POST", f"{RULES}/preview", body)
@@ -134,8 +136,8 @@ def _runtime(tmp_path: Path, rng: random.Random) -> Runtime:
     )
 
 
-def _daemon(rt: Runtime) -> Daemon:
-    server = ApiServer(rt._engine)  # it writes the tokens
+def _daemon(rt: Runtime, api_gate: PeerGate | None = None) -> Daemon:
+    server = ApiServer(rt._engine, api_gate)  # it writes the tokens
     data = rt._engine.config.data_dir
     tokens = {
         scope: (data / name).read_text(encoding="ascii").strip()
@@ -369,7 +371,10 @@ async def test_every_change_raises_a_human_event_and_an_audit_row(daemon: Daemon
     assert events[1]["before_hash"] == events[0]["after_hash"]
     assert events[3]["after_hash"] is None
     rows = daemon.audit()
-    assert [r["reason"] for r in rows] == ["create", "change", "disable", "remove"]
+    # ADR-007 Decision 1: the action, then the before and after hash.
+    assert [r["reason"].split(" ") for r in rows] == [
+        [e["action"], e["before_hash"] or "-", e["after_hash"] or "-"] for e in events
+    ]
     assert {r["decision"] for r in rows} == {"rule_changed"}
     assert "rule_changed" in HUMAN_EVENTS
     assert "rules_inert" in HUMAN_EVENTS
@@ -377,6 +382,26 @@ async def test_every_change_raises_a_human_event_and_an_audit_row(daemon: Daemon
         "GET", "/v0/events", {"authorization": f"Bearer {daemon.tokens['agent']}"}, b""
     )
     assert not [e for e in seen["events"] if e["type"].startswith("rule")]
+
+
+async def test_strangers_knocks_dont_trim_the_rule_changes_audit_rows(daemon: Daemon) -> None:
+    """Knock holds are group "" rows too: past the group's share, the fair
+    trim would cut the sender with the most rows first, the human."""
+    daemon.isolated()
+    await daemon.create()
+    await daemon.apply({"action": "change", "name": "r1", "purpose": "other"})
+    await daemon.call("human", "POST", f"{RULES}/r1/disable", {})
+    safety = daemon.rt._engine.safety
+    safety.audit_group_rows = 100
+    for i in range(300):  # one knock hold per stranger identity
+        safety.audit_knock(
+            sender=f"stranger-{i}",
+            msg_id=f"m{i}",
+            size=100,
+            decision="hold_for_approval",
+            reason="knock",
+        )
+    assert [r["reason"].split(" ")[0] for r in daemon.audit()] == ["create", "change", "disable"]
 
 
 async def test_a_failed_change_records_nothing(daemon: Daemon) -> None:
@@ -448,6 +473,86 @@ async def test_no_rules_or_the_mode_on_says_nothing(daemon: Daemon) -> None:
     assert engine.rules.active is True
     await engine.rules.announce_inert()
     assert not [e for e in daemon.events() if e["type"] == "rules_inert"]
+
+
+def _isolated_config(tmp_path: Path) -> Config:
+    """What an agent running as the daemon's user can write for itself: the
+    mode on, its own group, directories it owns, in a file it owns."""
+    data, agent = tmp_path / "data", tmp_path / "agent"
+    data.mkdir(mode=0o700)
+    agent.mkdir(mode=0o750)
+    agent.chmod(0o750)
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[relay]\nurl = "ws://127.0.0.1:1"\nhost = "127.0.0.1:1"\n'
+        f'[daemon]\ndata_dir = "{data}"\nkeystore = "file"\n'
+        f'[isolation]\nenabled = true\nagent_dir = "{agent}"\ngroup = {os.getgid()}\n',
+        encoding="utf-8",
+    )
+    config = load_config(path, {"HOME": str(tmp_path)})
+    assert config.config_file == path
+    return config
+
+
+def _isolated_runtime(config: Config, rng: random.Random, gate: PeerGate | None) -> Runtime:
+    return Runtime(
+        config,
+        clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
+        keystore=FileKeystore(config.data_dir / "keys"),
+        options=Options(testing=Seeded(rng.getrandbits(63))),
+        gate=gate,
+        serve_api=False,
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
+async def test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on(
+    tmp_path: Path, rng: random.Random, fake_kind: None
+) -> None:
+    """On a same-user install the agent can write config.toml too: the
+    start-up check passes for one OS user, so it can't be what lets rules in."""
+    config = _isolated_config(tmp_path)
+    assert PeerGate.from_config(config).enabled  # the start-up check passes
+    rt = _isolated_runtime(config, rng, None)
+    daemon = _daemon(rt, PeerGate())  # the API's peer check isn't what this is about
+    assert rt._engine.rules.active is False
+    body = {"action": "create", "name": "r1", "kind": "fake", "fields": {"entries": ["a"]}}
+    assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (
+        409,
+        "needs_isolation",
+    )
+    await rt.stop(flush=0)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
+async def test_rules_count_with_the_mode_on_and_a_config_root_owns(
+    tmp_path: Path, rng: random.Random, fake_kind: None
+) -> None:
+    config = _isolated_config(tmp_path)
+    checked: list[Path | None] = []
+
+    def root_owned(path: Path | None) -> bool:
+        checked.append(path)
+        return True
+
+    rt = _isolated_runtime(config, rng, PeerGate.from_config(config, root_owned=root_owned))
+    assert checked == [config.config_file]
+    assert rt._engine.rules.active is True
+    await _daemon(rt, PeerGate()).create()
+    await rt.stop(flush=0)
+
+
+async def test_the_runtimes_gate_decides_not_the_configs_bool(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A gate passed in skips the start-up check: the config's bool alone
+    says nothing about the mode."""
+    rt = _runtime(tmp_path, rng)
+    await rt.stop(flush=0)
+    config = rt.config.with_overrides(isolation=True)
+    rt = _isolated_runtime(config, rng, PeerGate())
+    assert rt._engine.rules.active is False
+    await rt.stop(flush=0)
 
 
 @given(

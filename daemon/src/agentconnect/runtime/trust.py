@@ -5,7 +5,9 @@ A rule is a row in the encrypted daemon database, read and changed only through
 the human token's routes. Creating, widening or enabling one is refused outside
 the separate-OS-user mode, whoever asks: on a same-user install the agent can
 read the human token, so a rule would turn one injection into a standing
-connection. Narrowing works everywhere.
+connection. The mode counts only as the start-up check found it, and only with
+a config file root owns: the daemon's own user could otherwise write
+``isolation.enabled`` itself. Narrowing works everywhere.
 
 A change goes through a preview, whose hash covers what the rule is now and what
 it would become, so the human commits what they saw. Every change raises
@@ -25,6 +27,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from agentconnect.isolation import PeerGate
 from agentconnect.runtime.errors import ApiError
 
 if TYPE_CHECKING:
@@ -196,12 +199,17 @@ class RuleService:
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+        # The runtime's checked gate (Runtime sets it); disabled until then.
+        self.gate = PeerGate()
 
     @property
     def active(self) -> bool:
-        """Rules count only in the separate-OS-user mode. Elsewhere the ones in
-        the database stay there, and nothing evaluates them."""
-        return bool(self._engine.config.isolation)
+        """Rules count only in the separate-OS-user mode, as the start-up check
+        found it (not the config's bool), and with a config file and every
+        directory above it root's, so the daemon's user can't have switched the
+        mode on itself. Elsewhere the rules in the database stay there, and
+        nothing evaluates them."""
+        return self.gate.enabled and self.gate.config_locked
 
     def require_active(self) -> None:
         """The gate for everything that creates or widens a rule, or lets a
@@ -210,8 +218,9 @@ class RuleService:
             raise ApiError(
                 409,
                 "needs_isolation",
-                "standing rules need the separate-OS-user mode (docs/isolation.md): here the "
-                "agent can read the human token, so connections stay a person's, one at a time",
+                "standing rules need the separate-OS-user mode with a config file root owns "
+                "(docs/isolation.md): here the agent can read the human token or switch the "
+                "mode on, so connections stay a person's, one at a time",
             )
 
     async def announce_inert(self) -> None:
@@ -359,14 +368,17 @@ class RuleService:
             else:
                 created = now if before is None else before["created_at"]
                 engine.store.put_trust_rule({**after, "created_at": created, "changed_at": now})
+            before_hash, after_hash = rule_hash(before), rule_hash(after)
             await engine.emit(
                 None,
                 "rule_changed",
                 rule=name,
                 action=action,
-                before_hash=rule_hash(before),
-                after_hash=rule_hash(after),
+                before_hash=before_hash,
+                after_hash=after_hash,
             )
+            # Class `security` (store.audit_class): only the human's own rule
+            # changes trim these rows, never a stranger's knocks.
             engine.safety.audit(
                 "",
                 "local",
@@ -375,7 +387,7 @@ class RuleService:
                 kind="trust_rule",
                 size=0,
                 decision="rule_changed",
-                reason=action,
+                reason=f"{action} {before_hash or '-'} {after_hash or '-'}",
             )
             return action
 

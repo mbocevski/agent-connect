@@ -204,19 +204,37 @@ def check_parents(path: Path, euid: int, *, missing_ok: bool = False) -> None:
     the first missing component (the daemon creates the rest itself)."""
     links = [0]
     try:
-        _walk(Path.cwd() / path.parent, euid, path, links, missing_ok=missing_ok)
+        _walk(Path.cwd() / path.parent, frozenset({euid, 0}), path, links, missing_ok=missing_ok)
     except OSError as e:
         msg = f"cannot check the directories above {path}: {e.strerror}"
         raise IsolationError(msg) from None
 
 
-def _walk(at: Path, euid: int, path: Path, links: list[int], *, missing_ok: bool) -> Path | None:
+def config_is_root_owned(path: Path | None) -> bool:
+    """Whether ``path``, the loaded config file, and every directory above it
+    (along each link's target too) belong to root and only root can change
+    them, so the daemon's own user can't turn the mode on itself (as
+    ``docs/isolation.md`` installs it: ``root:agentconnect 0640``). No file:
+    ``False``."""
+    if path is None:
+        return False
+    try:
+        real = _walk(Path.cwd() / path, frozenset({0}), path, [0], missing_ok=False)
+        st = None if real is None else _lstat(real)
+    except (IsolationError, OSError):
+        return False
+    return st is not None and stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022
+
+
+def _walk(
+    at: Path, owners: frozenset[int], path: Path, links: list[int], *, missing_ok: bool
+) -> Path | None:
     """Look up ``at`` one component at a time with lstat, as the kernel
     does, checking each directory it passes through; follow links the same
     way. Returns the directory reached, or None when a component is
     missing and ``missing_ok``."""
     real = Path(at.anchor)
-    _check_holder(real, euid, path)
+    _check_holder(real, owners, path)
     for name in at.parts[1:]:
         if name == "..":
             real = real.parent
@@ -235,23 +253,24 @@ def _walk(at: Path, euid: int, path: Path, links: list[int], *, missing_ok: bool
             if links[0] > _MAX_LINKS:
                 msg = f"too many links above {path}"
                 raise IsolationError(msg)
-            target = _walk(real / os.readlink(entry), euid, path, links, missing_ok=missing_ok)
+            target = _walk(real / os.readlink(entry), owners, path, links, missing_ok=missing_ok)
             if target is None:
                 return None
             real = target
         else:
             real = entry
-            _check_holder(real, euid, path)
+            _check_holder(real, owners, path)
     return real
 
 
-def _check_holder(d: Path, euid: int, path: Path) -> None:
+def _check_holder(d: Path, owners: frozenset[int], path: Path) -> None:
     st = _lstat(d)
     if st is None:
         msg = f"{d} is missing"
         raise IsolationError(msg)
-    if st.st_uid not in (euid, 0):
-        msg = f"{d} must be owned by UID {euid} or root, as every directory above {path}"
+    if st.st_uid not in owners:
+        who = " or ".join("root" if u == 0 else f"UID {u}" for u in sorted(owners, reverse=True))
+        msg = f"{d} must be owned by {who}, as every directory above {path}"
         raise IsolationError(msg)
     if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
         msg = f"{d} must be writable by its owner only (or sticky), as every directory above {path}"
@@ -380,8 +399,12 @@ class PeerGate:
         data_dir: Path | None = None,
         agent_dir: Path | None = None,
         credentials: CredentialProvider = peer_credentials,
+        config_locked: bool = False,
     ) -> None:
         self.enabled = enabled
+        # Whether the loaded config file is root's (config_is_root_owned): only
+        # then is the mode itself out of the daemon's user's reach.
+        self.config_locked = config_locked
         self.runtime_uid = runtime_uid
         self.gid = gid
         self.data_dir, self.agent_dir = data_dir, agent_dir
@@ -396,9 +419,11 @@ class PeerGate:
         *,
         credentials: CredentialProvider = peer_credentials,
         euid: int | None = None,
+        root_owned: Callable[[Path | None], bool] = config_is_root_owned,
     ) -> PeerGate:
         """The gate for ``cfg``. With the mode on, first checks the setup and
-        raises :class:`IsolationError` if anything is unsafe."""
+        raises :class:`IsolationError` if anything is unsafe. ``root_owned``
+        checks the config file (injectable: tests can't make root's files)."""
         if not cfg.isolation:
             return cls()
         euid = os.geteuid() if euid is None else euid
@@ -417,6 +442,7 @@ class PeerGate:
             data_dir=cfg.data_dir,
             agent_dir=cfg.isolation_agent_dir,
             credentials=credentials,
+            config_locked=root_owned(cfg.config_file),
         )
 
     def admit(self, transport: _Transport) -> bool:

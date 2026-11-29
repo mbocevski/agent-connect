@@ -747,7 +747,8 @@ agent token can't read or change one, the agent's tools and the SDK have no way
 to, and the configuration file has no table for them. Each change goes through a
 preview whose hash the commit must name, raises `rule_changed` for the human and
 writes an audit row (`kind` `trust_rule`, `decision` `rule_changed`, `reason` the
-action). Limits have ceilings no setting goes past, and rules together may approve
+action and the rule's hash before and after, `-` for none). Only the human's own
+rule changes trim these rows, not the knocks that share their audit group. Limits have ceilings no setting goes past, and rules together may approve
 at most 80 new connections a day, so the relay's group budget leaves room for the
 human's own approvals.
 

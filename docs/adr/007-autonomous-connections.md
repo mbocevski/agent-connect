@@ -138,9 +138,11 @@ ended, and with the human not asked again.
 - **What the check is.** It is the `isolation.enabled` start-up check the daemon
   already makes, which refuses to start when its data directory, tokens or agent
   directory can be read by others, or as root, and which checks the peer's UID
-  on each connection. The daemon can't see an operator who runs an agent as the
-  daemon's own user anyway. The docs say not to, and that residual is in
-  Decision 9.
+  on each connection, and the config file it read must be root's, in
+  directories only root can change: otherwise the daemon's own user could
+  switch the mode on for itself. The daemon can't see an operator who runs an
+  agent as the daemon's own user anyway. The docs say not to, and that residual
+  is in Decision 9.
 
 **Rejected:**
 
