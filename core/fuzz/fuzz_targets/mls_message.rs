@@ -115,7 +115,7 @@ fuzz_target!(|data: &[u8]| {
             3 => edits.to_vec(),
             i => {
                 let mut bytes = state.base[usize::from(i)].clone();
-                for edit in edits.chunks_exact(3) {
+                for edit in edits.as_chunks::<3>().0 {
                     let at = usize::from(u16::from_be_bytes([edit[0], edit[1]]));
                     match bytes.len() {
                         0 => break,

@@ -5,7 +5,7 @@ members = ["core", "core-py", "directory", "relay"]
 [workspace.package]
 version = "0.1.0-alpha.5.dev.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "Apache-2.0"
 repository = "https://github.com/mbocevski/agent-connect"
 publish = false

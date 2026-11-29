@@ -155,7 +155,7 @@ decision of 2026-10-17; the last one is the current state.
 
 | Area | Choice | Version |
 |---|---|---|
-| Rust toolchain | stable, edition 2024, pinned in `rust-toolchain.toml` | 1.99.1 |
+| Rust toolchain | stable, edition 2024, pinned in `rust-toolchain.toml` | 1.100.0 |
 | Python env & packaging | uv (workspace) | 0.13.1 |
 | Python build for bindings | maturin | 1.15.0 |
 | Git hooks | **prek** (drop-in for pre-commit; uses `.pre-commit-config.yaml`) | 0.5.5 |

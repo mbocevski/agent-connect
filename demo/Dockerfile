@@ -9,10 +9,10 @@
 # REAL_MODELS=1 also installs the Claude Agent SDK and LangGraph, for
 # AC_EXAMPLE_MODEL=real (see the README).
 
-FROM rust:1.99.1-bookworm AS build
+FROM rust:1.100.0-bookworm AS build
 COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /usr/local/bin/uv
 # rust-toolchain.toml asks for clippy and llvm-tools, which a build doesn't need.
-ENV RUSTUP_TOOLCHAIN=1.99.1 \
+ENV RUSTUP_TOOLCHAIN=1.100.0 \
     UV_PYTHON_INSTALL_DIR=/opt/python \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy \

@@ -128,8 +128,7 @@ fn md_text(s: &str) -> String {
 /// The notice line that heads every Markdown copy, or nothing.
 fn md_notice(site: &Site<'_>) -> String {
     site.notice
-        .map(|n| format!("> Notice: {}\n\n", md_text(n)))
-        .unwrap_or_default()
+        .map_or_default(|n| format!("> Notice: {}\n\n", md_text(n)))
 }
 
 /// The operator links line that ends every Markdown copy, or nothing.
@@ -255,7 +254,7 @@ pub fn owner_line(state: OwnerState, domain: Option<&str>, verified_at: Option<u
         OwnerState::Unclaimed => "no owner domain claimed".to_owned(),
         OwnerState::Stale => format!(
             "last verified by {d} on {}",
-            verified_at.map(date).unwrap_or_default()
+            verified_at.map_or_default(date)
         ),
         OwnerState::Failed => format!("not vouched for by {d}"),
         OwnerState::Checking => format!("checking {d}"),
@@ -323,8 +322,7 @@ fn head(title: &str, alternate: &str) -> String {
 fn header(site: &Site<'_>) -> String {
     let mut h = site
         .notice
-        .map(|n| format!("<p class=\"notice\" role=\"note\">{}</p>\n", escape(n)))
-        .unwrap_or_default();
+        .map_or_default(|n| format!("<p class=\"notice\" role=\"note\">{}</p>\n", escape(n)));
     let _ = write!(
         h,
         "<header class=\"site\">\n<a class=\"site-name\" href=\"/\">{}</a>\n\

@@ -1623,8 +1623,7 @@ impl Group {
         self.atomically(client, |g| {
             let hash = OwnCommits::load(client.store(), g.group_id(), g.epoch())?
                 .pending
-                .map(|p| p.hash)
-                .unwrap_or_default();
+                .map_or_default(|p| p.hash);
             let summary = g.confirm_pending_commit_inner(client, msg_id)?;
             journal::record(
                 client.store(),
