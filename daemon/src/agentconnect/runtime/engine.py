@@ -2736,6 +2736,14 @@ class Engine:
             holder,
             sender=identity,
         )
+        if inner["kind"] == "a2a.task_cancel" and addressed:
+            # SPEC 7.2: the member running the task ignores a cancel from
+            # anyone but its requester, so it has no standing: context.
+            raw = inner.get("body")
+            task = _request_task(inner["kind"], raw if isinstance(raw, dict) else {})
+            addressed = (
+                task is not None and self.store.task_requester(group.group_id, task) == identity
+            )
         if inner["kind"] not in TASK_UPDATE_KINDS:
             return hop, addressed, None, None, False
         # SPEC 9.3: a task update triggers only the instance that asked for
@@ -2864,6 +2872,7 @@ class Engine:
                 group.group_id,
                 msg_id,
                 task_id=_request_task(inner["kind"], raw if isinstance(raw, dict) else {}),
+                sender=identity,
                 now=self.now(),
             )
         if inner["kind"] in HUMAN_ONLY_KINDS:
@@ -2948,6 +2957,22 @@ class Engine:
             refs = [last]
         return min(hop, U32_MAX), refs
 
+    def _agent_refs(
+        self,
+        group_id: str,
+        kind: str,
+        body: dict[str, Any],
+        reply_to: list[str] | None,
+        addressee: list[str] | None,
+    ) -> tuple[int, list[str], list[str]]:
+        """``hop`` and ``reply_to`` for an agent message (:meth:`_reply_hop`),
+        and the ``reply_to`` its task update answers (SPEC 9.3): none when it
+        replies only to the last trigger (the fallback), which may be a
+        bystander's message, not a request this instance's task answers."""
+        named = reply_to or self._task_request(group_id, kind, body, addressee)
+        hop, refs = self._reply_hop(group_id, named)
+        return hop, refs, refs if bool(named) else []
+
     def _record_task_links(
         self, group: GroupRow, msg_id: str, kind: str, inner: dict[str, Any], refs: list[str]
     ) -> None:
@@ -2968,6 +2993,7 @@ class Engine:
         task = task_of(inner)
         if task is not None and refs:
             self.store.record_answered(group.group_id, task, refs[0], self.now())
+            self.store.touch_task(group.group_id, task, self.now())
             state = self._own_trigger(group.group_id, inner)
             self.store.answered_asked(
                 group.group_id, refs[0], task, state, terminal=state in TERMINAL_STATES
@@ -5159,14 +5185,12 @@ class Engine:
             raise DaemonError("bad_request", "grant the floor with POST /v0/groups/{gid}/floor")
         body = with_instance(kind, body, instance)
         if daemon_control:
-            hop, refs = 0, []
+            hop, refs, task_refs = 0, [], []
         elif origin == "human":
-            hop, refs = 0, list(reply_to or [])[:MAX_REPLY_TO]
+            refs = list(reply_to or [])[:MAX_REPLY_TO]
+            hop, task_refs = 0, refs
         else:
-            hop, refs = self._reply_hop(
-                group.group_id,
-                reply_to or self._task_request(group.group_id, kind, body, addressee),
-            )
+            hop, refs, task_refs = self._agent_refs(group.group_id, kind, body, reply_to, addressee)
         # A control or cancel goes out in its schema's shape only. A card goes
         # out exactly as built (a signature covers it): it must already fit.
         shaped = normalize(kind, body)
@@ -5185,7 +5209,7 @@ class Engine:
                 size,
                 internal=internal,
                 grant=floor_grant,
-                trigger=self._own_trigger(group.group_id, inner) is not None,
+                trigger=bool(task_refs) and self._own_trigger(group.group_id, inner) is not None,
             )
         )
         if decision.verdict is Verdict.DROP:
@@ -5207,7 +5231,7 @@ class Engine:
             payload["floor"] = True  # this instance's own: taken when sealed
         with self.store.tx():
             self.store.record_hop(group.group_id, msg_id, hop, self.now())
-            self._record_task_links(group, msg_id, kind, inner, refs)
+            self._record_task_links(group, msg_id, kind, inner, task_refs)
             self.safety.audit(
                 group.group_id,
                 "out",

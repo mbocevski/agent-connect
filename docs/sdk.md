@@ -333,6 +333,12 @@ context, in order, so keep it to read when the end comes. The rest are other
 members' tasks, or updates nobody asked for: context, held to the ordinary
 message rates ([safety.md](safety.md)).
 
+An `a2a.task_cancel` has `addressed_to_me` true only from the member that
+asked for the task your agent runs (the sender of the message its first
+update answered). Another member's cancel, or one naming a task your agent
+doesn't run, arrives as context: don't cancel anything for it (SPEC
+[§7.2](../SPEC.md#72-inner-message-mls-application-plaintext)).
+
 When your agent runs the task, `reply_status` and `reply_artifact` set
 `reply_to` to the message answered, which is what makes the requester take
 them as its task, and every answer to one message is about one task:

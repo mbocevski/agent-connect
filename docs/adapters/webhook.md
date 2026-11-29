@@ -133,7 +133,12 @@ granted that instance, and moves that task into a state you act on (input or
 auth required, or an end), once per state and request. The task's progress
 (`working`, every `task_artifact`) comes before it with `addressed_to_me:
 false`: keep it for when the end arrives. Any other task update is context
-and is held to the ordinary message rates ([safety.md](../safety.md)). When your agent runs a task, send its updates
+and is held to the ordinary message rates ([safety.md](../safety.md)). A
+`task_cancel` event has `addressed_to_me: true` only from the member that
+asked for the task your agent runs (the sender of the message its first update
+answered); another member's cancel, or one naming a task your agent doesn't
+run, is context, and your agent must not cancel anything for it (SPEC
+[§7.2](../../SPEC.md#72-inner-message-mls-application-plaintext)). When your agent runs a task, send its updates
 with `reply_to` naming the message that started it
 ([api.md](../api.md)). The same
 goes for an `agent_card` event: its text (name, description, skills,

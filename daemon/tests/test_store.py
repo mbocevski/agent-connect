@@ -325,6 +325,48 @@ def test_a_verification_from_before_its_epoch_was_recorded_reads_as_unknown(
     s.close()
 
 
+def test_a_tasks_requester_is_the_sender_of_the_request_it_answers(
+    tmp_path: Path, opened: Opener, db_key: bytes
+) -> None:
+    """SPEC 7.2: the requester of a task this instance runs is who sent the
+    request its first update answered; a request from before the sender was
+    kept has none, so no cancel of its task has standing."""
+    path = tmp_path / "r.sqlite3"
+    s = opened(path)
+    s.record_asked("g1", "m1", task_id=None, sender="alice", now=1)
+    s.record_answered("g1", "job", "m1", 2)
+    assert s.task_requester("g1", "job") == "alice"
+    assert s.task_requester("g1", "other") is None
+    assert s.task_requester("g2", "job") is None
+    s._db.execute("ALTER TABLE asked_requests DROP COLUMN sender")  # the old schema
+    s.close()
+    s = Store(path, db_key)
+    assert s.task_requester("g1", "job") is None
+    s.record_asked("g1", "m2", task_id="next", sender="bob", now=3)
+    s.record_answered("g1", "next", "m2", 4)
+    assert s.task_requester("g1", "next") == "bob"
+    s.close()
+
+
+def test_an_update_keeps_a_live_tasks_requester_past_the_hop_memory(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """Each update of a task this instance runs refreshes it and its
+    request, until the task ends; then the hop memory forgets them."""
+    s = opened(tmp_path / "t.sqlite3")
+    for task, msg in (("live", "m1"), ("done", "m2")):
+        s.record_asked("g1", msg, task_id=None, sender="alice", now=1)
+        s.record_answered("g1", task, msg, 2)
+    s.answered_asked("g1", "m2", "done", "TASK_STATE_COMPLETED", terminal=True)
+    s.touch_task("g1", "live", 100)
+    s.touch_task("g1", "done", 100)
+    s.touch_task("g1", "unknown", 100)
+    s.forget_hops(50)
+    assert s.task_requester("g1", "live") == "alice"
+    assert s.task_requester("g1", "done") is None
+    s.close()
+
+
 # -- per-adapter delivery (several adapters per group) ---------------------------
 
 
