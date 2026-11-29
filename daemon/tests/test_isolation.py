@@ -36,7 +36,6 @@ from agentconnect.isolation import (
     check_config,
     check_data_dir,
     check_parents,
-    config_is_root_owned,
     getpeereid,
     peer_credentials,
     resolve_gid,
@@ -381,85 +380,6 @@ def test_the_data_dirs_parents_must_be_closed(
         with pytest.raises(IsolationError, match="its owner only") as e:
             check_data_dir(d, EUID)
         assert str(parent) in str(e.value)
-
-
-def _as_root(monkeypatch: pytest.MonkeyPatch, changed: dict[Path, tuple[int, int]]) -> None:
-    """Every lstat reports root as the owner, and the paths in ``changed``
-    report their (mode, uid): no test here can make root's files."""
-    real = isolation._lstat
-
-    def lstat(p: Path) -> os.stat_result | None:
-        st = real(p)
-        if st is None:
-            return st
-        fields = list(st)
-        fields[4] = 0
-        if Path(p) in changed:
-            mode, uid = changed[Path(p)]
-            fields[0], fields[4] = stat.S_IFMT(st.st_mode) | mode, uid
-        return os.stat_result(fields)
-
-    monkeypatch.setattr(isolation, "_lstat", lstat)
-
-
-def _config_file(short_dir: Path) -> Path:
-    etc = Path(os.path.realpath(short_dir)) / "etc"
-    etc.mkdir(mode=0o755)
-    path = etc / "config.toml"
-    path.write_text("", encoding="utf-8")
-    path.chmod(0o640)
-    return path
-
-
-def test_a_config_file_root_owns_locks_the_mode(
-    short_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # As docs/isolation.md installs it: root:agentconnect 0640.
-    path = _config_file(short_dir)
-    _as_root(monkeypatch, {})
-    assert config_is_root_owned(path) is True
-
-
-def test_the_daemons_own_config_file_doesnt_lock_the_mode(short_dir: Path) -> None:
-    # Its user could write `isolation.enabled = true` itself.
-    assert config_is_root_owned(_config_file(short_dir)) is False
-    assert config_is_root_owned(None) is False
-    assert config_is_root_owned(short_dir / "missing.toml") is False
-
-
-@pytest.mark.parametrize(
-    ("where", "mode", "uid"),
-    [
-        ("file", 0o660, 0),  # group-writable
-        ("file", 0o646, 0),  # other-writable
-        ("file", 0o640, EUID),  # the daemon's user's
-        ("dir", 0o775, 0),  # anyone in the group can swap the file
-        ("dir", 0o755, EUID),  # the daemon's user can swap the file
-    ],
-)
-def test_a_config_file_the_daemons_user_can_change_doesnt_lock_the_mode(
-    short_dir: Path, monkeypatch: pytest.MonkeyPatch, where: str, mode: int, uid: int
-) -> None:
-    path = _config_file(short_dir)
-    _as_root(monkeypatch, {path if where == "file" else path.parent: (mode, uid)})
-    assert config_is_root_owned(path) is False
-
-
-def test_a_config_link_to_the_daemons_own_file_doesnt_lock_the_mode(
-    short_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = _config_file(short_dir)
-    own = path.parent.parent / "own"
-    own.mkdir(mode=0o700)
-    target = own / "config.toml"
-    target.write_text("", encoding="utf-8")
-    target.chmod(0o640)
-    link = path.parent / "linked.toml"
-    link.symlink_to(target)
-    _as_root(monkeypatch, {})
-    assert config_is_root_owned(link) is True  # the whole chain is root's
-    _as_root(monkeypatch, {own: (0o700, EUID)})
-    assert config_is_root_owned(link) is False
 
 
 def test_setup_checks_that_need_no_filesystem(short_dir: Path, rng: random.Random) -> None:

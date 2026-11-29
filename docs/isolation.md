@@ -293,6 +293,12 @@ into a config file it owns, with its own group and directories, and the start-up
 check would pass for one OS user. With no config file, or one the daemon's user
 can change, rules answer `409 needs_isolation` as on a same-user install.
 
+The daemon checks the file it read, on the open file rather than by name later,
+and every directory above it, with no exception for sticky directories such as
+`/tmp`. A config file that is a symbolic link never counts. Neither does one
+under a directory a user owns, such as Homebrew's `/usr/local/etc`: there rules
+stay off, and the daemon still starts.
+
 What this can't catch: an agent run as the daemon's own user, next to a config
 file root owns. It can read `human-token` and change rules within their ceilings,
 and each change is still a `rule_changed` event and an audit row. The daemon

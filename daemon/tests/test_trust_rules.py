@@ -15,6 +15,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import tempfile
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import agentconnect_sdk
+from agentconnect import config as config_mod
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config, ConfigError, load_config
 from agentconnect.identity import Seeded
@@ -485,7 +487,7 @@ def short_dir() -> Iterator[Path]:
     shutil.rmtree(d, ignore_errors=True)
 
 
-def _isolated_config(tmp_path: Path) -> Config:
+def _isolated_config(tmp_path: Path) -> Path:
     """What an agent running as the daemon's user can write for itself: the
     mode on, its own group, directories it owns, in a file it owns."""
     data, agent = tmp_path / "data", tmp_path / "agent"
@@ -499,9 +501,32 @@ def _isolated_config(tmp_path: Path) -> Config:
         f'[isolation]\nenabled = true\nagent_dir = "{agent}"\ngroup = {os.getgid()}\n',
         encoding="utf-8",
     )
-    config = load_config(path, {"HOME": str(tmp_path)})
-    assert config.config_file == path
-    return config
+    path.chmod(0o640)
+    return path
+
+
+def _load(path: Path) -> Config:
+    return load_config(path, {"HOME": str(path.parent)})
+
+
+def _as_root(monkeypatch: pytest.MonkeyPatch, changed: dict[Path, tuple[int, int]]) -> None:
+    """Every stat the config check makes reports root as the owner and no
+    group or other write, but the real paths in ``changed`` report their
+    (mode, uid): no test here can make root's files."""
+
+    def fake(sr: os.stat_result, path: str | None) -> os.stat_result:
+        fields = list(sr)
+        fields[0], fields[4] = sr.st_mode & ~0o022, 0
+        key = Path(os.path.realpath(path)) if path is not None else None
+        if key in changed:
+            mode, uid = changed[key]
+            fields[0], fields[4] = stat.S_IFMT(sr.st_mode) | mode, uid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(config_mod, "_lstat", lambda p: fake(os.lstat(p), str(p)))
+    monkeypatch.setattr(
+        config_mod, "_fstat", lambda fd: fake(os.fstat(fd), config_mod._fd_path(fd))
+    )
 
 
 def _isolated_runtime(config: Config, rng: random.Random, gate: PeerGate | None) -> Runtime:
@@ -521,7 +546,8 @@ async def test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on(
 ) -> None:
     """On a same-user install the agent can write config.toml too: the
     start-up check passes for one OS user, so it can't be what lets rules in."""
-    config = _isolated_config(short_dir)
+    config = _load(_isolated_config(short_dir))
+    assert config.config_root_owned is False
     assert PeerGate.from_config(config).enabled  # the start-up check passes
     rt = _isolated_runtime(config, rng, None)
     daemon = _daemon(rt, PeerGate())  # the API's peer check isn't what this is about
@@ -536,20 +562,68 @@ async def test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on(
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
 async def test_rules_count_with_the_mode_on_and_a_config_root_owns(
-    short_dir: Path, rng: random.Random, fake_kind: None
+    short_dir: Path, rng: random.Random, fake_kind: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = _isolated_config(short_dir)
-    checked: list[Path | None] = []
-
-    def root_owned(path: Path | None) -> bool:
-        checked.append(path)
-        return True
-
-    rt = _isolated_runtime(config, rng, PeerGate.from_config(config, root_owned=root_owned))
-    assert checked == [config.config_file]
+    # As docs/isolation.md installs it: root:agentconnect 0640.
+    path = _isolated_config(short_dir)
+    _as_root(monkeypatch, {})
+    config = _load(path)
+    assert config.config_root_owned is True
+    rt = _isolated_runtime(config, rng, PeerGate.from_config(config))
     assert rt._engine.rules.active is True
     await _daemon(rt, PeerGate()).create()
     await rt.stop(flush=0)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
+async def test_a_config_swapped_after_the_read_doesnt_turn_rules_on(
+    short_dir: Path, rng: random.Random, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a sticky directory (/tmp, /dev/shm) the daemon's user can rename a
+    link to a root-owned file over its own config between the read and any
+    later check by path: the check is made on what was read, and only then."""
+    path = _isolated_config(short_dir)
+    config = _load(path)
+    assert config.config_root_owned is False
+    other = short_dir / "root-owned.toml"
+    other.write_text("", encoding="utf-8")
+    other.chmod(0o640)
+    link = short_dir / "swap.lnk"
+    link.symlink_to(other)
+    link.replace(path)
+    _as_root(monkeypatch, {})  # what the swapped-in file would look like
+    rt = _isolated_runtime(config, rng, PeerGate.from_config(config))
+    assert rt._engine.rules.active is False
+    await rt.stop(flush=0)
+    # A link as the config file never counts, even to root's file.
+    assert _load(path).config_root_owned is False
+
+
+@pytest.mark.parametrize(
+    ("where", "mode", "uid"),
+    [
+        ("file", 0o660, 0),  # group-writable
+        ("file", 0o646, 0),  # other-writable
+        ("file", 0o640, -1),  # the daemon's user's
+        ("dir", 0o775, 0),  # anyone in the group can swap the file
+        ("dir", 0o1777, 0),  # sticky: the user can rename its own file into place
+        ("dir", 0o755, -1),  # the daemon's user can swap the file
+        ("top", 0o755, -1),  # as Homebrew's /usr/local/etc: any directory above
+    ],
+)
+def test_a_config_the_daemons_user_can_change_doesnt_count(
+    short_dir: Path, monkeypatch: pytest.MonkeyPatch, where: str, mode: int, uid: int
+) -> None:
+    path = _isolated_config(short_dir)
+    real = Path(os.path.realpath(path))
+    at = {"file": real, "dir": real.parent, "top": real.parent.parent}[where]
+    _as_root(monkeypatch, {at: (mode, os.geteuid() if uid == -1 else uid)})
+    assert _load(path).config_root_owned is False
+
+
+def test_no_config_file_doesnt_count(tmp_path: Path) -> None:
+    assert _load(tmp_path / "missing.toml").config_root_owned is False
+    assert load_config(None, {"HOME": str(tmp_path)}, use_file=False).config_root_owned is False
 
 
 async def test_the_runtimes_gate_decides_not_the_configs_bool(
