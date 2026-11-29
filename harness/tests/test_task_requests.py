@@ -24,7 +24,7 @@ from a2a.types import Message, Part, Role, SendMessageRequest
 from agentconnect.a2a_adapter import convert
 from agentconnect.adapter import Delivery, RecordingAdapter
 from agentconnect.limits import SENDER_PER_MINUTE
-from agentconnect.runtime.engine import DaemonError, new_msg_id
+from agentconnect.runtime.engine import HOP_MEMORY_SECS, DaemonError, new_msg_id
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor, a2a_node, a2a_of
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 
@@ -778,4 +778,49 @@ async def test_only_the_requester_s_cancel_addresses_the_member_running_the_task
     )
     assert not await triggers(b, a, stray)
     real = a.daemon.send_message(gid, body, kind="a2a.task_cancel", to=[b.me])
+    assert await triggers(b, a, real)
+
+
+async def test_a_bystander_who_triggered_last_doesnt_become_the_requester(
+    group: GroupFixture,
+) -> None:
+    """The first update of a task sent without ``reply_to`` or ``addressee``
+    replies to the last trigger (a bystander's message here), but that
+    doesn't make the bystander its requester: only the requester's cancel
+    addresses the member running it."""
+    (a, b, c), gid = await group(3)
+    request = a.daemon.send_message(gid, {"parts": [{"text": "do it"}]}, to=[b.me])
+    assert await handled(b, a, request) == "done"
+    chatter = c.daemon.send_message(gid, {"parts": [{"text": "hello b"}]}, to=[b.me])
+    assert await handled(b, c, chatter) == "done"
+    body = {"taskId": "job", "contextId": gid, "status": {"state": "TASK_STATE_WORKING"}}
+    started = b.daemon.send_message(gid, body, kind="a2a.task_status")
+    assert await handled(a, b, started) == "done"
+    assert b.daemon.store.task_requester(gid, "job") != c.me
+    cancel = convert.cancel_body("job")
+    forged = c.daemon.send_message(gid, cancel, kind="a2a.task_cancel", to=[b.me])
+    assert not await triggers(b, c, forged)
+    started = honest(b, gid, "job", "TASK_STATE_WORKING", a, [request])
+    assert await handled(a, b, started) == "done"
+    real = a.daemon.send_message(gid, cancel, kind="a2a.task_cancel", to=[b.me])
+    assert await triggers(b, a, real)
+
+
+async def test_a_long_tasks_requester_can_still_cancel_it(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """Each update of a live task keeps its requester remembered, so a task
+    that runs past the hop memory can still be cancelled by its requester."""
+    (a, b), gid = await group(2)
+    request = a.daemon.send_message(gid, {"parts": [{"text": "do it"}]}, to=[b.me])
+    assert await handled(b, a, request) == "done"
+    started = honest(b, gid, "job", "TASK_STATE_WORKING", a, [request])
+    assert await handled(a, b, started) == "done"
+    await advance(HOP_MEMORY_SECS - 3600)
+    still = honest(b, gid, "job", "TASK_STATE_WORKING", a, [request])
+    assert await handled(a, b, still) == "done"
+    await advance(2 * 3600)
+    still = honest(b, gid, "job", "TASK_STATE_WORKING", a, [request])
+    assert await handled(a, b, still) == "done"
+    real = a.daemon.send_message(gid, convert.cancel_body("job"), kind="a2a.task_cancel", to=[b.me])
     assert await triggers(b, a, real)

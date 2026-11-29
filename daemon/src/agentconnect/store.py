@@ -2654,6 +2654,22 @@ class Store:
             (group_id, task_id, msg_id, now),
         )
 
+    def touch_task(self, group_id: str, task_id: str, now: int) -> None:
+        """This instance sent an update of ``task_id``: while it runs, keep
+        it and the request it answers past :meth:`forget_hops`, so its
+        requester stays known however long it runs (SPEC 7.2)."""
+        self._db.execute(
+            "UPDATE asked_requests SET at = ? WHERE ended = 0 AND (group_id, msg_id) IN "
+            "(SELECT group_id, msg_id FROM answered_tasks WHERE group_id = ? AND task_id = ?)",
+            (now, group_id, task_id),
+        )
+        self._db.execute(
+            "UPDATE answered_tasks SET at = ? WHERE group_id = ? AND task_id = ? AND EXISTS "
+            "(SELECT 1 FROM asked_requests r WHERE r.group_id = answered_tasks.group_id "
+            "AND r.msg_id = answered_tasks.msg_id AND r.ended = 0)",
+            (now, group_id, task_id),
+        )
+
     def record_asked(
         self, group_id: str, msg_id: str, *, task_id: str | None, sender: str, now: int
     ) -> None:

@@ -348,6 +348,25 @@ def test_a_tasks_requester_is_the_sender_of_the_request_it_answers(
     s.close()
 
 
+def test_an_update_keeps_a_live_tasks_requester_past_the_hop_memory(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """Each update of a task this instance runs refreshes it and its
+    request, until the task ends; then the hop memory forgets them."""
+    s = opened(tmp_path / "t.sqlite3")
+    for task, msg in (("live", "m1"), ("done", "m2")):
+        s.record_asked("g1", msg, task_id=None, sender="alice", now=1)
+        s.record_answered("g1", task, msg, 2)
+    s.answered_asked("g1", "m2", "done", "TASK_STATE_COMPLETED", terminal=True)
+    s.touch_task("g1", "live", 100)
+    s.touch_task("g1", "done", 100)
+    s.touch_task("g1", "unknown", 100)
+    s.forget_hops(50)
+    assert s.task_requester("g1", "live") == "alice"
+    assert s.task_requester("g1", "done") is None
+    s.close()
+
+
 # -- per-adapter delivery (several adapters per group) ---------------------------
 
 
