@@ -111,19 +111,20 @@ def audit_class(group_id: str, decision: str, kind: str, reason: str) -> str:
     * ``security``: in a group, content that reached the agent or left it
       (a delivered message or task update, a changed Agent Card), a hold, a
       hold's outcome, and the refusals in :data:`SECURITY_DROPS`. For a
-      knock (no group yet), the human's approval or rejection.
+      knock (no group yet), the human's approval or rejection. A change to
+      a standing rule (``rule_changed``), so no stranger's rows trim it.
     * ``decision``: a delivered control that changes state (close, pause,
       resume, floor) or task cancel, and a knock's hold and expiry.
     * ``routine``: the other deliveries (an unchanged card, a leave notice,
       capabilities).
     * ``drop``: every other refusal.
     """
+    if decision == "rule_changed" or (decision == "hold_for_approval" and group_id):
+        return "security"
     if decision == "drop":
         return "security" if group_id and reason in SECURITY_DROPS else "drop"
     if decision in HOLD_OUTCOMES:
         return "security" if group_id or decision != "expired" else "decision"
-    if decision == "hold_for_approval":
-        return "security" if group_id else "decision"
     if decision in DELIVERED:
         if kind in CONTENT_KINDS or (kind == "a2a.agent_card" and reason == "card_changed"):
             return "security"
@@ -219,6 +220,17 @@ CREATE TABLE IF NOT EXISTS approvals (
     status TEXT NOT NULL DEFAULT 'pending',
     kp_ref TEXT,
     instance_id TEXT
+);
+CREATE TABLE IF NOT EXISTS trust_rules (
+    name TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL,
+    caps TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    purpose TEXT,
+    fields TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS joins (
     invite_id TEXT PRIMARY KEY,
@@ -2176,6 +2188,58 @@ class Store:
 
     def set_invite_status(self, invite_id: str, status: str) -> None:
         self._db.execute("UPDATE invites SET status = ? WHERE invite_id = ?", (status, invite_id))
+
+    _RULE_COLUMNS = (
+        "name",
+        "kind",
+        "enabled",
+        "created_at",
+        "changed_at",
+        "caps",
+        "profile",
+        "purpose",
+        "fields",
+    )
+
+    def _rule(self, row: Any) -> dict[str, Any]:
+        rule = dict(zip(self._RULE_COLUMNS, row, strict=True))
+        rule["enabled"] = bool(rule["enabled"])
+        rule["caps"] = json.loads(rule["caps"])
+        rule["fields"] = json.loads(rule["fields"])
+        return rule
+
+    def trust_rule(self, name: str) -> dict[str, Any] | None:
+        row = self._one(
+            f"SELECT {', '.join(self._RULE_COLUMNS)} FROM trust_rules WHERE name = ?",  # noqa: S608
+            name,
+        )
+        return None if row is None else self._rule(row)
+
+    def trust_rules(self) -> list[dict[str, Any]]:
+        rows = self._all(
+            f"SELECT {', '.join(self._RULE_COLUMNS)} FROM trust_rules ORDER BY name"  # noqa: S608
+        )
+        return [self._rule(r) for r in rows]
+
+    def put_trust_rule(self, rule: dict[str, Any]) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO trust_rules (name, kind, enabled, created_at, changed_at, "
+            "caps, profile, purpose, fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                rule["name"],
+                rule["kind"],
+                int(rule["enabled"]),
+                rule["created_at"],
+                rule["changed_at"],
+                json.dumps(rule["caps"], sort_keys=True),
+                rule["profile"],
+                rule["purpose"],
+                json.dumps(rule["fields"], sort_keys=True),
+            ],
+        )
+
+    def delete_trust_rule(self, name: str) -> None:
+        self._db.execute("DELETE FROM trust_rules WHERE name = ?", [name])
 
     def add_approval(self, row: dict[str, Any]) -> bool:
         cur = self._db.execute(

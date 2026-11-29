@@ -72,8 +72,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import ipaddress
 import os
+import stat
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -216,6 +218,9 @@ class Config:
     knock_ledger_capacity: int = ac.DEFAULT_LEDGER_CAPACITY
     groups_leave_timeout_secs: int = MAX_LEAVE_TIMEOUT_SECS
     groups_cleanup_departed_roles: bool = True
+    # Whether the file this was read from was root's, in directories only root
+    # can change, as it was read (_root_owned): standing rules count only then.
+    config_root_owned: bool = False
 
     def directory(self, host: str) -> DirectoryConfig | None:
         """The pinned directory ``host`` names (in any host form), if any."""
@@ -789,7 +794,7 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
 CONFIG_ENV_EXTRA: tuple[tuple[str, str], ...] = (("AC_CONFIG", "The path of the TOML file."),)
 
 # Config fields with no key in the file (set in code, mostly by tests).
-CONFIG_FIELDS_WITHOUT_KEY = frozenset({"relay_rest_url"})
+CONFIG_FIELDS_WITHOUT_KEY = frozenset({"relay_rest_url", "config_root_owned"})
 
 
 def _check_relay_url(url: str) -> str:
@@ -1215,6 +1220,89 @@ def _event_retention(daemon: Mapping[str, Any]) -> int:
     return days
 
 
+def _no_rule_tables(data: dict[str, Any]) -> dict[str, Any]:
+    """Standing rules aren't configuration: a file is the easiest thing to widen,
+    needs no token and doesn't record who changed it (ADR-007 Decision 1)."""
+    for table in ("trust", "rules"):
+        if table in data:
+            msg = (
+                f"[{table}] isn't a config table: standing rules are changed only with the "
+                "human token (`agentconnect trust rule`)"
+            )
+            raise ConfigError(msg)
+    return data
+
+
+#: Who must own the config file and every directory above it for standing
+#: rules to count; tests stand in for root through ``_lstat`` and ``_fstat``.
+ROOT_UID = 0
+_lstat = os.lstat
+_fstat = os.fstat
+
+
+def _fd_path(fd: int) -> str | None:
+    """The real path of the file open on ``fd``, as the kernel has it (no
+    second lookup by name); ``None`` where the platform can't say."""
+    try:
+        if Path("/proc/self/fd").is_dir():
+            return os.readlink(f"/proc/self/fd/{fd}")
+        import fcntl  # noqa: PLC0415 - Unix only
+
+        get_path = getattr(fcntl, "F_GETPATH", None)
+        if get_path is None:
+            return None
+        raw = fcntl.fcntl(fd, get_path, bytes(1024))
+        return raw.split(b"\0", 1)[0].decode()
+    except OSError:
+        return None
+
+
+def _closed_to_others(st: os.stat_result) -> bool:
+    return st.st_uid == ROOT_UID and not st.st_mode & 0o022
+
+
+def _root_owned(fd: int) -> bool:
+    """Whether the file open on ``fd`` and every directory above its real path
+    are root's, with no group or other write: then the daemon's user can't
+    have written ``isolation.enabled`` (ADR-007 Decision 1). No sticky
+    exemption: in ``/tmp`` that user could rename its own file into place.
+    Checked on the descriptor the file was read from, never by path later."""
+    st = _fstat(fd)
+    real = _fd_path(fd)
+    if not stat.S_ISREG(st.st_mode) or not _closed_to_others(st) or real is None:
+        return False
+    try:
+        return all(_closed_to_others(_lstat(d)) for d in Path(real).parents)
+    except OSError:
+        return False
+
+
+def _read_file(path: Path) -> tuple[dict[str, Any], bool]:
+    """The file's tables, and whether root owns it as it was read
+    (:func:`_root_owned`). A link in the last component loads but never counts
+    as root's. Missing: no tables."""
+    try:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            linked = False
+        except OSError as e:
+            if e.errno != errno.ELOOP:
+                raise
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            linked = True
+    except FileNotFoundError:
+        return {}, False
+    with os.fdopen(fd, "rb") as f:
+        root_owned = not linked and _root_owned(fd)
+        text = f.read().decode("utf-8")
+    try:
+        data = _no_rule_tables(tomllib.loads(text))
+    except tomllib.TOMLDecodeError as e:
+        msg = f"{path}: {e}"
+        raise ConfigError(msg) from None
+    return data, root_owned
+
+
 def load_config(
     path: Path | None = None,
     environ: Mapping[str, str] = os.environ,
@@ -1228,13 +1316,7 @@ def load_config(
     if path is None:
         env_path = environ.get("AC_CONFIG", "")
         path = Path(env_path) if env_path else default_config_path(environ)
-    data: dict[str, Any] = {}
-    if use_file and path.exists():
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as e:
-            msg = f"{path}: {e}"
-            raise ConfigError(msg) from None
+    data, root_owned = _read_file(path) if use_file else ({}, False)
     relay = _section(data, "relay")
     daemon = _section(data, "daemon")
     policy = _section(data, "policy")
@@ -1270,6 +1352,7 @@ def load_config(
         "webhook_allow_remote": _typed(webhook, "allow_remote", bool, False),
         "webhook_timeout": _typed(webhook, "timeout_secs", int, 120),
         "sse_retention": _typed(sse, "retention_secs", int, 3600),
+        "config_root_owned": root_owned,
     }
     values.update(_a2a(data) | _isolation(data) | _policy(policy) | _sdk(data))
     values.update(_listing(data, environ), directories=_directories(data))

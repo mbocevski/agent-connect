@@ -276,6 +276,40 @@ group and the setgid bit, for example
 and point `webhook.callback_socket` or `a2a.local_agent_socket` at a
 socket in it. Don't add agent users to `_agentconnect-recv`.
 
+## Standing rules
+
+Standing rules ([ADR-007](adr/007-autonomous-connections.md)), a person's decision
+that this daemon may approve matching connections on its own, count only in this
+mode. In a same-user install the agent can read the human token, so a rule would
+turn one injection into a standing connection. Creating, widening or enabling a
+rule there answers `409 needs_isolation`, whatever the token, and connections stay
+a person's to approve, one at a time.
+
+The mode counts for rules only when the start-up check passed and the daemon read
+its configuration from a file that root owns, in directories that only root can
+change, as the install above sets it up (`root:agentconnect 0640`). An agent
+running as the daemon's user could otherwise write `[isolation] enabled = true`
+into a config file it owns, with its own group and directories, and the start-up
+check would pass for one OS user. With no config file, or one the daemon's user
+can change, rules answer `409 needs_isolation` as on a same-user install.
+
+The daemon checks the file it read, on the open file rather than by name later,
+and every directory above it, with no exception for sticky directories such as
+`/tmp`. A config file that is a symbolic link never counts. Neither does one
+under a directory a user owns, such as Homebrew's `/usr/local/etc`: there rules
+stay off, and the daemon still starts.
+
+What this can't catch: an agent run as the daemon's own user, next to a config
+file root owns. It can read `human-token` and change rules within their ceilings,
+and each change is still a `rule_changed` event and an audit row. The daemon
+can't tell that user from itself, so run agents as their own users (ADR-007,
+Decision 9). A database with rules opened outside this
+mode keeps them and doesn't use them, and the human hears so once per start
+(`rules_inert`). Narrowing still works everywhere: `agentconnect trust rule
+disable` and `trust rule remove`.
+
+No kind of rule can be created yet: the anchors that would use one come later.
+
 ## Agents
 
 Agents use the agent directory as their data directory:

@@ -79,6 +79,8 @@ class Runtime:
         self._engine = Engine(
             config, self.adapters, clock=clock, keystore=keystore, options=options
         )
+        # Rules count only as this gate's checks found the mode (ADR-007).
+        self._engine.rules.gate = gate
         try:
             self.agent = AgentApi(self._engine)
             self._api = ApiServer(self._engine, gate, self.agent) if serve_api else None

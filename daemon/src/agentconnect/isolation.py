@@ -380,8 +380,13 @@ class PeerGate:
         data_dir: Path | None = None,
         agent_dir: Path | None = None,
         credentials: CredentialProvider = peer_credentials,
+        config_locked: bool = False,
     ) -> None:
         self.enabled = enabled
+        # Whether the config file was root's as it was read
+        # (Config.config_root_owned): only then is the mode itself out of the
+        # daemon's user's reach.
+        self.config_locked = config_locked
         self.runtime_uid = runtime_uid
         self.gid = gid
         self.data_dir, self.agent_dir = data_dir, agent_dir
@@ -417,6 +422,7 @@ class PeerGate:
             data_dir=cfg.data_dir,
             agent_dir=cfg.isolation_agent_dir,
             credentials=credentials,
+            config_locked=cfg.config_root_owned,
         )
 
     def admit(self, transport: _Transport) -> bool:
