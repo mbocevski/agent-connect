@@ -37,7 +37,7 @@ openmls_memory_storage = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ci
 openmls_sqlite_storage = { version = "=0.3.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_traits = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 proptest = "1.12.0"
-rmcp = { version = "3.7.0", default-features = false, features = [
+rmcp = { version = "3.12.0", default-features = false, features = [
     "macros",
     "server",
     "transport-streamable-http-server",

@@ -11,6 +11,9 @@ yanked = "deny"
 # on the fixed releases. Don't ignore them again.
 ignore = [
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained; build-time only, via libcrux's hax-lib-macros" },
+    # TEMPORARY, approved 2026-11-29. Remove it once openmls_sqlite_storage and
+    # refinery allow the rusqlite release that uses libsqlite3-sys 0.40.
+    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite in openmls_sqlite_storage 0.3.0 / rusqlite 0.37; the fix needs libsqlite3-sys 0.40, which openmls_sqlite_storage and refinery block; exposure needs a crafted db and -wal already in the data directory" },
 ]
 
 [licenses]
