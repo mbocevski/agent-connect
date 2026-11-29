@@ -14,7 +14,9 @@ import json
 import os
 import random
 import re
-from collections.abc import AsyncIterator
+import shutil
+import tempfile
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -475,6 +477,14 @@ async def test_no_rules_or_the_mode_on_says_nothing(daemon: Daemon) -> None:
     assert not [e for e in daemon.events() if e["type"] == "rules_inert"]
 
 
+@pytest.fixture
+def short_dir() -> Iterator[Path]:
+    """A short path: the agent directory holds a Unix socket (about 100 bytes)."""
+    d = Path(tempfile.mkdtemp(prefix="ac-tr-"))
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
 def _isolated_config(tmp_path: Path) -> Config:
     """What an agent running as the daemon's user can write for itself: the
     mode on, its own group, directories it owns, in a file it owns."""
@@ -507,11 +517,11 @@ def _isolated_runtime(config: Config, rng: random.Random, gate: PeerGate | None)
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
 async def test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on(
-    tmp_path: Path, rng: random.Random, fake_kind: None
+    short_dir: Path, rng: random.Random, fake_kind: None
 ) -> None:
     """On a same-user install the agent can write config.toml too: the
     start-up check passes for one OS user, so it can't be what lets rules in."""
-    config = _isolated_config(tmp_path)
+    config = _isolated_config(short_dir)
     assert PeerGate.from_config(config).enabled  # the start-up check passes
     rt = _isolated_runtime(config, rng, None)
     daemon = _daemon(rt, PeerGate())  # the API's peer check isn't what this is about
@@ -526,9 +536,9 @@ async def test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on(
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
 async def test_rules_count_with_the_mode_on_and_a_config_root_owns(
-    tmp_path: Path, rng: random.Random, fake_kind: None
+    short_dir: Path, rng: random.Random, fake_kind: None
 ) -> None:
-    config = _isolated_config(tmp_path)
+    config = _isolated_config(short_dir)
     checked: list[Path | None] = []
 
     def root_owned(path: Path | None) -> bool:
