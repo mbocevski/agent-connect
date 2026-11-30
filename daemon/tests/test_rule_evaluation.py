@@ -220,6 +220,8 @@ def test_a_decision_stands_only_for_the_rule_as_it_decided(
     assert stands()  # the same rule again: the same content
     KINDS["pinned"] = _kind("pinned", _domain)  # its check no longer proves it
     assert not stands()
+    del KINDS["pinned"]  # its kind is gone
+    assert not stands()
     store.delete_trust_rule("a")
     assert not stands()
     store.close()
@@ -270,4 +272,27 @@ def test_evaluation_stops_at_the_first_unproven_check(store: Store) -> None:
 def test_a_disabled_rule_is_skipped_and_doesnt_stop_evaluation(store: Store) -> None:
     store.put_trust_rule(_rule("domain", "owner_domain", False, [PEER]))
     store.put_trust_rule(_rule("door", "open", True, []))
+    assert _named(evaluate(store, Request("knock", PEER), active=True)) == ("door", "open")
+
+
+def test_a_rule_with_a_live_connection_to_the_identity_is_skipped(store: Store) -> None:
+    store.put_trust_rule(_rule("a-pinned", "pinned", True, [PEER]))
+    store.put_trust_rule(_rule("door", "open", True, []))
+    got = evaluate(store, Request("knock", PEER), active=True)
+    assert got is not None
+    assert got.rule == "a-pinned"
+    store.add_group(_group("g"))
+    store.set_members("g", {ME: ("owner", []), PEER: ("member", [])})
+    store.add_auto_connection(
+        {
+            "group_id": "g",
+            "identity": PEER,
+            "rule": got.rule,
+            "anchor": got.anchor,
+            "via": "knock",
+            "request_id": "r",
+            "rule_hash": got.hash,
+            "approved_at": 0,
+        }
+    )
     assert _named(evaluate(store, Request("knock", PEER), active=True)) == ("door", "open")
