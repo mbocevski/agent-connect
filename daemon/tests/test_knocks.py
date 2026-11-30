@@ -3528,3 +3528,76 @@ async def test_a_waiting_knock_left_to_a_full_open_door_is_dropped(
     assert done is not None
     assert done["status"] == "expired"
     assert owner.events("knock_received") == []
+
+
+# -- verdicts are per listing (SPEC 13.2.4 `listings`) ------------------------------
+
+OTHER = "second-agent"
+
+
+async def _knock_on(world: World, owner: Node, client: ac.Client, name: str) -> dict[str, Any]:
+    """A claimed knock on a door of ``owner``'s listing ``name``, then a timer pass."""
+    door = world.door()
+    door_id = b64(door.id)
+    owner.engine.store.add_door(
+        door_id=door_id,
+        directory=DIR,
+        name=name,
+        secret=door.to_secret_bytes(),
+        expires_at=door.expires_at,
+        now=owner.engine.now(),
+    )
+    owner.engine.store.update_door(door_id, state="current")
+    owner.engine.listings._doors[door_id] = door
+    await owner.deliver(door_id, world.sealed(door, client, owner_domain=DOMAIN))
+    await owner.knocks.step()
+    (row,) = [r for r in owner.engine.store.knock_requests() if r["door_id"] == door_id]
+    return row
+
+
+@pytest.mark.parametrize("kept", [NAME, OTHER])
+async def test_a_file_narrowed_to_one_listing_revokes_only_the_other(
+    world: World, kept: str
+) -> None:
+    """Bob connected on two listings; the file then vouches for him on one.
+    The re-check ends the other connection, and only that one, and says so.
+    (Two rules: a rule holds one live connection per identity.)"""
+    owner = domain_owner(world)
+    put_rule(owner, "partners2", "owner_domain", domains=[DOMAIN], on_revoke="remove")
+    bob = world.knocker_client()
+    vouches(owner, bob.identity)
+    gids = {}
+    for name in (NAME, OTHER):
+        row = await _knock_on(world, owner, bob, name)
+        assert row["status"] == "approving"
+        gids[name] = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    world.clock.advance(6 * 3600)
+    vouches(owner, bob.identity, listings=[f"{DIR}/a/{kept}"])
+    await owner.knocks.step()
+    dropped = OTHER if kept == NAME else NAME
+    assert live(owner, gids[kept], bob.identity)["ending"] is None
+    assert live(owner, gids[dropped], bob.identity)["ending"] == "owner_domain_revoked"
+    (told,) = owner.events("owner_domain_revoked")
+    assert (told["group_id"], told["result"]) == (gids[dropped], "does_not_vouch")
+
+
+@pytest.mark.parametrize("masking_knock", [False, True])
+async def test_a_knock_on_another_listing_doesnt_mask_a_revocation(
+    world: World, masking_knock: bool
+) -> None:
+    """The file vouches for bob only on another listing now. A knock of his
+    there, which makes the fetch, doesn't keep his first connection alive."""
+    owner = domain_owner(world)
+    bob = world.knocker_client()
+    vouches(owner, bob.identity)
+    row = await _knock_on(world, owner, bob, NAME)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    world.clock.advance(6 * 3600)
+    vouches(owner, bob.identity, listings=[f"{DIR}/a/{OTHER}"])
+    if masking_knock:
+        await _knock_on(world, owner, bob, OTHER)  # its pass makes the fetch
+    else:
+        await owner.knocks.step()
+    assert live(owner, gid, bob.identity)["ending"] == "owner_domain_revoked"
+    assert len(owner.events("owner_domain_revoked")) == 1
+    assert len(owner.owners.asked) == 2

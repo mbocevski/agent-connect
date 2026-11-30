@@ -102,7 +102,7 @@ class Request:
     # may the `pinned` kind approve a join (ADR-007 Decision 4).
     pinned_only: bool = False
     # A knock's signed owner_domain claim (SPEC 6.6.2), and what checking it
-    # found: a fetch result for (domain, identity), or None before a fetch.
+    # found: a fetch result for the identity in this listing, or None before a fetch.
     owner_domain: str | None = None
     owner_check: str | None = None
 
@@ -852,23 +852,26 @@ class RuleService:
             domain = None if knock is None else knock["owner_domain"]
             if knock is None or domain not in fetched:
                 continue
-            domain, identity = str(domain), str(c["identity"])
+            identity = str(c["identity"])
+            # This connection's own listing: the file vouches per listing, and
+            # another listing's verdict (a knock there, say) says nothing here.
+            key = (str(domain), identity, str(knock["directory"]), str(knock["name"]))
             with engine.store.tx():
-                checks.check(domain, identity, str(knock["directory"]), str(knock["name"]), now)
-                history = checks.history(domain, identity)
-                if not checks.revoked(domain, identity, now):
+                checks.check(*key, now)
+                history = checks.history(key)
+                if not checks.revoked(key, now):
                     if history.get("revoked_told_at") is not None:
-                        checks.mark_told(domain, identity, None)
+                        checks.mark_told(key, None)
                     continue
                 remove = rule["fields"]["on_revoke"] == "remove"
                 if remove and c["ending"] is None:
                     self._end_owner_domain(c)
                 if history.get("revoked_told_at") is not None:
                     continue
-                checks.mark_told(domain, identity, now)
+                checks.mark_told(key, now)
                 events += self._told(
                     "owner_domain_revoked",
-                    f"owner_domain/{domain}/{identity}/revoked/{now}",
+                    f"owner_domain/{domain}/{identity}/{c['group_id']}/revoked/{now}",
                     {
                         "rule": rule["name"],
                         "domain": domain,

@@ -816,8 +816,9 @@ happens when a domain stops vouching: `remove` (the default) or `leave`.
   on approves (an entry with `listings` must name that listing), under the
   rule's caps. Anything else sends the knock to you, with the claim and the
   result (`does_not_vouch`, `revoked` or `failed`), and no later rule is
-  tried, `open` included. The daemon keeps a history per domain and identity,
-  so a vouch never outweighs a later negative result. The member is `auto`
+  tried, `open` included. The daemon keeps a history per domain, identity
+  and listing, so a vouch never outweighs a later negative result, and a
+  vouch for one listing says nothing about another. The member is `auto`
   with the anchor `owner_domain`; your lists show `owner domain <domain>`
   next to it, and the agent sees only the anchor.
 - **Windows.** A knock is approved on a fetch up to 5 minutes old, so a

@@ -581,13 +581,15 @@ CREATE TABLE IF NOT EXISTS owner_domain_fetches (
 CREATE TABLE IF NOT EXISTS owner_domain_history (
     domain TEXT NOT NULL,
     identity TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    name TEXT NOT NULL,
     last_vouched_at INTEGER,
     last_negative_at INTEGER,
     last_negative TEXT,
     latest_at INTEGER,
     latest TEXT,
     revoked_told_at INTEGER,
-    PRIMARY KEY (domain, identity)
+    PRIMARY KEY (domain, identity, directory, name)
 );
 CREATE TABLE IF NOT EXISTS knocks (
     knock_id TEXT PRIMARY KEY,
@@ -2206,25 +2208,34 @@ class Store:
         "revoked_told_at",
     )
 
-    def owner_domain_history(self, domain: str, identity: str) -> dict[str, Any] | None:
-        """The checker's history for (domain, identity) (SPEC 13.2.4)."""
+    def owner_domain_history(
+        self, domain: str, identity: str, directory: str, name: str
+    ) -> dict[str, Any] | None:
+        """The checker's history for an identity in one listing on a domain:
+        a file vouches per listing (SPEC 13.2.4 `listings`)."""
         row = self._one(
             f"SELECT {', '.join(self._DOMAIN_HISTORY)} FROM owner_domain_history "  # noqa: S608
-            "WHERE domain = ? AND identity = ?",
+            "WHERE domain = ? AND identity = ? AND directory = ? AND name = ?",
             domain,
             identity,
+            directory,
+            name,
         )
         return None if row is None else dict(zip(self._DOMAIN_HISTORY, row, strict=True))
 
-    def put_owner_domain_history(self, domain: str, identity: str, history: dict[str, Any]) -> None:
+    def put_owner_domain_history(
+        self, key: tuple[str, str, str, str], history: dict[str, Any]
+    ) -> None:
+        """``key`` is (domain, identity, directory, name)."""
         values = [history.get(c) for c in self._DOMAIN_HISTORY]
         columns = ", ".join(self._DOMAIN_HISTORY)
         marks = ", ".join("?" for _ in self._DOMAIN_HISTORY)
         updates = ", ".join(f"{c} = excluded.{c}" for c in self._DOMAIN_HISTORY)
-        sql = f"INSERT INTO owner_domain_history (domain, identity, {columns}) VALUES (?, ?, {marks}) "  # noqa: S608, E501
+        sql = f"INSERT INTO owner_domain_history (domain, identity, directory, name, {columns}) "
         self._db.execute(
-            f"{sql}ON CONFLICT (domain, identity) DO UPDATE SET {updates}",
-            (domain, identity, *values),
+            f"{sql}VALUES (?, ?, ?, ?, {marks}) "
+            f"ON CONFLICT (domain, identity, directory, name) DO UPDATE SET {updates}",
+            (*key, *values),
         )
 
     def knock_to_human(self, request_id: str) -> bool:

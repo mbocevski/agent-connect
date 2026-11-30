@@ -723,7 +723,7 @@ there is a negative test (the attack fails).
 | Prompt injection through an automatic connection | Untrusted framing and `trust` in each delivery; name and note never reach the agent; restricted endpoint | `adapter.py` (`Sender`), `runtime/trust.py` (`approved`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows` (`sender.trust`); `daemon/tests/test_knocks.py::test_the_knockers_claimed_name_doesnt_reach_the_owners_agent` | Framing and `trust` covered; the restricted endpoint not implemented |
 | Stranger at an open door | Off by default; restricted profile and endpoint; short lifetime; caps, kill switch, events | | | Not implemented: no `open` kind |
 | Owner-domain takeover | Exact domain listed by the human; caps and lifetime; `auto` isn't verification | `runtime/trust.py` (`OWNER_DOMAIN`, `_vouched`), `runtime/owner_domains.py` | `daemon/tests/test_owner_domain.py::test_a_bad_owner_domain_rule_is_refused`, `::test_the_owner_domain_kinds_defaults`; `daemon/tests/test_knocks.py::test_a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it` | Covered; whoever controls a listed domain's web server is who the rule trusts, within its caps (ADR-007 Decision 9) |
-| Revocation lag | Fresh fetch per approval, cached 300 s; re-check every 6 h; sticky negatives | `runtime/owner_domains.py` (`check`, `standing`, `revoked`), `runtime/trust.py` (`recheck_owner_domains`) | `daemon/tests/test_knocks.py::test_a_recheck_that_finds_a_revocation_removes_the_peer`, `::test_leave_keeps_the_connection_and_tells_the_human`, `::test_seven_days_without_a_vouching_fetch_counts_as_revoked`, `::test_a_revocation_seen_before_the_add_withdraws_the_approval` | Covered; the 300 s, 6 h and 7-day windows are the accepted lag, shown in the preview |
+| Revocation lag | Fresh fetch per approval, cached 300 s; re-check every 6 h; sticky negatives | `runtime/owner_domains.py` (`check`, `standing`, `revoked`), `runtime/trust.py` (`recheck_owner_domains`) | `daemon/tests/test_knocks.py::test_a_recheck_that_finds_a_revocation_removes_the_peer`, `::test_leave_keeps_the_connection_and_tells_the_human`, `::test_seven_days_without_a_vouching_fetch_counts_as_revoked`, `::test_a_revocation_seen_before_the_add_withdraws_the_approval`, `::test_a_file_narrowed_to_one_listing_revokes_only_the_other`, `::test_a_knock_on_another_listing_doesnt_mask_a_revocation` | Covered; the 300 s, 6 h and 7-day windows are the accepted lag, shown in the preview |
 | Reflection through the domain check | Only domains on an enabled rule are fetched, once per 300 s, four at once, through the knocker's guarded fetcher | `runtime/owner_domains.py` (`allowed`, `due`, `fetch_due`), `ownerfile.py` | `daemon/tests/test_knocks.py::test_a_domain_no_rule_allows_is_never_fetched`, `::test_a_disabled_owner_domain_rule_fetches_nothing`, `::test_a_flood_makes_one_fetch_per_domain_per_five_minutes`, `::test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_is_blocked` | Covered |
 | Introduction forgery or replay | Signed, bound to the group and both endpoints, 1 h expiry, single use | | | Not implemented: no `introductions` kind |
 | Malicious or compromised introducer | Named identities only; one hop; caps; disabling voids pending | | | Not implemented: no `introductions` kind |
@@ -974,6 +974,10 @@ test kinds, which exercise what every anchor uses; the other anchors' rows in
 - **Revocation.** The re-checks before an approval is carried out read the
   latest fetch (`KnockService.request_of`); live connections are read again
   every 6 hours and `on_revoke` applies (`RuleService.recheck_owner_domains`).
+  Verdicts, the history and the notice are per listing (`Key` in
+  `runtime/owner_domains.py`), and every fetch re-checks each connection
+  by its own listing, so a knock on one listing can't hide a narrowing that
+  drops another.
   Tests are in the Revocation lag row.
 
 ### Evaluation and re-checks

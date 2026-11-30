@@ -47,6 +47,12 @@ MAX_FETCHES = 4
 FAILURE_NOTICE_SECS = 86_400
 
 
+#: (domain, identity, directory, name): a file vouches for an identity per
+#: listing (SPEC 13.2.4 `listings`), so every verdict and its history is
+#: kept per listing, never shared between an identity's listings.
+Key = tuple[str, str, str, str]
+
+
 class OwnerDomainChecks:
     """Fetches, caches and judges owner files for this daemon's rules."""
 
@@ -72,8 +78,8 @@ class OwnerDomainChecks:
     def check(self, domain: str, identity: str, directory: str, name: str, now: int) -> str | None:
         """What a fresh fetch of ``domain``'s file says about ``identity`` in
         the listing knocked on (``vouches``, ``does_not_vouch``, ``revoked``
-        or ``failed``), folded into the (domain, identity) history; ``None``
-        when there is no fresh fetch yet."""
+        or ``failed``), folded into that listing's history; ``None`` when
+        there is no fresh fetch yet."""
         fetch = self._store.owner_domain_fetch(domain)
         if fetch is None or now - fetch["fetched_at"] >= CHECK_TTL_SECS:
             return None
@@ -92,8 +98,9 @@ class OwnerDomainChecks:
         result = self._judge(fetch, identity, directory, name)
         if result != "failed":
             return result
-        vouched = self.history(domain, identity).get("last_vouched_at")
-        return "failed" if vouched is None or self.revoked(domain, identity, now) else "vouches"
+        key = (domain, identity, directory, name)
+        vouched = self.history(key).get("last_vouched_at")
+        return "failed" if vouched is None or self.revoked(key, now) else "vouches"
 
     def _judge(self, fetch: Mapping[str, Any], identity: str, directory: str, name: str) -> str:
         data = fetch["data"]
@@ -102,8 +109,9 @@ class OwnerDomainChecks:
             if data is None
             else str(ac.owner_fetch_result(data, identity, directory, name)["result"])
         )
-        domain, at = str(fetch["domain"]), int(fetch["fetched_at"])
-        seen = self._store.owner_domain_history(domain, identity) or {}
+        at = int(fetch["fetched_at"])
+        key = (str(fetch["domain"]), identity, directory, name)
+        seen = self.history(key)
         if seen.get("latest_at") != at:
             history = ac.OwnerHistory.from_state(
                 last_vouched_at=seen.get("last_vouched_at"),
@@ -118,8 +126,7 @@ class OwnerDomainChecks:
             history.record(at, result)
             negative, latest = history.last_negative, history.latest
             self._store.put_owner_domain_history(
-                domain,
-                identity,
+                key,
                 {
                     **seen,
                     "last_vouched_at": history.last_vouched_at,
@@ -205,20 +212,21 @@ class OwnerDomainChecks:
             reason=failure,
         )
 
-    def history(self, domain: str, identity: str) -> dict[str, Any]:
-        return self._store.owner_domain_history(domain, identity) or {}
+    def history(self, key: Key) -> dict[str, Any]:
+        return self._store.owner_domain_history(*key) or {}
 
-    def mark_told(self, domain: str, identity: str, at: int | None) -> None:
-        """When the human heard that (domain, identity) stopped vouching
-        (``None`` once it vouches again), so they hear it once."""
-        history = self.history(domain, identity)
-        self._store.put_owner_domain_history(domain, identity, {**history, "revoked_told_at": at})
+    def mark_told(self, key: Key, at: int | None) -> None:
+        """When the human heard that the file stopped vouching for this
+        identity in this listing (``None`` once it vouches again), so they
+        hear it once."""
+        self._store.put_owner_domain_history(key, {**self.history(key), "revoked_told_at": at})
 
-    def revoked(self, domain: str, identity: str, now: int) -> bool:
-        """After a fetch: whether a connection resting on (domain, identity)
-        lost its anchor: the file parses and doesn't vouch, or lists it as
-        revoked, or no fetch has vouched for :data:`FAILURE_GRACE_SECS`."""
-        history = self.history(domain, identity)
+    def revoked(self, key: Key, now: int) -> bool:
+        """After a fetch: whether a connection made on this listing lost
+        its anchor: the file parses and doesn't vouch for the identity there,
+        or lists it as revoked, or no fetch has vouched for it there for
+        :data:`FAILURE_GRACE_SECS`."""
+        history = self.history(key)
         latest = history.get("latest")
         if latest in ("does_not_vouch", "revoked"):
             return True

@@ -3337,8 +3337,10 @@ name is registered with IANA before v0 is tagged):
   (§6.6.2), and only when an enabled rule allows that domain (§6.6.4), at
   most once per domain per 300 s, and every 6 hours while it holds a
   connection that domain vouched for. It keeps the same history per
-  (domain, identity). For a knock, an entry with `listings` vouches only if
-  it names the listing whose door was knocked on.
+  (domain, identity, listing), and judges each connection by its own
+  listing on every fetch, whichever request caused it. For a knock, an entry
+  with `listings` vouches only if it names the listing whose door was
+  knocked on.
 
 - **States.** A fetch *vouches* when the file lists the identity in a valid
   entry (and the listing, if the entry has `listings`) and the identity is
