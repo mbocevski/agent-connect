@@ -14,14 +14,16 @@ person's own agent, but it leaves no way out when the owner's identity is
 lost: a stolen laptop or phone that owns a group keeps reading it, and keeps
 every power the owner has, for as long as the group lives.
 
-The case comes from pi-connect, an application that reaches a person's coding
-agents on several machines. Its devices (laptops, phones) are admins of every
-group, and one of them, the device that paired the others, owns them all. When
+The case comes from [pi-connect](https://github.com/mbocevski/pi-connect), an application that reaches a person's
+coding agents on several machines. Its devices (laptops, phones) are admins of
+every group, and one of them, the device that paired the others, owns them all
+(its [ADR-002](https://github.com/mbocevski/pi-connect/blob/main/docs/adr/002-fleet-and-pairing.md)). When
 that device is lost, no other device can remove it. pi-connect works around
 it by moving every member into a new set of groups without the lost device: a
 migration of every group, during which the lost device stays an admin of the
 old ones for as long as members keep reading them (a week, so that members
-that are offline can follow).
+that are offline can follow). Its [ADR-005](https://github.com/mbocevski/pi-connect/blob/main/docs/adr/005-removing-a-lost-owner.md) records the move, and the
+race it can't close.
 
 ## Proposal
 
