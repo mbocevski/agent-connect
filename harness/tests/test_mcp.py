@@ -230,9 +230,10 @@ async def test_cancelling_a_wait_leases_nothing(cluster: Cluster) -> None:
 
 
 async def _until(predicate: Any) -> None:
-    """Poll state that has no pulse (TESTING.md: under asyncio.wait_for)."""
+    """Poll state that has no pulse (TESTING.md: a short sleep under
+    asyncio.wait_for, never a busy loop)."""
     while not predicate():  # noqa: ASYNC110
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.001)
 
 
 async def test_a_second_session_attaches_and_takes_over(cluster: Cluster) -> None:

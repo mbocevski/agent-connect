@@ -41,12 +41,13 @@ Proxy = Callable[[Node], RelayProxy]
 
 async def until(predicate: Callable[[], bool]) -> None:
     """Poll what no runtime announces (an adapter's or a proxy's record),
-    yielding to the loop: a node's wait wakes only on the runtimes' change
-    pulses."""
+    sleeping briefly between checks (TESTING.md: a busy loop starves the
+    CLI's thread under coverage): a node's wait wakes only on the runtimes'
+    change pulses."""
 
     async def loop() -> None:
         while not predicate():  # noqa: ASYNC110 - nothing to wait on
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), WAIT)
 
