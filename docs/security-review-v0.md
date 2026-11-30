@@ -1185,8 +1185,9 @@ test kinds, which exercise what every anchor uses; the other anchors' rows in
   `::test_the_kill_switch_ends_the_pinned_rules_connections`.
 - **Moving a connection.** Pinning an identity that another rule connected
   moves its settled, live connection to the pinned rule's anchor and
-  lifetime, in the rule change's transaction; the preview names it and its
-  hash covers it; the trust state stays (`RuleService._moves`,
+  lifetime, in the rule change's transaction; the preview names it, with
+  when it ends now and the lifetime it gets (none, when the pinned rule has
+  none), and its hash covers both; the trust state stays (`RuleService._moves`,
   `Store.move_auto_connection`). Tests:
   `test_knocks.py::test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust`,
   `::test_a_connection_still_being_made_isnt_moved`.

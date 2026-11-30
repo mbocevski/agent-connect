@@ -340,7 +340,7 @@ class _Plan:
     widening: bool
     #: Connections other rules made that this change moves to the
     #: `pinned` rule (ADR-007 Decision 4): group, identity and their rule.
-    moves: tuple[dict[str, str], ...] = ()
+    moves: tuple[dict[str, Any], ...] = ()
 
     @property
     def hash(self) -> str:
@@ -862,18 +862,26 @@ class RuleService:
             plan = dataclasses.replace(plan, moves=self._moves(plan.after))
         return plan
 
-    def _moves(self, pinned: Mapping[str, Any]) -> tuple[dict[str, str], ...]:
+    def _moves(self, pinned: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
         """Another rule's live connections whose identity ``pinned`` covers:
         pinning is the way to move one to the pinned rule (ADR-007 Decision
         4). Not one still being made, whose re-checks read the rule that
-        decided on it, nor one ending."""
+        decided on it, nor one ending. Each says when it ends now, and the
+        pinned rule's lifetime it gets instead, so the human sees a lifetime
+        that grows or goes before confirming."""
         moves = []
         for c in self._engine.store.open_auto_connections():
             if c["rule"] == PINNED.name or c["ending"] is not None or not self._settled(c):
                 continue
             if _pinned(pinned["fields"], Request("knock", str(c["identity"]))) is Anchor.HOLDS:
                 moves.append(
-                    {"group_id": c["group_id"], "identity": c["identity"], "rule": c["rule"]}
+                    {
+                        "group_id": c["group_id"],
+                        "identity": c["identity"],
+                        "rule": c["rule"],
+                        "ends_before": self.ends_at(c),
+                        "lifetime_after_secs": pinned["caps"]["lifetime_secs"],
+                    }
                 )
         return tuple(sorted(moves, key=lambda m: (m["group_id"], m["identity"])))
 
@@ -989,7 +997,7 @@ class RuleService:
         after: dict[str, Any] | None,
         *,
         end_connections: bool = False,
-        moves: Sequence[Mapping[str, str]] = (),
+        moves: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         engine = self._engine
 

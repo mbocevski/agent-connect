@@ -184,7 +184,13 @@ SAFETY: dict[str, Any] = {"group_id": "str", "settings": "object", "overrides": 
 #: One pin of the `pinned` rule (ADR-007 Decision 4): an identity or a fingerprint.
 PIN: dict[str, Any] = {"identity?": "str", "fingerprint?": "str", "label": Opt("str")}
 #: A connection `trust pin` moved from another rule.
-MOVE: dict[str, Any] = {"group_id": "str", "identity": "str", "rule": "str"}
+MOVE: dict[str, Any] = {
+    "group_id": "str",
+    "identity": "str",
+    "rule": "str",
+    "ends_before": Opt("int"),
+    "lifetime_after_secs": Opt("int"),
+}
 RULE: dict[str, Any] = {
     "name": "str",
     "kind": "str",

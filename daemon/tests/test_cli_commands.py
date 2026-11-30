@@ -1785,7 +1785,7 @@ PINNED_RULE = {
 NOT_PINNED = ApiClientError(404, "not_found", "no such rule")
 
 
-def _preview(body: dict[str, Any], moves: list[dict[str, str]] | None = None) -> dict[str, Any]:
+def _preview(body: dict[str, Any], moves: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return {
         "action": body["action"],
         "name": "pinned",
@@ -1844,7 +1844,15 @@ def test_pinning_again_changes_the_label_not_the_count(fake: Fake) -> None:
 
 
 def test_a_pins_preview_names_the_connections_it_moves(fake: Fake) -> None:
-    moves = [{"group_id": GID, "identity": BOB, "rule": "door"}]
+    moves = [
+        {
+            "group_id": GID,
+            "identity": BOB,
+            "rule": "door",
+            "ends_before": 4600,
+            "lifetime_after_secs": None,
+        }
+    ]
     fake.routes |= {
         "GET /v0/trust/rules/pinned": NOT_PINNED,
         "POST /v0/trust/rules/preview": lambda b: _preview(b, moves),
@@ -1854,6 +1862,7 @@ def test_a_pins_preview_names_the_connections_it_moves(fake: Fake) -> None:
     assert result.exit_code == 3
     assert "moves the connection" in result.output
     assert f"group {GID} from door" in result.output
+    assert "-> no lifetime" in result.output  # a lifetime that goes is named
     assert not fake.posts("/v0/trust/rules")
     code, out = fake.json("trust", "pin", BOB, "--yes")
     assert (code, out["moved"]) == (0, moves)

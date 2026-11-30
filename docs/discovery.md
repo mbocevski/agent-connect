@@ -484,7 +484,10 @@ agentconnect invite create --group <group> --pinned-only
   | Pinned, with a valid signature on its request | Approved, `auto` | Approved, `auto` |
   | Anyone else, an unsigned request included | Waits for you | Dropped silently (`join_not_pinned` in the audit log) |
 
-  On such an invite `policy.auto_approve` doesn't apply. It needs an
+  With `--no-fallback` you chose no fallback to yourself, so a pinned
+  identity that arrives while the rule is at a cap is dropped too, and you
+  hear `rule_cap_reached`. On such an invite `policy.auto_approve` doesn't
+  apply. It needs an
   identity that may remove members, so a connection can be ended, and it
   can't be a `--replica` invite. The restriction is kept only by your
   daemon: the link and the relay don't show it. Every pinned joiner of a
@@ -498,7 +501,9 @@ agentconnect invite create --group <group> --pinned-only
 
 - **Moving a connection.** Pinning an identity that another rule connected
   moves that live connection to the pinned rule's anchor and lifetime. The
-  preview names each one it moves. Its trust state stays: `auto` stays
+  preview names each one it moves, with when it ends now and the lifetime it
+  gets: a pinned rule with no lifetime gives the connection none, and the
+  preview says `-> no lifetime`. Its trust state stays: `auto` stays
   `auto`, `verified` stays `verified`. A connection still being made isn't
   moved.
 

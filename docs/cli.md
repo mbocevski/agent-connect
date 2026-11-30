@@ -783,7 +783,7 @@ agentconnect invite create [OPTIONS]
 | `--instance` | text | none | With --replica: the instance id `identity import` printed (16 hex characters). Only that instance can join, and only a pinned replica invite is approved automatically. |
 | `--replica` | flag | off | An invite for another instance of your own identity (a replica, after `identity import`): only that identity may join through it, whatever the group's invite policy says. Needs --group. HUMAN ONLY: uses the human token. |
 | `--pinned-only` | flag | off | Joins from identities you pinned (`trust pin`, with a valid signature) are approved without asking you; anyone else waits for you, and policy.auto_approve doesn't apply. Needs the separate-OS-user mode and an identity that may remove members. HUMAN ONLY: uses the human token. |
-| `--no-fallback` | flag | off | With --pinned-only: drop every other request instead of asking you. HUMAN ONLY: uses the human token. |
+| `--no-fallback` | flag | off | With --pinned-only: drop every other request instead of asking you, and a pinned one that arrives while the pinned rule is at a cap too (you hear rule_cap_reached). HUMAN ONLY: uses the human token. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
 
@@ -1857,7 +1857,9 @@ There is no group-wide short code: each pair of members compares its own with `a
   "moved": [{
     "group_id": str,
     "identity": str,
-    "rule": str
+    "rule": str,
+    "ends_before": int | null,
+    "lifetime_after_secs": int | null
   }]
 }
 ```

@@ -764,8 +764,9 @@ def invite_create(  # noqa: PLR0913, PLR0917
         bool,
         typer.Option(
             "--no-fallback",
-            help="With --pinned-only: drop every other request instead of asking you. "
-            "HUMAN ONLY: uses the human token.",
+            help="With --pinned-only: drop every other request instead of asking you, and a "
+            "pinned one that arrives while the pinned rule is at a cap too (you hear "
+            "rule_cap_reached). HUMAN ONLY: uses the human token.",
         ),
     ] = False,
     config: ConfigOpt = None,
@@ -2247,9 +2248,13 @@ def _commit_rule_moves(
         _say("This lets in more than the rule does now.", as_json=as_json)
     moves = list(preview.get("moves", []))
     for m in moves:
+        before = "no lifetime" if m["ends_before"] is None else f"ends {_when(m['ends_before'])}"
+        life = m["lifetime_after_secs"]
+        after = "no lifetime" if life is None else f"a lifetime of {life} s from now"
         _say(
             f"  moves the connection with {m['identity']} in group {m['group_id']} from "
-            f"{clean(m['rule'])} to the pinned rule's caps and lifetime (its trust state stays)",
+            f"{clean(m['rule'])} to the pinned rule (its trust state stays): "
+            f"{before} -> {after}",
             as_json=as_json,
         )
     if not _confirm(f"{body['action'].capitalize()} {body['name']}?", yes=yes, as_json=as_json):

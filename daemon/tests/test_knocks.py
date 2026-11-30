@@ -2996,7 +2996,15 @@ async def test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust(
         "fields": {"entries": [{"identity": bob.identity, "label": "bob"}]},
     }
     preview = owner.engine.rules.preview(body)
-    assert preview["moves"] == [{"group_id": gid, "identity": bob.identity, "rule": "door"}]
+    assert preview["moves"] == [
+        {
+            "group_id": gid,
+            "identity": bob.identity,
+            "rule": "door",
+            "ends_before": before["approved_at"] + 600,
+            "lifetime_after_secs": 7200,
+        }
+    ]
     await owner.engine.rules.commit({**body, "hash": preview["hash"]})
 
     after = owner.engine.store.auto_connections(gid)[bob.identity]
