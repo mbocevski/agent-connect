@@ -12,6 +12,13 @@ set -euo pipefail
 if [ -z "${TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
     TMPDIR=$(mktemp -d /dev/shm/agentconnect-tests.XXXXXX)
     export TMPDIR
-    trap 'rm -rf "$TMPDIR"' EXIT
+    # What the run left there (pytest keeps every tmp_path until it ends, so
+    # about its peak) and how full /dev/shm is, then remove it.
+    done_with_tmp() {
+        echo "ram-tmp: $(du -sh "$TMPDIR" 2>/dev/null | cut -f1) in $TMPDIR;" \
+            "/dev/shm $(df -h /dev/shm | awk 'NR == 2 { print $3 " used of " $2 }')" >&2
+        rm -rf "$TMPDIR"
+    }
+    trap done_with_tmp EXIT
 fi
 "$@"
