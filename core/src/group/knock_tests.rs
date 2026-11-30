@@ -1034,3 +1034,22 @@ fn a_knock_welcome_with_a_floor_or_roles_add_knocker_never_builds_is_refused() {
         .join_from_knock_welcome(&k, &s.expect(), out.welcome.as_ref().unwrap())
         .unwrap();
 }
+
+/// SPEC §9.1, "Rejoining": a knock always makes a new group, so a knock's
+/// Welcome for a group id the knocker already knows (another group given
+/// that id) is refused, and nothing is created.
+#[test]
+fn a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused() {
+    let s = setup("knock-known");
+    let (k, v) = s.knock();
+    let (g, out) = s.approve(&v);
+    let w = out.welcome.unwrap();
+    let known = vec![g.group_id().to_vec()];
+    assert_eq!(
+        s.knocker
+            .join_knock_journaled_checked(&k, &s.expect(), &w, "key", b"", &known)
+            .unwrap_err(),
+        Error::GroupIdInUse
+    );
+    assert!(s.knocker.load_group(g.group_id()).unwrap().is_none());
+}

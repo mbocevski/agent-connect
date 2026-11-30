@@ -165,7 +165,8 @@ class Client:
         wrapped_welcome: bytes,
         key: str | None = None,
         context: bytes | None = None,
-        replaceable: list[bytes] | None = None,
+        known: list[bytes] | None = None,
+        rejoin: tuple[bytes, str] | None = None,
     ) -> bytes: ...
     def process(
         self, group_id: bytes, message: bytes, key: str | None = None, context: bytes | None = None
@@ -173,6 +174,9 @@ class Client:
     def journal_pending(self) -> list[dict[str, Any]]: ...
     def journal_consume(self, key: str, group_id: bytes | None = None) -> bool: ...
     def journal_purge(self, before: int) -> int: ...
+    def _create_group_with_id_for_testing(
+        self, name: str, purpose: str, group_id: bytes
+    ) -> bytes: ...
     def _arm_failpoint_for_testing(
         self, name: str, action: str = "error", times: int = 1
     ) -> None: ...
@@ -238,6 +242,7 @@ class Client:
         wrapped_welcome: bytes,
         key: str | None = None,
         context: bytes | None = None,
+        known: list[bytes] | None = None,
     ) -> bytes: ...
     def generate_door(self, expires_at: int) -> Door: ...
     def _add_knock_unchecked_for_testing(

@@ -512,8 +512,12 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "_accept",
         "Send the join request for an invite URL. The inviter's human must approve it. "
         "An invite for another relay is refused with `400 wrong_relay`, as by "
-        "`/v0/invites/inspect`.",
-        request={"url": "str", "display_name?": Opt("str")},
+        "`/v0/invites/inspect`. `rejoin` (a group id) rejoins a group this instance was "
+        "removed from, left, or is out of sync with "
+        "([groups.md](groups.md#removing)): `409 not_rejoinable` for any other, "
+        "`409 rejoin_unverifiable` when the daemon has no record of its creator. "
+        "Without it, a Welcome for a group id the daemon knows is refused.",
+        request={"url": "str", "display_name?": Opt("str"), "rejoin?": Opt("str")},
         response={"invite_id": "str", "status": "str", "meta": "object"},
     ),
     RouteSpec(
@@ -1371,6 +1375,18 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "The invite or request has expired (a knock lapses an hour after it was sent).",
     ),
     (409, "invite_not_open", "The invite was used up, revoked or never open."),
+    (
+        409,
+        "not_rejoinable",
+        "Accept with `rejoin`: the group isn't one this instance was removed from, left, "
+        "or is out of sync with.",
+    ),
+    (
+        409,
+        "rejoin_unverifiable",
+        "Accept with `rejoin`: the daemon has no record of the group's creator to check "
+        "the rejoin against (a group it lost before it kept one).",
+    ),
     (409, "not_moderated", "Floor grant: the group's floor isn't `moderated`."),
     (
         409,
@@ -1704,7 +1720,10 @@ class ApiServer:
         name = b.get("display_name")
         if name is not None and not isinstance(name, str):
             raise ApiError(400, "bad_request", "display_name must be a string")
-        return await self.agent.accept_invite(_str(b, "url"), name)
+        rejoin = b.get("rejoin")
+        if rejoin is not None and not isinstance(rejoin, str):
+            raise ApiError(400, "bad_request", "rejoin must be a group id")
+        return await self.agent.accept_invite(_str(b, "url"), name, rejoin)
 
     async def _send(self, p: dict[str, str], b: dict[str, Any]) -> Any:
         body = b.get("body")

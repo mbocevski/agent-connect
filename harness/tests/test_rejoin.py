@@ -7,10 +7,15 @@ old Welcome can't bring it back."""
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from typing import Any
 
+import pytest
+
+import agentconnect_core as ac
 from agentconnect.backoff import Backoff
+from agentconnect.relay import b64, unb64
 from agentconnect.runtime.engine import Postponed
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 
@@ -46,9 +51,9 @@ async def _pair(cluster: Cluster) -> tuple[Node, Node, str]:
 
 
 async def _invite_back(cluster: Cluster, a: Node, b: Node, gid: str) -> None:
-    """Alice invites bob's same instance again; it joins."""
+    """Alice invites bob's same instance again; it rejoins the group."""
     url = (await a.daemon.create_invite(gid))["url"]
-    await b.daemon.accept_invite(url)
+    await b.daemon.accept_invite(url, rejoin=gid)
     await b.wait(_active(b, gid))
     await cluster.settle(gid, a.epoch(gid))
 
@@ -167,7 +172,7 @@ async def test_an_old_welcome_replayed_after_removal_brings_nobody_back(
     # A new invite, its Welcome held back: the old one arrives first.
     hold = True
     url = (await a.daemon.create_invite(gid))["url"]
-    await b.daemon.accept_invite(url)
+    await b.daemon.accept_invite(url, rejoin=gid)
     await asyncio.wait_for(_until(lambda: len(welcomes) == 2), WAIT)
     await b.proxy.inject(old)
     await b.idle()
@@ -182,3 +187,125 @@ async def test_an_old_welcome_replayed_after_removal_brings_nobody_back(
 async def _until(predicate: Callable[[], bool]) -> None:
     while not predicate():  # noqa: ASYNC110 - a proxy's record has no pulse
         await asyncio.sleep(0.001)
+
+
+def _failed(n: Node) -> list[str]:
+    return [
+        str(e["data"].get("reason"))
+        for e in n.daemon.store.events(limit=1000)
+        if e["type"] == "join_failed"
+    ]
+
+
+async def test_an_invite_to_a_group_bob_was_in_is_refused_unless_he_rejoins_it(
+    cluster: Cluster,
+) -> None:
+    """A plain invite whose Welcome is for a group bob already has a record
+    of (here the real group: he didn't ask to rejoin it) creates nothing:
+    it fails, and his record of the group is as it was. Rejoining works."""
+    a, b, gid = await _pair(cluster)
+    a.daemon.remove_member(gid, b.me)
+    await b.wait(lambda: _status(b, gid) == "removed")
+    events = len(b.daemon.store.events(limit=1000))
+    url = (await a.daemon.create_invite(gid))["url"]
+    await b.daemon.accept_invite(url)
+    await asyncio.wait_for(_until(lambda: bool(_failed(b))), WAIT)
+    assert _failed(b) == ["a Welcome for a group id already in use"]
+    assert _status(b, gid) == "removed"
+    assert _members(b, gid) == {}
+    new = [e["type"] for e in b.daemon.store.events(limit=1000)[events:] if e["group_id"] == gid]
+    assert "joined" not in new
+    # Alice's Add went through on her side: bob's leaf is in her tree but
+    # he never took it up. As for any unresponsive instance (SPEC §8), she
+    # removes it, and bob rejoins.
+    await a.wait(lambda: b.me in _members(a, gid))
+    a.daemon.remove_member(gid, b.me)
+    await a.wait(lambda: b.me not in _members(a, gid))
+    await _invite_back(cluster, a, b, gid)
+    await _talk(a, b, gid, "after")
+
+
+def _mallory(cluster: Cluster, gid: str) -> ac.Client:
+    """Mallory, who knows G's id: her own group with that id, made where a
+    relay that hosts it (as a malicious one would) could deliver her
+    Welcome to bob."""
+    identity = ac.Identity._generate_for_testing(cluster.rng.getrandbits(63))
+    now = int(cluster.clock.now().timestamp())
+    instance = identity._create_instance_for_testing(cluster.rng.getrandbits(63), now)
+    m = ac.Client._for_testing(None, instance.to_secret_bytes(), cluster.rng.getrandbits(63))
+    m._set_time_for_testing(now)
+    m._create_group_with_id_for_testing("Ops", "Deploys", unb64(gid))
+    return m
+
+
+async def _hijack(cluster: Cluster, b: Node, gid: str, rejoin: dict[str, str] | None) -> None:
+    """Bob has a pending join for Mallory's invite (with ``rejoin``, as if
+    he asked to rejoin G with it); her Welcome for her group with G's id
+    reaches his runtime."""
+    m = _mallory(cluster, gid)
+    invite = m.create_invite(cluster.relay.host)
+    link = ac.parse_invite_url(invite.url)
+    request = b.daemon.client.create_join_request(link, "bob")
+    meta = {
+        "invite_id": invite.invite_id_b64,
+        "group_name": "Ops",
+        "inviter_name": "mallory",
+        "purpose": "Deploys",
+        "expires_at": invite.expires_at,
+        "max_uses": 1,
+        "uses_left": 1,
+        "member_count": 1,
+        "status": "open",
+        "protocol": 0,
+    }
+    b.daemon.keystore.put(f"join/{invite.invite_id_b64}", invite.url.encode())
+    b.daemon.store.add_join(invite.invite_id_b64, meta, "bob", b.daemon.now())
+    if rejoin is not None:
+        b.daemon.store.kv_set(f"join_rejoin/{invite.invite_id_b64}", json.dumps(rejoin))
+    verified = m.verify_join_request(request, invite, b.daemon.mailbox)
+    out = m.add_member(unb64(gid), verified, invite)
+    m.confirm_pending_commit(unb64(gid), str(out["msg_id"]))
+    env = {
+        "v": 0,
+        "kind": "welcome_wrapped",
+        "msg_id": f"hijack-{invite.invite_id_b64}",
+        "sender": m.mailbox_id,
+        "ct": b64(out["welcome"]),
+    }
+    assert await b.daemon._on_welcome(env) is None
+
+
+@pytest.mark.parametrize("state", ["removed", "out_of_sync"])
+async def test_another_group_reusing_the_id_takes_nothing_over(
+    cluster: Cluster, state: str
+) -> None:
+    """Mallory makes her own group with G's id and invites bob. As a plain
+    invite it is a group id bob knows; as a rejoin of G it has another
+    creator. Either way it is refused: bob's G row, members and history are
+    as they were, and nothing of Mallory's is joined."""
+    a, b, gid = await _pair(cluster)
+    if state == "removed":
+        a.daemon.remove_member(gid, b.me)
+        await b.wait(lambda: _status(b, gid) == "removed")
+    else:
+        await b.daemon.mark_out_of_sync(gid, "commit_dropped")
+    row, members = _row_fields(b, gid), _members(b, gid)
+    history = list(_types(b, gid))
+    epoch = b.epoch(gid) if state == "out_of_sync" else None
+    await _hijack(cluster, b, gid, None)
+    await _hijack(cluster, b, gid, {"group_id": gid, "created_by": a.me})
+    assert _failed(b) == [
+        "a Welcome for a group id already in use",
+        "rejoin mismatch: created_by",
+    ]
+    assert _row_fields(b, gid) == row
+    assert _members(b, gid) == members
+    assert _types(b, gid) == history
+    if epoch is not None:
+        assert b.epoch(gid) == epoch  # still the state it held
+
+
+def _row_fields(n: Node, gid: str) -> tuple[Any, ...]:
+    g = n.daemon.store.group(gid)
+    assert g is not None
+    return (g.name, g.purpose, g.status, g.out_of_sync, g.epoch, g.policy)

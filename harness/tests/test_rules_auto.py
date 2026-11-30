@@ -486,7 +486,7 @@ async def test_a_member_re_added_by_the_human_is_heard_again(
     await a.wait(_gone(a, b, gid))
     await b.wait(lambda: _status(b, gid) == "removed")
     url = (await a.daemon.create_invite(gid))["url"]
-    await b.daemon.accept_invite(url)
+    await b.daemon.accept_invite(url, rejoin=gid)
     await a.wait(lambda: len(a.daemon.join_approvals()) == 1)
     a.daemon.approve(a.daemon.join_approvals()[0]["request_id"])
     await b.wait(lambda: _status(b, gid) == "active")

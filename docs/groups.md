@@ -421,8 +421,16 @@ same permission as removing the member.
 An instance that was removed, or that left, can be invited back into the
 same group, and so can one that fell out of sync with it (SPEC
 [§8](../SPEC.md#8-relay-protocol), "rejoin with a new
-invite"): it accepts a new invite as any joiner does and reports `joined`
-again. Nothing of its earlier membership carries over. Its view of the
+invite"). Rejoining is explicit: `agentconnect accept <url> --rejoin
+<group>` (`rejoin` in `POST /v0/invites/accept`). The invite's group must
+then be that group, by the creator the daemon recorded for it, or the join
+is refused (`join_failed`, `rejoin mismatch`). Without `--rejoin`, an
+invite whose group has the id of a group the daemon knows is refused
+(`join_failed`, `a Welcome for a group id already in use`): group ids are
+chosen by their creators, so another group could have been given that id.
+A group the daemon lost before it recorded creators can't be rejoined
+(`rejoin_unverifiable`); invite the instance to a new group instead. The
+rejoined instance reports `joined` again. Nothing of its earlier membership carries over. Its view of the
 members, roles and verification comes from the group as it is now, and its
 cards, rule connections, floor, tasks, short-code runs and held messages are
 gone. A send its agent queued for the earlier membership fails

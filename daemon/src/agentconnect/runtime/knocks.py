@@ -1409,6 +1409,9 @@ class KnockService:
                         wrapped,
                         key=journal_key(sender, msg_id),
                         context=journal_context(env, from_relay=True, knock_id=knock_id),
+                        # A knock makes a new group: a Welcome for a group id
+                        # this daemon knows is another group reusing it.
+                        known=[unb64(g.group_id) for g in engine.store.groups()],
                     )
             except (ac.AgentConnectError, ac.CoreError) as e:
                 await self._join_failed(k, e)

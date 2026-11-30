@@ -1600,14 +1600,21 @@ Notes on the table:
   still holds. After merging a commit that removed it, those include the
   keys of the epoch before that commit.
 - **Rejoining.** An instance may join again a group it was removed from or
-  left, and one it is out of sync with (§8), from a new invite. A Welcome
-  for a group whose state an instance still holds MUST be refused unless
-  the instance is out of sync with that group, or was removed from it or
-  left it (its state is then left over from before it was deleted); then
-  the held state is replaced, all of it, and nothing of the earlier
-  membership (members, roles, verification, queued sends) is kept. A
-  Welcome never replaces the state of a group the instance is a member of
-  and in sync with.
+  left, and one it is out of sync with (§8), from a new invite, when it
+  joins to rejoin that group: it names the group before the join, and the
+  creator it recorded for it. Group ids are chosen by their creators, so
+  another group can be given a known group's id:
+  - A Welcome for a group id the instance has a record of (a group it is
+    in, was removed from, left, or is out of sync with) MUST be refused,
+    unless the join names that group to rejoin. So MUST a knock's Welcome
+    for such an id: a knock makes a new group.
+  - A rejoin's Welcome MUST be for the group it named, and its
+    `ac_group_meta.created_by` (fixed for a group's life) MUST be the
+    creator recorded for that group. Otherwise it is refused.
+  - A refused Welcome creates and replaces nothing. A rejoin that passes
+    replaces whatever state the instance held for the group, all of it,
+    and keeps nothing of the earlier membership (members, roles,
+    verification, queued sends).
 - **One leaf per instance.** Within an identity, an `instance_id`
   (§3.3) names one leaf. Receivers MUST reject a commit after which two
   leaves have the same identity and `instance_id`, and a committer MUST

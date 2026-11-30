@@ -146,6 +146,18 @@ pub enum Error {
     /// `relay_misbehaviour`. The KeyPackage is spent.
     #[error("knock Welcome mismatch: {0}")]
     KnockWelcome(&'static str),
+    /// A Welcome for a group id the caller already knows (a group it is in,
+    /// was removed from, left, or fell out of sync with) when it isn't
+    /// rejoining that group: another group may be reusing the id, so the
+    /// Welcome is refused and nothing is created or replaced (SPEC §9.1,
+    /// "Rejoining"). The KeyPackage is spent.
+    #[error("a Welcome for a group id already in use")]
+    GroupIdInUse,
+    /// A rejoin whose Welcome is not the group it named: another group id,
+    /// or the same id with another creator (SPEC §9.1, "Rejoining").
+    /// Nothing is replaced. The KeyPackage is spent.
+    #[error("rejoin mismatch: {0}")]
+    RejoinMismatch(&'static str),
     /// A knock or JoinRequest whose id or `KeyPackageRef` the owner's
     /// replay ledger remembers (SPEC §6.2, §6.6.3 step 6): drop it
     /// silently.
@@ -343,7 +355,9 @@ impl Error {
                 K::Authentication
             }
             Self::InviteExpired => K::Expired,
-            Self::KnockWelcome(_) => K::WelcomeMismatch,
+            Self::KnockWelcome(_) | Self::RejoinMismatch(_) | Self::GroupIdInUse => {
+                K::WelcomeMismatch
+            }
             Self::Replayed => K::Replay,
             Self::LedgerFull => K::Busy,
             Self::Unauthorized(_) => K::Unauthorized,
@@ -435,6 +449,8 @@ mod tests {
             (Error::LedgerFull, K::Busy),
             (Error::InvalidKnock("lapsed"), K::Expired),
             (Error::KnockWelcome("name"), K::WelcomeMismatch),
+            (Error::GroupIdInUse, K::WelcomeMismatch),
+            (Error::RejoinMismatch("created_by"), K::WelcomeMismatch),
             (Error::InvalidKnock("seal does not open"), K::Authentication),
             (Error::InvalidKnock("door key does not seal"), K::BadDoorKey),
             (Error::InvalidKnock("door key pair mismatch"), K::BadDoorKey),

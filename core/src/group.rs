@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use openmls::group::{MlsGroup, ProcessedWelcome, QueuedProposal, StagedCommit};
+use openmls::group::{JoinBuilder, MlsGroup, ProcessedWelcome, QueuedProposal, StagedCommit};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
     BasicCredential, ContentType, CredentialWithKey, GroupId, KeyPackage, LeafNodeIndex,
@@ -467,11 +467,46 @@ impl<S: Store> Client<S> {
             created_by: self.instance.identity().to_owned(),
         };
         meta.validate()?;
-        let extensions = group_context_extensions(&meta.to_json()?, &policy.to_json()?)?;
         let group_id: [u8; 16] = self.rng().array()?;
+        self.create_group_inner(&meta, policy, &group_id)
+    }
+
+    /// **Tests only**: [`Client::create_group`] with a group id the caller
+    /// chooses: another group given an existing group's id, as a peer who
+    /// knows the id (or a relay) could make (SPEC §9.1, "Rejoining").
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::create_group`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn create_group_with_id_for_testing(
+        &self,
+        name: &str,
+        purpose: &str,
+        group_id: &[u8],
+    ) -> Result<Group> {
+        let policy = GroupPolicy::default_for(self.instance.identity());
+        let meta = GroupMeta {
+            v: 0,
+            name: name.to_owned(),
+            purpose: purpose.to_owned(),
+            created_at: self.now(),
+            created_by: self.instance.identity().to_owned(),
+        };
+        meta.validate()?;
+        self.create_group_inner(&meta, &policy, group_id)
+    }
+
+    fn create_group_inner(
+        &self,
+        meta: &GroupMeta,
+        policy: &GroupPolicy,
+        group_id: &[u8],
+    ) -> Result<Group> {
+        let extensions = group_context_extensions(&meta.to_json()?, &policy.to_json()?)?;
         let tx = Tx::begin(self.store())?;
         let mls = MlsGroup::builder()
-            .with_group_id(GroupId::from_slice(&group_id))
+            .with_group_id(GroupId::from_slice(group_id))
             .ciphersuite(CS)
             .with_wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
@@ -689,7 +724,8 @@ impl<S: Store> Client<S> {
             &Joining::Invite {
                 invite,
                 expected,
-                replaceable: &[],
+                known: &[],
+                rejoin: None,
             },
             wrapped,
             None,
@@ -720,38 +756,45 @@ impl<S: Store> Client<S> {
             &Joining::Invite {
                 invite,
                 expected,
-                replaceable: &[],
+                known: &[],
+                rejoin: None,
             },
             wrapped,
             Some((key, context)),
         )
     }
 
-    /// [`Client::join_journaled`] for a member rejoining a group it may still
-    /// hold (SPEC §8, §9.1): when the Welcome's group is one of
-    /// `replaceable`, the group held for it is deleted in the join's own
-    /// transaction (restored if the join fails). A Welcome for a group held
-    /// but not in `replaceable` is refused, as by
-    /// [`Client::join_journaled`]: a Welcome never replaces a group its
-    /// caller didn't give up on.
+    /// [`Client::join_journaled`], guarded against a Welcome taking over a
+    /// group the caller already has a record of (SPEC §9.1, "Rejoining").
+    /// `known` lists every group id the caller knows: a Welcome for one of
+    /// them is refused ([`Error::GroupIdInUse`]), since another group may
+    /// reuse the id, unless it is `rejoin`. With `rejoin`, the Welcome must
+    /// be for that group and that creator ([`Error::RejoinMismatch`]), and
+    /// any state held for it is deleted and replaced in the join's own
+    /// transaction (restored if the join fails). Nothing is created or
+    /// replaced by a refused Welcome.
     ///
     /// # Errors
     ///
-    /// As [`Client::join_journaled`].
-    pub fn join_journaled_replacing(
+    /// As [`Client::join_journaled`], [`Error::GroupIdInUse`] and
+    /// [`Error::RejoinMismatch`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_journaled_rejoining(
         &self,
         invite: &InviteSecret,
         expected: &InviteMeta,
         wrapped: &[u8],
         key: &str,
         context: &[u8],
-        replaceable: &[Vec<u8>],
+        known: &[Vec<u8>],
+        rejoin: Option<&Rejoin>,
     ) -> Result<Journaled<Group>> {
         self.join_tx(
             &Joining::Invite {
                 invite,
                 expected,
-                replaceable,
+                known,
+                rejoin,
             },
             wrapped,
             Some((key, context)),
@@ -796,6 +839,7 @@ impl<S: Store> Client<S> {
                 secret: knock.secret(),
                 expected,
                 gives_up_at: knock.gives_up_at(),
+                known: &[],
             },
             wrapped,
             None,
@@ -824,6 +868,36 @@ impl<S: Store> Client<S> {
                 secret: knock.secret(),
                 expected,
                 gives_up_at: knock.gives_up_at(),
+                known: &[],
+            },
+            wrapped,
+            Some((key, context)),
+        )
+    }
+
+    /// [`Client::join_knock_journaled`], refusing a Welcome for a group id
+    /// the knocker already knows ([`Error::GroupIdInUse`]): a knock makes a
+    /// new group, so one with a known id is another group reusing it (SPEC
+    /// §9.1, "Rejoining").
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::join_knock_journaled`], and [`Error::GroupIdInUse`].
+    pub fn join_knock_journaled_checked(
+        &self,
+        knock: &Knock,
+        expected: &KnockExpectation,
+        wrapped: &[u8],
+        key: &str,
+        context: &[u8],
+        known: &[Vec<u8>],
+    ) -> Result<Journaled<Group>> {
+        self.join_tx(
+            &Joining::Knock {
+                secret: knock.secret(),
+                expected,
+                gives_up_at: knock.gives_up_at(),
+                known,
             },
             wrapped,
             Some((key, context)),
@@ -884,6 +958,19 @@ impl<S: Store> Client<S> {
         }
     }
 
+    /// A rejoin's last check, then its replacement of the state held for
+    /// the group: the Welcome is the same group, not another one given its
+    /// id, since the creator is fixed for the group's life.
+    fn make_room_for(&self, rejoin: &Rejoin, created_by: &str, gid: &GroupId) -> Result<()> {
+        if created_by != rejoin.created_by {
+            return Err(Error::RejoinMismatch("created_by"));
+        }
+        if let Some(mut old) = MlsGroup::load(self.provider.storage(), gid).map_err(storage)? {
+            delete_mls_group(self, &mut old)?;
+        }
+        Ok(())
+    }
+
     fn join_inner(&self, joining: &Joining<'_>, wrapped: &[u8]) -> Result<Group> {
         let welcome_bytes = match joining {
             Joining::Invite {
@@ -898,6 +985,7 @@ impl<S: Store> Client<S> {
                 secret,
                 expected,
                 gives_up_at,
+                ..
             } => {
                 if self.now() > *gives_up_at {
                     return Err(Error::InvalidKnock("lapsed"));
@@ -933,17 +1021,10 @@ impl<S: Store> Client<S> {
             if !processed.psks().is_empty() {
                 return Err(Error::InvalidGroupContext("PSKs are not used in v0"));
             }
-            if let Joining::Invite { replaceable, .. } = joining {
-                // A rejoin: the group held for this id goes, if the caller
-                // gave up on it. Otherwise OpenMLS refuses the Welcome.
-                let gid = processed.unverified_group_info().group_id().clone();
-                if replaceable.iter().any(|r| r.as_slice() == gid.as_slice())
-                    && let Some(mut old) =
-                        MlsGroup::load(self.provider.storage(), &gid).map_err(storage)?
-                {
-                    delete_mls_group(self, &mut old)?;
-                }
-            }
+            // SPEC §9.1, "Rejoining": decided on the Welcome's group id
+            // before anything is staged, created or replaced.
+            let gid = processed.unverified_group_info().group_id().clone();
+            let rejoin = joining.rejoin_of(&gid)?;
             let group_info_exts = processed.unverified_group_info().extensions();
             check_group_info_extensions(group_info_exts)?;
             let tree = group_info_exts
@@ -957,14 +1038,23 @@ impl<S: Store> Client<S> {
                 tree.parents()
                     .filter_map(|p| p.tls_serialize_detached().ok()),
             )?;
-            let staged = processed
-                .into_staged_welcome(&self.provider, None)
-                .map_err(mls)?;
+            // A rejoin stages over the group held for its id (checked
+            // below, deleted only once everything else passed).
+            let builder = JoinBuilder::new(&self.provider, processed);
+            let builder = if rejoin.is_some() {
+                builder.replace_old_group()
+            } else {
+                builder
+            };
+            let staged = builder.build().map_err(mls)?;
             if staged.group_context().ciphersuite() != CS {
                 return Err(Error::WrongCiphersuite);
             }
             let ctx = check_group_context(staged.group_context().extensions())?;
             joining.check_context(&ctx, staged.group_context().epoch().as_u64())?;
+            if let Some(r) = rejoin {
+                self.make_room_for(r, &ctx.meta.created_by, &gid)?;
+            }
             let mut group = Group {
                 mls: staged.into_group(&self.provider).map_err(mls)?,
             };
@@ -985,16 +1075,28 @@ impl<S: Store> Client<S> {
     }
 }
 
+/// The group a join rejoins (SPEC §8, §9.1): its id, and the creator the
+/// caller recorded for it, which a Welcome for it must carry
+/// (`ac_group_meta.created_by` never changes in a group's life).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejoin {
+    /// The group's id.
+    pub group_id: Vec<u8>,
+    /// Its creator's identity.
+    pub created_by: String,
+}
+
 /// What a Welcome is joined under and checked against.
 enum Joining<'a> {
     /// An invite (SPEC §6.3): the `InviteMeta` shown to the human.
     Invite {
         invite: &'a InviteSecret,
         expected: &'a InviteMeta,
-        /// Groups this client holds that the Welcome may replace (an
-        /// out-of-sync member's rejoin, SPEC §8). Any other group it holds
-        /// already is refused.
-        replaceable: &'a [Vec<u8>],
+        /// Group ids the caller knows (any group it has a record of). A
+        /// Welcome for one of them is refused unless it is the rejoin.
+        known: &'a [Vec<u8>],
+        /// The group this join rejoins, if it does (SPEC §8, §9.1).
+        rejoin: Option<&'a Rejoin>,
     },
     /// An approved knock (SPEC §6.6.5): the listing knocked on, and when
     /// the knocker stops waiting.
@@ -1002,10 +1104,38 @@ enum Joining<'a> {
         secret: KnockSecret,
         expected: &'a KnockExpectation,
         gives_up_at: u64,
+        /// Group ids the knocker knows: a knock makes a new group, so a
+        /// Welcome for one of them is refused.
+        known: &'a [Vec<u8>],
     },
 }
 
 impl Joining<'_> {
+    /// The group this join rejoins, given the Welcome's group id (SPEC
+    /// §9.1, "Rejoining"): an invite's Welcome must be the group it
+    /// names, and one for a group id the caller knows is refused unless it
+    /// is that rejoin. A knock creates a new group: no rejoin.
+    fn rejoin_of(&self, gid: &GroupId) -> Result<Option<&Rejoin>> {
+        match self {
+            Joining::Invite { known, rejoin, .. } => {
+                if let Some(r) = rejoin {
+                    if r.group_id.as_slice() != gid.as_slice() {
+                        return Err(Error::RejoinMismatch("group_id"));
+                    }
+                } else if known.iter().any(|k| k.as_slice() == gid.as_slice()) {
+                    return Err(Error::GroupIdInUse);
+                }
+                Ok(*rejoin)
+            }
+            Joining::Knock { known, .. } => {
+                if known.iter().any(|k| k.as_slice() == gid.as_slice()) {
+                    return Err(Error::GroupIdInUse);
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// The journal hash of a Welcome joined this way. A knock join binds the
     /// knock and the listing it expects, under its own label, so an entry
     /// replays only for the same knock and listing, and never for an invite

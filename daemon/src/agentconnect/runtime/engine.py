@@ -502,6 +502,10 @@ ID16_CHARS = 22  # 16 bytes, base64url without padding: a door_id, a join's msg_
 GROUP_FIELDS = ("group_id", "epoch", "to", "routing")  # never on a knock (SPEC 7.1)
 # The last signed relay request's ts (RelayRest), kept across restarts.
 REST_TS_KEY = "relay/rest_ts"
+# A group's creator, kept for a rejoin's check (SPEC §9.1, "Rejoining").
+CREATOR_KEY = "group_creator"
+# The group a pending join rejoins: {"group_id", "created_by"}.
+REJOIN_KEY = "join_rejoin"
 # An internal frame: finish every pending journal entry (ADR-004).
 REPLAY_JOURNAL = "_replay_journal"
 SUMMARY_REPORTS_LEAVES = "left_reported"
@@ -1646,9 +1650,15 @@ class Engine:
     # -- group state ----------------------------------------------------------
 
     def _refresh(self, group_id: str) -> None:
-        """Re-read members, roles, policy and epoch from the core."""
+        """Re-read members, roles, policy and epoch from the core, and keep
+        the group's creator (a rejoin is checked against it once the core's
+        state is gone, :meth:`accept_invite`)."""
         self.groups.refresh(group_id)
         self.floor.ensure(group_id)
+        if self.store.kv_get(f"{CREATOR_KEY}/{group_id}") is None:
+            with contextlib.suppress(ac.AgentConnectError, ac.CoreError, KeyError, ValueError):
+                meta = json.loads(self.client.meta(unb64(group_id)))
+                self.store.kv_set(f"{CREATOR_KEY}/{group_id}", str(meta["created_by"]))
 
     def _core_epoch(self, gid: bytes) -> int:
         try:
@@ -3651,7 +3661,8 @@ class Engine:
                     # A rejoin (SPEC §8, §9.1) may replace only a group this
                     # instance is no longer in, or fell out of sync with;
                     # never one it is a working member of.
-                    replaceable=self._replaceable_groups(),
+                    known=[unb64(g.group_id) for g in self.store.groups()],
+                    rejoin=self._rejoin_target(invite_id),
                 )
             except (ac.AgentConnectError, ac.CoreError) as e:
                 reason = _core_error(e)
@@ -3672,15 +3683,22 @@ class Engine:
             LOG.info("welcome_unmatched")
         return joined
 
-    def _replaceable_groups(self) -> list[bytes]:
-        """Groups a Welcome may replace (:meth:`GroupService.rejoined`): those
-        this instance was removed from or left, whose MLS state should be
-        gone already, and those it fell out of sync with."""
-        return [
-            unb64(g.group_id)
-            for g in self.store.groups()
-            if g.status in ("removed", "left") or (g.status == "active" and g.out_of_sync)
-        ]
+    def _rejoin_target(self, invite_id: str) -> tuple[bytes, str] | None:
+        """The group a pending join rejoins, and its creator
+        (:meth:`accept_invite` with ``rejoin``)."""
+        raw = self.store.kv_get(f"{REJOIN_KEY}/{invite_id}")
+        if raw is None or raw == "":
+            return None
+        target = json.loads(raw)
+        return unb64(str(target["group_id"])), str(target["created_by"])
+
+    @staticmethod
+    def _rejoinable(group: GroupRow) -> bool:
+        """A group this instance may rejoin (SPEC §8, §9.1): one it was
+        removed from or left, or one it fell out of sync with."""
+        return group.status in ("removed", "left") or (
+            group.status == "active" and group.out_of_sync
+        )
 
     async def _finish_welcome(self, env: dict[str, Any], invite_id: str, gid: bytes) -> str:
         """Record a journalled join once, consume the entry, ack (ADR-004)."""
@@ -3689,6 +3707,8 @@ class Engine:
 
         async def body() -> str:
             meta = json.loads(self.client.meta(gid))
+            # The core joined only a group this join named as its rejoin, or
+            # one this daemon had no record of (SPEC §9.1, "Rejoining").
             if self.store.group(group_id) is not None:
                 await self.groups.rejoined(group_id, meta)
             else:
@@ -3712,6 +3732,8 @@ class Engine:
             name = self.store.join_name(invite_id) or self.config.display_name
             self.store.set_display_name(group_id, self.me, name)
             self.store.finish_join(invite_id, "joined", group_id)
+            self.store.kv_delete(f"{REJOIN_KEY}/{invite_id}")
+            self.store.kv_set(f"{CREATOR_KEY}/{group_id}", str(meta["created_by"]))
             self.store.record_inbox(sender, msg_id, group_id, "done", self.now())
             # SPEC §6.3: the invite secret goes once the join succeeded.
             self._defer(lambda: self._forget_secret(f"join/{invite_id}"))
@@ -5295,8 +5317,32 @@ class Engine:
         warning = INVITE_WARNING if meta.get("status") in ("exhausted", "revoked") else None
         return {"meta": meta, "warning": warning, "untrusted": True}
 
-    async def accept_invite(self, url: str, display_name: str | None = None) -> dict[str, Any]:
-        """Send the JoinRequest; the Welcome is processed when it arrives."""
+    async def accept_invite(
+        self, url: str, display_name: str | None = None, rejoin: str | None = None
+    ) -> dict[str, Any]:
+        """Send the JoinRequest; the Welcome is processed when it arrives.
+
+        With ``rejoin`` (a group id), this join rejoins that group: one this
+        instance was removed from, left, or fell out of sync with (SPEC §8,
+        §9.1). Its Welcome must then be that group, by the creator recorded
+        for it, and replaces what is held for it. Without ``rejoin``, a
+        Welcome for any group id this daemon knows is refused: another group
+        may be reusing the id."""
+        target: dict[str, str] | None = None
+        if rejoin is not None:
+            group = self.store.group(rejoin)
+            if group is None or not self._rejoinable(group):
+                raise DaemonError(
+                    "not_rejoinable",
+                    "only a group this instance was removed from, left, or is out of sync with",
+                )
+            creator = self.store.kv_get(f"{CREATOR_KEY}/{rejoin}")
+            if creator is None or creator == "":
+                raise DaemonError(
+                    "rejoin_unverifiable",
+                    "this daemon has no record of the group's creator to check the rejoin against",
+                )
+            target = {"group_id": rejoin, "created_by": creator}
         link = self._link(url)
         info = await self.inspect_invite(url)
         meta = info["meta"]
@@ -5310,6 +5356,8 @@ class Engine:
         invite_id = link.invite_id_b64
         self.keystore.put(f"join/{invite_id}", url.encode())
         self.store.add_join(invite_id, meta, name, self.now())
+        if target is not None:
+            self.store.kv_set(f"{REJOIN_KEY}/{invite_id}", json.dumps(target, sort_keys=True))
         msg_id = new_msg_id()
         env = {
             "v": 0,
