@@ -6,7 +6,7 @@ repos:
   - repo: builtin
     hooks:
       # Vendored vectors stay byte-for-byte as published (testdata/MANIFEST.json),
-      # and so do the files of the fixture data directory (key files included).
+      # and so do the fixture data directory's databases.
       - id: trailing-whitespace
         exclude: ^testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)
       - id: end-of-file-fixer

@@ -1,9 +1,10 @@
 {
-  "description": "What testdata/data-dir/ holds, a data directory the Python runtime made: the group it created (daemon.sqlite3's groups table, and its MLS state in mls.sqlite3 at epoch 0), the identity, and the schema version. Its keys are in data-dir/keys/, as the Python file keystore keeps them. Written by scripts/gen_data_dir_fixture.py.",
+  "description": "What testdata/data-dir/ holds, a data directory the Python runtime made: the group it created (daemon.sqlite3's groups table, and its MLS state in mls.sqlite3), the identity (test-only, from a fixed seed), and the schema version the Python store stamped on a file that had none. Its database key is SHA-256 of the label 'agentconnect/test/data-dir-db-key'; no key is committed. Written by scripts/gen_data_dir_fixture.py.",
   "epoch": 0,
   "group_id": "fIdXQ_h9VnIUKzSKeIp6xw",
   "identity": "ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY",
   "name": "Fixture",
   "purpose": "made by the Python runtime",
-  "schema_version": 1
+  "schema_version": 1,
+  "stamped_from": 0
 }

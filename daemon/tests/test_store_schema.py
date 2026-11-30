@@ -53,12 +53,29 @@ def test_a_store_records_its_schema_version(tmp_path: Path, rng: random.Random) 
     assert _user_version(path, db_key) == SCHEMA_VERSION
 
 
+def test_a_file_from_before_the_version_is_migrated_and_stamped(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """Every existing data directory has ``user_version`` 0: this store
+    opens it as before, then stamps it, and the Rust runtime accepts it
+    (``testdata/data-dir/`` is made this way)."""
+    db_key = rng.randbytes(ac.DB_KEY_LEN)
+    path = tmp_path / "daemon.sqlite3"
+    Store(path, db_key).close()
+    db = ac.Database(str(path), db_key)
+    db.execute_script("PRAGMA user_version = 0;")
+    db.close()
+    assert _user_version(path, db_key) == 0
+    Store(path, db_key).close()
+    assert _user_version(path, db_key) == SCHEMA_VERSION
+
+
 def test_the_data_dir_fixture_is_at_this_version_and_holds_its_rows(tmp_path: Path) -> None:
     """The directory the Rust runtime opens is one this code opens as it
     is: no migration ran on it since it was made."""
     data = tmp_path / "data"
     shutil.copytree(FIXTURE, data)
-    db_key = (data / "keys" / "db_key").read_bytes()
+    db_key = gen.fixture_db_key()
     want = json.loads((ROOT / "testdata" / "data-dir.json").read_text(encoding="utf-8"))
     assert (
         _user_version(data / "daemon.sqlite3", db_key) == SCHEMA_VERSION == want["schema_version"]
@@ -70,9 +87,18 @@ def test_the_data_dir_fixture_is_at_this_version_and_holds_its_rows(tmp_path: Pa
         store.close()
     assert group is not None
     assert (group.name, group.purpose, group.status) == (want["name"], want["purpose"], "active")
-    assert sorted(p.name for p in (FIXTURE / "keys").iterdir()) == [
-        "db_key",
-        "identity",
-        "instance",
+    assert sorted(p.name for p in FIXTURE.iterdir()) == ["daemon.sqlite3", "mls.sqlite3"], (
+        "no key files"
+    )
+
+
+def test_the_data_dir_fixture_is_what_the_generator_makes(tmp_path: Path) -> None:
+    """Regenerated, the directory holds the same rows (its bytes differ:
+    SQLCipher salts every file)."""
+    made = gen.make(tmp_path / "data-dir")
+    committed = (ROOT / "testdata" / "data-dir.json").read_text(encoding="utf-8")
+    assert gen.render_expected(made) == committed, "stale: run scripts/gen_data_dir_fixture.py"
+    assert sorted(p.name for p in (tmp_path / "data-dir").iterdir()) == [
+        "daemon.sqlite3",
+        "mls.sqlite3",
     ]
-    assert {"mls.sqlite3", "daemon.sqlite3"} <= {p.name for p in FIXTURE.iterdir()}

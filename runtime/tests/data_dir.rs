@@ -10,13 +10,16 @@ use std::time::Duration;
 use agentconnect_core::clock::FakeClock;
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::provider::open_keyed;
-use agentconnect_core::{Client, DbKey, Instance, Rng};
+use agentconnect_core::{Client, DbKey, Identity, Rng};
 use agentconnect_runtime::data_dir::{DAEMON_DB, DAEMON_SCHEMA_VERSION, DB_KEY, DataDir, MLS_DB};
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlValue, Storage, StorageError};
 use rusqlite::OpenFlags;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-const KEYS: [&str; 3] = ["db_key", "identity", "instance"];
+/// The fixture's database key: SHA-256 of this label, as
+/// `scripts/gen_data_dir_fixture.py` derives it. No key is committed.
+const DB_KEY_LABEL: &[u8] = b"agentconnect/test/data-dir-db-key";
 
 fn testdata(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,18 +32,15 @@ fn expected() -> Value {
     serde_json::from_str(&raw).unwrap()
 }
 
-/// A copy of the fixture (opening a directory writes to it), and its keys
-/// as the Python file keystore keeps them (`keys/<name>`).
+/// A copy of the fixture (opening a directory writes to it), and a
+/// keystore with its database key.
 fn fixture() -> (tempfile::TempDir, MemoryKeyStore) {
     let dir = tempfile::tempdir().unwrap();
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
     }
     let keys = MemoryKeyStore::new();
-    for name in KEYS {
-        let secret = std::fs::read(testdata("data-dir/keys").join(name)).unwrap();
-        keys.put(name, &secret).unwrap();
-    }
+    keys.put(DB_KEY, &Sha256::digest(DB_KEY_LABEL)).unwrap();
     (dir, keys)
 }
 
@@ -85,9 +85,14 @@ fn it_reads_both_databases_and_writes_in_a_transaction() {
     );
 
     // The MLS state of that group, through the core as the runtime uses it.
-    let instance = Instance::from_secret_bytes(&keys.get("instance").unwrap().unwrap()).unwrap();
-    assert_eq!(instance.identity(), want["identity"].as_str().unwrap());
+    // Loading a group reads the store; any instance does (the fixture's own
+    // keys aren't committed).
     let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let rng = Rng::for_test("data-dir-instance");
+    let instance = Identity::generate(&rng)
+        .unwrap()
+        .create_instance(&rng, clock.as_ref())
+        .unwrap();
     let client = Client::new(data.mls, Rng::for_test("data-dir"), instance, clock).unwrap();
     let gid = b64_decode(want["group_id"].as_str().unwrap(), "group id").unwrap();
     let mls = client
@@ -150,8 +155,13 @@ fn it_refuses_an_mls_store_with_a_migration_it_doesnt_have() {
     )
     .unwrap();
     drop(conn);
+    // The core's OpenMLS migration runner refuses a file with a migration
+    // it doesn't have, and nothing else in the open fails.
     let err = DataDir::open(dir.path(), &keys).unwrap_err();
-    assert!(matches!(err, StorageError::Backend(_)), "{err}");
+    assert!(
+        matches!(&err, StorageError::Backend(m) if m.contains("from_a_later_build")),
+        "{err}"
+    );
 }
 
 #[test]
