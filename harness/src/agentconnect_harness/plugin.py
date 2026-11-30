@@ -1,7 +1,7 @@
 """pytest fixtures for multi-node tests (registered in the root conftest).
 
 * ``relay``: the real relay binary on a random port (one per session);
-* ``directory``: the real directory binary, listing that relay (one per session);
+* ``directory``: the real directory binary, listing that relay (one per module);
 * ``cluster``: runtimes with recording adapters on a shared FakeClock,
   once per host (``daemon``, ``embedded``); ``@pytest.mark.hosts(...)``
   keeps a scenario to some;
@@ -65,10 +65,14 @@ def relay(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RelayProcess]:
         yield r
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def directory(relay: RelayProcess, session_seed: int) -> Iterator[DirectoryProcess]:
-    """The real directory on the in-memory store, listing the harness relay
-    (one per session, like the relay: scenarios use names of their own)."""
+    """The real directory on the in-memory store, listing the harness relay:
+    one per test module (scenarios use names of their own). Not one per
+    session: the directory allows 120 writes an hour per address, every
+    node publishes from 127.0.0.1, and on one xdist worker the publishes of
+    every module together went past it (`rate_limited`, the listing left
+    `publishing`)."""
     with run_directory(relay.host, session_seed) as d:
         yield d
 

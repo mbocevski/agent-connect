@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -25,21 +24,10 @@ from agentconnect.relay import unb64
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.runtime.trust import KINDS
 from agentconnect_harness.cluster import WAIT, Cluster, Node
-from agentconnect_harness.directory import DirectoryProcess, run_directory
-from agentconnect_harness.relay import RelayProcess
+from agentconnect_harness.directory import DirectoryProcess
 
 from .test_knocks import joined, publish, unique_name
 from .test_rules_auto import PINNED, _connected_by_rule, _failing_removes
-
-
-@pytest.fixture(scope="module")
-def directory(relay: RelayProcess, session_seed: int) -> Iterator[DirectoryProcess]:
-    """A directory of this module's own. The directory allows 120 writes an
-    hour per address, and every harness node publishes from 127.0.0.1:
-    these scenarios publish a listing each, and on the session's directory
-    they would use up the budget the other knock scenarios need."""
-    with run_directory(relay.host, session_seed) as d:
-        yield d
 
 
 def _status(n: Node, gid: str) -> str | None:
