@@ -1,0 +1,189 @@
+"""Rule evaluation (ADR-007 Decision 1), against a reference model.
+
+``evaluate`` reads the rules from the database and nothing else. The property
+test drives sequences of rule changes, requests and ended connections, and
+checks every decision against a model of the rules: the first rule in the fixed
+order whose anchor holds approves, unless a check before it couldn't prove its
+anchor; a disabled rule, or a rule with a live connection to the identity,
+approves nothing; and nothing evaluates outside the mode. Nothing it does marks
+a member verified. Caps come with their own tests.
+"""
+
+from __future__ import annotations
+
+import random
+import tempfile
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from agentconnect.runtime.evaluation import Approval, evaluate, still_approves
+from agentconnect.runtime.trust import KIND_ORDER, KINDS, Anchor, Caps, KindSpec, Request
+from agentconnect.store import GroupRow, Store
+
+ME = "ac:v0:me"
+IDENTITIES = [f"ac:v0:peer{i}" for i in range(4)]
+RULE_NAMES = ["a", "b", "c", "d"]
+CAPS = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+
+
+def _pinned(fields: Mapping[str, Any], request: Request) -> Anchor:
+    return Anchor.HOLDS if request.identity in fields["ids"] else Anchor.NOT_COVERED
+
+
+def _domain(fields: Mapping[str, Any], request: Request) -> Anchor:
+    return Anchor.UNPROVEN if request.identity in fields["ids"] else Anchor.NOT_COVERED
+
+
+def _open(_fields: Mapping[str, Any], _request: Request) -> Anchor:
+    return Anchor.HOLDS
+
+
+def _kind(name: str, match: Any) -> KindSpec:
+    return KindSpec(
+        name, Caps(10, 20, 50, None), dict, lambda _o, _n: True, anchor=name, match=match
+    )
+
+
+FAKES = {"pinned": _pinned, "owner_domain": _domain, "open": _open}
+
+
+@pytest.fixture(autouse=True)
+def kinds() -> Iterator[None]:
+    """Not monkeypatch: hypothesis runs many examples in one test call."""
+    saved = dict(KINDS)
+    KINDS.update({name: _kind(name, match) for name, match in FAKES.items()})
+    yield
+    KINDS.clear()
+    KINDS.update(saved)
+
+
+def _rule(name: str, kind: str, enabled: bool, ids: list[str]) -> dict[str, Any]:
+    return {
+        "name": name,
+        "kind": kind,
+        "enabled": enabled,
+        "created_at": 0,
+        "changed_at": 0,
+        "caps": CAPS,
+        "profile": "standard",
+        "purpose": None,
+        "fields": {"ids": ids},
+    }
+
+
+def _group(group_id: str) -> GroupRow:
+    return GroupRow(group_id, "g", "", {}, "none", "active", False, None, 0, 0, 0, 0)
+
+
+def _expected(
+    rules: dict[str, dict[str, Any]], live: set[tuple[str, str]], identity: str
+) -> str | None:
+    """The reference: the rule that approves ``identity``, or None."""
+    order = sorted(
+        rules.values(),
+        key=lambda r: (KIND_ORDER.index(r["kind"]), r["name"]),
+    )
+    for rule in order:
+        if not rule["enabled"]:
+            continue
+        found = FAKES[rule["kind"]](rule["fields"], Request("knock", identity))
+        if found is Anchor.UNPROVEN:
+            return None
+        if found is Anchor.HOLDS and (rule["name"], identity) not in live:
+            return str(rule["name"])
+    return None
+
+
+STEP = st.one_of(
+    st.tuples(
+        st.just("put"),
+        st.sampled_from(RULE_NAMES),
+        st.sampled_from(sorted(FAKES)),
+        st.booleans(),
+        st.lists(st.sampled_from(IDENTITIES), unique=True, max_size=3),
+    ),
+    st.tuples(st.just("remove"), st.sampled_from(RULE_NAMES)),
+    st.tuples(st.just("request"), st.sampled_from(IDENTITIES), st.booleans()),
+    st.tuples(st.just("end"), st.integers(0, 20)),
+)
+
+
+@settings(max_examples=60, deadline=None)
+@given(steps=st.lists(STEP, max_size=25))
+def test_evaluation_follows_the_rules_in_order_and_never_verifies(
+    steps: list[tuple[Any, ...]],
+) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        key = random.Random(len(steps)).randbytes(32)  # noqa: S311 - a test database key
+        store = Store(Path(tmp) / "d.sqlite3", key)
+        rules: dict[str, dict[str, Any]] = {}
+        live: set[tuple[str, str]] = set()
+        connections: list[tuple[str, str, str]] = []  # group, identity, rule
+        for step in steps:
+            if step[0] == "put":
+                _, name, kind, enabled, ids = step
+                rules[name] = _rule(name, kind, enabled, ids)
+                store.put_trust_rule(rules[name])
+            elif step[0] == "remove":
+                rules.pop(step[1], None)
+                store.delete_trust_rule(step[1])
+            elif step[0] == "end" and connections:
+                gid, identity, rule = connections[step[1] % len(connections)]
+                store.end_auto_connection(gid, identity, 1)
+                live.discard((rule, identity))
+            elif step[0] == "request":
+                _, identity, active = step
+                got = evaluate(store, Request("knock", identity), active=active)
+                want = _expected(rules, live, identity) if active else None
+                assert (None if got is None else got.rule) == want
+                if got is None:
+                    continue
+                assert got == Approval(got.rule, str(rules[got.rule]["kind"]))
+                assert still_approves(store, got.rule, active=True)
+                gid = f"g{len(connections)}"
+                store.add_group(_group(gid))
+                store.set_members(gid, {ME: ("owner", []), identity: ("member", [])})
+                store.add_auto_connection(
+                    {
+                        "group_id": gid,
+                        "identity": identity,
+                        "rule": got.rule,
+                        "anchor": got.anchor,
+                        "via": "knock",
+                        "request_id": gid,
+                        "approved_at": 0,
+                    }
+                )
+                live.add((got.rule, identity))
+                connections.append((gid, identity, got.rule))
+        # A rule's approval never makes anyone verified (SPEC 11.5).
+        for gid, _identity, _rule_name in connections:
+            assert not [m for m in store.members(gid) if m.verified]
+        store.close()
+
+
+def test_a_kind_without_an_anchor_check_approves_nothing(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    KINDS["pinned"] = KindSpec("pinned", Caps(10, 20, 50, None), dict, lambda _o, _n: True)
+    store = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
+    store.put_trust_rule(_rule("a", "pinned", True, IDENTITIES))
+    assert evaluate(store, Request("knock", IDENTITIES[0]), active=True) is None
+    store.close()
+
+
+def test_a_removed_or_disabled_rule_no_longer_stands(tmp_path: Path, rng: random.Random) -> None:
+    store = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
+    store.put_trust_rule(_rule("a", "open", True, []))
+    assert still_approves(store, "a", active=True)
+    assert not still_approves(store, "a", active=False)
+    store.put_trust_rule(_rule("a", "open", False, []))
+    assert not still_approves(store, "a", active=True)
+    store.delete_trust_rule("a")
+    assert not still_approves(store, "a", active=True)
+    store.close()

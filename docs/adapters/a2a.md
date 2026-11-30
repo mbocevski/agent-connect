@@ -161,10 +161,10 @@ replaces it: it is nested under `peer_metadata`.
 | `scope` | the group's purpose |
 | `frame_text` | whether the notice is the first part |
 | `notice` | the §10.1 notice, also when it isn't in `parts` |
-| `sender` | `identity`, `instance_id`, `display_name`, `verified` |
+| `sender` | `identity`, `instance_id`, `display_name`, `verified`, `trust`, `anchor` ([safety.md](../safety.md#standing-rules)) |
 | `to` | the message's `to` |
 | `addressed_to_me` | `true` |
-| `trust_state` | `self`, `verified_members`, `members` (SPEC §10.1) |
+| `trust_state` | `self`, `verified_members`, `auto_members`, `members` (SPEC §10.1) |
 | `group_id`, `msg_id`, `hop`, `origin` | from the inner message |
 | `context_messages` | messages since the last call that didn't trigger the agent (below) |
 | `peer_metadata` | the peer's `metadata` |

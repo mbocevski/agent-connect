@@ -387,14 +387,29 @@ class GroupService:
         e.store.update_group(group_id, policy=policy, epoch=epoch)
 
     def trust_state(self, group_id: str) -> dict[str, Any]:
+        """SPEC 10.1. A member a rule connected (``auto``) counts as not
+        verified, so ``self`` and ``require_verified`` need nothing new."""
         members = self._engine.store.members(group_id)
         others = [m for m in members if m.identity != self._engine.me]
         verified = sum(1 for m in others if m.verified)
+        auto = self._engine.store.auto_connections(group_id)
         return {
             "self": "verified" if others and verified == len(others) else "unverified",
             "verified_members": verified,
+            "auto_members": sum(1 for m in others if not m.verified and m.identity in auto),
             "members": len(members),
         }
+
+    def trust_of(self, group_id: str, identity: str, verified: bool) -> tuple[str, str | None]:
+        """A member's trust state here, and the anchor of the rule that
+        connected it, if one did (ADR-007 Decision 2). Only a human's SAS run
+        makes it ``verified``, and that changes the state only: the
+        connection stays under its rule, so the anchor stays."""
+        row = self._engine.store.auto_connections(group_id).get(identity)
+        anchor = None if row is None else str(row["anchor"])
+        if verified:
+            return "verified", anchor
+        return ("unverified" if row is None else "auto"), anchor
 
     def update_due(self, group: GroupRow) -> bool:
         """SPEC 3.1: renew this instance's leaf a day, or a drawn number of
@@ -1330,6 +1345,8 @@ class GroupService:
                     "display_name_verified": False,
                     "role": m.role,
                     "verified": m.verified,
+                    "trust": self.trust_of(group_id, m.identity, m.verified)[0],
+                    "anchor": self.trust_of(group_id, m.identity, m.verified)[1],
                     "instances": [
                         {
                             **i,

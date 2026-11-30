@@ -398,6 +398,7 @@ Response:
   "trust_state": {
     "self": str,
     "verified_members": int,
+    "auto_members": int,
     "members": int
   },
   "leaving": {
@@ -428,6 +429,8 @@ Response:
     "display_name_verified": bool,
     "role": str,
     "verified": bool,
+    "trust": str,
+    "anchor": str | null,
     "instances": [{
       "instance_id": str,
       "mailbox_id": str,

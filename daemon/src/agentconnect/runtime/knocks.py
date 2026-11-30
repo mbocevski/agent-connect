@@ -73,6 +73,8 @@ from agentconnect.runtime.engine import (
     new_msg_id,
 )
 from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.evaluation import evaluate, still_approves
+from agentconnect.runtime.trust import Request
 from agentconnect.store import GroupRow, Store
 
 LOG = log.get("agentconnect.knocks")
@@ -328,7 +330,7 @@ class KnockService:
             await self._drop(env, f"mailbox:{sender}", size, "knock_check:unknown_door")
             return
         directory, name = str(door["directory"]), str(door["name"])
-        dropped = False
+        dropped = auto = False
 
         def drop_it(reason: str) -> str:
             nonlocal dropped
@@ -365,6 +367,13 @@ class KnockService:
             )
             if decision.verdict is not Verdict.HOLD_FOR_APPROVAL:
                 return drop_it(decision.reason)
+            # SPEC 6.6.3 step 8: the owner's standing rules, in this
+            # transaction with the ledger entry (ADR-007 Decision 1).
+            approval = evaluate(
+                store,
+                Request("knock", identity, directory=directory, name=name),
+                active=engine.rules.active,
+            )
             store.add_knock_request(
                 {
                     "request_id": request_id,
@@ -380,10 +389,17 @@ class KnockService:
                     "ts": verified.ts,
                     "lapses_at": verified.lapses_at,
                     "received_at": now,
-                    "status": "pending",
+                    "status": "pending" if approval is None else "auto",
+                    "rule": None if approval is None else approval.rule,
+                    "anchor": None if approval is None else approval.anchor,
                 },
                 verified.to_secret_bytes(),
             )
+            if approval is not None:
+                nonlocal auto
+                auto = True
+                store.record_inbox(sender, msg_id, None, "done", now)
+                return "auto"
             engine.safety.audit_knock(
                 sender=identity,
                 msg_id=msg_id,
@@ -413,10 +429,12 @@ class KnockService:
             raise
         if dropped:
             self.dropped += 1
-        else:
+        elif not auto:
             LOG.info("knock_held")
             self.wake()
         await engine._ack(msg_id)
+        if auto:
+            self._approve_soon(request_id)
 
     # -- the owner: approvals (the human's) ---------------------------------------
 
@@ -467,9 +485,9 @@ class KnockService:
     def pending(self) -> int:
         return len(self._store.knock_requests("pending"))
 
-    def _pending_request(self, request_id: str) -> dict[str, Any]:
+    def _pending_request(self, request_id: str, status: str = "pending") -> dict[str, Any]:
         row = self._store.knock_request(request_id)
-        if row is None or row["status"] != "pending":
+        if row is None or row["status"] != status:
             raise DaemonError("not_found", "no such pending request")
         if self._now() >= int(row["lapses_at"]) - ADD_MARGIN_SECS:
             self.expire_due(force=request_id)
@@ -486,13 +504,17 @@ class KnockService:
             raise DaemonError("bad_request", msg)
         return purpose
 
-    def approve(self, request_id: str, purpose: str | None = None) -> dict[str, Any]:
+    def approve(
+        self, request_id: str, purpose: str | None = None, *, auto: bool = False
+    ) -> dict[str, Any]:
         """**Human-only.** Create the new group for an approved knock and
         queue its Add (SPEC 6.6.4). The group is named after the listing,
         and its purpose (the scope the knocker's agent sees) defaults to the
-        listing's description."""
+        listing's description. ``auto``: a standing rule decided it
+        (:meth:`approve_auto`), and the knocker is ``auto`` in the group."""
         engine, store = self._engine, self._store
-        row = self._pending_request(request_id)
+        status = "auto" if auto else "pending"
+        row = self._pending_request(request_id, status)
         purpose = self._purpose(row, purpose)
         try:
             gid = engine.client.create_group(str(row["name"]), purpose)
@@ -552,12 +574,25 @@ class KnockService:
                     request_id,
                     "approving",
                     now,
+                    expect=(status,),
                     keep_secret=True,
                     group_id=group_id,
                     purpose=purpose,
                 ):
                     raise DaemonError("not_found", "no such pending request")
-                self._audit(row, "approved")
+                if auto:
+                    store.add_auto_connection(
+                        {
+                            "group_id": group_id,
+                            "identity": row["identity"],
+                            "rule": row["rule"],
+                            "anchor": row["anchor"],
+                            "via": "knock",
+                            "request_id": request_id,
+                            "approved_at": now,
+                        }
+                    )
+                self._audit(row, "approved", "" if not auto else f"rule:{row['anchor']}")
                 event = engine._record(
                     None,
                     "knock_approved",
@@ -573,6 +608,55 @@ class KnockService:
         LOG.info("knock_approved")
         self.wake()
         return {"status": "approving", "group_id": group_id}
+
+    def _approve_soon(self, request_id: str) -> None:
+        """Carry out a rule's decision now; if that fails, the timer does."""
+        try:
+            self.approve_auto(request_id)
+        except Exception as e:
+            LOG.warning("knock_auto_approve_retry", error=type(e).__name__)
+            self.wake()
+
+    def approve_auto(self, request_id: str) -> None:
+        """Carry out a standing rule's decision on a knock, as the human's
+        approval would (SPEC 6.6.4 "On approve"). A rule disabled since it
+        decided, or an approval that can't be made, leaves the knock to the
+        human. Runs after the decision commits, and again from the timer."""
+        row = self._store.knock_request(request_id)
+        if row is None or row["status"] != "auto":
+            return
+        if not still_approves(self._store, str(row["rule"]), active=self._engine.rules.active):
+            self._to_human(row)
+            return
+        try:
+            self.approve(request_id, auto=True)
+        except DaemonError as e:
+            if e.code != "expired":
+                LOG.info("knock_auto_approve_failed", code=e.code)
+                self._to_human(row)
+
+    def _to_human(self, row: dict[str, Any]) -> None:
+        """A knock a rule decided goes to the human after all."""
+        request_id, events = str(row["request_id"]), []
+        with self._store.tx():
+            if self._store.knock_to_human(request_id):
+                self._audit(row, Verdict.HOLD_FOR_APPROVAL, "knock")
+                event = self._engine._record(
+                    None,
+                    "knock_received",
+                    f"knock={request_id}/received",
+                    {
+                        "request_id": request_id,
+                        "directory": row["directory"],
+                        "name": row["name"],
+                        "identity": row["identity"],
+                        "fingerprint": ac.fingerprint(ac_identity_key(str(row["identity"]))),
+                        "lapses_at": row["lapses_at"],
+                    },
+                )
+                events = [] if event is None else [event]
+        self._engine._notify_soon(events)
+        self.wake()
 
     def _audit(self, row: dict[str, Any], decision: str, reason: str = "") -> None:
         self._engine.safety.audit_knock(
@@ -591,7 +675,9 @@ class KnockService:
     def _decide(self, row: dict[str, Any], status: str, kind: str) -> None:
         request_id, events = str(row["request_id"]), []
         with self._store.tx():
-            if self._store.decide_knock_request(request_id, status, self._now()):
+            if self._store.decide_knock_request(
+                request_id, status, self._now(), expect=("pending", "auto")
+            ):
                 self._audit(row, status)
                 event = self._engine._record(
                     None, kind, f"knock={request_id}/{status}", {"request_id": request_id}
@@ -604,7 +690,7 @@ class KnockService:
         (``force``: this one now), and approvals whose Add never got its
         Welcome out before the knocker gave up."""
         now = self._now()
-        for r in self._store.knock_requests("pending"):
+        for r in self._store.knock_requests("pending", "auto"):
             if now >= int(r["lapses_at"]) or r["request_id"] == force:
                 self._decide(r, "expired", "knock_expired")
         for r in self._store.knock_requests("approving"):
@@ -676,6 +762,13 @@ class KnockService:
             engine.failpoints.hit("knock_add.after_welcome")
             payload["welcome_sent"] = True
             store.update_outbox(row_seq, payload=payload)
+        if req["rule"] is not None and not still_approves(
+            store, str(req["rule"]), active=engine.rules.active
+        ):
+            # Read again before the group is shown to the agent (ADR-007
+            # Decision 1): disabled meanwhile, so the knocker goes again.
+            self.add_failed(request_id, "rule_disabled")
+            return
         released = []
         with store.tx():
             if store.decide_knock_request(
@@ -711,6 +804,8 @@ class KnockService:
             ):
                 return
             self._audit(req, "drop", f"knock_approval_failed:{code}")
+            if group is not None:
+                store.end_auto_connection(group.group_id, str(req["identity"]), self._now())
             if group is not None and group.status == "active":
                 if added:
                     engine._enqueue(
@@ -1372,6 +1467,8 @@ class KnockService:
     async def step(self) -> float | None:
         """One pass: lapse what is due, purge, and say when next."""
         self.expire_due()
+        for r in self._store.knock_requests("auto"):
+            self.approve_auto(str(r["request_id"]))
         await self.lapse_due()
         self._purge()
         return self._next_due()

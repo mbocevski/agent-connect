@@ -222,6 +222,8 @@ def message_view(payload: dict[str, Any]) -> dict[str, Any]:
             "identity": sender.get("identity"),
             "display_name": sender.get("display_name"),
             "verified": sender.get("verified") is True,
+            "trust": sender.get("trust", "unverified"),
+            "anchor": sender.get("anchor"),
         },
         "addressed_to_me": payload.get("addressed_to_me") is True,
         "scope": payload.get("scope"),

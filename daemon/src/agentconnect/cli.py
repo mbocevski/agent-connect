@@ -970,6 +970,8 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
         typer.echo("Members (names are claimed by each member, not verified):")
         for m in view["members"]:
             mark = "verified" if m["verified"] else ("you" if m["self"] else "not verified")
+            if m["trust"] == "auto":
+                mark = f"auto ({m['anchor']}), not verified"
             typer.echo(
                 f"  {clean(m['display_name'] or '?')}  {m['role']}  "
                 f"{len(m['instances'])} instance(s)  {mark}  {m['fingerprint']}"
@@ -1497,6 +1499,9 @@ def verify(
         name = clean(peer["display_name"] or peer["identity"])
         run = _start_run(api, gid, peer, instance, as_json)
         _say(f"Comparing short codes with {name} in {clean(info['name'])}.", as_json=as_json)
+        if peer.get("anchor") is not None:
+            # A standing rule connected this member (ADR-007 Decision 2).
+            _say(VERIFY_UNDER_RULE, as_json=as_json)
         _say(
             f"Ask {name}'s human to run `agentconnect verify` for you on their side now, "
             "over a call or in person, not over the channel that carried the invite.",
@@ -1548,6 +1553,10 @@ def verify(
         else:
             typer.echo(f"Marked {name} as verified.")
 
+
+#: SPEC 11.5: a SAS run on a member a standing rule connected changes its
+#: trust state only.
+VERIFY_UNDER_RULE = "Verifying doesn't widen this connection's access. To do that, use `trust pin`."
 
 LABEL = re.compile(r"^[0-9a-f]{8}$")
 

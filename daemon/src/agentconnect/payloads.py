@@ -73,6 +73,8 @@ def message_payload(group: GroupView, delivery: Delivery) -> dict[str, Any]:
             "instance_id": sender.instance_id,
             "display_name": sender.display_name,
             "verified": sender.verified,
+            "trust": sender.trust,
+            "anchor": sender.anchor,
         },
         "to": list(delivery.to),
         "addressed_to_me": delivery.addressed_to_me,

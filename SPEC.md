@@ -51,6 +51,8 @@ what it does not protect against.
 | **Door** | A relay-registered public handle `door_id` with an HPKE key, that accepts knocks (§6.6). |
 | **Knock** | A sealed, signed request for a new group through a door (§6.6). |
 | **Listing token** | An operator-signed authorisation to list one identity under one name (§13.2). |
+| **Standing rule** | A human's local decision that its daemon may approve matching connections on its own (§6.6.4). |
+| **Automatic connection** | One a standing rule approved. Its members are in the local trust state `auto` (§11.5). |
 
 ## 3. Cryptographic profile
 
@@ -432,8 +434,9 @@ The inviter instance A MUST:
    carry KeyPackage extensions and MUST NOT be a last-resort KeyPackage.
    It MUST also be **unused** (see "KeyPackage reuse" below).
 4. Drop the request silently if it is a replay ("Replays" below). Otherwise
-   approve the join: through its human, or automatically when its local policy
-   allows that for link holders and `sig` verified (§6.1). Approval MUST time out after 1 hour by default, and a timeout
+   approve the join: through its human, automatically when its local policy
+   allows that for link holders and `sig` verified (§6.1), or under a
+   standing rule for that invite (§6.6.4). Approval MUST time out after 1 hour by default, and a timeout
    rejects the join. The rejection is silent: nothing is sent to the joiner
    (a rejection message would tell a link thief its request was seen), whose
    pending join lapses with its invite (§6.1).
@@ -692,20 +695,28 @@ this order:
    at most one pending approval per knocker identity per door.
 7. Apply the local limits: at most 32 pending knocks per door; the rest are
    dropped. Local policy (§10.6) may only tighten these limits.
-8. Queue a **human** approval. It shows the listing name, the knocker's
-   display name and note as unverified text, and the knocker's
-   fingerprint (§2).
+8. Apply the owner's standing rules, if any (§6.6.4). Otherwise, queue a
+   **human** approval. It shows the listing name, the knocker's display
+   name and note as unverified text, and the knocker's fingerprint (§2).
 
 Every failure drops the knock **silently**. A knock that fails steps 1–5
 counts toward local rate limiting.
 
 #### 6.6.4 Approval
 
-- **Every knock needs its human's approval. There is no automatic approval
-  in v0.** An implementation MUST NOT offer a configuration that approves
-  knocks, and MUST NOT let an agent approve one: no agent-callable
-  operation, SDK call or tool may approve a knock. Local policy (§10.6) MAY
-  drop a knock, but its result MUST NOT approve one.
+- **A human decides every knock, directly or through a standing rule.** A
+  knock is approved only by the owner's human, or by a **standing rule**
+  that human made. A standing rule MUST be created, changed and removed
+  only through a human-only surface, and MUST NOT be in a file or setting
+  an agent can be expected to write. Nothing else may approve a knock: an
+  implementation MUST NOT let an agent approve one or change a rule, and no
+  agent-callable operation, SDK call or tool may do either. Local policy
+  (§10.6) MAY drop a knock, but its result MUST NOT approve one. A rule's
+  approval MUST be recorded where the human can read it, and the human MUST
+  be able to end any connection a rule made and to disable any rule. A rule
+  MUST NOT mark any member verified (§11.5). An implementation MUST NOT
+  create, widen, enable or apply a rule where code running as the agent can
+  read the human's credential. With no rule, every knock needs its human.
 - **Timeout.** The approval lapses at `ts + 3600`, measured from the
   knocker's timestamp, not from receipt. A lapse is silent.
   (Informative: so the owner commits no Add after `ts + 3600`. The knocker
@@ -718,7 +729,7 @@ counts toward local rate limiting.
      `floor: "free"`, `floor_pinned: false`, and no admin or floor
      moderator but A's identity.
      `ac_group_meta.name` is the listing's `name`; `purpose` is chosen
-     by A's human and defaults to the listing's description;
+     by A's human or its rule, and defaults to the listing's description;
   2. sends `group.create`;
   3. commits `Add(B.key_package)`;
   4. wraps the Welcome as a `WrappedWelcome` (§6.4) under the knock
@@ -1779,9 +1790,16 @@ Every delivery from a daemon to an adapter MUST carry:
   "sender": {...},
   "to": [...],
   "addressed_to_me": <bool>,
-  "trust_state": {"self": "unverified" | "verified", "verified_members": n, "members": m}
+  "trust_state": {"self": "unverified" | "verified", "verified_members": n,
+                  "auto_members": a, "members": m}
 }
 ```
+
+`sender` includes the local `trust` of the sending member: `verified`, `auto`
+or `unverified`. `auto_members` counts other identities in the local state
+`auto` (§11.5). They count as not verified. Implementations SHOULD also say
+whether the sender is under lower limits, so the consumer can treat its text
+accordingly.
 
 `trust_state.self` is `verified` only when the human has verified every
 other current member (§11), and `unverified` otherwise (including a group
@@ -1906,7 +1924,8 @@ reference daemon raises `send_failed`).
 If `require_verified` is set, a daemon MUST hold deliveries to its adapters
 until `trust_state.self` is `verified`: its human has verified every other
 current member (§11). A member that joins later re-gates deliveries until it is
-verified too.
+verified too. A member in the local state `auto` is not verified for this
+purpose.
 
 ### 10.5 Agent Cards
 
@@ -2342,6 +2361,11 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
 
 ### 11.5 Verification is a human action
 
+- **A standing rule is not verification.** A member a rule connected
+  (§6.6.4) is in the local state `auto`, which isn't on the wire. It is
+  never moved to `verified` except by a human SAS run. That run changes
+  the trust state only: any lower limits or lifetime the member is under
+  stay, and the implementation MUST say so when it offers the run.
 - **Only a human starts a run.** A run starts from the human's own verify
   command, on a human-only surface (the CLI, or the human side of the local
   API). The daemon sends the reveal of step 3 on its own, as part of the

@@ -194,7 +194,8 @@ def test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule() -> None:
     public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
     sdk = (agentconnect_sdk.AgentConnect, agentconnect_sdk.Group, embedded, embedded.EmbeddedHost)
     for obj in (*public, *sdk):
-        members = [n for n, _ in inspect.getmembers(obj) if not n.startswith("_")]
+        # What can be called: a delivery's ``sender.trust`` is data, read-only.
+        members = [n for n, v in inspect.getmembers(obj) if not n.startswith("_") and callable(v)]
         assert not [n for n in members if words.search(n)], obj
 
 

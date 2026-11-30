@@ -658,6 +658,35 @@ def test_verify_runs_a_comparison_and_marks_the_member(fake: Fake) -> None:
     assert conforms(out_json, SCHEMAS["verify (verified)"])
 
 
+def auto_bob() -> dict[str, Any]:
+    """The group with bob connected by a standing rule (ADR-007 Decision 2)."""
+    info = group_info()
+    info["members"][1] |= {"trust": "auto", "anchor": "pinned"}
+    info["trust_state"]["auto_members"] = 1
+    return info
+
+
+def test_verify_says_it_doesnt_widen_a_connection_a_rule_made(fake: Fake) -> None:
+    fake.routes[f"GET /v0/groups/{GID}"] = auto_bob()
+    sas_routes(fake)
+    result = fake.run("verify", GID, input="y\ny\n")
+    assert result.exit_code == 0, result.output
+    notice = "Verifying doesn't widen this connection's access. To do that, use `trust pin`."
+    assert notice in result.stdout
+    fake.routes[f"GET /v0/groups/{GID}"] = group_info()
+    sas_routes(fake)
+    assert notice not in fake.run("verify", GID, input="y\ny\n").stdout
+
+
+def test_groups_show_marks_a_member_a_rule_connected(fake: Fake) -> None:
+    fake.routes[f"GET /v0/groups/{GID}"] = auto_bob()
+    assert "auto (pinned), not verified" in fake.run("groups", "show", GID).stdout
+    _, out = fake.json("groups", "show", GID)
+    assert conforms(out, SCHEMAS["groups show"])
+    assert out["trust_state"]["auto_members"] == 1
+    assert (out["members"][1]["trust"], out["members"][1]["anchor"]) == ("auto", "pinned")
+
+
 def test_verify_names_a_member_and_an_instance(fake: Fake) -> None:
     info = group_info()
     carol = member("ac:v0:carol")

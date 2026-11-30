@@ -87,6 +87,11 @@ class Sender:
     instance_id: str
     display_name: str | None
     verified: bool
+    #: This daemon's trust state for the sender (ADR-007 Decision 2):
+    #: ``verified``, ``auto`` (a standing rule connected it) or ``unverified``.
+    trust: str = "unverified"
+    #: For ``auto``: the anchor the rule rested on. Never the rule's name.
+    anchor: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +130,8 @@ class Delivery:
                 str(s["instance_id"]),
                 None if name is None else str(name),
                 bool(s["verified"]),
+                str(s.get("trust", "verified" if s["verified"] else "unverified")),
+                None if s.get("anchor") is None else str(s["anchor"]),
             ),
             to=[str(x) for x in d["to"]],
             addressed_to_me=bool(d["addressed_to_me"]),

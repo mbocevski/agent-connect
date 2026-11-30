@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import random
 import string
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ from agentconnect.clock import FakeClock
 from agentconnect.config import Config
 from agentconnect.failpoints import FailpointError, SimulatedCrash
 from agentconnect.identity import Seeded
+from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError, b64, unb64
 from agentconnect.runtime import Options, Runtime
@@ -34,6 +35,7 @@ from agentconnect.runtime.engine import (
     DaemonError,
     Engine,
 )
+from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
 
 RELAY = "127.0.0.1:1"
 
@@ -931,3 +933,82 @@ async def test_auto_approve_doesnt_take_a_bad_signature(owner: Owner, rng: rando
     await owner.deliver(bad_signature(bob.request(url)), bob.mailbox)
     assert owner.engine.store.approvals("approving") == []
     assert owner.audit() == ["join_check:sig"]
+
+
+# -- standing rules (ADR-007 Decision 1) ----------------------------------------------
+
+
+def _pinned(fields: Mapping[str, Any], request: Request) -> Anchor:
+    return Anchor.HOLDS if request.identity in fields["identities"] else Anchor.NOT_COVERED
+
+
+PINNED = KindSpec(
+    name="pinned",
+    default_caps=Caps(10, 20, 50, None),
+    validate=dict,
+    narrows=lambda _old, _new: True,
+    anchor="pinned",
+    match=_pinned,
+)
+
+
+def pin(owner: Owner, *identities: str, active: bool = True) -> None:
+    """A pinned rule for ``identities``, where rules count when ``active``."""
+    owner.monkeypatch.setitem(KINDS, PINNED.name, PINNED)
+    owner.engine.rules.gate = PeerGate(enabled=active, config_locked=active)
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    owner.engine.store.put_trust_rule(
+        {
+            "name": "partners",
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": owner.now,
+            "changed_at": owner.now,
+            "caps": caps,
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"identities": list(identities)},
+        }
+    )
+
+
+def group_of(owner: Owner, url: str) -> str:
+    invite = owner.engine.store.invite(invite_id(url))
+    assert invite is not None
+    return str(invite["group_id"])
+
+
+async def test_a_rule_approves_a_signed_join_and_the_joiner_is_auto(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert owner.engine.join_approvals() == []
+    (approving,) = owner.engine.store.approvals("approving")
+    assert approving["identity"] == bob.client.identity
+    row = owner.engine.store.auto_connections(group_of(owner, url))[bob.client.identity]
+    assert (row["rule"], row["anchor"], row["via"]) == ("partners", "pinned", "join")
+    assert row["request_id"] == approving["request_id"]
+
+
+async def test_a_rule_doesnt_approve_an_unsigned_join(owner: Owner, rng: random.Random) -> None:
+    """SPEC 6.1: without ``sig`` the sender may not hold the KeyPackage."""
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(unsigned(bob.request(url)), bob.mailbox)
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["possession_proven"] is False
+    assert owner.engine.store.approvals("approving") == []
+    assert owner.engine.store.auto_connections(group_of(owner, url)) == {}
+
+
+async def test_outside_the_mode_a_rule_approves_no_join(owner: Owner, rng: random.Random) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, active=False)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert len(owner.engine.join_approvals()) == 1
+    assert owner.engine.store.auto_connections(group_of(owner, url)) == {}

@@ -19,6 +19,7 @@ evaluates would do nothing, silently.
 
 from __future__ import annotations
 
+import enum
 import hashlib
 import json
 import re
@@ -65,21 +66,53 @@ CEILINGS = Caps(
 )
 
 
+class Anchor(enum.Enum):
+    """What a kind's anchor check found for one request (ADR-007 Decision 1)."""
+
+    #: The anchor holds: the rule may approve.
+    HOLDS = "holds"
+    #: The rule doesn't cover this request: try the next one.
+    NOT_COVERED = "not_covered"
+    #: The check couldn't prove the anchor (a fetch failed or didn't vouch):
+    #: the request goes to the human and no later rule is tried.
+    UNPROVEN = "unproven"
+
+
+@dataclass(frozen=True)
+class Request:
+    """A connection request, as the anchor checks see it: a knock on a
+    listing's door, or a JoinRequest on an invite. Only verified facts."""
+
+    via: str  # "knock" or "join"
+    identity: str
+    directory: str | None = None
+    name: str | None = None
+    invite_id: str | None = None
+
+
 @dataclass(frozen=True)
 class KindSpec:
     """One kind of rule: an anchor registers this when it is built.
 
     ``validate`` returns the kind's clean fields, or raises ``ValueError``.
-    ``narrows(old, new)`` says whether ``new`` lets in nothing ``old`` didn't."""
+    ``narrows(old, new)`` says whether ``new`` lets in nothing ``old`` didn't.
+    ``match(fields, request)`` is the anchor check, reading nothing but its
+    arguments; ``anchor`` is what the agent is told of a connection it made
+    (Decision 2). A kind with no ``match`` approves nothing."""
 
     name: str
     default_caps: Caps
     validate: Callable[[dict[str, Any]], dict[str, Any]]
     narrows: Callable[[dict[str, Any], dict[str, Any]], bool]
     ceilings: Caps = CEILINGS
+    anchor: str = ""
+    match: Callable[[Mapping[str, Any], Request], Anchor] | None = None
 
 
 KINDS: dict[str, KindSpec] = {}
+#: The order rules are tried in, from the most specific anchor to the least
+#: (ADR-007 Decision 1). A kind not listed here goes last.
+KIND_ORDER = ("pinned", "introductions", "owner_domain", "open")
 
 
 def _bad(message: str) -> ApiError:
