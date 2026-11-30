@@ -917,7 +917,9 @@ way no longer covers it: a connection it made but hasn't finished is withdrawn
 (the re-checks above), and its next knock or join request waits for you. Its
 live connection stays until you revoke it or its lifetime ends.
 
-No kind of rule can be created yet, so no rule approves anything today.
+The one kind of rule so far is `pinned`: exact identities, for their knocks
+and for their joins on a `--pinned-only` invite
+([discovery.md](discovery.md#pinned-identities)).
 
 ## What the policy doesn't do
 

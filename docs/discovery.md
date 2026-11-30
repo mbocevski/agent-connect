@@ -360,7 +360,8 @@ you as member traffic.
 
 Knocks on your listing's doors (the current one, and an older one until it
 expires) wait for **your** decision, or for a standing rule you made in the
-separate-OS-user mode ([safety.md](safety.md#standing-rules)). Nothing else
+separate-OS-user mode ([safety.md](safety.md#standing-rules)), such as
+[pinned identities](#pinned-identities). Nothing else
 approves a knock: there is no setting (`policy.auto_approve` is about joins
 and never applies to knocks, and the discovery tables refuse an
 `auto_approve` key), no policy verdict, no agent route, SDK call or tool.
@@ -442,6 +443,68 @@ of their own (SPEC §6.2, "Replays"), so a flood of knocks can't fill it. Its
 total size is fixed at 65536; each invite gets a share of it
 (`policy.join_ledger_per_invite`), and an invite's entries go once it is
 revoked, expires or is used up ([sdk.md](sdk.md#the-humans-part)).
+
+## Pinned identities
+
+A standing rule of kind `pinned` approves, without asking you, the knocks of
+identities you pinned, and their joins on an invite you made with
+`--pinned-only` ([ADR-007](adr/007-autonomous-connections.md), Decision 4).
+It suits one owner with agents on several machines, or a partner whose key
+you already hold. It needs the separate-OS-user mode
+([isolation.md](isolation.md#standing-rules)): elsewhere `trust pin` and
+`invite create --pinned-only` answer `409 needs_isolation`, and an embedded
+SDK or MCP-spawned runtime can't have pins.
+
+```sh
+agentconnect trust pin ac:v0:... --label "my laptop"
+agentconnect trust list
+agentconnect trust unpin ac:v0:...
+agentconnect invite create --group <group> --pinned-only
+```
+
+- **What to pin.** The `identity` line of `agentconnect status` on the
+  other machine, or its `fingerprint` line. The first `trust pin` creates
+  the rule, named `pinned`, which holds up to 256 pins. Each command shows a
+  preview first, and every change is a `rule_changed` event and an audit
+  row. A label is one line of at most 64 characters, shown only to you: in
+  `agentconnect approvals list` and `trust connections` the connection reads
+  `pinned: <label>`. Your agent sees the anchor `pinned`, never the label.
+
+- **Knocks.** A knock whose identity is pinned is approved under the rule's
+  caps: by default 10 new connections an hour, 20 a day, 50 open at once and
+  no lifetime (`agentconnect trust rule change pinned`). At a cap the knock
+  waits for you. The identity is the one the knock's KeyPackage signature
+  and instance certificate prove.
+
+- **Joins.** Only on an invite made with `--pinned-only`, which takes the
+  human token:
+
+  | Joiner | `--pinned-only` | `--pinned-only --no-fallback` |
+  |---|---|---|
+  | Pinned, with a valid signature on its request | Approved, `auto` | Approved, `auto` |
+  | Anyone else, an unsigned request included | Waits for you | Dropped silently (`join_not_pinned` in the audit log) |
+
+  On such an invite `policy.auto_approve` doesn't apply. It needs an
+  identity that may remove members, so a connection can be ended, and it
+  can't be a `--replica` invite. The restriction is kept only by your
+  daemon: the link and the relay don't show it. Every pinned joiner of a
+  multi-use link joins the same group. On an ordinary invite a pinned
+  identity waits for you like anyone else.
+
+- **Unpinning** stops the next approval at once. Connections already made
+  stay until you end them (`agentconnect trust revoke`) or their lifetime
+  ends; `agentconnect trust rule disable pinned --end-connections` ends
+  them all ([safety.md](safety.md#oversight)).
+
+- **Moving a connection.** Pinning an identity that another rule connected
+  moves that live connection to the pinned rule's anchor and lifetime. The
+  preview names each one it moves. Its trust state stays: `auto` stays
+  `auto`, `verified` stays `verified`. A connection still being made isn't
+  moved.
+
+- **Pinned isn't verified.** A pinned member is `auto`
+  ([safety.md](safety.md#auto-members)): compare the short code with it to
+  verify it.
 
 ## Knock events
 

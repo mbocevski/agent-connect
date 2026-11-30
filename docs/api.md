@@ -461,7 +461,7 @@ Response:
 
 ### `POST /v0/groups/{gid}/invites`
 
-Create an invite. `ttl_secs` defaults to 86400 and `max_uses` to 1; `inviter_name` defaults to the daemon's display name. `replica: true` (human token only, else `403 human_only`) makes it an invite for another instance of this identity: it is allowed whatever the group's `invite` says, and join requests from any other identity are dropped. `instance` (16 lowercase hex, with `replica` only) pins it to the instance `identity import` printed: requests from any other instance are dropped too, and only a pinned replica invite is approved by `auto_approve` ([groups.md](groups.md#replicas)).
+Create an invite. `ttl_secs` defaults to 86400 and `max_uses` to 1; `inviter_name` defaults to the daemon's display name. `replica: true` (human token only, else `403 human_only`) makes it an invite for another instance of this identity: it is allowed whatever the group's `invite` says, and join requests from any other identity are dropped. `instance` (16 lowercase hex, with `replica` only) pins it to the instance `identity import` printed: requests from any other instance are dropped too, and only a pinned replica invite is approved by `auto_approve` ([groups.md](groups.md#replicas)). `pinned_only: true` (human token only, and only in the separate-OS-user mode, else `409 needs_isolation`) lets the `pinned` standing rule approve its joins from pinned identities, and nothing else approve them automatically, `auto_approve` included; `no_fallback: true` with it drops the other requests instead of showing them to the human. It needs an identity that may remove members (`403 forbidden`) and can't be a replica invite ([discovery.md](discovery.md#pinned-identities)).
 
 Accepts the api token or the human token.
 
@@ -473,7 +473,9 @@ Request body:
   "max_uses"?: int,
   "inviter_name"?: str,
   "replica"?: bool,
-  "instance"?: str
+  "instance"?: str,
+  "pinned_only"?: bool,
+  "no_fallback"?: bool
 }
 ```
 

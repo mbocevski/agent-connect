@@ -489,8 +489,11 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "`false`",
         "Approve JoinRequests without asking a human. Leave it off unless every "
         "holder of your invite links is trusted. It approves only a request that proves "
-        "it holds its KeyPackage (SPEC 6.1). It never applies to knocks: every "
-        "knock needs a person (SPEC 6.6.4), and no setting changes that.",
+        "it holds its KeyPackage (SPEC 6.1). It never applies to knocks: a knock needs "
+        "a person, or a standing rule the person made (SPEC 6.6.4), and no setting "
+        "changes that. Nor does it apply to an invite created with `--pinned-only`, "
+        "whose joins only the pinned rule approves "
+        "([discovery.md](discovery.md#pinned-identities)).",
     ),
     *_POLICY_KEYS,
     ConfigKey(
@@ -629,7 +632,8 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "own user, checks the peer's UID on every connection, and serves the socket "
         "and a copy of `api-token` from `isolation.agent_dir`. Needs the Unix socket "
         "(no `api.tcp_port`) and refuses to start as root or with a data directory, "
-        "token or agent directory that others can read.",
+        "token or agent directory that others can read. Standing rules, pinned identities "
+        "included, count only in this mode ([isolation.md](isolation.md#standing-rules)).",
     ),
     ConfigKey(
         "isolation.agent_dir",

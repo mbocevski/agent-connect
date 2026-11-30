@@ -146,7 +146,10 @@ this agent's directory (the SDK refuses that when the names differ).
 
 An embedded runtime has no standing rules ([isolation.md](isolation.md#standing-rules)):
 it runs inside the agent's process, so every connection stays a person's to approve.
-To use rules, attach to a separate daemon that runs as its own OS user.
+That includes pins: `agentconnect trust pin` and `invite create --pinned-only`
+answer `409 needs_isolation` there. To use rules, such as
+[pinned identities](discovery.md#pinned-identities), attach to a separate daemon
+that runs as its own OS user.
 
 A request marked "possession not proven" has no signature from its KeyPackage's
 key: the sender holds the link and may not be the identity shown, so ask the

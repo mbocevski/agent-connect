@@ -314,7 +314,9 @@ mode keeps them and doesn't use them, and the human hears so once per start
 (`rules_inert`). Narrowing still works everywhere: `agentconnect trust rule
 disable` and `trust rule remove`.
 
-No kind of rule can be created yet: the anchors that would use one come later.
+The one kind of rule so far is `pinned`
+([discovery.md](discovery.md#pinned-identities)): `agentconnect trust pin` and
+`invite create --pinned-only` need this mode, and `trust unpin` works in any.
 
 ## Agents
 
