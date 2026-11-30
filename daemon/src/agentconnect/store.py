@@ -21,7 +21,7 @@ JoinRequest drops its body. ``secure_delete`` overwrites what is removed.
 from __future__ import annotations
 
 import json
-from collections.abc import Generator, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -252,6 +252,7 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     directory TEXT,
     name TEXT,
     ending TEXT,
+    instances TEXT,
     PRIMARY KEY (group_id, identity)
 );
 CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
@@ -818,6 +819,29 @@ class InboxRow:
     state: str
 
 
+# A kept payload sent by one of the given instances (a JSON list; NULL: any).
+_FROM_INSTANCES = (
+    "AND (? IS NULL OR json_extract(payload, '$.sender.instance_id') "
+    "IN (SELECT value FROM json_each(?))) "
+)
+
+
+def _instances_args(instances: Collection[str] | None) -> tuple[str | None, str | None]:
+    raw = None if instances is None else json.dumps(sorted(instances))
+    return raw, raw
+
+
+def _instances_json(instances: Sequence[str] | None) -> str | None:
+    return None if instances is None or len(instances) == 0 else json.dumps(sorted(instances))
+
+
+def auto_instances(row: Mapping[str, Any]) -> frozenset[str] | None:
+    """The instances an ending connection holds back (its ``instances``),
+    or ``None`` when they aren't known: then it holds the whole identity."""
+    raw = row.get("instances")
+    return None if not raw else frozenset(str(i) for i in json.loads(str(raw)))
+
+
 def _payload_group(payload: dict[str, Any]) -> str | None:
     group = payload.get("group")
     return str(group["id"]) if isinstance(group, dict) and "id" in group else None
@@ -1106,6 +1130,8 @@ class Store:
             ("directory", "TEXT"),
             ("name", "TEXT"),
             ("ending", "TEXT"),
+            # The instances an ending connection holds back: JSON, or NULL.
+            ("instances", "TEXT"),
         ):
             if column not in auto:
                 self._db.execute(f"ALTER TABLE auto_connections ADD COLUMN {column} {decl}")
@@ -2353,6 +2379,7 @@ class Store:
         "directory",
         "name",
         "ending",
+        "instances",
     )
 
     def add_auto_connection(self, row: dict[str, Any]) -> None:
@@ -2391,16 +2418,31 @@ class Store:
         )
         return cur.rowcount == 1
 
-    def set_auto_ending(self, group_id: str, identity: str, reason: str) -> bool:
+    def set_auto_ending(
+        self, group_id: str, identity: str, reason: str, instances: Sequence[str] | None = None
+    ) -> bool:
         """Mark a live connection as ending (the human revoked it, or its
         rule was disabled with its connections): delivery stops both ways
-        until its removal lands. False if it isn't live, or already ending."""
+        until its removal lands. ``instances``: the ones it brought in, which
+        the hold applies to (``None``: not known, so every instance of the
+        identity). False if it isn't live, or already ending."""
         cur = self._db.execute(
-            "UPDATE auto_connections SET ending = ? WHERE group_id = ? AND identity = ? "
-            "AND ended_at IS NULL AND ending IS NULL",
-            (reason, group_id, identity),
+            "UPDATE auto_connections SET ending = ?, instances = ? WHERE group_id = ? "
+            "AND identity = ? AND ended_at IS NULL AND ending IS NULL",
+            (reason, _instances_json(instances), group_id, identity),
         )
         return cur.rowcount == 1
+
+    def set_auto_instances(
+        self, group_id: str, identity: str, instances: Sequence[str] | None
+    ) -> None:
+        """Change the instances an ending connection holds back (``None``:
+        every instance of the identity, as when the human removes it whole)."""
+        self._db.execute(
+            "UPDATE auto_connections SET instances = ? WHERE group_id = ? AND identity = ? "
+            "AND ended_at IS NULL",
+            (_instances_json(instances), group_id, identity),
+        )
 
     def queued_removals(self, group_id: str, identity: str) -> list[OutboxRow]:
         """The queued removals of ``identity`` from a group (any instances)."""
@@ -2416,8 +2458,8 @@ class Store:
     def clear_auto_ending(self, group_id: str, identity: str) -> None:
         """The human gave up on ending a connection: no longer ending."""
         self._db.execute(
-            "UPDATE auto_connections SET ending = NULL WHERE group_id = ? AND identity = ? "
-            "AND ended_at IS NULL",
+            "UPDATE auto_connections SET ending = NULL, instances = NULL "
+            "WHERE group_id = ? AND identity = ? AND ended_at IS NULL",
             (group_id, identity),
         )
 
@@ -3366,14 +3408,20 @@ class Store:
         """The highest ``seq`` ever removed from the feed (0: none)."""
         return int(self.kv_get("feed_purged") or "0")
 
-    def feed_withdraw(self, group_id: str, identity: str) -> list[tuple[int, dict[str, Any]]]:
-        """Delete the feed's messages in ``group_id`` from ``identity`` (a
-        resuming consumer won't get them); the items deleted."""
+    def feed_withdraw(
+        self, group_id: str, identity: str, instances: Collection[str] | None = None
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """Delete the feed's messages in ``group_id`` from ``identity`` (only
+        from its ``instances``, when given), so a resuming consumer won't get
+        them; the items deleted."""
         rows = self._all(
-            "SELECT seq, payload FROM feed WHERE group_id = ? "
-            "AND json_extract(payload, '$.sender.identity') = ? ORDER BY seq",
+            "SELECT seq, payload FROM feed WHERE group_id = ? "  # noqa: S608 (constant parts)
+            "AND json_extract(payload, '$.sender.identity') = ? "
+            + _FROM_INSTANCES
+            + "ORDER BY seq",
             group_id,
             identity,
+            *_instances_args(instances),
         )
         for row in rows:
             self._db.execute("DELETE FROM feed WHERE seq = ?", (int(row[0]),))
@@ -3481,16 +3529,24 @@ class Store:
         return [(int(r[0]), json.loads(r[1])) for r in rows]
 
     def adapter_events_withdraw(
-        self, adapter: str, group_id: str, identity: str
+        self,
+        adapter: str,
+        group_id: str,
+        identity: str,
+        instances: Collection[str] | None = None,
     ) -> list[tuple[int, dict[str, Any]]]:
         """Delete the queued messages of ``adapter`` in ``group_id`` from
-        ``identity``; the rows deleted."""
+        ``identity`` (only from its ``instances``, when given); the rows
+        deleted."""
         rows = self._all(
-            "SELECT seq, payload FROM adapter_events WHERE adapter = ? AND group_id = ? "
-            "AND json_extract(payload, '$.sender.identity') = ? ORDER BY seq",
+            "SELECT seq, payload FROM adapter_events WHERE adapter = ? AND group_id = ? "  # noqa: S608 (constant parts)
+            "AND json_extract(payload, '$.sender.identity') = ? "
+            + _FROM_INSTANCES
+            + "ORDER BY seq",
             adapter,
             group_id,
             identity,
+            *_instances_args(instances),
         )
         for row in rows:
             self._db.execute("DELETE FROM adapter_events WHERE seq = ?", (int(row[0]),))

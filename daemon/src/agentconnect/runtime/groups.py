@@ -762,6 +762,9 @@ class GroupService:
                 )
         if own:
             e.store.update_group(group_id, last_own_commit_at=self._now(), msgs_since_commit=0)
+        # A rule's connection ends once the instances it brought in are gone,
+        # though the identity stays (the human approved another instance).
+        e._notify_soon(e.rules.instances_gone(group_id, summary.get("removed") or []))
         joined: list[str] = []
         for kind, data in membership_events(summary, self._client.members(gid)):
             await e.emit(group_id, kind, **data)

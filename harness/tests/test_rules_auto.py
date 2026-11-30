@@ -858,3 +858,114 @@ async def test_a_message_for_the_local_a2a_agent_waiting_on_its_card_isnt_sent_a
         assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
     finally:
         await agent.stop()
+
+
+# -- a rule's instance, and an instance of the same identity the human approved -------
+
+
+async def _second_instance(cluster: Cluster, a: Node, b: Node, gid: str) -> Node:
+    """Another instance of bob's identity, which the human approved into
+    alice's group (the rule's connection is bob's first instance only)."""
+    b2 = await cluster.node("bob-2", identity_of=b)
+    url = (await a.daemon.create_invite(gid))["url"]
+    await b2.daemon.accept_invite(url)
+    await a.wait(lambda: len(a.daemon.join_approvals()) == 1)
+    a.daemon.approve(a.daemon.join_approvals()[0]["request_id"])
+    await b2.wait(lambda: b2.daemon.store.group(gid) is not None)
+    await cluster.settle(gid, a.epoch(gid))
+    return b2
+
+
+def _instance_gone(a: Node, b: Node, gid: str) -> Callable[[], bool]:
+    """Bob's first instance (the rule's) is out of alice's group."""
+    instance = b.daemon.instance.instance_id_hex
+    return lambda: (
+        not any(
+            i["instance_id"] == instance
+            for m in a.daemon.store.members(gid)
+            if m.identity == b.me
+            for i in m.instances
+        )
+    )
+
+
+def _told(a: Node, kind: str) -> list[dict[str, Any]]:
+    return [e for e in a.daemon.store.events(limit=1000) if e["type"] == kind]
+
+
+async def _heard(a: Node, b2: Node, gid: str, text: str) -> str:
+    """``b2`` sends; alice's agent gets it."""
+    msg_id = b2.daemon.send_message(gid, {"text": text})
+    await a.wait(lambda: a.daemon.store.inbox_state(b2.daemon.mailbox, msg_id) == "done")
+    assert _decisions(a, msg_id) == [("deliver", "")]
+    return msg_id
+
+
+@pytest.mark.parametrize("how", ["revoked", "rule_disabled", "lifetime"])
+async def test_a_connection_ends_when_its_own_instance_is_gone(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The rule brought in bob's first instance; the human approved a second
+    one. Ending the connection removes the first only: once it is out, the
+    connection has ended, alice can send, and the second is heard."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    b2 = await _second_instance(cluster, a, b, gid)
+    await _end(a, cluster, gid, how)
+    await a.wait(_instance_gone(a, b, gid))
+    await a.wait(lambda: a.daemon.store.auto_connections(gid)[b.me]["ended_at"] is not None)
+    assert b.me in {m.identity for m in a.daemon.store.members(gid)}
+    assert [e["data"]["reason"] for e in _told(a, "auto_connection_ended")] == [how]
+    assert _told(a, "auto_connection_end_failed") == []
+    a.daemon.send_message(gid, {"text": "to the group, again"})
+    await a.idle()
+    await _heard(a, b2, gid, "from bob's second instance")
+    assert a.adapter.texts(gid)[-1:] == ["from bob's second instance"]
+
+
+async def test_the_human_approved_instance_is_heard_while_the_rules_is_ending(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hold is the rule's instance's: while its removal can't land,
+    the rule's instance is dropped and the instance the human approved is
+    delivered."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    b2 = await _second_instance(cluster, a, b, gid)
+    _failing_removes(a, monkeypatch)
+    await a.daemon.rules.revoke(gid)
+    await a.wait(lambda: bool(_told(a, "auto_connection_end_failed")))
+    held = b.daemon.send_message(gid, {"text": "from the rule's instance"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, held) is not None)
+    assert _decisions(a, held)[-1] == ("drop", "connection_ending")
+    await _heard(a, b2, gid, "from bob's second instance")
+    assert a.adapter.texts(gid)[-1:] == ["from bob's second instance"]
+
+
+async def test_a_late_message_from_the_removed_rule_instance_is_dropped(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Written by the rule's instance in the old epoch, handed over after its
+    removal: dropped, though its identity is still a member (the instance
+    the human approved)."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    await _second_instance(cluster, a, b, gid)
+    held = await _sent_then_held(a, b, gid)
+    await a.daemon.rules.revoke(gid)
+    await a.wait(_instance_gone(a, b, gid))
+    await held.release()
+    msg_id = held.frames[-1]["env"]["msg_id"]
+    await a.wait(lambda: bool(_decisions(a, msg_id)))
+    assert _decisions(a, msg_id) == [("drop", "connection_ending")]
+    assert a.adapter.texts(gid) == []
+
+
+async def test_a_connection_ends_when_its_instance_leaves_on_its_own(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rule's instance leaves; the identity stays (the human's instance):
+    the connection has ended (``left``)."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    await _second_instance(cluster, a, b, gid)
+    await b.daemon.leave(gid)
+    await a.wait(_instance_gone(a, b, gid))
+    await a.wait(lambda: a.daemon.store.auto_connections(gid)[b.me]["ended_at"] is not None)
+    assert [e["data"]["reason"] for e in _told(a, "auto_connection_ended")] == ["left"]

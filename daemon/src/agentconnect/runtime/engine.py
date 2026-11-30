@@ -141,6 +141,7 @@ from agentconnect.store import (
     InboxRow,
     OutboxRow,
     Store,
+    auto_instances,
 )
 from agentconnect.tasks import cancel_and_wait
 
@@ -2866,7 +2867,7 @@ class Engine:
         guard_hop = None if inner.get("origin") == "human" else hop
         # SPEC 10.2 next: size, shape and the sender's rates, before anything
         # else that reads the message, so every message counts against them.
-        refused = self._ending(group.group_id, identity) or self.safety.admit(
+        refused = self._ending(group.group_id, identity, instance) or self.safety.admit(
             Inbound(
                 group.group_id,
                 identity,
@@ -4250,19 +4251,22 @@ class Engine:
         group_id, identity = delivery.group_id, delivery.sender.identity
         if not self.store.delivery_pending(group_id, identity, delivery.msg_id):
             return False
-        return self._ending(group_id, identity) is None
+        return self._ending(group_id, identity, delivery.sender.instance_id) is None
 
-    def drop_pending_from(self, group_id: str, identity: str) -> None:
-        """Drop the group's deliveries from ``identity`` still waiting for
-        an adapter (received before its connection began ending, not taken
-        yet): in the caller's transaction, so none goes out after it."""
+    def drop_pending_from(
+        self, group_id: str, identity: str, instances: frozenset[str] | None = None
+    ) -> None:
+        """Drop the group's deliveries from ``identity`` (only from its
+        ``instances``, when given) still waiting for an adapter (received
+        before its connection began ending, not taken yet): in the caller's
+        transaction, so none goes out after it."""
         for row in self.store.pending_deliveries(group_id):
-            self._drop_if_ending(row, identity)
+            self._drop_if_ending(row, (identity, instances))
         # And what an adapter took but keeps for the agent to get later.
         for adapter in self.adapters.values():
             if not isinstance(adapter, Withdraws):
                 continue
-            for gone in adapter.withdraw(group_id, identity):
+            for gone in adapter.withdraw(group_id, identity, instances):
                 self.safety.audit(
                     group_id,
                     "in",
@@ -4274,17 +4278,22 @@ class Engine:
                     reason="connection_ending",
                 )
 
-    def _drop_if_ending(self, row: InboxRow, identity: str | None = None) -> bool:
+    def _drop_if_ending(
+        self, row: InboxRow, sent_by: tuple[str, frozenset[str] | None] | None = None
+    ) -> bool:
         """Drop a pending delivery whose sender's connection is ending or
-        ended (:meth:`_ending`), or, with ``identity``, that is from it.
-        True if it was dropped."""
+        ended (:meth:`_ending`), or, with ``sent_by`` (an identity, and its
+        instances or ``None`` for all), that is from it. True if it was
+        dropped."""
         if row.delivery is None or row.group_id is None:
             return False
         delivery = Delivery.from_json(row.delivery)
-        sender = delivery.sender.identity
-        if identity is not None and sender != identity:
+        sender, instance = delivery.sender.identity, delivery.sender.instance_id
+        if sent_by is not None and (
+            sender != sent_by[0] or (sent_by[1] is not None and instance not in sent_by[1])
+        ):
             return False
-        if identity is None and self._ending(row.group_id, sender) is None:
+        if sent_by is None and self._ending(row.group_id, sender, instance) is None:
             return False
         with self.store.tx():
             self.store.set_inbox_state(row.seq, "dropped")
@@ -5507,20 +5516,27 @@ class Engine:
             raise DaemonError("not_sent", "nothing can be sent to this group right now")
         return group
 
-    def _ending(self, group_id: str, identity: str) -> Decision | None:
-        """A message from a member whose connection is ending (revoked, its
-        rule disabled with its connections, or its lifetime over): dropped,
-        delivery having stopped in the transaction that began ending it
-        (ADR-007 Decision 8). So is one that arrives after the removal
-        landed: written in an older epoch, before the sender saw its
-        removal, the core still opens it. Unless the human abandoned the
-        removal, or added the identity back (it is a member again)."""
+    def _ending(self, group_id: str, identity: str, instance: str) -> Decision | None:
+        """A message from an instance whose connection is ending (revoked,
+        its rule disabled with its connections, or its lifetime over):
+        dropped, delivery having stopped in the transaction that began
+        ending it (ADR-007 Decision 8). So is one that arrives after the
+        removal landed: written in an older epoch, before the sender saw
+        its removal, the core still opens it. Unless the human abandoned the
+        removal, or added the instance back (it is a member again). The hold
+        is on the instances the connection brought in, when known: the
+        identity's others, which the human approved, are heard."""
         row = self.store.auto_connections(group_id).get(identity)
         if row is None or row["ending"] is None:
             return None
-        if row["ended_at"] is None or identity not in {
-            m.identity for m in self.store.members(group_id)
-        }:
+        held = auto_instances(row)
+        if held is not None and instance not in held:
+            return None
+        member = next((m for m in self.store.members(group_id) if m.identity == identity), None)
+        present = member is not None and (
+            held is None or any(str(i["instance_id"]) == instance for i in member.instances)
+        )
+        if row["ended_at"] is None or not present:
             return Decision(Verdict.DROP, "connection_ending")  # the human's audit only
         return None
 

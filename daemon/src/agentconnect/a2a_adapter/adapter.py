@@ -40,7 +40,7 @@ import json
 import logging
 import secrets
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -178,7 +178,8 @@ class A2AAdapter:
         self._groups: dict[str, GroupView] = {}
         self._cards: dict[str, dict[str, tuple[AgentCard, str]]] = {}
         self._peers: dict[str, set[str]] = {}
-        self._context: dict[str, deque[dict[str, Any]]] = {}
+        # Per group: (the sending instance, the entry the agent gets).
+        self._context: dict[str, deque[tuple[str, dict[str, Any]]]] = {}
         self._tasks: OrderedDict[str, TaskRef] = OrderedDict()
         # The daemon's encrypted store, where the task map outlives a restart,
         # and the runtime's clock for its entries.
@@ -438,17 +439,27 @@ class A2AAdapter:
         if len(json.dumps(entry)) > MAX_CONTEXT_ENTRY:
             entry = {k: v for k, v in entry.items() if k != "parts"} | {"omitted": "too_large"}
         limit = max(self.options.context_messages, 0)
-        self._context.setdefault(d.group_id, deque(maxlen=limit)).append(entry)
+        context = self._context.setdefault(d.group_id, deque(maxlen=limit))
+        context.append((d.sender.instance_id, entry))
 
-    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
-        """Forget ``identity``'s messages kept as context for the next
-        message to the local agent in ``group_id``
-        (:class:`~agentconnect.adapter.Withdraws`)."""
+    def withdraw(
+        self, group_id: str, identity: str, instances: Collection[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Forget ``identity``'s messages (only its ``instances``', when
+        given) kept as context for the next message to the local agent in
+        ``group_id`` (:class:`~agentconnect.adapter.Withdraws`)."""
         context = self._context.get(group_id)
         if context is None:
             return []
-        gone = [e for e in context if e["sender"] == identity]
-        kept = [e for e in context if e["sender"] != identity]
+
+        def theirs(item: tuple[str, dict[str, Any]]) -> bool:
+            instance, entry = item
+            return bool(entry["sender"] == identity) and (
+                instances is None or instance in instances
+            )
+
+        gone = [item[1] for item in context if theirs(item)]
+        kept = [item for item in context if not theirs(item)]
         context.clear()
         context.extend(kept)
         return [
@@ -491,7 +502,7 @@ class A2AAdapter:
         }
         context = self._context.get(d.group_id)
         if context is not None and len(context) > 0:
-            meta["context_messages"] = list(context)
+            meta["context_messages"] = [entry for _, entry in context]
         peer_meta = convert.to_json(peer).get("metadata")
         if peer_meta:
             meta["peer_metadata"] = peer_meta
