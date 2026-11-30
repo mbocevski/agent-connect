@@ -64,11 +64,18 @@ struct Store {
     ending: HashSet<(String, String)>,
     /// (msg_id, decision, reason, adapter)
     audit: Vec<(String, &'static str, &'static str, String)>,
+    /// Each group's members: (identity, role).
+    members: HashMap<String, Vec<(String, String)>>,
+    /// Groups this machine left (or was removed from): nothing more is
+    /// handed over from them.
+    left: HashSet<String>,
+    /// Runtime calls made through `op` (what a handler asked for).
+    ops: Vec<(String, String)>,
 }
 
 impl Store {
     fn is_ending(&self, group: &str, sender: &str) -> bool {
-        self.ending.contains(&(group.to_owned(), sender.to_owned()))
+        self.left.contains(group) || self.ending.contains(&(group.to_owned(), sender.to_owned()))
     }
 }
 
@@ -127,11 +134,14 @@ struct Inner {
     closing_now: Notify,
     running: AtomicU64,
     idle: Notify,
+    /// Handlers started on the Python side that haven't reported back yet.
+    live: AtomicU64,
+    live_zero: Notify,
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     failpoints: Mutex<HashMap<String, Arc<Failpoint>>>,
     stats: Mutex<Stats>,
     /// Hand-overs go through the dispatcher thread (batched), when set.
-    dispatch: Mutex<Option<std::sync::mpsc::Sender<Req>>>,
+    dispatch: Mutex<Option<std::sync::mpsc::Sender<Job>>>,
     cfg: Config,
 }
 
@@ -304,11 +314,18 @@ fn prepare<'py>(
             d
         };
         let tx = Mutex::new(Some(tx));
+        inner.live.fetch_add(1, Ordering::SeqCst);
+        let live = Arc::downgrade(inner);
         let done = PyCFunction::new_closure(
             py,
             None,
             None,
             move |args: &Bound<'_, PyTuple>, _kw: Option<&Bound<'_, PyDict>>| -> PyResult<()> {
+                if let Some(i) = live.upgrade() {
+                    if i.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        i.live_zero.notify_waiters();
+                    }
+                }
                 let kind: String = args.get_item(0)?.extract()?;
                 let value = args.get_item(1)?;
                 let value = if value.is_none() { None } else { Some(value.str()?.to_string()) };
@@ -373,7 +390,20 @@ struct Req {
 /// The one thread that takes the GIL for hand-overs: it drains what the
 /// workers asked for, prepares the batch under one GIL acquisition and
 /// starts it with one `call_soon_threadsafe`.
-fn dispatcher(weak: std::sync::Weak<Inner>, rx: std::sync::mpsc::Receiver<Req>) {
+/// What a Rust-side call made from Python resolves to.
+enum Value {
+    Int(usize),
+    Members(Vec<(String, String)>),
+}
+
+/// The dispatcher's work: a hand-over to start, or a Python future (a call
+/// a handler made into Rust) to resolve.
+enum Job {
+    Hand(Req),
+    Done(Py<PyAny>, Value),
+}
+
+fn dispatcher(weak: std::sync::Weak<Inner>, rx: std::sync::mpsc::Receiver<Job>) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         while batch.len() < 4096 {
@@ -386,17 +416,39 @@ fn dispatcher(weak: std::sync::Weak<Inner>, rx: std::sync::mpsc::Receiver<Req>) 
         lock(&inner.stats).batches.push(batch.len() as u64);
         attach_timed(&inner, |py| {
             let starts = PyList::empty(py);
-            for req in batch {
-                let Req { adapter, seq, tx, call } = req;
-                if let Ok(c) = prepare(py, &inner, adapter, seq, tx) {
-                    if let Ok(start) = c.getattr("start") {
-                        let _ = starts.append(start);
-                        let _ = call.send(c.unbind());
+            let done = PyList::empty(py);
+            for job in batch {
+                match job {
+                    Job::Hand(Req { adapter, seq, tx, call }) => {
+                        if let Ok(c) = prepare(py, &inner, adapter, seq, tx) {
+                            if let Ok(start) = c.getattr("start") {
+                                let _ = starts.append(start);
+                                let _ = call.send(c.unbind());
+                            }
+                        }
+                    }
+                    Job::Done(fut, value) => {
+                        let v = match value {
+                            Value::Int(n) => Ok(n.into_pyobject(py).map(|b| b.into_any()).unwrap_or_else(|e| match e {})),
+                            Value::Members(m) => m.into_pyobject(py).map(|b| b.into_any()),
+                        };
+                        if let Ok(v) = v {
+                            let _ = done.append((fut, v));
+                        }
                     }
                 }
             }
-            if let Ok(start_all) = inner.bridge.bind(py).getattr("start_all") {
-                let _ = inner.event_loop.bind(py).call_method1("call_soon_threadsafe", (start_all, starts));
+            let bridge = inner.bridge.bind(py);
+            let lp = inner.event_loop.bind(py);
+            if !starts.is_empty() {
+                if let Ok(f) = bridge.getattr("start_all") {
+                    let _ = lp.call_method1("call_soon_threadsafe", (f, starts));
+                }
+            }
+            if !done.is_empty() {
+                if let Ok(f) = bridge.getattr("resolve_all") {
+                    let _ = lp.call_method1("call_soon_threadsafe", (f, done));
+                }
             }
         });
     }
@@ -407,7 +459,7 @@ async fn hand_over(inner: &Arc<Inner>, adapter: usize, seq: u64) -> Outcome {
     let dispatch = lock(&inner.dispatch).clone();
     let started: PyResult<Py<PyAny>> = if let Some(dispatch) = dispatch {
         let (ctx, crx) = oneshot::channel();
-        if dispatch.send(Req { adapter, seq, tx, call: ctx }).is_err() {
+        if dispatch.send(Job::Hand(Req { adapter, seq, tx, call: ctx })).is_err() {
             return Outcome::Retry;
         }
         crx.await.map_err(|_| PyRuntimeError::new_err("not started"))
@@ -580,6 +632,27 @@ fn rt() -> &'static tokio::runtime::Runtime {
     pyo3_async_runtimes::tokio::get_runtime()
 }
 
+impl Runtime {
+    fn batched<'py>(
+        &self,
+        py: Python<'py>,
+        work: impl FnOnce(&mut Store) -> Value + Send + 'static,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if self.inner.closing.load(Ordering::SeqCst) {
+            return Err(PyRuntimeError::new_err("closed"));
+        }
+        let dispatch = lock(&self.inner.dispatch).clone().ok_or_else(|| PyRuntimeError::new_err("no dispatcher"))?;
+        let fut = self.inner.event_loop.bind(py).call_method0("create_future")?;
+        let handle = fut.clone().unbind();
+        let inner = self.inner.clone();
+        rt().spawn(async move {
+            let value = work(&mut lock(&inner.store));
+            let _ = dispatch.send(Job::Done(handle, value));
+        });
+        Ok(fut)
+    }
+}
+
 #[pymethods]
 impl Runtime {
     #[new]
@@ -621,6 +694,8 @@ impl Runtime {
             closing_now: Notify::new(),
             running: AtomicU64::new(0),
             idle: Notify::new(),
+            live: AtomicU64::new(0),
+            live_zero: Notify::new(),
             workers: Mutex::new(Vec::new()),
             failpoints: Mutex::new(HashMap::new()),
             stats: Mutex::new(Stats::default()),
@@ -764,6 +839,106 @@ impl Runtime {
         })
     }
 
+    fn set_members(&self, py: Python<'_>, group: String, members: Vec<(String, String)>) {
+        let inner = self.inner.clone();
+        py.detach(move || {
+            lock(&inner.store).members.insert(group, members);
+        });
+    }
+
+    /// A store read, synchronous across the boundary (what a handler's
+    /// `human_group` needs): the group's members.
+    fn info(&self, py: Python<'_>, group: String) -> Vec<(String, String)> {
+        let inner = self.inner.clone();
+        py.detach(move || lock(&inner.store).members.get(&group).cloned().unwrap_or_default())
+    }
+
+    /// The same read as a Rust future Python awaits (a round trip through
+    /// tokio, the way a call that does I/O would cross).
+    fn info_async<'py>(&self, py: Python<'py>, group: String) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(lock(&inner.store).members.get(&group).cloned().unwrap_or_default())
+        })
+    }
+
+    /// A runtime call that changes state (a send, an approval, a role):
+    /// recorded, synchronous.
+    fn op(&self, py: Python<'_>, name: String, group: String) -> PyResult<usize> {
+        if self.inner.closing.load(Ordering::SeqCst) {
+            return Err(PyRuntimeError::new_err("closed"));
+        }
+        let inner = self.inner.clone();
+        Ok(py.detach(move || {
+            let mut store = lock(&inner.store);
+            store.ops.push((name, group));
+            store.ops.len()
+        }))
+    }
+
+    /// The same call as a Rust future.
+    fn op_async<'py>(&self, py: Python<'py>, name: String, group: String) -> PyResult<Bound<'py, PyAny>> {
+        if self.inner.closing.load(Ordering::SeqCst) {
+            return Err(PyRuntimeError::new_err("closed"));
+        }
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut store = lock(&inner.store);
+            store.ops.push((name, group));
+            Ok(store.ops.len())
+        })
+    }
+
+    /// `op_async` with its completion batched through the dispatcher: an
+    /// asyncio future made on the loop, resolved with others in one
+    /// callback, instead of a GIL acquisition per completion on a tokio
+    /// thread.
+    fn op_batched<'py>(&self, py: Python<'py>, name: String, group: String) -> PyResult<Bound<'py, PyAny>> {
+        self.batched(py, move |store| {
+            store.ops.push((name, group));
+            Value::Int(store.ops.len())
+        })
+    }
+
+    fn info_batched<'py>(&self, py: Python<'py>, group: String) -> PyResult<Bound<'py, PyAny>> {
+        self.batched(py, move |store| Value::Members(store.members.get(&group).cloned().unwrap_or_default()))
+    }
+
+    fn ops(&self, py: Python<'_>) -> Vec<(String, String)> {
+        let inner = self.inner.clone();
+        py.detach(move || lock(&inner.store).ops.clone())
+    }
+
+    /// This machine leaves `group` (or was removed): its pending rows are
+    /// dropped and nothing more from it is handed over. Synchronous and
+    /// safe from inside that group's own handler: it never waits for the
+    /// group's worker.
+    fn leave(&self, py: Python<'_>, group: String) -> usize {
+        let inner = self.inner.clone();
+        py.detach(move || {
+            let mut store = lock(&inner.store);
+            store.left.insert(group.clone());
+            let mut dropped = Vec::new();
+            for row in store.rows.values_mut() {
+                if row.group == group && row.state == State::Pending {
+                    row.state = State::Dropped;
+                    dropped.push(row.msg_id.clone());
+                }
+            }
+            let n = dropped.len();
+            for m in dropped {
+                store.audit.push((m, "drop", "left", String::new()));
+            }
+            n
+        })
+    }
+
+    /// Handlers started and not finished (cancelled ones included until
+    /// they stop).
+    fn live_handlers(&self) -> u64 {
+        self.inner.live.load(Ordering::SeqCst)
+    }
+
     /// Whether the caller is a handler this runtime started.
     fn in_handler(&self, py: Python<'_>) -> PyResult<bool> {
         self.inner.bridge.bind(py).getattr("in_handler")?.call0()?.extract()
@@ -790,6 +965,12 @@ impl Runtime {
             }
             for h in handles {
                 let _ = h.await;
+            }
+            // The cancelled handlers have to have stopped: aclose() never
+            // returns while one still runs and could call back in.
+            while inner.live.load(Ordering::SeqCst) > 0 {
+                let zero = inner.live_zero.notified();
+                let _ = tokio::time::timeout(Duration::from_millis(10), zero).await;
             }
         };
         if from_handler {

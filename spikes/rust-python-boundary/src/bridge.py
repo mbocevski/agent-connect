@@ -93,6 +93,13 @@ def start_all(starts: list[Callable[[], None]]) -> None:
         start()
 
 
+def resolve_all(done: list[tuple[asyncio.Future[Any], Any]]) -> None:
+    """A dispatcher batch of results for calls handlers made into Rust."""
+    for fut, value in done:
+        if not fut.done():
+            fut.set_result(value)
+
+
 def in_handler() -> bool:
     return IN_HANDLER.get() is not None
 

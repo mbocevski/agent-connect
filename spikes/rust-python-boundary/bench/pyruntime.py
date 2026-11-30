@@ -82,6 +82,34 @@ class PyRuntime:
             else:
                 await asyncio.sleep(self.retry)
 
+    # What pi-connect's handlers call back into (as the Rust runtime has them).
+    members: dict[str, list[tuple[str, str]]]
+    ops_log: list[tuple[str, str]]
+    left: set[str]
+
+    def set_members(self, group: str, members: list[tuple[str, str]]) -> None:
+        self.__dict__.setdefault("members", {})[group] = members
+
+    def info(self, group: str) -> list[tuple[str, str]]:
+        return self.__dict__.setdefault("members", {}).get(group, [])
+
+    def op(self, name: str, group: str) -> int:
+        log = self.__dict__.setdefault("ops_log", [])
+        log.append((name, group))
+        return len(log)
+
+    def leave(self, group: str) -> int:
+        self.__dict__.setdefault("left", set()).add(group)
+        n = 0
+        for seq in self.by_group.get(group, []):
+            if self.rows[seq].state == "pending":
+                self.rows[seq].state = "dropped"
+                n += 1
+        return n
+
+    def live_handlers(self) -> int:
+        return 0
+
     def pending(self) -> int:
         return sum(1 for r in self.rows.values() if r.state == "pending")
 

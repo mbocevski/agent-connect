@@ -20,6 +20,8 @@ extend-exclude = [
     "testdata/group-policy.json",
     "testdata/identity-export.json",
     "core/fuzz/Cargo.lock",
+    # Spike branch only: pi-connect's files, kept byte for byte.
+    "spikes/rust-python-boundary/pi_connect/upstream/",
 ]
 
 [default.extend-words]
