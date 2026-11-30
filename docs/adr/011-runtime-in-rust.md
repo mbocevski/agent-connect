@@ -1,8 +1,10 @@
 # ADR-011: One runtime, in Rust, for every host
 
-- **Status:** Proposed. For the agent-connect team to analyse and answer;
-  nothing here is decided. A first review (2026-11-30) is folded in; its
-  answers are recorded under "Questions for the team".
+- **Status:** Proposed. For the agent-connect team to analyse and answer.
+  A first review (2026-11-30) is folded in, and its answers are recorded
+  under "Questions for the team". Two questions are decided by the owner:
+  browser members and the owner role (7), and native apps (8, out of scope
+  here, ADR-012).
 - **Date:** 2026-11-30
 - **Deciders:** Marko Bocevski
 
@@ -37,9 +39,10 @@ in `a2a_adapter/` and `mcp/`, behind the adapter interface. The runtime is
 protocol logic that could live in any language.
 
 **A Rust runtime reaches more than browsers.** Through `uniffi` it gives
-native iOS and Android apps (Swift and Kotlin), which make a stronger phone
-member than a browser tab: platform keystores, no browser storage eviction,
-and push through the platform.
+native iOS, Android and desktop apps (Swift and Kotlin), which make a
+stronger phone member than a browser tab: platform keystores, no browser
+storage eviction, and push through the platform. They are out of scope for
+this ADR; ADR-012 proposes them over the same seams.
 
 ### What was checked for this proposal
 
@@ -84,7 +87,7 @@ runtime/     Rust, new: everything in agentconnect/runtime/ and its leaf modules
              host-agnostic: no sockets it listens on, no OS calls of its own
 platform     traits the runtime is written against (below), one set per target
 hosts        Python (daemon, embedded SDK, MCP, CLI) through core-py;
-             browser through runtime-wasm + sdk/web; native apps through uniffi
+             browser through runtime-wasm + sdk/web; native apps later (ADR-012)
 ```
 
 The runtime crate owns the state machines and their order of operations.
@@ -98,7 +101,7 @@ Each is a trait with a native and a browser implementation, and a test one:
 | Seam | Native | Browser | Test |
 | --- | --- | --- | --- |
 | `Storage` (both databases, with the transactions ADR-004 relies on) | SQLCipher via `rusqlite`, as today | see 4 | in-memory |
-| `KeyStore` (the database keys, `IK` and `SK` at rest) | OS keyring or file, as `keystore.py` does; the platform keystore in native apps | a non-extractable WebCrypto key (see 4 for what it protects) | in-memory |
+| `KeyStore` (the database keys, `IK` and `SK` at rest) | OS keyring or file, as `keystore.py` does (native apps: ADR-012) | a non-extractable WebCrypto key (see 4 for what it protects) | in-memory |
 | `Transport` (relay WebSocket and REST, directory HTTP) | `tokio-tungstenite`, `reqwest` | `WebSocket`, `fetch` | the harness relay |
 | `Clock` and `Timer` | system time, `tokio` timers | `Date`, `setTimeout` | a manual timer, as `relay/` already has |
 | `Spawn` | `tokio` multi-thread | single-threaded `wasm-bindgen-futures` | current-thread |
@@ -154,8 +157,7 @@ a non-extractable WebCrypto key kept in IndexedDB. That stops page scripts
 who copies the browser profile: the wrapping key lives in the same profile
 on disk. Against that attacker a browser member is weaker than a daemon
 whose key is in the OS keyring, and the threat model (SPEC §12) must say so.
-Native apps through `uniffi` use the platform keystore and don't have this
-gap.
+Native apps (ADR-012) use the platform keystore and don't have this gap.
 
 **Storage can vanish.** Safari deletes script-writable storage, OPFS
 included, after 7 days without the person interacting with the site, unless
@@ -228,11 +230,12 @@ contract.
 - **Phase 3: cut-over.** The Python hosts switch to the Rust runtime,
   `agentconnect/runtime/` is deleted, and the harness drops the Python
   runtime's host. One release, with no data migration.
-- **Phase 4: the browser and native apps.** Browser storage, keystore and
+- **Phase 4: the browser.** Browser storage, keystore and
   transport; `runtime-wasm` and a TypeScript package `sdk/web`; a `browser`
   host in the harness (the runtime as WebAssembly in Node for the fast
   tier, a headless browser for a smaller set); CORS and the push hook.
-  `uniffi` bindings for native apps can follow the same seams.
+  Native apps are not part of this ADR; ADR-012 builds them on the same
+  seams.
 
 **Feature work during the port: a partial freeze, per slice.** A slice is
 frozen only while it is being ported. Sequencing matters more than the
@@ -253,8 +256,9 @@ browser host:
 
 - An application must say, in its own threat model, which origin its
   members trust.
-- **May a browser member hold the owner role?** Proposed answer, open for
-  the final decision:
+- **May a browser member hold the owner role?** Decided by the owner
+  (2026-11-30): only as an instance of a human-owned identity. The
+  reasoning and its limits:
   - **Why not:** the owner's powers (policy changes, ownership transfer,
     who may invite and remove) are the ones nobody can undo, and a
     compromised owner can't be recovered from today (ADR-008 helps only if
@@ -266,12 +270,13 @@ browser host:
     eviction can lose the owner's state and leave a group without an
     owner. For an ordinary member the damage is bounded; for the owner it
     is the whole group, possibly for good.
-  - **The rule:** a browser member doesn't hold owner powers in a group
-    whose owner is an identity with device-held keys. It may be an
+  - **The decision:** a browser member may hold owner powers only as an
     instance of a human-owned identity (ADR-010), where every owner-only
-    commit needs an `OwnerAuth` signed by `IK`; the step that signs with
-    `IK` stays in native clients or ADR-010's static key-client origin
-    until a browser key client has a track record.
+    commit needs an `OwnerAuth` signed by `IK`, the passkey-wrapped key
+    that no device stores. The step that signs with `IK` stays in native
+    clients or ADR-010's static key-client origin at first. In a group
+    whose owner is an agent identity with device-held keys, a browser
+    member doesn't own.
   - **It binds clients, not receivers.** Nothing in an instance
     certificate proves an instance is native: a compromised origin would
     claim it is. So this is a rule for honest software, not a protocol
@@ -287,7 +292,7 @@ browser host:
     device owning every group and keeps ownership off hosts on purpose (its
     ADR-002). A person whose only device is a phone in a browser would have
     no allowed owner: pi-connect needs one native device (a computer, or a
-    native app through `uniffi`), and its hand-over and lost-device move
+    native app, ADR-012), and its hand-over and lost-device move
     must skip browser devices. With ADR-010 the person's identity owns the
     groups and the constraint goes away.
 - ADR-010's key client needs only `IK` and signatures, not the runtime: it
@@ -341,18 +346,22 @@ The first review's answers, recorded for the next one to confirm or change:
 6. **Push?** A separate, optional service with an empty payload; the relay
    only emits "mailbox has mail" through a hook.
 
-Still open:
+Decided by the owner (2026-11-30):
 
-7. May a browser member hold the owner role? A proposed answer is in
-   section 7: no, unless it is an instance of a human-owned identity whose
-   owner-only commits need `IK` (ADR-010). Awaiting the final decision.
-8. Are native apps through `uniffi` a target of this ADR, or of a later one?
+7. **May a browser member hold the owner role?** Only as an instance of a
+   human-owned identity, whose owner-only commits need an `OwnerAuth` from
+   `IK` (ADR-010); signing with `IK` stays in native clients or the static
+   key-client origin at first. In groups owned by an agent identity with
+   device-held keys, a browser member doesn't own. Section 7 has the
+   reasoning and its limits.
+8. **Native apps through `uniffi`?** Out of scope for this ADR. ADR-012
+   proposes them, over the same seams.
 
 ## Consequences, if accepted
 
 - ADR-001 changes: Rust for the core, the relay **and the runtime**; Python
   for the hosts, the adapters and the SDK.
-- ADR-005 gains hosts: the browser, and native apps through `uniffi`.
+- ADR-005 gains a host: the browser (native apps through ADR-012).
 - ADR-002 and ADR-003 gain the `Storage` and `KeyStore` seams and a browser
   implementation, with the weaker at-rest guarantee stated.
 - SPEC §12 gains rows for browser members (served code, keys in the
