@@ -788,3 +788,16 @@ fn a_seeded_rng_is_available_to_tests() {
         Rng::for_test("limits").array::<4>().unwrap()
     );
 }
+
+#[test]
+fn floats_read_back_exactly_as_python_reads_them() {
+    // The parser rounds correctly (`serde_json`'s `float_roundtrip`), as
+    // Python's does: the shortest text of a float reads back as that float.
+    let text = "-96507956073662.19";
+    let parsed = loads(text.as_bytes(), MAX_DEPTH).unwrap();
+    assert_eq!(
+        parsed.as_f64().unwrap().to_bits(),
+        text.parse::<f64>().unwrap().to_bits()
+    );
+    assert_eq!(part_size(&parsed), text.len());
+}

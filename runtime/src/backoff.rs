@@ -55,8 +55,10 @@ impl Backoff {
     #[must_use]
     pub fn ceiling(&self, attempt: u32) -> f64 {
         // The exponent is clamped, so a huge attempt count can't overflow.
-        let exponent = i32::try_from(attempt.min(64)).unwrap_or(64);
-        self.cap.min(self.base * self.factor.powi(exponent))
+        // `powf` is C's `pow`, as Python's `**` on floats, so the ceilings
+        // are the Python's to the last bit (testdata/runtime-leaves.json).
+        self.cap
+            .min(self.base * self.factor.powf(f64::from(attempt.min(64))))
     }
 
     /// The next delay, in seconds (the Python's `next`).

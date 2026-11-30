@@ -484,7 +484,12 @@ fn python_float(f: f64) -> String {
     }
 }
 
-fn part_size(part: &Value) -> usize {
+/// A part's size as [`content_problem`] measures a `file` part: the bytes
+/// of Python's canonical JSON of it (sorted keys, everything outside
+/// printable ASCII escaped, floats as Python's `repr`), so a limit falls at
+/// the same byte in both runtimes.
+#[must_use]
+pub fn part_size(part: &Value) -> usize {
     let mut out = String::new();
     python_canonical(part, &mut out);
     out.len()

@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 agentconnect-core.workspace = true
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
 thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true

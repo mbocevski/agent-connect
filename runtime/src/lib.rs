@@ -12,6 +12,11 @@
 //! - [`limits`]: the SPEC §10.2 endpoint limits and the §7.2 kind, part and
 //!   depth checks (`agentconnect.limits`)
 //!
+//! "The same behaviour" is checked, not only asserted: the Python modules
+//! write their answers for seeded random and edge inputs to
+//! `testdata/runtime-leaves.json` (`scripts/gen_runtime_vectors.py`), and
+//! `tests/leaf_vectors.rs` checks that this crate answers the same.
+//!
 //! # Design rules from spike A
 //!
 //! Spike A (`docs/spikes/rust-python-boundary.md`) found that a Rust runtime
