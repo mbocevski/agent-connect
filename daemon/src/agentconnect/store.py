@@ -1237,6 +1237,16 @@ class Store:
             (group_id, peer, count, json.dumps(committers[-16:])),
         )
 
+    def fail_queued_add(self, request_id: str) -> None:
+        """The queued Add of a join request fails: the request was handed back
+        to the human, so no retry of it may build the Add."""
+        self._db.execute(
+            "UPDATE outbox SET state = 'failed' WHERE state = 'queued' AND kind = 'commit' "
+            "AND json_extract(payload, '$.intent.type') = 'add' "
+            "AND json_extract(payload, '$.intent.request_id') = ?",
+            (request_id,),
+        )
+
     def drop_queued_sas(self) -> int:
         """Queued ceremony messages of runs a restart ended: never sent."""
         rows = self._all(

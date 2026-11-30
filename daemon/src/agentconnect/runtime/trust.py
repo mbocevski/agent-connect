@@ -316,6 +316,7 @@ class RuleService:
             if approval is not None and approval["status"] in ("pending", "approving"):
                 engine.store.set_approval_status(request_id, "expired")
             engine.store.end_auto_connection(group_id, identity, engine.now())
+            engine.store.fail_queued_add(request_id)
 
     async def relay_quota_reached(self, rule: str) -> None:
         """The relay refused a group a rule's approval needed with

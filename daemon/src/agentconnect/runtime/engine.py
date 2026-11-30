@@ -5219,6 +5219,9 @@ class Engine:
         with self.store.tx():
             self.store.set_approval_status(request_id, "pending")
             self.store.end_auto_connection(group_id, identity, self.now())
+            # In the same transaction: a crash after this can't leave the
+            # intent queued for a retry to build.
+            self.store.fail_queued_add(request_id)
         LOG.info("join_rule_withdrawn")
         raise DaemonError("rule_withdrawn", "the rule no longer approves this request")
 

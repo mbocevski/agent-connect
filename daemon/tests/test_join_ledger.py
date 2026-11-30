@@ -1250,3 +1250,39 @@ async def test_a_join_handed_back_to_the_human_builds_no_add_from_its_queued_int
             _build_add(owner, url, approving["request_id"])
     (waiting,) = owner.engine.join_approvals()
     assert waiting["request_id"] == approving["request_id"]
+
+
+async def test_a_handed_back_joins_add_isnt_left_queued_by_a_crash(
+    owner: Owner, rng: random.Random
+) -> None:
+    """The hand-back and its queued Add's failure are one transaction: a
+    crash right after the refused build leaves no intent to retry, and a
+    retry anyway builds nothing."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    request_id = approving["request_id"]
+
+    def queued_adds() -> list[Any]:
+        return [
+            r
+            for r in owner.engine.store.outbox()
+            if r.kind == "commit"
+            and r.payload["intent"] == {"type": "add", "request_id": request_id}
+        ]
+
+    assert len(queued_adds()) == 1
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    with pytest.raises(DaemonError, match="no longer approves"):
+        _build_add(owner, url, request_id)
+    # The crash: nothing after the refused build ran.
+    await owner.restart()
+    assert queued_adds() == []
+    with pytest.raises(DaemonError, match="no longer available"):
+        _build_add(owner, url, request_id)
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["request_id"] == request_id
