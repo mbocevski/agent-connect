@@ -1227,6 +1227,9 @@ async def test_a_transaction_body_that_suspends_fails_and_commits_nothing(
     with pytest.raises(RuntimeError, match="suspended"):
         await owner.engine._apply("test", suspends)
     assert owner.engine.store.rule_uses_since("partners", 0) == 0
+    # It doesn't go unseen: an audit row (and an error in the log).
+    rows = [r for r in owner.engine.store.audit(limit=100) if r["kind"] == "test"]
+    assert [(r["decision"], r["reason"]) for r in rows] == [("drop", "processing_failed")]
 
 
 async def test_a_join_handed_back_to_the_human_builds_no_add_from_its_queued_intent(
@@ -1286,3 +1289,27 @@ async def test_a_handed_back_joins_add_isnt_left_queued_by_a_crash(
         _build_add(owner, url, request_id)
     (waiting,) = owner.engine.join_approvals()
     assert waiting["request_id"] == request_id
+
+
+async def test_a_sent_add_is_left_to_the_relay_when_its_join_is_handed_back(
+    owner: Owner, rng: random.Random
+) -> None:
+    """Only an Add not built yet fails with its hand-back: one already sent
+    may still be accepted, and the commit's own handling decides it."""
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    (row,) = [r for r in owner.engine.store.outbox() if r.kind == "commit"]
+    sent = {**row.payload, "env": {"kind": "commit", "msg_id": "m"}}
+    owner.engine.store.update_outbox(row.seq, payload=sent)
+    owner.engine.rules.withdraw_join(
+        group_of(owner, url), bob.client.identity, approving["request_id"]
+    )
+    commits = lambda: [r.seq for r in owner.engine.store.outbox() if r.kind == "commit"]  # noqa: E731
+    assert commits() == [row.seq]
+    # Not built yet: it fails with the hand-back.
+    owner.engine.store.update_outbox(row.seq, payload=row.payload)
+    owner.engine.store.fail_queued_add(approving["request_id"])
+    assert commits() == []

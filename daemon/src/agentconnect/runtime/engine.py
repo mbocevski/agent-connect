@@ -276,6 +276,10 @@ INVITE_WARNING = (
 )
 
 
+class BodySuspendedError(RuntimeError):
+    """A transaction's body suspended (:meth:`Engine._apply`): a bug."""
+
+
 def _run_to_end(path: str, coro: Coroutine[Any, Any, str]) -> str:
     """Run a transaction's body to its end in one step. It must not suspend
     (:meth:`Engine._apply`): if it does, it is closed and this raises, so
@@ -286,7 +290,7 @@ def _run_to_end(path: str, coro: Coroutine[Any, Any, str]) -> str:
         return str(done.value)
     coro.close()
     msg = f"{path}: a transaction's body suspended"
-    raise RuntimeError(msg)
+    raise BodySuspendedError(msg)
 
 
 class DaemonError(Exception):
@@ -1440,6 +1444,20 @@ class Engine:
             with self.store.tx():
                 result = _run_to_end(path, body())
                 self.failpoints.hit(f"{path}.in_tx")
+        except BodySuspendedError:
+            # Rolled back: what it handled is lost, so say so where it shows.
+            LOG.error("transaction_body_suspended", path=path)
+            self.safety.audit(
+                "",
+                "local",
+                sender="daemon",
+                msg_id="",
+                kind=path,
+                size=0,
+                decision="drop",
+                reason="processing_failed",
+            )
+            raise
         finally:
             self._batch = self._after = None
         self.failpoints.hit(f"{path}.after_tx")
