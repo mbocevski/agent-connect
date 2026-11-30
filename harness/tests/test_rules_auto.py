@@ -19,7 +19,7 @@ from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
 from agentconnect.sockets import bind_path
 from agentconnect.sse import SseAdapter
 from agentconnect.tokens import API_TOKEN_FILE
-from agentconnect_harness.cluster import Cluster, Node, unpaired, verify
+from agentconnect_harness.cluster import WAIT, Cluster, EmbeddedTap, Node, unpaired, verify
 from agentconnect_harness.proxy import RelayProxy
 
 Proxy = Callable[[Node], RelayProxy]
@@ -657,3 +657,80 @@ async def test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connect
     replay = [resumed.queue.get_nowait() for _ in range(resumed.queue.qsize())]
     for item in unread + replay:
         assert item.payload.get("msg_id") != msg_id
+
+
+# -- a delivery waiting for the embedded SDK to take deliveries -----------------------
+
+
+async def _parked(a: Node, b: Node, gid: str, park: Callable[[], Any]) -> str:
+    """Bob's message, handed to alice's SDK adapter while it takes no
+    deliveries (``park``): the delivery waits inside the adapter."""
+    tap = a.adapter
+    assert isinstance(tap, EmbeddedTap)
+    inner = tap.inner
+    assert inner is not None
+    # Everything of bob's before it first (his capabilities): delivered in order.
+    first = b.daemon.send_message(gid, {"text": "from bob, earlier"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, first) == "done")
+    await park()
+    msg_id = b.daemon.send_message(gid, {"text": "from bob, waiting for the SDK"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "pending")
+
+    async def waiting() -> None:
+        while not inner.waiting:  # noqa: ASYNC110
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(waiting(), WAIT)
+    return msg_id
+
+
+def _handled(a: Node, msg_id: str) -> list[Any]:
+    return [m for m in a.handled if getattr(m, "msg_id", None) == msg_id]
+
+
+@pytest.mark.hosts("embedded")
+async def test_a_delivery_waiting_for_a_paused_sdk_isnt_handed_over_after_the_end(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    tap = a.adapter
+    assert isinstance(tap, EmbeddedTap)
+    inner = tap.inner
+    assert inner is not None
+
+    async def pause() -> None:
+        inner.pause()
+
+    msg_id = await _parked(a, b, gid, pause)
+    await a.daemon.rules.revoke(gid)
+    await a.wait(_gone(a, b, gid))
+    inner.open()
+    await a.idle()
+    await a.wait(lambda: not inner.waiting)
+    assert _handled(a, msg_id) == []
+    assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
+    assert _decisions(a, msg_id) == [("deliver", ""), ("drop", "connection_ending")]
+
+
+@pytest.mark.hosts("embedded")
+async def test_a_delivery_waiting_for_the_sdk_to_serve_isnt_handed_over_after_the_end(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime is up, but the SDK isn't serving (not yet, or no more)."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    tap = a.adapter
+    assert isinstance(tap, EmbeddedTap)
+    inner = tap.inner
+    assert inner is not None
+    msg_id = await _parked(a, b, gid, a._stop_serving)
+    await a.daemon.rules.revoke(gid)
+    await a.wait(_gone(a, b, gid))
+    assert a.sdk is not None
+    ready = asyncio.Event()
+    a._serving = asyncio.ensure_future(a.sdk.serve(ready=ready))
+    await asyncio.wait_for(ready.wait(), WAIT)
+    await a.idle()
+    await a.wait(lambda: not inner.waiting)
+    assert _handled(a, msg_id) == []
+    assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
+    assert _decisions(a, msg_id) == [("deliver", ""), ("drop", "connection_ending")]

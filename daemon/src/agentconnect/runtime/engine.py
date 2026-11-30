@@ -879,6 +879,8 @@ class Engine:
         # Where each (group, adapter) delivery worker got to (a seq), and the
         # adapter list each group's rows were last settled for.
         self._cursors: dict[tuple[str, str], int] = {}
+        # The inbox row of the delivery an adapter has now: (group, sender, msg_id).
+        self._handing: dict[tuple[str, str, str], int] = {}
         # Bumped when an older row of the group becomes pending (an approved
         # hold): a worker mid-delivery then doesn't move its cursor past it.
         self._cursor_gen: dict[str, int] = {}
@@ -965,6 +967,9 @@ class Engine:
             bind = getattr(adapter, "bind_store", None)
             if bind is not None:
                 bind(self.store)  # optional hook: adapters that keep a durable feed
+            bind_deliverable = getattr(adapter, "bind_deliverable", None)
+            if bind_deliverable is not None:
+                bind_deliverable(self._deliverable)  # optional hook: adapters that wait first
             bind_clock = getattr(adapter, "bind_clock", None)
             if bind_clock is not None:
                 bind_clock(self.clock)  # optional hook: adapters that stamp what they keep
@@ -4186,6 +4191,20 @@ class Engine:
             )
         self._failed_counted(key, reported=count is not None)
 
+    async def _hand_over_row(
+        self, adapter: Adapter, view: GroupView, delivery: Delivery, seq: int
+    ) -> DeliveryResult:
+        """:meth:`_hand_over` for inbox row ``seq``, which the adapter may
+        check while it holds it (:meth:`_deliverable`). A row dropped
+        meanwhile (its sender's connection ended) stays dropped whatever the
+        adapter answers: :meth:`Store.mark_delivered` leaves it as it is."""
+        handing = (delivery.group_id, delivery.sender.identity, delivery.msg_id)
+        self._handing[handing] = seq
+        try:
+            return await self._hand_over(adapter, view, delivery)
+        finally:
+            self._handing.pop(handing, None)
+
     async def _deliver_group(self, group_id: str, adapter: Adapter) -> None:
         """One group's pending deliveries to one adapter, in order, until
         none is left that it can take now; a ``RETRY`` waits out this
@@ -4216,7 +4235,7 @@ class Engine:
                 if view is None:
                     continue
                 self._keep_card(delivery)
-                result = await self._hand_over(adapter, view, delivery)
+                result = await self._hand_over_row(adapter, view, delivery, row.seq)
                 if result is DeliveryResult.ACK:
                     self.failpoints.hit("delivery.after_adapter")
                     # Recorded per adapter; done once every adapter has it.
@@ -4239,6 +4258,15 @@ class Engine:
                 await self._release(group_id)  # old pending messages stall it by age alone
             elif delivered == 0:
                 return  # nothing left, or only rows that can't go out yet
+
+    def _deliverable(self, delivery: Delivery) -> bool:
+        """Whether a delivery an adapter holds may still reach the agent:
+        its inbox row is still pending, and its sender's connection isn't
+        ending or ended (:meth:`_ending`)."""
+        seq = self._handing.get((delivery.group_id, delivery.sender.identity, delivery.msg_id))
+        if seq is not None and self.store.inbox_row_state(seq) != "pending":
+            return False
+        return self._ending(delivery.group_id, delivery.sender.identity) is None
 
     def drop_pending_from(self, group_id: str, identity: str) -> None:
         """Drop the group's deliveries from ``identity`` still waiting for

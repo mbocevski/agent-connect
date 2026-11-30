@@ -3161,8 +3161,11 @@ class Store:
 
     def mark_delivered(self, seq: int, adapter: str, targets: Sequence[str]) -> bool:
         """``adapter`` accepted inbox row ``seq``. Once every adapter of
-        ``targets`` has, the row is done (and its plaintext goes); True then."""
+        ``targets`` has, the row is done (and its plaintext goes); True then.
+        A row no longer pending (dropped meanwhile) is left as it is."""
         with self.tx():
+            if self.inbox_row_state(seq) != "pending":
+                return False
             self._db.execute(
                 "INSERT OR IGNORE INTO inbox_acks (inbox_seq, adapter) VALUES (?, ?)",
                 (seq, adapter),

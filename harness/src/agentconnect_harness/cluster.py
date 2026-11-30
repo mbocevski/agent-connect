@@ -173,6 +173,9 @@ class EmbeddedTap(RecordingAdapter):
     def bind_store(self, store: Any) -> None:
         self._callback().bind_store(store)
 
+    def bind_deliverable(self, check: Callable[[Delivery], bool]) -> None:
+        self._callback().bind_deliverable(check)
+
     @override
     async def deliver(
         self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
