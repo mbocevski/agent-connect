@@ -860,7 +860,7 @@ Everything here is the human token's. The agent hears of a connection only from
   (`human`), the peer stays in the group as an ordinary member under no rule
   and no lifetime, and your sends reach it again; a removal not sent yet is
   cancelled, and while one is in flight `--abandon` waits for it to land or
-  fail. A leave notice and the capabilities message are never held, so you can
+  fail. The daemon's own leave notice and capabilities message are never held, so you can
   always leave the group instead; everything else waits. An Agent Card held
   back meanwhile (a member joined) goes to the whole group once no connection
   in it is ending. Revoking disables nothing, and says so when a rule still matches.

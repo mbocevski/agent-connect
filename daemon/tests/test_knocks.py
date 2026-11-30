@@ -2840,3 +2840,21 @@ async def test_a_card_held_while_a_connection_ended_goes_out_once_it_has(
     assert sent.payload["inner"]["to"] == ["*"]
     gone(owner, gid, bob)  # nothing more to send
     assert len(cards()) == 1
+
+
+async def test_an_agents_own_capabilities_never_leave_while_a_connection_ends(
+    world: World, kinds: None
+) -> None:
+    """Only the daemon's own leave notice and capabilities are exempt: the
+    agent's, with a body it chose, is refused, whichever check stops it."""
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    await owner.engine.rules.revoke(gid, bob)
+    before = len(owner.engine.store.outbox())
+    with pytest.raises(DaemonError) as e:
+        owner.engine.send_message(gid, {"accepts": ["secret"]}, kind="control.capabilities")
+    assert e.value.code == "not_sent"  # the hold, first
+    with pytest.raises((DaemonError, ApiError)):  # the agent API
+        await owner.rt.agent.send(gid, {"accepts": ["x"]}, kind="control.capabilities")
+    assert len(owner.engine.store.outbox()) == before

@@ -5487,7 +5487,7 @@ class Engine:
         internal = internal or daemon_control
         # A leave notice and capabilities still go: they carry nothing of the
         # agent's. Everything else waits, the Agent Card included.
-        group = self._refuse_if_ending(group_id, held=kind not in UNHELD_KINDS)
+        group = self._refuse_if_ending(group_id, held=not (internal and kind in UNHELD_KINDS))
         if addressee is not None and not (
             _str_list(addressee) and 0 < len(addressee) <= MAX_ADDRESSEE
         ):
