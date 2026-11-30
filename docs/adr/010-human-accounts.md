@@ -12,10 +12,11 @@ think that way: *I* own my agents, on whatever device I happen to hold. The
 mismatch costs three things.
 
 - **A lost device that owns groups can't be removed** (SPEC
-  [§9.2](../../SPEC.md#92-authorisation-of-commits)). pi-connect, an
-  application that reaches a person's coding agents on several machines,
-  works around it by moving every group to a new one without the lost
-  device, and a thief who moves first wins. ADR-008 proposes an admin
+  [§9.2](../../SPEC.md#92-authorisation-of-commits)).
+  [pi-connect](https://github.com/mbocevski/pi-connect), an application that reaches a person's coding agents
+  on several machines, works around it by moving every group to a new one
+  without the lost device, and a thief who moves first wins (its
+  [ADR-005](https://github.com/mbocevski/pi-connect/blob/main/docs/adr/005-removing-a-lost-owner.md)). ADR-008 proposes an admin
   quorum; it still loses that race.
 - **Every new device pairs with emoji codes from another device.** It is
   safe, and it is the main reason nobody will use AgentConnect from a phone

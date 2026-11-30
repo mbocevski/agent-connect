@@ -14,12 +14,13 @@ member sends. Nothing tells the stale member: it sees fewer messages, never a
 wrong one (SPEC [§14.4](../../SPEC.md#144-forked-view-detected-by-sas) covers
 forks between members who compare codes; this member compares nothing).
 
-The case comes from pi-connect, an application that reaches a person's coding
-agents on several machines: each machine's sessions go to a group of that
+The case comes from [pi-connect](https://github.com/mbocevski/pi-connect), an application that reaches a person's
+coding agents on several machines: each machine's sessions go to a group of that
 machine and the person's devices. When a stolen device is removed, a relay
 that withholds the removal commit from the machine keeps it in the old epoch,
 and the stolen device keeps reading the machine's sessions. It needs both a
-compromised relay and the stolen device.
+compromised relay and the stolen device. Its [ADR-003](https://github.com/mbocevski/pi-connect/blob/main/docs/adr/003-fitting-agentconnect-v0.md) records the
+gap.
 
 ## Why no in-band check can be complete
 
