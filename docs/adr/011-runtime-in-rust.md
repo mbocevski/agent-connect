@@ -253,10 +253,43 @@ browser host:
 
 - An application must say, in its own threat model, which origin its
   members trust.
-- **Open question:** may a browser member hold the owner role of a group,
-  given that its origin can act as it at any time? A conservative answer is
-  no: browser members can be members or admins, and ownership stays with
-  native members.
+- **May a browser member hold the owner role?** Proposed answer, open for
+  the final decision:
+  - **Why not:** the owner's powers (policy changes, ownership transfer,
+    who may invite and remove) are the ones nobody can undo, and a
+    compromised owner can't be recovered from today (ADR-008 helps only if
+    the honest members act first). A browser member runs code fetched on
+    every load: an origin breach, a CDN or dependency compromise, a
+    malicious update or a single targeted response controls its keys and
+    leaves almost no trace, where native apps have signing, store review
+    and visible updates in between. Its keys at rest are weaker, and
+    eviction can lose the owner's state and leave a group without an
+    owner. For an ordinary member the damage is bounded; for the owner it
+    is the whole group, possibly for good.
+  - **The rule:** a browser member doesn't hold owner powers in a group
+    whose owner is an identity with device-held keys. It may be an
+    instance of a human-owned identity (ADR-010), where every owner-only
+    commit needs an `OwnerAuth` signed by `IK`; the step that signs with
+    `IK` stays in native clients or ADR-010's static key-client origin
+    until a browser key client has a track record.
+  - **It binds clients, not receivers.** Nothing in an instance
+    certificate proves an instance is native: a compromised origin would
+    claim it is. So this is a rule for honest software, not a protocol
+    guarantee: `sdk/web` refuses to take ownership, and native clients
+    don't hand ownership to an instance that declares itself a browser.
+  - **Admins are a different case.** An admin in a browser can, if its
+    origin is compromised, add a device of the attacker's, which keeps
+    reading after the browser member is removed. Unlike a compromised
+    owner, that is visible (every member sees the new member) and
+    recoverable (the owner removes it). Browser admins are allowed; an
+    application should make new members conspicuous.
+  - **What it costs applications.** pi-connect, before ADR-010, has one
+    device owning every group and keeps ownership off hosts on purpose (its
+    ADR-002). A person whose only device is a phone in a browser would have
+    no allowed owner: pi-connect needs one native device (a computer, or a
+    native app through `uniffi`), and its hand-over and lost-device move
+    must skip browser devices. With ADR-010 the person's identity owns the
+    groups and the constraint goes away.
 - ADR-010's key client needs only `IK` and signatures, not the runtime: it
   can ship earlier and independently of this ADR.
 
@@ -310,7 +343,9 @@ The first review's answers, recorded for the next one to confirm or change:
 
 Still open:
 
-7. May a browser member hold the owner role (section 7)?
+7. May a browser member hold the owner role? A proposed answer is in
+   section 7: no, unless it is an instance of a human-owned identity whose
+   owner-only commits need `IK` (ADR-010). Awaiting the final decision.
 8. Are native apps through `uniffi` a target of this ADR, or of a later one?
 
 ## Consequences, if accepted
