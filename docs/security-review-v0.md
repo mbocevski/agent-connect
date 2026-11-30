@@ -933,7 +933,8 @@ in [Threat model mapping](#threat-model-mapping) are "Not implemented".
   rules approved them: `evaluation._cap_reached` counts every rule's uses
   (`Store.all_rule_uses_since`), and a removed rule's uses stay in that
   count until they leave the window (`Store.delete_rule_uses`). Past it a
-  request goes to the human (cap `daily_ceiling`). A change is also
+  request a trusted rule matched waits for the human, and a knock that only
+  an `open` rule matched is dropped (cap `daily_ceiling`). A change is also
   refused when the enabled rules' configured `new_per_day` caps would add
   up to more than 80 (`RuleService._check_daily_total`). A relay
   `quota_exceeded` holds every rule at a cap for an hour (`relay_quota`).
