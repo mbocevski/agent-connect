@@ -233,6 +233,19 @@ CREATE TABLE IF NOT EXISTS trust_rules (
     purpose TEXT,
     fields TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auto_connections (
+    group_id TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    anchor TEXT NOT NULL,
+    via TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    rule_hash TEXT NOT NULL,
+    approved_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    PRIMARY KEY (group_id, identity)
+);
+CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
 CREATE TABLE IF NOT EXISTS joins (
     invite_id TEXT PRIMARY KEY,
     meta TEXT NOT NULL,
@@ -533,7 +546,10 @@ CREATE TABLE IF NOT EXISTS knock_requests (
     status TEXT NOT NULL,
     group_id TEXT,
     purpose TEXT,
-    decided_at INTEGER
+    decided_at INTEGER,
+    rule TEXT,
+    anchor TEXT,
+    rule_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS knock_requests_status ON knock_requests (status, lapses_at);
 CREATE TABLE IF NOT EXISTS knocks (
@@ -681,6 +697,9 @@ KNOCK_REQUEST_COLUMNS = (
     "group_id",
     "purpose",
     "decided_at",
+    "rule",
+    "anchor",
+    "rule_hash",
 )
 # Without `secret`: only knock_secret() reads it.
 KNOCK_COLUMNS = (
@@ -837,6 +856,7 @@ class Store:
             self._db.execute(
                 "ALTER TABLE approvals ADD COLUMN possession_proven INTEGER NOT NULL DEFAULT 0"
             )
+        self._migrate_knock_requests()
         invite_columns = {r[0] for r in self._all("SELECT name FROM pragma_table_info('invites')")}
         if "replica" not in invite_columns:
             self._db.execute("ALTER TABLE invites ADD COLUMN replica INTEGER NOT NULL DEFAULT 0")
@@ -1051,6 +1071,13 @@ class Store:
             f"UPDATE groups SET {sets} WHERE group_id = ?",  # noqa: S608
             (*values, group_id),
         )
+
+    def _migrate_knock_requests(self) -> None:
+        """The rule that approved a knock, and its anchor (ADR-007)."""
+        columns = {r[0] for r in self._all("SELECT name FROM pragma_table_info('knock_requests')")}
+        for column in ("rule", "anchor", "rule_hash"):
+            if column not in columns:
+                self._db.execute(f"ALTER TABLE knock_requests ADD COLUMN {column} TEXT")
 
     def delete_group(self, group_id: str) -> None:
         """Forget a group entirely: its row and its data (for a group nobody
@@ -1279,6 +1306,7 @@ class Store:
         with self.tx() as db:
             for table in (
                 "members",
+                "auto_connections",
                 "agent_cards",
                 "group_safety",
                 "task_decisions",
@@ -1954,12 +1982,14 @@ class Store:
     def open_knock_counts(
         self, door_id: str, directory: str, name: str, identity: str
     ) -> tuple[int, int]:
-        """Knocks waiting for the human (``pending``) on ``door_id``, and
-        those of ``identity`` on any door of the listing."""
+        """Knocks waiting for a decision on ``door_id`` (the human's, or a
+        rule's being carried out), and the open knocks of ``identity`` on any
+        door of the listing, including one being approved: SPEC 6.6.3 allows
+        one per identity, whoever decides it."""
         row = self._one(
-            "SELECT COALESCE(SUM(door_id = ?), 0), "
+            "SELECT COALESCE(SUM(door_id = ? AND status IN ('pending', 'auto')), 0), "
             "COALESCE(SUM(identity = ? AND directory = ? AND name = ?), 0) "
-            "FROM knock_requests WHERE status = 'pending'",
+            "FROM knock_requests WHERE status IN ('pending', 'auto', 'approving')",
             door_id,
             identity,
             directory,
@@ -2002,10 +2032,20 @@ class Store:
         )
         return cur.rowcount == 1
 
+    def knock_to_human(self, request_id: str) -> bool:
+        """A knock a standing rule decided waits for the human instead."""
+        cur = self._db.execute(
+            "UPDATE knock_requests SET status = 'pending', rule = NULL, anchor = NULL, "
+            "rule_hash = NULL "
+            "WHERE request_id = ? AND status = 'auto'",
+            (request_id,),
+        )
+        return cur.rowcount == 1
+
     def purge_knock_requests(self, before: int) -> None:
         """Forget decided requests decided before ``before``."""
         self._db.execute(
-            "DELETE FROM knock_requests WHERE status NOT IN ('pending', 'approving') "
+            "DELETE FROM knock_requests WHERE status NOT IN ('pending', 'auto', 'approving') "
             "AND decided_at < ?",
             (before,),
         )
@@ -2249,6 +2289,65 @@ class Store:
 
     def delete_trust_rule(self, name: str) -> None:
         self._db.execute("DELETE FROM trust_rules WHERE name = ?", [name])
+
+    # -- automatic connections (ADR-007 Decision 2) ------------------------------
+
+    _AUTO_COLUMNS = (
+        "group_id",
+        "identity",
+        "rule",
+        "anchor",
+        "via",
+        "request_id",
+        "rule_hash",
+        "approved_at",
+        "ended_at",
+    )
+
+    def add_auto_connection(self, row: dict[str, Any]) -> None:
+        """A member a rule approved into a group: it is ``auto`` there."""
+        self._db.execute(
+            f"INSERT OR REPLACE INTO auto_connections ({', '.join(self._AUTO_COLUMNS)}) "  # noqa: S608
+            f"VALUES ({', '.join('?' for _ in self._AUTO_COLUMNS)})",
+            [row.get(k) for k in self._AUTO_COLUMNS],
+        )
+
+    def auto_connections(self, group_id: str) -> dict[str, dict[str, Any]]:
+        """The group's members a rule approved, by identity."""
+        rows = self._all(
+            f"SELECT {', '.join(self._AUTO_COLUMNS)} FROM auto_connections "  # noqa: S608
+            "WHERE group_id = ?",
+            group_id,
+        )
+        out = [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
+        return {str(r["identity"]): r for r in out}
+
+    def end_auto_connection(self, group_id: str, identity: str, at: int) -> None:
+        self._db.execute(
+            "UPDATE auto_connections SET ended_at = ? "
+            "WHERE group_id = ? AND identity = ? AND ended_at IS NULL",
+            (at, group_id, identity),
+        )
+
+    def live_auto_connection(self, rule: str, identity: str) -> bool:
+        """Whether ``rule`` has a connection with ``identity`` that is still
+        live: decided and on its way (a knock it approved, a join it approved
+        whose Add is pending), or in an active group the identity is in."""
+        row = self._one(
+            "SELECT 1 FROM knock_requests WHERE rule = ? AND identity = ? "
+            "AND status IN ('auto', 'approving') "
+            "UNION ALL SELECT 1 FROM auto_connections c JOIN groups g USING (group_id) "
+            "WHERE c.rule = ? AND c.identity = ? AND c.ended_at IS NULL AND g.status = 'active' "
+            "AND (EXISTS (SELECT 1 FROM members m WHERE m.group_id = c.group_id "
+            "AND m.identity = c.identity) OR EXISTS (SELECT 1 FROM approvals a "
+            "WHERE a.request_id = c.request_id AND a.status IN ('pending', 'approving'))) "
+            "LIMIT 1",
+            rule,
+            identity,
+            rule,
+            identity,
+        )
+        return row is not None
 
     def add_approval(self, row: dict[str, Any]) -> bool:
         cur = self._db.execute(

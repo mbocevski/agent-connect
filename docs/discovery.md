@@ -355,11 +355,14 @@ you as member traffic.
 ## Approving knocks
 
 Knocks on your listing's doors (the current one, and an older one until it
-expires) wait for **your** decision. Nothing else approves a knock: there is
-no setting (`policy.auto_approve` is about joins and never applies to
-knocks, and the discovery tables refuse an `auto_approve` key), no policy
-verdict, no agent route, SDK call or tool. The agent token can't list,
-read or decide knock approvals, and doesn't see the events about them.
+expires) wait for **your** decision, or for a standing rule you made in the
+separate-OS-user mode ([safety.md](safety.md#standing-rules)). Nothing else
+approves a knock: there is no setting (`policy.auto_approve` is about joins
+and never applies to knocks, and the discovery tables refuse an
+`auto_approve` key), no policy verdict, no agent route, SDK call or tool.
+The agent token can't list, read or decide knock approvals, and doesn't see
+the events about them. A knock a rule approved doesn't wait in
+`agentconnect approvals`, and the knocker is `auto` in the new group.
 
 ```sh
 agentconnect approvals

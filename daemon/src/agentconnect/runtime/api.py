@@ -275,7 +275,12 @@ _GROUP_INFO: dict[str, Any] = {
     "adapters": Opt(["str"]),
     "delivers_to": ["str"],
     "delivery_held": "bool",
-    "trust_state": {"self": "str", "verified_members": "int", "members": "int"},
+    "trust_state": {
+        "self": "str",
+        "verified_members": "int",
+        "auto_members": "int",
+        "members": "int",
+    },
     "leaving": Opt({"since": "int", "blocked": "bool"}),
     "policy_summary": {
         "invite": Opt("str"),
@@ -299,6 +304,8 @@ _GROUP_INFO: dict[str, Any] = {
             "display_name_verified": "bool",
             "role": "str",
             "verified": "bool",
+            "trust": "str",
+            "anchor": Opt("str"),
             "instances": [
                 {
                     "instance_id": "str",

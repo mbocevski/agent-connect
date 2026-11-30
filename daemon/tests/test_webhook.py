@@ -100,6 +100,8 @@ async def test_a_2xx_response_acks_and_the_body_has_the_framing(
         "instance_id": "i1",
         "display_name": "peer-bot",
         "verified": False,
+        "trust": "unverified",
+        "anchor": None,
     }
     assert body["to"] == ["*"]
     assert body["addressed_to_me"] is True

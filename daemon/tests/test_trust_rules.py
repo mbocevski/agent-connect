@@ -9,6 +9,8 @@ one. Nothing here approves anything: evaluation comes later.
 
 from __future__ import annotations
 
+import ast
+import dataclasses
 import inspect
 import json
 import os
@@ -17,6 +19,9 @@ import re
 import shutil
 import stat
 import tempfile
+import textwrap
+import types
+import typing
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -185,17 +190,133 @@ async def test_the_agent_token_cant_read_or_change_a_rule(daemon: Daemon) -> Non
     assert daemon.rt._engine.store.trust_rule("r2") is None
 
 
+# Whole parts of a name: ``untrusted`` is about something else.
+RULE_WORDS = re.compile(r"(^|_)(rules?|trust|pin|unpin|widen)(_|$)")
+#: Read-only data on a delivery, named one by one with its module: what this
+#: daemon's human decided about the sender (ADR-007 Decision 2), never a way
+#: to a rule.
+RULE_WORD_DATA = frozenset(
+    {
+        "agentconnect_sdk.models.Sender.trust",
+        "agentconnect_sdk.models.Sender.anchor",
+        "agentconnect_sdk.models.TrustState.auto_members",
+        "agentconnect_sdk.models.Message.trust_state",
+    }
+)
+
+
+def _self_attributes(cls: type) -> set[str]:
+    """Names assigned as ``self.<name> = ...`` in the class's own source and
+    its bases': attributes that exist only on instances."""
+    out: set[str] = set()
+    for klass in cls.__mro__:
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(klass)))
+        except (OSError, TypeError):
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Store)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+            ):
+                out.add(node.attr)
+    return out
+
+
+def _annotated(cls: type) -> set[str]:
+    try:
+        return set(typing.get_type_hints(cls))
+    except Exception:  # a forward reference it can't resolve
+        return {n for k in cls.__mro__ for n in getattr(k, "__annotations__", {})}
+
+
+def _member_names(obj: object) -> set[str]:
+    """Every name ``obj`` has or its instances get: class members, an
+    instance's own attributes, dataclass fields (with or without a default),
+    annotated attributes, and attributes set on ``self`` in its methods."""
+    names = {n for n, _ in inspect.getmembers(obj)}
+    if inspect.ismodule(obj):
+        return names
+    cls = obj if isinstance(obj, type) else type(obj)
+    if not isinstance(obj, type):
+        names |= set(getattr(obj, "__dict__", {}))
+    if dataclasses.is_dataclass(cls):
+        names |= {f.name for f in dataclasses.fields(cls)}
+    return names | _annotated(cls) | _self_attributes(cls)
+
+
+def _owner(obj: object) -> str:
+    if inspect.ismodule(obj):
+        return obj.__name__
+    cls = obj if isinstance(obj, type) else type(obj)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _ways_to_a_rule(obj: object) -> list[str]:
+    """Every public member of ``obj`` whose name reads like a rule operation,
+    whatever it holds (a method, a property, a descriptor or data), but the
+    allowlisted data fields, keyed by module and qualified name."""
+    owner = _owner(obj)
+    names = sorted(f"{owner}.{n}" for n in _member_names(obj) if not n.startswith("_"))
+    return [n for n in names if RULE_WORDS.search(n.rsplit(".", 1)[1]) and n not in RULE_WORD_DATA]
+
+
 def test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule() -> None:
-    # Whole parts of a name: ``untrusted`` is about something else.
-    words = re.compile(r"(^|_)(rules?|trust|pin|unpin|widen)(_|$)")
     names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
-    assert not [n for n in names if words.search(n)]
-    assert not [t.name for t in TOOLS if words.search(t.name)]
+    assert not [n for n in names if RULE_WORDS.search(n)]
+    assert not _ways_to_a_rule(AgentApi)
+    assert not [t.name for t in TOOLS if RULE_WORDS.search(t.name)]
     public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
     sdk = (agentconnect_sdk.AgentConnect, agentconnect_sdk.Group, embedded, embedded.EmbeddedHost)
     for obj in (*public, *sdk):
-        members = [n for n, _ in inspect.getmembers(obj) if not n.startswith("_")]
-        assert not [n for n in members if words.search(n)], obj
+        assert not _ways_to_a_rule(obj), obj
+
+
+def test_only_the_named_data_fields_are_let_through() -> None:
+    """A member not on the allowlist fails, whatever it holds."""
+
+    class Sender:
+        trust = "auto"
+
+        @property
+        def trust_rule(self) -> str:
+            return "a rule"
+
+        pin = staticmethod(lambda: None)
+
+    owner = f"{Sender.__module__}.{Sender.__qualname__}"
+    assert _ways_to_a_rule(Sender) == [f"{owner}.pin", f"{owner}.trust", f"{owner}.trust_rule"]
+    # The real Sender's ``trust`` is let through by its module and name only.
+    assert _ways_to_a_rule(agentconnect_sdk.Sender) == []
+
+
+def test_attributes_only_instances_have_are_checked() -> None:
+    """Set in ``__init__``, or a dataclass field with no default: neither is
+    a class attribute ``inspect.getmembers`` sees on the class."""
+
+    class Client:
+        def __init__(self) -> None:
+            self.trust_rules = object()  # a client for the rule routes, say
+
+    @dataclasses.dataclass
+    class Payload:
+        pin: str
+
+    assert _ways_to_a_rule(Client) == [f"{_owner(Client)}.trust_rules"]
+    assert _ways_to_a_rule(Client()) == [f"{_owner(Client)}.trust_rules"]
+    assert _ways_to_a_rule(Payload) == [f"{_owner(Payload)}.pin"]
+    # Message.trust_state is such a field: let through by name, not missed.
+    assert "trust_state" in _member_names(agentconnect_sdk.Message)
+    assert _ways_to_a_rule(agentconnect_sdk.Message) == []
+
+
+def test_the_allowlist_names_the_module_too() -> None:
+    """Another module's class named ``Sender`` doesn't get ``trust`` through."""
+    other = types.new_class("Sender", exec_body=lambda ns: ns.update({"trust": object()}))
+    other.__module__ = "agentconnect_sdk.somewhere_else"
+    assert _ways_to_a_rule(other) == ["agentconnect_sdk.somewhere_else.Sender.trust"]
 
 
 @pytest.mark.parametrize("table", ["trust", "rules"])

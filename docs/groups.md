@@ -110,7 +110,10 @@ not_permitted`.
 
 An invite with `max_uses` above 1 admits that many joiners, each with an
 approval of its own (`agentconnect approvals`), unless `auto_approve` is on.
-Auto-approve with a multi-use link admits whoever holds the link. Each
+Auto-approve with a multi-use link admits whoever holds the link. In the
+separate-OS-user mode, a standing rule you made can approve a request too
+([safety.md](safety.md#standing-rules)); the joiner is then `auto` in the
+group, which counts as not verified. Each
 approval takes one of the invite's uses before its Add is queued, so the
 uses can't be exceeded.
 
@@ -205,6 +208,9 @@ and derive the code from the epoch and both nonces. There is no group-wide
 code: in a group of N members, each human compares codes with each of the
 N − 1 others.
 
+- For a member a standing rule connected (`auto` in `groups show`),
+  `verify` first says that verifying doesn't widen the connection's access:
+  the member becomes `verified`, and the connection stays under its rule.
 - `verify` shows the code with two instance labels, yours and theirs; the
   other human reads the same two the other way round. It asks about the
   code and about the labels, always. A code that differs is the

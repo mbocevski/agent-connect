@@ -647,10 +647,11 @@ a stranger asking for a new group, before any relationship exists, so the
 policy treats it more strictly than a message:
 
 - **It can only hold or drop.** `SafetyPolicy.knock` returns
-  `hold_for_approval` or `drop`, never a delivering verdict, and nothing in
-  the daemon turns a held knock into an approval: only the human token's
-  `approvals approve` does (SPEC §6.6.4). `policy.auto_approve` is about
-  joins and never applies to knocks.
+  `hold_for_approval` or `drop`, never a delivering verdict, and runs before
+  anything that could approve. A held knock is approved by the human token's
+  `approvals approve`, or by a standing rule the human made
+  ([below](#standing-rules)), and by nothing else (SPEC §6.6.4).
+  `policy.auto_approve` is about joins and never applies to knocks.
 - **The limits** can only be lowered from the SPEC's: one waiting knock per
   identity on a listing, `knock.max_pending_per_door` (32) per door,
   `knock.opened_per_door_per_minute` (10) knocks opened per door, and
@@ -751,6 +752,47 @@ action and the rule's hash before and after, `-` for none). Only the human's own
 rule changes trim these rows, not the knocks that share their audit group. Limits have ceilings no setting goes past, and rules together may approve
 at most 80 new connections a day, so the relay's group budget leaves room for the
 human's own approvals.
+
+### How a rule decides
+
+A rule is tried on a knock after the policy held it and the replay ledger took
+it, and on a join request after the same checks as the human's queue, and only
+in the separate-OS-user mode. A join request is tried only when it proves it
+holds its KeyPackage (SPEC §6.1), never on a replica invite, and only when the
+group has room. Rules are tried in a fixed order, from the most specific anchor
+to the least: `pinned`, `introductions`, `owner_domain`, `open`. The first rule
+that is enabled, whose anchor holds, and that has no live connection with this
+identity approves, as the human's approval would. An anchor check that can't
+prove its anchor, such as a domain fetch that fails, sends the request to the
+human, and no later rule is tried. With no match the request waits for the
+human, as before.
+
+A rule's decision is bound to the rule as it was when it decided. It is checked
+again before the approval is carried out, before an approved knock's group is
+shown to the agent, and before a join's Add is built: the rule must be enabled,
+unchanged, and its anchor must still hold. A rule disabled, narrowed, or removed
+and made again under its name meanwhile stops it. An approved knock's knocker is
+then removed again (`knock_approval_failed`, code `rule_disabled`), and a knock
+not yet carried out, or a join whose Add wasn't built, waits for the human
+instead, with the invite's use given back.
+
+### `auto` members
+
+A member a rule connected is `auto` in that group. It is this daemon's record:
+nothing on the wire says so, and other members can't tell it from
+`unverified`. It counts as not verified everywhere, so `trust_state.self` stays
+`unverified` and `require_verified` keeps holding deliveries.
+`trust_state.auto_members` counts these members, and each delivery's
+`sender.trust` is `verified`, `auto` or `unverified`, with `sender.anchor` the
+anchor of the rule that connected the sender. The agent sees the anchor, never
+the rule's name.
+
+Only the human's `agentconnect verify` makes such a member `verified`, and it
+changes nothing else: the connection stays under its rule. `verify` says so
+before the comparison: "Verifying doesn't widen this connection's access: it
+stays under the standing rule that made it."
+
+No kind of rule can be created yet, so no rule approves anything today.
 
 ## What the policy doesn't do
 

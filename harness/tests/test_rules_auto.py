@@ -1,0 +1,94 @@
+"""Members a standing rule connected (ADR-007 Decision 2), between real daemons
+on the real relay: they are ``auto`` and not verified, a human's SAS run makes
+one ``verified`` and leaves it under its rule, and a forked view still shows
+through SAS."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import pytest
+
+from agentconnect.isolation import PeerGate
+from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
+from agentconnect_harness.cluster import Cluster, Node, unpaired, verify
+from agentconnect_harness.proxy import RelayProxy
+
+Proxy = Callable[[Node], RelayProxy]
+
+
+def _pinned(fields: Mapping[str, Any], request: Request) -> Anchor:
+    return Anchor.HOLDS if request.identity in fields["identities"] else Anchor.NOT_COVERED
+
+
+PINNED = KindSpec(
+    name="pinned",
+    default_caps=Caps(10, 20, 50, None),
+    validate=dict,
+    narrows=lambda _old, _new: True,
+    anchor="pinned",
+    match=_pinned,
+)
+
+
+def member(node: Node, gid: str, identity: str) -> dict[str, Any]:
+    (m,) = [m for m in node.daemon.group_info(gid)["members"] if m["identity"] == identity]
+    return m
+
+
+async def test_auto_members_verify_by_sas_only_and_a_fork_still_shows(
+    cluster: Cluster, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(KINDS, PINNED.name, PINNED)
+    a = await cluster.node("alice", auto_approve=False)
+    a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+    b, c = await cluster.node("bob"), await cluster.node("carol")
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    a.daemon.store.put_trust_rule(
+        {
+            "name": "partners",
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": 0,
+            "changed_at": 0,
+            "caps": caps,
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"identities": [b.me, c.me]},
+        }
+    )
+    gid = a.daemon.create_group("Rules", "Members a rule connected")
+    await a.idle()
+    url = (await a.daemon.create_invite(gid, max_uses=2))["url"]
+    for joiner in (b, c):
+        before = a.epoch(gid)
+        await joiner.daemon.accept_invite(url)
+        await joiner.wait(lambda j=joiner: j.daemon.store.group(gid) is not None)
+        await cluster.settle(gid, before + 1)
+    assert a.daemon.join_approvals() == []  # nobody asked the human
+    for peer in (b, c):
+        m = member(a, gid, peer.me)
+        assert (m["verified"], m["trust"], m["anchor"]) == (False, "auto", "pinned")
+    trust = a.daemon.group_info(gid)["trust_state"]
+    assert (trust["self"], trust["auto_members"]) == ("unverified", 2)
+
+    b.daemon.send_message(gid, {"text": "hi"})
+    assert await a.wait_texts(gid, 1) == ["hi"]
+    d = [d for d in a.adapter.deliveries if d.sender.identity == b.me][-1]
+    assert (d.sender.verified, d.sender.trust, d.sender.anchor) == (False, "auto", "pinned")
+
+    # The human compares codes with bob: verified, and still under its rule.
+    rule_row = a.daemon.store.auto_connections(gid)[b.me]
+    await verify(a, b, gid)
+    m = member(a, gid, b.me)
+    assert (m["verified"], m["trust"], m["anchor"]) == (True, "verified", "pinned")
+    assert a.daemon.store.auto_connections(gid)[b.me] == rule_row
+    assert a.daemon.group_info(gid)["trust_state"]["auto_members"] == 1
+
+    # Carol's view forks: a run with her never pairs, auto or not.
+    malicious_relay(c).fork_own_commits()
+    c.daemon.update(gid)
+    await c.wait(lambda: c.epoch(gid) == a.epoch(gid) + 1)
+    await unpaired(a, c, gid)
+    assert member(a, gid, c.me)["trust"] == "auto"

@@ -430,7 +430,7 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
         "out_of_sync": info["out_of_sync"],
         "out_of_sync_reason": info["out_of_sync_reason"],
         "require_verified": bool(info["policy"].get("require_verified")),
-        "trust_state": trust,
+        "trust_state": {**trust, "auto_members": int(trust.get("auto_members", 0))},
         "verified_summary": f"{trust['verified_members']} of {others} verified",
         "leaving": info.get("leaving"),
         "policy_summary": info["policy_summary"],
@@ -444,6 +444,8 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
                 "display_name_verified": m["display_name_verified"],
                 "role": m["role"],
                 "verified": m["verified"],
+                "trust": m.get("trust", "verified" if m["verified"] else "unverified"),
+                "anchor": m.get("anchor"),
                 "self": m["self"],
                 "instances": [
                     {

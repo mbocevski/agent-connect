@@ -90,6 +90,11 @@ class Sender:
     instance_id: str
     display_name: str | None
     verified: bool
+    #: ``verified``, ``auto`` (a standing rule of this daemon's human
+    #: connected it; not verified) or ``unverified``.
+    trust: str = "unverified"
+    #: For ``auto``: what the rule rested on, such as ``pinned``.
+    anchor: str | None = None
 
     @property
     def label(self) -> str:
@@ -104,6 +109,8 @@ class TrustState:
     state: str
     verified_members: int
     members: int
+    #: Other members a standing rule connected: they count as not verified.
+    auto_members: int = 0
 
 
 @dataclass(frozen=True)
@@ -267,6 +274,14 @@ def idempotency_key(payload: dict[str, Any]) -> str:
     raise PayloadError(msg)
 
 
+def _trust(sender: dict[str, Any]) -> str:
+    """The sender's trust state; a daemon before ADR-007 sends none."""
+    trust = sender.get("trust")
+    if trust in ("verified", "auto", "unverified"):
+        return str(trust)
+    return "verified" if sender.get("verified") is True else "unverified"
+
+
 def parse_payload(payload: Any) -> Message | Event:
     """Parse a webhook body or an SSE ``data:`` line.
 
@@ -286,12 +301,17 @@ def parse_payload(payload: Any) -> Message | Event:
                 _str(s, "instance_id"),
                 display if isinstance(display, str) else None,
                 s.get("verified") is True,
+                _trust(s),
+                s["anchor"] if isinstance(s.get("anchor"), str) else None,
             ),
             to=_strings(d.get("to"), "to"),
             addressed_to_me=d.get("addressed_to_me") is True,
             scope=_str(d, "scope"),
             trust_state=TrustState(
-                _str(ts, "self"), _int(ts, "verified_members"), _int(ts, "members")
+                _str(ts, "self"),
+                _int(ts, "verified_members"),
+                _int(ts, "members"),
+                _int(ts, "auto_members") if "auto_members" in ts else 0,
             ),
             origin=_str(d, "origin"),
             hop=_int(d, "hop"),

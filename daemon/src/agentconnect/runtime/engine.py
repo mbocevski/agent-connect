@@ -2931,6 +2931,7 @@ class Engine:
                 sender["instance_id_hex"],
                 self._display_name(group.group_id, identity),
                 verified,
+                *self.groups.trust_of(group.group_id, identity, verified),
             ),
             to=[str(x) for x in to],
             addressed_to_me=triggers,
@@ -3212,13 +3213,14 @@ class Engine:
                 identity_requests=self._identity_requests(invite_id, verified.identity),
                 possession_proven=verified.possession_proven,
             )
-            if (
+            if not self._rule_approves(invite, verified, request_id) and (
                 self.config.auto_approve
                 and verified.possession_proven
                 and not (invite["replica"] and invite["instance"] is None)
             ):
-                # Joins only: nothing approves a knock but the human (SPEC
-                # 6.6.4), nor a request on an unpinned replica invite, where
+                # Joins only: a knock is approved by the human or a standing
+                # rule (SPEC 6.6.4), never by this; nor a request on an
+                # unpinned replica invite, where
                 # every request claims this identity and only the instance
                 # tells them apart, nor one that doesn't prove it holds its
                 # KeyPackage (SPEC 6.1). In this transaction, so a failure once
@@ -3275,6 +3277,45 @@ class Engine:
         """Join requests of this invite that claim ``identity`` and wait."""
         since = self.now() - APPROVAL_TIMEOUT_SECS
         return self.store.pending_approvals_of(invite_id, identity, since)
+
+    def _rule_approves(
+        self, invite: dict[str, Any], verified: ac.VerifiedJoinRequest, request_id: str
+    ) -> bool:
+        """SPEC 6.2 step 4: approve under a standing rule for this invite
+        (ADR-007 Decision 1), in the request's transaction. Only a request
+        that proves it holds its KeyPackage (SPEC 6.1), never on a replica
+        invite (every request there claims this identity), and only with
+        room in the group: a full group's request waits for the human."""
+        if not verified.possession_proven or invite["replica"]:
+            return False
+        from agentconnect.runtime.evaluation import evaluate  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
+
+        group_id = str(invite["group_id"])
+        room = self.groups.room(group_id)
+        if room is not None and room < 1:
+            return False
+        approval = evaluate(
+            self.store,
+            Request("join", verified.identity, invite_id=str(invite["invite_id"])),
+            active=self.rules.active,
+        )
+        if approval is None:
+            return False
+        self.store.add_auto_connection(
+            {
+                "group_id": group_id,
+                "identity": verified.identity,
+                "rule": approval.rule,
+                "anchor": approval.anchor,
+                "via": "join",
+                "request_id": request_id,
+                "rule_hash": approval.hash,
+                "approved_at": self.now(),
+            }
+        )
+        self._approve_join(request_id)
+        return True
 
     def _auto_approve(self, request_id: str, group_id: str) -> None:
         """``policy.auto_approve``: approve at once, unless the group is full,
@@ -4004,9 +4045,13 @@ class Engine:
         triggered; the others get it as context."""
         members = {m.identity: m for m in self.store.members(stored.group_id)}
         known = members.get(stored.sender.identity)
+        verified = known is not None and known.verified
+        trust, anchor = self.groups.trust_of(stored.group_id, stored.sender.identity, verified)
         sender = replace(
             stored.sender,
-            verified=known is not None and known.verified,
+            verified=verified,
+            trust=trust,
+            anchor=anchor,
             display_name=stored.sender.display_name if known is None else known.display_name,
         )
         delivery = replace(stored, sender=sender, trust_state=self._trust_state(stored.group_id))
@@ -4446,6 +4491,7 @@ class Engine:
                 msg = "approval or invite no longer available"
                 raise DaemonError("gone", msg)
             self._check_approval_sender(approval)
+            self._check_rule_still_approves(b64(gid), approval)
             verified = self.client.verify_join_request(
                 unb64(approval["request"]), obj, approval["mailbox_id"]
             )
@@ -4634,7 +4680,10 @@ class Engine:
 
     def _fail_intent(self, intent: dict[str, Any], code: str = "failed") -> None:
         if intent["type"] == "add":
-            self.store.set_approval_status(intent["request_id"], "failed")
+            approval = self.store.approval(intent["request_id"])
+            # One a withdrawn rule handed back to the human stays pending.
+            if approval is not None and approval["status"] == "approving":
+                self.store.set_approval_status(intent["request_id"], "failed")
         elif intent["type"] == "knock_add":
             self.knocks.add_failed(str(intent["request_id"]), code)
 
@@ -5094,6 +5143,34 @@ class Engine:
         self._enqueue(
             "commit", approval["group_id"], {"intent": {"type": "add", "request_id": request_id}}
         )
+
+    def _check_rule_still_approves(self, group_id: str, approval: dict[str, Any]) -> None:
+        """Before the Add of a join a standing rule approved is built: the
+        rule must still approve it, as it was when it decided (ADR-007
+        Decision 1). If it doesn't (disabled, narrowed or replaced while the
+        commit waited), the request goes back to the human, the reserved use
+        of the invite with it, and nothing is added."""
+        from agentconnect.runtime.evaluation import still_approves  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
+
+        request_id, identity = str(approval["request_id"]), str(approval["identity"])
+        auto = self.store.auto_connections(group_id).get(identity)
+        if auto is None or auto["request_id"] != request_id or auto["ended_at"] is not None:
+            return
+        request = Request("join", identity, invite_id=str(approval["invite_id"]))
+        if still_approves(
+            self.store,
+            request,
+            str(auto["rule"]),
+            str(auto["rule_hash"]),
+            active=self.rules.active,
+        ):
+            return
+        with self.store.tx():
+            self.store.set_approval_status(request_id, "pending")
+            self.store.end_auto_connection(group_id, identity, self.now())
+        LOG.info("join_rule_withdrawn")
+        raise DaemonError("rule_withdrawn", "the rule no longer approves this request")
 
     def _check_approval_sender(self, approval: dict[str, Any]) -> None:
         """A join approval's request came from the mailbox it names (SPEC 6.2

@@ -65,7 +65,12 @@ async def test_require_verified_holds_deliveries(group: GroupFixture) -> None:
     await verify(b, a, gid)
     assert await b.wait_texts(gid, 1) == ["held"]
     (d,) = b.adapter.deliveries
-    assert d.trust_state == {"self": "verified", "verified_members": 1, "members": 2}
+    assert d.trust_state == {
+        "self": "verified",
+        "verified_members": 1,
+        "auto_members": 0,
+        "members": 2,
+    }
     assert d.sender.verified
 
 

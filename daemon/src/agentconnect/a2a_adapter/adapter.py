@@ -461,6 +461,8 @@ class A2AAdapter:
                 "instance_id": d.sender.instance_id,
                 "display_name": d.sender.display_name,
                 "verified": d.sender.verified,
+                "trust": d.sender.trust,
+                "anchor": d.sender.anchor,
             },
             "to": list(d.to),
             "addressed_to_me": d.addressed_to_me,

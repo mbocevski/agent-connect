@@ -23,7 +23,12 @@ GROUP_VIEW: dict[str, Any] = {
     "out_of_sync": "bool",
     "out_of_sync_reason": Opt("str"),
     "require_verified": "bool",
-    "trust_state": {"self": "str", "verified_members": "int", "members": "int"},
+    "trust_state": {
+        "self": "str",
+        "verified_members": "int",
+        "auto_members": "int",
+        "members": "int",
+    },
     "verified_summary": "str",
     "leaving": Opt({"since": "int", "blocked": "bool"}),
     "policy_summary": {
@@ -48,6 +53,8 @@ GROUP_VIEW: dict[str, Any] = {
             "display_name_verified": "bool",
             "role": "str",
             "verified": "bool",
+            "trust": "str",
+            "anchor": Opt("str"),
             "self": "bool",
             "instances": [
                 {
