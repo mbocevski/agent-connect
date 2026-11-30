@@ -25,7 +25,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -661,6 +661,13 @@ class RuleService:
             invite_id=invite_id,
             pinned_only=pinned_only,
         )
+        knock = (
+            engine.store.knock_request(str(connection["request_id"]))
+            if connection["via"] == "knock"
+            else None
+        )
+        if knock is not None:
+            request = engine.knocks.request_of(knock)
         out: EntryList = []
         for rule in engine.store.trust_rules():
             spec = KINDS.get(str(rule["kind"]))
@@ -799,6 +806,63 @@ class RuleService:
         if lifetime is not None:
             ends.append(int(connection["approved_at"]) + int(lifetime))
         return min(ends) if ends else None
+
+    async def recheck_owner_domains(self, fetched: Collection[str]) -> None:
+        """After the owner files of ``fetched`` were read again: each live
+        connection an owner-domain rule made on one of them whose identity
+        the file no longer vouches for (it is in ``revoked``, or the file
+        parses and doesn't list it, or no fetch vouched for 7 days) gets its
+        rule's ``on_revoke`` (ADR-007 Decision 3): ``remove`` ends it,
+        ``leave`` keeps it. The human hears ``owner_domain_revoked`` either
+        way, once."""
+        engine = self._engine
+        checks, now = engine.knocks.owner_domains, engine.now()
+        events: EventList = []
+        for c in engine.store.open_auto_connections():
+            rule = engine.store.trust_rule(str(c["rule"]))
+            if c["via"] != "knock" or rule is None or rule["kind"] != OWNER_DOMAIN.name:
+                continue
+            knock = engine.store.knock_request(str(c["request_id"]))
+            domain = None if knock is None else knock["owner_domain"]
+            if knock is None or domain not in fetched:
+                continue
+            domain, identity = str(domain), str(c["identity"])
+            with engine.store.tx():
+                checks.check(domain, identity, str(knock["directory"]), str(knock["name"]), now)
+                history = checks.history(domain, identity)
+                if not checks.revoked(domain, identity, now):
+                    if history.get("revoked_told_at") is not None:
+                        checks.mark_told(domain, identity, None)
+                    continue
+                remove = rule["fields"]["on_revoke"] == "remove"
+                if remove and c["ending"] is None:
+                    self._end_owner_domain(c)
+                if history.get("revoked_told_at") is not None:
+                    continue
+                checks.mark_told(domain, identity, now)
+                events += self._told(
+                    "owner_domain_revoked",
+                    f"owner_domain/{domain}/{identity}/revoked/{now}",
+                    {
+                        "rule": rule["name"],
+                        "domain": domain,
+                        "group_id": c["group_id"],
+                        "identity": identity,
+                        "result": history.get("latest"),
+                        "on_revoke": rule["fields"]["on_revoke"],
+                    },
+                )
+        engine._notify_soon(events)
+
+    def _end_owner_domain(self, connection: Mapping[str, Any]) -> None:
+        """End a connection whose owner domain no longer vouches: remove the
+        peer if it is in the group, or withdraw an approval not carried out."""
+        engine = self._engine
+        group_id, identity = str(connection["group_id"]), str(connection["identity"])
+        if any(m.identity == identity for m in engine.store.members(group_id)):
+            self._end_now(connection, "owner_domain_revoked")
+        else:
+            engine.knocks.add_failed(str(connection["request_id"]), "owner_domain_revoked")
 
     def next_end(self) -> int | None:
         """When the next connection a rule made ends, if one does."""

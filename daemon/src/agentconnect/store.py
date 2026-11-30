@@ -566,9 +566,29 @@ CREATE TABLE IF NOT EXISTS knock_requests (
     decided_at INTEGER,
     rule TEXT,
     anchor TEXT,
-    rule_hash TEXT
+    rule_hash TEXT,
+    owner_domain TEXT,
+    owner_check TEXT
 );
 CREATE INDEX IF NOT EXISTS knock_requests_status ON knock_requests (status, lapses_at);
+CREATE TABLE IF NOT EXISTS owner_domain_fetches (
+    domain TEXT PRIMARY KEY,
+    fetched_at INTEGER NOT NULL,
+    data BLOB,
+    failure TEXT,
+    failure_told_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS owner_domain_history (
+    domain TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    last_vouched_at INTEGER,
+    last_negative_at INTEGER,
+    last_negative TEXT,
+    latest_at INTEGER,
+    latest TEXT,
+    revoked_told_at INTEGER,
+    PRIMARY KEY (domain, identity)
+);
 CREATE TABLE IF NOT EXISTS knocks (
     knock_id TEXT PRIMARY KEY,
     directory TEXT NOT NULL,
@@ -717,6 +737,8 @@ KNOCK_REQUEST_COLUMNS = (
     "rule",
     "anchor",
     "rule_hash",
+    "owner_domain",
+    "owner_check",
 )
 # Without `secret`: only knock_secret() reads it.
 KNOCK_COLUMNS = (
@@ -1130,7 +1152,7 @@ class Store:
     def _migrate_knock_requests(self) -> None:
         """The rule that approved a knock, and its anchor (ADR-007)."""
         columns = {r[0] for r in self._all("SELECT name FROM pragma_table_info('knock_requests')")}
-        for column in ("rule", "anchor", "rule_hash"):
+        for column in ("rule", "anchor", "rule_hash", "owner_domain", "owner_check"):
             if column not in columns:
                 self._db.execute(f"ALTER TABLE knock_requests ADD COLUMN {column} TEXT")
         auto = {r[0] for r in self._all("SELECT name FROM pragma_table_info('auto_connections')")}
@@ -2076,9 +2098,9 @@ class Store:
         door of the listing, including one being approved: SPEC 6.6.3 allows
         one per identity, whoever decides it."""
         row = self._one(
-            "SELECT COALESCE(SUM(door_id = ? AND status IN ('pending', 'auto')), 0), "
+            "SELECT COALESCE(SUM(door_id = ? AND status IN ('pending', 'auto', 'checking')), 0), "
             "COALESCE(SUM(identity = ? AND directory = ? AND name = ?), 0) "
-            "FROM knock_requests WHERE status IN ('pending', 'auto', 'approving')",
+            "FROM knock_requests WHERE status IN ('pending', 'auto', 'approving', 'checking')",
             door_id,
             identity,
             directory,
@@ -2120,6 +2142,106 @@ class Store:
             ),
         )
         return cur.rowcount == 1
+
+    def settle_checked_knock(  # noqa: PLR0913
+        self,
+        request_id: str,
+        status: str,
+        owner_check: str,
+        *,
+        rule: str | None = None,
+        anchor: str | None = None,
+        rule_hash: str | None = None,
+    ) -> bool:
+        """A knock that waited for its owner-domain check (`checking`): the
+        human's (`pending`), or a rule's (`auto`), with what the check
+        found. False if it had moved on (lapsed)."""
+        cur = self._db.execute(
+            "UPDATE knock_requests SET status = ?, owner_check = ?, rule = ?, anchor = ?, "
+            "rule_hash = ? WHERE request_id = ? AND status = 'checking'",
+            (status, owner_check, rule, anchor, rule_hash, request_id),
+        )
+        return cur.rowcount == 1
+
+    def owner_domain_fetch(self, domain: str) -> dict[str, Any] | None:
+        """The latest fetch of a domain's owner file (SPEC 13.2.4): its bytes,
+        or why there are none."""
+        row = self._one(
+            "SELECT fetched_at, data, failure, failure_told_at FROM owner_domain_fetches "
+            "WHERE domain = ?",
+            domain,
+        )
+        if row is None:
+            return None
+        return {
+            "domain": domain,
+            "fetched_at": int(row[0]),
+            "data": None if row[1] is None else bytes(row[1]),
+            "failure": row[2],
+            "failure_told_at": row[3],
+        }
+
+    def put_owner_domain_fetch(
+        self, domain: str, fetched_at: int, data: bytes | None, failure: str | None
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO owner_domain_fetches (domain, fetched_at, data, failure) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT (domain) DO UPDATE SET "
+            "fetched_at = excluded.fetched_at, "
+            "data = excluded.data, failure = excluded.failure",
+            (domain, fetched_at, data, failure),
+        )
+
+    def told_owner_domain_failure(self, domain: str, at: int) -> None:
+        self._db.execute(
+            "UPDATE owner_domain_fetches SET failure_told_at = ? WHERE domain = ?", (at, domain)
+        )
+
+    def owner_domain_fetches(self) -> list[dict[str, Any]]:
+        rows = self._all("SELECT domain FROM owner_domain_fetches ORDER BY domain")
+        return [f for f in (self.owner_domain_fetch(str(r[0])) for r in rows) if f is not None]
+
+    def forget_owner_domains(self, keep: Sequence[str]) -> None:
+        """Forget the fetches and history of domains no rule allows now."""
+        listed = json.dumps(list(keep))
+        self._db.execute(
+            "DELETE FROM owner_domain_fetches WHERE domain NOT IN (SELECT value FROM json_each(?))",
+            (listed,),
+        )
+        self._db.execute(
+            "DELETE FROM owner_domain_history WHERE domain NOT IN (SELECT value FROM json_each(?))",
+            (listed,),
+        )
+
+    _DOMAIN_HISTORY = (
+        "last_vouched_at",
+        "last_negative_at",
+        "last_negative",
+        "latest_at",
+        "latest",
+        "revoked_told_at",
+    )
+
+    def owner_domain_history(self, domain: str, identity: str) -> dict[str, Any] | None:
+        """The checker's history for (domain, identity) (SPEC 13.2.4)."""
+        row = self._one(
+            f"SELECT {', '.join(self._DOMAIN_HISTORY)} FROM owner_domain_history "  # noqa: S608
+            "WHERE domain = ? AND identity = ?",
+            domain,
+            identity,
+        )
+        return None if row is None else dict(zip(self._DOMAIN_HISTORY, row, strict=True))
+
+    def put_owner_domain_history(self, domain: str, identity: str, history: dict[str, Any]) -> None:
+        values = [history.get(c) for c in self._DOMAIN_HISTORY]
+        columns = ", ".join(self._DOMAIN_HISTORY)
+        marks = ", ".join("?" for _ in self._DOMAIN_HISTORY)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in self._DOMAIN_HISTORY)
+        sql = f"INSERT INTO owner_domain_history (domain, identity, {columns}) VALUES (?, ?, {marks}) "  # noqa: S608, E501
+        self._db.execute(
+            f"{sql}ON CONFLICT (domain, identity) DO UPDATE SET {updates}",
+            (domain, identity, *values),
+        )
 
     def knock_to_human(self, request_id: str) -> bool:
         """A knock a standing rule decided waits for the human instead."""

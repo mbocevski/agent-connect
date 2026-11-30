@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, override
 
+import httpx
 import pytest
 
 import agentconnect_core as ac
@@ -22,7 +23,7 @@ from agentconnect.config import Config, DirectoryConfig
 from agentconnect.identity import Seeded
 from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
-from agentconnect.ownerfile import OwnerFetch
+from agentconnect.ownerfile import OwnerFetch, OwnerFileFetcher
 from agentconnect.relay import NotConnectedError, RelayError, b64, unb64
 from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.engine import (
@@ -3150,3 +3151,274 @@ async def test_an_enable_moves_a_connection_and_a_narrowing_change_moves_none(
     assert (shown["moves"], shown["widens"]) == ([], False)
     await owner.engine.rules.commit({**narrow, "hash": shown["hash"]})
     assert owner.engine.store.auto_connections(gid)[bob.identity] == before
+
+
+# -- the owner_domain kind, end to end (ADR-007 Decision 3) ------------------------
+
+DOMAIN = "example.com"
+
+
+@pytest.fixture
+def open_kind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only `open` is a stand-in: `owner_domain` is the real kind."""
+    monkeypatch.setitem(KINDS, "open", FAKE_KINDS[2])
+
+
+def vouches(node: Node, *vouched: str, revoked: tuple[str, ...] = (), listings: Any = None) -> None:
+    """``example.com``'s owner file, as ``node``'s fetches will find it."""
+    entries: list[dict[str, Any]] = []
+    for identity in vouched:
+        entry: dict[str, Any] = {"identity": identity}
+        if listings is not None:
+            entry["listings"] = listings
+        entries.append(entry)
+    doc: dict[str, Any] = {"v": 0, "identities": entries}
+    if revoked:
+        doc["revoked"] = [
+            {"identity": i, "revoked_at": node.engine.now() - 1, "reason": "superseded"}
+            for i in revoked
+        ]
+    node.owners.files[DOMAIN] = OwnerFetch(json.dumps(doc).encode())
+
+
+def domain_owner(world: World, on_revoke: str = "remove", **caps: Any) -> Node:
+    owner = world.node("owner", knock_opened_per_door_per_minute=50)
+    rules_on(owner)
+    put_rule(owner, "partners", "owner_domain", caps=caps, domains=[DOMAIN], on_revoke=on_revoke)
+    return owner
+
+
+async def claimed(world: World, owner: Node, client: ac.Client | None = None) -> dict[str, Any]:
+    """A knock claiming ``example.com``, then the timer's pass."""
+    row = await rule_knock(world, owner, client, owner_domain=DOMAIN)
+    await owner.knocks.step()
+    out = owner.engine.store.knock_request(str(row["request_id"]))
+    assert out is not None
+    return out
+
+
+async def test_a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it(
+    world: World, open_kind: None
+) -> None:
+    owner = domain_owner(world)
+    put_rule(owner, "door", "open")
+    bob = world.knocker_client()
+    vouches(owner, bob.identity)
+    row = await rule_knock(world, owner, bob, owner_domain=DOMAIN)
+    assert (row["status"], row["owner_domain"], row["owner_check"]) == ("checking", DOMAIN, None)
+    assert owner.owners.asked == []  # not from the receive path: from the timer's pass
+    assert owner.events("knock_received") == []
+    await owner.knocks.step()
+    done = owner.engine.store.knock_request(str(row["request_id"]))
+    assert done is not None
+    assert (done["status"], done["rule"], done["anchor"]) == (
+        "approving",
+        "partners",
+        "owner_domain",
+    )
+    assert done["owner_check"] == "vouches"
+    assert owner.owners.asked == [DOMAIN]
+    gid = await after_add(owner, done, None, added=True, approved=str(done["group_id"]))
+    info = await owner.rt.agent.group_info(gid)
+    (member,) = [m for m in info["members"] if m["identity"] == bob.identity]
+    assert (member["trust"], member["anchor"]) == ("auto", "owner_domain")
+    assert DOMAIN not in json.dumps(info)  # the agent sees the anchor, not the domain
+
+
+@pytest.mark.parametrize(
+    ("setup", "check"),
+    [
+        ("unlisted", "does_not_vouch"),
+        ("revoked", "revoked"),
+        ("unreachable", "failed"),
+        ("other_listing", "does_not_vouch"),
+    ],
+)
+async def test_a_claim_that_isnt_vouched_goes_to_the_human_not_to_open(
+    world: World, open_kind: None, setup: str, check: str
+) -> None:
+    """A fetch that fails or doesn't vouch ends the evaluation: the knock is
+    the human's, with the claim and the result, and `open` isn't tried."""
+    owner = domain_owner(world)
+    put_rule(owner, "door", "open")
+    bob = world.knocker_client()
+    if setup == "unlisted":
+        vouches(owner, world.knocker_client().identity)
+    elif setup == "revoked":
+        vouches(owner, bob.identity, revoked=(bob.identity,))
+    elif setup == "other_listing":
+        vouches(owner, bob.identity, listings=[f"{DIR}/a/another-agent"])
+    done = await claimed(world, owner, bob)
+    assert (done["status"], done["rule"], done["owner_check"]) == ("pending", None, check)
+    (received,) = owner.events("knock_received")
+    assert (received["owner_domain"], received["owner_domain_check"]) == (DOMAIN, check)
+    (shown,) = owner.knocks.approvals()
+    assert shown["identity"] == bob.identity
+    failed = owner.events("owner_domain_check_failed")
+    assert failed == ([{"domain": DOMAIN, "reason": "unreachable"}] if check == "failed" else [])
+
+
+async def test_a_listing_named_in_the_entry_vouches(world: World) -> None:
+    owner = domain_owner(world)
+    bob = world.knocker_client()
+    vouches(owner, bob.identity, listings=[f"{DIR}/a/{NAME}"])
+    assert (await claimed(world, owner, bob))["status"] == "approving"
+
+
+async def test_a_domain_no_rule_allows_is_never_fetched(world: World, open_kind: None) -> None:
+    owner = domain_owner(world)
+    put_rule(owner, "door", "open")
+    bob = world.knocker_client()
+    row = await rule_knock(world, owner, bob, owner_domain="example.org")
+    await owner.knocks.step()
+    assert owner.owners.asked == []
+    assert (row["status"], row["rule"]) == ("approving", "door")  # on to the next rule
+
+
+async def test_a_disabled_owner_domain_rule_fetches_nothing(world: World) -> None:
+    owner = domain_owner(world)
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    done = await claimed(world, owner)
+    assert owner.owners.asked == []
+    assert (done["status"], done["owner_check"]) == ("pending", None)
+
+
+async def test_a_flood_makes_one_fetch_per_domain_per_five_minutes(world: World) -> None:
+    owner = domain_owner(world, new_per_hour=100, new_per_day=100, open_at_once=100)
+    clients = [world.knocker_client() for _ in range(6)]
+    vouches(owner, *(c.identity for c in clients))
+    for c in clients[:3]:
+        await rule_knock(world, owner, c, owner_domain=DOMAIN)
+    await owner.knocks.step()
+    assert owner.owners.asked == [DOMAIN]
+    for c in clients[3:5]:  # the cached fetch decides at once
+        row = await rule_knock(world, owner, c, owner_domain=DOMAIN)
+        assert row["status"] in ("auto", "approving")
+        await owner.knocks.step()
+    assert owner.owners.asked == [DOMAIN]
+    world.clock.advance(300)
+    await rule_knock(world, owner, clients[5], owner_domain=DOMAIN)
+    await owner.knocks.step()
+    assert owner.owners.asked == [DOMAIN, DOMAIN]
+    statuses = {r["status"] for r in owner.engine.store.knock_requests()}
+    assert statuses == {"approving"}
+
+
+async def test_a_waiting_knock_counts_toward_the_door_and_lapses(world: World) -> None:
+    owner = domain_owner(world)
+    bob = world.knocker_client()
+    row = await rule_knock(world, owner, bob, owner_domain=DOMAIN)
+    door_id = str(row["door_id"])
+    on_door, _ = owner.engine.store.open_knock_counts(door_id, DIR, NAME, bob.identity)
+    assert on_door == 1
+    world.clock.advance(LAPSE_SECS)
+    owner.knocks.expire_due()
+    lapsed = owner.engine.store.knock_request(str(row["request_id"]))
+    assert lapsed is not None
+    assert lapsed["status"] == "expired"
+
+
+async def domain_connected(world: World, owner: Node) -> tuple[ac.Client, str]:
+    bob = world.knocker_client()
+    vouches(owner, bob.identity)
+    done = await claimed(world, owner, bob)
+    gid = await after_add(owner, done, None, added=True, approved=str(done["group_id"]))
+    return bob, gid
+
+
+def live(owner: Node, gid: str, identity: str) -> dict[str, Any]:
+    row = owner.engine.store.auto_connections(gid)[identity]
+    return dict(row)
+
+
+async def test_a_recheck_that_finds_a_revocation_removes_the_peer(world: World) -> None:
+    owner = domain_owner(world)
+    bob, gid = await domain_connected(world, owner)
+    world.clock.advance(3600)
+    await owner.knocks.step()
+    assert owner.owners.asked == [DOMAIN]  # nothing due yet: every 6 hours
+    world.clock.advance(5 * 3600)
+    vouches(owner, bob.identity, revoked=(bob.identity,))
+    await owner.knocks.step()
+    assert owner.owners.asked == [DOMAIN, DOMAIN]
+    assert live(owner, gid, bob.identity)["ending"] == "owner_domain_revoked"
+    (told,) = owner.events("owner_domain_revoked")
+    assert (told["domain"], told["identity"], told["on_revoke"]) == (DOMAIN, bob.identity, "remove")
+    world.clock.advance(6 * 3600)
+    await owner.knocks.step()
+    assert len(owner.events("owner_domain_revoked")) == 1  # once
+
+
+async def test_leave_keeps_the_connection_and_tells_the_human(world: World) -> None:
+    owner = domain_owner(world, on_revoke="leave")
+    bob, gid = await domain_connected(world, owner)
+    world.clock.advance(6 * 3600)
+    vouches(owner)  # parses, no longer lists bob
+    await owner.knocks.step()
+    assert live(owner, gid, bob.identity)["ending"] is None
+    (told,) = owner.events("owner_domain_revoked")
+    assert (told["result"], told["on_revoke"]) == ("does_not_vouch", "leave")
+
+
+async def test_seven_days_without_a_vouching_fetch_counts_as_revoked(world: World) -> None:
+    owner = domain_owner(world, lifetime_secs=None)
+    bob, gid = await domain_connected(world, owner)
+    del owner.owners.files[DOMAIN]  # unreachable from now on
+    for _ in range(4 * 6):  # six days of re-checks: no effect
+        world.clock.advance(6 * 3600)
+        await owner.knocks.step()
+    assert live(owner, gid, bob.identity)["ending"] is None
+    assert len(owner.events("owner_domain_check_failed")) == 6  # once a day
+    world.clock.advance(4 * 6 * 3600)
+    await owner.knocks.step()
+    assert live(owner, gid, bob.identity)["ending"] == "owner_domain_revoked"
+
+
+async def test_a_revocation_seen_before_the_add_withdraws_the_approval(world: World) -> None:
+    owner = domain_owner(world)
+    bob = world.knocker_client()
+    vouches(owner, bob.identity)
+    done = await claimed(world, owner, bob)
+    assert done["status"] == "approving"
+    # A later knock's fresh fetch finds bob revoked: what isn't shown yet stops.
+    world.clock.advance(300)
+    vouches(owner, bob.identity, revoked=(bob.identity,))
+    await claimed(world, owner, world.knocker_client())
+    assert not owner.knocks._rule_stands(done)
+
+
+async def test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_is_blocked(
+    world: World,
+) -> None:
+    """The door owner's fetch is the knocker's fetcher (SPEC 13.2.4): one
+    resolution, public addresses only, no redirects. A domain that resolved
+    to a public address and then to a private one is never dialled there."""
+    owner = domain_owner(world)
+    assert owner.knocks.owner_domains._fetcher is owner.knocks._fetcher
+    bob = world.knocker_client()
+    answers = [["93.184.215.14"], ["127.0.0.1"]]
+    dialled: list[str] = []
+
+    async def resolver(_host: str, _port: int) -> list[str]:
+        return answers.pop(0)
+
+    doc = json.dumps({"v": 0, "identities": [{"identity": bob.identity}]}).encode()
+
+    def transport_for(address: str) -> httpx.AsyncBaseTransport:
+        dialled.append(address)
+        headers = {"content-type": "application/json"}
+        return httpx.MockTransport(lambda _r: httpx.Response(200, content=doc, headers=headers))
+
+    fetcher = OwnerFileFetcher(resolver=resolver, transport_for=transport_for)
+    owner.knocks._fetcher = owner.knocks.owner_domains._fetcher = fetcher
+    first = await claimed(world, owner, bob)
+    assert first["owner_check"] == "vouches"
+    world.clock.advance(300)
+    carol = world.knocker_client()
+    second = await claimed(world, owner, carol)
+    assert (second["status"], second["owner_check"]) == ("pending", "failed")
+    assert dialled == ["93.184.215.14"]
+    (failed,) = owner.events("owner_domain_check_failed")
+    assert failed["reason"] == "blocked"

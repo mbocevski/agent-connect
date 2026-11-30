@@ -240,6 +240,10 @@ HUMAN_EVENTS = (
             "rules_inert",
             # SPEC §9.1: what a rejoin changed is for the human to check.
             "group_rejoined",
+            # An owner domain's file stopped vouching, or can't be read
+            # (ADR-007 Decision 3): which domains the human trusts.
+            "owner_domain_revoked",
+            "owner_domain_check_failed",
         }
     )
     | KNOCK_OWNER_EVENTS

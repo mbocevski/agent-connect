@@ -48,7 +48,7 @@ import json
 import re
 import unicodedata
 from collections import OrderedDict, deque
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -76,6 +76,7 @@ from agentconnect.runtime.engine import (
 )
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.evaluation import DAY, Decision, decide, still_approves
+from agentconnect.runtime.owner_domains import OwnerDomainChecks
 from agentconnect.runtime.trust import Request
 from agentconnect.store import GroupRow, Store
 
@@ -149,6 +150,14 @@ def relay_code(code: str) -> str:
     return code if code in RELAY_CODES else "relay"
 
 
+def _claim(domain: Any, check: Any) -> dict[str, Any]:
+    """A knock's owner-domain claim, for the human: unverified text until a
+    check vouches (SPEC 6.6.2), and what the check found."""
+    if domain is None:
+        return {}
+    return {"owner_domain": domain, "owner_domain_check": check}
+
+
 def _one_line(text: str) -> bool:
     """No line break, control or format character (the core checks the
     rest of SPEC 13.1.2 when it creates the group)."""
@@ -209,6 +218,9 @@ class KnockService:
         self._engine = engine
         config = engine.config
         self._fetcher: Fetcher = engine.options.owner_fetcher or OwnerFileFetcher()
+        # The door owner's checks of a knocker's owner-domain claim: the same
+        # fetcher, and so the same address checks, as the knocker's own.
+        self.owner_domains = OwnerDomainChecks(engine, self._fetcher)
         self._opened = _Windows(MINUTE_SECS)  # per door: knocks opened
         self._failures = _Windows(HOUR_SECS)  # per sender mailbox: knocks that failed a check
         self._inspected: OrderedDict[str, Checked] = OrderedDict()
@@ -302,17 +314,37 @@ class KnockService:
             return
         await self._record(env, verified, door_id, len(sealed))
 
-    def _ruled(
-        self, identity: str, directory: str, name: str, now: int, capped: list[tuple[str, str]]
-    ) -> Decision:
+    def _ruled(  # noqa: PLR0913
+        self,
+        identity: str,
+        directory: str,
+        name: str,
+        now: int,
+        capped: list[tuple[str, str]],
+        *,
+        owner_domain: str | None = None,
+    ) -> tuple[Decision, str | None]:
         """SPEC 6.6.3 step 8: the owner's standing rules, in the transaction
         with the ledger entry and the request (ADR-007 Decision 1), with no
         await between the decision and its use, so no concurrent knock passes
         the same cap. The caller tells the human of rules at a cap after the
-        commit (``capped``); nothing tells the knocker."""
+        commit (``capped``); nothing tells the knocker. With what a fresh
+        fetch of a claimed owner domain says, if one is fresh: only a domain
+        a rule allows is ever checked."""
+        check = None
+        if self.owner_domains.allowed(owner_domain):
+            assert owner_domain is not None  # noqa: S101 - allowed() says so
+            check = self.owner_domains.check(owner_domain, identity, directory, name, now)
         ruled = decide(
             self._store,
-            Request("knock", identity, directory=directory, name=name),
+            Request(
+                "knock",
+                identity,
+                directory=directory,
+                name=name,
+                owner_domain=owner_domain,
+                owner_check=check,
+            ),
             active=self._engine.rules.active,
             now=now,
         )
@@ -320,7 +352,7 @@ class KnockService:
         if ruled.approval is not None:
             # Its caps count it from now, whatever becomes of it (Decision 7).
             self._store.add_rule_use(ruled.approval.rule, now)
-        return ruled
+        return ruled, check
 
     async def _drop(
         self, env: dict[str, Any], sender: str, size: int, reason: str, *, failed: bool = False
@@ -352,7 +384,7 @@ class KnockService:
             await self._drop(env, f"mailbox:{sender}", size, "knock_check:unknown_door")
             return
         directory, name = str(door["directory"]), str(door["name"])
-        dropped = auto = False
+        dropped = auto = checking = False
         capped: list[tuple[str, str]] = []  # told to the human after the commit
 
         def drop_it(reason: str) -> str:
@@ -389,12 +421,19 @@ class KnockService:
                 KnockInbound(identity, door_id, on_door, for_identity, self._max_pending)
             )
             held = decision.verdict is Verdict.HOLD_FOR_APPROVAL
-            ruled = self._ruled(identity, directory, name, now, capped) if held else None
+            ruled, check = (
+                self._ruled(
+                    identity, directory, name, now, capped, owner_domain=verified.owner_domain
+                )
+                if held
+                else (None, None)
+            )
             if ruled is None or ruled.drop:
                 # Only an open door matched, and it is full (ADR-007
                 # Decision 7): a flood mustn't fill the human's queue.
                 return drop_it(decision.reason if ruled is None else "knock_rule_cap")
             approval = ruled.approval
+            status = "checking" if ruled.pending else "pending" if approval is None else "auto"
             store.add_knock_request(
                 {
                     "request_id": request_id,
@@ -410,18 +449,22 @@ class KnockService:
                     "ts": verified.ts,
                     "lapses_at": verified.lapses_at,
                     "received_at": now,
-                    "status": "pending" if approval is None else "auto",
+                    "status": status,
                     "rule": None if approval is None else approval.rule,
                     "anchor": None if approval is None else approval.anchor,
                     "rule_hash": None if approval is None else approval.hash,
+                    "owner_domain": verified.owner_domain,
+                    "owner_check": check,
                 },
                 verified.to_secret_bytes(),
             )
-            if approval is not None:
-                nonlocal auto
-                auto = True
+            if approval is not None or ruled.pending:
+                # A rule's (carried out after the commit), or waiting for its
+                # domain's fetch, from the timer's pass.
+                nonlocal auto, checking
+                auto, checking = approval is not None, ruled.pending
                 store.record_inbox(sender, msg_id, None, "done", now)
-                return "auto"
+                return "auto" if auto else "checking"
             engine.safety.audit_knock(
                 sender=identity,
                 msg_id=msg_id,
@@ -439,6 +482,7 @@ class KnockService:
                 identity=identity,
                 fingerprint=verified.fingerprint,
                 lapses_at=verified.lapses_at,
+                **_claim(verified.owner_domain, check),
             )
             store.record_inbox(sender, msg_id, None, "done", now)
             return "done"
@@ -449,9 +493,8 @@ class KnockService:
         except BaseException:
             self._load_ledger()
             raise
-        await self._recorded(
-            msg_id, request_id, "dropped" if dropped else "auto" if auto else "held", capped
-        )
+        outcome = "dropped" if dropped else "auto" if auto else "checking" if checking else "held"
+        await self._recorded(msg_id, request_id, outcome, capped)
 
     async def _recorded(
         self, msg_id: str, request_id: str, outcome: str, capped: list[tuple[str, str]]
@@ -461,8 +504,8 @@ class KnockService:
         await self._engine.rules.tell_capped(capped)
         if outcome == "dropped":
             self.dropped += 1
-        elif outcome == "held":
-            LOG.info("knock_held")
+        elif outcome in ("held", "checking"):
+            LOG.info(f"knock_{outcome}")
             self.wake()
         await self._engine._ack(msg_id)
         if outcome == "auto":
@@ -678,15 +721,31 @@ class KnockService:
     def _rule_stands(self, row: dict[str, Any]) -> bool:
         """Whether the rule that decided this knock still approves it, as it
         was when it decided (:func:`still_approves`)."""
-        request = Request(
-            "knock", str(row["identity"]), directory=str(row["directory"]), name=str(row["name"])
-        )
+        request = self.request_of(row)
         return still_approves(
             self._store,
             request,
             str(row["rule"]),
             str(row["rule_hash"]),
             active=self._engine.rules.active,
+        )
+
+    def request_of(self, row: Mapping[str, Any]) -> Request:
+        """A knock request as the rules see it after the decision: with its
+        claim, and what the latest fetch of that domain said of the knocker,
+        so a revocation seen since stops what isn't carried out yet."""
+        identity, domain = str(row["identity"]), row["owner_domain"]
+        return Request(
+            "knock",
+            identity,
+            directory=str(row["directory"]),
+            name=str(row["name"]),
+            owner_domain=domain,
+            owner_check=None
+            if domain is None
+            else self.owner_domains.standing(
+                str(domain), identity, str(row["directory"]), str(row["name"]), self._now()
+            ),
         )
 
     def _expired(self, req: dict[str, Any]) -> bool:
@@ -717,6 +776,7 @@ class KnockService:
                         "identity": row["identity"],
                         "fingerprint": ac.fingerprint(ac_identity_key(str(row["identity"]))),
                         "lapses_at": row["lapses_at"],
+                        **_claim(row["owner_domain"], row["owner_check"]),
                     },
                 )
                 events = [] if event is None else [event]
@@ -741,7 +801,7 @@ class KnockService:
         request_id, events = str(row["request_id"]), []
         with self._store.tx():
             if self._store.decide_knock_request(
-                request_id, status, self._now(), expect=("pending", "auto")
+                request_id, status, self._now(), expect=("pending", "auto", "checking")
             ):
                 self._audit(row, status)
                 event = self._engine._record(
@@ -755,7 +815,7 @@ class KnockService:
         (``force``: this one now), and approvals whose Add never got its
         Welcome out before the knocker gave up."""
         now = self._now()
-        for r in self._store.knock_requests("pending", "auto"):
+        for r in self._store.knock_requests("pending", "auto", "checking"):
             if now >= int(r["lapses_at"]) or r["request_id"] == force:
                 self._decide(r, "expired", "knock_expired")
         for r in self._store.knock_requests("approving"):
@@ -1547,6 +1607,7 @@ class KnockService:
     async def step(self) -> float | None:
         """One pass: lapse what is due, purge, and say when next."""
         self.expire_due()
+        await self._owner_domain_pass()
         self._engine.rules.end_due()
         for r in self._store.knock_requests("auto"):
             try:
@@ -1558,10 +1619,84 @@ class KnockService:
         self._purge()
         return self._next_due()
 
+    async def _owner_domain_pass(self) -> None:
+        """Fetch the owner files that are due, decide the knocks that waited
+        for them, and apply ``on_revoke`` to connections whose domain no
+        longer vouches (ADR-007 Decision 3)."""
+        checks = self.owner_domains
+        fetched = set(await checks.fetch_due(self._now()))
+        capped: list[tuple[str, str]] = []
+        approved: list[str] = []
+        for r in self._store.knock_requests("checking"):
+            outcome = self._settle(r, capped)
+            if outcome == "auto":
+                approved.append(str(r["request_id"]))
+        await self._engine.rules.tell_capped(capped)
+        for request_id in approved:
+            self._approve_soon(request_id)
+        await self._engine.rules.recheck_owner_domains(fetched)
+
+    def _settle(self, row: dict[str, Any], capped: list[tuple[str, str]]) -> str | None:
+        """Decide a knock that waited for its domain's check, once a fresh
+        fetch is there: the rules decide again, the owner-domain rule with
+        what the file says. ``None`` while it still waits."""
+        request_id, now = str(row["request_id"]), self._now()
+        events: list[Any] = []
+        with self._store.tx():
+            ruled, check = self._ruled(
+                str(row["identity"]),
+                str(row["directory"]),
+                str(row["name"]),
+                now,
+                capped,
+                owner_domain=row["owner_domain"],
+            )
+            if ruled.pending:
+                return None
+            approval = ruled.approval
+            if approval is not None:
+                self._store.settle_checked_knock(
+                    request_id,
+                    "auto",
+                    str(check),
+                    rule=approval.rule,
+                    anchor=approval.anchor,
+                    rule_hash=approval.hash,
+                )
+                return "auto"
+            # A failed check, one that didn't vouch, or rules changed meanwhile.
+            # An open door at its cap still doesn't fill the human's queue.
+            if ruled.drop:
+                self._decide(row, "expired", "knock_rule_cap")
+                return "dropped"
+            if not self._store.settle_checked_knock(request_id, "pending", str(check)):
+                return None
+            self._audit(row, Verdict.HOLD_FOR_APPROVAL, "knock")
+            event = self._engine._record(
+                None,
+                "knock_received",
+                f"knock={request_id}/received",
+                {
+                    "request_id": request_id,
+                    "directory": row["directory"],
+                    "name": row["name"],
+                    "identity": row["identity"],
+                    "fingerprint": ac.fingerprint(ac_identity_key(str(row["identity"]))),
+                    "lapses_at": row["lapses_at"],
+                    **_claim(row["owner_domain"], check),
+                },
+            )
+            events = [] if event is None else [event]
+        self._engine._notify_soon(events)
+        return "pending"
+
     def _next_due(self) -> float | None:
         times: list[int] = []
-        for r in self._store.knock_requests("pending"):
+        for r in self._store.knock_requests("pending", "checking"):
             times.append(int(r["lapses_at"]))
+        checks = self.owner_domains.next_due()
+        if checks is not None:
+            times.append(int(checks))
         for r in self._store.knock_requests("approving"):
             times.append(int(r["ts"]) + GIVE_UP_SECS)
         for k in self._store.knocks("queued", "sent"):
