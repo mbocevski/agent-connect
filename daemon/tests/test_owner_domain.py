@@ -79,6 +79,7 @@ def test_an_owner_domain_rule_lists_exact_domains_and_what_a_revocation_does() -
         {"domains": ["Example.com"]},
         {"domains": ["example.com."]},
         {"domains": ["localhost"]},
+        {"domains": [1]},
         {"domains": ["example.com", "example.com"]},
         {"domains": [f"d{i}.example.com" for i in range(MAX_OWNER_DOMAINS + 1)]},
         {"domains": ["example.com"], "on_revoke": "keep"},

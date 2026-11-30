@@ -1985,7 +1985,17 @@ def test_trust_rule_add_owner_domain_previews_with_its_notes(fake: Fake) -> None
     }
     args = ("trust", "rule", "add", "owner-domain", "partners", "--domain", "example.com")
     more = ("--domain", "example.org", "--on-revoke", "leave", "--new-per-day", "5")
-    out = fake.run(*args, *more, "--lifetime", "none", "--purpose", "Partners", "--yes")
+    out = fake.run(
+        *args,
+        *more,
+        "--lifetime",
+        "none",
+        "--profile",
+        "restricted",
+        "--purpose",
+        "Partners",
+        "--yes",
+    )
     assert out.exit_code == 0, out.output
     assert "IP address" in out.stdout
     sent = fake.posts("/v0/trust/rules/preview")[-1][1]
@@ -1995,6 +2005,7 @@ def test_trust_rule_add_owner_domain_previews_with_its_notes(fake: Fake) -> None
         "kind": "owner_domain",
         "fields": {"domains": ["example.com", "example.org"], "on_revoke": "leave"},
         "caps": {"new_per_hour": 5, "new_per_day": 5, "open_at_once": 20, "lifetime_secs": None},
+        "profile": "restricted",
         "purpose": "Partners",
     }
     code, data = fake.json(*args, "--yes")

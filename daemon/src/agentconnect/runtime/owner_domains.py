@@ -218,10 +218,8 @@ class OwnerDomainChecks:
         """After a fetch: whether a connection resting on (domain, identity)
         lost its anchor: the file parses and doesn't vouch, or lists it as
         revoked, or no fetch has vouched for :data:`FAILURE_GRACE_SECS`."""
-        history = self._store.owner_domain_history(domain, identity)
-        if history is None:
-            return False
-        latest = history["latest"]
+        history = self.history(domain, identity)
+        latest = history.get("latest")
         if latest in ("does_not_vouch", "revoked"):
             return True
         vouched = history["last_vouched_at"]

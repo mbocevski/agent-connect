@@ -3497,3 +3497,34 @@ async def test_outside_the_mode_a_claim_is_never_fetched(world: World) -> None:
     done = await claimed(world, owner)
     assert owner.owners.asked == []
     assert (done["status"], done["owner_check"]) == ("pending", None)
+
+
+async def test_a_knock_without_a_fresh_fetch_keeps_waiting(world: World) -> None:
+    owner = domain_owner(world)
+    vouches(owner, world.knocker_client().identity)
+    await claimed(world, owner)  # a fetch, now stale
+    world.clock.advance(300)
+    row = await rule_knock(world, owner, owner_domain=DOMAIN)
+    assert owner.knocks._settle(row, []) is None
+    still = owner.engine.store.knock_request(str(row["request_id"]))
+    assert still is not None
+    assert still["status"] == "checking"
+
+
+async def test_a_waiting_knock_left_to_a_full_open_door_is_dropped(
+    world: World, open_kind: None
+) -> None:
+    """The owner-domain rule disabled while the knock waited: only the open
+    door matches it, at its cap, so it doesn't fill the human's queue."""
+    owner = domain_owner(world)
+    put_rule(owner, "door", "open", caps={"new_per_hour": 0})
+    row = await rule_knock(world, owner, owner_domain=DOMAIN)
+    assert row["status"] == "checking"
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    await owner.knocks.step()
+    done = owner.engine.store.knock_request(str(row["request_id"]))
+    assert done is not None
+    assert done["status"] == "expired"
+    assert owner.events("knock_received") == []

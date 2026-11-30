@@ -1717,8 +1717,8 @@ class KnockService:
             if ruled.drop:
                 self._decide(row, "expired", "knock_rule_cap")
                 return "dropped"
-            if not self._store.settle_checked_knock(request_id, "pending", str(check)):
-                return None
+            # The row was read as `checking` in this pass, which alone settles it.
+            self._store.settle_checked_knock(request_id, "pending", str(check))
             self._audit(row, Verdict.HOLD_FOR_APPROVAL, "knock")
             event = self._engine._record(
                 None,
