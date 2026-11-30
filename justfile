@@ -66,20 +66,10 @@ test: test-rust test-py contract
 test-rust:
     cargo nextest run --workspace --exclude agentconnect-core-py --locked
 
+# Temporary files go to RAM where there is some (scripts/ram-tmp.sh).
 # The harness (harness/) runs the real relay and directory binaries; build them first.
 test-py: build-relay-dev
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # The stores commit every write to disk. On a copy-on-write or encrypted disk
-    # (btrfs, LUKS) with a worker per core, that is most of the run, and the tests
-    # that write thousands of rows pass their 10 s limit. RAM, where there is some,
-    # unless TMPDIR says otherwise.
-    if [ -z "${TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
-        TMPDIR=$(mktemp -d /dev/shm/agentconnect-tests.XXXXXX)
-        export TMPDIR
-        trap 'rm -rf "$TMPDIR"' EXIT
-    fi
-    uv run --all-packages --frozen pytest -q -n auto
+    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto
 
 # Regenerate the core test vectors in testdata/ (review the diff before committing)
 vectors:
@@ -215,7 +205,7 @@ build-relay-dev:
 
 _cov-py-run: build-relay-dev
     mkdir -p target/cov
-    uv run --all-packages --frozen pytest -q -n auto --cov --cov-report=term-missing --cov-report=json:target/cov/python.json --cov-fail-under={{ cov_python }}
+    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --cov --cov-report=term-missing --cov-report=json:target/cov/python.json --cov-fail-under={{ cov_python }}
 
 
 # A user-facing branch must add a changelog fragment (changelog.d/<slug>.<section>.md); every fragment must be well formed

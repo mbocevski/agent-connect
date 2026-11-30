@@ -85,6 +85,10 @@ testpaths = ["core-py/tests", "daemon/tests", "harness/tests", "sdk/python/tests
 addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
 asyncio_mode = "auto"
 timeout = 10
+# A passing test's tmp_path goes when it ends; a failing one's stays to look
+# at. Otherwise a run keeps every one (2.6 GB for the whole suite), in RAM
+# when TMPDIR is in /dev/shm (scripts/ram-tmp.sh).
+tmp_path_retention_policy = "failed"
 markers = [
     "quarantine: known-flaky test; excluded from gating runs (see TESTING.md)",
     "multiuser: needs root and a second OS user; integration tier only (AC_RUN_MULTIUSER=1)",
