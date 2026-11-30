@@ -12,13 +12,12 @@ a member verified. Caps come with their own tests.
 from __future__ import annotations
 
 import random
-import tempfile
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from agentconnect.runtime.evaluation import Approval, evaluate, still_approves
@@ -121,14 +120,45 @@ STEP = st.one_of(
 )
 
 
-@settings(max_examples=60, deadline=None)
-@given(steps=st.lists(STEP, max_size=25))
+def _reset(store: Store) -> None:
+    """Empty the rules and the groups between examples: one database for the
+    whole test, as opening one per example costs more than the example."""
+    for rule in store.trust_rules():
+        store.delete_trust_rule(str(rule["name"]))
+    for group in store.groups():
+        store.delete_group(group.group_id)
+
+
 def test_evaluation_follows_the_rules_in_order_and_never_verifies(
-    steps: list[tuple[Any, ...]],
+    tmp_path: Path, rng: random.Random
 ) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        key = random.Random(len(steps)).randbytes(32)  # noqa: S311 - a test database key
-        store = Store(Path(tmp) / "d.sqlite3", key)
+    """The example count is the Hypothesis profile's (conftest.py): the
+    gating tiers run a short derandomized one, the nightly tier a long one."""
+    store = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
+
+    peer = IDENTITIES[0]
+
+    @settings(deadline=None)
+    # Always tried, whatever the profile draws: a failed check before a wider
+    # rule, a disabled rule, and a second request while a connection lives.
+    @example(
+        steps=[
+            ("put", "a", "owner_domain", True, [peer]),
+            ("put", "b", "open", True, []),
+            ("request", peer, True),
+        ]
+    )
+    @example(steps=[("put", "a", "pinned", False, [peer]), ("request", peer, True)])
+    @example(
+        steps=[
+            ("put", "a", "pinned", True, [peer]),
+            ("request", peer, True),
+            ("request", peer, True),
+        ]
+    )
+    @given(steps=st.lists(STEP, max_size=25))
+    def run(steps: list[tuple[Any, ...]]) -> None:
+        _reset(store)
         rules: dict[str, dict[str, Any]] = {}
         live: set[tuple[str, str]] = set()
         connections: list[tuple[str, str, str]] = []  # group, identity, rule
@@ -176,7 +206,9 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
         # A rule's approval never makes anyone verified (SPEC 11.5).
         for gid, _identity, _rule_name in connections:
             assert not [m for m in store.members(gid) if m.verified]
-        store.close()
+
+    run()
+    store.close()
 
 
 def test_a_kind_without_an_anchor_check_approves_nothing(
