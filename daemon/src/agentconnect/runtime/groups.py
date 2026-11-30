@@ -1184,11 +1184,48 @@ class GroupService:
                 continue  # an out-of-sync view decides nothing
             try:
                 due = [self.check_leaves(group.group_id), await self._leave_timeout(group)]
+                if self._alone_after_rule(group):
+                    # As a sole member's own leave: no rule in what the agent hears.
+                    await self._gone_atomically(
+                        "alone",
+                        group.group_id,
+                        "left",
+                        cause=f"alone/{group.group_id}",
+                        confirmed=True,
+                    )
+                    continue
             except (ac.AgentConnectError, ac.CoreError) as err:
                 LOG.info("group_timer_skipped", reason=type(err).__name__)
                 continue
             times.extend(d for d in due if d is not None)
         return min(times) if times else None
+
+    def _alone_after_rule(self, group: GroupRow) -> bool:
+        """ADR-007 Decision 8: a group a rule made (a knock's new group) whose
+        peers' connections ended by a removal the rule's end queued (a
+        revocation, the kill switch, a lifetime), with this instance now
+        alone in it. Nothing else may keep it: another leaf (another instance
+        of this identity included), an open invite, a join request waiting,
+        or a commit or proposal still queued. A connection whose peer left on
+        its own, or whose removal failed, doesn't count."""
+        e = self._engine
+        group_id = group.group_id
+        if (group.origin or {}).get("kind") != "knock" or self.leaving(group_id):
+            return False
+        connections = e.store.auto_connections(group_id).values()
+        if not connections or any(
+            c["ended_at"] is None or c["ending"] is None for c in connections
+        ):
+            return False
+        if len(self._client.members(unb64(group_id))) != 1:
+            return False
+        if any(i["group_id"] == group_id for i in e.store.invites("open")):
+            return False
+        if any(a["group_id"] == group_id for a in e.store.approvals("pending")):
+            return False
+        return not any(
+            r.group_id == group_id and r.kind in ("commit", "proposal") for r in e.store.outbox()
+        )
 
     async def run(self) -> None:
         """The membership timer: pending leaves this instance commits after

@@ -1386,12 +1386,16 @@ class Store:
 
     def delete_group_data(self, group_id: str) -> None:
         """Forget a group's members, cards and safety settings; its held
-        messages are dropped. Audit rows and transcript entries stay until
-        their retention ends."""
+        messages are dropped. Audit rows, transcript entries and the ended
+        connections rules made stay until their retention ends (the human's
+        ``approvals list``); a connection still live goes with the group."""
         with self.tx() as db:
+            db.execute(
+                "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",
+                (group_id,),
+            )
             for table in (
                 "members",
-                "auto_connections",
                 "agent_cards",
                 "group_safety",
                 "task_decisions",
