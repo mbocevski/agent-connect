@@ -1701,3 +1701,34 @@ async def test_a_pinned_join_still_stands_when_its_add_is_built(
     (approving,) = owner.engine.store.approvals("approving")
     assert _build_add(owner, url, approving["request_id"])["welcome"] is not None
     assert not owner.engine._join_withdrawn(group_of(owner, url), approving)
+
+
+async def test_a_settled_join_moves_but_an_ending_or_pinned_connection_doesnt(
+    owner: Owner, rng: random.Random
+) -> None:
+    """`trust pin` moves another rule's settled connection; one already the
+    pinned rule's, or one ending, stays as it is."""
+    bob, carol, dave, eve = (Joiner(rng, owner.now) for _ in range(4))
+    # The stand-in, `partners`, connects eve too, whom the pins don't cover.
+    pin(owner, bob.client.identity, carol.client.identity, eve.client.identity)
+    url = await owner.invite()
+    for joiner in (bob, carol, eve):
+        await owner.deliver(joiner.request(url), joiner.mailbox)
+    gid = group_of(owner, url)
+    for approval in owner.engine.store.approvals("approving"):
+        owner.engine.store.set_approval_status(approval["request_id"], "approved")
+    owner.engine.store.set_auto_ending(gid, carol.client.identity, "revoked")
+    owner.monkeypatch.setitem(KINDS, "pinned", REAL_PINNED)
+    entries = [{"identity": j.client.identity} for j in (bob, carol, dave)]
+    body = {"action": "create", "name": "pinned", "kind": "pinned", "fields": {"entries": entries}}
+    moves = owner.engine.rules.preview(body)["moves"]
+    assert [(m["identity"], m["rule"], m["ends_before"]) for m in moves] == [
+        (bob.client.identity, "partners", None)
+    ]
+    await owner.engine.rules.commit({**body, "hash": owner.engine.rules.preview(body)["hash"]})
+    # Already the pinned rule's: nothing to move the second time.
+    again = {"action": "change", "name": "pinned", "fields": {"entries": entries[:2]}}
+    assert owner.engine.rules.preview(again)["moves"] == []
+    assert owner.engine.rules.detail("pinned", dave.client.identity) is None
+    assert owner.engine.rules.detail("pinned", eve.client.identity) is None
+    assert owner.engine.rules.detail("partners", bob.client.identity) is None

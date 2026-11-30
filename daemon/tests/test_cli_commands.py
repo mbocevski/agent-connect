@@ -1928,3 +1928,34 @@ def test_a_pinned_only_invite_uses_the_human_token(fake: Fake) -> None:
 def test_no_fallback_needs_pinned_only(fake: Fake) -> None:
     assert fake.run("invite", "create", "--group", GID[:6], "--no-fallback").exit_code != 0
     assert not fake.posts("/invites")
+
+
+def test_unpin_says_what_it_did_and_the_last_one_asks_first(fake: Fake) -> None:
+    two = {
+        **PINNED_RULE,
+        "fields": {
+            "entries": [{"identity": BOB, "label": None}, {"identity": CAROL, "label": None}]
+        },
+    }
+    fake.routes |= {
+        "GET /v0/trust/rules/pinned": two,
+        "POST /v0/trust/rules/preview": lambda b: {**_preview(b), "widens": False},
+        "POST /v0/trust/rules": PINNED_RULE,
+        "DELETE /v0/trust/rules/pinned": {"name": "pinned", "status": "removed"},
+    }
+    assert "Unpinned" in fake.run("trust", "unpin", BOB, "--yes").stdout
+    fake.routes["GET /v0/trust/rules/pinned"] = PINNED_RULE
+    result = fake.run("trust", "unpin", BOB, input="n\n")
+    assert result.exit_code == 3
+    assert not [k for _h, k, _b in fake.calls if k.startswith("DELETE")]
+
+
+def test_trust_list_says_when_the_pinned_rule_is_disabled(fake: Fake) -> None:
+    fake.routes["GET /v0/trust/rules/pinned"] = {**PINNED_RULE, "enabled": False}
+    assert "disabled" in fake.run("trust", "list").stdout
+
+
+def test_a_pin_stops_on_an_error_other_than_not_found(fake: Fake) -> None:
+    fake.routes["GET /v0/trust/rules/pinned"] = ApiClientError(403, "human_only", "human token")
+    assert fake.run("trust", "pin", BOB, "--yes").exit_code != 0
+    assert not fake.posts("/v0/trust/rules/preview")

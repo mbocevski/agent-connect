@@ -47,7 +47,6 @@ CAP_LIMITS = ("new_per_hour", "new_per_day", "open_at_once")
 RULE_FIELDS = frozenset({"kind", "caps", "profile", "purpose", "fields"})
 NOT_ONE_LINE = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn"})
 HOW = "`agentconnect trust rule`, with the human token"
-IDENTITY_KEY_LEN = 32
 
 
 @dataclass(frozen=True)
@@ -162,13 +161,8 @@ def _pin(raw: Any) -> dict[str, Any]:
         raise ValueError(f"a label is one line of at most {MAX_PIN_LABEL_CHARS} characters")
     if "identity" in raw:
         identity = raw["identity"]
+        # 43 base64url characters are the 32 bytes of an `IK` (SPEC 2).
         if not isinstance(identity, str) or not IDENTITY.fullmatch(identity):
-            raise ValueError("an identity is ac:v0: and its key, as agentconnect status prints")
-        try:
-            key = ac_identity_key(identity)
-        except ValueError:
-            key = b""
-        if len(key) != IDENTITY_KEY_LEN:
             raise ValueError("an identity is ac:v0: and its key, as agentconnect status prints")
         return {"identity": identity, "label": label}
     fingerprint = raw["fingerprint"]
