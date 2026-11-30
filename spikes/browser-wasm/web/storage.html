@@ -160,7 +160,8 @@ async function check(w) {
   const [[msgs, msgN]] = await w.call("query", "SELECT count(*), coalesce(max(n), 0) FROM msgs");
   const [[journal, journalN]] = await w.call("query", "SELECT count(*), coalesce(max(n), 0) FROM journal");
   const [[integrity]] = await w.call("query", "PRAGMA integrity_check");
-  const consistent = msgs === 20 * n && journal === n && msgN === n && journalN === n && integrity === "ok";
+  const [[msgMin]] = await w.call("query", "SELECT coalesce(min(n), 0) FROM msgs");
+  const consistent = msgs === (n > 0 ? 20 : 0) && msgN === n && msgMin === n && journal === n && journalN === n && integrity === "ok";
   return { n, msgs, journal, integrity, consistent };
 }
 

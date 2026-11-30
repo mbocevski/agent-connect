@@ -1,0 +1,32 @@
+crate                                    bytes   share
+openmls                                 356725   17.7%
+(data segments)                         331683   16.5%
+serde_core                              230174   11.4%
+libcrux_ml_kem                          194423    9.7%
+alloc                                   175684    8.7%
+agentconnect_core_wasm                  135794    6.7%
+(other: std, glue, unnamed)             108166    5.4%
+libcrux_sha3                             70999    3.5%
+libcrux_p256                             50679    2.5%
+hashbrown                                30203    1.5%
+libcrux_sha2                             25280    1.3%
+libcrux_p384                             24654    1.2%
+rustc_demangle                           22649    1.1%
+libcrux_ed25519                          22522    1.1%
+sha2                                     21098    1.0%
+libcrux_hacl_rs                          19869    1.0%
+openmls_memory_storage                   19716    1.0%
+curve25519_dalek                         19417    1.0%
+libcrux_hkdf                             16690    0.8%
+libcrux_kem                              15297    0.8%
+hpke_rs                                  14307    0.7%
+hpke_rs_libcrux                          12627    0.6%
+libcrux_aes                              11093    0.6%
+std                                      10804    0.5%
+openmls_traits                            9386    0.5%
+unicode_normalization                     8259    0.4%
+tls_codec                                 8126    0.4%
+libcrux_hmac                              7786    0.4%
+dlmalloc                                  7486    0.4%
+libcrux_ecdh                              5801    0.3%
+total (code + data)                    2012550

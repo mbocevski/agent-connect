@@ -12,6 +12,9 @@ const ROWS = 20; // per transaction: with a small page cache, they spill
 // journal entry and the effects change together or not at all).
 function* txSteps(n) {
   yield ["begin", "BEGIN IMMEDIATE"];
+  // Only the last transaction's rows stay: the file stays small and every
+  // transaction still rewrites its pages.
+  yield [null, `DELETE FROM msgs WHERE n < ${n}`];
   for (let i = 0; i < ROWS; i++) {
     const step = i === ROWS / 2 ? "half" : i === ROWS - 1 ? "spill" : null;
     yield [step, `INSERT INTO msgs (id, n, payload) VALUES (${n * 1000 + i}, ${n}, randomblob(2000))`];

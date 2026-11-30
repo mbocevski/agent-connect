@@ -1,0 +1,810 @@
+{
+  "webkit": {
+    "ok": true,
+    "persisted": false,
+    "estimate": {
+      "quota": 1048576000,
+      "usage": 0
+    },
+    "schema-mc": {
+      "dir": "spike-b/schema-mc-1796050045908",
+      "cipher": "sqlite3mc (default cipher)",
+      "daemon": {
+        "openMs": 32,
+        "schemaMs": 311,
+        "objects": [
+          [
+            "index",
+            71
+          ],
+          [
+            "table",
+            50
+          ]
+        ],
+        "objectsAfterReopen": 121,
+        "sqlite": "3.54.0",
+        "cipherInfo": [
+          [
+            "SQLite3 Multiple Ciphers 2.6.1"
+          ]
+        ],
+        "wrongKey": "refused: file is not a database"
+      },
+      "mls": {
+        "openMs": 31,
+        "schemaMs": 85,
+        "objects": [
+          [
+            "index",
+            16
+          ],
+          [
+            "table",
+            17
+          ]
+        ],
+        "objectsAfterReopen": 33,
+        "sqlite": "3.54.0",
+        "cipherInfo": [
+          [
+            "SQLite3 Multiple Ciphers 2.6.1"
+          ]
+        ],
+        "wrongKey": "refused: file is not a database"
+      },
+      "files": [
+        {
+          "name": ".lock",
+          "size": 0,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/vmpBzNibbp9wa4Ue5OWfHcWkYmknqTRp",
+          "size": 4096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/FOogYHpnNJkXKN0cujDKC4Bqsmm1URB4",
+          "size": 4096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/NWeAYtqFkuiDHpDy2zb7evezgLw0HJmF",
+          "size": 4096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/h53KImU91t12ehXp2d2GiLBGYhjW4AvI",
+          "size": 4096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/5BKkEzCLKdf1DrPVoHqIH8GN6wwcJgpP",
+          "size": 282624,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/qPiJUEBxKTQb2FxifIcFcBNkLBsWCwal",
+          "size": 1028096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        }
+      ],
+      "plaintextFound": false
+    },
+    "crash-mc": {
+      "dir": "spike-b/crash-mc-1796050046664",
+      "deterministic": {
+        "runs": 21,
+        "failed": [],
+        "points": [
+          {
+            "step": "begin",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 60
+          },
+          {
+            "step": "half",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 64
+          },
+          {
+            "step": "spill",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 56
+          },
+          {
+            "step": "journal",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 63
+          },
+          {
+            "step": "state",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 63
+          },
+          {
+            "step": "commit",
+            "expected": 1,
+            "n": 1,
+            "msgs": 20,
+            "journal": 1,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 51
+          },
+          {
+            "step": "after-commit",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 61
+          },
+          {
+            "step": "begin",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 65
+          },
+          {
+            "step": "half",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 62
+          },
+          {
+            "step": "spill",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 63
+          },
+          {
+            "step": "journal",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 68
+          },
+          {
+            "step": "state",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 64
+          },
+          {
+            "step": "commit",
+            "expected": 3,
+            "n": 3,
+            "msgs": 20,
+            "journal": 3,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 64
+          },
+          {
+            "step": "after-commit",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 64
+          },
+          {
+            "step": "begin",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 58
+          },
+          {
+            "step": "half",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 66
+          },
+          {
+            "step": "spill",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 56
+          },
+          {
+            "step": "journal",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 59
+          },
+          {
+            "step": "state",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 68
+          },
+          {
+            "step": "commit",
+            "expected": 5,
+            "n": 5,
+            "msgs": 20,
+            "journal": 5,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 56
+          },
+          {
+            "step": "after-commit",
+            "expected": 6,
+            "n": 6,
+            "msgs": 20,
+            "journal": 6,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 62
+          }
+        ]
+      },
+      "random": {
+        "runs": 30,
+        "failed": [],
+        "transactionsCommitted": 468,
+        "maxReopenAttempts": 1,
+        "reopenMs": [
+          57,
+          57,
+          58,
+          59,
+          59,
+          61,
+          61,
+          61,
+          61,
+          61,
+          62,
+          63,
+          63,
+          63,
+          64,
+          64,
+          64,
+          65,
+          65,
+          65,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          67,
+          67,
+          68,
+          73
+        ]
+      }
+    },
+    "schema-sqlcipher": {
+      "dir": "spike-b/schema-sqlcipher-1796050053146",
+      "cipher": "sqlcipher",
+      "daemon": {
+        "openMs": 2,
+        "schemaMs": 343,
+        "objects": [
+          [
+            "index",
+            71
+          ],
+          [
+            "table",
+            50
+          ]
+        ],
+        "objectsAfterReopen": 121,
+        "sqlite": "3.54.1",
+        "cipherInfo": [
+          [
+            "4.20.0 community"
+          ]
+        ],
+        "wrongKey": "refused: file is not a database"
+      },
+      "mls": {
+        "openMs": 2,
+        "schemaMs": 81,
+        "objects": [
+          [
+            "index",
+            16
+          ],
+          [
+            "table",
+            17
+          ]
+        ],
+        "objectsAfterReopen": 33,
+        "sqlite": "3.54.1",
+        "cipherInfo": [
+          [
+            "4.20.0 community"
+          ]
+        ],
+        "wrongKey": "refused: file is not a database"
+      },
+      "files": [
+        {
+          "name": ".lock",
+          "size": 0,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/Qgjm0At8RPeqTS4uRgyzhRt3Kzg9beFz",
+          "size": 4096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/q3Ug153mcKF3tiQAw1o4ZsAJq4JtLLah",
+          "size": 4096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/ZyAfcMduiDQ5sGB3GElTygmg9Bi72Qv9",
+          "size": 4096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/Hr6D1IWY45fGfZXBpdHinWJPNW4JK1fJ",
+          "size": 4096,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/jEj753grubS5P2KXcnGsN6PsQOQjn0oS",
+          "size": 159744,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        },
+        {
+          "name": ".opaque/GxOvgQMngP1WwUfRzE5MTNJMkXwYr1Dz",
+          "size": 532480,
+          "marker": false,
+          "tableName": false,
+          "sqliteHeader": false
+        }
+      ],
+      "plaintextFound": false
+    },
+    "crash-sqlcipher": {
+      "dir": "spike-b/crash-sqlcipher-1796050053736",
+      "deterministic": {
+        "runs": 21,
+        "failed": [],
+        "points": [
+          {
+            "step": "begin",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 33
+          },
+          {
+            "step": "half",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 34
+          },
+          {
+            "step": "spill",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 31
+          },
+          {
+            "step": "journal",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 33
+          },
+          {
+            "step": "state",
+            "expected": 0,
+            "n": 0,
+            "msgs": 0,
+            "journal": 0,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 32
+          },
+          {
+            "step": "commit",
+            "expected": 1,
+            "n": 1,
+            "msgs": 20,
+            "journal": 1,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 33
+          },
+          {
+            "step": "after-commit",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 31
+          },
+          {
+            "step": "begin",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 32
+          },
+          {
+            "step": "half",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 33
+          },
+          {
+            "step": "spill",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 36
+          },
+          {
+            "step": "journal",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 34
+          },
+          {
+            "step": "state",
+            "expected": 2,
+            "n": 2,
+            "msgs": 20,
+            "journal": 2,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 35
+          },
+          {
+            "step": "commit",
+            "expected": 3,
+            "n": 3,
+            "msgs": 20,
+            "journal": 3,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 33
+          },
+          {
+            "step": "after-commit",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 35
+          },
+          {
+            "step": "begin",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 35
+          },
+          {
+            "step": "half",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 94
+          },
+          {
+            "step": "spill",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 139
+          },
+          {
+            "step": "journal",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 150
+          },
+          {
+            "step": "state",
+            "expected": 4,
+            "n": 4,
+            "msgs": 20,
+            "journal": 4,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 55
+          },
+          {
+            "step": "commit",
+            "expected": 5,
+            "n": 5,
+            "msgs": 20,
+            "journal": 5,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 41
+          },
+          {
+            "step": "after-commit",
+            "expected": 6,
+            "n": 6,
+            "msgs": 20,
+            "journal": 6,
+            "integrity": "ok",
+            "consistent": true,
+            "ok": true,
+            "attempts": 1,
+            "reopenMs": 44
+          }
+        ]
+      },
+      "random": {
+        "runs": 30,
+        "failed": [],
+        "transactionsCommitted": 16,
+        "maxReopenAttempts": 1,
+        "reopenMs": [
+          64,
+          101,
+          103,
+          106,
+          108,
+          108,
+          108,
+          109,
+          109,
+          109,
+          110,
+          110,
+          111,
+          111,
+          112,
+          112,
+          113,
+          113,
+          114,
+          114,
+          115,
+          116,
+          116,
+          119,
+          119,
+          122,
+          123,
+          128,
+          133,
+          155
+        ]
+      }
+    },
+    "browser_version": "27.2",
+    "persistent_context": true
+  }
+}
