@@ -40,7 +40,14 @@ from agentconnect.runtime.knocks import (
     KnockService,
     knock_request_id,
 )
-from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
+from agentconnect.runtime.trust import (
+    DAILY_CONNECTIONS_CEILING,
+    KINDS,
+    Anchor,
+    Caps,
+    KindSpec,
+    Request,
+)
 from agentconnect.store import MAX_LISTINGS_SEEN
 from agentconnect_harness.fake_directory import FakeDirectory
 
@@ -2224,6 +2231,25 @@ async def test_past_a_trusted_rules_cap_knocks_wait_for_the_human_and_it_hears_o
         identities=[p.identity for p in [*peers, late]],
     )
     assert (await rule_knock(world, owner, late))["status"] == "approving"
+
+
+async def test_a_new_rule_doesnt_get_back_the_days_ceiling_a_disabled_one_used(
+    world: World, kinds: None
+) -> None:
+    """The rules together approve at most the daily ceiling, whichever rules
+    did it: past it, a knock waits for the human, who hears why."""
+    owner = world.node("owner")
+    rules_on(owner)
+    peer = world.knocker_client()
+    full = {"new_per_hour": DAILY_CONNECTIONS_CEILING, "new_per_day": DAILY_CONNECTIONS_CEILING}
+    put_rule(owner, "r1", "pinned", caps=full, identities=[peer.identity])
+    for _ in range(DAILY_CONNECTIONS_CEILING):
+        owner.engine.store.add_rule_use("r1", owner.engine.now())
+    await owner.engine.rules.disable("r1")
+    put_rule(owner, "r2", "pinned", caps=full, identities=[peer.identity])
+    row = await rule_knock(world, owner, peer)
+    assert (row["status"], row["rule"]) == ("pending", None)
+    assert cap_events(owner) == [{"rule": "r2", "cap": "daily_ceiling", "dropped": 1}]
 
 
 async def test_a_knock_only_a_full_open_door_matched_is_dropped(world: World, kinds: None) -> None:

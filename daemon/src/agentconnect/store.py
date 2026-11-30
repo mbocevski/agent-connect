@@ -2526,9 +2526,17 @@ class Store:
         row = self._one("SELECT COUNT(*) FROM rule_uses WHERE rule = ? AND at > ?", rule, since)
         return 0 if row is None else int(row[0])
 
+    def all_rule_uses_since(self, since: int) -> int:
+        """Uses after ``since`` by every rule, removed ones included (the
+        daily ceiling across rules), counted as :meth:`rule_uses_since` does."""
+        row = self._one("SELECT COUNT(*) FROM rule_uses WHERE at > ?", since)
+        return 0 if row is None else int(row[0])
+
     def delete_rule_uses(self, rule: str) -> None:
-        """A removed rule's uses go with it."""
-        self._db.execute("DELETE FROM rule_uses WHERE rule = ?", (rule,))
+        """A removed rule's uses no longer count for its name, so a rule made
+        again under it starts afresh; they still count toward the daily
+        ceiling across rules until they leave its window."""
+        self._db.execute("UPDATE rule_uses SET rule = '' WHERE rule = ?", (rule,))
 
     def purge_rule_uses(self, before: int) -> None:
         """Forget uses no window can count any more."""
