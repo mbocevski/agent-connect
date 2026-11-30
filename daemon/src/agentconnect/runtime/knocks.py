@@ -300,17 +300,21 @@ class KnockService:
             return
         await self._record(env, verified, door_id, len(sealed))
 
-    async def _ruled(self, identity: str, directory: str, name: str, now: int) -> Decision:
+    def _ruled(
+        self, identity: str, directory: str, name: str, now: int, capped: list[tuple[str, str]]
+    ) -> Decision:
         """SPEC 6.6.3 step 8: the owner's standing rules, in the transaction
-        with the ledger entry and the request (ADR-007 Decision 1). The human
-        hears of a rule at a cap; the knocker doesn't."""
+        with the ledger entry and the request (ADR-007 Decision 1), with no
+        await between the decision and its use, so no concurrent knock passes
+        the same cap. The caller tells the human of rules at a cap after the
+        commit (``capped``); nothing tells the knocker."""
         ruled = decide(
             self._store,
             Request("knock", identity, directory=directory, name=name),
             active=self._engine.rules.active,
             now=now,
         )
-        await self._engine.rules.tell_capped(ruled.capped)
+        capped.extend(ruled.capped)
         if ruled.approval is not None:
             # Its caps count it from now, whatever becomes of it (Decision 7).
             self._store.add_rule_use(ruled.approval.rule, now)
@@ -347,6 +351,7 @@ class KnockService:
             return
         directory, name = str(door["directory"]), str(door["name"])
         dropped = auto = False
+        capped: list[tuple[str, str]] = []  # told to the human after the commit
 
         def drop_it(reason: str) -> str:
             nonlocal dropped
@@ -382,7 +387,7 @@ class KnockService:
                 KnockInbound(identity, door_id, on_door, for_identity, self._max_pending)
             )
             held = decision.verdict is Verdict.HOLD_FOR_APPROVAL
-            ruled = await self._ruled(identity, directory, name, now) if held else None
+            ruled = self._ruled(identity, directory, name, now, capped) if held else None
             if ruled is None or ruled.drop:
                 # Only an open door matched, and it is full (ADR-007
                 # Decision 7): a flood mustn't fill the human's queue.
@@ -442,13 +447,23 @@ class KnockService:
         except BaseException:
             self._load_ledger()
             raise
-        if dropped:
+        await self._recorded(
+            msg_id, request_id, "dropped" if dropped else "auto" if auto else "held", capped
+        )
+
+    async def _recorded(
+        self, msg_id: str, request_id: str, outcome: str, capped: list[tuple[str, str]]
+    ) -> None:
+        """After a knock's transaction committed: the human hears of rules at
+        a cap, the knock is acked, and a rule's decision is carried out."""
+        await self._engine.rules.tell_capped(capped)
+        if outcome == "dropped":
             self.dropped += 1
-        elif not auto:
+        elif outcome == "held":
             LOG.info("knock_held")
             self.wake()
-        await engine._ack(msg_id)
-        if auto:
+        await self._engine._ack(msg_id)
+        if outcome == "auto":
             self._approve_soon(request_id)
 
     # -- the owner: approvals (the human's) ---------------------------------------

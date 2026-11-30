@@ -9,6 +9,7 @@ end-to-end scenarios, on both hosts, are in ``harness/tests/test_join_replay.py`
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import string
@@ -1104,3 +1105,49 @@ async def test_a_join_past_a_rules_cap_waits_for_the_human(
         e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "rule_cap_reached"
     ]
     assert told == [{"rule": "partners", "cap": "new_per_hour", "dropped": 1}]
+
+
+def _rule_row(owner: Owner, name: str, ids: list[str], **caps: Any) -> None:
+    base = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    owner.engine.store.put_trust_rule(
+        {
+            "name": name,
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": owner.now,
+            "changed_at": owner.now,
+            "caps": {**base, **caps},
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"identities": ids},
+        }
+    )
+
+
+@pytest.mark.parametrize("cap", ["new_per_hour", "open_at_once"])
+async def test_two_joins_at_once_under_a_cap_of_one_get_one_approval(
+    owner: Owner, rng: random.Random, cap: str
+) -> None:
+    """The decision, the use and the approval are one step with no await:
+    a concurrent request can't pass the same cap. An earlier rule already at
+    its cap gives the human's notice something to do on the way."""
+    url = await owner.invite()
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    ids = [bob.client.identity, carol.client.identity]
+    pin(owner, *ids)  # registers the kind and turns rules on
+    owner.engine.store.delete_trust_rule("partners")
+    _rule_row(owner, "a-full", ids, new_per_hour=1)
+    owner.engine.store.add_rule_use("a-full", owner.now)
+    _rule_row(owner, "b-one", ids, **{cap: 1})
+    await asyncio.gather(
+        owner.deliver(bob.request(url), bob.mailbox),
+        owner.deliver(carol.request(url), carol.mailbox),
+    )
+    assert len(owner.engine.store.approvals("approving")) == 1
+    assert len(owner.engine.join_approvals()) == 1
+    told = {
+        (e["data"]["rule"], e["data"]["cap"])
+        for e in owner.engine.store.events(limit=100)
+        if e["type"] == "rule_cap_reached"
+    }
+    assert told == {("a-full", "new_per_hour"), ("b-one", cap)}

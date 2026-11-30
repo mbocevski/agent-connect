@@ -2360,3 +2360,28 @@ async def test_a_relay_quota_on_a_rules_group_counts_as_a_cap(world: World, kind
     dave = world.knocker_client()
     put_rule(owner, "partners", "pinned", identities=[bob.identity, carol.identity, dave.identity])
     assert (await rule_knock(world, owner, dave))["status"] == "approving"
+
+
+async def test_two_knocks_at_once_under_a_cap_of_one_get_one_approval(
+    world: World, kinds: None
+) -> None:
+    """As for joins: no await between the decision, the use and the request."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob, carol = world.knocker_client(), world.knocker_client()
+    ids = [bob.identity, carol.identity]
+    put_rule(owner, "a-full", "pinned", caps={"new_per_hour": 1}, identities=ids)
+    owner.engine.store.add_rule_use("a-full", owner.engine.now())
+    put_rule(owner, "b-one", "pinned", caps={"new_per_hour": 1}, identities=ids)
+    doors = [world.door(), world.door()]
+    door_ids = [owner.add_door(d) for d in doors]
+    await asyncio.gather(
+        owner.deliver(door_ids[0], world.sealed(doors[0], bob)),
+        owner.deliver(door_ids[1], world.sealed(doors[1], carol)),
+    )
+    statuses = sorted(r["status"] for r in owner.engine.store.knock_requests())
+    assert statuses == ["approving", "pending"]
+    assert {(e["rule"], e["cap"]) for e in cap_events(owner)} == {
+        ("a-full", "new_per_hour"),
+        ("b-one", "new_per_hour"),
+    }

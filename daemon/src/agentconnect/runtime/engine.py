@@ -3160,6 +3160,8 @@ class Engine:
             )
             return drop_it(reason)
 
+        capped: list[tuple[str, str]] = []  # told to the human after the commit
+
         async def body() -> str:
             key = replay.entry_key("join", request_id)
             if (early := self._early_drop(invite, key, verified)) is not None:
@@ -3217,7 +3219,7 @@ class Engine:
                 identity_requests=self._identity_requests(invite_id, verified.identity),
                 possession_proven=verified.possession_proven,
             )
-            if not await self._rule_approves(invite, verified, request_id) and (
+            if not self._rule_approves(invite, verified, request_id, capped) and (
                 self.config.auto_approve
                 and verified.possession_proven
                 and not (invite["replica"] and invite["instance"] is None)
@@ -3234,6 +3236,7 @@ class Engine:
 
         try:
             await self._apply("join_request", body)
+            await self.rules.tell_capped(capped)
         except BaseException:
             # The in-memory ledger has no remove: rebuild it from the store.
             self._join_ledger = self._load_join_ledger()
@@ -3282,14 +3285,21 @@ class Engine:
         since = self.now() - APPROVAL_TIMEOUT_SECS
         return self.store.pending_approvals_of(invite_id, identity, since)
 
-    async def _rule_approves(
-        self, invite: dict[str, Any], verified: ac.VerifiedJoinRequest, request_id: str
+    def _rule_approves(
+        self,
+        invite: dict[str, Any],
+        verified: ac.VerifiedJoinRequest,
+        request_id: str,
+        capped: list[tuple[str, str]],
     ) -> bool:
         """SPEC 6.2 step 4: approve under a standing rule for this invite
         (ADR-007 Decision 1), in the request's transaction. Only a request
         that proves it holds its KeyPackage (SPEC 6.1), never on a replica
         invite (every request there claims this identity), and only with
-        room in the group: a full group's request waits for the human."""
+        room in the group: a full group's request waits for the human.
+        The decision, its use and the approval are one step with no await, so
+        no concurrent request passes the same cap; the rules found at a cap
+        go into ``capped``, for the human once the transaction commits."""
         if not verified.possession_proven or invite["replica"]:
             return False
         from agentconnect.runtime.evaluation import decide  # noqa: PLC0415 - import cycle
@@ -3305,7 +3315,7 @@ class Engine:
             active=self.rules.active,
             now=self.now(),
         )
-        await self.rules.tell_capped(ruled.capped)
+        capped.extend(ruled.capped)
         approval = ruled.approval
         if approval is None:
             return False
