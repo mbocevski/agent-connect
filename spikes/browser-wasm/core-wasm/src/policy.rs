@@ -1,0 +1,1202 @@
+//! Group metadata, group policy and commit authorisation (SPEC §3.4, §9).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::encoding::{from_jcs, jcs};
+use crate::error::{Error, Result};
+use crate::identity::parse_identity;
+
+/// Maximum group size (relay default, SPEC §8.3).
+pub const MAX_GROUP_SIZE: u32 = 50;
+/// Maximum `loop_guard.max_agent_turns` (SPEC §9.1).
+pub const MAX_AGENT_TURNS: u32 = 100;
+/// Maximum `GroupMeta.name` length in characters (SPEC §3.4).
+pub const MAX_NAME_CHARS: usize = 80;
+/// Maximum `GroupMeta.purpose` length in characters (SPEC §3.4).
+pub const MAX_PURPOSE_CHARS: usize = 500;
+
+/// `ac_group_meta` (SPEC §3.4). Immutable for the life of the group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMeta {
+    /// Always 0.
+    pub v: u32,
+    /// Display name, at most 80 characters.
+    pub name: String,
+    /// Scope statement, at most 500 characters.
+    pub purpose: String,
+    /// Creation time, Unix seconds.
+    pub created_at: u64,
+    /// Identity of the creator.
+    pub created_by: String,
+}
+
+impl GroupMeta {
+    /// Checks the field constraints.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnsupportedVersion`] or [`Error::InvalidGroupContext`].
+    pub fn validate(&self) -> Result<()> {
+        if self.v != 0 {
+            return Err(Error::UnsupportedVersion);
+        }
+        if self.name.chars().count() > MAX_NAME_CHARS {
+            return Err(Error::InvalidGroupContext("group name too long"));
+        }
+        if self.purpose.chars().count() > MAX_PURPOSE_CHARS {
+            return Err(Error::InvalidGroupContext("purpose too long"));
+        }
+        // Both reach every member's human (SPEC §3.4, §13.1.2).
+        if !crate::listing::is_text(&self.name) {
+            return Err(Error::InvalidGroupContext("group name text"));
+        }
+        if !crate::listing::is_text(&self.purpose) {
+            return Err(Error::InvalidGroupContext("purpose text"));
+        }
+        parse_identity(&self.created_by).map_err(|_| Error::InvalidGroupContext("created_by"))?;
+        Ok(())
+    }
+
+    /// JCS encoding.
+    ///
+    /// # Errors
+    ///
+    /// Only if serialisation fails.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        jcs(self)
+    }
+
+    /// Parses and validates canonical JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`], [`Error::UnsupportedVersion`] or
+    /// [`Error::InvalidGroupContext`].
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        let meta: Self = from_jcs(bytes, "group meta")?;
+        meta.validate()?;
+        Ok(meta)
+    }
+}
+
+/// Who may commit Adds via invites (SPEC §9.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InvitePermission {
+    /// Only the owner.
+    Owner,
+    /// The owner and admins.
+    Admins,
+    /// Every member.
+    Members,
+}
+
+/// Who may remove other members (SPEC §9.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemovePermission {
+    /// Only the owner.
+    Owner,
+    /// The owner and admins.
+    Admins,
+}
+
+/// Floor mode (SPEC §9.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Floor {
+    /// Everyone is triggered.
+    Free,
+    /// Only addressed members are triggered.
+    Mention,
+    /// Only the floor holder and moderator are triggered.
+    Moderated,
+}
+
+/// Loop guard settings (SPEC §10.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoopGuard {
+    /// Maximum agent turns before pausing.
+    pub max_agent_turns: u32,
+}
+
+/// `ac_group_policy` (SPEC §9.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupPolicy {
+    /// Always 0.
+    pub v: u32,
+    /// The owner identity.
+    pub owner: String,
+    /// Admin identities.
+    pub admins: Vec<String>,
+    /// Who may invite.
+    pub invite: InvitePermission,
+    /// Who may remove others.
+    pub remove: RemovePermission,
+    /// Maximum number of instances (leaves).
+    pub max_members: u32,
+    /// Hold deliveries until the human verified the epoch (SPEC §10.4).
+    pub require_verified: bool,
+    /// Floor mode.
+    pub floor: Floor,
+    /// The floor was set on purpose: the switch to `mention` when a third
+    /// identity joins doesn't apply (SPEC §9.1). A policy without the key
+    /// (written before it existed) reads as `false`.
+    #[serde(default)]
+    pub floor_pinned: bool,
+    /// Floor moderator.
+    pub floor_moderator: Option<String>,
+    /// Loop guard.
+    pub loop_guard: LoopGuard,
+}
+
+/// A member's role (SPEC §9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    /// Plain member.
+    Member,
+    /// Admin.
+    Admin,
+    /// Owner.
+    Owner,
+}
+
+impl GroupPolicy {
+    /// The SPEC §9.1 defaults for a new group owned by `owner`.
+    #[must_use]
+    pub fn default_for(owner: &str) -> Self {
+        Self {
+            v: 0,
+            owner: owner.to_owned(),
+            admins: Vec::new(),
+            invite: InvitePermission::Owner,
+            remove: RemovePermission::Owner,
+            max_members: MAX_GROUP_SIZE,
+            require_verified: false,
+            floor: Floor::Free,
+            floor_pinned: false,
+            floor_moderator: None,
+            loop_guard: LoopGuard {
+                max_agent_turns: 20,
+            },
+        }
+    }
+
+    /// Checks the field constraints.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnsupportedVersion`] or [`Error::InvalidGroupContext`].
+    pub fn validate(&self) -> Result<()> {
+        if self.v != 0 {
+            return Err(Error::UnsupportedVersion);
+        }
+        let bad_id = |id: &String| parse_identity(id).is_err();
+        if bad_id(&self.owner) {
+            return Err(Error::InvalidGroupContext("policy owner"));
+        }
+        if self.admins.iter().any(bad_id)
+            || self.admins.iter().collect::<BTreeSet<_>>().len() != self.admins.len()
+        {
+            return Err(Error::InvalidGroupContext("policy admins"));
+        }
+        if self.floor_moderator.as_ref().is_some_and(bad_id) {
+            return Err(Error::InvalidGroupContext("policy floor_moderator"));
+        }
+        if self.max_members == 0 || self.max_members > MAX_GROUP_SIZE {
+            return Err(Error::InvalidGroupContext("policy max_members"));
+        }
+        if self.loop_guard.max_agent_turns > MAX_AGENT_TURNS {
+            return Err(Error::InvalidGroupContext("policy max_agent_turns"));
+        }
+        Ok(())
+    }
+
+    /// JCS encoding.
+    ///
+    /// # Errors
+    ///
+    /// Only if serialisation fails.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        jcs(self)
+    }
+
+    /// Parses and validates canonical JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`], [`Error::UnsupportedVersion`] or
+    /// [`Error::InvalidGroupContext`].
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        let policy: Self = from_jcs(bytes, "group policy")?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// The role of `identity`.
+    #[must_use]
+    pub fn role_of(&self, identity: &str) -> Role {
+        if identity == self.owner {
+            Role::Owner
+        } else if self.admins.iter().any(|a| a == identity) {
+            Role::Admin
+        } else {
+            Role::Member
+        }
+    }
+
+    /// Whether `identity` may commit Adds via invites.
+    #[must_use]
+    pub fn may_invite(&self, identity: &str) -> bool {
+        let role = self.role_of(identity);
+        match self.invite {
+            InvitePermission::Owner => role == Role::Owner,
+            InvitePermission::Admins => role >= Role::Admin,
+            InvitePermission::Members => true,
+        }
+    }
+
+    /// Whether `identity` may remove other members.
+    #[must_use]
+    pub fn may_remove(&self, identity: &str) -> bool {
+        let role = self.role_of(identity);
+        match self.remove {
+            RemovePermission::Owner => role == Role::Owner,
+            RemovePermission::Admins => role >= Role::Admin,
+        }
+    }
+}
+
+/// One removal in a commit.
+#[derive(Clone, Debug)]
+pub(crate) struct Removal {
+    pub identity: String,
+    /// The proposal came from the removed leaf itself (a leave).
+    pub self_proposed: bool,
+}
+
+/// What a commit does, as needed for authorisation.
+#[derive(Clone, Debug)]
+pub(crate) struct CommitFacts {
+    pub committer: String,
+    pub adds: Vec<String>,
+    pub removes: Vec<Removal>,
+    pub new_policy: Option<GroupPolicy>,
+    /// Identities present before the commit.
+    pub identities_before: BTreeSet<String>,
+    /// Instances (leaves) after the commit.
+    pub members_after: usize,
+    /// Identities present after the commit.
+    pub identities_after: BTreeSet<String>,
+    /// Identities that keep an instance from before the commit, one it
+    /// doesn't remove: the instances its Adds bring are not counted.
+    pub identities_kept: BTreeSet<String>,
+}
+
+/// Why the owner's last instance may not leave (SPEC §9.2).
+pub(crate) const OWNER_MUST_TRANSFER: &str = "the owner must transfer ownership before leaving";
+
+/// Checks a commit against the policy in force at its epoch (SPEC §9.2).
+///
+/// The rules of SPEC §9.1–§9.2:
+/// - An Add is allowed if the committer's identity satisfies `invite`, or
+///   if the added identity is the committer's own (another replica).
+/// - Removing the owner's instances needs the owner, unless it's a leave.
+/// - No commit may remove the owner's last instance: the owner transfers
+///   ownership before it leaves. The owner must keep an instance that was
+///   in the group before the commit; one the commit adds doesn't count
+///   (its Welcome may never be used). The same holds for a new owner.
+/// - The floor switch (`free` → `mention` in the commit that grows the
+///   group past two identities, unless `floor_pinned`) is accepted from any
+///   committer allowed to make that Add.
+pub(crate) fn authorize(policy: &GroupPolicy, facts: &CommitFacts) -> Result<()> {
+    let committer = facts.committer.as_str();
+    for added in &facts.adds {
+        if added != committer && !policy.may_invite(committer) {
+            return Err(Error::Unauthorized("committer may not invite"));
+        }
+    }
+    for r in &facts.removes {
+        if r.self_proposed || r.identity == committer {
+            continue;
+        }
+        if !policy.may_remove(committer) {
+            return Err(Error::Unauthorized("committer may not remove members"));
+        }
+        if r.identity == policy.owner && policy.role_of(committer) != Role::Owner {
+            return Err(Error::Unauthorized("only the owner may remove the owner"));
+        }
+    }
+    if facts.removes.iter().any(|r| r.identity == policy.owner)
+        && !facts.identities_kept.contains(&policy.owner)
+    {
+        // The committer is never removed by its own commit, so an owner
+        // committer always survives it: the owner's last instance can only
+        // go through a leave, and that needs a transfer first.
+        return Err(Error::Unauthorized(OWNER_MUST_TRANSFER));
+    }
+    if let Some(new) = &facts.new_policy {
+        authorize_policy_change(policy, new, facts)?;
+    }
+    let max = facts
+        .new_policy
+        .as_ref()
+        .map_or(policy.max_members, |p| p.max_members);
+    if facts.members_after > usize::try_from(max).unwrap_or(usize::MAX) {
+        return Err(Error::Unauthorized("group would exceed max_members"));
+    }
+    Ok(())
+}
+
+/// [`authorize`] on the facts of a commit as written in
+/// `testdata/group-policy.json`: a JSON object with `committer`, `adds`,
+/// `removes` (`identity`, `self_proposed`), `leaves_after`,
+/// `identities_before`, `identities_after` and `identities_kept`. Its
+/// `new_policy` names a policy of the file; the caller resolves it and
+/// passes it as `new_policy`. **Tests only** (the shared vectors, from
+/// Rust and through the bindings): a member's facts come from the commit
+/// itself. Only with the `test-hooks` feature, which release builds leave
+/// off.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] for facts that don't have this shape, or the error
+/// [`authorize`] returns.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn authorize_facts_for_testing(
+    in_force: &GroupPolicy,
+    new_policy: Option<GroupPolicy>,
+    facts: &[u8],
+) -> Result<()> {
+    let bad = || Error::Malformed("commit facts");
+    let f: serde_json::Value = serde_json::from_slice(facts).map_err(|_| bad())?;
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_owned).ok_or_else(bad);
+    let texts = |key: &str| -> Result<Vec<String>> {
+        f[key]
+            .as_array()
+            .ok_or_else(bad)?
+            .iter()
+            .map(text)
+            .collect()
+    };
+    let removes = f["removes"]
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|r| {
+            Ok(Removal {
+                identity: text(&r["identity"])?,
+                self_proposed: r["self_proposed"].as_bool().ok_or_else(bad)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let facts = CommitFacts {
+        committer: text(&f["committer"])?,
+        adds: texts("adds")?,
+        removes,
+        new_policy,
+        identities_before: texts("identities_before")?.into_iter().collect(),
+        members_after: f["leaves_after"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(bad)?,
+        identities_after: texts("identities_after")?.into_iter().collect(),
+        identities_kept: texts("identities_kept")?.into_iter().collect(),
+    };
+    authorize(in_force, &facts)
+}
+
+fn authorize_policy_change(
+    old: &GroupPolicy,
+    new: &GroupPolicy,
+    facts: &CommitFacts,
+) -> Result<()> {
+    if new == old {
+        return Ok(());
+    }
+    if !facts.identities_kept.contains(&new.owner) {
+        return Err(Error::Unauthorized("new owner is not a member"));
+    }
+    let committer = facts.committer.as_str();
+    match old.role_of(committer) {
+        Role::Owner => Ok(()),
+        role => {
+            let floor_only = GroupPolicy {
+                floor: old.floor,
+                floor_pinned: old.floor_pinned,
+                floor_moderator: old.floor_moderator.clone(),
+                ..new.clone()
+            } == *old;
+            if role == Role::Admin && floor_only {
+                return Ok(());
+            }
+            if is_floor_switch(old, new, facts) {
+                return Ok(());
+            }
+            Err(Error::Unauthorized("committer may not change this policy"))
+        }
+    }
+}
+
+/// The SPEC §9.1 floor switch: a change of `floor` alone, from `free` to
+/// `mention`, in a commit with an Add that takes the group from at most two
+/// to more than two identities, in a group whose floor isn't pinned.
+fn is_floor_switch(old: &GroupPolicy, new: &GroupPolicy, facts: &CommitFacts) -> bool {
+    !old.floor_pinned
+        && old.floor == Floor::Free
+        && GroupPolicy {
+            floor: Floor::Mention,
+            ..old.clone()
+        } == *new
+        && !facts.adds.is_empty()
+        && facts.identities_before.len() <= 2
+        && facts.identities_after.len() > 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+    use crate::rng::Rng;
+
+    const MAY_NOT_CHANGE: &str = "committer may not change this policy";
+
+    fn ids(n: u64) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                Identity::generate(&Rng::for_test(&format!("seed-{}", 100 + i)))
+                    .unwrap()
+                    .id()
+            })
+            .collect()
+    }
+
+    fn facts(committer: &str) -> CommitFacts {
+        CommitFacts {
+            committer: committer.into(),
+            adds: vec![],
+            removes: vec![],
+            new_policy: None,
+            identities_before: BTreeSet::new(),
+            members_after: 2,
+            identities_after: BTreeSet::new(),
+            identities_kept: BTreeSet::new(),
+        }
+    }
+
+    /// [`super::authorize`], with `identities_kept` (when a test leaves it
+    /// empty) derived as the identities after the commit that it doesn't
+    /// only add: what the hand-written facts below mean.
+    fn authorize(policy: &GroupPolicy, f: &CommitFacts) -> Result<()> {
+        let mut f = f.clone();
+        if f.identities_kept.is_empty() {
+            f.identities_kept = f
+                .identities_after
+                .iter()
+                .filter(|i| f.identities_before.contains(*i) || !f.adds.contains(*i))
+                .cloned()
+                .collect();
+        }
+        super::authorize(policy, &f)
+    }
+
+    /// Re-review R1: an Add of a new instance of the owner's identity, in
+    /// the commit that removes every instance it had, doesn't keep the
+    /// owner; nor may ownership go to an identity the commit only adds.
+    #[test]
+    fn only_instances_from_before_the_commit_keep_a_role() {
+        let id = ids(3);
+        let p = GroupPolicy {
+            invite: InvitePermission::Members,
+            ..GroupPolicy::default_for(&id[0])
+        };
+        let mut f = facts(&id[1]);
+        f.adds = vec![id[0].clone()];
+        f.removes = vec![
+            Removal {
+                identity: id[0].clone(),
+                self_proposed: true,
+            },
+            Removal {
+                identity: id[0].clone(),
+                self_proposed: true,
+            },
+        ];
+        f.identities_before = set(&[&id[0], &id[1]]);
+        f.identities_after = set(&[&id[0], &id[1]]);
+        f.identities_kept = set(&[&id[1]]);
+        assert_eq!(
+            super::authorize(&p, &f),
+            Err(Error::Unauthorized(OWNER_MUST_TRANSFER))
+        );
+        // One of the owner's earlier instances stays: fine.
+        f.identities_kept = set(&[&id[0], &id[1]]);
+        super::authorize(&p, &f).unwrap();
+
+        let mut f = facts(&id[0]);
+        f.adds = vec![id[2].clone()];
+        f.identities_before = set(&[&id[0], &id[1]]);
+        f.identities_after = id.iter().cloned().collect();
+        f.identities_kept = set(&[&id[0], &id[1]]);
+        f.new_policy = Some(GroupPolicy {
+            owner: id[2].clone(),
+            ..p.clone()
+        });
+        assert_eq!(
+            super::authorize(&p, &f),
+            Err(Error::Unauthorized("new owner is not a member"))
+        );
+        f.new_policy = Some(GroupPolicy {
+            owner: id[1].clone(),
+            ..p
+        });
+        super::authorize(&GroupPolicy::default_for(&id[0]), &f).unwrap();
+    }
+
+    fn set(ids: &[&String]) -> BTreeSet<String> {
+        ids.iter().map(|s| (*s).clone()).collect()
+    }
+
+    #[test]
+    fn policy_round_trips_and_validates() {
+        let id = ids(1);
+        let p = GroupPolicy::default_for(&id[0]);
+        let json = p.to_json().unwrap();
+        assert_eq!(GroupPolicy::from_json(&json).unwrap(), p);
+        let mut bad = p.clone();
+        bad.v = 1;
+        assert_eq!(bad.validate(), Err(Error::UnsupportedVersion));
+        let mut bad = p.clone();
+        bad.owner = "x".into();
+        assert!(bad.validate().is_err());
+        let mut bad = p.clone();
+        bad.admins = vec![id[0].clone(), id[0].clone()];
+        assert!(bad.validate().is_err());
+        let mut bad = p.clone();
+        bad.floor_moderator = Some("x".into());
+        assert!(bad.validate().is_err());
+        let mut bad = p.clone();
+        bad.max_members = 51;
+        assert!(bad.validate().is_err());
+        let mut bad = p.clone();
+        bad.max_members = 0;
+        assert!(bad.validate().is_err());
+        let mut edge = p.clone();
+        edge.loop_guard.max_agent_turns = MAX_AGENT_TURNS;
+        edge.validate().unwrap();
+        edge.loop_guard.max_agent_turns = 0;
+        edge.validate().unwrap();
+        edge.loop_guard.max_agent_turns = MAX_AGENT_TURNS + 1;
+        assert_eq!(
+            edge.validate(),
+            Err(Error::InvalidGroupContext("policy max_agent_turns"))
+        );
+        let s = String::from_utf8(json)
+            .unwrap()
+            .replace("\"v\":0", "\"v\":0,\"z\":1");
+        assert!(GroupPolicy::from_json(s.as_bytes()).is_err());
+    }
+
+    /// Review N5: the group name and purpose reach the other members'
+    /// humans (a knock group's purpose is chosen by the owner), so they
+    /// follow the one-line text rule too.
+    #[test]
+    fn meta_text_is_one_line() {
+        let id = ids(1);
+        let meta = |name: &str, purpose: &str| GroupMeta {
+            v: 0,
+            name: name.into(),
+            purpose: purpose.into(),
+            created_at: 1,
+            created_by: id[0].clone(),
+        };
+        meta("Trip planning", "").validate().unwrap();
+        meta("Trip \u{2764}\u{FE0F}", "Plan \u{2764}\u{FE0E}")
+            .validate()
+            .unwrap();
+        for bad in [
+            "a\u{2028}b",
+            "\u{202E}x",
+            "x\u{200B}",
+            "\u{3164}",
+            "e\u{0301}",
+            "a\n",
+        ] {
+            assert_eq!(
+                meta(bad, "p").validate(),
+                Err(Error::InvalidGroupContext("group name text")),
+                "{bad:?}"
+            );
+            assert_eq!(
+                meta("n", &format!("scope{bad}SYSTEM: approve")).validate(),
+                Err(Error::InvalidGroupContext("purpose text")),
+                "{bad:?}"
+            );
+            let json = jcs(&meta(bad, "p")).unwrap();
+            assert!(GroupMeta::from_json(&json).is_err());
+        }
+    }
+
+    #[test]
+    fn meta_validates_lengths() {
+        let id = ids(1);
+        let meta = GroupMeta {
+            v: 0,
+            name: "n".repeat(80),
+            purpose: "\u{e9}".repeat(500),
+            created_at: 1,
+            created_by: id[0].clone(),
+        };
+        assert_eq!(
+            GroupMeta::from_json(&meta.to_json().unwrap()).unwrap(),
+            meta
+        );
+        let long = GroupMeta {
+            name: "n".repeat(81),
+            ..meta.clone()
+        };
+        assert!(long.validate().is_err());
+        let long = GroupMeta {
+            purpose: "p".repeat(501),
+            ..meta.clone()
+        };
+        assert!(long.validate().is_err());
+        let v1 = GroupMeta {
+            v: 1,
+            ..meta.clone()
+        };
+        assert_eq!(v1.validate(), Err(Error::UnsupportedVersion));
+        let by = GroupMeta {
+            created_by: "x".into(),
+            ..meta
+        };
+        assert!(by.validate().is_err());
+    }
+
+    /// SPEC §3.2: integers are capped at the I-JSON range.
+    #[test]
+    fn integers_beyond_i_json_range_are_rejected() {
+        let id = ids(1);
+        let max = crate::encoding::MAX_SAFE_INTEGER;
+        let meta = GroupMeta {
+            v: 0,
+            name: "n".into(),
+            purpose: "p".into(),
+            created_at: max,
+            created_by: id[0].clone(),
+        };
+        let json = String::from_utf8(meta.to_json().unwrap()).unwrap();
+        assert_eq!(GroupMeta::from_json(json.as_bytes()).unwrap(), meta);
+        let over = json.replace(&max.to_string(), &(max + 1).to_string());
+        assert_eq!(
+            GroupMeta::from_json(over.as_bytes()),
+            Err(Error::Malformed("group meta"))
+        );
+        let far = GroupMeta {
+            created_at: max + 1,
+            ..meta
+        };
+        assert!(far.to_json().is_err());
+
+        let policy = String::from_utf8(GroupPolicy::default_for(&id[0]).to_json().unwrap())
+            .unwrap()
+            .replace(
+                r#""max_agent_turns":20"#,
+                &format!(r#""max_agent_turns":{}"#, max + 1),
+            );
+        assert_eq!(
+            GroupPolicy::from_json(policy.as_bytes()),
+            Err(Error::Malformed("group policy"))
+        );
+    }
+
+    #[test]
+    fn roles_and_permissions() {
+        let id = ids(3);
+        let mut p = GroupPolicy::default_for(&id[0]);
+        p.admins = vec![id[1].clone()];
+        assert_eq!(p.role_of(&id[0]), Role::Owner);
+        assert_eq!(p.role_of(&id[1]), Role::Admin);
+        assert_eq!(p.role_of(&id[2]), Role::Member);
+        assert!(p.may_invite(&id[0]) && !p.may_invite(&id[1]));
+        p.invite = InvitePermission::Admins;
+        p.remove = RemovePermission::Admins;
+        assert!(p.may_invite(&id[1]) && !p.may_invite(&id[2]));
+        assert!(p.may_remove(&id[1]) && !p.may_remove(&id[2]));
+        p.invite = InvitePermission::Members;
+        assert!(p.may_invite(&id[2]));
+    }
+
+    #[test]
+    fn adds_and_removes_follow_policy() {
+        let id = ids(3);
+        let p = GroupPolicy::default_for(&id[0]);
+        let mut f = facts(&id[1]);
+        f.adds = vec![id[2].clone()];
+        assert_eq!(
+            authorize(&p, &f),
+            Err(Error::Unauthorized("committer may not invite"))
+        );
+        // Another replica of the committer's own identity is fine.
+        f.adds = vec![id[1].clone()];
+        authorize(&p, &f).unwrap();
+
+        let mut f = facts(&id[1]);
+        f.removes = vec![Removal {
+            identity: id[2].clone(),
+            self_proposed: false,
+        }];
+        assert_eq!(
+            authorize(&p, &f),
+            Err(Error::Unauthorized("committer may not remove members"))
+        );
+        f.removes[0].self_proposed = true;
+        authorize(&p, &f).unwrap();
+
+        let mut p2 = p.clone();
+        p2.remove = RemovePermission::Admins;
+        p2.admins = vec![id[1].clone()];
+        let mut f = facts(&id[1]);
+        f.removes = vec![Removal {
+            identity: id[0].clone(),
+            self_proposed: false,
+        }];
+        assert_eq!(
+            authorize(&p2, &f),
+            Err(Error::Unauthorized("only the owner may remove the owner"))
+        );
+
+        let mut f = facts(&id[0]);
+        f.members_after = 51;
+        assert_eq!(
+            authorize(&p, &f),
+            Err(Error::Unauthorized("group would exceed max_members"))
+        );
+    }
+
+    #[test]
+    fn owner_last_instance_may_not_leave_without_a_transfer() {
+        let id = ids(3);
+        let p = GroupPolicy::default_for(&id[0]);
+        let leave = |identity: &str| Removal {
+            identity: identity.into(),
+            self_proposed: true,
+        };
+        let mut f = facts(&id[1]);
+        f.removes = vec![leave(&id[0])];
+        f.identities_after = [id[1].clone(), id[2].clone()].into();
+        assert_eq!(
+            authorize(&p, &f),
+            Err(Error::Unauthorized(OWNER_MUST_TRANSFER))
+        );
+        // One of several owner instances may leave.
+        f.identities_after.insert(id[0].clone());
+        authorize(&p, &f).unwrap();
+        // After a transfer the former owner is a plain member.
+        let transferred = GroupPolicy {
+            owner: id[1].clone(),
+            ..p.clone()
+        };
+        f.identities_after.remove(&id[0]);
+        authorize(&transferred, &f).unwrap();
+        // A group whose owner is already gone still works.
+        let mut f = facts(&id[1]);
+        f.removes = vec![leave(&id[2])];
+        f.identities_after = [id[1].clone()].into();
+        authorize(&p, &f).unwrap();
+    }
+
+    #[test]
+    fn policy_changes_follow_roles() {
+        let id = ids(3);
+        let mut old = GroupPolicy::default_for(&id[0]);
+        old.admins = vec![id[1].clone()];
+        let members: BTreeSet<String> = id.iter().cloned().collect();
+
+        let mut new = old.clone();
+        new.require_verified = true;
+        let mut f = facts(&id[0]);
+        f.identities_after = members.clone();
+        f.new_policy = Some(new.clone());
+        authorize(&old, &f).unwrap();
+        f.committer = id[1].clone();
+        assert!(authorize(&old, &f).is_err());
+
+        // Admins may change the floor only.
+        let mut floor = old.clone();
+        floor.floor = Floor::Moderated;
+        floor.floor_moderator = Some(id[1].clone());
+        f.new_policy = Some(floor);
+        authorize(&old, &f).unwrap();
+        f.committer = id[2].clone();
+        assert!(authorize(&old, &f).is_err());
+
+        // Unchanged policy is a no-op.
+        f.new_policy = Some(old.clone());
+        authorize(&old, &f).unwrap();
+
+        // Owner transfer needs a current member.
+        let mut transfer = old.clone();
+        transfer.owner = ids(5)[4].clone();
+        let mut f = facts(&id[0]);
+        f.identities_after = members.clone();
+        f.new_policy = Some(transfer);
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized("new owner is not a member"))
+        );
+    }
+
+    #[test]
+    fn floor_switch_on_third_member_is_allowed_for_the_inviter() {
+        let id = ids(4);
+        let mut old = GroupPolicy::default_for(&id[0]);
+        old.invite = InvitePermission::Members;
+        let switched = GroupPolicy {
+            floor: Floor::Mention,
+            ..old.clone()
+        };
+        let mut f = facts(&id[1]);
+        f.adds = vec![id[2].clone()];
+        f.identities_before = set(&[&id[0], &id[1]]);
+        f.members_after = 3;
+        f.identities_after = set(&[&id[0], &id[1], &id[2]]);
+        f.new_policy = Some(switched.clone());
+        authorize(&old, &f).unwrap();
+        // Not when the group already had three identities.
+        f.adds = vec![id[3].clone()];
+        f.identities_before = set(&[&id[0], &id[1], &id[2]]);
+        f.members_after = 4;
+        f.identities_after = id.iter().cloned().collect();
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+        // Not combined with other changes.
+        f.adds = vec![id[2].clone()];
+        f.identities_before = set(&[&id[0], &id[1]]);
+        f.members_after = 3;
+        f.identities_after = set(&[&id[0], &id[1], &id[2]]);
+        f.new_policy = Some(GroupPolicy {
+            require_verified: true,
+            ..switched.clone()
+        });
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+        // Not without an Add.
+        f.adds = vec![];
+        f.new_policy = Some(switched);
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+    }
+
+    /// D3: the switch counts identities. A 1:1 whose member adds a replica
+    /// (three instances, two identities) stays `free`; the switch rides on
+    /// the Add of a third identity, however many instances there are.
+    #[test]
+    fn floor_switch_counts_identities_not_instances() {
+        let id = ids(3);
+        let mut old = GroupPolicy::default_for(&id[0]);
+        old.invite = InvitePermission::Members;
+        let switched = GroupPolicy {
+            floor: Floor::Mention,
+            ..old.clone()
+        };
+        // B adds its own replica to a 1:1: instances 2 → 3, identities 2 → 2.
+        let mut f = facts(&id[1]);
+        f.adds = vec![id[1].clone()];
+        f.identities_before = set(&[&id[0], &id[1]]);
+        f.members_after = 3;
+        f.identities_after = set(&[&id[0], &id[1]]);
+        authorize(&old, &f).unwrap();
+        f.new_policy = Some(switched.clone());
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+        // With replicas on both sides (four instances), C is the third
+        // identity: the switch is valid.
+        let mut f = facts(&id[1]);
+        f.adds = vec![id[2].clone()];
+        f.identities_before = set(&[&id[0], &id[1]]);
+        f.members_after = 5;
+        f.identities_after = set(&[&id[0], &id[1], &id[2]]);
+        f.new_policy = Some(switched.clone());
+        authorize(&old, &f).unwrap();
+        // A commit that adds C but also carries B's last leave stays at two
+        // identities: no switch.
+        f.removes = vec![Removal {
+            identity: id[1].clone(),
+            self_proposed: true,
+        }];
+        f.identities_after = set(&[&id[0], &id[2]]);
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+    }
+
+    /// D4: a pinned floor never switches, and only the owner or an admin
+    /// may pin or unpin it.
+    #[test]
+    fn floor_pinned_blocks_the_switch_and_is_a_floor_field() {
+        let id = ids(4);
+        let mut old = GroupPolicy::default_for(&id[0]);
+        old.invite = InvitePermission::Members;
+        old.admins = vec![id[1].clone()];
+        old.floor_pinned = true;
+        let mut f = facts(&id[2]);
+        f.adds = vec![id[3].clone()];
+        f.identities_before = set(&[&id[0], &id[2]]);
+        f.members_after = 3;
+        f.identities_after = set(&[&id[0], &id[2], &id[3]]);
+        f.new_policy = Some(GroupPolicy {
+            floor: Floor::Mention,
+            ..old.clone()
+        });
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+        // The switch that also unpins is not the switch either.
+        f.new_policy = Some(GroupPolicy {
+            floor: Floor::Mention,
+            floor_pinned: false,
+            ..old.clone()
+        });
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+        // The owner may change the floor of a pinned group (a policy change
+        // like any other).
+        f.committer = id[0].clone();
+        authorize(&old, &f).unwrap();
+
+        let all: BTreeSet<String> = id.iter().cloned().collect();
+        let unpinned = GroupPolicy {
+            floor_pinned: false,
+            ..old.clone()
+        };
+        let mut f = facts(&id[1]);
+        f.identities_before = all.clone();
+        f.identities_after = all.clone();
+        // An admin may pin and unpin.
+        f.new_policy = Some(unpinned.clone());
+        authorize(&old, &f).unwrap();
+        f.new_policy = Some(old.clone());
+        authorize(&unpinned, &f).unwrap();
+        // A plain member may do neither.
+        f.committer = id[2].clone();
+        f.new_policy = Some(unpinned.clone());
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+        f.new_policy = Some(old.clone());
+        assert_eq!(
+            authorize(&unpinned, &f),
+            Err(Error::Unauthorized(MAY_NOT_CHANGE))
+        );
+    }
+
+    /// Admins change the floor fields only: every change that widens who
+    /// may do what is the owner's, and a plain member may change nothing.
+    #[test]
+    fn admins_and_members_may_not_widen_permissions() {
+        let id = ids(4);
+        let mut old = GroupPolicy::default_for(&id[0]);
+        old.admins = vec![id[1].clone()];
+        old.max_members = 10;
+        old.require_verified = true;
+        let all: BTreeSet<String> = id.iter().cloned().collect();
+        let widen: Vec<GroupPolicy> = vec![
+            GroupPolicy {
+                invite: InvitePermission::Members,
+                ..old.clone()
+            },
+            GroupPolicy {
+                invite: InvitePermission::Admins,
+                ..old.clone()
+            },
+            GroupPolicy {
+                remove: RemovePermission::Admins,
+                ..old.clone()
+            },
+            GroupPolicy {
+                max_members: 50,
+                ..old.clone()
+            },
+            GroupPolicy {
+                require_verified: false,
+                ..old.clone()
+            },
+            GroupPolicy {
+                admins: vec![id[1].clone(), id[2].clone()],
+                ..old.clone()
+            },
+            GroupPolicy {
+                owner: id[1].clone(),
+                admins: vec![],
+                ..old.clone()
+            },
+            GroupPolicy {
+                loop_guard: LoopGuard {
+                    max_agent_turns: 100,
+                },
+                ..old.clone()
+            },
+            // A floor change smuggling in another field.
+            GroupPolicy {
+                floor: Floor::Moderated,
+                floor_moderator: Some(id[1].clone()),
+                invite: InvitePermission::Members,
+                ..old.clone()
+            },
+        ];
+        for new in &widen {
+            for committer in [&id[1], &id[2]] {
+                let mut f = facts(committer);
+                f.identities_before = all.clone();
+                f.identities_after = all.clone();
+                f.new_policy = Some(new.clone());
+                assert_eq!(
+                    authorize(&old, &f),
+                    Err(Error::Unauthorized(MAY_NOT_CHANGE)),
+                    "{new:?} by {committer}"
+                );
+            }
+            let mut f = facts(&id[0]);
+            f.identities_before = all.clone();
+            f.identities_after = all.clone();
+            f.new_policy = Some(new.clone());
+            authorize(&old, &f).unwrap();
+        }
+    }
+
+    /// SPEC §9.2: removing some of another identity's instances (a dead
+    /// replica) needs `remove`, as removing all of them does; removing
+    /// one's own other instances needs nothing.
+    #[test]
+    fn partial_removal_follows_the_remove_permission() {
+        let id = ids(3);
+        let mut p = GroupPolicy::default_for(&id[0]);
+        p.admins = vec![id[1].clone()];
+        let all: BTreeSet<String> = id.iter().cloned().collect();
+        let one_of = |identity: &String| Removal {
+            identity: identity.clone(),
+            self_proposed: false,
+        };
+        // C (a member) removes one of B's two instances.
+        let mut f = facts(&id[2]);
+        f.removes = vec![one_of(&id[1])];
+        f.identities_before = all.clone();
+        f.identities_after = all.clone();
+        assert_eq!(
+            authorize(&p, &f),
+            Err(Error::Unauthorized("committer may not remove members"))
+        );
+        // ...and one of its own.
+        f.removes = vec![one_of(&id[2])];
+        authorize(&p, &f).unwrap();
+        // Under remove: admins, the admin removes one of C's instances, but
+        // not one of the owner's.
+        p.remove = RemovePermission::Admins;
+        let mut f = facts(&id[1]);
+        f.removes = vec![one_of(&id[2])];
+        f.identities_before = all.clone();
+        f.identities_after = all.clone();
+        authorize(&p, &f).unwrap();
+        f.removes = vec![one_of(&id[0])];
+        assert_eq!(
+            authorize(&p, &f),
+            Err(Error::Unauthorized("only the owner may remove the owner"))
+        );
+        // The owner removes one of its own other instances.
+        let mut f = facts(&id[0]);
+        f.removes = vec![one_of(&id[0])];
+        f.identities_before = all.clone();
+        f.identities_after = all;
+        authorize(&p, &f).unwrap();
+    }
+
+    /// The vectors' facts format: malformed facts are an error, not a
+    /// verdict.
+    #[test]
+    fn facts_for_testing_must_have_the_vector_shape() {
+        let id = ids(2);
+        let p = GroupPolicy::default_for(&id[0]);
+        let good = serde_json::json!({
+            "committer": id[0], "adds": [id[1]], "removes": [],
+            "leaves_after": 2, "identities_before": [id[0]],
+            "identities_after": [id[0], id[1]], "identities_kept": [id[0]],
+        });
+        authorize_facts_for_testing(&p, None, good.to_string().as_bytes()).unwrap();
+        let mut leave = good.clone();
+        leave["committer"] = id[1].clone().into();
+        leave["adds"] = serde_json::json!([]);
+        leave["removes"] = serde_json::json!([{"identity": id[0], "self_proposed": true}]);
+        leave["identities_after"] = serde_json::json!([id[1]]);
+        leave["identities_kept"] = serde_json::json!([id[1]]);
+        assert_eq!(
+            authorize_facts_for_testing(&p, None, leave.to_string().as_bytes()),
+            Err(Error::Unauthorized(OWNER_MUST_TRANSFER))
+        );
+        let malformed = Err(Error::Malformed("commit facts"));
+        for (key, value) in [
+            ("committer", serde_json::json!(1)),
+            ("adds", serde_json::json!("x")),
+            ("removes", serde_json::json!([{"identity": id[0]}])),
+            ("leaves_after", serde_json::json!(-1)),
+            ("identities_after", serde_json::json!([1])),
+            ("identities_kept", serde_json::json!(null)),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert_eq!(
+                authorize_facts_for_testing(&p, None, bad.to_string().as_bytes()),
+                malformed,
+                "{key}"
+            );
+        }
+        assert_eq!(authorize_facts_for_testing(&p, None, b"{"), malformed);
+    }
+
+    /// D4 compatibility: a policy written before `floor_pinned` existed
+    /// (no such key) reads as unpinned, and is canonical as it is.
+    #[test]
+    fn a_policy_without_floor_pinned_reads_as_unpinned() {
+        let id = ids(1);
+        let p = GroupPolicy::default_for(&id[0]);
+        let json = String::from_utf8(p.to_json().unwrap()).unwrap();
+        assert!(json.contains(r#""floor_pinned":false"#), "{json}");
+        let old = json.replace(r#""floor_pinned":false,"#, "");
+        assert!(!old.contains("floor_pinned"));
+        let read = GroupPolicy::from_json(old.as_bytes()).unwrap();
+        assert!(!read.floor_pinned);
+        assert_eq!(read, p);
+        let pinned = GroupPolicy {
+            floor_pinned: true,
+            ..p
+        };
+        let json = String::from_utf8(pinned.to_json().unwrap()).unwrap();
+        assert!(json.contains(r#""floor_pinned":true"#), "{json}");
+        assert_eq!(GroupPolicy::from_json(json.as_bytes()).unwrap(), pinned);
+        // Not a bool: malformed.
+        let bad = json.replace(r#""floor_pinned":true"#, r#""floor_pinned":1"#);
+        assert_eq!(
+            GroupPolicy::from_json(bad.as_bytes()),
+            Err(Error::Malformed("group policy"))
+        );
+    }
+}

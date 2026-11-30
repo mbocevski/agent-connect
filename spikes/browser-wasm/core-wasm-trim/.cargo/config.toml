@@ -1,0 +1,4 @@
+# The trimmed provider. A [patch] in config takes precedence over the
+# manifest's (which must match the root workspace's, scripts/check_cargo_patch.py).
+[patch.crates-io]
+openmls_libcrux_crypto = { path = "../provider-trim" }

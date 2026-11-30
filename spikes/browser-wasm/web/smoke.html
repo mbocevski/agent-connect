@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Spike B smoke</title>
+<script type="module">
+  const build = new URL(location.href).searchParams.get("build") || "core-wasm";
+  const w = new Worker(`./smoke-worker.js?build=${build}`, { type: "module" });
+  w.onmessage = (e) => {
+    if (e.data.ready) return w.postMessage("go");
+    window.result = e.data;
+  };
+  w.onerror = (e) => { window.result = { ok: false, error: String(e.message) }; };
+</script>

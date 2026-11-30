@@ -1,0 +1,8 @@
+# Build output: rebuilt by size.sh and build-storage.sh.
+target/
+target-*/
+out/
+storage/target*/
+core-wasm/target/
+core-wasm-trim/target/
+provider-trim/target/

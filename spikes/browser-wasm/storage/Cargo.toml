@@ -1,0 +1,42 @@
+# Spike B (ADR-011): an encrypted SQLite on OPFS (the sahpool VFS: a
+# dedicated worker's synchronous access handles). Two builds, one cipher
+# each: `mc` (SQLite3MultipleCiphers) and `sqlcipher` (the native format).
+# Throwaway: not a workspace member, never merged.
+[package]
+name = "spike-storage"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys = "0.3"
+rusqlite = "0.43"
+serde_json = "1"
+sqlite-wasm-rs = { version = "0.6", features = ["wasm-bindgen"] }
+sqlite-wasm-vfs = { version = "0.3", features = ["sahpool"] }
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "0.4"
+
+[features]
+mc = ["sqlite-wasm-rs/sqlite3mc"]
+sqlcipher = ["rusqlite/bundled-sqlcipher"]
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "z"
+strip = "symbols"
+
+[workspace]
+
+# The root workspace's table (scripts/check_cargo_patch.py); nothing here uses it.
+[patch.crates-io]
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+# Not built (an optional dependency of openmls and the provider), but its
+# 0.6.0 release would keep hpke-rs 0.7 and libcrux-kem 0.0.9 in Cargo.lock.
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+openmls_traits = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }

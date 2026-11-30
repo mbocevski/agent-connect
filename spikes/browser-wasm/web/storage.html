@@ -1,0 +1,229 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Spike B storage</title>
+<script type="module">
+// Spike B: encrypted SQLite on OPFS. For each cipher build: the schemas
+// open, the files are encrypted, a wrong key fails, and the data stays
+// consistent when the worker is terminated mid-transaction.
+const params = new URL(location.href).searchParams;
+const CIPHERS = (params.get("ciphers") || "mc,sqlcipher").split(",");
+const RANDOM_KILLS = Number(params.get("kills") || 30);
+const REPEATS = Number(params.get("repeats") || 3);
+const CACHE_PAGES = 8; // a 20-row transaction spills to the file before COMMIT
+const MARKER = "PLAINTEXT-MARKER-spike-b";
+const STEPS = ["begin", "half", "spill", "journal", "state", "commit", "after-commit"];
+
+const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+const newKey = () => hex(crypto.getRandomValues(new Uint8Array(32)));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+window.log = [];
+const log = (s) => { window.log.push(`${Math.round(performance.now())} ${s}`); };
+// Nothing here should take a minute: a stuck step fails with its name.
+const deadline = (p, what, ms = 60_000) => Promise.race([
+  p, new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout: ${what}`)), ms)),
+]);
+
+class W {
+  static async start(cipher) {
+    const w = new W();
+    w.worker = new Worker(`./storage-worker.js?cipher=${cipher}`, { type: "module" });
+    w.pending = new Map();
+    w.progress = new Map();
+    w.seq = 0;
+    await deadline(new Promise((resolve, reject) => {
+      w.worker.onerror = (e) => reject(new Error(e.message));
+      w.worker.onmessage = (e) => {
+        const m = e.data;
+        if (m.ready) return resolve();
+        if (m.progress) return w.progress.get(m.id)?.(m.progress);
+        const p = w.pending.get(m.id);
+        w.pending.delete(m.id);
+        m.ok ? p.resolve(m.value) : p.reject(new Error(m.error));
+      };
+    }), "worker start");
+    return w;
+  }
+  call(op, ...args) {
+    const id = ++this.seq;
+    const done = new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+    this.worker.postMessage({ id, op, args });
+    return op === "loop" ? done : deadline(done, op);
+  }
+  // Starts `op`; resolves when the worker reports `step` (or the op ends).
+  until(step, op, ...args) {
+    const id = ++this.seq;
+    return deadline(new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.progress.set(id, (s) => { if (s === step) resolve(s); });
+      this.worker.postMessage({ id, op, args });
+    }), `${op} until ${step}`);
+  }
+  kill() { this.worker.terminate(); }
+}
+
+// A new worker on the same files: OPFS handles of a terminated worker are
+// released asynchronously, so retry the install for a while.
+async function reopen(cipher, dir, name, key) {
+  const t0 = performance.now();
+  for (let attempt = 0; ; attempt++) {
+    const w = await W.start(cipher);
+    try {
+      await w.call("install", dir);
+      const openMs = await w.call("open", name, key, CACHE_PAGES);
+      return { w, attempts: attempt + 1, reopenMs: performance.now() - t0, openMs };
+    } catch (e) {
+      w.kill();
+      if (performance.now() - t0 > 10_000) {
+        throw new Error(`reopen gave up after ${attempt + 1} attempts: ${e.message}`);
+      }
+      await sleep(50);
+    }
+  }
+}
+
+async function opfsFiles(dir) {
+  let d = await navigator.storage.getDirectory();
+  for (const part of dir.split("/")) d = await d.getDirectoryHandle(part);
+  const out = [];
+  async function walk(h, prefix) {
+    for await (const [name, child] of h.entries()) {
+      if (child.kind === "directory") await walk(child, `${prefix}${name}/`);
+      else out.push({ name: prefix + name, bytes: new Uint8Array(await (await child.getFile()).arrayBuffer()) });
+    }
+  }
+  await walk(d, "");
+  return out;
+}
+
+function contains(hay, needle) {
+  const n = new TextEncoder().encode(needle);
+  outer: for (let i = 0; i + n.length <= hay.length; i++) {
+    for (let j = 0; j < n.length; j++) if (hay[i + j] !== n[j]) continue outer;
+    return true;
+  }
+  return false;
+}
+
+async function schemaTest(cipher) {
+  const dir = `spike-b/schema-${cipher}-${Date.now()}`;
+  const key = newKey();
+  const res = { dir };
+  let w = await W.start(cipher);
+  res.cipher = await w.call("cipher");
+  await w.call("install", dir);
+  for (const db of ["daemon", "mls"]) {
+    const sql = await (await fetch(`../storage/schema/${db}.sql`)).text();
+    const name = `${db}.sqlite3`;
+    const openMs = await w.call("open", name, key, 2000);
+    const t0 = performance.now();
+    await w.call("exec", sql);
+    const schemaMs = performance.now() - t0;
+    await w.call("exec", `CREATE TABLE spike_marker (t TEXT); ` +
+      `INSERT INTO spike_marker SELECT '${MARKER}-' || value FROM generate_series(1, 200);`
+    ).catch(async () => {
+      // generate_series isn't in every build: a recursive CTE instead.
+      await w.call("exec", `CREATE TABLE IF NOT EXISTS spike_marker (t TEXT); WITH RECURSIVE s(i) AS ` +
+        `(SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 200) ` +
+        `INSERT INTO spike_marker SELECT '${MARKER}-' || i FROM s;`);
+    });
+    const objects = await w.call("query", "SELECT type, count(*) FROM sqlite_master GROUP BY type ORDER BY type");
+    await w.call("close");
+    // Reopen with the same key: the schema is there; with another: refused.
+    await w.call("open", name, key, 2000);
+    const again = await w.call("query", "SELECT count(*) FROM sqlite_master");
+    const version = await w.call("query", "SELECT sqlite_version()");
+    const cipherInfo = await w.call("query", cipher === "sqlcipher"
+      ? "PRAGMA cipher_version" : "SELECT sqlite3mc_version()").catch((e) => String(e));
+    await w.call("close");
+    let wrongKey;
+    try { await w.call("open", name, newKey(), 2000); wrongKey = "OPENED (bad)"; }
+    catch (e) { wrongKey = `refused: ${e.message}`; }
+    await w.call("close");
+    res[db] = { openMs, schemaMs, objects, objectsAfterReopen: again[0][0], sqlite: version[0][0], cipherInfo, wrongKey };
+  }
+  w.kill();
+  await sleep(100);
+  const files = await opfsFiles(dir);
+  res.files = files.map((f) => ({
+    name: f.name,
+    size: f.bytes.length,
+    marker: contains(f.bytes, MARKER),
+    tableName: contains(f.bytes, "asked_requests") || contains(f.bytes, "openmls_group_data"),
+    sqliteHeader: contains(f.bytes, "SQLite format 3"),
+  }));
+  res.plaintextFound = res.files.some((f) => f.marker || f.tableName || f.sqliteHeader);
+  return res;
+}
+
+async function check(w) {
+  const [[n]] = await w.call("query", "SELECT n FROM state WHERE id = 1");
+  const [[msgs, msgN]] = await w.call("query", "SELECT count(*), coalesce(max(n), 0) FROM msgs");
+  const [[journal, journalN]] = await w.call("query", "SELECT count(*), coalesce(max(n), 0) FROM journal");
+  const [[integrity]] = await w.call("query", "PRAGMA integrity_check");
+  const consistent = msgs === 20 * n && journal === n && msgN === n && journalN === n && integrity === "ok";
+  return { n, msgs, journal, integrity, consistent };
+}
+
+async function crashTest(cipher) {
+  const dir = `spike-b/crash-${cipher}-${Date.now()}`;
+  const key = newKey();
+  const name = "crash.sqlite3";
+  let w = await W.start(cipher);
+  await w.call("install", dir);
+  await w.call("open", name, key, CACHE_PAGES);
+  await w.call("exec", "CREATE TABLE state (id INTEGER PRIMARY KEY, n INTEGER NOT NULL); " +
+    "INSERT INTO state VALUES (1, 0); " +
+    "CREATE TABLE msgs (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, payload BLOB NOT NULL); " +
+    "CREATE TABLE journal (n INTEGER PRIMARY KEY, hash BLOB NOT NULL);");
+  const points = [];
+  let committed = 0;
+  // Deterministic points, inside and just after one transaction.
+  for (let r = 0; r < REPEATS; r++) {
+    for (const step of STEPS) {
+      const n = committed + 1;
+      log(`${cipher} r${r} ${step} n=${n}`);
+      await w.until(step, "tx", n, step);
+      w.kill();
+      const o = await reopen(cipher, dir, name, key);
+      w = o.w;
+      const c = await check(w);
+      // Steps are reported after their statement ran: from COMMIT on, n is durable.
+      const expected = step === "commit" || step === "after-commit" ? n : committed;
+      points.push({ step, expected, ...c, ok: c.consistent && c.n === expected, attempts: o.attempts, reopenMs: Math.round(o.reopenMs) });
+      committed = c.n;
+    }
+  }
+  // Kills at random times while transactions run back to back.
+  const random = [];
+  for (let k = 0; k < RANDOM_KILLS; k++) {
+    log(`${cipher} random ${k} from ${committed}`);
+    w.call("loop", committed + 1).catch(() => {});
+    const delay = 5 + Math.random() * 200;
+    await sleep(delay);
+    w.kill();
+    const o = await reopen(cipher, dir, name, key);
+    w = o.w;
+    const c = await check(w);
+    random.push({ delayMs: Math.round(delay), before: committed, ...c, ok: c.consistent && c.n >= committed, attempts: o.attempts, reopenMs: Math.round(o.reopenMs) });
+    committed = c.n;
+  }
+  w.kill();
+  return {
+    dir,
+    deterministic: { runs: points.length, failed: points.filter((p) => !p.ok), points },
+    random: { runs: random.length, failed: random.filter((p) => !p.ok),
+              transactionsCommitted: committed, maxReopenAttempts: Math.max(...random.map((p) => p.attempts)),
+              reopenMs: random.map((p) => p.reopenMs).sort((a, b) => a - b) },
+  };
+}
+
+const out = { persisted: await navigator.storage.persisted?.(), estimate: await navigator.storage.estimate?.() };
+for (const cipher of CIPHERS) {
+  log(`schema ${cipher}`);
+  try { out[`schema-${cipher}`] = await schemaTest(cipher); }
+  catch (e) { out[`schema-${cipher}`] = { error: `${e.message} | ${e.stack}` }; }
+  try { out[`crash-${cipher}`] = await crashTest(cipher); }
+  catch (e) { out[`crash-${cipher}`] = { error: `${e.message} | ${e.stack}` }; }
+}
+window.result = { ok: true, ...out };
+</script>

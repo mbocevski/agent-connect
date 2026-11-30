@@ -1,0 +1,61 @@
+# Spike B (ADR-011): core-wasm (same sources, symlinked) with the provider
+# trimmed to one ciphersuite (../provider-trim, patched in by
+# .cargo/config.toml). The copy of core/ is built for wasm32-unknown-unknown, with
+# the SQLite storage (SqliteStore, EncryptedDb) removed and an in-memory
+# store only. Throwaway: not a workspace member, never merged.
+[package]
+name = "agentconnect-core-wasm"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64ct = { version = "1.8.3", features = ["alloc"] }
+ed25519-dalek = "3.0.0"
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
+hkdf = "0.13.0"
+hmac = "0.13.0"
+js-sys = "0.3"
+openmls = { version = "=0.9.2", features = ["draft-ietf-mls-pq-ciphersuites", "js"] }
+openmls_libcrux_crypto = { version = "=0.4.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_memory_storage = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+rand_chacha = "0.10.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+unicode-normalization = { version = "=0.1.25", default-features = false }
+unicode-properties = { version = "=0.1.4", default-features = false, features = [
+    "emoji",
+    "general-category",
+] }
+wasm-bindgen = "0.2"
+zeroize = { version = "1.9.1", features = ["derive"] }
+
+[features]
+test-hooks = []
+
+# The size build: what a browser bundle would ship.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "z"
+panic = "abort"
+strip = "symbols"
+
+[workspace]
+
+[patch.crates-io]
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+openmls_traits = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+
+# The same build with function names kept, for twiggy.
+[profile.release-names]
+inherits = "release"
+strip = "none"
