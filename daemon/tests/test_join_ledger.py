@@ -282,6 +282,8 @@ async def test_an_approval_an_older_daemon_stored_from_another_sender_is_refused
         }
     )
     owner.engine.store.record_inbox(attacker.mailbox, rid, None, "done", owner.now)
+    # As the older daemon queued it: approved, its Add waiting.
+    owner.engine.store.set_approval_status(rid, "approving")
     with pytest.raises(DaemonError, match="mailbox it names"):
         owner.engine._build(unb64(inv["group_id"]), {"type": "add", "request_id": rid})
     assert (owner.engine.store.approval(rid) or {})["status"] == "expired"
@@ -1225,3 +1227,26 @@ async def test_a_transaction_body_that_suspends_fails_and_commits_nothing(
     with pytest.raises(RuntimeError, match="suspended"):
         await owner.engine._apply("test", suspends)
     assert owner.engine.store.rule_uses_since("partners", 0) == 0
+
+
+async def test_a_join_handed_back_to_the_human_builds_no_add_from_its_queued_intent(
+    owner: Owner, rng: random.Random
+) -> None:
+    """The rule was withdrawn while the Add waited: the request is the
+    human's again, so the intent still queued (or retried) builds nothing
+    until the human approves it."""
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    with pytest.raises(DaemonError, match="no longer approves"):
+        _build_add(owner, url, approving["request_id"])
+    for _ in range(2):  # the same intent, retried
+        with pytest.raises(DaemonError, match="no longer available"):
+            _build_add(owner, url, approving["request_id"])
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["request_id"] == approving["request_id"]

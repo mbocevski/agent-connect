@@ -4530,13 +4530,10 @@ class Engine:
             approval = self.store.approval(intent["request_id"])
             invite = None if approval is None else self.store.invite(approval["invite_id"])
             obj = None if invite is None else self._invite_object(invite)
-            # One that expired or failed meanwhile (a connection whose
-            # lifetime passed first, say) builds nothing.
-            if (
-                approval is None
-                or obj is None
-                or approval["status"] not in ("pending", "approving")
-            ):
+            # Only an approved request builds: not one that expired or failed
+            # meanwhile, nor one handed back to the human (a rule withdrawn
+            # while its Add waited) whose intent is still queued.
+            if approval is None or obj is None or approval["status"] != "approving":
                 msg = "approval or invite no longer available"
                 raise DaemonError("gone", msg)
             self._check_approval_sender(approval)
