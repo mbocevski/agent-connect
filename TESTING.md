@@ -57,7 +57,7 @@ A pull request runs only the jobs its changed paths can affect. The first job,
 
 A change to the ci group, or to a path no rule places, runs everything. So do
 pushes to `main`, manual runs, the nightly and the release workflow. `lint`,
-`changelog`, `docs` and `hygiene` always run: they are cheap text checks.
+`changelog`, `docs` and `hygiene` always run.
 
 | Job | Runs when the change touches |
 |---|---|
@@ -70,7 +70,11 @@ pushes to `main`, manual runs, the nightly and the release workflow. `lint`,
 | `integration` | rust, python or images |
 
 A docs-only pull request therefore runs `changes`, `lint`, `changelog`, `docs`,
-`hygiene` and `ci-ok`, and nothing else.
+`hygiene` and `ci-ok`, and nothing else. Its `lint` job also skips
+`uv sync` and the hooks for code (ruff, ty, rustfmt, Clippy, rustdoc, cargo
+shear and the provider patch check); the Markdown, spelling, secret and
+tool-reference hooks still run. `lint` classifies the change itself, with the
+base branch's script, and a push to `main` runs every hook.
 
 `ci-ok` stays the one required check. It passes when every job it waits for
 succeeded or was skipped by `changes`; a skip with no such reason (a job that

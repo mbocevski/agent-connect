@@ -96,9 +96,10 @@ ROOT_FILES: dict[str, frozenset[str]] = {
 }
 
 # Jobs that run only when a group they depend on changed. The rest of the
-# workflow (lint, changelog, docs, hygiene) is cheap text checking and always
-# runs. A Rust change reaches the Python tests through the native module and
-# the relay binary, so it runs the Python job too.
+# workflow (lint, changelog, docs, hygiene) always runs; lint uses this script
+# to leave out the code linters when no job below would run. A Rust change
+# reaches the Python tests through the native module and the relay binary, so
+# it runs the Python job too.
 JOB_GROUPS: dict[str, frozenset[str]] = {
     "rust": frozenset({"rust"}),
     "python": frozenset({"rust", "python"}),
