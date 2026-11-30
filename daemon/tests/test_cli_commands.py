@@ -2028,7 +2028,7 @@ def test_trust_claim_domain_sets_shows_and_clears_the_claim(fake: Fake) -> None:
     assert "No owner domain" in fake.run("trust", "claim-domain").stdout
     out = fake.run("trust", "claim-domain", "example.com")
     assert out.exit_code == 0, out.output
-    assert "example.com" in out.stdout
+    assert out.stdout.strip() == "Knocks claim example.com."
     assert fake.posts("/v0/trust/claim-domain")[-1][1] == {"domain": "example.com"}
     code, data = fake.json("trust", "claim-domain", "--clear")
     assert (code, conforms(data, SCHEMAS["trust claim-domain"])) == (0, True)
@@ -2041,4 +2041,5 @@ def test_trust_claim_domain_sets_shows_and_clears_the_claim(fake: Fake) -> None:
 def test_trust_connections_shows_the_detail_of_an_anchor(fake: Fake) -> None:
     shown = {**CONNECTION, "anchor": "owner_domain", "detail": "owner domain example.com"}
     fake.routes["GET /v0/trust/connections"] = {"connections": [shown]}
-    assert "(owner domain example.com)" in fake.run("trust", "connections").stdout
+    first = fake.run("trust", "connections").stdout.splitlines()[0]
+    assert first.split("  ")[3] == f"rule {CONNECTION['rule']} (owner domain example.com)"
