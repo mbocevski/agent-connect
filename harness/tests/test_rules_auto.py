@@ -427,13 +427,18 @@ async def test_a_message_from_before_a_rules_removal_isnt_delivered_after_it(
     await a.wait(_gone(a, b, gid))
     assert a.daemon.store.auto_connections(gid)[b.me]["ended_at"] is not None
     await held.release()
-    await a.wait(
-        lambda: (
-            a.daemon.store.inbox_state(b.daemon.mailbox, held.frames[-1]["env"]["msg_id"])
-            is not None
-        )
-    )
-    await a.idle()
+    # The decision on it, whichever host: the audit row is written when it is
+    # processed, before any handler runs (on the embedded host the SDK's
+    # handler gets a delivery a few turns later, so the adapter alone would
+    # be read too early).
+    msg_id = held.frames[-1]["env"]["msg_id"]
+
+    def decided() -> list[tuple[str, str]]:
+        rows = a.daemon.store.audit(limit=1000)
+        return [(r["decision"], r["reason"]) for r in rows if r["msg_id"] == msg_id]
+
+    await a.wait(lambda: bool(decided()))
+    assert decided() == [("drop", "connection_ending")]
     assert a.adapter.texts(gid) == []
 
 
