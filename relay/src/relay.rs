@@ -25,8 +25,8 @@ use crate::quota::{
 use crate::replay::{Claim, ReplayCache};
 use crate::store::{
     CloseDoorOutcome, ConsumeOutcome, CreateDoorOutcome, CreateGroupOutcome, CreateInviteOutcome,
-    DirectOutcome, DoorRecord, GroupOutcome, GroupSend, InviteRecord, InviteStatus, Limits,
-    NewMessage, PurgeStats, RevokeOutcome, Store, StoredMessage, Window,
+    DeleteWhen, DirectOutcome, DoorRecord, GroupOutcome, GroupSend, InviteRecord, InviteStatus,
+    Limits, NewMessage, PurgeStats, RevokeOutcome, Store, StoredMessage, Window,
 };
 use crate::timer::Timer;
 use crate::ws::WsLimits;
@@ -60,6 +60,7 @@ pub struct Metrics {
     doors_closed: AtomicU64,
     knocks_accepted: AtomicU64,
     idle_groups_deleted: AtomicU64,
+    groups_released: AtomicU64,
     /// Gauges: invite rows and groups held, and their caps. The relay
     /// counts creations here and recounts from the store at each purge.
     invites_live: AtomicU64,
@@ -446,6 +447,11 @@ impl Metrics {
             "agentconnect_relay_idle_groups_deleted_total",
             "Groups deleted after the idle period.",
             &self.idle_groups_deleted,
+        );
+        counter(
+            "agentconnect_relay_groups_released_total",
+            "Groups their sole member released with group.delete.",
+            &self.groups_released,
         );
         let mut gauge = |name: &str, help: &str, v: &AtomicU64| {
             let _ = writeln!(
@@ -1520,7 +1526,7 @@ impl<S: Store> Relay<S> {
                 }
                 if self
                     .store
-                    .delete_idle_group(&g.group_id, cutoff)
+                    .delete_group(&g.group_id, DeleteWhen::IdleSince(cutoff))
                     .await
                     .map_err(|e| internal(&e))?
                 {
@@ -1615,6 +1621,11 @@ impl<S: Store> Relay<S> {
             } => {
                 let corr = msg_id.unwrap_or_else(|| group_id.clone());
                 let r = self.group_create(mailbox, ip, &group_id, epoch).await;
+                (Some(corr), r.map(|()| String::new()))
+            }
+            ClientFrame::GroupDelete { group_id, msg_id } => {
+                let corr = msg_id.unwrap_or_else(|| group_id.clone());
+                let r = self.group_delete(mailbox, &group_id).await;
                 (Some(corr), r.map(|()| String::new()))
             }
             ClientFrame::InviteConsume { invite_id, msg_id } => {
@@ -1843,6 +1854,42 @@ impl<S: Store> Relay<S> {
             CreateGroupOutcome::Exists => {
                 Err(E::new(ErrorCode::BadRequest, "group already exists"))
             }
+        }
+    }
+
+    /// `group.delete` (SPEC §8.3): the sender, the group's only member in
+    /// the relay's membership table (a member added but not yet confirmed
+    /// counts), releases it, as the idle sweep would. Messages already
+    /// queued stay. The id is free again, and nothing is kept of it.
+    async fn group_delete(&self, mailbox: &str, group_id: &str) -> Result<(), RelayError> {
+        use RelayError as E;
+        if !is_id16(group_id) {
+            return Err(E::new(ErrorCode::BadRequest, "malformed group_id"));
+        }
+        if !self.rate_check(&format!("mb:{mailbox}"), self.limits.sends_per_sec, 1000) {
+            return Err(E::new(ErrorCode::RateLimited, "send rate exceeded"));
+        }
+        if self
+            .store
+            .delete_group(group_id, DeleteWhen::SoleMember(mailbox))
+            .await
+            .map_err(|e| internal(&e))?
+        {
+            Metrics::inc(&self.metrics.groups_released);
+            return Ok(());
+        }
+        // Not deleted: say why, from the state as it is now.
+        match self
+            .store
+            .get_group(group_id)
+            .await
+            .map_err(|e| internal(&e))?
+        {
+            None => Err(E::new(ErrorCode::UnknownGroup, "unknown group")),
+            Some(g) if !g.members.iter().any(|m| m == mailbox) => {
+                Err(E::new(ErrorCode::NotMember, "not a member of the group"))
+            }
+            Some(_) => Err(E::new(ErrorCode::BadRequest, "other members remain")),
         }
     }
 

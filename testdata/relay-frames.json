@@ -1,0 +1,51 @@
+{
+  "description": "Client frames of the relay protocol (SPEC section 8.2) that carry no envelope, starting with group.delete: frames the relay accepts, with the msg_id its reply echoes, and frames it refuses before handling them.",
+  "group_delete": {
+    "valid": [
+      {
+        "name": "with a msg_id",
+        "frame": {
+          "t": "group.delete",
+          "group_id": "AAECAwQFBgcICQoLDA0ODw",
+          "msg_id": "close-1"
+        },
+        "correlation": "close-1"
+      },
+      {
+        "name": "without a msg_id, the group id is echoed",
+        "frame": {
+          "t": "group.delete",
+          "group_id": "AAECAwQFBgcICQoLDA0ODw"
+        },
+        "correlation": "AAECAwQFBgcICQoLDA0ODw"
+      }
+    ],
+    "invalid": [
+      {
+        "name": "no group_id",
+        "frame": {
+          "t": "group.delete",
+          "msg_id": "close-1"
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "group_id not a string",
+        "frame": {
+          "t": "group.delete",
+          "group_id": 7
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "msg_id over 64 characters",
+        "frame": {
+          "t": "group.delete",
+          "group_id": "AAECAwQFBgcICQoLDA0ODw",
+          "msg_id": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+        },
+        "code": "bad_request"
+      }
+    ]
+  }
+}

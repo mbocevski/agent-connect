@@ -75,6 +75,12 @@ def unb64(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
+def group_delete_frame(group_id: str, msg_id: str) -> dict[str, Any]:
+    """``group.delete`` (SPEC §8.2, §8.3): the group's sole member releases
+    it at the relay. The reply's ``msg_id`` is ``msg_id``."""
+    return {"t": "group.delete", "group_id": group_id, "msg_id": msg_id}
+
+
 class NotConnectedError(ConnectionError):
     """The relay link is down; the request will be retried after reconnect."""
 

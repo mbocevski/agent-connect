@@ -297,6 +297,17 @@ pub enum RevokeOutcome {
     NotInviter,
 }
 
+/// When [`Store::delete_group`] deletes a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteWhen<'a> {
+    /// Created and last used at or before this time, unix ms (the idle
+    /// sweep).
+    IdleSince(u64),
+    /// This mailbox is the group's only member, confirmed or not
+    /// (`group.delete`).
+    SoleMember(&'a str),
+}
+
 /// Per-group Delivery Service state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupState {
@@ -576,11 +587,13 @@ pub trait Store: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = StoreResult<Vec<IdleGroup>>> + Send;
 
-    /// Delete a group and its memberships if it is still idle at
-    /// `cutoff_ms`. Returns whether it was deleted.
-    fn delete_idle_group(
+    /// Delete a group and its memberships (and the Welcomes still due in
+    /// it) if `when` holds, checked in the same statement. Messages already
+    /// queued for its members stay, to expire on their own. Returns whether
+    /// it was deleted.
+    fn delete_group(
         &self,
         group_id: &str,
-        cutoff_ms: u64,
+        when: DeleteWhen<'_>,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
