@@ -362,7 +362,10 @@ and never applies to knocks, and the discovery tables refuse an
 `auto_approve` key), no policy verdict, no agent route, SDK call or tool.
 The agent token can't list, read or decide knock approvals, and doesn't see
 the events about them. A knock a rule approved doesn't wait in
-`agentconnect approvals`, and the knocker is `auto` in the new group.
+`agentconnect approvals`, and the knocker is `auto` in the new group. A rule
+at one of its caps approves nothing more: the knock waits for you, unless only
+an `open` rule matched it, and then it is dropped. Nothing tells the knocker
+either way ([safety.md](safety.md#caps-and-lifetimes)).
 
 ```sh
 agentconnect approvals
