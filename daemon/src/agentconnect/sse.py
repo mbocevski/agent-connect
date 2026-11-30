@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -69,7 +70,9 @@ class Feed(Protocol):
 
     def feed_last(self) -> int: ...
 
-    def feed_withdraw(self, group_id: str, identity: str) -> list[tuple[int, dict[str, Any]]]: ...
+    def feed_withdraw(
+        self, group_id: str, identity: str, instances: Collection[str] | None = ...
+    ) -> list[tuple[int, dict[str, Any]]]: ...
 
 
 @dataclass(frozen=True)
@@ -168,11 +171,14 @@ class SseAdapter:
                 sub.overflowed = True
                 self._subs.discard(sub)
 
-    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
-        """Take ``identity``'s messages in ``group_id`` out of the feed (a
+    def withdraw(
+        self, group_id: str, identity: str, instances: Collection[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Take ``identity``'s messages (only its ``instances``', when
+        given) in ``group_id`` out of the feed (a
         consumer that resumes won't get them) and out of what connected
         consumers haven't read yet (:class:`~agentconnect.adapter.Withdraws`)."""
-        rows = self.feed.feed_withdraw(group_id, identity)
+        rows = self.feed.feed_withdraw(group_id, identity, instances)
         gone = {seq for seq, _ in rows}
         for sub in self._subs:
             items = [sub.queue.get_nowait() for _ in range(sub.queue.qsize())]

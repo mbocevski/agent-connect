@@ -101,6 +101,12 @@ def decide(store: Store, request: Request, *, active: bool, now: int) -> Decisio
     # A rule other than `open` matched, whether or not it could approve: the
     # request then waits for the human, never dropped (Decision 7).
     trusted = False
+    # The identity already has a connection a rule made in this group (under
+    # any rule): another one there is the human's to approve, never a second
+    # rule's (fail closed: it would replace the first's hold and end).
+    connected = request.group_id is not None and store.open_auto_connection(
+        request.group_id, request.identity
+    )
     for rule in sorted(store.trust_rules(), key=_order):
         if not rule["enabled"]:
             continue
@@ -113,7 +119,7 @@ def decide(store: Store, request: Request, *, active: bool, now: int) -> Decisio
         if found is not Anchor.HOLDS:
             continue
         trusted = trusted or rule["kind"] != "open"
-        if store.live_auto_connection(str(rule["name"]), request.identity):
+        if connected or store.live_auto_connection(str(rule["name"]), request.identity):
             continue
         cap = _cap_reached(store, rule, now)
         if cap is not None:

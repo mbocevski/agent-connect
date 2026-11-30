@@ -837,7 +837,13 @@ Everything here is the human token's. The agent hears of a connection only from
   `request_id`, `group_id`, `identity`, `fingerprint`, `detail`, `expires_at`)
   when a rule approves, and `auto_connection_ended` (`rule`, `group_id`,
   `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled` or `left`) when its
-  connection ends. Neither carries a knocker's name or note. Each approval is
+  connection ends. A connection is the instances the rule brought in (a
+  join's approved instance, or the instance a knock added), not the whole
+  identity: it ends once those are gone, removed or left, even when another
+  instance of the same identity that you approved yourself stays in the
+  group (`left` if they went on their own). An identity has at most one such
+  connection in a group: when a rule has connected it there, its next
+  request to join that group waits for you, whichever rule would match. Neither carries a knocker's name or note. Each approval is
   also an audit row: `decision` `auto_approved`, `reason` the anchor, `sender`
   the identity.
 - **`agentconnect approvals list`** gains `automatic`, next to `approvals`
@@ -852,7 +858,10 @@ Everything here is the human token's. The agent hears of a connection only from
   agent hasn't taken yet, from the daemon's queue or an adapter's: the MCP
   delivery queue, the SSE feed, the A2A context; and nothing is sent to the
   group until it is out), then the instances the connection brought in are
-  removed. If that removal fails for good, you hear
+  removed. The hold is on those instances: another instance of the same
+  identity that you approved yourself is still heard, and once the
+  connection's instances are out the connection has ended and your sends go
+  to the group again. If that removal fails for good, you hear
   `auto_connection_end_failed`, sends stay refused, and revoking it again
   queues the removal again. When the daemon doesn't know which instances the
   connection brought in (the event's `code` is `no_instance`), revoking again

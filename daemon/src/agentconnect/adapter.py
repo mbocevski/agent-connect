@@ -31,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -223,10 +223,13 @@ class Withdraws(Protocol):
     message). The daemon withdraws a sender's messages from one group when
     their connection ends, in the step that ends it."""
 
-    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
-        """Forget what ``identity`` sent in ``group_id`` that the agent may
-        still get. Each one withdrawn: its ``msg_id``, ``kind`` and
-        ``size`` (for the audit log)."""
+    def withdraw(
+        self, group_id: str, identity: str, instances: Collection[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Forget what ``identity`` (only its ``instances``, when given)
+        sent in ``group_id`` that the agent may still get. Each one
+        withdrawn: its ``msg_id``, ``kind`` and ``size`` (for the audit
+        log)."""
         ...
 
 

@@ -38,7 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -89,7 +89,11 @@ class QueueStore(Protocol):
     ) -> list[tuple[int, dict[str, Any]]]: ...
     def adapter_event_finish(self, adapter: str, seq: int) -> bool: ...
     def adapter_events_withdraw(
-        self, adapter: str, group_id: str, identity: str
+        self,
+        adapter: str,
+        group_id: str,
+        identity: str,
+        instances: Collection[str] | None = ...,
     ) -> list[tuple[int, dict[str, Any]]]: ...
     def handled_has(self, key: str) -> bool: ...
 
@@ -172,11 +176,14 @@ class DeliveryQueue:
             self._changed.set()
         return DeliveryResult.ACK
 
-    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
-        """Take ``identity``'s messages in ``group_id`` off the queue,
+    def withdraw(
+        self, group_id: str, identity: str, instances: Collection[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Take ``identity``'s messages (only its ``instances``', when
+        given) in ``group_id`` off the queue,
         leased ones included: no later take returns them, and their
         holder's ack finds nothing (:class:`~agentconnect.adapter.Withdraws`)."""
-        rows = self._queue().adapter_events_withdraw(self.name, group_id, identity)
+        rows = self._queue().adapter_events_withdraw(self.name, group_id, identity, instances)
         for seq, _ in rows:
             self._holders.pop(seq, None)
         return [withdrawn(payload) for _, payload in rows]

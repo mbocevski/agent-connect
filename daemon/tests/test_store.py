@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agentconnect.store import GroupRow, Store
+from agentconnect.store import GroupRow, OpenConnectionError, Store
 
 Opener = Callable[[Path], Store]
 
@@ -541,3 +541,28 @@ def test_a_wake_costs_the_same_however_much_is_pending(tmp_path: Path, opened: O
         cost[n] = best
     assert s.pending_load("g1")[0] > 0
     assert cost[16000] < 0.005, cost
+
+
+def test_a_rules_connection_never_replaces_one_that_hasnt_ended(
+    tmp_path: Path, opened: Opener
+) -> None:
+    store = opened(tmp_path / "d.sqlite3")
+    row = {
+        "group_id": "g",
+        "identity": "ac:v0:bob",
+        "rule": "partners",
+        "anchor": "pinned",
+        "via": "join",
+        "request_id": "r1",
+        "rule_hash": "h",
+        "approved_at": 1,
+    }
+    store.add_auto_connection(row)
+    assert store.open_auto_connection("g", "ac:v0:bob")
+    with pytest.raises(OpenConnectionError):
+        store.add_auto_connection({**row, "rule": "other", "request_id": "r2"})
+    assert store.auto_connections("g")["ac:v0:bob"]["request_id"] == "r1"
+    assert store.end_auto_connection("g", "ac:v0:bob", 2)
+    assert not store.open_auto_connection("g", "ac:v0:bob")
+    store.add_auto_connection({**row, "rule": "other", "request_id": "r2"})
+    assert store.auto_connections("g")["ac:v0:bob"]["rule"] == "other"

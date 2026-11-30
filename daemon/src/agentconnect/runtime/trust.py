@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 import agentconnect_core as ac
 from agentconnect.isolation import PeerGate
 from agentconnect.runtime.errors import ApiError
+from agentconnect.store import auto_instances
 
 if TYPE_CHECKING:
     from agentconnect.runtime.engine import Engine
@@ -89,6 +90,10 @@ class Request:
     directory: str | None = None
     name: str | None = None
     invite_id: str | None = None
+    # A join's group: one where the identity already has a connection a
+    # rule made goes to the human (connections are one per group and
+    # identity).
+    group_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -341,18 +346,68 @@ class RuleService:
             {"rule": auto["rule"], "group_id": group_id, "identity": identity, "reason": why},
         )
 
-    def _instances(self, connection: Mapping[str, Any]) -> tuple[str, ...]:
-        """The peer's instances the connection brought in: a join's
-        approved instance, or every instance in the group a knock created.
-        Never the instances of that identity a human approved elsewhere."""
-        engine = self._engine
-        group_id, identity = str(connection["group_id"]), str(connection["identity"])
+    def _owns(self, connection: Mapping[str, Any]) -> Callable[[Mapping[str, Any]], bool] | None:
+        """Whether an instance of the peer (a member's instance: its
+        ``instance_id`` and ``mailbox_id``) is one the connection brought
+        in: an ending connection's recorded instances, a join's approved
+        instance, or the instance a knock added (its mailbox). Never one of
+        that identity's instances a human approved. ``None`` when the
+        daemon doesn't know which."""
+        recorded = auto_instances(connection) if connection["ending"] is not None else None
+        if recorded is not None:
+            return lambda i: str(i["instance_id"]) in recorded
+        store = self._engine.store
         if connection["via"] == "join":
-            approval = engine.store.approval(str(connection["request_id"]))
+            approval = store.approval(str(connection["request_id"]))
+            instance = None if approval is None else approval.get("instance_id")
+            return None if not instance else (lambda i: str(i["instance_id"]) == str(instance))
+        knock = store.knock_request(str(connection["request_id"]))
+        mailbox = None if knock is None else knock.get("mailbox_id")
+        return None if not mailbox else (lambda i: str(i.get("mailbox_id")) == str(mailbox))
+
+    def _instances(self, connection: Mapping[str, Any]) -> tuple[str, ...]:
+        """The peer's instances the connection brought in (:meth:`_owns`):
+        an ending connection's recorded ones, a join's approved instance
+        (whether or not it is in the group yet), or the group's instance a
+        knock added."""
+        recorded = auto_instances(connection) if connection["ending"] is not None else None
+        if recorded is not None:
+            return tuple(sorted(recorded))
+        if connection["via"] == "join":
+            approval = self._engine.store.approval(str(connection["request_id"]))
             instance = None if approval is None else approval.get("instance_id")
             return () if not instance else (str(instance),)
-        member = next((m for m in engine.store.members(group_id) if m.identity == identity), None)
-        return () if member is None else tuple(str(i["instance_id"]) for i in member.instances)
+        owns = self._owns(connection)
+        group_id, identity = str(connection["group_id"]), str(connection["identity"])
+        member = next(
+            (m for m in self._engine.store.members(group_id) if m.identity == identity), None
+        )
+        if owns is None or member is None:
+            return ()
+        return tuple(str(i["instance_id"]) for i in member.instances if owns(i))
+
+    def instances_gone(self, group_id: str, leaves: Sequence[Mapping[str, Any]]) -> EventList:
+        """Instances a commit removed (or that left) while their identity
+        stays a member: a connection ends once every instance it brought in
+        is gone (the identity leaving altogether is :meth:`connection_ended`
+        by ``member_gone``)."""
+        engine = self._engine
+        members = {m.identity: m for m in engine.store.members(group_id)}
+        autos = engine.store.auto_connections(group_id)
+        events: EventList = []
+        for identity in sorted({str(leaf["identity"]) for leaf in leaves}):
+            connection, member = autos.get(identity), members.get(identity)
+            if connection is None or connection["ended_at"] is not None or member is None:
+                continue
+            owns = self._owns(connection)
+            mine = owns is not None and any(
+                owns({"instance_id": leaf["instance_id_hex"], "mailbox_id": leaf.get("mailbox_id")})
+                for leaf in leaves
+                if leaf["identity"] == identity
+            )
+            if owns is not None and mine and not any(owns(i) for i in member.instances):
+                events += self.connection_ended(group_id, identity, "left")
+        return events
 
     def _end_now(
         self, connection: Mapping[str, Any], reason: str, *, all_instances: bool = False
@@ -364,12 +419,17 @@ class RuleService:
         (:meth:`removal_failed`) and they stay refused."""
         engine = self._engine
         group_id, identity = str(connection["group_id"]), str(connection["identity"])
-        if connection["ending"] is None:
-            engine.store.set_auto_ending(group_id, identity, reason)
-        # What the peer sent before, still waiting for the agent's adapter
-        # (or held for verification), stops here too.
-        engine.drop_pending_from(group_id, identity)
         instances = list(self._instances(connection))
+        held = None if all_instances else frozenset(instances) or None
+        if connection["ending"] is None:
+            # The hold is on the instances the connection brought in, not
+            # on the identity's others the human approved.
+            engine.store.set_auto_ending(group_id, identity, reason, sorted(held or ()))
+        elif all_instances:
+            engine.store.set_auto_instances(group_id, identity, None)
+        # What those instances sent before, still waiting for the agent's
+        # adapter (or held for verification), stops here too.
+        engine.drop_pending_from(group_id, identity, held)
         removal: dict[str, Any] = {
             "type": "remove_instances",
             "identity": identity,

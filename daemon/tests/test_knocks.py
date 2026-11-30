@@ -2276,11 +2276,24 @@ async def connected(
     row = await rule_knock(world, owner, bob)
     gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
     if instance:
-        leaf = {"instance_id": BOB_INSTANCE, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}
+        leaf = {
+            "instance_id": BOB_INSTANCE,
+            "mailbox_id": knock_mailbox(owner, gid, bob.identity),
+            "leaf_index": 1,
+            "joined_epoch": 1,
+        }
         owner.engine.store.set_members(
             gid, {owner.engine.me: ("owner", []), bob.identity: ("member", [leaf])}
         )
     return gid, bob.identity
+
+
+def knock_mailbox(owner: Node, gid: str, identity: str) -> str:
+    """The mailbox of the instance the connection's knock added."""
+    connection = owner.engine.store.auto_connections(gid)[identity]
+    knock = owner.engine.store.knock_request(str(connection["request_id"]))
+    assert knock is not None
+    return str(knock["mailbox_id"])
 
 
 def gone(owner: Node, gid: str, identity: str) -> None:
@@ -2652,7 +2665,10 @@ async def test_revoke_needs_a_live_connection_and_names_only_enabled_rules(
     owner = world.node("owner")
     rules_on(owner)
     gid, bob = await connected(world, owner, None)
-    instances = [{"instance_id": "b" * 16, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}]
+    mailbox = knock_mailbox(owner, gid, bob)
+    instances = [
+        {"instance_id": "b" * 16, "mailbox_id": mailbox, "leaf_index": 1, "joined_epoch": 1}
+    ]
     owner.engine.store.set_members(
         gid, {owner.engine.me: ("owner", []), bob: ("member", instances)}
     )
@@ -2671,7 +2687,9 @@ async def test_revoke_needs_a_live_connection_and_names_only_enabled_rules(
     (entry,) = owner.engine.automatic()
     assert entry["state"] == "ending"
     # The peer's messages are dropped while it ends.
-    assert owner.engine._ending(gid, bob) is not None
+    (member,) = [m for m in owner.engine.store.members(gid) if m.identity == bob]
+    instance = str(member.instances[0]["instance_id"])
+    assert owner.engine._ending(gid, bob, instance) is not None
 
 
 async def test_the_disable_route_takes_only_end_connections(world: World, kinds: None) -> None:
@@ -2701,7 +2719,16 @@ async def test_a_revoked_knock_connection_removes_only_its_own_instances(
     owner = world.node("owner")
     rules_on(owner)
     gid, bob = await connected(world, owner, 60)
-    instances = [{"instance_id": "a" * 16, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}]
+    # The knock's instance, and one of bob's the human approved.
+    instances = [
+        {
+            "instance_id": "a" * 16,
+            "mailbox_id": knock_mailbox(owner, gid, bob),
+            "leaf_index": 1,
+            "joined_epoch": 1,
+        },
+        {"instance_id": "c" * 16, "mailbox_id": "other", "leaf_index": 2, "joined_epoch": 2},
+    ]
     owner.engine.store.set_members(
         gid, {owner.engine.me: ("owner", []), bob: ("member", instances)}
     )
