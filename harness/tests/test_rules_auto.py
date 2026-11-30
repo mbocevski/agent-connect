@@ -6,6 +6,7 @@ through SAS."""
 from __future__ import annotations
 
 import asyncio
+import random
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -22,7 +23,10 @@ from agentconnect.sse import SseAdapter
 from agentconnect.tokens import API_TOKEN_FILE
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node, a2a_of
 from agentconnect_harness.cluster import WAIT, Cluster, EmbeddedTap, Node, unpaired, verify
+from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.proxy import RelayProxy
+
+from .test_knocks import joined, pending, publish, unique_name
 
 Proxy = Callable[[Node], RelayProxy]
 
@@ -1002,3 +1006,109 @@ async def test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group
     await a.wait(lambda: a.daemon.store.auto_connections(gid)[b.me]["ended_at"] is not None)
     assert [e["data"]["rule"] for e in _told(a, "auto_connection_ended")] == ["partners"]
     await _heard(a, b2, gid, "from bob's second instance")
+
+
+async def _knocked(
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, tag: str, *, by_rule: bool
+) -> tuple[list[tuple[str, int]], dict[str, Any], tuple[Any, ...]]:
+    """A knock on a fresh listing, approved by a rule or by the human the
+    moment it waits, then one message each way: every frame the knocker's
+    relay connection delivered (with each envelope's kind and size), its view
+    of the group it joined, and what the owner's agent was told of it."""
+    owner = await cluster.node(f"owner-{tag}", directories=(directory.config,), auto_approve=False)
+    name = unique_name(rng)
+    await publish(owner, directory, name)
+    k = await cluster.node(f"knocker-{tag}", directories=(directory.config,))
+    if by_rule:
+        owner.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+        owner.daemon.store.put_trust_rule(
+            {
+                "name": "partners",
+                "kind": "pinned",
+                "enabled": True,
+                "created_at": 0,
+                "changed_at": 0,
+                "caps": {
+                    "new_per_hour": 10,
+                    "new_per_day": 20,
+                    "open_at_once": 50,
+                    "lifetime_secs": None,
+                },
+                "profile": "standard",
+                "purpose": None,
+                "fields": {"identities": [k.me]},
+            }
+        )
+    seen: list[tuple[str, int]] = []
+
+    def tap(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        t = str(frame.get("t"))
+        if t == "drained":
+            # The end of the knocker's own connection's first drain, before
+            # anything of the knock: when it lands is the connection's timing.
+            return [frame]
+        if t == "deliver":
+            env = frame.get("env") or {}
+            seen.append((f"deliver:{env.get('kind')}", len(str(env.get("ct", "")))))
+        else:
+            seen.append((t, 0))
+        return [frame]
+
+    k.proxy.server_filters.append(tap)
+    ref = f"{directory.host}/a/{name}"
+    shown = await k.runtime.agent.knock_inspect(ref)
+    sent = await k.runtime.agent.knock(ref, listing_sha256=shown["listing"]["sha256"])
+    if not by_rule:
+        (request,) = await pending(owner)
+        owner.daemon.approve(request["request_id"])
+    gid = await joined(k, sent["knock_id"])
+    await cluster.settle(gid, 1)
+    k.daemon.send_message(gid, {"text": "from the knocker"})
+    await owner.wait(lambda: any(d.sender.identity == k.me for d in owner.adapter.deliveries))
+    owner.daemon.send_message(gid, {"text": "from the owner"})
+    assert await k.wait_texts(gid, 1) == ["from the owner"]
+    await k.idle()
+    await owner.idle()
+    k.proxy.server_filters.remove(tap)
+    info = k.daemon.group_info(gid)
+    (other,) = [m for m in info["members"] if m["identity"] == owner.me]
+    view = {
+        "purpose": info["purpose"],
+        "origin": info["origin"]["kind"],
+        "trust_state": info["trust_state"],
+        "owner": {key: other[key] for key in ("verified", "display_name", "trust") if key in other},
+        "members": len(info["members"]),
+    }
+    if by_rule:
+        assert owner.daemon.store.auto_connections(gid)[k.me]["rule"] == "partners"
+    d = next(d for d in owner.adapter.deliveries if d.sender.identity == k.me)
+    told = (d.sender.trust, d.sender.anchor, d.trust_state.get("auto_members"))
+    return seen, view, told
+
+
+async def test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing(
+    cluster: Cluster,
+    directory: DirectoryProcess,
+    rng: random.Random,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-007 Decision 2: the knocker isn't told how its knock was approved.
+    On the wire, a rule's approval and the human's are the same frames in the
+    same order, envelopes of the same sizes, through the join and a message
+    each way, and the knocker sees the same group. The differences are how
+    long the approval took, and the owner's own agent, which is told the
+    member is ``auto`` and could say so (SPEC §12, docs/safety.md)."""
+    monkeypatch.setitem(KINDS, PINNED.name, PINNED)
+    rule_frames, rule_view, rule_told = await _knocked(
+        cluster, directory, rng, "rule", by_rule=True
+    )
+    human_frames, human_view, human_told = await _knocked(
+        cluster, directory, rng, "human", by_rule=False
+    )
+    assert rule_frames == human_frames
+    assert rule_view == human_view
+    kinds = [kind for kind, _ in rule_frames]
+    assert kinds[:2] == ["accepted", "deliver:welcome_wrapped"]
+    assert "deliver:application" in kinds
+    # The owner's agent channel: it is told, and its replies can show it.
+    assert (rule_told, human_told) == (("auto", "pinned", 1), ("unverified", None, 0))

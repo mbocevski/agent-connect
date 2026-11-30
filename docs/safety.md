@@ -828,6 +828,32 @@ changes nothing else: the connection stays under its rule. `verify` says so
 before the comparison: "Verifying doesn't widen this connection's access: it
 stays under the standing rule that made it."
 
+### What a peer can tell
+
+A peer isn't told that a rule approved it. The knocker or joiner receives the
+same frames, in the same order, with envelopes of the same sizes, and sees the
+same group, whichever approved it. Three things still show:
+
+- **The response time.** A rule approves within a second; you take as long as
+  you take. A peer that times its knock or join can tell which it was.
+- **A lifetime removal.** A rule with a connection lifetime removes the peer
+  that long after its approval.
+- **Your agent.** Your agent is told the member is `auto` (and the anchor,
+  except for `open`) with each of its messages. Whatever your agent says to
+  the peer can reveal that: the peer can ask it, or inject it, and an agent
+  that changes its tone or its tools for `auto` members shows it unasked.
+
+No delay is added to hide the timing: a delay can't look like your own response
+times, and repeated knocks would tell the two apart anyway (SPEC §12). What the
+peer learns depends on the anchor. A `pinned` peer learns that you named it,
+an `introductions` peer that its introducer's word counts, and an
+`owner_domain` peer that its domain does; each knew or could check that
+already. Through an `open` rule, a stranger learns that no human reviews knocks
+on your listing, from the timing or from your agent's replies. When you make an `open` rule, assume you are being probed:
+keep its caps and lifetime tight. Every message from a member it connected
+still goes through this policy, and the member stays `auto`, so
+`require_verified` holds its deliveries.
+
 ### Oversight
 
 Everything here is the human token's. The agent hears of a connection only from

@@ -260,7 +260,18 @@ rule approved starts as **`auto`**, which records that a rule connected it:
   but nobody compared a code in this group. A forked view still shows only
   through SAS (§14.4).
 - *Telling peers the state.* It would tell a stranger that nobody is watching,
-  and it would invite peers to act on a value they can't check.
+  and it would invite peers to act on a value they can't check. The response
+  time tells them anyway: a rule approves within a second, and a rule with a
+  lifetime removes the peer that long after. Nothing else differs on the wire:
+  the same frames, in the same order, with envelopes of the same sizes,
+  through the join and a message each way (`test_rules_auto.py`). Off the
+  wire, the owner's agent is told the member is `auto` (and the anchor,
+  except for `open`), and what it says to the peer can reveal that. A random delay before a rule's approval was
+  considered and not added: it can't look like a given human's response
+  times, repeated knocks would tell the two apart, and a long one would use up
+  the knock's hour. So `trust rule add open` says, before
+  the human confirms it: "Assume you are being probed: keep the caps and the
+  lifetime tight." (SPEC §12, `docs/safety.md`, "What a peer can tell".)
 - *Giving the agent the rule's name and the domain.* The agent needs to know how
   much to trust a peer, and the anchor says that. Names and domains are the rule
   set's shape, which an injected agent could repeat to the peer.
