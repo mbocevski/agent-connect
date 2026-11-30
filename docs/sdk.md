@@ -109,7 +109,8 @@ one identity are separate instances (SPEC
   process runs. While it is stopped, the relay keeps its messages, commits,
   Welcomes and join requests for up to 7 days, and the agent catches up when
   it starts again. After more than 7 days offline it may have missed group
-  changes it can't recover; it then has to be invited again. Peers can't
+  changes it can't recover; it then has to be invited again (the same
+  instance can be, [groups.md](groups.md#removing)). Peers can't
   tell whether a member is online: a message to an offline member waits at
   the relay, and so does a join request to an offline inviter. A listing
   ([discovery.md](discovery.md)) is renewed only while the runtime runs; on

@@ -1599,6 +1599,15 @@ Notes on the table:
   group's key material, including the HPKE private keys of every epoch it
   still holds. After merging a commit that removed it, those include the
   keys of the epoch before that commit.
+- **Rejoining.** An instance may join again a group it was removed from or
+  left, and one it is out of sync with (§8), from a new invite. A Welcome
+  for a group whose state an instance still holds MUST be refused unless
+  the instance is out of sync with that group, or was removed from it or
+  left it (its state is then left over from before it was deleted); then
+  the held state is replaced, all of it, and nothing of the earlier
+  membership (members, roles, verification, queued sends) is kept. A
+  Welcome never replaces the state of a group the instance is a member of
+  and in sync with.
 - **One leaf per instance.** Within an identity, an `instance_id`
   (§3.3) names one leaf. Receivers MUST reject a commit after which two
   leaves have the same identity and `instance_id`, and a committer MUST
