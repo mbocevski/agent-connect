@@ -2615,3 +2615,48 @@ async def test_the_human_lists_live_connections_and_the_agent_cant(
     world.clock.advance(600)
     await owner.knocks.step()
     assert (await get("human"))["connections"] == []
+
+
+async def test_revoke_needs_a_live_connection_and_names_only_enabled_rules(
+    world: World, kinds: None
+) -> None:
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    with pytest.raises(Refused) as e:
+        await owner.engine.rules.revoke(gid, "ac:v0:nobody")
+    assert e.value.code == "not_found"
+    put_rule(owner, "partners", "pinned", enabled=False, identities=[bob])
+    put_rule(owner, "door", "open")
+    out = await owner.engine.rules.revoke(gid, bob)
+    assert out["rules_still_matching"] == ["door"]
+    with pytest.raises(Refused) as e:  # already ending
+        await owner.engine.rules.revoke(gid, bob)
+    assert e.value.code == "not_found"
+    (entry,) = owner.engine.automatic()
+    assert entry["state"] == "ending"
+    # The peer's messages are dropped while it ends.
+    assert owner.engine._ending(gid, bob) is not None
+
+
+async def test_the_disable_route_takes_only_end_connections(world: World, kinds: None) -> None:
+    from agentconnect.runtime.api import ApiServer  # noqa: PLC0415
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+    from agentconnect.tokens import HUMAN_TOKEN_FILE  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    put_rule(owner, "partners", "pinned", identities=[])
+    server = ApiServer(owner.engine)
+    token = (owner.engine.config.data_dir / HUMAN_TOKEN_FILE).read_text(encoding="ascii").strip()
+    headers = {"authorization": f"Bearer {token}"}
+    for body in (b'{"end_connections": "yes"}', b'{"other": true}'):
+        with pytest.raises(Refused) as e:
+            await server.handle("POST", "/v0/trust/rules/partners/disable", headers, body)
+        assert e.value.code == "bad_request"
+    for body in (b'{"group_id": 1}', b'{"group_id": "g", "identity": 2}'):
+        with pytest.raises(Refused) as e:
+            await server.handle("POST", "/v0/trust/connections/revoke", headers, body)
+        assert e.value.code == "bad_request"
