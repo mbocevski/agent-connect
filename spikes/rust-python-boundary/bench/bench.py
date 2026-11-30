@@ -41,6 +41,11 @@ class Adapter:
             await asyncio.sleep(0)
         elif self.work == "io":
             await asyncio.sleep(0.002)
+        elif self.work == "cpu":
+            # About 0.2 ms of synchronous Python: holds the GIL on the loop.
+            end = time.perf_counter() + 0.0002
+            while time.perf_counter() < end:
+                pass
         self.n += 1
         if self.n == self.target:
             self.done.set()
@@ -111,7 +116,7 @@ def main() -> None:
     p.add_argument("--impl", choices=["rust", "rust-direct", "py"], required=True)
     p.add_argument("--groups", type=int, default=100)
     p.add_argument("--per-group", type=int, default=50)
-    p.add_argument("--work", choices=["none", "yield", "io"], default="yield")
+    p.add_argument("--work", choices=["none", "yield", "io", "cpu"], default="yield")
     a = p.parse_args()
     print(json.dumps(asyncio.run(run(a.impl, a.groups, a.per_group, a.work))))
 
