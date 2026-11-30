@@ -319,3 +319,42 @@ async def test_abandoning_cancels_a_removal_still_waiting_to_go(
     assert b.me in {m.identity for m in a.daemon.store.members(gid)}
     a.daemon.send_message(gid, {"text": "sends resume"})
     await b.wait(lambda: "sends resume" in b.adapter.texts(gid))
+
+
+async def test_abandoning_during_an_epoch_conflict_wait_sends_no_removal(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The removal met an epoch conflict and waits to be rebuilt; the human
+    abandons meanwhile. The worker sees the row is no longer queued and
+    neither rebuilds nor sends it."""
+    from agentconnect.relay import RelayError  # noqa: PLC0415
+
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    release, waiting = asyncio.Event(), asyncio.Event()
+    real_request = a.daemon._request
+    sent = {"commits": 0}
+
+    async def request(frame: dict[str, Any], msg_id: str, **kw: Any) -> Any:
+        env = frame.get("env") or {}
+        if frame.get("t") == "send" and env.get("kind") == "commit":
+            sent["commits"] += 1
+            if sent["commits"] == 1:
+                raise RelayError("epoch_conflict", "conflict")
+        return await real_request(frame, msg_id, **kw)
+
+    async def await_epoch(_group_id: str, _built_epoch: int) -> None:
+        waiting.set()
+        await release.wait()
+
+    monkeypatch.setattr(a.daemon, "_request", request)
+    monkeypatch.setattr(a.daemon, "_await_epoch", await_epoch)
+    await a.daemon.rules.revoke(gid, b.me)
+    await asyncio.wait_for(waiting.wait(), 10)
+    assert (await a.daemon.rules.revoke(gid, b.me, abandon=True))["status"] == "abandoned"
+    release.set()
+    for _ in range(200):  # the worker resumes after the wait, its row failed meanwhile
+        await asyncio.sleep(0)
+    await a.idle()
+    assert sent["commits"] == 1
+    assert b.me in {m.identity for m in a.daemon.store.members(gid)}
+    assert not [e for e in a.daemon.store.events(limit=1000) if e["type"] == "commit_failed"]

@@ -4607,7 +4607,7 @@ class Engine:
         self.store.update_outbox(row.seq, payload=payload)
         return self.store.group(group.group_id) or group
 
-    async def _run_commit(self, row: OutboxRow, group: GroupRow) -> str:
+    async def _run_commit(self, row: OutboxRow, group: GroupRow) -> str:  # noqa: PLR0911
         """Build, send and confirm the row's commit. A cadence Update runs
         inside its message's row, and its refusals count toward its own row."""
         gid = unb64(group.group_id)
@@ -4657,6 +4657,13 @@ class Engine:
                     # In the row: every lane waits, usually only until the
                     # winning commit (already on its way) is processed.
                     await self._await_epoch(group.group_id, built_epoch)
+                    current = self.store.outbox_row(row.seq)
+                    if current is None or current.state != "queued":
+                        # Failed from outside meanwhile (a removal the human
+                        # abandoned, say): nothing is rebuilt or sent, and
+                        # nobody is told twice.
+                        self._fail_codes[row.seq] = BENIGN
+                        return "failed" if current is None else current.state
                     continue
                 await self._confirm_own(gid, group.group_id, env)
                 payload["confirmed"] = True
