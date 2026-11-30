@@ -1313,3 +1313,63 @@ async def test_a_sent_add_is_left_to_the_relay_when_its_join_is_handed_back(
     owner.engine.store.update_outbox(row.seq, payload=row.payload)
     owner.engine.store.fail_queued_add(approving["request_id"])
     assert commits() == []
+
+
+@pytest.mark.parametrize("change", ["lifetime", "disable", "narrow"])
+async def test_a_sent_add_confirmed_after_its_rule_stopped_approving_is_undone(
+    owner: Owner, rng: random.Random, change: str
+) -> None:
+    """The Add was built and sent; then the lifetime passed, or the rule was
+    disabled or narrowed; then the relay accepted it. The joiner gets no
+    Welcome and is removed again, as a knock's would be."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=60)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    gid = group_of(owner, url)
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    (row,) = [r for r in owner.engine.store.outbox() if r.kind == "commit"]
+    payload = dict(row.payload)
+    owner.engine.client._set_time_for_testing(owner.now)
+    assert owner.engine._build_commit(row, group, payload)  # built and sent
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    if change == "lifetime":
+        owner.clock.advance(120)
+        owner.engine.rules.end_due()
+    elif change == "disable":
+        owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    else:
+        owner.engine.store.put_trust_rule({**rule, "fields": {"identities": []}})
+    # The relay accepts the commit: bob is a member; the follow-ups run.
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.client.identity: ("member", [])}
+    )
+    sent: list[dict[str, Any]] = []
+
+    async def accepted(frame: dict[str, Any], _msg_id: str, **_kw: Any) -> dict[str, Any]:
+        sent.append(frame)
+        return {"t": "accepted"}
+
+    owner.monkeypatch.setattr(owner.engine, "_request", accepted)
+    current = owner.engine.store.outbox_row(row.seq)
+    assert current is not None
+    done = await owner.engine._commit_followups(
+        current, group, payload["intent"], dict(current.payload)
+    )
+    assert done is False
+    assert sent == []  # no Welcome
+    status = owner.engine.store.approval(approving["request_id"])["status"]  # ty: ignore[not-subscriptable]
+    assert status in ("expired", "failed")
+    assert owner.engine.store.uses_taken(invite_id(url)) == 0
+    removes = [
+        r.payload["intent"]
+        for r in owner.engine.store.outbox()
+        if r.kind == "commit" and r.payload["intent"]["type"].startswith("remove")
+    ]
+    assert len(removes) == 1
+    assert removes[0]["identity"] == bob.client.identity
+    assert owner.engine.store.auto_connections(gid)[bob.client.identity]["ended_at"] is not None
+    assert owner.engine.rules.next_end() is None

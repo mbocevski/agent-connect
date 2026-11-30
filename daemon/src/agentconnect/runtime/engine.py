@@ -4762,11 +4762,15 @@ class Engine:
         if intent["type"] == "knock_add":
             await self.knocks.after_add(row.seq, group, intent, payload)
             return True
-        if intent["type"] != "add":
-            return True
-        approval = self.store.approval(intent["request_id"])
+        approval = self.store.approval(intent["request_id"]) if intent["type"] == "add" else None
         if approval is None:
             return True
+        if not payload.get("welcome_sent") and self._join_withdrawn(group.group_id, approval):
+            # Its rule stopped approving (or its lifetime passed) after the
+            # Add was sent: the joiner gets no Welcome and is removed again,
+            # as an approved knock's knocker would be (ADR-007).
+            self._undo_join(row, group, intent, approval)
+            return False
         if "welcome" in payload and not payload.get("welcome_sent"):
             if self.now() >= self._welcome_deadline(approval):
                 # Checked before every try: a Welcome sent this late could
@@ -4833,6 +4837,54 @@ class Engine:
         if invite is None:
             return 0
         return int(invite["expires_at"]) + JOIN_CLOSED_GRACE_SECS - WELCOME_MARGIN_SECS
+
+    def _join_withdrawn(self, group_id: str, approval: dict[str, Any]) -> bool:
+        """Whether a join whose Add the relay just accepted may no longer be
+        admitted: no longer being approved, or a rule's approval whose
+        connection ended, passed its lifetime, or whose rule no longer
+        approves it as it was when it decided."""
+        from agentconnect.runtime.evaluation import still_approves  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
+
+        if approval["status"] != "approving":
+            return True
+        request_id, identity = str(approval["request_id"]), str(approval["identity"])
+        auto = self.store.auto_connections(group_id).get(identity)
+        if auto is None or auto["request_id"] != request_id:
+            return False  # the human's approval
+        ends = self.rules.ends_at(auto)
+        request = Request("join", identity, invite_id=str(approval["invite_id"]))
+        return (
+            auto["ended_at"] is not None
+            or (ends is not None and self.now() >= ends)
+            or not still_approves(
+                self.store,
+                request,
+                str(auto["rule"]),
+                str(auto["rule_hash"]),
+                active=self.rules.active,
+            )
+        )
+
+    def _undo_join(
+        self, row: OutboxRow, group: GroupRow, intent: dict[str, Any], approval: dict[str, Any]
+    ) -> None:
+        """Remove again a joiner the relay added after its approval was
+        withdrawn: the connection ends, a still-running approval fails (which
+        gives back its use), and nothing goes to the joiner."""
+        identity = str(approval["identity"])
+        self._fail_codes[row.seq] = "rule_withdrawn"
+        with self.store.tx():
+            self._fail_intent(intent, "rule_withdrawn")
+            self.store.end_auto_connection(group.group_id, identity, self.now())
+            instance = approval.get("instance_id")
+            removal: dict[str, Any] = (
+                {"type": "remove_instances", "identity": identity, "instances": [str(instance)]}
+                if instance
+                else {"type": "remove", "identity": identity}
+            )
+            self._enqueue("commit", group.group_id, {"intent": removal})
+        LOG.info("join_withdrawn_after_add")
 
     def _welcome_failed(
         self, row: OutboxRow, group: GroupRow, intent: dict[str, Any], approval: dict[str, Any]

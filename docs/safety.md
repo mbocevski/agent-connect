@@ -769,12 +769,15 @@ human, as before.
 
 A rule's decision is bound to the rule as it was when it decided. It is checked
 again before the approval is carried out, before an approved knock's group is
-shown to the agent, and before a join's Add is built: the rule must be enabled,
-unchanged, and its anchor must still hold. A rule disabled, narrowed, or removed
-and made again under its name meanwhile stops it. An approved knock's knocker is
-then removed again (`knock_approval_failed`, code `rule_disabled`), and a knock
-not yet carried out, or a join whose Add wasn't built, waits for the human
-instead, with the invite's use given back.
+shown to the agent, before a join's Add is built, and when the relay confirms a
+join's Add, before its Welcome goes out: the rule must be enabled, unchanged,
+and its anchor must still hold, and the connection's lifetime must not have
+passed. A rule disabled, narrowed, or removed and made again under its name
+meanwhile stops it. An approved knock's knocker, or a joiner whose Add was
+already sent, is then removed again with no Welcome (for a knock,
+`knock_approval_failed`, code `rule_disabled`), and a knock not yet carried
+out, or a join whose Add wasn't built, waits for the human instead, with the
+invite's use given back.
 
 ### Caps and lifetimes
 
