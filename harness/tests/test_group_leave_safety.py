@@ -30,7 +30,7 @@ async def until(predicate: Callable[[], bool]) -> None:
 
     async def loop() -> None:
         while not predicate():  # noqa: ASYNC110 - nothing to wait on
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), WAIT)
 

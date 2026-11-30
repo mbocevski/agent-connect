@@ -1266,7 +1266,7 @@ async def test_the_worker_sets_one_timer_for_a_far_deadline(
     w = World(tmp_path, rng, clock, None)
     try:
         waiting = asyncio.ensure_future(w.mgr._wait(clock.unix_millis() / 1000 + 3600))
-        for _ in range(50):
+        for _ in range(50):  # loop turns, not a poll: then it still waits
             await asyncio.sleep(0)
         assert not waiting.done()
         w.mgr._wake.set()
@@ -1342,7 +1342,7 @@ async def test_the_worker_passes_a_few_times_a_minute_at_most(world: World) -> N
     try:
         for _ in range(180):
             world.clock.advance(1)
-            for _ in range(20):
+            for _ in range(20):  # loop turns, not a poll: the woken worker runs
                 await asyncio.sleep(0)
     finally:
         await cancel_and_wait(worker)

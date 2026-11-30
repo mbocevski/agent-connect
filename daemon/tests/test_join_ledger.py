@@ -1226,7 +1226,7 @@ async def test_a_transaction_body_that_suspends_fails_and_commits_nothing(
 
     async def suspends() -> str:
         owner.engine.store.add_rule_use("partners", owner.now)
-        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # the suspension under test
         return "done"
 
     with pytest.raises(RuntimeError, match="suspended"):

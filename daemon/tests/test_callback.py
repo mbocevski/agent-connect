@@ -41,7 +41,7 @@ def delivery(msg_id: str = "m1") -> Delivery:
 async def until(predicate: Callable[[], bool]) -> None:
     async def loop() -> None:
         while not predicate():  # noqa: ASYNC110 - nothing announces it
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), 5)
 
@@ -95,7 +95,7 @@ async def test_messages_wait_until_open_and_arrive_as_webhook_payloads(
     assert a.name == "sdk"
     assert not a.capabilities().originates
     pending = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery()))
-    for _ in range(10):
+    for _ in range(10):  # loop turns, not a poll: then it still waits
         await asyncio.sleep(0)
     assert not pending.done()
     assert not a.is_open
@@ -142,7 +142,7 @@ async def test_events_are_queued_durably_and_retried_in_order(
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))  # a repeat
     await a.on_event(None, Event("epoch_changed", None, {"n": 2}, "e2"))
-    for _ in range(10):
+    for _ in range(10):  # loop turns, not a poll: then nothing was handed over
         await asyncio.sleep(0)
     assert rec.events == []  # not open yet: they wait in the store
     assert [p["event_id"] for _, p in queued(store)] == ["e1", "e2"]
@@ -159,7 +159,7 @@ async def test_events_are_queued_durably_and_retried_in_order(
     # Paused, a new event waits; reopened, it goes.
     a.pause()
     await a.on_event(GROUP, Event("member_left", "g1", {}, "e3"))
-    for _ in range(10):
+    for _ in range(10):  # loop turns, not a poll: the event workers run
         await asyncio.sleep(0)
     assert len(rec.events) == 2
     a.open()
@@ -241,7 +241,7 @@ async def test_a_handler_past_the_timeout_is_cancelled_and_retried(
         await asyncio.sleep(0)
     assert fake_clock.sleepers == 0  # a deadline, not a retry pause
     fake_clock.advance(29)
-    for _ in range(10):
+    for _ in range(10):  # loop turns, not a poll: then it still waits
         await asyncio.sleep(0)
     assert not pending.done()
     fake_clock.advance(2)
@@ -280,7 +280,7 @@ async def test_a_handler_that_ignores_cancellation_is_left_running_once_per_grou
             for _ in range(10):  # the timer starts in its own task
                 await asyncio.sleep(0)
             fake_clock.advance(step)
-        for _ in range(10):
+        for _ in range(10):  # loop turns, not a poll: what the advance woke runs
             await asyncio.sleep(0)
 
     first = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m1")))

@@ -305,12 +305,12 @@ async def test_starting_on_a_socket_leaves_the_process_umask_alone(
             f.write_text("x")
             seen.append(stat.S_IMODE(f.stat().st_mode))
             i += 1
-            await asyncio.sleep(0)
+            await asyncio.sleep(0)  # one turn per write: interleaves with the start under test
 
     usual = os.umask(0o022)
     try:
         task = asyncio.create_task(host_app())
-        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # one turn: the writes start first
         server = WebhookReceiver(
             agent.dispatch,
             agent._webhook_verifier(),

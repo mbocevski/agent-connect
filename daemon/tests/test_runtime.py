@@ -155,7 +155,7 @@ async def test_a_cancelled_stop_still_releases(
     rt = runtime(tmp_path, rng, fake_clock)
     await rt.start()
     stopping = asyncio.ensure_future(rt.stop())
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the stop starts
     stopping.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stopping

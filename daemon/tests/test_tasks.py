@@ -52,7 +52,7 @@ async def cancel_during_cleanup(stub: Stubborn, outer: asyncio.Task[Any]) -> Non
 async def test_the_tasks_own_cancellation_is_absorbed() -> None:
     stub = Stubborn()
     t = asyncio.ensure_future(stub.run())
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the task starts
     stub.release.set()
     await cancel_and_wait(t)
     assert t.cancelled()
@@ -62,7 +62,7 @@ async def test_the_tasks_own_cancellation_is_absorbed() -> None:
 async def test_the_callers_cancellation_propagates() -> None:
     stub = Stubborn()
     inner = asyncio.ensure_future(stub.run())
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the task starts
     await cancel_during_cleanup(stub, asyncio.ensure_future(cancel_and_wait(inner)))
     assert inner.cancelled()
 
@@ -73,7 +73,7 @@ async def test_ignored_exceptions_are_absorbed_and_others_raised() -> None:
 
     ignored = asyncio.ensure_future(fail(TimeoutError()))
     other = asyncio.ensure_future(fail(KeyError("x")))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the tasks start
     await cancel_and_wait(ignored, ignore=(TimeoutError,))
     with pytest.raises(KeyError):
         await cancel_and_wait(other, ignore=(TimeoutError,))
@@ -91,7 +91,7 @@ async def stuck_closing(
     stub = Stubborn()
     task = asyncio.ensure_future(stub.run())
     install(task)
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the task starts
     await cancel_during_cleanup(stub, asyncio.ensure_future(close()))
 
 

@@ -293,7 +293,7 @@ async def test_cancelling_during_shutdown_still_releases_the_lock(
     assert host is not None
     host._flush = WAIT
     closing = asyncio.ensure_future(sdk.aclose())
-    for _ in range(20):
+    for _ in range(20):  # loop turns, not a poll: then the close still waits
         await asyncio.sleep(0)
     assert not closing.done()
     closing.cancel()
@@ -342,7 +342,7 @@ async def test_a_restart_hands_nothing_to_user_code_twice(cluster: Cluster) -> N
         lambda: len([e for e in b.adapter.events if e.event_id == first.event_id]) == 2, WAIT
     )
     await b.wait(lambda: any(getattr(e, "event_id", None) == first.event_id for e in b.handled))
-    for _ in range(20):
+    for _ in range(20):  # loop turns, not a poll: then no repeat came
         await asyncio.sleep(0)
     seen = [e for e in b.handled if isinstance(e, Event) and e.event_id == first.event_id]
     assert len(seen) == 1

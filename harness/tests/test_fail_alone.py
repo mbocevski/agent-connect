@@ -80,7 +80,7 @@ async def through_retries(node: Node, advance: Advance, done: Callable[[], bool]
         if not node.daemon.link.connected:
             # The reconnect's sleep starts a loop turn after the link went
             # down: let it, then wake it.
-            for _ in range(5):
+            for _ in range(5):  # loop turns, not a poll
                 await asyncio.sleep(0)
             await advance(300)
             await node.connected()

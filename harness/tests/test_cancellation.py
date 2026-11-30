@@ -114,7 +114,7 @@ async def test_ownership_transfer_cancelled_while_waiting_stops_the_send(
     assert row is not None
     outer = asyncio.ensure_future(a.daemon._transfer_ownership(row))
     await started.wait()  # the send and the (fake-clock) timer are both pending
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the transfer starts
     outer.cancel()
     stub.release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -126,7 +126,7 @@ async def test_stop_can_be_cancelled_and_still_releases_everything(cluster: Clus
     n = await cluster.node("n")
     stub = Stubborn()
     n.daemon._tasks.append(asyncio.ensure_future(stub.run()))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the task starts
     await cancel_during_cleanup(stub, asyncio.ensure_future(n.daemon.stop()))
     assert not n.daemon.running
     # The data-directory lock and the databases were released: the same

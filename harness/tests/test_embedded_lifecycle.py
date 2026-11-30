@@ -41,7 +41,7 @@ async def until(predicate: Callable[[], bool]) -> None:
 
     async def loop() -> None:
         while not predicate():  # noqa: ASYNC110 - nothing to wait on
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), WAIT)
 
@@ -134,7 +134,7 @@ async def test_a_handler_finishing_during_the_stop_flush_runs_once(cluster: Clus
     msg_id = a.daemon.send_message(gid, {"text": "side effect"})
     await asyncio.wait_for(entered.wait(), WAIT)
     closing = asyncio.ensure_future(sdk.aclose())
-    for _ in range(20):
+    for _ in range(20):  # loop turns, not a poll: then the close still waits
         await asyncio.sleep(0)
     assert not closing.done()  # waiting for the handler
     gate.set()
@@ -144,7 +144,7 @@ async def test_a_handler_finishing_during_the_stop_flush_runs_once(cluster: Clus
     b._serving = None
     await b.start()
     await b.wait(lambda: b.daemon.status()["inbox_pending"] == 0)
-    for _ in range(20):
+    for _ in range(20):  # loop turns, not a poll: then no second call came
         await asyncio.sleep(0)
     assert calls == [msg_id]
 
@@ -256,7 +256,7 @@ async def test_cancelling_aclose_while_a_handler_runs_still_stops_everything(
     await asyncio.wait_for(entered.wait(), WAIT)
     first = asyncio.ensure_future(sdk.aclose())
     second = asyncio.ensure_future(sdk.aclose())
-    for _ in range(20):
+    for _ in range(20):  # loop turns, not a poll: then it still waits
         await asyncio.sleep(0)
     assert not first.done()
     first.cancel()
@@ -325,10 +325,10 @@ async def test_a_handler_ignoring_cancellation_is_abandoned_after_the_timeout(
     a.daemon.send_message(g1, {"text": "stubborn"})
     a.daemon.send_message(g1, {"text": "next"})
     await until(lambda: "stubborn" in seen)
-    for _ in range(10):
+    for _ in range(10):  # loop turns, not a poll: the handler runs on
         await asyncio.sleep(0)
     await cluster.advance(11)  # the timeout: cancelled, but it goes on
-    for _ in range(10):
+    for _ in range(10):  # loop turns, not a poll: what the advance woke runs
         await asyncio.sleep(0)
     await cluster.advance(10)  # the grace ends: abandoned, the claim released
     await b.wait(lambda: b.clock.sleepers > 0)
@@ -336,7 +336,7 @@ async def test_a_handler_ignoring_cancellation_is_abandoned_after_the_timeout(
     await until(lambda: seen == ["stubborn", "stubborn", "next"])
     assert "handler_ignored_cancel" in capfd.readouterr().err
     release.set()
-    for _ in range(10):
+    for _ in range(10):  # loop turns, not a poll: the handler finishes
         await asyncio.sleep(0)
 
 
