@@ -527,8 +527,8 @@ It does not protect against the following:
   only because invites are use-limited.
 - **What a standing rule lets in.** A standing rule is a human's decision
   that the daemon may approve matching knocks and joins without asking each
-  time, within the rule's caps and lifetime. Those members are `auto`, never
-  verified: the short code is still what keeps anyone from sitting in the
+  time, within the rule's caps and lifetime. Those members are `auto`, which
+  isn't verification: the short code is still what keeps anyone from sitting in the
   middle. Rules need the separate-OS-user mode, only the human token can
   change one, and no kind of rule exists yet
   ([docs/safety.md](docs/safety.md#standing-rules)).

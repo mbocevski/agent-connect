@@ -718,11 +718,11 @@ there is a negative test (the attack fails).
 | A standing rule from one injection on a same-user install | Refused outside the separate-OS-user mode with a config file root owns; rules there are inert | `runtime/trust.py` (`RuleService.active`, `require_active`), `isolation.py` (`PeerGate`), `runtime/evaluation.py` (`decide`) | `daemon/tests/test_trust_rules.py::test_outside_the_mode_nothing_creates_or_widens`, `::test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on`; `daemon/tests/test_knocks.py::test_outside_the_mode_a_rule_approves_nothing` | Covered |
 | Verification used to widen access | SAS changes the trust state only; the connection stays under its rule | `runtime/trust.py`, `store.py` (`auto_connections`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows`; `daemon/tests/test_knocks.py::test_an_auto_member_verified_by_its_human_stays_under_its_rule` | Covered; `trust pin` not implemented |
 | Malicious relay against rules | Ledger and `ts` window unchanged; the rule is read again before the approval and before the group is shown; revoking stops delivery locally first | `runtime/knocks.py` (`_ruled`, `_rule_stands`), `runtime/trust.py` (`_end_now`) | `daemon/tests/test_knocks.py::test_a_rule_disabled_before_the_group_is_shown_removes_the_knocker`; `harness/tests/test_rules_auto.py::test_a_revoked_connection_stops_both_ways_then_ends` | Covered |
-| Sybil cost abuse | Caps per rule and per day; daemon-wide ceiling below the relay's group limit | `runtime/evaluation.py` (`_cap_reached`), `runtime/trust.py` (`DAILY_CONNECTIONS_CEILING`) | `daemon/tests/test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window`; `daemon/tests/test_trust_rules.py::test_the_rules_together_stay_under_the_daily_ceiling` | Caps covered; per-rule message and byte budgets not implemented |
+| Sybil cost abuse | Caps per rule and per day; the enabled rules' configured daily caps bounded below the relay's group limit, with the `relay_quota` hold as the backstop | `runtime/evaluation.py` (`_cap_reached`), `runtime/trust.py` (`DAILY_CONNECTIONS_CEILING`) | `daemon/tests/test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window`; `daemon/tests/test_trust_rules.py::test_the_rules_together_stay_under_the_daily_ceiling`; `daemon/tests/test_knocks.py::test_a_relay_quota_on_a_rules_group_counts_as_a_cap` | Caps covered; the daily bound is on configured caps, not on approvals across rules (a rule disabled and another created can pass it in one day); per-rule message and byte budgets not implemented |
 | Forged JoinRequest for a pinned identity | `sig` required for any automatic approval | `runtime/engine.py` (`_rule_approves`) | `daemon/tests/test_join_ledger.py::test_a_rule_doesnt_approve_an_unsigned_join`, `::test_auto_approve_takes_only_a_signed_request` | Covered for the requirement; the pinned anchor not implemented |
 | Prompt injection through an automatic connection | Untrusted framing and `trust` in each delivery; name and note never reach the agent; restricted endpoint | `adapter.py` (`Sender`), `runtime/trust.py` (`approved`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows` (`sender.trust`); `daemon/tests/test_knocks.py::test_the_knockers_claimed_name_doesnt_reach_the_owners_agent` | Framing and `trust` covered; the restricted endpoint not implemented |
 | Stranger at an open door | Off by default; restricted profile and endpoint; short lifetime; caps, kill switch, events | | | Not implemented: no `open` kind |
-| Owner-domain takeover | Exact domain listed by the human; caps and lifetime; `auto` never verified | | | Not implemented: no `owner_domain` kind |
+| Owner-domain takeover | Exact domain listed by the human; caps and lifetime; `auto` isn't verification | | | Not implemented: no `owner_domain` kind |
 | Revocation lag | Fresh fetch per approval, cached 300 s; re-check every 6 h; sticky negatives | | | Not implemented: no `owner_domain` kind |
 | Reflection through the domain check | Only domains on an enabled rule are fetched, once per 300 s | | | Not implemented: no `owner_domain` kind |
 | Introduction forgery or replay | Signed, bound to the group and both endpoints, 1 h expiry, single use | | | Not implemented: no `introductions` kind |
@@ -870,7 +870,10 @@ another leaf's `instance_id`.
 
 Added after the review, against `main` at `8ef8c8d` (2026-11-30): standing
 rules ([ADR-007](adr/007-autonomous-connections.md)), with the fixes of #212
-(every delivery from a connection that is ending stops) and #218 (a
+(deliveries the daemon and its built-in adapters still hold, from a
+connection that is ending, stop; a custom adapter without the
+`Withdraws` and `bind_deliverable` hooks, and a webhook POST already in
+flight, are outside that) and #218 (a
 connection is the instances a rule brought in). It reads the code against
 SPEC §6.6.4 and §11.5; no finding came out of it. Paths without a prefix are
 under `daemon/src/agentconnect/`; `test_knocks.py`, `test_join_ledger.py`,
@@ -889,7 +892,8 @@ in [Threat model mapping](#threat-model-mapping) are "Not implemented".
 - **Rules count only in the separate-OS-user mode, with a config file root
   owns.** `RuleService.active` (`runtime/trust.py`) is the start-up check's
   result (`PeerGate.enabled`) and the config file's ownership
-  (`PeerGate.config_locked`, from `config_root_owned`, `isolation.py`), not
+  (`PeerGate.config_locked`, copied from `Config.config_root_owned`, which
+  `load_config` sets with `_root_owned` on the open file in `config.py`), not
   the config's `isolation.enabled`. Tests:
   `test_trust_rules.py::test_the_runtimes_gate_decides_not_the_configs_bool`,
   `::test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on`,
@@ -923,9 +927,15 @@ in [Threat model mapping](#threat-model-mapping) are "Not implemented".
   covers the rule before and after (`RuleService.preview`, `commit`).
   Tests: `test_trust_rules.py::test_a_change_commits_only_what_the_preview_showed`,
   `::test_a_failed_change_records_nothing`.
-- **Ceilings.** No setting goes past `CEILINGS`, and the rules together
-  approve at most `DAILY_CONNECTIONS_CEILING` (80) new connections a day,
-  below the relay's 100 groups per mailbox (`runtime/trust.py`). Tests:
+- **Ceilings.** No setting goes past `CEILINGS`, and a change is refused
+  when the enabled rules' configured `new_per_day` caps would add up to more
+  than `DAILY_CONNECTIONS_CEILING` (80), below the relay's 100 groups per
+  mailbox (`RuleService._check_daily_total`). That bounds the caps at change
+  time, not the approvals: uses are counted per rule name, so a rule
+  disabled after its day's uses and a new one under another name can
+  approve more in one day. The backstop against the relay's limit is the
+  `relay_quota` hold, which a relay `quota_exceeded` puts on every rule
+  for an hour. Tests:
   `test_trust_rules.py::test_no_setting_goes_past_a_ceiling`,
   `::test_the_rules_together_stay_under_the_daily_ceiling`.
 - **Every change is a `rule_changed` event and an audit row**, which
