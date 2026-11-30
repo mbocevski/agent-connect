@@ -848,8 +848,12 @@ Everything here is the human token's. The agent hears of a connection only from
   the group until it is out), then the instances the connection brought in are
   removed. If that removal fails for good, you hear
   `auto_connection_end_failed`, sends stay refused, and revoking it again
-  queues the removal again. It disables nothing, and says so when a rule still
-  matches.
+  queues the removal again. When the daemon doesn't know which instances the
+  connection brought in (the event's `code` is `no_instance`), revoking again
+  can't help: `agentconnect trust revoke <group> <member> --all-instances`
+  removes the member as a whole, including instances of it you approved
+  yourself, and asks before it does. It disables nothing, and says so when a
+  rule still matches.
 - **`agentconnect trust rule disable <name> --end-connections`** is the kill
   switch: the rule and every connection it made stop in one step, and the
   removals are retried until the relay takes them. Later requests wait for

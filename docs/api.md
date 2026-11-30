@@ -1482,7 +1482,7 @@ Response:
 
 ### `POST /v0/trust/connections/revoke`
 
-End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `404 not_found` if there is no live connection with that member.
+End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `all_instances: true` removes the identity as a whole, instances the human approved included: the way out when no instance of it is known (`no_instance`). `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `404 not_found` if there is no live connection with that member.
 
 Needs the **human token**.
 
@@ -1491,7 +1491,8 @@ Request body:
 ```text
 {
   "group_id": str,
-  "identity"?: str
+  "identity"?: str,
+  "all_instances"?: bool
 }
 ```
 

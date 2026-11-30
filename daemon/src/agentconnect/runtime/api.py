@@ -1002,10 +1002,12 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "transaction, then the instances it brought in are removed. Sends to the group are "
         "refused (`not_sent`) until that lands; if it fails for good, the human gets "
         "`auto_connection_end_failed`, and revoking it again queues the removal again. "
+        "`all_instances: true` removes the identity as a whole, instances the human "
+        "approved included: the way out when no instance of it is known (`no_instance`). "
         "`identity` may be left out when the group has one such connection. It disables "
         "nothing: `rules_still_matching` names the enabled rules that would connect it again. "
         "`404 not_found` if there is no live connection with that member.",
-        request={"group_id": "str", "identity?": "str"},
+        request={"group_id": "str", "identity?": "str", "all_instances?": "bool"},
         response={
             "group_id": "str",
             "identity": "str",
@@ -1827,9 +1829,15 @@ class ApiServer:
 
     async def _trust_revoke(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
         group_id, identity = b.get("group_id"), b.get("identity")
-        if not isinstance(group_id, str) or not (identity is None or isinstance(identity, str)):
-            raise ApiError(400, "bad_request", "group_id, and optionally identity, as strings")
-        return await self.daemon.rules.revoke(group_id, identity)
+        whole = b.get("all_instances", False)
+        if (
+            not isinstance(group_id, str)
+            or not (identity is None or isinstance(identity, str))
+            or not isinstance(whole, bool)
+        ):
+            msg = "group_id, and optionally identity (strings) and all_instances (a boolean)"
+            raise ApiError(400, "bad_request", msg)
+        return await self.daemon.rules.revoke(group_id, identity, all_instances=whole)
 
     async def _rule_remove(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self.daemon.rules.remove(p["name"])

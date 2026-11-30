@@ -1744,3 +1744,16 @@ def test_a_rule_change_shows_who_it_covers_before_and_after(fake: Fake) -> None:
     ).stdout
     assert 'fields before  {"identities": ["ac:v0:a", "ac:v0:b"]}' in out
     assert 'fields after   {"identities": ["ac:v0:a"]}' in out
+
+
+def test_trust_revoke_all_instances_warns_what_else_it_removes(fake: Fake) -> None:
+    answer = {"group_id": GID, "identity": BOB, "status": "ending", "rules_still_matching": []}
+    fake.routes["POST /v0/trust/connections/revoke"] = answer
+    result = fake.run("trust", "revoke", GID, BOB, "--all-instances", input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "also removes instances of it you approved yourself" in result.output
+    assert fake.posts("/v0/trust/connections/revoke")[-1] == (
+        True,
+        {"group_id": GID, "identity": BOB, "all_instances": True},
+    )
+    assert fake.run("trust", "revoke", GID, BOB, "--all-instances", input="n\n").exit_code == 3

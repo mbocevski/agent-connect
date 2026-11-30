@@ -2266,22 +2266,38 @@ def trust_rule_change(  # noqa: PLR0913, PLR0917 - one option per setting
     help="End one connection a rule made: delivery stops at once, then the peer is removed. "
     f"It disables nothing: a rule that still matches may connect it again. {HUMAN_ONLY_HELP}",
 )
-def trust_revoke(
+def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
     group: str,
     member: Annotated[
         str | None, typer.Argument(help="The member, if the group has more than one.")
     ] = None,
+    all_instances: Annotated[
+        bool,
+        typer.Option(
+            "--all-instances",
+            help="Remove the member as a whole, instances you approved yourself included: "
+            "for a connection whose own instances aren't known.",
+        ),
+    ] = False,
     yes: YesOpt = False,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
         _require_yes(as_json, yes, "revoke a connection")
+        if all_instances:
+            _say(
+                "This removes the member as a whole: it also removes instances of it you "
+                "approved yourself.",
+                as_json=as_json,
+            )
         if not _confirm("End this connection?", yes=yes, as_json=as_json):
             raise CliError("declined", "nothing changed", EXIT_REFUSED)
         body: dict[str, Any] = {"group_id": group}
         if member is not None:
             body["identity"] = member
+        if all_instances:
+            body["all_instances"] = True
         out = connect(config, human=True).request("POST", "/v0/trust/connections/revoke", body)
         if as_json:
             emit_json(out)

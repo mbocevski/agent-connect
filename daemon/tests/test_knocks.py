@@ -2691,3 +2691,24 @@ async def test_a_revoked_knock_connection_removes_only_its_own_instances(
     await owner.knocks.step()
     commits = [r.payload["intent"] for r in owner.engine.store.outbox() if r.kind == "commit"]
     assert len([i for i in commits if i["type"].startswith("remove")]) == 1
+
+
+async def test_a_connection_with_no_known_instance_can_still_be_ended_as_a_whole(
+    world: World, kinds: None
+) -> None:
+    """Revoking finds no instance to remove: the human hears so, and
+    --all-instances is the way out, removing the identity as a whole."""
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)  # bob's instances aren't recorded
+    await owner.engine.rules.revoke(gid, bob)
+    (failed,) = owner.events("auto_connection_end_failed")
+    assert (failed["identity"], failed["code"]) == (bob, "no_instance")
+    out = await owner.engine.rules.revoke(gid, bob, all_instances=True)
+    assert out["status"] == "ending"
+    for _ in range(2):  # asked twice: one removal
+        await owner.engine.rules.revoke(gid, bob, all_instances=True)
+    commits = [r.payload["intent"] for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert [i for i in commits if i["type"].startswith("remove")] == [
+        {"type": "remove", "identity": bob}
+    ]

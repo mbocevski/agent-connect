@@ -963,6 +963,7 @@ Uses the **human token**: a person makes this decision.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
+| `--all-instances` | flag | off | Remove the member as a whole, instances you approved yourself included: for a connection whose own instances aren't known. |
 | `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |

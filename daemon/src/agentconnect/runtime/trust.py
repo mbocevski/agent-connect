@@ -352,7 +352,9 @@ class RuleService:
         member = next((m for m in engine.store.members(group_id) if m.identity == identity), None)
         return () if member is None else tuple(str(i["instance_id"]) for i in member.instances)
 
-    def _end_now(self, connection: Mapping[str, Any], reason: str) -> None:
+    def _end_now(
+        self, connection: Mapping[str, Any], reason: str, *, all_instances: bool = False
+    ) -> None:
         """Stop a connection's delivery both ways, in the current
         transaction, and queue the removal of the instances it brought in
         (ADR-007 Decision 8). Sends to the group stay refused until that
@@ -363,12 +365,20 @@ class RuleService:
         if connection["ending"] is None:
             engine.store.set_auto_ending(group_id, identity, reason)
         instances = list(self._instances(connection))
-        if not instances:
-            # Nothing known to remove: the human hears it, and sends stay
-            # refused until they act.
+        removal: dict[str, Any] = {
+            "type": "remove_instances",
+            "identity": identity,
+            "instances": instances,
+        }
+        if all_instances:
+            # The human's choice, after a warning: the identity as a whole,
+            # instances they approved themselves included.
+            removal = {"type": "remove", "identity": identity}
+        if not instances and not all_instances:
+            # Nothing known to remove: the human hears it (and can revoke
+            # with all_instances), and sends stay refused until they act.
             self.removal_failed(group_id, identity, "no_instance")
         else:
-            removal = {"type": "remove_instances", "identity": identity, "instances": instances}
             queued = any(
                 r.kind == "commit" and r.group_id == group_id and r.payload["intent"] == removal
                 for r in engine.store.outbox()
@@ -416,7 +426,9 @@ class RuleService:
                 out.append({"rule": rule["name"]})
         return out
 
-    async def revoke(self, group_id: str, identity: str | None = None) -> dict[str, Any]:
+    async def revoke(
+        self, group_id: str, identity: str | None = None, *, all_instances: bool = False
+    ) -> dict[str, Any]:
         """**Human-only.** End one connection a rule made: delivery stops in
         this transaction, then the peer is removed. Disables nothing: a rule
         that still matches may connect it again, and the answer says which."""
@@ -433,7 +445,7 @@ class RuleService:
         if connection is None or chosen is None:
             raise ApiError(404, "not_found", "no live connection a rule made with that member")
         with engine.store.tx():
-            self._end_now(connection, "revoked")
+            self._end_now(connection, "revoked", all_instances=all_instances)
         return {
             "group_id": group_id,
             "identity": chosen,
