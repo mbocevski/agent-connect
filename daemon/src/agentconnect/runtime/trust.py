@@ -262,7 +262,7 @@ class RuleService:
         lifetime = None if row is None else row["caps"]["lifetime_secs"]
         return None if lifetime is None else now + int(lifetime)
 
-    def _ends_at(self, connection: Mapping[str, Any]) -> int | None:
+    def ends_at(self, connection: Mapping[str, Any]) -> int | None:
         """When a connection ends: its own lifetime from its approval, or the
         rule's lifetime now if that is shorter. A lowered lifetime shortens
         live connections; a raised one, or a rule removed, doesn't lengthen
@@ -279,7 +279,7 @@ class RuleService:
         ends = [
             e
             for c in self._engine.store.open_auto_connections()
-            if (e := self._ends_at(c)) is not None
+            if (e := self.ends_at(c)) is not None
         ]
         return min(ends) if ends else None
 
@@ -289,17 +289,33 @@ class RuleService:
         engine = self._engine
         now = engine.now()
         for c in engine.store.open_auto_connections():
-            ends = self._ends_at(c)
+            ends = self.ends_at(c)
             if ends is None or now < ends:
                 continue
             group_id, identity = str(c["group_id"]), str(c["identity"])
             member = any(m.identity == identity for m in engine.store.members(group_id))
-            with engine.store.tx():
-                engine.store.end_auto_connection(group_id, identity, now)
-                if member:
+            if member:
+                with engine.store.tx():
+                    engine.store.end_auto_connection(group_id, identity, now)
                     engine._enqueue(
                         "commit", group_id, {"intent": {"type": "remove", "identity": identity}}
                     )
+            elif c["via"] == "knock":
+                # Not added yet: the approval is withdrawn, its group goes.
+                engine.knocks.add_failed(str(c["request_id"]), "lifetime")
+            else:
+                self.withdraw_join(group_id, identity, str(c["request_id"]))
+
+    def withdraw_join(self, group_id: str, identity: str, request_id: str) -> None:
+        """A join a rule approved whose lifetime passed before its Add: the
+        approval expires, which gives the invite's use back, and the
+        connection ends. The queued Add then builds nothing."""
+        engine = self._engine
+        with engine.store.tx():
+            approval = engine.store.approval(request_id)
+            if approval is not None and approval["status"] in ("pending", "approving"):
+                engine.store.set_approval_status(request_id, "expired")
+            engine.store.end_auto_connection(group_id, identity, engine.now())
 
     async def relay_quota_reached(self, rule: str) -> None:
         """The relay refused a group a rule's approval needed with
@@ -329,9 +345,11 @@ class RuleService:
             seen: dict[str, Any] = {"told": None, "dropped": 0} if raw is None else json.loads(raw)
             seen["dropped"] = int(seen["dropped"]) + 1
             told = seen["told"]
-            # A stored time after now counts as now: a clock put back
-            # doesn't make the human hear it again early.
-            if told is None or now >= min(int(told), now) + CAP_WINDOWS[cap]:
+            if told is not None and int(told) > now:
+                # Stored while the clock was ahead: it counts as now, so the
+                # clock put right neither repeats nor holds back the notice.
+                told = seen["told"] = now
+            if told is None or now >= int(told) + CAP_WINDOWS[cap]:
                 await engine.emit(
                     None, "rule_cap_reached", rule=rule, cap=cap, dropped=seen["dropped"]
                 )
@@ -480,6 +498,7 @@ class RuleService:
             now = engine.now()
             if after is None:
                 engine.store.delete_trust_rule(name)
+                engine.store.delete_rule_uses(name)
             else:
                 created = now if before is None else before["created_at"]
                 engine.store.put_trust_rule({**after, "created_at": created, "changed_at": now})
@@ -507,3 +526,6 @@ class RuleService:
             return action
 
         await engine._apply("rule_change", body)
+        # A lowered lifetime may end a connection sooner than the timer
+        # expects: it looks again.
+        engine.knocks.wake()

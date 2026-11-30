@@ -2385,3 +2385,72 @@ async def test_two_knocks_at_once_under_a_cap_of_one_get_one_approval(
         ("a-full", "new_per_hour"),
         ("b-one", "new_per_hour"),
     }
+
+
+# -- review regressions (#207) -------------------------------------------------------
+
+
+async def test_a_lifetime_that_passes_before_the_reveal_withdraws_the_knock(
+    world: World, kinds: None
+) -> None:
+    """The timer gets there first: the approval fails, nobody is added."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 60}, identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    world.clock.advance(120)
+    owner.engine.rules.end_due()
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "failed"
+    (failed,) = owner.events("knock_approval_failed")
+    assert failed["code"] == "lifetime"
+    assert owner.engine.store.group(str(row["group_id"])) is None
+
+
+async def test_a_lifetime_passed_by_the_reveal_removes_the_knocker(
+    world: World, kinds: None
+) -> None:
+    """The Add gets there first: the reveal refuses an expired connection."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 60}, identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    world.clock.advance(60)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    assert owner.engine.store.knock_request(row["request_id"])["status"] == "failed"  # ty: ignore[not-subscriptable]
+    assert removals(owner, gid) == [bob.identity]
+    assert (await owner.rt.agent.list_groups())["groups"] == []
+    assert owner.engine.rules.next_end() is None
+
+
+async def test_a_pinned_peer_with_a_live_connection_isnt_dropped_at_a_full_open_door(
+    world: World, kinds: None
+) -> None:
+    """A trusted rule passed over for its live connection still counts as a
+    trusted match: the knock waits for the human, it isn't dropped."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    first = await rule_knock(world, owner, bob)
+    await after_add(owner, first, None, added=True, approved=str(first["group_id"]))
+    put_rule(owner, "door", "open", caps={"new_per_hour": 1})
+    owner.engine.store.add_rule_use("door", owner.engine.now())
+    second = await rule_knock(world, owner, bob)
+    assert (second["status"], second["rule"]) == ("pending", None)
+
+
+async def test_rule_uses_no_window_counts_are_purged(world: World, kinds: None) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    put_rule(owner, "partners", "pinned", identities=[])
+    owner.engine.store.add_rule_use("partners", owner.engine.now())
+    world.clock.advance(86_400)
+    await owner.knocks.step()
+    assert owner.engine.store.rule_uses_since("partners", 0) == 1  # still in the day
+    world.clock.advance(1)
+    await owner.knocks.step()
+    assert owner.engine.store.rule_uses_since("partners", 0) == 0

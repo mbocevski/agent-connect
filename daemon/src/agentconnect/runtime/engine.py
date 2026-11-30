@@ -47,7 +47,7 @@ import random
 import re
 import secrets
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Generator, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -274,6 +274,19 @@ INVITE_WARNING = (
     "This invite was already used or revoked. If you didn't expect this, "
     "the link may have been intercepted. Tell the sender."
 )
+
+
+def _run_to_end(path: str, coro: Coroutine[Any, Any, str]) -> str:
+    """Run a transaction's body to its end in one step. It must not suspend
+    (:meth:`Engine._apply`): if it does, it is closed and this raises, so
+    the transaction rolls back and nothing interleaves with it."""
+    try:
+        coro.send(None)
+    except StopIteration as done:
+        return str(done.value)
+    coro.close()
+    msg = f"{path}: a transaction's body suspended"
+    raise RuntimeError(msg)
 
 
 class DaemonError(Exception):
@@ -1412,19 +1425,20 @@ class Engine:
         else:
             action()
 
-    async def _apply(self, path: str, body: Callable[[], Awaitable[str]]) -> str:
+    async def _apply(self, path: str, body: Callable[[], Coroutine[Any, Any, str]]) -> str:
         """Record the effects of one journal entry in one daemon transaction.
 
         ``body`` must not suspend (it only touches the store and the core and
         emits events, which are batched), so no other task's writes can
-        interleave with the transaction. Deferred actions run and the
+        interleave with the transaction: one that does raises, and the
+        transaction rolls back. Deferred actions run and the
         adapter hears about the events after it commits."""
         batch: list[Event] = []
         after: list[Callable[[], None]] = []
         self._batch, self._after = batch, after
         try:
             with self.store.tx():
-                result = await body()
+                result = _run_to_end(path, body())
                 self.failpoints.hit(f"{path}.in_tx")
         finally:
             self._batch = self._after = None
@@ -3236,7 +3250,7 @@ class Engine:
 
         try:
             await self._apply("join_request", body)
-            await self.rules.tell_capped(capped)
+            await self._join_recorded(capped, str(invite["group_id"]), verified.identity)
         except BaseException:
             # The in-memory ledger has no remove: rebuild it from the store.
             self._join_ledger = self._load_join_ledger()
@@ -3284,6 +3298,16 @@ class Engine:
         """Join requests of this invite that claim ``identity`` and wait."""
         since = self.now() - APPROVAL_TIMEOUT_SECS
         return self.store.pending_approvals_of(invite_id, identity, since)
+
+    async def _join_recorded(
+        self, capped: list[tuple[str, str]], group_id: str, identity: str
+    ) -> None:
+        """After a join request's transaction committed: the human hears of
+        rules at a cap, and the timer that ends a rule's connections looks
+        again if one approved this request."""
+        await self.rules.tell_capped(capped)
+        if identity in self.store.auto_connections(group_id):
+            self.knocks.wake()
 
     def _rule_approves(
         self,
@@ -4506,7 +4530,13 @@ class Engine:
             approval = self.store.approval(intent["request_id"])
             invite = None if approval is None else self.store.invite(approval["invite_id"])
             obj = None if invite is None else self._invite_object(invite)
-            if approval is None or obj is None:
+            # One that expired or failed meanwhile (a connection whose
+            # lifetime passed first, say) builds nothing.
+            if (
+                approval is None
+                or obj is None
+                or approval["status"] not in ("pending", "approving")
+            ):
                 msg = "approval or invite no longer available"
                 raise DaemonError("gone", msg)
             self._check_approval_sender(approval)
@@ -5176,6 +5206,10 @@ class Engine:
         auto = self.store.auto_connections(group_id).get(identity)
         if auto is None or auto["request_id"] != request_id or auto["ended_at"] is not None:
             return
+        if auto["expires_at"] is not None and self.now() >= int(auto["expires_at"]):
+            # Its lifetime passed before the Add: the connection is over.
+            self.rules.withdraw_join(group_id, identity, request_id)
+            raise DaemonError("lifetime", "the connection's lifetime passed before its Add")
         request = Request("join", identity, invite_id=str(approval["invite_id"]))
         if still_approves(
             self.store,

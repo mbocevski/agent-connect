@@ -1151,3 +1151,77 @@ async def test_two_joins_at_once_under_a_cap_of_one_get_one_approval(
         if e["type"] == "rule_cap_reached"
     }
     assert told == {("a-full", "new_per_hour"), ("b-one", cap)}
+
+
+@pytest.mark.parametrize("timer_first", [True, False])
+async def test_a_join_whose_lifetime_passes_before_its_add_adds_nobody(
+    owner: Owner, rng: random.Random, timer_first: bool
+) -> None:
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=60)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    owner.clock.advance(120)
+    if timer_first:
+        owner.engine.rules.end_due()
+    with pytest.raises(DaemonError):
+        _build_add(owner, url, approving["request_id"])
+    owner.engine._fail_intent({"type": "add", "request_id": approving["request_id"]})
+    stored = owner.engine.store.approval(approving["request_id"])
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert owner.engine.store.uses_taken(invite_id(url)) == 0
+    assert owner.engine.rules.next_end() is None
+
+
+async def test_a_join_with_a_lifetime_and_a_rule_change_wake_the_timer(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=60)
+    timer = owner.engine.knocks._wake
+    timer.clear()
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert timer.is_set()
+    timer.clear()
+    await owner.engine.rules.disable("partners")
+    assert timer.is_set()
+
+
+async def test_a_rules_uses_go_with_it(owner: Owner, rng: random.Random) -> None:
+    pin(owner, "ac:v0:nobody")
+    owner.engine.store.add_rule_use("partners", owner.now)
+    await owner.engine.rules.remove("partners")
+    assert owner.engine.store.rule_uses_since("partners", 0) == 0
+
+
+async def test_a_notice_time_ahead_of_the_clock_doesnt_hold_notices(
+    owner: Owner, rng: random.Random
+) -> None:
+    pin(owner, "ac:v0:nobody")
+    ahead = {"told": owner.now + 30 * 86_400, "dropped": 0}
+    owner.engine.store.kv_set("rules/cap_told/partners/new_per_hour", json.dumps(ahead))
+    for _ in range(3):
+        owner.clock.advance(3600)
+        await owner.engine.rules.tell_capped([("partners", "new_per_hour")])
+    told = [e for e in owner.engine.store.events(limit=100) if e["type"] == "rule_cap_reached"]
+    assert len(told) == 2  # the first pass puts the time right, then one an hour
+
+
+async def test_a_transaction_body_that_suspends_fails_and_commits_nothing(
+    owner: Owner, rng: random.Random
+) -> None:
+    """``Engine._apply``'s body must not suspend: nothing may interleave with
+    its transaction (a rule's decision and its use, say). One that does fails
+    loudly, and its writes roll back."""
+
+    async def suspends() -> str:
+        owner.engine.store.add_rule_use("partners", owner.now)
+        await asyncio.sleep(0)
+        return "done"
+
+    with pytest.raises(RuntimeError, match="suspended"):
+        await owner.engine._apply("test", suspends)
+    assert owner.engine.store.rule_uses_since("partners", 0) == 0

@@ -2360,6 +2360,10 @@ class Store:
         row = self._one("SELECT COUNT(*) FROM rule_uses WHERE rule = ? AND at > ?", rule, since)
         return 0 if row is None else int(row[0])
 
+    def delete_rule_uses(self, rule: str) -> None:
+        """A removed rule's uses go with it."""
+        self._db.execute("DELETE FROM rule_uses WHERE rule = ?", (rule,))
+
     def purge_rule_uses(self, before: int) -> None:
         """Forget uses no window can count any more."""
         self._db.execute("DELETE FROM rule_uses WHERE at < ?", (before,))

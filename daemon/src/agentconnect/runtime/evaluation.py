@@ -98,7 +98,9 @@ def decide(store: Store, request: Request, *, active: bool, now: int) -> Decisio
     if not active:
         return Decision()
     capped: list[tuple[str, str]] = []
-    trusted_capped = False
+    # A rule other than `open` matched, whether or not it could approve: the
+    # request then waits for the human, never dropped (Decision 7).
+    trusted = False
     for rule in sorted(store.trust_rules(), key=_order):
         if not rule["enabled"]:
             continue
@@ -110,18 +112,18 @@ def decide(store: Store, request: Request, *, active: bool, now: int) -> Decisio
             return Decision(capped=capped)
         if found is not Anchor.HOLDS:
             continue
+        trusted = trusted or rule["kind"] != "open"
         if store.live_auto_connection(str(rule["name"]), request.identity):
             continue
         cap = _cap_reached(store, rule, now)
         if cap is not None:
             capped.append((str(rule["name"]), cap))
-            trusted_capped = trusted_capped or rule["kind"] != "open"
             continue
         approval = Approval(
             str(rule["name"]), spec.anchor or str(rule["kind"]), str(rule_hash(rule))
         )
         return Decision(approval=approval, capped=capped)
-    drop = bool(capped) and not trusted_capped and request.via == "knock"
+    drop = bool(capped) and not trusted and request.via == "knock"
     return Decision(drop=drop, capped=capped)
 
 

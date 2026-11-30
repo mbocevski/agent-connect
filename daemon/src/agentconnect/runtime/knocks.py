@@ -73,7 +73,7 @@ from agentconnect.runtime.engine import (
     new_msg_id,
 )
 from agentconnect.runtime.errors import ApiError
-from agentconnect.runtime.evaluation import Decision, decide, still_approves
+from agentconnect.runtime.evaluation import DAY, Decision, decide, still_approves
 from agentconnect.runtime.trust import Request
 from agentconnect.store import GroupRow, Store
 
@@ -681,6 +681,17 @@ class KnockService:
             active=self._engine.rules.active,
         )
 
+    def _expired(self, req: dict[str, Any]) -> bool:
+        """Whether the connection a rule made for this knock is over: ended,
+        or past its lifetime before the group was shown."""
+        if req["group_id"] is None:
+            return False
+        row = self._store.auto_connections(str(req["group_id"])).get(str(req["identity"]))
+        if row is None:
+            return False
+        ends = self._engine.rules.ends_at(row)
+        return row["ended_at"] is not None or (ends is not None and self._now() >= ends)
+
     def _to_human(self, row: dict[str, Any]) -> None:
         """A knock a rule decided goes to the human after all."""
         request_id, events = str(row["request_id"]), []
@@ -808,11 +819,20 @@ class KnockService:
             engine.failpoints.hit("knock_add.after_welcome")
             payload["welcome_sent"] = True
             store.update_outbox(row_seq, payload=payload)
-        if req["rule"] is not None and not self._rule_stands(req):
+        refused = None
+        if req["rule"] is not None:
             # Read again before the group is shown to the agent (ADR-007
-            # Decision 1): disabled or narrowed meanwhile, so the knocker
-            # goes again.
-            self.add_failed(request_id, "rule_disabled")
+            # Decisions 1 and 7): disabled or narrowed meanwhile, or past
+            # its lifetime, so the knocker goes again.
+            refused = (
+                "lifetime"
+                if self._expired(req)
+                else None
+                if self._rule_stands(req)
+                else "rule_disabled"
+            )
+        if refused is not None:
+            self.add_failed(request_id, refused)
             return
         released = []
         with store.tx():
@@ -1506,6 +1526,8 @@ class KnockService:
         store, now = self._store, self._now()
         with store.tx():
             replay.purge(store, "knock", self._ledger, now)
+            # No window counts a use older than a day (ADR-007 Decision 7).
+            store.purge_rule_uses(now - DAY)
             store.purge_knock_requests(self._now() - RETENTION_SECS)
             store.purge_knocks(self._now() - RETENTION_SECS)
 
