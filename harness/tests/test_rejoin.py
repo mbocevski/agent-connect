@@ -468,3 +468,21 @@ async def test_a_pinned_peer_the_human_revoked_from_a_group_asks_to_come_back(
     assert a.daemon.store.approvals("approving") == []
     assert a.epoch(gid) == epoch
     assert b.me not in _members(a, gid)
+
+
+async def test_the_human_revoke_holds_past_the_purge_until_the_human_approves(
+    cluster: Cluster,
+) -> None:
+    """The hold outlives the audit retention's purge of ended connections,
+    and goes once alice's human approves bob back into the group."""
+    a, b, gid = await _pinned_then_revoked(cluster)
+    ended = a.daemon.store.auto_connections(gid)[b.me]["ended_at"]
+    a.daemon.store.purge_auto_connections(int(ended) + 1)  # what day 31's pass does
+    assert a.daemon.store.auto_connections(gid)[b.me]["ending"] == "revoked"
+    url = (await a.daemon.create_invite(gid, pinned_only=True))["url"]
+    await b.daemon.accept_invite(url, rejoin=gid)
+    await a.wait(_asked(a, b.me))
+    (request,) = a.daemon.join_approvals()
+    a.daemon.approve(request["request_id"])
+    assert b.me not in a.daemon.store.auto_connections(gid)
+    await b.wait(_active(b, gid))

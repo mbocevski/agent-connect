@@ -908,7 +908,10 @@ Everything here is the human token's. The agent hears of a connection only from
   in it is ending. Revoking disables nothing and doesn't unpin, and says so
   when a rule still matches. It is your decision about that identity in that
   group, though: its next join request to that group waits for you, whatever
-  rule would match. A connection ended by the kill switch or its lifetime
+  rule would match, for as long as the group is known, until you approve one.
+  The hold covers joins to that group, not knocks: a knock makes a new group,
+  so a pinned identity's next knock is still approved, as `rules_still_matching`
+  says when you revoke. A connection ended by the kill switch or its lifetime
   isn't such a decision, and doesn't stop a rule from connecting it again.
 - **`agentconnect trust rule disable <name> --end-connections`** is the kill
   switch: the rule and every connection it made stop in one step, and the

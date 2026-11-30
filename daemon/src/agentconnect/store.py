@@ -2553,10 +2553,22 @@ class Store:
         return [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
 
     def purge_auto_connections(self, ended_before: int) -> None:
-        """Forget connections that ended before ``ended_before``."""
+        """Forget connections that ended before ``ended_before``, except one
+        the human revoked while its group is known: that is the human's
+        decision about the identity in that group, and keeps rules from
+        admitting it there again (one row per identity and group)."""
         self._db.execute(
-            "DELETE FROM auto_connections WHERE ended_at IS NOT NULL AND ended_at < ?",
+            "DELETE FROM auto_connections WHERE ended_at IS NOT NULL AND ended_at < ? "
+            "AND NOT (ending IS 'revoked' AND group_id IN (SELECT group_id FROM groups))",
             (ended_before,),
+        )
+
+    def forget_revoked(self, group_id: str, identity: str) -> None:
+        """The human let an identity they revoked from a group back in."""
+        self._db.execute(
+            "DELETE FROM auto_connections WHERE group_id = ? AND identity = ? "
+            "AND ended_at IS NOT NULL AND ending IS 'revoked'",
+            (group_id, identity),
         )
 
     def add_rule_use(self, rule: str, at: int) -> None:

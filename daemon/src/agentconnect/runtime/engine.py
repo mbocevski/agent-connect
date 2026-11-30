@@ -5542,6 +5542,11 @@ class Engine:
         if purpose is not None:
             raise DaemonError("bad_request", "purpose is for knocks only")
         self._approve_join(request_id)
+        approval = self.store.approval(request_id)
+        if approval is not None:
+            # The human lets this identity back in: a revoke of theirs no
+            # longer holds its next joins here (a rule's included).
+            self.store.forget_revoked(str(approval["group_id"]), str(approval["identity"]))
         return {"status": "approving"}
 
     def reject(self, request_id: str) -> dict[str, Any]:
