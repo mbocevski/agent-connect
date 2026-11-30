@@ -3364,6 +3364,13 @@ async def test_leave_keeps_the_connection_and_tells_the_human(world: World) -> N
     assert live(owner, gid, bob.identity)["ending"] is None
     (told,) = owner.events("owner_domain_revoked")
     assert (told["result"], told["on_revoke"]) == ("does_not_vouch", "leave")
+    world.clock.advance(6 * 3600)
+    vouches(owner, bob.identity)  # vouches again: the next revocation is told again
+    await owner.knocks.step()
+    world.clock.advance(6 * 3600)
+    vouches(owner)
+    await owner.knocks.step()
+    assert len(owner.events("owner_domain_revoked")) == 2
 
 
 async def test_seven_days_without_a_vouching_fetch_counts_as_revoked(world: World) -> None:
@@ -3469,3 +3476,24 @@ async def test_without_a_claim_a_knock_carries_none(world: World) -> None:
     sent = await k.rt.agent.knock(ref)
     assert sent["owner_domain"] is None
     assert wire_claim(world, k, door) is None
+
+
+async def test_a_failed_fetch_doesnt_stop_an_approval_a_vouch_made(world: World) -> None:
+    """Only a negative result stops what isn't carried out yet: a fetch that
+    fails within the grace leaves the vouch standing."""
+    owner = domain_owner(world)
+    bob = world.knocker_client()
+    vouches(owner, bob.identity)
+    done = await claimed(world, owner, bob)
+    world.clock.advance(300)
+    del owner.owners.files[DOMAIN]
+    await claimed(world, owner, world.knocker_client())
+    assert owner.knocks._rule_stands(done)
+
+
+async def test_outside_the_mode_a_claim_is_never_fetched(world: World) -> None:
+    owner = domain_owner(world)
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    done = await claimed(world, owner)
+    assert owner.owners.asked == []
+    assert (done["status"], done["owner_check"]) == ("pending", None)

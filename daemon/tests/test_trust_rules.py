@@ -1057,3 +1057,14 @@ def test_unpinning_by_identity_finds_a_pin_made_by_its_fingerprint(rng: random.R
     by_id = PINNED.validate({"entries": [{"identity": bob}]})["entries"][0]
     assert cli._same_pin(by_id, cli._pin_entry(_fingerprint(bob)))
     assert not cli._same_pin(by_fp, cli._pin_entry(_identity(rng)))
+
+
+async def test_the_claim_is_set_and_cleared_with_the_human_token(daemon: Daemon) -> None:
+    path = "/v0/trust/claim-domain"
+    assert await daemon.call("human", "GET", path) == {"owner_domain": None}
+    out = await daemon.call("human", "POST", path, {"domain": "example.com"})
+    assert out == {"owner_domain": "example.com"}
+    assert await daemon.call("human", "GET", path) == out
+    for bad in ({"domain": 1}, {}, {"domain": None, "more": 1}, {"domain": "Example.com"}):
+        assert await daemon.refused("human", "POST", path, bad) == (400, "bad_request")
+    assert await daemon.call("human", "POST", path, {"domain": None}) == {"owner_domain": None}
