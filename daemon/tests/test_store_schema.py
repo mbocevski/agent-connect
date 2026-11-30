@@ -87,9 +87,12 @@ def test_the_data_dir_fixture_is_at_this_version_and_holds_its_rows(tmp_path: Pa
         store.close()
     assert group is not None
     assert (group.name, group.purpose, group.status) == (want["name"], want["purpose"], "active")
-    assert sorted(p.name for p in FIXTURE.iterdir()) == ["daemon.sqlite3", "mls.sqlite3"], (
-        "no key files"
-    )
+    assert sorted(p.name for p in FIXTURE.iterdir()) == [
+        "README.md",
+        "daemon.sqlite3",
+        "mls.sqlite3",
+    ], "no key files"
+    assert "gen_data_dir_fixture.py" in (FIXTURE / "README.md").read_text(encoding="utf-8")
 
 
 def test_the_data_dir_fixture_is_what_the_generator_makes(tmp_path: Path) -> None:

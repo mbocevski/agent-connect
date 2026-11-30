@@ -112,6 +112,10 @@
       "description": "What testdata/data-dir/ holds: the group the Python runtime created there (its row in daemon.sqlite3 and its MLS state in mls.sqlite3), the identity (test-only, from a fixed seed) and the schema version the Python store stamped on a file that had none. The database key is SHA-256 of a fixed label; no key is committed. Written by scripts/gen_data_dir_fixture.py; daemon/tests/test_store_schema.py regenerates the directory and checks the same rows, and the Rust runtime opens it (runtime/tests/data_dir.rs).",
       "suites": ["rust", "python"]
     },
+    "data-dir/README.md": {
+      "description": "How testdata/data-dir/ was made and how to regenerate it; its identities are test-only.",
+      "suites": ["python"]
+    },
     "data-dir/daemon.sqlite3": {
       "description": "A daemon database the Python runtime made (SQLCipher, under the key derived from the fixture's label-derived db_key) with one group, migrated and stamped from user_version 0. The Rust runtime opens it as it is (ADR-011).",
       "suites": ["rust", "python"]
