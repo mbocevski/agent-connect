@@ -179,6 +179,23 @@ fn a_plain_invite_to_a_group_id_in_use_is_refused() {
 }
 
 #[test]
+fn a_plain_invite_to_a_group_id_in_use_is_refused_without_a_journal_too() {
+    let mut w = out_of_sync();
+    let again = invite(&w.a, &mut w.ga, &w.b, "g");
+    assert!(matches!(
+        w.b.join_checked(
+            again.invite.secret(),
+            &again.meta,
+            &again.wrapped,
+            std::slice::from_ref(&w.gid),
+            None
+        ),
+        Err(Error::GroupIdInUse)
+    ));
+    w.untouched();
+}
+
+#[test]
 fn another_group_reusing_the_id_is_refused_whether_rejoining_or_not() {
     // Mallory, who knows G's id, makes her own group with it and invites
     // B. As a plain invite it is a group id in use; as a rejoin of G it is

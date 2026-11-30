@@ -1600,8 +1600,10 @@ Notes on the table:
   still holds. After merging a commit that removed it, those include the
   keys of the epoch before that commit.
 - **Rejoining.** An instance may join again a group it was removed from or
-  left, and one it is out of sync with (§8), from a new invite, when it
-  joins to rejoin that group: it names the group before the join, the
+  left, and one it is out of sync with (§8), from a new invite, when its
+  human asks to rejoin that group (never its agent, since a rejoin
+  replaces what the instance holds of the group): it names the group
+  before the join, the
   creator it recorded for it, and the members it last knew in it. Group ids are chosen by their creators, so
   another group can be given a known group's id:
   - A Welcome for a group id the instance has a record of (a group it is

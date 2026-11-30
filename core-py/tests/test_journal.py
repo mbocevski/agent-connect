@@ -71,9 +71,11 @@ def test_journalled_processing_replays_until_consumed(rng: random.Random, tmp_pa
 
     b._arm_failpoint_for_testing("join.before_commit")
     with pytest.raises(ac.AgentConnectError, match=r"failpoint join\.before_commit"):
-        b.join(link, invite_meta(invite), out["welcome"], key="w", context=b"env")
-    assert b.join(link, invite_meta(invite), out["welcome"], key="w", context=b"env") == gid
-    assert b.join(link, invite_meta(invite), out["welcome"], key="w") == gid
+        b.join(link, invite_meta(invite), out["welcome"], key="w", context=b"env", known=[])
+    assert (
+        b.join(link, invite_meta(invite), out["welcome"], key="w", context=b"env", known=[]) == gid
+    )
+    assert b.join(link, invite_meta(invite), out["welcome"], key="w", known=[]) == gid
     (welcome,) = b.journal_pending()
     assert welcome["welcome"] is True
     assert welcome["event"] is None

@@ -163,9 +163,10 @@ class Client:
         link: InviteLink,
         invite_meta: bytes,
         wrapped_welcome: bytes,
+        *,
+        known: list[bytes],
         key: str | None = None,
         context: bytes | None = None,
-        known: list[bytes] | None = None,
         rejoin: tuple[bytes, str, list[str]] | None = None,
     ) -> bytes: ...
     def process(
@@ -240,9 +241,10 @@ class Client:
         identity: str,
         name: str,
         wrapped_welcome: bytes,
+        *,
+        known: list[bytes],
         key: str | None = None,
         context: bytes | None = None,
-        known: list[bytes] | None = None,
     ) -> bytes: ...
     def generate_door(self, expires_at: int) -> Door: ...
     def _add_knock_unchecked_for_testing(

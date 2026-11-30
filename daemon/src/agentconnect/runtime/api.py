@@ -512,7 +512,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "_accept",
         "Send the join request for an invite URL. The inviter's human must approve it. "
         "An invite for another relay is refused with `400 wrong_relay`, as by "
-        "`/v0/invites/inspect`. `rejoin` (a group id) rejoins a group this instance was "
+        "`/v0/invites/inspect`. `rejoin` (a group id; human token only, else "
+        "`403 human_only`) rejoins a group this instance was "
         "removed from, left, or is out of sync with "
         "([groups.md](groups.md#removing)): `409 not_rejoinable` for any other, "
         "`409 rejoin_unverifiable` when the daemon has no record of its creator. "
@@ -1716,14 +1717,20 @@ class ApiServer:
     async def _inspect(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
         return await self.agent.inspect_invite(_str(b, "url"))
 
-    async def _accept(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
+    async def _accept(self, p: dict[str, str], b: dict[str, Any]) -> Any:
         name = b.get("display_name")
         if name is not None and not isinstance(name, str):
             raise ApiError(400, "bad_request", "display_name must be a string")
         rejoin = b.get("rejoin")
-        if rejoin is not None and not isinstance(rejoin, str):
+        if rejoin is None:
+            return await self.agent.accept_invite(_str(b, "url"), name)
+        if not isinstance(rejoin, str):
             raise ApiError(400, "bad_request", "rejoin must be a group id")
-        return await self.agent.accept_invite(_str(b, "url"), name, rejoin)
+        # A rejoin replaces what the daemon holds of a group (SPEC §9.1): the
+        # human's decision, never the agent's.
+        if p.get(SCOPE) != "human":
+            raise ApiError(403, "human_only", "a rejoin needs the human token")
+        return await self.daemon.accept_invite(_str(b, "url"), name, rejoin)
 
     async def _send(self, p: dict[str, str], b: dict[str, Any]) -> Any:
         body = b.get("body")

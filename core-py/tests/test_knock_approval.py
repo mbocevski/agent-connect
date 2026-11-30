@@ -61,7 +61,7 @@ class Pair:
 
     def join(self, wrapped: bytes, key: str | None = None, context: bytes | None = None) -> bytes:
         return self.knocker.join_knock(
-            self.pending, self.owner.identity, NAME, wrapped, key=key, context=context
+            self.pending, self.owner.identity, NAME, wrapped, key=key, context=context, known=[]
         )
 
 
@@ -142,7 +142,7 @@ def test_a_welcome_for_another_listing_is_a_mismatch(rng: random.Random) -> None
     p = Pair(rng)
     _, out = p.approve()
     with pytest.raises(ac.AgentConnectError) as e:
-        p.knocker.join_knock(p.pending, p.owner.identity, "other-name", out["welcome"])
+        p.knocker.join_knock(p.pending, p.owner.identity, "other-name", out["welcome"], known=[])
     assert e.value.kind == "welcome_mismatch"
     # The KeyPackage is spent: the right expectation fails now too.
     with pytest.raises(ac.AgentConnectError):
@@ -154,7 +154,7 @@ def test_a_welcome_under_another_knock_does_not_open(rng: random.Random) -> None
     _, other = p.knocker.create_knock(p.door.id, p.door.public_key, "b", ts=T0)
     _, out = p.approve()
     with pytest.raises(ac.AgentConnectError) as e:
-        p.knocker.join_knock(other, p.owner.identity, NAME, out["welcome"])
+        p.knocker.join_knock(other, p.owner.identity, NAME, out["welcome"], known=[])
     assert e.value.kind == "authentication"
     p.join(out["welcome"])
 

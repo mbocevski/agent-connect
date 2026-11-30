@@ -789,6 +789,12 @@ fn joiner_rejects_a_real_welcome_whose_tree_has_a_short_hpke_key() {
     let welcome = wire(&bundle.to_welcome_msg().unwrap()).unwrap();
     let wrapped = inv.secret().wrap_welcome(a.rng(), &welcome).unwrap();
     let meta = InviteMeta::expected(inv.secret().id(), "g", "p");
+    // Refused before OpenMLS stages the Welcome: a failure armed just after
+    // staging never fires (the leaf checks after it would refuse the key
+    // too, so without the arming this test couldn't tell them apart).
+    e.failpoints()
+        .arm("join.after_stage", crate::failpoint::Action::Error, 1)
+        .unwrap();
     assert_eq!(
         e.join_from_wrapped_welcome(inv.secret(), &meta, &wrapped)
             .unwrap_err(),

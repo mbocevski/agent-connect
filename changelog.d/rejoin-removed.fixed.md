@@ -1,6 +1,6 @@
 - An instance invited back into a group it was removed from, or that it had
   left or fallen out of sync with, can now rejoin it with
-  `agentconnect accept <url> --rejoin <group>`. Before, a removed instance
+  `agentconnect accept <url> --rejoin <group>` (the human token's alone). Before, a removed instance
   reported `joined` but its group stayed marked removed, and an out-of-sync
   one failed to join. The invite must be for that group, by its recorded
   creator, from a member last known in it; without `--rejoin`, an invite

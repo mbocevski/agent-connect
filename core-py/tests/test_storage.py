@@ -48,7 +48,7 @@ def populate(rng: random.Random, db: Path, db_key: bytes) -> bytes:
     a.confirm_pending_commit(gid, out["msg_id"])
     welcome = out["welcome"]
     assert isinstance(welcome, bytes)
-    assert b.join(link, invite_meta(invite), welcome) == gid
+    assert b.join(link, invite_meta(invite), welcome, known=[]) == gid
     inner = json.dumps(
         {
             "v": 0,

@@ -1053,3 +1053,19 @@ fn a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused() {
     );
     assert!(s.knocker.load_group(g.group_id()).unwrap().is_none());
 }
+
+#[test]
+fn a_knock_welcome_for_a_known_group_id_is_refused_without_a_journal_too() {
+    let s = setup("knock-known-plain");
+    let (k, v) = s.knock();
+    let (g, out) = s.approve(&v);
+    let w = out.welcome.unwrap();
+    let known = vec![g.group_id().to_vec()];
+    assert_eq!(
+        s.knocker
+            .join_knock_checked(&k, &s.expect(), &w, &known)
+            .unwrap_err(),
+        Error::GroupIdInUse
+    );
+    assert!(s.knocker.load_group(g.group_id()).unwrap().is_none());
+}

@@ -74,7 +74,7 @@ def join(inviter: ac.Client, gid: bytes, joiner: ac.Client) -> dict[str, Any]:
         inviter.verify_join_request(request, invite, joiner.mailbox_id)
     welcome = out["welcome"]
     assert isinstance(welcome, bytes)
-    assert joiner.join(link, invite_meta(invite), welcome) == gid
+    assert joiner.join(link, invite_meta(invite), welcome, known=[]) == gid
     return out
 
 
@@ -131,6 +131,25 @@ def test_one_to_one_round_trip(rng: random.Random) -> None:
 
     with pytest.raises(ac.AgentConnectError):
         b.open(gid, ct)  # replay
+
+
+def test_every_join_is_checked_against_the_groups_the_caller_knows(rng: random.Random) -> None:
+    """The binding has no join that skips the group ids the caller knows
+    (SPEC 9.1, "Rejoining"): ``known`` is required, journalled or not, and a
+    Welcome for a known id is refused and joins nothing."""
+    a, b = make_client(rng), make_client(rng)
+    gid = a.create_group(NAME, PURPOSE)
+    invite = a.create_invite("relay.example", 3600)
+    link = ac.parse_invite_url(invite.url)
+    request = b.create_join_request(link, "joiner")
+    out = a.add_member(gid, a.verify_join_request(request, invite, b.mailbox_id), invite)
+    a.confirm_pending_commit(gid, out["msg_id"])
+    with pytest.raises(TypeError, match="known"):
+        b.join(link, invite_meta(invite), out["welcome"])  # ty: ignore[missing-argument]
+    with pytest.raises(ac.AgentConnectError, match="already in use"):
+        b.join(link, invite_meta(invite), out["welcome"], known=[gid])
+    with pytest.raises(ac.AgentConnectError):
+        b.epoch(gid)  # nothing joined
 
 
 def test_group_commits_converge(rng: random.Random) -> None:
@@ -336,7 +355,7 @@ def _join_without_switch(owner: ac.Client, gid: bytes, joiner: ac.Client) -> byt
     )
     out = owner.add_member(gid, verified, invite, switch_floor=False)
     owner.confirm_pending_commit(gid, out["msg_id"])
-    assert joiner.join(link, invite_meta(invite), out["welcome"]) == gid
+    assert joiner.join(link, invite_meta(invite), out["welcome"], known=[]) == gid
     commit = out["commit"]
     assert isinstance(commit, bytes)
     return commit

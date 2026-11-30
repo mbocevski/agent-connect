@@ -99,10 +99,8 @@ class AgentApi:
     async def inspect_invite(self, url: str) -> dict[str, Any]:
         return await self._engine.inspect_invite(url)
 
-    async def accept_invite(
-        self, url: str, display_name: str | None = None, rejoin: str | None = None
-    ) -> dict[str, Any]:
-        return await self._engine.accept_invite(url, display_name, rejoin)
+    async def accept_invite(self, url: str, display_name: str | None = None) -> dict[str, Any]:
+        return await self._engine.accept_invite(url, display_name)
 
     async def set_policy(self, group_id: str, *, require_verified: bool) -> dict[str, Any]:
         """Only ``require_verified``, and only on: turning it on tightens

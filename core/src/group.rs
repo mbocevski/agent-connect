@@ -708,6 +708,11 @@ impl<S: Store> Client<S> {
     /// The caller deletes the invite secret after success (dropping the
     /// [`InviteSecret`] zeroizes it).
     ///
+    /// It has no record of the caller's groups, so it can't refuse a Welcome
+    /// for a group id the caller knows (SPEC §9.1, "Rejoining"): a caller
+    /// that keeps records of its groups, as the daemon does, joins with
+    /// [`Client::join_checked`] or [`Client::join_journaled_rejoining`].
+    ///
     /// # Errors
     ///
     /// [`Error::WelcomeAuth`], [`Error::WrongCiphersuite`],
@@ -733,11 +738,43 @@ impl<S: Store> Client<S> {
         .map(|j| j.value)
     }
 
+    /// [`Client::join_journaled_rejoining`] without a journal entry: a
+    /// Welcome for a group id in `known` is refused unless it is `rejoin`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::join_journaled_rejoining`], but no journal errors.
+    pub fn join_checked(
+        &self,
+        invite: &InviteSecret,
+        expected: &InviteMeta,
+        wrapped: &[u8],
+        known: &[Vec<u8>],
+        rejoin: Option<&Rejoin>,
+    ) -> Result<Group> {
+        self.join_tx(
+            &Joining::Invite {
+                invite,
+                expected,
+                known,
+                rejoin,
+            },
+            wrapped,
+            None,
+        )
+        .map(|j| j.value)
+    }
+
     /// [`Client::join_from_wrapped_welcome`], journalled under `key` (e.g.
     /// the invite id) with the caller's `context` (ADR-004). Joining again
     /// with the same key and Welcome before the entry is consumed returns
     /// the joined group with `replayed` set instead of failing on the spent
     /// KeyPackage.
+    ///
+    /// It has no record of the caller's groups, so it can't refuse a Welcome
+    /// for a group id the caller knows (SPEC §9.1, "Rejoining"): a caller
+    /// that keeps records of its groups, as the daemon does, joins with
+    /// [`Client::join_checked`] or [`Client::join_journaled_rejoining`].
     ///
     /// # Errors
     ///
@@ -820,6 +857,12 @@ impl<S: Store> Client<S> {
     /// deletes its stored knock after success (dropping the [`Knock`]
     /// zeroizes the `welcome_secret`).
     ///
+    /// It has no record of the caller's groups, so it can't refuse a Welcome
+    /// for a group id the caller knows (SPEC §9.1, "Rejoining"): a caller
+    /// that keeps records of its groups, as the daemon does, joins with
+    /// [`Client::join_knock_checked`] or
+    /// [`Client::join_knock_journaled_checked`].
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidKnock`] `"lapsed"` (kind `expired`) after
@@ -847,8 +890,40 @@ impl<S: Store> Client<S> {
         .map(|j| j.value)
     }
 
+    /// [`Client::join_from_knock_welcome`], refusing a Welcome for a group
+    /// id in `known` (a knock makes a new group; SPEC §9.1, "Rejoining").
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::join_from_knock_welcome`], and [`Error::GroupIdInUse`].
+    pub fn join_knock_checked(
+        &self,
+        knock: &Knock,
+        expected: &KnockExpectation,
+        wrapped: &[u8],
+        known: &[Vec<u8>],
+    ) -> Result<Group> {
+        self.join_tx(
+            &Joining::Knock {
+                secret: knock.secret(),
+                expected,
+                gives_up_at: knock.gives_up_at(),
+                known,
+            },
+            wrapped,
+            None,
+        )
+        .map(|j| j.value)
+    }
+
     /// [`Client::join_from_knock_welcome`], journalled under `key` with the
     /// caller's `context` (ADR-004), as [`Client::join_journaled`] is.
+    ///
+    /// It has no record of the caller's groups, so it can't refuse a Welcome
+    /// for a group id the caller knows (SPEC §9.1, "Rejoining"): a caller
+    /// that keeps records of its groups, as the daemon does, joins with
+    /// [`Client::join_knock_checked`] or
+    /// [`Client::join_knock_journaled_checked`].
     ///
     /// # Errors
     ///

@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import inspect
 import json
+from typing import Any, cast
+
+import pytest
 
 import agentconnect_sdk
 from agentconnect.mcp.tools import TOOLS
 from agentconnect.runtime import AgentApi
-from agentconnect.runtime.api import ROUTE_SPECS
+from agentconnect.runtime.api import ROUTE_SPECS, SCOPE, ApiError, ApiServer
 from agentconnect_sdk import embedded
 
 GOVERNING = ("role", "owner", "transfer", "admin", "remove", "verify", "mismatch")
@@ -185,3 +188,33 @@ def test_which_adapters_a_group_delivers_to_is_the_humans() -> None:
         names = [n for n, _ in inspect.getmembers(obj) if not n.startswith("_")]
         assert not [n for n in names if "set_adapters" in n or "pin" in n], obj
     assert not [t.name for t in TOOLS if "adapter" in t.name]
+
+
+class _NoCalls:
+    """An ApiServer's agent and daemon that fail the test if a call reaches
+    them."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"reached {name}")
+
+
+async def test_rejoining_a_group_is_the_humans() -> None:
+    """A rejoin replaces what the daemon holds of a group (SPEC 9.1): the
+    accept route takes ``rejoin`` from the human token alone, and no agent
+    method, SDK call or MCP tool passes it."""
+    server = cast("ApiServer", type("S", (), {"agent": _NoCalls(), "daemon": _NoCalls()})())
+    body = {"url": "https://relay.example.org/i#x", "rejoin": "Zw"}
+    with pytest.raises(ApiError) as refused:
+        await ApiServer._accept(server, {SCOPE: "agent"}, body)
+    assert (refused.value.status, refused.value.code) == (403, "human_only")
+    assert "rejoin" not in inspect.signature(AgentApi.accept_invite).parameters
+    public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
+    for obj in (*public, agentconnect_sdk.Group, embedded.EmbeddedHost):
+        for n, member in inspect.getmembers(obj):
+            if callable(member) and not n.startswith("__"):
+                try:
+                    params = inspect.signature(member).parameters
+                except (TypeError, ValueError):
+                    continue
+                assert "rejoin" not in params, (obj, n)
+    assert not [t.name for t in TOOLS if "rejoin" in json.dumps(t.schema)]

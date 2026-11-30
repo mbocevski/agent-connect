@@ -1048,9 +1048,11 @@ impl Client {
     /// `name` (SPEC §6.6.5). Returns the group id. Kind `expired`: past the
     /// knock's `gives_up_at` on the client's clock. Kind `welcome_mismatch`:
     /// the Welcome opened but is not that group; the KeyPackage is spent.
-    /// With `key`, journalled with `context` as `join` is.
+    /// With `key`, journalled with `context` as `join` is. `known` (required)
+    /// lists the group ids the caller has a record of; a Welcome for one of
+    /// them is refused, since a knock makes a new group.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (pending, identity, name, wrapped_welcome, key=None, context=None, known=None))]
+    #[pyo3(signature = (pending, identity, name, wrapped_welcome, *, known, key=None, context=None))]
     fn join_knock<'py>(
         &self,
         py: Python<'py>,
@@ -1058,9 +1060,9 @@ impl Client {
         identity: &str,
         name: &str,
         wrapped_welcome: &[u8],
+        known: Vec<Vec<u8>>,
         key: Option<&str>,
         context: Option<&[u8]>,
-        known: Option<Vec<Vec<u8>>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let expected = core::knock::KnockExpectation {
             identity: identity.to_owned(),
@@ -1077,11 +1079,11 @@ impl Client {
                             wrapped_welcome,
                             k,
                             context.unwrap_or_default(),
-                            &known.unwrap_or_default(),
+                            &known,
                         )?
                         .value
                     }
-                    None => c.join_from_knock_welcome(&knock, &expected, wrapped_welcome)?,
+                    None => c.join_knock_checked(&knock, &expected, wrapped_welcome, &known)?,
                 };
                 let id = g.group_id().to_vec();
                 groups.insert(id.clone(), g);
@@ -1196,12 +1198,12 @@ impl Client {
     ///
     /// With `key`, the join is journalled (ADR-004) with `context`: joining
     /// again under the same key returns the same group instead of failing.
-    /// With `key`, `known` lists the group ids the caller has a record of: a
+    /// `known` (required) lists the group ids the caller has a record of: a
     /// Welcome for one of them is refused (`a Welcome for a group id already
     /// in use`) unless it is `rejoin`, `(group_id, created_by, roster)`: the group
     /// this join rejoins (SPEC §8, §9.1), whose held state it replaces if
     /// the Welcome is that group, by that creator, from a member of that roster.
-    #[pyo3(signature = (link, invite_meta, wrapped_welcome, key=None, context=None, known=None, rejoin=None))]
+    #[pyo3(signature = (link, invite_meta, wrapped_welcome, *, known, key=None, context=None, rejoin=None))]
     #[allow(clippy::too_many_arguments)]
     fn join<'py>(
         &self,
@@ -1209,12 +1211,11 @@ impl Client {
         link: &InviteLink,
         invite_meta: &[u8],
         wrapped_welcome: &[u8],
+        known: Vec<Vec<u8>>,
         key: Option<&str>,
         context: Option<&[u8]>,
-        known: Option<Vec<Vec<u8>>>,
         rejoin: Option<(Vec<u8>, String, Vec<String>)>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let known = known.unwrap_or_default();
         let rejoin = rejoin.map(|(group_id, created_by, roster)| core::Rejoin {
             group_id,
             created_by,
@@ -1236,7 +1237,13 @@ impl Client {
                         )?
                         .value
                     }
-                    None => c.join_from_wrapped_welcome(link.0.secret(), &meta, wrapped_welcome)?,
+                    None => c.join_checked(
+                        link.0.secret(),
+                        &meta,
+                        wrapped_welcome,
+                        &known,
+                        rejoin.as_ref(),
+                    )?,
                 };
                 let id = g.group_id().to_vec();
                 groups.insert(id.clone(), g);

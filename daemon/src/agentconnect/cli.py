@@ -845,7 +845,7 @@ def accept(  # noqa: PLR0913, PLR0917
         typer.Option(
             "--rejoin",
             help="Rejoin this group (removed from, left, or out of sync with): the invite "
-            "must be for it.",
+            "must be for it. Needs the human token.",
         ),
     ] = None,
     config: ConfigOpt = None,
@@ -859,7 +859,9 @@ def accept(  # noqa: PLR0913, PLR0917
     """
     with guard(as_json):
         _require_yes(as_json, yes, "join")
-        api = connect(config)
+        # A rejoin is the human's (SPEC 9.1): the route takes it from the
+        # human token alone.
+        api = connect(config, human=rejoin is not None)
         info = api.request("POST", "/v0/invites/inspect", {"url": url})
         meta = info["meta"]
         if info.get("warning") or meta.get("status") in ("exhausted", "revoked"):
