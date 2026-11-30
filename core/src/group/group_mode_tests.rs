@@ -655,8 +655,8 @@ fn leaves_are_pending_until_committed_and_then_reported_as_left() {
             );
         }
     }
-    for i in 0..4 {
-        assert_eq!(m.gs[i].pending_leaves().unwrap(), vec![c.clone()], "{i}");
+    for (i, g) in m.gs.iter().enumerate() {
+        assert_eq!(g.pending_leaves().unwrap(), vec![c.clone()], "{i}");
     }
     let out = m.gs[1].commit_pending_proposals(&m.cs[1]).unwrap();
     let s = m.apply(1, &out);

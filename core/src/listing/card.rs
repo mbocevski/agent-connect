@@ -993,9 +993,7 @@ impl SignedListing {
     #[must_use]
     pub fn fingerprint(&self) -> String {
         // `from_bytes` checked that the identity parses.
-        parse_identity(&self.card.params.identity)
-            .map(|k| fingerprint(&k))
-            .unwrap_or_default()
+        parse_identity(&self.card.params.identity).map_or_default(|k| fingerprint(&k))
     }
 
     /// The listing's canonical URL, `https://<directory>/a/<name>.json`.

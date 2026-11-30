@@ -131,7 +131,7 @@ mapping and the recommended external review, is in
   removing the package rather than ignoring it. `libgcc_s.so.1`, which the
   Rust binaries need (static libgcc doesn't remove that dependency), is
   copied from the build stage, under its multiarch directory, because the
-  base lacks it. It comes from the pinned `rust:1.99.1-bookworm` builder and
+  base lacks it. It comes from the pinned `rust:1.100.0-bookworm` builder and
   is updated with it. It isn't a dpkg package in the final image, so Trivy
   doesn't track its CVEs there.
   Don't switch back to `cc` or `base` without checking for `libssl3`.

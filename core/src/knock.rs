@@ -575,9 +575,7 @@ impl VerifiedKnock {
     /// The §2 fingerprint of the knocker's identity, for the approval.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        parse_identity(&self.info.identity)
-            .map(|k| fingerprint(&k))
-            .unwrap_or_default()
+        parse_identity(&self.info.identity).map_or_default(|k| fingerprint(&k))
     }
 
     /// The `KeyPackageRef`: at most one pending approval per ref.
