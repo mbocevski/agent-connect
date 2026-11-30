@@ -69,7 +69,9 @@ with the reason: publishing a listing is always a person's decision
 too; its keys can only shorten a limit or narrow roles
 ([groups.md](groups.md)).
 
-Standing rules aren't configuration: `[trust]` and `[rules]` stop the start. A rule
+Standing rules aren't configuration: `[trust]` and `[rules]` stop the start, and
+so does `knock.owner_domain`: the owner domain a knock claims is the human's
+(`agentconnect trust claim-domain`, [discovery.md](discovery.md#knocking)). A rule
 is changed only with the human token ([isolation.md](isolation.md#standing-rules)).
 Pins (`agentconnect trust pin`) are a rule too, so they need the separate-OS-user
 mode ([discovery.md](discovery.md#pinned-identities)).

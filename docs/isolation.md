@@ -314,9 +314,11 @@ mode keeps them and doesn't use them, and the human hears so once per start
 (`rules_inert`). Narrowing still works everywhere: `agentconnect trust rule
 disable` and `trust rule remove`.
 
-The one kind of rule so far is `pinned`
-([discovery.md](discovery.md#pinned-identities)): `agentconnect trust pin` and
-`invite create --pinned-only` need this mode, and `trust unpin` works in any.
+The kinds of rule so far are `pinned`
+([discovery.md](discovery.md#pinned-identities)) and `owner_domain`
+([safety.md](safety.md#owner-domain-rules)): creating or widening either,
+`agentconnect trust pin` and `invite create --pinned-only` need this mode, and
+`trust unpin` works in any. The other anchors come later.
 
 ## Agents
 

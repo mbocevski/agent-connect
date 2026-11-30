@@ -782,6 +782,60 @@ already sent, is then removed again with no Welcome (for a knock,
 out, or a join whose Add wasn't built, waits for the human instead, with the
 invite's use given back.
 
+### Owner-domain rules
+
+An `owner_domain` rule approves a knock from an identity that one of its
+domains vouches for, as checked by this daemon (ADR-007 Decision 3):
+
+```sh
+agentconnect trust rule add owner-domain partners --domain example.com
+```
+
+It lists up to 16 exact owner domains, in the form of SPEC §13.1.1, with no
+wildcards and no subdomain matching. Its defaults are 5 new connections an
+hour, 20 a day, 20 open at once and a 30-day lifetime. `--on-revoke` says what
+happens when a domain stops vouching: `remove` (the default) or `leave`.
+
+- **The claim.** A knock may carry an `owner_domain`, signed with the knock
+  and sealed from the relay (SPEC §6.6.2). It is a pointer and proves nothing
+  by itself: a knock waiting for you shows it as `owner_domain`, with
+  `owner_domain_check` saying what the check found. The knocker's human sets
+  it with `agentconnect trust claim-domain <domain>`, or names one with
+  `agentconnect knock --owner-domain`; the agent token and the configuration
+  can't. It is off by default, because a daemon that doesn't know the field
+  drops such a knock.
+- **The check.** Only a domain an enabled rule lists is fetched; any other
+  claim goes on to the next rule with no fetch. The fetch is the knocker's
+  own (SPEC §13.2.4, [discovery.md](discovery.md#an-owner-domain)): one
+  resolution, public addresses only, no redirects, a size and a time limit.
+  It runs from the knock timer, at most once per domain in 5 minutes and at
+  most four at once, so a flood of knocks makes one fetch. Meanwhile the knock
+  waits: it counts toward its door's 32, it lapses at `ts + 3600` as any
+  knock does, and no later rule is tried.
+- **The result.** A fetch that vouches for the knocker in the listing knocked
+  on approves (an entry with `listings` must name that listing), under the
+  rule's caps. Anything else sends the knock to you, with the claim and the
+  result (`does_not_vouch`, `revoked` or `failed`), and no later rule is
+  tried, `open` included. The daemon keeps a history per domain and identity,
+  so a vouch never outweighs a later negative result. The member is `auto`
+  with the anchor `owner_domain`; your lists show `owner domain <domain>`
+  next to it, and the agent sees only the anchor.
+- **Windows.** A knock is approved on a fetch up to 5 minutes old, so a
+  revocation can take that long to stop new connections. Each domain with
+  live connections is read again every 6 hours. A revocation found then, or a
+  file that parses and no longer vouches, applies `on_revoke` and raises
+  `owner_domain_revoked` once (`rule`, `domain`, `group_id`, `identity`,
+  `result`, `on_revoke`). A fetch that fails has no effect until no fetch has
+  vouched for 7 days; then `on_revoke` applies too. `remove` ends the
+  connection as a revoked one ends (`auto_connection_ended`, reason
+  `owner_domain_revoked`), a verified member's included. `leave` keeps it. A failed fetch raises
+  `owner_domain_check_failed` (`domain`, `reason`), at most once a day per
+  domain.
+- **Exposure.** Each listed domain's web server sees this daemon's IP
+  address, and roughly how often knocks arrive. Whoever controls it decides
+  who this rule lets in, within its caps and lifetime. The preview says so
+  before you commit the rule.
+
 ### Caps and lifetimes
 
 Every rule has four caps: new connections per hour and per day, connections
@@ -864,7 +918,8 @@ Everything here is the human token's. The agent hears of a connection only from
 - **Events.** `auto_approved` (`rule`, `anchor`, `source` `knock` or `join`,
   `request_id`, `group_id`, `identity`, `fingerprint`, `detail`, `expires_at`)
   when a rule approves, and `auto_connection_ended` (`rule`, `group_id`,
-  `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled` or `left`) when its
+  `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled`, `owner_domain_revoked`
+  or `left`) when its
   connection ends. A connection is the instances the rule brought in (a
   join's approved instance, or the instance a knock added), not the whole
   identity: it ends once those are gone, removed or left, even when another
@@ -941,9 +996,10 @@ way no longer covers it: a connection it made but hasn't finished is withdrawn
 (the re-checks above), and its next knock or join request waits for you. Its
 live connection stays until you revoke it or its lifetime ends.
 
-The one kind of rule so far is `pinned`: exact identities, for their knocks
+The kinds of rule so far are `pinned`: exact identities, for their knocks
 and for their joins on a `--pinned-only` invite
-([discovery.md](discovery.md#pinned-identities)).
+([discovery.md](discovery.md#pinned-identities)), and `owner_domain`
+([Owner-domain rules](#owner-domain-rules)).
 
 ## What the policy doesn't do
 

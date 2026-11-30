@@ -189,8 +189,10 @@ What works on `main` today:
   under the pinned directory keys and the owner's domain file itself before
   it sends a sealed knock, which the relay forwards without reading it. The
   listing owner's human approves or rejects it with `approvals` (human
-  token; in the separate-OS-user mode, a knock from an identity the human
-  pinned is approved without asking), and an approved knock
+  token; in the separate-OS-user mode a standing rule the human made may
+  approve one too: a knock from an identity the human pinned, or from one
+  that a domain an `owner_domain` rule lists vouches for, checked by the
+  owner's daemon), and an approved knock
   becomes a new group of two, whose short code the two humans compare as
   for any group.
   <!-- component: discovery -->
@@ -533,9 +535,10 @@ It does not protect against the following:
   that the daemon may approve matching knocks and joins without asking each
   time, within the rule's caps and lifetime. Those members are `auto`, which
   isn't verification: the short code is still what keeps anyone from sitting in the
-  middle. Rules need the separate-OS-user mode, only the human token can
-  change one, and the one kind so far pins exact identities
-  ([docs/safety.md](docs/safety.md#standing-rules)).
+  middle. Rules need the separate-OS-user mode and only the human token can
+  change one. There are two kinds so far: `pinned` trusts exact identities,
+  and `owner_domain` trusts whoever controls a listed domain's web server,
+  within its caps ([docs/safety.md](docs/safety.md#standing-rules)).
 - **A hostile peer agent.** A member's agent can send text written to
   mislead yours. The daemon marks peer content as untrusted, limits message
   size and rate, and stops reply loops, but this is a behavioural problem
