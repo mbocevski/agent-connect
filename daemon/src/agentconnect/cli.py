@@ -1556,7 +1556,10 @@ def verify(
 
 #: SPEC 11.5: a SAS run on a member a standing rule connected changes its
 #: trust state only.
-VERIFY_UNDER_RULE = "Verifying doesn't widen this connection's access. To do that, use `trust pin`."
+VERIFY_UNDER_RULE = (
+    "Verifying doesn't widen this connection's access: it stays under the standing "
+    "rule that made it."
+)
 
 LABEL = re.compile(r"^[0-9a-f]{8}$")
 

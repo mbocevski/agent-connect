@@ -240,6 +240,7 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     anchor TEXT NOT NULL,
     via TEXT NOT NULL,
     request_id TEXT NOT NULL,
+    rule_hash TEXT NOT NULL,
     approved_at INTEGER NOT NULL,
     ended_at INTEGER,
     PRIMARY KEY (group_id, identity)
@@ -547,7 +548,8 @@ CREATE TABLE IF NOT EXISTS knock_requests (
     purpose TEXT,
     decided_at INTEGER,
     rule TEXT,
-    anchor TEXT
+    anchor TEXT,
+    rule_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS knock_requests_status ON knock_requests (status, lapses_at);
 CREATE TABLE IF NOT EXISTS knocks (
@@ -697,6 +699,7 @@ KNOCK_REQUEST_COLUMNS = (
     "decided_at",
     "rule",
     "anchor",
+    "rule_hash",
 )
 # Without `secret`: only knock_secret() reads it.
 KNOCK_COLUMNS = (
@@ -1072,7 +1075,7 @@ class Store:
     def _migrate_knock_requests(self) -> None:
         """The rule that approved a knock, and its anchor (ADR-007)."""
         columns = {r[0] for r in self._all("SELECT name FROM pragma_table_info('knock_requests')")}
-        for column in ("rule", "anchor"):
+        for column in ("rule", "anchor", "rule_hash"):
             if column not in columns:
                 self._db.execute(f"ALTER TABLE knock_requests ADD COLUMN {column} TEXT")
 
@@ -1979,12 +1982,14 @@ class Store:
     def open_knock_counts(
         self, door_id: str, directory: str, name: str, identity: str
     ) -> tuple[int, int]:
-        """Knocks waiting for the human (``pending``) on ``door_id``, and
-        those of ``identity`` on any door of the listing."""
+        """Knocks waiting for a decision on ``door_id`` (the human's, or a
+        rule's being carried out), and the open knocks of ``identity`` on any
+        door of the listing, including one being approved: SPEC 6.6.3 allows
+        one per identity, whoever decides it."""
         row = self._one(
-            "SELECT COALESCE(SUM(door_id = ?), 0), "
+            "SELECT COALESCE(SUM(door_id = ? AND status IN ('pending', 'auto')), 0), "
             "COALESCE(SUM(identity = ? AND directory = ? AND name = ?), 0) "
-            "FROM knock_requests WHERE status = 'pending'",
+            "FROM knock_requests WHERE status IN ('pending', 'auto', 'approving')",
             door_id,
             identity,
             directory,
@@ -2030,7 +2035,8 @@ class Store:
     def knock_to_human(self, request_id: str) -> bool:
         """A knock a standing rule decided waits for the human instead."""
         cur = self._db.execute(
-            "UPDATE knock_requests SET status = 'pending', rule = NULL, anchor = NULL "
+            "UPDATE knock_requests SET status = 'pending', rule = NULL, anchor = NULL, "
+            "rule_hash = NULL "
             "WHERE request_id = ? AND status = 'auto'",
             (request_id,),
         )
@@ -2293,6 +2299,7 @@ class Store:
         "anchor",
         "via",
         "request_id",
+        "rule_hash",
         "approved_at",
         "ended_at",
     )

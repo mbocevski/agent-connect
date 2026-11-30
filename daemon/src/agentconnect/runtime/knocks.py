@@ -392,6 +392,7 @@ class KnockService:
                     "status": "pending" if approval is None else "auto",
                     "rule": None if approval is None else approval.rule,
                     "anchor": None if approval is None else approval.anchor,
+                    "rule_hash": None if approval is None else approval.hash,
                 },
                 verified.to_secret_bytes(),
             )
@@ -589,6 +590,7 @@ class KnockService:
                             "anchor": row["anchor"],
                             "via": "knock",
                             "request_id": request_id,
+                            "rule_hash": row["rule_hash"],
                             "approved_at": now,
                         }
                     )
@@ -625,7 +627,7 @@ class KnockService:
         row = self._store.knock_request(request_id)
         if row is None or row["status"] != "auto":
             return
-        if not still_approves(self._store, str(row["rule"]), active=self._engine.rules.active):
+        if not self._rule_stands(row):
             self._to_human(row)
             return
         try:
@@ -634,6 +636,20 @@ class KnockService:
             if e.code != "expired":
                 LOG.info("knock_auto_approve_failed", code=e.code)
                 self._to_human(row)
+
+    def _rule_stands(self, row: dict[str, Any]) -> bool:
+        """Whether the rule that decided this knock still approves it, as it
+        was when it decided (:func:`still_approves`)."""
+        request = Request(
+            "knock", str(row["identity"]), directory=str(row["directory"]), name=str(row["name"])
+        )
+        return still_approves(
+            self._store,
+            request,
+            str(row["rule"]),
+            str(row["rule_hash"]),
+            active=self._engine.rules.active,
+        )
 
     def _to_human(self, row: dict[str, Any]) -> None:
         """A knock a rule decided goes to the human after all."""
@@ -762,11 +778,10 @@ class KnockService:
             engine.failpoints.hit("knock_add.after_welcome")
             payload["welcome_sent"] = True
             store.update_outbox(row_seq, payload=payload)
-        if req["rule"] is not None and not still_approves(
-            store, str(req["rule"]), active=engine.rules.active
-        ):
+        if req["rule"] is not None and not self._rule_stands(req):
             # Read again before the group is shown to the agent (ADR-007
-            # Decision 1): disabled meanwhile, so the knocker goes again.
+            # Decision 1): disabled or narrowed meanwhile, so the knocker
+            # goes again.
             self.add_failed(request_id, "rule_disabled")
             return
         released = []
@@ -1468,7 +1483,11 @@ class KnockService:
         """One pass: lapse what is due, purge, and say when next."""
         self.expire_due()
         for r in self._store.knock_requests("auto"):
-            self.approve_auto(str(r["request_id"]))
+            try:
+                self.approve_auto(str(r["request_id"]))
+            except Exception as e:  # one row mustn't stop every pass
+                LOG.warning("knock_auto_approve_failed", error=type(e).__name__)
+                self._to_human(r)
         await self.lapse_due()
         self._purge()
         return self._next_due()

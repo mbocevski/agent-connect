@@ -767,9 +767,14 @@ prove its anchor, such as a domain fetch that fails, sends the request to the
 human, and no later rule is tried. With no match the request waits for the
 human, as before.
 
-The rule is read again before an approved knock's group is shown to the agent:
-if it was disabled meanwhile, the knocker is removed again
-(`knock_approval_failed`, code `rule_disabled`).
+A rule's decision is bound to the rule as it was when it decided. It is checked
+again before the approval is carried out, before an approved knock's group is
+shown to the agent, and before a join's Add is built: the rule must be enabled,
+unchanged, and its anchor must still hold. A rule disabled, narrowed, or removed
+and made again under its name meanwhile stops it. An approved knock's knocker is
+then removed again (`knock_approval_failed`, code `rule_disabled`), and a knock
+not yet carried out, or a join whose Add wasn't built, waits for the human
+instead, with the invite's use given back.
 
 ### `auto` members
 
@@ -784,8 +789,8 @@ the rule's name.
 
 Only the human's `agentconnect verify` makes such a member `verified`, and it
 changes nothing else: the connection stays under its rule. `verify` says so
-before the comparison: "Verifying doesn't widen this connection's access. To do
-that, use `trust pin`."
+before the comparison: "Verifying doesn't widen this connection's access: it
+stays under the standing rule that made it."
 
 No kind of rule can be created yet, so no rule approves anything today.
 

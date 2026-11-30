@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from agentconnect.runtime.trust import KIND_ORDER, KINDS, Anchor, Request
+from agentconnect.runtime.trust import KIND_ORDER, KINDS, Anchor, Request, rule_hash
 
 if TYPE_CHECKING:
     from agentconnect.store import Store
@@ -27,10 +27,12 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Approval:
-    """A rule approved the request: its name and the anchor the agent sees."""
+    """A rule approved the request: its name, the anchor the agent sees, and
+    a hash of the rule's content when it decided (:func:`still_approves`)."""
 
     rule: str
     anchor: str
+    hash: str
 
 
 #: No rule approved, and the request waits for the human.
@@ -64,12 +66,21 @@ def evaluate(store: Store, request: Request, *, active: bool) -> Approval | None
             continue
         if store.live_auto_connection(str(rule["name"]), request.identity):
             continue
-        return Approval(str(rule["name"]), spec.anchor or str(rule["kind"]))
+        return Approval(str(rule["name"]), spec.anchor or str(rule["kind"]), str(rule_hash(rule)))
     return HUMAN
 
 
-def still_approves(store: Store, rule: str, *, active: bool) -> bool:
-    """Whether the rule behind an automatic approval still stands: read again
-    before the group is shown to the agent (Decision 1)."""
-    row = store.trust_rule(rule)
-    return active and row is not None and bool(row["enabled"])
+def still_approves(store: Store, request: Request, rule: str, digest: str, *, active: bool) -> bool:
+    """Whether the rule behind an automatic approval still approves
+    ``request``: read again before the approval is carried out and before
+    the group is shown to the agent (Decision 1). The rule must be the one
+    that decided, unchanged (``digest``, its content hash then): a rule
+    disabled, narrowed, or removed and made again under its name, stops the
+    approval. And its anchor must still hold for the request."""
+    row = store.trust_rule(rule) if active else None
+    if row is None or not row["enabled"] or rule_hash(row) != digest:
+        return False
+    spec = KINDS.get(str(row["kind"]))
+    if spec is None or spec.match is None:
+        return False
+    return spec.match(row["fields"], request) is Anchor.HOLDS

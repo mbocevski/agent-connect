@@ -3310,6 +3310,7 @@ class Engine:
                 "anchor": approval.anchor,
                 "via": "join",
                 "request_id": request_id,
+                "rule_hash": approval.hash,
                 "approved_at": self.now(),
             }
         )
@@ -4490,6 +4491,7 @@ class Engine:
                 msg = "approval or invite no longer available"
                 raise DaemonError("gone", msg)
             self._check_approval_sender(approval)
+            self._check_rule_still_approves(b64(gid), approval)
             verified = self.client.verify_join_request(
                 unb64(approval["request"]), obj, approval["mailbox_id"]
             )
@@ -4678,7 +4680,10 @@ class Engine:
 
     def _fail_intent(self, intent: dict[str, Any], code: str = "failed") -> None:
         if intent["type"] == "add":
-            self.store.set_approval_status(intent["request_id"], "failed")
+            approval = self.store.approval(intent["request_id"])
+            # One a withdrawn rule handed back to the human stays pending.
+            if approval is not None and approval["status"] == "approving":
+                self.store.set_approval_status(intent["request_id"], "failed")
         elif intent["type"] == "knock_add":
             self.knocks.add_failed(str(intent["request_id"]), code)
 
@@ -5138,6 +5143,34 @@ class Engine:
         self._enqueue(
             "commit", approval["group_id"], {"intent": {"type": "add", "request_id": request_id}}
         )
+
+    def _check_rule_still_approves(self, group_id: str, approval: dict[str, Any]) -> None:
+        """Before the Add of a join a standing rule approved is built: the
+        rule must still approve it, as it was when it decided (ADR-007
+        Decision 1). If it doesn't (disabled, narrowed or replaced while the
+        commit waited), the request goes back to the human, the reserved use
+        of the invite with it, and nothing is added."""
+        from agentconnect.runtime.evaluation import still_approves  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
+
+        request_id, identity = str(approval["request_id"]), str(approval["identity"])
+        auto = self.store.auto_connections(group_id).get(identity)
+        if auto is None or auto["request_id"] != request_id or auto["ended_at"] is not None:
+            return
+        request = Request("join", identity, invite_id=str(approval["invite_id"]))
+        if still_approves(
+            self.store,
+            request,
+            str(auto["rule"]),
+            str(auto["rule_hash"]),
+            active=self.rules.active,
+        ):
+            return
+        with self.store.tx():
+            self.store.set_approval_status(request_id, "pending")
+            self.store.end_auto_connection(group_id, identity, self.now())
+        LOG.info("join_rule_withdrawn")
+        raise DaemonError("rule_withdrawn", "the rule no longer approves this request")
 
     def _check_approval_sender(self, approval: dict[str, Any]) -> None:
         """A join approval's request came from the mailbox it names (SPEC 6.2

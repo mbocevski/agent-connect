@@ -392,7 +392,7 @@ class GroupService:
         members = self._engine.store.members(group_id)
         others = [m for m in members if m.identity != self._engine.me]
         verified = sum(1 for m in others if m.verified)
-        auto = self._engine.store.auto_connections(group_id)
+        auto = self._live_auto(group_id)
         return {
             "self": "verified" if others and verified == len(others) else "unverified",
             "verified_members": verified,
@@ -400,12 +400,18 @@ class GroupService:
             "members": len(members),
         }
 
+    def _live_auto(self, group_id: str) -> dict[str, dict[str, Any]]:
+        """The members a rule connected, without connections that ended (an
+        approval that failed, or that went back to the human)."""
+        rows = self._engine.store.auto_connections(group_id)
+        return {k: r for k, r in rows.items() if r["ended_at"] is None}
+
     def trust_of(self, group_id: str, identity: str, verified: bool) -> tuple[str, str | None]:
         """A member's trust state here, and the anchor of the rule that
         connected it, if one did (ADR-007 Decision 2). Only a human's SAS run
         makes it ``verified``, and that changes the state only: the
         connection stays under its rule, so the anchor stays."""
-        row = self._engine.store.auto_connections(group_id).get(identity)
+        row = self._live_auto(group_id).get(identity)
         anchor = None if row is None else str(row["anchor"])
         if verified:
             return "verified", anchor

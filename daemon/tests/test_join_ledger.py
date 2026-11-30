@@ -1012,3 +1012,57 @@ async def test_outside_the_mode_a_rule_approves_no_join(owner: Owner, rng: rando
     await owner.deliver(bob.request(url), bob.mailbox)
     assert len(owner.engine.join_approvals()) == 1
     assert owner.engine.store.auto_connections(group_of(owner, url)) == {}
+
+
+def _build_add(owner: Owner, url: str, request_id: str) -> dict[str, Any]:
+    owner.engine.client._set_time_for_testing(owner.now)
+    return owner.engine._build(
+        unb64(group_of(owner, url)), {"type": "add", "request_id": request_id}
+    )
+
+
+@pytest.mark.parametrize("change", ["disable", "narrow"])
+async def test_a_join_rule_withdrawn_before_the_add_is_built_goes_back_to_the_human(
+    owner: Owner, rng: random.Random, change: str
+) -> None:
+    """The Add may wait (relay down, retries): a rule disabled or narrowed
+    meanwhile adds nobody, and the request and the invite's use go back."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    assert owner.engine.store.uses_taken(invite_id(url)) == 1
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    if change == "disable":
+        owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    else:
+        owner.engine.store.put_trust_rule({**rule, "fields": {"identities": []}})
+    with pytest.raises(DaemonError) as e:
+        _build_add(owner, url, approving["request_id"])
+    assert e.value.code == "rule_withdrawn"
+    owner.engine._fail_intent({"type": "add", "request_id": approving["request_id"]})
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["request_id"] == approving["request_id"]
+    assert owner.engine.store.uses_taken(invite_id(url)) == 0
+    row = owner.engine.store.auto_connections(group_of(owner, url))[bob.client.identity]
+    assert row["ended_at"] is not None
+    # The human may still approve it: then it is theirs, not the rule's.
+    owner.engine.approve(approving["request_id"])
+    assert _build_add(owner, url, approving["request_id"])["welcome"] is not None
+    assert owner.engine.groups.trust_of(group_of(owner, url), bob.client.identity, False) == (
+        "unverified",
+        None,
+    )
+
+
+async def test_a_join_rule_that_still_stands_builds_its_add(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    assert _build_add(owner, url, approving["request_id"])["welcome"] is not None

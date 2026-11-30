@@ -22,7 +22,15 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from agentconnect.runtime.evaluation import Approval, evaluate, still_approves
-from agentconnect.runtime.trust import KIND_ORDER, KINDS, Anchor, Caps, KindSpec, Request
+from agentconnect.runtime.trust import (
+    KIND_ORDER,
+    KINDS,
+    Anchor,
+    Caps,
+    KindSpec,
+    Request,
+    rule_hash,
+)
 from agentconnect.store import GroupRow, Store
 
 ME = "ac:v0:me"
@@ -143,8 +151,11 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
                 assert (None if got is None else got.rule) == want
                 if got is None:
                     continue
-                assert got == Approval(got.rule, str(rules[got.rule]["kind"]))
-                assert still_approves(store, got.rule, active=True)
+                assert got == Approval(
+                    got.rule, str(rules[got.rule]["kind"]), str(rule_hash(rules[got.rule]))
+                )
+                request = Request("knock", identity)
+                assert still_approves(store, request, got.rule, got.hash, active=True)
                 gid = f"g{len(connections)}"
                 store.add_group(_group(gid))
                 store.set_members(gid, {ME: ("owner", []), identity: ("member", [])})
@@ -156,6 +167,7 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
                         "anchor": got.anchor,
                         "via": "knock",
                         "request_id": gid,
+                        "rule_hash": got.hash,
                         "approved_at": 0,
                     }
                 )
@@ -177,15 +189,39 @@ def test_a_kind_without_an_anchor_check_approves_nothing(
     store.close()
 
 
-def test_a_removed_or_disabled_rule_no_longer_stands(tmp_path: Path, rng: random.Random) -> None:
+def _named(got: Approval | None) -> tuple[str, str] | None:
+    return None if got is None else (got.rule, got.anchor)
+
+
+def test_a_decision_stands_only_for_the_rule_as_it_decided(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A rule disabled, narrowed, replaced under its name or removed since
+    it decided, or whose anchor no longer holds, stops the approval."""
     store = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
-    store.put_trust_rule(_rule("a", "open", True, []))
-    assert still_approves(store, "a", active=True)
-    assert not still_approves(store, "a", active=False)
-    store.put_trust_rule(_rule("a", "open", False, []))
-    assert not still_approves(store, "a", active=True)
+    request = Request("knock", IDENTITIES[0])
+    rule = _rule("a", "pinned", True, [IDENTITIES[0], IDENTITIES[1]])
+    store.put_trust_rule(rule)
+    got = evaluate(store, request, active=True)
+    assert got is not None
+
+    def stands() -> bool:
+        return still_approves(store, request, "a", got.hash, active=True)
+
+    assert stands()
+    assert not still_approves(store, request, "a", got.hash, active=False)
+    store.put_trust_rule({**rule, "enabled": False})
+    assert not stands()
+    store.put_trust_rule({**rule, "fields": {"ids": [IDENTITIES[0]]}})  # narrowed
+    assert not stands()
+    store.put_trust_rule(_rule("a", "open", True, []))  # replaced: it would match
+    assert not stands()
+    store.put_trust_rule(rule)
+    assert stands()  # the same rule again: the same content
+    KINDS["pinned"] = _kind("pinned", _domain)  # its check no longer proves it
+    assert not stands()
     store.delete_trust_rule("a")
-    assert not still_approves(store, "a", active=True)
+    assert not stands()
     store.close()
 
 
@@ -214,7 +250,7 @@ def test_each_kind_approves_only_when_its_anchor_holds(
 ) -> None:
     store.put_trust_rule(_rule("r", kind, True, ids))
     got = evaluate(store, Request("knock", PEER), active=True)
-    assert got == (Approval("r", kind) if approves else None)
+    assert _named(got) == (("r", kind) if approves else None)
     assert evaluate(store, Request("knock", PEER), active=False) is None
 
 
@@ -225,13 +261,13 @@ def test_evaluation_stops_at_the_first_unproven_check(store: Store) -> None:
     assert evaluate(store, Request("knock", PEER), active=True) is None
     # A pinned rule comes first in the order, so it still approves.
     store.put_trust_rule(_rule("zz-pinned", "pinned", True, [PEER]))
-    assert evaluate(store, Request("knock", PEER), active=True) == Approval("zz-pinned", "pinned")
+    assert _named(evaluate(store, Request("knock", PEER), active=True)) == ("zz-pinned", "pinned")
     # Another identity isn't covered by the domain rule: the open door takes it.
     other = Request("knock", IDENTITIES[1])
-    assert evaluate(store, other, active=True) == Approval("door", "open")
+    assert _named(evaluate(store, other, active=True)) == ("door", "open")
 
 
 def test_a_disabled_rule_is_skipped_and_doesnt_stop_evaluation(store: Store) -> None:
     store.put_trust_rule(_rule("domain", "owner_domain", False, [PEER]))
     store.put_trust_rule(_rule("door", "open", True, []))
-    assert evaluate(store, Request("knock", PEER), active=True) == Approval("door", "open")
+    assert _named(evaluate(store, Request("knock", PEER), active=True)) == ("door", "open")

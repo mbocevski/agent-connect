@@ -671,7 +671,10 @@ def test_verify_says_it_doesnt_widen_a_connection_a_rule_made(fake: Fake) -> Non
     sas_routes(fake)
     result = fake.run("verify", GID, input="y\ny\n")
     assert result.exit_code == 0, result.output
-    notice = "Verifying doesn't widen this connection's access. To do that, use `trust pin`."
+    notice = (
+        "Verifying doesn't widen this connection's access: it stays under the standing "
+        "rule that made it."
+    )
     assert notice in result.stdout
     fake.routes[f"GET /v0/groups/{GID}"] = group_info()
     sas_routes(fake)

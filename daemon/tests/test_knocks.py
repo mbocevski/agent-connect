@@ -1866,14 +1866,98 @@ async def test_rules_are_tried_from_the_most_specific_anchor(world: World, kinds
     assert (await rule_knock(world, owner, bob))["rule"] == "z-partners"
 
 
-async def test_one_live_connection_per_rule_and_identity(world: World, kinds: None) -> None:
+async def test_one_open_knock_per_identity_whoever_decides_it(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SPEC 6.6.3: a knock a rule decided, or one being approved, counts as
+    the identity's one open knock on the listing."""
     owner = world.node("owner")
     rules_on(owner)
     bob = world.knocker_client()
     put_rule(owner, "partners", "pinned", identities=[bob.identity])
-    assert (await rule_knock(world, owner, bob))["rule"] == "partners"
-    again = await rule_knock(world, owner, bob)
-    assert (again["status"], again["rule"]) == ("pending", None)
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    first = await rule_knock(world, owner, bob)
+    assert first["status"] == "auto"
+    door = world.door()
+    await owner.deliver(owner.add_door(door), world.sealed(door, bob))
+    assert owner.audit()[-1] == "knock_identity_pending"
+    assert [r["request_id"] for r in owner.engine.store.knock_requests()] == [first["request_id"]]
+    put_rule(owner, "partners", "pinned", enabled=False, identities=[bob.identity])
+    await owner.knocks.step()
+    assert [r["identity"] for r in owner.knocks.approvals()] == [bob.identity]
+    monkeypatch.delattr(owner.knocks, "_approve_soon")  # carried out at once again
+    # Being approved counts too.
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    carol = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[carol.identity])
+    assert (await rule_knock(world, owner, carol))["status"] == "approving"
+    door = world.door()
+    await owner.deliver(owner.add_door(door), world.sealed(door, carol))
+    assert owner.audit()[-1] == "knock_identity_pending"
+
+
+async def test_a_rule_narrowed_before_the_reveal_removes_the_knocker(
+    world: World, kinds: None
+) -> None:
+    """Narrowing stops new approvals: one decided, but not yet shown, too."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    assert row["status"] == "approving"
+    put_rule(owner, "partners", "pinned", identities=[])  # bob no longer covered
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    assert owner.engine.store.knock_request(row["request_id"])["status"] == "failed"  # ty: ignore[not-subscriptable]
+    (failed,) = owner.events("knock_approval_failed")
+    assert failed["code"] == "rule_disabled"
+    assert (await owner.rt.agent.list_groups())["groups"] == []
+    assert owner.engine.groups.trust_of(gid, bob.identity, False) == ("unverified", None)
+
+
+@pytest.mark.parametrize(("kind", "identities"), [("owner_domain", []), ("open", [])])
+async def test_a_rule_replaced_under_its_name_during_a_crash_sends_the_knock_to_the_human(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch, kind: str, identities: list[str]
+) -> None:
+    """The decision was the old rule's. A new rule under the same name, even
+    one that would match, decides nothing it didn't decide itself."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    assert row["status"] == "auto"
+    await owner.restart()
+    rules_on(owner)
+    owner.engine.store.delete_trust_rule("partners")
+    put_rule(owner, "partners", kind, identities=identities)
+    await owner.knocks.step()
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert (stored["status"], stored["rule"], stored["anchor"]) == ("pending", None, None)
+    assert _knock_groups(owner) == []
+
+
+async def test_a_bad_row_doesnt_stop_the_timer(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob, carol = world.knocker_client(), world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity, carol.identity])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    await rule_knock(world, owner, bob)
+    await rule_knock(world, owner, carol)
+
+    def broken(*_args: Any, **_kw: Any) -> dict[str, Any]:
+        raise RuntimeError("a row that can't be approved")
+
+    monkeypatch.setattr(owner.knocks, "approve", broken)
+    await owner.knocks.step()  # doesn't raise: each row goes to the human
+    assert sorted(r["identity"] for r in owner.knocks.approvals()) == sorted(
+        [bob.identity, carol.identity]
+    )
 
 
 async def test_a_rule_disabled_before_the_group_is_shown_removes_the_knocker(
@@ -1980,7 +2064,7 @@ async def test_an_approval_that_fails_for_now_is_retried_by_the_timer(
     row = await rule_knock(world, owner, bob)
     assert row["status"] == "auto"  # not the human's: the timer tries again
     assert owner.knocks.approvals() == []
-    monkeypatch.undo()
+    monkeypatch.delattr(owner.knocks, "approve")
     await owner.knocks.step()
     assert owner.engine.store.knock_request(row["request_id"])["status"] == "approving"  # ty: ignore[not-subscriptable]
 
