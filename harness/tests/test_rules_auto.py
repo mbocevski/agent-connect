@@ -480,3 +480,90 @@ async def test_a_member_re_added_by_the_human_is_heard_again(
     await cluster.settle(gid, a.epoch(gid))
     again.daemon.send_message(gid, {"text": "bob, back"})
     assert await a.wait_texts(gid, 1) == ["bob, back"]
+
+
+# -- deliveries still pending when a connection begins ending ---------------------------
+
+
+async def _pending_from_bob(a: Node, b: Node, gid: str) -> str:
+    """Bob's message, received and decided, but not yet taken by alice's
+    agent (its adapter answers RETRY): pending in her inbox."""
+    a.adapter.retry_next = 1_000_000
+    msg_id = b.daemon.send_message(gid, {"text": "from bob, accepted before the end"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "pending")
+    return msg_id
+
+
+def _decisions(a: Node, msg_id: str) -> list[tuple[str, str]]:
+    return [
+        (r["decision"], r["reason"])
+        for r in a.daemon.store.audit(limit=1000)
+        if r["msg_id"] == msg_id
+    ]
+
+
+async def _end(a: Node, cluster: Cluster, gid: str, how: str) -> None:
+    if how == "revoked":
+        await a.daemon.rules.revoke(gid)
+    elif how == "rule_disabled":
+        await a.daemon.rules.disable("partners", end_connections=True)
+    else:
+        rule = a.daemon.store.trust_rule("partners")
+        assert rule is not None
+        a.daemon.store.put_trust_rule({**rule, "caps": {**rule["caps"], "lifetime_secs": 60}})
+        await cluster.advance(120)
+        a.daemon.rules.end_due()
+
+
+@pytest.mark.parametrize("how", ["revoked", "rule_disabled", "lifetime"])
+async def test_a_delivery_still_pending_when_a_connection_ends_never_reaches_the_agent(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Received before the end, but the agent's adapter wasn't taking it yet
+    (a webhook down, an SDK consumer behind): it is dropped in the same step
+    that begins ending the connection, and the adapter, recovered, gets
+    nothing of it."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    msg_id = await _pending_from_bob(a, b, gid)
+    await _end(a, cluster, gid, how)
+    assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
+    assert _decisions(a, msg_id)[-1] == ("drop", "connection_ending")
+    a.adapter.retry_next = 0
+    await a.wait(_gone(a, b, gid))
+    await cluster.advance(600)
+    await a.idle()
+    assert a.adapter.texts(gid) == []
+
+
+async def test_a_delivery_held_for_verification_is_dropped_when_its_connection_ends(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """require_verified holds deliveries until the human verified everyone:
+    one held so from a connection that then ends never goes out, even once
+    the gate opens."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    a.daemon.set_policy(gid, require_verified=True)
+    await a.idle()
+    msg_id = b.daemon.send_message(gid, {"text": "from bob, gated"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "pending")
+    await a.daemon.rules.revoke(gid)
+    assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
+    await a.wait(_gone(a, b, gid))
+    a.daemon.set_policy(gid, require_verified=False)
+    await a.idle()
+    assert a.adapter.texts(gid) == []
+
+
+async def test_a_delivery_that_meets_an_ending_connection_on_its_way_out_is_dropped(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check on the way to the adapter, for a pending row the end's own
+    sweep didn't see: it is dropped there, not handed over."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    msg_id = await _pending_from_bob(a, b, gid)
+    a.daemon.store.set_auto_ending(gid, b.me, "revoked")  # the mark alone, no sweep
+    a.adapter.retry_next = 0
+    await cluster.advance(600)
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped")
+    assert _decisions(a, msg_id)[-1] == ("drop", "connection_ending")
+    assert a.adapter.texts(gid) == []

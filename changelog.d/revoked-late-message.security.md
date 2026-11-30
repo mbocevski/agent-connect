@@ -1,5 +1,6 @@
-- A message a member sent before its rule connection's removal (`trust revoke`,
-  `trust rule disable --end-connections`, or a lifetime end) that reached this
-  daemon after the removal landed was delivered to the agent: the old epoch
-  still decrypts it. Such a message is now dropped, as one received while the
-  connection was ending is.
+- A member's messages could reach the agent after its standing rule's
+  connection ended (`trust revoke`, `trust rule disable --end-connections`, or
+  a lifetime end): one sent before the removal that reached this daemon after it
+  (the old epoch still decrypts it), and one received earlier but still waiting
+  for the agent's adapter (a webhook down, a consumer behind, or held by
+  `require_verified`). Both are now dropped.

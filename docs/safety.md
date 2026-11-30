@@ -848,8 +848,8 @@ Everything here is the human token's. The agent hears of a connection only from
   trust state, and when each ends.
 - **`agentconnect trust revoke <group> [<member>]`** ends one: delivery stops
   both ways at once (the peer's messages are dropped, also one it wrote
-  before its removal that arrives after it, and nothing is sent to the group
-  until it is out), then the instances the connection brought in are removed. If that removal fails for good, you hear
+  before its removal that arrives after it and one received earlier that your
+  agent hasn't taken yet, and nothing is sent to the group until it is out), then the instances the connection brought in are removed. If that removal fails for good, you hear
   `auto_connection_end_failed`, sends stay refused, and revoking it again
   queues the removal again. When the daemon doesn't know which instances the
   connection brought in (the event's `code` is `no_instance`), revoking again

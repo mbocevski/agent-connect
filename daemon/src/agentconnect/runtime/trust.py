@@ -366,6 +366,9 @@ class RuleService:
         group_id, identity = str(connection["group_id"]), str(connection["identity"])
         if connection["ending"] is None:
             engine.store.set_auto_ending(group_id, identity, reason)
+        # What the peer sent before, still waiting for the agent's adapter
+        # (or held for verification), stops here too.
+        engine.drop_pending_from(group_id, identity)
         instances = list(self._instances(connection))
         removal: dict[str, Any] = {
             "type": "remove_instances",

@@ -133,7 +133,14 @@ from agentconnect.runtime.sas import (
     SasService,
 )
 from agentconnect.schemas import normalize
-from agentconnect.store import GROUP_ADAPTERS_KEY, SAS_RESET_NOTICE, GroupRow, OutboxRow, Store
+from agentconnect.store import (
+    GROUP_ADAPTERS_KEY,
+    SAS_RESET_NOTICE,
+    GroupRow,
+    InboxRow,
+    OutboxRow,
+    Store,
+)
 from agentconnect.tasks import cancel_and_wait
 
 LOG = log.get("agentconnect.engine")
@@ -4201,6 +4208,8 @@ class Engine:
                     return
                 if row.delivery is None or self.store.inbox_row_state(row.seq) != "pending":
                     continue
+                if self._drop_if_ending(row):
+                    continue
                 delivery = self._framed(Delivery.from_json(row.delivery), adapter.name)
                 view = self._view(delivery.group_id)
                 if view is None:
@@ -4229,6 +4238,39 @@ class Engine:
                 await self._release(group_id)  # old pending messages stall it by age alone
             elif delivered == 0:
                 return  # nothing left, or only rows that can't go out yet
+
+    def drop_pending_from(self, group_id: str, identity: str) -> None:
+        """Drop the group's deliveries from ``identity`` still waiting for
+        an adapter (received before its connection began ending, not taken
+        yet): in the caller's transaction, so none goes out after it."""
+        for row in self.store.pending_deliveries(group_id):
+            self._drop_if_ending(row, identity)
+
+    def _drop_if_ending(self, row: InboxRow, identity: str | None = None) -> bool:
+        """Drop a pending delivery whose sender's connection is ending or
+        ended (:meth:`_ending`), or, with ``identity``, that is from it.
+        True if it was dropped."""
+        if row.delivery is None or row.group_id is None:
+            return False
+        delivery = Delivery.from_json(row.delivery)
+        sender = delivery.sender.identity
+        if identity is not None and sender != identity:
+            return False
+        if identity is None and self._ending(row.group_id, sender) is None:
+            return False
+        with self.store.tx():
+            self.store.set_inbox_state(row.seq, "dropped")
+            self.safety.audit(
+                row.group_id,
+                "in",
+                sender=sender,
+                msg_id=row.msg_id,
+                kind=delivery.kind,
+                size=len(json.dumps(delivery.inner)),
+                decision=Verdict.DROP,
+                reason="connection_ending",
+            )
+        return True
 
     # -- outbox ---------------------------------------------------------------
 
