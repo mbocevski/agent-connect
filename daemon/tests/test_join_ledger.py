@@ -1491,3 +1491,48 @@ async def test_a_rules_join_approval_is_told_and_audited_for_the_human(
     (entry,) = owner.engine.automatic()
     assert (entry["source"], entry["display_name"], entry["state"]) == ("join", "bob", "auto")
     assert "listing" not in entry
+
+
+async def test_a_rule_approves_no_join_where_this_daemon_cant_remove(
+    owner: Owner, rng: random.Random
+) -> None:
+    """A connection it couldn't end (a lifetime, a revocation) goes to the
+    human: with remove=owner and another owner, this member can't remove."""
+    url = await owner.invite()
+    gid = group_of(owner, url)
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    owner.engine.store.update_group(
+        gid, policy={**group.policy, "owner": "ac:v0:someone-else", "remove": "owner"}
+    )
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert len(owner.engine.join_approvals()) == 1
+    assert owner.engine.store.auto_connections(gid) == {}
+
+
+async def test_a_second_automatic_approval_of_one_identity_is_told(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite(max_uses=5)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    gid = group_of(owner, url)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.client.identity: ("member", [])}
+    )
+    (first,) = owner.engine.store.approvals("approving")
+    owner.engine.store.set_approval_status(first["request_id"], "approved")
+    owner.engine.store.set_members(gid, {owner.engine.me: ("owner", [])})
+    owner.engine.groups.member_gone(gid, {bob.client.identity})
+    owner.clock.advance(3600)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (second,) = owner.engine.store.approvals("approving")
+    told = [
+        e["data"]["request_id"]
+        for e in owner.engine.store.events(limit=1000)
+        if e["type"] == "auto_approved"
+    ]
+    assert told == [first["request_id"], second["request_id"]]

@@ -758,8 +758,10 @@ human's own approvals.
 A rule is tried on a knock after the policy held it and the replay ledger took
 it, and on a join request after the same checks as the human's queue, and only
 in the separate-OS-user mode. A join request is tried only when it proves it
-holds its KeyPackage (SPEC §6.1), never on a replica invite, and only when the
-group has room. Rules are tried in a fixed order, from the most specific anchor
+holds its KeyPackage (SPEC §6.1), never on a replica invite, only when the
+group has room, and only where this daemon may remove members (its owner, or
+an admin where `remove` is `admins`): a connection it couldn't end is the
+human's to make. Rules are tried in a fixed order, from the most specific anchor
 to the least: `pinned`, `introductions`, `owner_domain`, `open`. The first rule
 that is enabled, whose anchor holds, and that has no live connection with this
 identity approves, as the human's approval would. An anchor check that can't
@@ -831,7 +833,7 @@ Everything here is the human token's. The agent hears of a connection only from
 - **Events.** `auto_approved` (`rule`, `anchor`, `source` `knock` or `join`,
   `request_id`, `group_id`, `identity`, `fingerprint`, `detail`, `expires_at`)
   when a rule approves, and `auto_connection_ended` (`rule`, `group_id`,
-  `identity`, `reason`: `lifetime`, `human`, `rule_disabled` or `left`) when its
+  `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled` or `left`) when its
   connection ends. Neither carries a knocker's name or note. Each approval is
   also an audit row: `decision` `auto_approved`, `reason` the anchor, `sender`
   the identity.
@@ -842,9 +844,12 @@ Everything here is the human token's. The agent hears of a connection only from
 - **`agentconnect trust connections`** lists the live ones: rule, anchor,
   trust state, and when each ends.
 - **`agentconnect trust revoke <group> [<member>]`** ends one: delivery stops
-  both ways at once (the peer's messages are dropped, and the agent can't send
-  where only that peer would read it), then the peer is removed. It disables
-  nothing, and says so when a rule still matches.
+  both ways at once (the peer's messages are dropped, and nothing is sent to
+  the group until it is out), then the instances the connection brought in are
+  removed. If that removal fails for good, you hear
+  `auto_connection_end_failed`, sends stay refused, and revoking it again
+  queues the removal again. It disables nothing, and says so when a rule still
+  matches.
 - **`agentconnect trust rule disable <name> --end-connections`** is the kill
   switch: the rule and every connection it made stop in one step, and the
   removals are retried until the relay takes them. Later requests wait for

@@ -222,6 +222,7 @@ HUMAN_EVENTS = (
             "rule_cap_reached",
             "auto_approved",
             "auto_connection_ended",
+            "auto_connection_end_failed",
             "rules_inert",
         }
     )
@@ -3347,11 +3348,19 @@ class Engine:
         if not verified.possession_proven or invite["replica"]:
             return False
         from agentconnect.runtime.evaluation import decide  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.groups import may_remove  # noqa: PLC0415 - import cycle
         from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
 
         group_id = str(invite["group_id"])
         room = self.groups.room(group_id)
-        if room is not None and room < 1:
+        group = self.store.group(group_id)
+        if (
+            (room is not None and room < 1)
+            or group is None
+            or not may_remove(group.policy, self.me)
+        ):
+            # A connection this member couldn't end (a lifetime, a
+            # revocation, the kill switch) is the human's to make.
             return False
         ruled = decide(
             self.store,
@@ -4367,9 +4376,12 @@ class Engine:
                 row.group_id, "send_failed", msg_id=row.payload.get("msg_id"), code=code
             )
         elif row.kind == "commit" and code != BENIGN and not self._knock_row(row):
+            intent = row.payload.get("intent") or {}
+            if intent.get("type") in ("remove", "remove_instances"):
+                # The removal that ends a rule's connection: the human hears.
+                self.rules.removal_failed(row.group_id, str(intent.get("identity")), code)
             # (An approved knock's Add failing is the human's
             # knock_approval_failed, not the agent's to hear.)
-            intent = row.payload.get("intent") or {}
             await self.emit(
                 row.group_id,
                 "commit_failed",
@@ -4856,6 +4868,8 @@ class Engine:
         auto = self.store.auto_connections(group_id).get(identity)
         if auto is None or auto["request_id"] != request_id:
             return False  # the human's approval
+        if auto["ending"] is not None:
+            return True  # revoked, or its rule disabled with its connections
         ends = self.rules.ends_at(auto)
         request = Request("join", identity, invite_id=str(approval["invite_id"]))
         return (
@@ -5386,11 +5400,9 @@ class Engine:
         connection that is ending: delivery stopped both ways (ADR-007
         Decision 8), so nothing is sent."""
         group = self._group_or_raise(group_id)
-        others = {m.identity for m in self.store.members(group_id)} - {self.me}
-        if others and others <= self.store.auto_ending(group_id):
-            raise DaemonError(
-                "connection_ending", "this connection is ending: nothing more is sent"
-            )
+        if self.store.auto_ending(group_id):
+            # A member being removed would read it until its removal lands.
+            raise DaemonError("not_sent", "nothing can be sent to this group right now")
         return group
 
     def _ending(self, group_id: str, identity: str) -> Decision | None:
@@ -5398,7 +5410,7 @@ class Engine:
         its rule disabled with its connections): dropped, delivery having
         stopped in the transaction that ended it (ADR-007 Decision 8)."""
         if identity in self.store.auto_ending(group_id):
-            return Decision(Verdict.DROP, "connection_ending")
+            return Decision(Verdict.DROP, "connection_ending")  # the human's audit only
         return None
 
     def queue_message(  # noqa: PLR0912, PLR0913

@@ -160,6 +160,16 @@ def may_invite(policy: dict[str, Any], identity: str) -> bool:
     )
 
 
+def may_remove(policy: dict[str, Any], identity: str) -> bool:
+    """Whether the policy lets ``identity`` remove other members (SPEC 9.2):
+    the owner, or an admin where ``remove`` is ``admins``."""
+    admins = policy.get("admins")
+    return bool(
+        identity == policy.get("owner")
+        or (policy.get("remove") == "admins" and isinstance(admins, list) and identity in admins)
+    )
+
+
 def planned_policy(
     current: dict[str, Any], intent: dict[str, Any], present: set[str]
 ) -> dict[str, Any]:

@@ -965,9 +965,11 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "_rule_disable",
         "Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode. "
         "`end_connections: true` is the kill switch: in the same transaction every live "
-        "connection the rule made stops delivering both ways, and its peer's removal is "
-        "queued and retried until the relay takes it. Later requests wait for the human, and "
-        "a listing's door stays registered.",
+        "connection the rule made stops delivering both ways, and the removal of its peer's "
+        "instances is queued. Sends to its group are refused (`not_sent`) until that lands; "
+        "if it fails for good, the human gets `auto_connection_end_failed` and they stay "
+        "refused until the human revokes the connection again. Later requests wait for the "
+        "human, and a listing's door stays registered.",
         request={"end_connections?": "bool"},
         response=_RULE,
         human=True,
@@ -997,7 +999,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "/v0/trust/connections/revoke",
         "_trust_revoke",
         "End one connection a standing rule made: delivery stops both ways in this "
-        "transaction, then the peer is removed (retried until the relay takes it). "
+        "transaction, then the instances it brought in are removed. Sends to the group are "
+        "refused (`not_sent`) until that lands; if it fails for good, the human gets "
+        "`auto_connection_end_failed`, and revoking it again queues the removal again. "
         "`identity` may be left out when the group has one such connection. It disables "
         "nothing: `rules_still_matching` names the enabled rules that would connect it again. "
         "`404 not_found` if there is no live connection with that member.",

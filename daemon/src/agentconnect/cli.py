@@ -2182,6 +2182,20 @@ def _commit_rule(
     api = connect(config, human=True)
     preview = api.request("POST", "/v0/trust/rules/preview", body)
     _print_rule(preview["after"], as_json=as_json)
+    before = preview["before"]
+    if before is not None and before.get("fields") != preview["after"].get("fields"):
+        # What it covers changes: the human sees both (a rule's fields say who).
+        _say(
+            f"  fields before  {clean(json.dumps(before['fields'], sort_keys=True))}",
+            as_json=as_json,
+        )
+        after = clean(json.dumps(preview["after"]["fields"], sort_keys=True))
+        _say(f"  fields after   {after}", as_json=as_json)
+    elif before is None:
+        _say(
+            f"  fields  {clean(json.dumps(preview['after']['fields'], sort_keys=True))}",
+            as_json=as_json,
+        )
     if preview["widens"]:
         _say("This lets in more than the rule does now.", as_json=as_json)
     if not _confirm(f"{body['action'].capitalize()} {body['name']}?", yes=yes, as_json=as_json):

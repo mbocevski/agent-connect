@@ -144,12 +144,14 @@ async def test_a_revoked_connection_stops_both_ways_then_ends(
     # Delivery stops in that transaction, both ways.
     with pytest.raises(DaemonError) as e:
         a.daemon.send_message(gid, {"text": "to bob"})
-    assert e.value.code == "connection_ending"
+    assert e.value.code == "not_sent"
     b.daemon.send_message(gid, {"text": "from bob"})
     # Then the removal lands, and the human hears why.
     await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
     assert a.adapter.texts(gid) == []
-    assert ended(a) == [{"rule": "partners", "group_id": gid, "identity": b.me, "reason": "human"}]
+    assert ended(a) == [
+        {"rule": "partners", "group_id": gid, "identity": b.me, "reason": "revoked"}
+    ]
 
 
 async def test_the_kill_switch_ends_every_connection_of_a_rule(
@@ -160,8 +162,84 @@ async def test_the_kill_switch_ends_every_connection_of_a_rule(
     assert rule["enabled"] is False
     with pytest.raises(DaemonError) as e:
         a.daemon.send_message(gid, {"text": "to bob"})
-    assert e.value.code == "connection_ending"
+    assert e.value.code == "not_sent"
     await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
     assert ended(a) == [
         {"rule": "partners", "group_id": gid, "identity": b.me, "reason": "rule_disabled"}
     ]
+
+
+async def _three(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> tuple[Node, Node, Node, str]:
+    """Alice's rule `partners` connected bob and carol to her group."""
+    monkeypatch.setitem(KINDS, PINNED.name, PINNED)
+    a = await cluster.node("alice", auto_approve=False)
+    a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+    b, c = await cluster.node("bob"), await cluster.node("carol")
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    a.daemon.store.put_trust_rule(
+        {
+            "name": "partners",
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": 0,
+            "changed_at": 0,
+            "caps": caps,
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"identities": [b.me, c.me]},
+        }
+    )
+    gid = a.daemon.create_group("Rules", "Members a rule connected")
+    await a.idle()
+    for n, epoch in ((b, 1), (c, 2)):
+        url = (await a.daemon.create_invite(gid))["url"]
+        await n.daemon.accept_invite(url)
+        await n.wait(lambda n=n: n.daemon.store.group(gid) is not None)
+        await cluster.settle(gid, epoch)
+    return a, b, c, gid
+
+
+async def test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Carol is still there, but bob would read it until his removal lands."""
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    await a.daemon.rules.revoke(gid, b.me)
+    with pytest.raises(DaemonError) as e:
+        a.daemon.send_message(gid, {"text": "right after the revoke"})
+    assert e.value.code == "not_sent"
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    a.daemon.send_message(gid, {"text": "once he is gone"})
+
+
+async def test_a_removal_that_fails_for_good_is_told_and_keeps_sends_held(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    real_build = a.daemon._build
+
+    def build(gid_bytes: bytes, intent: dict[str, Any]) -> dict[str, Any]:
+        if intent["type"].startswith("remove"):
+            raise DaemonError("not_permitted", "this member may not remove others")
+        return real_build(gid_bytes, intent)
+
+    monkeypatch.setattr(a.daemon, "_build", build)
+    await a.daemon.rules.revoke(gid, b.me)
+    await a.wait(
+        lambda: any(
+            e["type"] == "auto_connection_end_failed" for e in a.daemon.store.events(limit=1000)
+        )
+    )
+    (failed,) = [
+        e["data"]
+        for e in a.daemon.store.events(limit=1000)
+        if e["type"] == "auto_connection_end_failed"
+    ]
+    assert (failed["rule"], failed["identity"], failed["group_id"]) == ("partners", b.me, gid)
+    with pytest.raises(DaemonError) as e:
+        a.daemon.send_message(gid, {"text": "after a failed removal"})
+    assert e.value.code == "not_sent"
+    # The human acts: revoking again queues the removal again.
+    monkeypatch.setattr(a.daemon, "_build", real_build)
+    await a.daemon.rules.revoke(gid, b.me)
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})

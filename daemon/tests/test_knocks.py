@@ -2625,6 +2625,10 @@ async def test_revoke_needs_a_live_connection_and_names_only_enabled_rules(
     owner = world.node("owner")
     rules_on(owner)
     gid, bob = await connected(world, owner, None)
+    instances = [{"instance_id": "b" * 16, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}]
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob: ("member", instances)}
+    )
     with pytest.raises(Refused) as e:
         await owner.engine.rules.revoke(gid, "ac:v0:nobody")
     assert e.value.code == "not_found"
@@ -2632,9 +2636,11 @@ async def test_revoke_needs_a_live_connection_and_names_only_enabled_rules(
     put_rule(owner, "door", "open")
     out = await owner.engine.rules.revoke(gid, bob)
     assert out["rules_still_matching"] == ["door"]
-    with pytest.raises(Refused) as e:  # already ending
-        await owner.engine.rules.revoke(gid, bob)
-    assert e.value.code == "not_found"
+    # Revoking it again (after a removal that failed) queues no second one.
+    again = await owner.engine.rules.revoke(gid, bob)
+    assert again["status"] == "ending"
+    commits = [r for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert len([r for r in commits if r.payload["intent"]["type"].startswith("remove")]) == 1
     (entry,) = owner.engine.automatic()
     assert entry["state"] == "ending"
     # The peer's messages are dropped while it ends.
@@ -2660,3 +2666,28 @@ async def test_the_disable_route_takes_only_end_connections(world: World, kinds:
         with pytest.raises(Refused) as e:
             await server.handle("POST", "/v0/trust/connections/revoke", headers, body)
         assert e.value.code == "bad_request"
+
+
+async def test_a_revoked_knock_connection_removes_only_its_own_instances(
+    world: World, kinds: None
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 60)
+    instances = [{"instance_id": "a" * 16, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}]
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob: ("member", instances)}
+    )
+    await owner.engine.rules.revoke(gid, bob)
+    intents = [
+        r.payload["intent"]
+        for r in owner.engine.store.outbox()
+        if r.group_id == gid and r.kind == "commit"
+    ]
+    assert {"type": "remove_instances", "identity": bob, "instances": ["a" * 16]} in intents
+    assert not [i for i in intents if i["type"] == "remove"]
+    # The lifetime passes while it ends: no second removal.
+    world.clock.advance(60)
+    await owner.knocks.step()
+    commits = [r.payload["intent"] for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert len([i for i in commits if i["type"].startswith("remove")]) == 1
