@@ -165,6 +165,7 @@ class Client:
         wrapped_welcome: bytes,
         key: str | None = None,
         context: bytes | None = None,
+        replaceable: list[bytes] | None = None,
     ) -> bytes: ...
     def process(
         self, group_id: bytes, message: bytes, key: str | None = None, context: bytes | None = None

@@ -418,6 +418,19 @@ instances this way whatever `remove` says, but not the instance you run the
 command on: that one leaves. Removing another member's instances needs the
 same permission as removing the member.
 
+An instance that was removed, or that left, can be invited back into the
+same group, and so can one that fell out of sync with it (SPEC
+[§8](../SPEC.md#8-relay-protocol), "rejoin with a new
+invite"): it accepts a new invite as any joiner does and reports `joined`
+again. Nothing of its earlier membership carries over. Its view of the
+members, roles and verification comes from the group as it is now, and its
+cards, rule connections, floor, tasks, short-code runs and held messages are
+gone. A send its agent queued for the earlier membership fails
+(`send_failed`, `code: "rejoined"`). The group's adapter list and a loop
+guard's pause stay, since you set them. A Welcome replaces the state an
+instance holds for a group only when it was removed from it, left it, or is
+out of sync with it, never while it is a member in sync.
+
 The removal is a commit, so the route answers `removing` at once. If the
 policy doesn't allow it, the daemon reports `commit_failed` with `intent`
 `remove` or `remove_instances` instead.

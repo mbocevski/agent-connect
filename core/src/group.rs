@@ -685,8 +685,16 @@ impl<S: Store> Client<S> {
         expected: &InviteMeta,
         wrapped: &[u8],
     ) -> Result<Group> {
-        self.join_tx(&Joining::Invite { invite, expected }, wrapped, None)
-            .map(|j| j.value)
+        self.join_tx(
+            &Joining::Invite {
+                invite,
+                expected,
+                replaceable: &[],
+            },
+            wrapped,
+            None,
+        )
+        .map(|j| j.value)
     }
 
     /// [`Client::join_from_wrapped_welcome`], journalled under `key` (e.g.
@@ -709,7 +717,42 @@ impl<S: Store> Client<S> {
         context: &[u8],
     ) -> Result<Journaled<Group>> {
         self.join_tx(
-            &Joining::Invite { invite, expected },
+            &Joining::Invite {
+                invite,
+                expected,
+                replaceable: &[],
+            },
+            wrapped,
+            Some((key, context)),
+        )
+    }
+
+    /// [`Client::join_journaled`] for a member rejoining a group it may still
+    /// hold (SPEC §8, §9.1): when the Welcome's group is one of
+    /// `replaceable`, the group held for it is deleted in the join's own
+    /// transaction (restored if the join fails). A Welcome for a group held
+    /// but not in `replaceable` is refused, as by
+    /// [`Client::join_journaled`]: a Welcome never replaces a group its
+    /// caller didn't give up on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::join_journaled`].
+    pub fn join_journaled_replacing(
+        &self,
+        invite: &InviteSecret,
+        expected: &InviteMeta,
+        wrapped: &[u8],
+        key: &str,
+        context: &[u8],
+        replaceable: &[Vec<u8>],
+    ) -> Result<Journaled<Group>> {
+        self.join_tx(
+            &Joining::Invite {
+                invite,
+                expected,
+                replaceable,
+            },
             wrapped,
             Some((key, context)),
         )
@@ -843,7 +886,9 @@ impl<S: Store> Client<S> {
 
     fn join_inner(&self, joining: &Joining<'_>, wrapped: &[u8]) -> Result<Group> {
         let welcome_bytes = match joining {
-            Joining::Invite { invite, expected } => {
+            Joining::Invite {
+                invite, expected, ..
+            } => {
                 if expected.invite_id != invite.id_b64() {
                     return Err(Error::InviteMismatch);
                 }
@@ -887,6 +932,17 @@ impl<S: Store> Client<S> {
                     .map_err(mls)?;
             if !processed.psks().is_empty() {
                 return Err(Error::InvalidGroupContext("PSKs are not used in v0"));
+            }
+            if let Joining::Invite { replaceable, .. } = joining {
+                // A rejoin: the group held for this id goes, if the caller
+                // gave up on it. Otherwise OpenMLS refuses the Welcome.
+                let gid = processed.unverified_group_info().group_id().clone();
+                if replaceable.iter().any(|r| r.as_slice() == gid.as_slice())
+                    && let Some(mut old) =
+                        MlsGroup::load(self.provider.storage(), &gid).map_err(storage)?
+                {
+                    delete_mls_group(self, &mut old)?;
+                }
             }
             let group_info_exts = processed.unverified_group_info().extensions();
             check_group_info_extensions(group_info_exts)?;
@@ -935,6 +991,10 @@ enum Joining<'a> {
     Invite {
         invite: &'a InviteSecret,
         expected: &'a InviteMeta,
+        /// Groups this client holds that the Welcome may replace (an
+        /// out-of-sync member's rejoin, SPEC §8). Any other group it holds
+        /// already is refused.
+        replaceable: &'a [Vec<u8>],
     },
     /// An approved knock (SPEC §6.6.5): the listing knocked on, and when
     /// the knocker stops waiting.
@@ -3005,6 +3065,8 @@ fn delete_mls_group<S: Store>(client: &Client<S>, mls: &mut MlsGroup) -> Result<
 mod group_mode_tests;
 #[cfg(test)]
 mod knock_tests;
+#[cfg(test)]
+mod rejoin_tests;
 #[cfg(test)]
 mod sas_grind_tests;
 #[cfg(test)]

@@ -1175,7 +1175,11 @@ impl Client {
     ///
     /// With `key`, the join is journalled (ADR-004) with `context`: joining
     /// again under the same key returns the same group instead of failing.
-    #[pyo3(signature = (link, invite_meta, wrapped_welcome, key=None, context=None))]
+    /// `replaceable` (with `key`) names groups this client holds that the
+    /// Welcome may replace: a rejoin after falling out of sync (SPEC §8).
+    /// A Welcome for any other group held already is refused.
+    #[pyo3(signature = (link, invite_meta, wrapped_welcome, key=None, context=None, replaceable=None))]
+    #[allow(clippy::too_many_arguments)]
     fn join<'py>(
         &self,
         py: Python<'py>,
@@ -1184,18 +1188,21 @@ impl Client {
         wrapped_welcome: &[u8],
         key: Option<&str>,
         context: Option<&[u8]>,
+        replaceable: Option<Vec<Vec<u8>>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        let replaceable = replaceable.unwrap_or_default();
         let id = py.detach(|| {
             with_client!(self, |c, groups| {
                 let meta = core::InviteMeta::from_json(invite_meta)?;
                 let g = match key {
                     Some(k) => {
-                        c.join_journaled(
+                        c.join_journaled_replacing(
                             link.0.secret(),
                             &meta,
                             wrapped_welcome,
                             k,
                             context.unwrap_or_default(),
+                            &replaceable,
                         )?
                         .value
                     }

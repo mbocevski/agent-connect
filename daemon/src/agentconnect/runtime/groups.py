@@ -850,6 +850,46 @@ class GroupService:
 
         e._defer(forget)
 
+    async def rejoined(self, group_id: str, meta: dict[str, Any]) -> None:
+        """This instance joined again a group it had a row for: it was removed
+        or left (SPEC §9.1: added again), or it was out of sync and rejoined
+        with a new invite (§8). The core replaced the old MLS state; here the
+        daemon's record of the old membership goes, so none of it carries
+        over: members, roles and verification (the new policy and members
+        come from the core next, :meth:`refresh`), cards, rule connections,
+        floor, tasks, SAS state, safety overrides and holds, a leave under
+        way, and anything queued to send to the old membership, which fails
+        (``send_failed``, code ``rejoined``). The group's adapter list, a
+        loop-guard pause and the inbox stay: the first two are the human's,
+        and what arrived while it was a member was its own."""
+        e = self._engine
+        gid = unb64(group_id)
+        await e._drop_group_holds(group_id)
+        e.store.delete_group_data(group_id)
+        self._end_leave(group_id)
+        self.close_invites(group_id)
+        for key in ("close_pending", "card_held", "trigger_from", "trigger_hop", "trigger_msg"):
+            e.store.kv_delete(f"{key}/{group_id}")
+        e.store.update_group(
+            group_id,
+            name=meta["name"],
+            purpose=meta["purpose"],
+            policy={},
+            status="active",
+            out_of_sync=False,
+            out_of_sync_reason=None,
+            epoch=self._client.epoch(gid),
+            last_own_commit_at=self._now(),
+            msgs_since_commit=0,
+            hidden=False,
+        )
+        for row in e.store.outbox():
+            if row.group_id == group_id:
+                e.store.update_outbox(row.seq, state="failed")
+                await e._row_failed(row, "rejoined")
+        e.sas.on_epoch_changed(group_id, None)
+        e.safety.forget_group(group_id)
+
     # -- leaves ---------------------------------------------------------------
 
     def leaving(self, group_id: str) -> bool:

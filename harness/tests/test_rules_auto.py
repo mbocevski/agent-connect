@@ -469,24 +469,29 @@ async def test_an_abandoned_connections_messages_are_delivered(
     assert await a.wait_texts(gid, 1) == ["from bob, before his removal"]
 
 
+def _status(n: Node, gid: str) -> str | None:
+    g = n.daemon.store.group(gid)
+    return None if g is None else g.status
+
+
 async def test_a_member_re_added_by_the_human_is_heard_again(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Bob's identity, added back by the human after the rule's connection
-    ended (here from a new instance: the old one keeps its removed group),
-    is an ordinary member again, and what it sends reaches the agent."""
+    """Bob's instance, added back by the human after the rule's connection
+    ended, is an ordinary member again, and what it sends reaches the
+    agent."""
     a, b, gid = await _connected_by_rule(cluster, monkeypatch)
     await a.daemon.rules.disable("partners")
     await a.daemon.rules.revoke(gid)
     await a.wait(_gone(a, b, gid))
-    again = await cluster.node("bob-again", identity_of=b)
+    await b.wait(lambda: _status(b, gid) == "removed")
     url = (await a.daemon.create_invite(gid))["url"]
-    await again.daemon.accept_invite(url)
+    await b.daemon.accept_invite(url)
     await a.wait(lambda: len(a.daemon.join_approvals()) == 1)
     a.daemon.approve(a.daemon.join_approvals()[0]["request_id"])
-    await again.wait(lambda: again.daemon.store.group(gid) is not None)
+    await b.wait(lambda: _status(b, gid) == "active")
     await cluster.settle(gid, a.epoch(gid))
-    again.daemon.send_message(gid, {"text": "bob, back"})
+    b.daemon.send_message(gid, {"text": "bob, back"})
     assert await a.wait_texts(gid, 1) == ["bob, back"]
 
 

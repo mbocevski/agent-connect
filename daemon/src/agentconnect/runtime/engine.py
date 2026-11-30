@@ -3648,6 +3648,10 @@ class Engine:
                     wrapped,
                     key=journal_key(sender, msg_id),
                     context=journal_context(env, from_relay=True, invite_id=invite_id),
+                    # A rejoin (SPEC §8, §9.1) may replace only a group this
+                    # instance is no longer in, or fell out of sync with;
+                    # never one it is a working member of.
+                    replaceable=self._replaceable_groups(),
                 )
             except (ac.AgentConnectError, ac.CoreError) as e:
                 reason = _core_error(e)
@@ -3668,14 +3672,26 @@ class Engine:
             LOG.info("welcome_unmatched")
         return joined
 
+    def _replaceable_groups(self) -> list[bytes]:
+        """Groups a Welcome may replace (:meth:`GroupService.rejoined`): those
+        this instance was removed from or left, whose MLS state should be
+        gone already, and those it fell out of sync with."""
+        return [
+            unb64(g.group_id)
+            for g in self.store.groups()
+            if g.status in ("removed", "left") or (g.status == "active" and g.out_of_sync)
+        ]
+
     async def _finish_welcome(self, env: dict[str, Any], invite_id: str, gid: bytes) -> str:
         """Record a journalled join once, consume the entry, ack (ADR-004)."""
         sender, msg_id = str(env["sender"]), str(env["msg_id"])
         group_id = gid_b64(gid)
 
         async def body() -> str:
-            if self.store.group(group_id) is None:
-                meta = json.loads(self.client.meta(gid))
+            meta = json.loads(self.client.meta(gid))
+            if self.store.group(group_id) is not None:
+                await self.groups.rejoined(group_id, meta)
+            else:
                 self.store.add_group(
                     GroupRow(
                         group_id=group_id,
