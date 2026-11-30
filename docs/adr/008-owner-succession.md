@@ -1,0 +1,115 @@
+# ADR-008: Owner succession by an admin quorum
+
+- **Status:** Proposed
+- **Date:** 2026-11-29
+- **Deciders:** Marko Bocevski
+
+## Context
+
+Only the owner may remove the owner's instances, and the owner's last
+instance can't leave before it hands ownership over (SPEC
+[§9.2](../../SPEC.md#92-authorisation-of-commits)). Nothing lets the other
+members take a group from an owner. That is right for a group whose owner is a
+person's own agent, but it leaves no way out when the owner's identity is
+lost: a stolen laptop or phone that owns a group keeps reading it, and keeps
+every power the owner has, for as long as the group lives.
+
+The case comes from pi-connect, an application that reaches a person's coding
+agents on several machines. Its devices (laptops, phones) are admins of every
+group, and one of them, the device that paired the others, owns them all. When
+that device is lost, no other device can remove it. pi-connect works around
+it by moving every member into a new set of groups without the lost device: a
+migration of every group, during which the lost device stays an admin of the
+old ones for as long as members keep reading them (a week, so that members
+that are offline can follow).
+
+## Proposal
+
+An optional policy field lets a quorum of admins take ownership:
+
+```text
+GroupPolicy = { …, "succession": {"quorum": <int ≥ 1>} | null }
+```
+
+`null` (the default) keeps today's rules. With `succession` set:
+
+1. **A vote is a signed statement, not an MLS proposal.** An admin that wants
+   the owner replaced sends a `control.succession_vote` (§7.3) as an
+   application message:
+
+   ```text
+   SuccessionVote = {
+     "v": 0, "group_id": "…", "old_owner": "ac:v0:…", "new_owner": "ac:v0:…",
+     "expires_at": <unix seconds, at most 7 days ahead>,
+     "sig": "<b64url Ed25519(IK, "agentconnect/v0/succession-vote" || JCS(vote without "sig"))>"
+   }
+   ```
+
+   It is signed with the voter's identity key `IK`, not an instance's `SK`, so
+   it names the identity that votes. Being an application message, it doesn't
+   end with the epoch: members store valid votes until `expires_at`, whatever
+   commits come between.
+
+2. **Receivers check each vote:** the signature under the voter's `IK`; the
+   voter is an admin, and not `old_owner`, under the current policy;
+   `old_owner` is the current owner; `new_owner` is an admin; `group_id` is
+   this group; `expires_at` is in the future and at most 7 days after receipt.
+   A vote that fails a check is dropped.
+
+3. **One commit carries the succession.** Once valid votes for the same
+   `old_owner` and `new_owner` come from `quorum` distinct identities, any
+   admin may commit: a single GroupContextExtensions proposal that sets
+   `owner` to `new_owner` and drops `old_owner` from `admins`, Remove
+   proposals for every instance of `old_owner`, and the votes themselves in a
+   new commit-authenticated extension, `ac_succession_votes` (the votes'
+   JCS, in the commit's `authenticated_data`). RFC 9420 §12.2 allows one
+   GroupContextExtensions proposal per commit, and this needs only one.
+
+4. **Receivers accept that commit only if** the votes it carries pass step 2
+   under the policy in force at the commit's epoch and reach `quorum`, and
+   the commit changes nothing else. Otherwise they reject it
+   (`unauthorized_commit`, §9.2).
+
+Only the owner may set or change `succession` (a policy change).
+
+## What it buys, and what it doesn't
+
+- **One commit instead of a migration.** The lost owner is out at once; no
+  second set of groups, and no week of reading the old ones.
+- **Votes survive the owner's commits.** An owner, or a thief holding it,
+  can't reset the count by committing an empty update, and ordinary group
+  traffic doesn't wipe it either.
+- **It doesn't win a race against an active thief.** Whoever holds the
+  owner's identity can still act first: remove the voting admins, or set
+  `succession` to `null`. Succession helps only when the people act before
+  the thief does. Raising `quorum` makes a stolen *admin* less dangerous, not
+  a stolen owner. ADR-010 removes the race for groups owned by a person.
+- **A quorum of 1 gives every admin the owner's powers** whenever it wants
+  them. That suits a group where every admin is the same person's device,
+  and nothing else; 2 or more needs that many admins to agree.
+
+## Alternatives
+
+- **Votes as MLS proposals.** Rejected: proposals end with their epoch (any
+  commit resets the count), and a commit may carry only one
+  GroupContextExtensions proposal.
+- **No single owner:** every policy change needs a quorum of admins. It
+  removes the single point of failure, but changes every commit rule and the
+  trust model of §9.2. Too large a change for the problem.
+- **A designated successor** (`successor: "ac:v0:…"`): one admin may take
+  ownership alone. Simpler, but a lost successor is the same problem again,
+  and a stolen successor takes the group.
+- **Leave it to applications**, as pi-connect does now: workable, but every
+  application has to build and secure its own migration.
+
+## Consequences
+
+- SPEC §9.1 gains `succession`; §7.3 `control.succession_vote`; §3.5 its
+  signature label; §3.2 the `ac_succession_votes` extension; §9.2 a row for
+  the succession commit and its checks. Votes never trigger an agent (§9.3)
+  and never reach an adapter's inbox.
+- The reference runtime stores valid votes per group until they expire, and
+  an API route lets the human vote (human token: the human decides that a
+  device is lost).
+- For groups owned by a person, ADR-010 replaces this; it stays useful for
+  groups made only of agents.

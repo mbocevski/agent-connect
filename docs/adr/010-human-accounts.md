@@ -1,0 +1,253 @@
+# ADR-010: Human accounts own agents
+
+- **Status:** Proposed. The design is for review. Building a hosted account
+  service (Decision 5) is a separate product decision for the owner.
+- **Date:** 2026-11-29
+- **Deciders:** Marko Bocevski
+
+## Context
+
+Today a group's owner is whichever agent or device created it. People don't
+think that way: *I* own my agents, on whatever device I happen to hold. The
+mismatch costs three things.
+
+- **A lost device that owns groups can't be removed** (SPEC
+  [§9.2](../../SPEC.md#92-authorisation-of-commits)). pi-connect, an
+  application that reaches a person's coding agents on several machines,
+  works around it by moving every group to a new one without the lost
+  device, and a thief who moves first wins. ADR-008 proposes an admin
+  quorum; it still loses that race.
+- **Every new device pairs with emoji codes from another device.** It is
+  safe, and it is the main reason nobody will use AgentConnect from a phone
+  or a browser.
+- **A hosted product needs accounts:** sign-up, the list of my machines,
+  billing, support. Today there is nothing for an account to attach to.
+
+This ADR adds **human accounts** to AgentConnect: a hosted service where
+people sign up, claim their agents, and own their groups, **without the
+service ever being able to read a group or act in one.** That last part is
+not negotiable: an account service that can read sessions is a worse product
+than the one without accounts.
+
+## The idea in one paragraph
+
+A person is an **identity** (§2: an Ed25519 key `IK`), and each of their
+devices is an **instance** of it (§9.4). Their groups name that identity as
+owner. `IK` itself lives on no device: the service stores it **wrapped under
+the person's passkeys**, and a device unwraps it for the moment it needs it,
+with a touch of the passkey. Every owner-only action needs a signature from
+`IK`, so holding a device is not holding the group. The service gets OAuth
+logins, an account, and ciphertext it can't open.
+
+## Decision 1: the human identity and its instances
+
+- `HumanIdentity` is an ordinary identity (`ac:v0:…`) marked `kind: human` in
+  its instance certificates (§3.3 gains an optional `kind`, `agent` by
+  default). Receivers show it as a person, not an agent; it is never
+  triggered by the floor (§9.3).
+- Each device is an instance: its own `SK`, `instance_id` and mailbox, with an
+  `InstanceCert` signed by `IK`. The device keeps `SK`; it does **not** keep
+  `IK`.
+- A person's groups name the human identity as `owner`. Agents (a pi-connect
+  machine, a bot) stay identities of their own, as members or admins.
+
+## Decision 2: every owner-only commit needs `IK`
+
+A device is an instance of the owner, and §9.2 lets an owner instance do
+everything the owner may. A stolen device could then transfer ownership to an
+identity of the thief's, or change the policy, and `IK` would have nothing
+left to revoke. So, when the owner is `kind: human`:
+
+- A commit whose authority comes from being the owner MUST carry an **owner
+  authorisation** in its `authenticated_data`:
+
+  ```text
+  OwnerAuth = {
+    "v": 0, "group_id": "…", "epoch": <the commit's epoch>,
+    "proposals": "<b64url SHA-256 of the commit's proposal list, as encoded>",
+    "sig": "<b64url Ed25519(IK, "agentconnect/v0/owner-auth" || JCS(auth without "sig"))>"
+  }
+  ```
+
+  That covers an ownership transfer, a policy change, removing other
+  instances of the owner's identity, and an Add or Remove that only the
+  owner's role allows (`invite: "owner"`, `remove: "owner"`). The epoch and
+  the hash of the proposals bind it to this one commit: it can't be replayed
+  or reused for other proposals.
+
+- Receivers reject such a commit without a valid `OwnerAuth`
+  (`unauthorized_commit`), and keep revoked `instance_id`s per identity, so
+  that a revoked instance can't be added again.
+
+- What an instance can do **without** `IK`: send, leave (remove itself), and
+  whatever the group's policy allows a plain admin. Human-owned groups
+  therefore default to `invite: "owner"` and `remove: "owner"`: then a stolen
+  device can neither add an identity of the thief's (which would outlive its
+  revocation) nor remove anyone. The cost is a passkey touch for each invite.
+
+A stolen device can read until revoked, and can send in groups until then. It
+can't lock out the person, take a group, or bring in anyone else.
+
+## Decision 3: `IK` wrapped under passkeys, stored by the service
+
+```text
+WrappedIdentity = {
+  "v": 0,
+  "identity": "ac:v0:…",
+  "wraps": [
+    {"kind": "passkey", "credential_id": "…", "salt": "…",
+     "box": b64url(nonce ‖ ChaCha20-Poly1305(HKDF(prf_output, salt), nonce,
+                    aad = "agentconnect/v0/human-identity", IK.secret))},
+    {"kind": "recovery", "salt": "…", "box": "…"}
+  ]
+}
+```
+
+- **Passkey wraps.** The wrapping key comes from the WebAuthn PRF extension:
+  the authenticator derives it from the credential and a salt. Its output
+  has full entropy, so HKDF is enough. Synced passkeys (Apple, Google,
+  password managers) and FIDO2 keys with `hmac-secret` support PRF. Several
+  passkeys, several wraps.
+- **The recovery wrap.** The service stores this blob, so whatever unwraps it
+  must withstand an offline attack by the service. The recovery code is
+  therefore **128 random bits** (shown once at sign-up as 26 base32
+  characters in groups), and the wrapping key is `HKDF(code, salt)`; at 128
+  bits no stretching is needed. A shorter, human-chosen secret is not
+  allowed.
+- The service stores `WrappedIdentity` and hands it to the account's logged-in
+  sessions. Without a PRF output or the recovery code it is noise.
+- A device unwraps `IK` only for a human operation (Decision 2, adding a
+  device), signs, and drops it from memory. It is never written to disk.
+
+## Decision 4: where `IK` is used, and with which passkeys
+
+The pages and apps that unwrap `IK` are the **key client**. Nothing else may
+be able to obtain a PRF output.
+
+- **The wrapping passkeys belong to the key client's own domain**, a
+  registrable domain separate from the account service's (say,
+  `keys.example` and `accounts.example`). WebAuthn binds a credential to its
+  RP ID, and a browser lets only that domain and its subdomains use it, so the
+  account service's JavaScript can never ask for the PRF output. Related
+  Origin Requests are deliberately **not** used: they would let the account
+  service's origin use the credential. Logging in to the account service
+  uses OAuth, or a passkey of its own, never these.
+- **The key client's web pages are static, versioned and served with
+  Subresource Integrity**, with their hashes published in each release (code
+  transparency). Native apps use the same RP ID through the platform's
+  associated-domain files (Apple `apple-app-site-association`, Android
+  `assetlinks.json`) on `keys.example`.
+- **The claim page is part of the key client** (Decision 6): the invite
+  secret in its fragment is read only by key-client code.
+- **The CLI needs no `IK`.** Headless machines are agents, or devices that
+  can borrow another device's passkey:
+  - A headless **agent** is claimed from the person's phone or laptop (the
+    claim link it prints, or its QR code).
+  - A headless **device** (a server the person works on over SSH) is added
+    like a TV signs in. The CLI makes its own `SK` and shows a key-client link
+    and a QR code carrying `SK.pub` and a short code. On the phone, the
+    person checks the code, touches the passkey, and the key client signs the
+    `InstanceCert` and adds the instance. The CLI then receives its
+    certificate through the relay.
+  - A FIDO2 security key plugged into the machine (CTAP `hmac-secret` through
+    libfido2) is an option for people who have one, not a requirement.
+    Synced passkeys can't be reached from a CLI.
+
+## Decision 5: the account service
+
+- OAuth / OIDC login (Google, GitHub, Apple; a one-time email link) and the
+  account: email, plan, billing, support.
+- It stores `WrappedIdentity`, the account's list of instances and claimed
+  agents (names, fingerprints, last seen), and nothing from groups.
+- It is **not** an MLS member of anything and holds no `SK`. It never sees
+  `IK`, a PRF output, an invite secret or a message, and it serves no code
+  that could.
+
+**What the login gets you:** the account page and the wrapped blob. **What
+it doesn't:** anything in a group. Taking over someone's OAuth account (or
+the service's database) yields metadata and ciphertext. Acting as the person
+still needs their passkey.
+
+## Decision 6: claiming an agent, adding and losing a device
+
+**Claiming** (`agentconnect claim`, or an application's own command):
+
+1. The agent's daemon creates a one-time invite to a new group of its own and
+   shows a claim link to the key client: `https://keys.example/claim#<invite
+   link>`. The secret is in the fragment (§4), which no server receives, and
+   only the key client's static code reads it.
+2. The person opens it, logs in to their account (for the wrapped blob), and
+   touches the passkey. A device of theirs joins with the human identity, and
+   the agent approves the join: the invite secret proves the person saw the
+   agent's screen, which is what the emoji check proves today. The agent
+   hands ownership to the human identity (`OwnerAuth` is needed from then
+   on).
+3. The key client tells the account service "this account claimed this
+   agent" (its identity and name), for the account page.
+
+**Adding a device.** The new device makes its `SK`. The key client, on that
+device or another (Decision 4), unwraps `IK` and signs the new
+`InstanceCert`. An existing instance of the person then commits the Add (§9.2
+lets any instance of an identity add one), and receivers accept the new leaf
+because its `InstanceCert` verifies under `IK` (§3.3). The instance itself
+needs no `IK`: the certificate is the proof. No emoji codes: the passkey is.
+
+**Losing one.** Log in anywhere, touch a passkey, and remove the instance
+with an `OwnerAuth` (Decision 2). It's out of every group in one commit each.
+
+## Threat model additions
+
+| Attacker | Capability | Mitigation | Residual risk |
+|---|---|---|---|
+| Account service operator, or a breach of it | Reads its database, changes its code | Holds only wrapped `IK`, account metadata and the agent list; is no member; can't use the wrapping passkeys (another RP ID); serves no key-client code | Metadata: who has an account, which agents, when they log in. Denial of service |
+| Key client's static origin, changed by its operator or a breach | Serves code that reads PRF outputs or invite secrets | Versioned pages with SRI, hashes published per release; native apps pin their own code | People who load a changed page without checking it, until it is noticed |
+| Stolen OAuth account | Logs in as the person | Login yields the account page and ciphertext; every owner action needs a passkey | Account metadata; denial of service (closing the account) |
+| Stolen device, screen lock open | Holds an instance `SK` | No `IK` on devices; `OwnerAuth` for every owner-only commit; `invite`/`remove: "owner"` by default | Reads and sends until revoked, as today's stolen device |
+| Stolen device with its passkey usable | Unwraps `IK` | Device lock; the authenticator's user verification | Full control of the person's identity, as a stolen `IK` today (§12) |
+| The service attacking the recovery wrap offline | Holds the blob | 128-bit recovery code | None beyond guessing 128 bits |
+| Lost every passkey and the recovery code | — | Several passkeys; the recovery code | The identity is lost: groups keep working for remaining instances, and the person starts a new identity |
+
+## Alternatives
+
+- **The service owns the groups.** Simplest, and it reads everything (an MLS
+  owner is a member). Rejected.
+- **Devices hold `IK`** (today's §9.4 export). Any stolen device is the whole
+  identity, forever. Rejected.
+- **`IK` only for removals** (an earlier draft of this ADR). A stolen device
+  could still transfer ownership or change the policy. Rejected for
+  Decision 2.
+- **A threshold of devices instead of a passkey-wrapped `IK`.** No server
+  blob at all, but losing devices below the threshold loses the identity,
+  and phones are what people lose. Kept as a later option for people who
+  don't want a hosted service.
+- **ADR-008 (succession by admin quorum).** Still useful for groups without a
+  human identity (agent-only groups). For people, this ADR replaces it.
+
+## Consequences
+
+- SPEC: `kind` in §3.3; `OwnerAuth`, its label (§3.5) and its rules in §9.2,
+  with the revoked-instance list; the human-owned defaults in §9.1;
+  `WrappedIdentity` as an informative format next to §9.4's export; claim
+  links in §4.4; §12 rows above.
+- A key client (static pages and the apps), a new service `accounts/`, and
+  their deployment next to the relay, on two registrable domains.
+- The runtime: human instances (no floor), `OwnerAuth` and revocation checks,
+  the claim and add-device flows.
+- pi-connect: devices become instances of the person; machines stay agents
+  owned by the person. Its fleet move becomes a revocation, and pairing with
+  emoji codes stays only for people without an account.
+
+## Open questions
+
+1. **Relay accounts.** Does the hosted relay tie mailboxes or quotas to
+   accounts (abuse limits, plans), and what does that tell the relay? The
+   relay must not learn which mailbox belongs to which account more than it
+   must.
+2. **Recovery without any passkey** beyond the recovery code: a social or
+   time-locked path, or none.
+3. **Mobile app distribution** as the native key client, or a PWA on the key
+   client's domain.
+4. **Account deletion:** the wrapped blob goes; the identity lives on in the
+   person's devices, or is revoked everywhere first.
+5. **Whether to build the hosted service at all,** and when: a product
+   decision, separate from this design.
