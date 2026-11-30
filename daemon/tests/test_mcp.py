@@ -379,7 +379,7 @@ async def test_closing_the_reader_ends_it() -> None:
     reader = LineReader(r)
     await reader.open()
     reading = asyncio.ensure_future(anext(aiter(reader), None))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the read starts
     reader.close()
     assert await asyncio.wait_for(reading, 5) is None
     os.close(w)

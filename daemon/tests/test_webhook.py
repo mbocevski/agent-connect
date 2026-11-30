@@ -192,7 +192,7 @@ async def test_a_failed_event_raises_and_is_retried_in_order(
         await adapter.on_event(GROUP, Event("a", "g1", {}, "e1"))
     receiver.fail = None
     receiver.requests.clear()
-    for _ in range(20):
+    for _ in range(20):  # bounded by loop turns on the fake clock, not a poll
         if receiver.requests:
             break
         fake_clock.advance(300)
@@ -203,7 +203,7 @@ async def test_a_failed_event_raises_and_is_retried_in_order(
 
 
 async def adapter_idle(adapter: WebhookAdapter) -> None:
-    for _ in range(50):
+    for _ in range(50):  # bounded by loop turns, not a poll
         if not adapter._events:
             return
         await asyncio.sleep(0)

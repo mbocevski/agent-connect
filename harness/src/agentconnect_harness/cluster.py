@@ -85,7 +85,7 @@ async def handed_over(nodes: list[Node]) -> None:
             if getattr(n.daemon, "running", False) and n.daemon.store.unnotified_events()
         ]
 
-    for _ in range(HANDOVER_TURNS):
+    for _ in range(HANDOVER_TURNS):  # bounded by loop turns (HANDOVER_TURNS), not a poll
         if not waiting():
             return
         await asyncio.sleep(0)
@@ -699,7 +699,7 @@ class Cluster:
     async def advance(self, seconds: float) -> None:
         """Advance the shared clock and let woken timers run."""
         self.clock.advance(seconds)
-        for _ in range(5):
+        for _ in range(5):  # loop turns, not a poll: the woken timers run
             await asyncio.sleep(0)
 
     async def close(self) -> None:

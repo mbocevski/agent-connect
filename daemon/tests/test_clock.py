@@ -56,10 +56,10 @@ async def test_fake_sleep_wakes_only_when_time_passes(fake_clock: FakeClock) -> 
         done.append(name)
 
     tasks = [asyncio.ensure_future(nap("short", 1)), asyncio.ensure_future(nap("long", 10))]
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the sleepers register
     assert fake_clock.sleepers == 2
     fake_clock.advance(0.5)
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: what the advance woke runs
     assert done == []
     fake_clock.advance(0.5)
     await tasks[0]
@@ -73,7 +73,7 @@ async def test_fake_sleep_wakes_only_when_time_passes(fake_clock: FakeClock) -> 
 
 async def test_cancelled_sleep_is_unregistered(fake_clock: FakeClock) -> None:
     task = asyncio.ensure_future(fake_clock.sleep(5))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the sleeper registers
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -104,7 +104,7 @@ async def test_a_deadline_sleep_is_not_counted_as_a_sleeper() -> None:
     clock = FakeClock()
     deadline = asyncio.ensure_future(clock.sleep(10, deadline=True))
     pause = asyncio.ensure_future(clock.sleep(5))
-    for _ in range(5):
+    for _ in range(5):  # loop turns, not a poll: the pause registers
         await asyncio.sleep(0)
     assert clock.sleepers == 1
     clock.advance(10)
@@ -117,10 +117,10 @@ async def test_sleep_until_is_set_against_the_clock_itself() -> None:
     target = unix_seconds(clock) + 10
     waiter = asyncio.ensure_future(clock.sleep_until(target, deadline=True))
     clock.advance(4)  # before the timer even started: it still ends at target
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the waiter registers
     assert clock.sleepers == 0  # a deadline, not a retry pause
     clock.advance(5)
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: what the advance woke runs
     assert not waiter.done()
     clock.advance(1)
     await asyncio.wait_for(waiter, 1)

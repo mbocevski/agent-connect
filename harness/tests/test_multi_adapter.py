@@ -230,7 +230,7 @@ async def until(predicate: Callable[[], bool]) -> None:
 
     async def loop() -> None:
         while not predicate():  # noqa: ASYNC110 - nothing to wait on after a crash
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), WAIT)
 
@@ -585,7 +585,7 @@ async def test_an_adapter_taken_out_gets_nothing_more_of_its_batch(
     await a.wait(lambda: not a.daemon.store.pending_deliveries())
     gated.go.set()
     await gated.wait_for(lambda: len(gated.texts(gid)) >= 1, WAIT)
-    for _ in range(20):
+    for _ in range(20):  # loop turns, not a poll: then no more was handed over
         await asyncio.sleep(0)
     assert gated.texts(gid) == ["one"], "only the one already in its hands"
 

@@ -56,7 +56,7 @@ def delivery(
 async def until(predicate: Callable[[], bool]) -> None:
     async def loop() -> None:
         while not predicate():  # noqa: ASYNC110 - nothing announces it
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), 5)
 
@@ -155,7 +155,7 @@ async def test_a_take_times_out_on_the_runtime_clock(
     waiting = asyncio.ensure_future(take(queue, wait_secs=MAX_WAIT_SECS * 10))
     await until(lambda: queue.waiting == 1)
     clock.advance(MAX_WAIT_SECS - 1)
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the woken waiter runs
     assert not waiting.done()
     clock.advance(2)  # the wait is capped at MAX_WAIT_SECS
     assert await asyncio.wait_for(waiting, 5) == ([], False)

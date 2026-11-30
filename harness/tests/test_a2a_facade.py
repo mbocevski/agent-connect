@@ -368,7 +368,7 @@ async def poll_task(f: Facade, task_id: str, state: int) -> Any:
             task = await f.client.get_task(GetTaskRequest(id=task_id))
             if task.status.state == state:
                 return task
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     return await asyncio.wait_for(loop(), WAIT)
 

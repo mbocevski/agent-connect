@@ -680,7 +680,7 @@ async def _parked(a: Node, b: Node, gid: str, park: Callable[[], Any]) -> str:
 
     async def waiting() -> None:
         while not inner.waiting:  # noqa: ASYNC110
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(waiting(), WAIT)
     return msg_id
@@ -777,7 +777,7 @@ async def test_a_delivery_parked_in_two_adapters_reaches_neither_after_the_end(
 
     async def both_waiting() -> None:
         while not all(adapter.waiting for adapter in built.values()):  # noqa: ASYNC110
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(both_waiting(), WAIT)
     await a.daemon.rules.revoke(gid)

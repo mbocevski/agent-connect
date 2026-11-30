@@ -47,7 +47,7 @@ def agent_dir() -> Iterator[Path]:
 async def until(predicate: Callable[[], bool]) -> None:
     async def loop() -> None:
         while not predicate():  # noqa: ASYNC110 - the server announces nothing
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), WAIT)
 

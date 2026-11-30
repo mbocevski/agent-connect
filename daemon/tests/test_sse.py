@@ -180,12 +180,12 @@ async def test_an_empty_feed_has_last_seq_zero(store: Store) -> None:
 
 async def test_wait_listeners(hub: SseAdapter) -> None:
     waiter = asyncio.create_task(hub.wait_listeners(1))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the waiter starts
     assert not waiter.done()
     sub = hub.subscribe(None, None)
     await waiter
     gone = asyncio.create_task(hub.wait_listeners(0))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # one turn: the waiter starts
     hub.unsubscribe(sub)
     await gone
 
@@ -256,7 +256,7 @@ async def test_the_purger_runs_on_the_clock(store: Store, fake_clock: FakeClock)
         await asyncio.sleep(0)  # the purger is now waiting on the clock
     await put(hub, G1, "m1")
     fake_clock.advance(700)
-    for _ in range(10):
+    for _ in range(10):  # loop turns, not a poll: the woken purger runs
         await asyncio.sleep(0)
     assert store.feed_since(0) == []
     await hub.close()

@@ -72,6 +72,6 @@ async def test_a_close_that_finishes_says_nothing(
 ) -> None:
     monkeypatch.setattr(cluster_module, "CLOSE_STALL_SECS", 0.0)
     await _cluster(tmp_path, _Quick(), _Quick()).close()
-    for _ in range(5):
+    for _ in range(5):  # loop turns, not a poll: anything left would log now
         await asyncio.sleep(0)
     assert capsys.readouterr().err == ""

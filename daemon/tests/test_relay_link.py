@@ -526,7 +526,7 @@ async def test_rest_signs_again_once_when_a_restarted_relay_says_when(
         "http://relay.test/", "relay.test", inst, fake_clock, httpx.MockTransport(handle)
     )
     task = asyncio.ensure_future(rest.revoke_invite("i"))
-    for _ in range(100):
+    for _ in range(100):  # bounded by loop turns on the fake clock, not a poll
         if fake_clock.sleepers:
             break
         await asyncio.sleep(0)
@@ -551,7 +551,7 @@ async def test_rest_signs_again_once_when_a_restarted_relay_says_when(
                 break
             if fake_clock.sleepers:
                 fake_clock.advance(1)
-            await asyncio.sleep(0)
+            await asyncio.sleep(0)  # bounded by loop turns on the fake clock, not a poll
         with pytest.raises(RelayError) as err:
             await asyncio.wait_for(task, 5)
         assert err.value.code == refusal[0]["code"]
