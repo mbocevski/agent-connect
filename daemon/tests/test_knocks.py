@@ -1965,6 +1965,42 @@ async def test_a_rule_disabled_during_a_crash_leaves_the_knock_to_the_human(
     assert len(owner.events("knock_received")) == 1
 
 
+async def test_an_approval_that_fails_for_now_is_retried_by_the_timer(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+
+    def transient(*_args: Any, **_kw: Any) -> dict[str, Any]:
+        raise TransientError(None, "storage")
+
+    monkeypatch.setattr(owner.knocks, "approve", transient)
+    row = await rule_knock(world, owner, bob)
+    assert row["status"] == "auto"  # not the human's: the timer tries again
+    assert owner.knocks.approvals() == []
+    monkeypatch.undo()
+    await owner.knocks.step()
+    assert owner.engine.store.knock_request(row["request_id"])["status"] == "approving"  # ty: ignore[not-subscriptable]
+
+
+async def test_a_rules_decision_lapses_with_its_knock(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    world.clock.advance(LAPSE_SECS - 60)  # too late for an Add
+    owner.knocks.approve_auto(str(row["request_id"]))
+    assert owner.engine.store.knock_request(row["request_id"])["status"] == "expired"  # ty: ignore[not-subscriptable]
+    assert _knock_groups(owner) == []
+    assert owner.knocks.approvals() == []
+
+
 async def test_a_rule_disabled_before_its_approval_leaves_the_knock_to_the_human(
     world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
