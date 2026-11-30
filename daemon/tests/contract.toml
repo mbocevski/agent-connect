@@ -130,6 +130,7 @@
 "test_groups.py::test_who_may_invite" = "uses may_invite from agentconnect.runtime.groups"
 "test_human_only_routes.py::test_every_route_is_classified_and_the_deciding_ones_need_the_human_token" = "uses ROUTE_SPECS from agentconnect.runtime.api"
 "test_human_only_routes.py::test_provisioning_a_replica_is_the_clis_alone" = "uses ROUTE_SPECS from agentconnect.runtime.api"
+"test_human_only_routes.py::test_rejoining_a_group_is_the_humans" = "uses ApiError from agentconnect.runtime.api"
 "test_human_only_routes.py::test_role_and_ownership_routes_need_the_human_token" = "uses ROUTE_SPECS from agentconnect.runtime.api"
 "test_identity.py::test_addressee_names_who_is_triggered" = "uses addressed_to_me from agentconnect.runtime.engine"
 "test_identity.py::test_addressing_follows_floor_modes" = "uses addressed_to_me from agentconnect.runtime.engine"
