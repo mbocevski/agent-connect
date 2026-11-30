@@ -170,6 +170,13 @@ def _scrubbed(payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# The schema this code leaves a file at, after the migrations below: kept as
+# the file's `user_version`, so the Rust runtime (ADR-011), which doesn't
+# migrate, can refuse a file it doesn't know. Raise it with every schema
+# change; `testdata/store-schema.json` records each version's schema, and
+# `test_store_schema.py` fails a change that doesn't.
+SCHEMA_VERSION = 1
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS groups (
     group_id TEXT PRIMARY KEY,
@@ -1081,6 +1088,7 @@ class Store:
             "CREATE INDEX IF NOT EXISTS transcript_group ON transcript (group_id, seq);"
             "CREATE INDEX IF NOT EXISTS transcript_sender ON transcript (group_id, sender, seq);"
         )
+        self._db.executescript(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def _migrate_delivery(self) -> None:
         """Columns and totals group mode and per-adapter delivery added

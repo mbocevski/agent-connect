@@ -5,17 +5,22 @@ default_stages: [pre-commit]
 repos:
   - repo: builtin
     hooks:
-      # Vendored vectors stay byte-for-byte as published (testdata/MANIFEST.json).
+      # Vendored vectors stay byte-for-byte as published (testdata/MANIFEST.json),
+      # and so do the files of the fixture data directory (key files included).
       - id: trailing-whitespace
-        exclude: ^testdata/(sas-emoji|hpke-pq-test-vectors)\.json$
+        exclude: ^testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)
       - id: end-of-file-fixer
-        exclude: ^testdata/(sas-emoji|hpke-pq-test-vectors)\.json$
+        exclude: ^testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)
       - id: check-yaml
       - id: check-toml
       - id: check-json
       - id: check-merge-conflict
       - id: check-case-conflict
       - id: check-added-large-files
+        # A data directory the Python runtime made, which the Rust runtime
+        # must open (ADR-011): an encrypted database is as large as its
+        # pages, and those don't compress.
+        exclude: ^testdata/data-dir/
       - id: check-executables-have-shebangs
       - id: check-shebang-scripts-are-executable
 

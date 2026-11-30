@@ -1,59 +1,72 @@
 //! The runtime's storage: its records, kept in transactions (ADR-003,
 //! ADR-004).
+//!
+//! The seam is SQL. The daemon database is a relational schema the Python
+//! store made (ADR-003), and the browser keeps that same schema in SQLite
+//! on OPFS (ADR-011 §4, spike B), so the runtime reads and writes it with
+//! statements on every platform.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use agentconnect_core::DbKey;
+pub use agentconnect_core::db::{Executed, SqlValue};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params_from_iter};
 
 /// A storage failure. A transaction that fails changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
-    /// The backend failed (I/O, a corrupt page, a lost lock).
+    /// The backend failed (I/O, a corrupt page, a SQL error).
     #[error("storage: {0}")]
     Backend(String),
     /// The caller's transaction gave up; nothing it wrote is kept.
     #[error("transaction aborted: {0}")]
     Aborted(String),
+    /// The key doesn't decrypt the file, or the file isn't an encrypted
+    /// database.
+    #[error("the database key doesn't open this file")]
+    WrongKey,
+    /// The file is at a schema version this runtime doesn't know. The
+    /// runtime doesn't migrate: the Python store owns the migrations
+    /// (ADR-011, phase 1).
+    #[error("database schema version {found}; this runtime knows only {known}")]
+    UnknownSchema {
+        /// The file's version (`PRAGMA user_version`).
+        found: i64,
+        /// The version this runtime reads and writes.
+        known: i64,
+    },
 }
 
-/// Keys and values, in key order.
-pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+fn backend(e: impl std::fmt::Display) -> StorageError {
+    StorageError::Backend(e.to_string())
+}
 
-/// The reads and writes of one transaction, on named tables of keys and
-/// values.
+/// Rows of a query, each with one value per column.
+pub type Rows = Vec<Vec<SqlValue>>;
+
+/// The statements of one transaction.
 pub trait Tx {
-    /// The value under `key` in `table`, as this transaction sees it.
+    /// Runs one statement and returns the rows it produces. `params` bind
+    /// to `?` placeholders in order.
     ///
     /// # Errors
     ///
     /// [`StorageError::Backend`].
-    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError>;
+    fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, StorageError>;
 
-    /// Write `value` under `key` in `table`.
+    /// Runs one statement for its effect.
     ///
     /// # Errors
     ///
     /// [`StorageError::Backend`].
-    fn put(&mut self, table: &str, key: &[u8], value: &[u8]) -> Result<(), StorageError>;
-
-    /// Delete `key` from `table`; whether it was there.
-    ///
-    /// # Errors
-    ///
-    /// [`StorageError::Backend`].
-    fn delete(&mut self, table: &str, key: &[u8]) -> Result<bool, StorageError>;
-
-    /// Every key and value in `table` whose key starts with `prefix`, in key
-    /// order.
-    ///
-    /// # Errors
-    ///
-    /// [`StorageError::Backend`].
-    fn scan(&self, table: &str, prefix: &[u8]) -> Result<Rows, StorageError>;
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<Executed, StorageError>;
 }
 
 /// Where the runtime keeps its records. The processing journal (ADR-004)
 /// relies on one property: what a transaction writes is kept all together
-/// or not at all, whether the closure fails or the process dies in it.
+/// or not at all, whether the closure fails, panics, or the process dies
+/// in it.
 ///
 /// A transaction is a **synchronous** closure: it can't `await`, so the
 /// store lock is never held across an await, and so never while waiting
@@ -71,52 +84,101 @@ pub trait Storage: Send + Sync {
     ) -> Result<R, StorageError>;
 }
 
-type Tables = BTreeMap<(String, Vec<u8>), Vec<u8>>;
+/// One SQLite connection behind a lock: what both implementations are.
+struct Sql {
+    conn: Mutex<Connection>,
+}
 
-/// [`Storage`] in memory, for tests: a transaction works on a copy and
-/// replaces the original only when it succeeds.
-#[derive(Debug, Default)]
+struct SqlTx<'c>(&'c rusqlite::Transaction<'c>);
+
+impl Tx for SqlTx<'_> {
+    fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, StorageError> {
+        let mut stmt = self.0.prepare_cached(sql).map_err(backend)?;
+        let width = stmt.column_count();
+        let mut rows = stmt.query(params_from_iter(params)).map_err(backend)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(backend)? {
+            out.push(
+                (0..width)
+                    .map(|i| row.get::<_, SqlValue>(i))
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(backend)?,
+            );
+        }
+        Ok(out)
+    }
+
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<Executed, StorageError> {
+        let mut stmt = self.0.prepare_cached(sql).map_err(backend)?;
+        let mut rows = stmt.query(params_from_iter(params)).map_err(backend)?;
+        while rows.next().map_err(backend)?.is_some() {}
+        Ok(Executed {
+            changes: self.0.changes(),
+            last_insert_rowid: self.0.last_insert_rowid(),
+        })
+    }
+}
+
+impl Sql {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A panic in an earlier transaction poisons the lock, but its
+        // transaction rolled back as it unwound: the file is as the last
+        // commit left it.
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn transaction<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let mut conn = self.lock();
+        // IMMEDIATE: the write lock is taken at the start, so a transaction
+        // never fails half-way for want of it. Dropped without a commit (an
+        // error, a panic) it rolls back.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let out = f(&mut SqlTx(&tx))?;
+        tx.commit().map_err(backend)?;
+        Ok(out)
+    }
+}
+
+/// [`Storage`] in memory, for tests: an unencrypted SQLite database that
+/// never touches the disk.
 pub struct MemoryStorage {
-    tables: Mutex<Tables>,
+    sql: Sql,
 }
 
 impl MemoryStorage {
-    /// An empty store.
+    /// An empty database.
+    ///
+    /// # Panics
+    ///
+    /// If SQLite can't open an in-memory database.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            sql: Sql::new(Connection::open_in_memory().expect("an in-memory SQLite database")),
+        }
     }
 }
 
-struct MemoryTx {
-    tables: Tables,
+impl Default for MemoryStorage {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-impl Tx for MemoryTx {
-    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-        Ok(self.tables.get(&(table.to_owned(), key.to_vec())).cloned())
-    }
-
-    fn put(&mut self, table: &str, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-        self.tables
-            .insert((table.to_owned(), key.to_vec()), value.to_vec());
-        Ok(())
-    }
-
-    fn delete(&mut self, table: &str, key: &[u8]) -> Result<bool, StorageError> {
-        Ok(self
-            .tables
-            .remove(&(table.to_owned(), key.to_vec()))
-            .is_some())
-    }
-
-    fn scan(&self, table: &str, prefix: &[u8]) -> Result<Rows, StorageError> {
-        Ok(self
-            .tables
-            .range((table.to_owned(), prefix.to_vec())..)
-            .take_while(|((t, k), _)| t == table && k.starts_with(prefix))
-            .map(|((_, k), v)| (k.clone(), v.clone()))
-            .collect())
+impl std::fmt::Debug for MemoryStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemoryStorage")
     }
 }
 
@@ -125,80 +187,79 @@ impl Storage for MemoryStorage {
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        // A panic in an earlier transaction poisons the lock but never got
-        // to write: the tables are as the last success left them.
-        let mut tables = self
-            .tables
+        self.sql.transaction(f)
+    }
+}
+
+/// [`Storage`] natively: a SQLCipher file, keyed as the Python store keys
+/// it (ADR-003), in WAL mode with `synchronous=FULL` (a committed
+/// transaction survives a power loss, ADR-004) and `secure_delete` on.
+pub struct SqlCipherStorage {
+    sql: Sql,
+}
+
+impl std::fmt::Debug for SqlCipherStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SqlCipherStorage")
+    }
+}
+
+impl SqlCipherStorage {
+    /// Opens the existing database at `path` under `key` (the file's own
+    /// key, already derived). It never creates one: the Python store makes
+    /// and migrates the file.
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageError::WrongKey`] if `key` doesn't decrypt the file.
+    /// - [`StorageError::Backend`] if there is no file, or SQLite fails.
+    pub fn open(path: &Path, key: &DbKey) -> Result<Self, StorageError> {
+        if !path.is_file() {
+            return Err(StorageError::Backend(format!(
+                "no database at {}",
+                path.display()
+            )));
+        }
+        let conn = agentconnect_core::provider::open_keyed(
+            path,
+            key,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| match e {
+            agentconnect_core::Error::StorageKey => StorageError::WrongKey,
+            other => backend(other),
+        })?;
+        // As `store.py` and the core's `EncryptedDb` set them.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
+        )
+        .map_err(backend)?;
+        Ok(Self {
+            sql: Sql::new(conn),
+        })
+    }
+
+    /// The file's schema version (`PRAGMA user_version`).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn schema_version(&self) -> Result<i64, StorageError> {
+        self.sql
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut tx = MemoryTx {
-            tables: tables.clone(),
-        };
-        let out = f(&mut tx)?;
-        *tables = tx.tables;
-        Ok(out)
+            .query_row("PRAGMA user_version", (), |r| r.get(0))
+            .map_err(backend)
+    }
+}
+
+impl Storage for SqlCipherStorage {
+    fn transaction<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        self.sql.transaction(f)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn put(s: &MemoryStorage, key: &str) -> Result<(), StorageError> {
-        s.transaction(|tx| tx.put("t", key.as_bytes(), b"v"))
-    }
-
-    fn keys(s: &MemoryStorage) -> Vec<Vec<u8>> {
-        s.transaction(|tx| Ok(tx.scan("t", b"")?.into_iter().map(|(k, _)| k).collect()))
-            .unwrap()
-    }
-
-    #[test]
-    fn a_transaction_keeps_all_or_nothing() {
-        let s = MemoryStorage::new();
-        put(&s, "a").unwrap();
-        let r: Result<(), _> = s.transaction(|tx| {
-            tx.put("t", b"b", b"v")?;
-            tx.delete("t", b"a")?;
-            Err(StorageError::Aborted("no".into()))
-        });
-        assert_eq!(r, Err(StorageError::Aborted("no".into())));
-        assert_eq!(keys(&s), vec![b"a".to_vec()]);
-    }
-
-    #[test]
-    fn a_panic_in_a_transaction_writes_nothing() {
-        let s = MemoryStorage::new();
-        put(&s, "a").unwrap();
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            s.transaction(|tx| -> Result<(), StorageError> {
-                tx.put("t", b"b", b"v")?;
-                panic!("a crash mid-transaction");
-            })
-        }));
-        assert!(caught.is_err());
-        assert_eq!(keys(&s), vec![b"a".to_vec()]);
-        put(&s, "c").unwrap();
-        assert_eq!(keys(&s), vec![b"a".to_vec(), b"c".to_vec()]);
-    }
-
-    #[test]
-    fn reads_see_the_transactions_own_writes_and_scans_stay_in_their_table() {
-        let s = MemoryStorage::new();
-        s.transaction(|tx| {
-            tx.put("t", b"k1", b"1")?;
-            tx.put("t", b"k2", b"2")?;
-            tx.put("t", b"x", b"3")?;
-            tx.put("u", b"k3", b"4")?;
-            assert_eq!(tx.get("t", b"k1")?, Some(b"1".to_vec()));
-            assert_eq!(tx.get("u", b"k1")?, None);
-            let found: Vec<_> = tx.scan("t", b"k")?.into_iter().map(|(k, _)| k).collect();
-            assert_eq!(found, vec![b"k1".to_vec(), b"k2".to_vec()]);
-            assert!(tx.delete("t", b"k1")?);
-            assert!(!tx.delete("t", b"k1")?);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(keys(&s), vec![b"k2".to_vec(), b"x".to_vec()]);
-    }
-}
+mod tests;

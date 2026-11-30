@@ -1,0 +1,212 @@
+use std::path::PathBuf;
+
+use agentconnect_core::{EncryptedDb, Rng};
+
+use super::*;
+
+const MARKER: &str = "PLAINTEXT-MARKER-runtime-record";
+
+fn key(label: &str) -> DbKey {
+    DbKey::generate(&Rng::for_test(label)).unwrap()
+}
+
+fn text(s: &str) -> SqlValue {
+    SqlValue::Text(s.to_owned())
+}
+
+/// A file made as the Python store makes one: through the core's
+/// `EncryptedDb`, with a table of its own.
+fn made(dir: &tempfile::TempDir, k: &DbKey) -> PathBuf {
+    let path = dir.path().join("daemon.sqlite3");
+    let db = EncryptedDb::open(&path, k).unwrap();
+    db.execute_batch("CREATE TABLE t (k TEXT PRIMARY KEY, v)")
+        .unwrap();
+    db.close().unwrap();
+    path
+}
+
+fn put(s: &impl Storage, k: &str) -> Result<(), StorageError> {
+    s.transaction(|tx| {
+        tx.execute("INSERT INTO t VALUES (?, ?)", &[text(k), text("v")])
+            .map(drop)
+    })
+}
+
+fn keys(s: &impl Storage) -> Vec<String> {
+    s.transaction(|tx| tx.query("SELECT k FROM t ORDER BY k", &[]))
+        .unwrap()
+        .into_iter()
+        .map(|row| match &row[0] {
+            SqlValue::Text(t) => t.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn memory() -> MemoryStorage {
+    let s = MemoryStorage::default();
+    s.transaction(|tx| {
+        tx.execute("CREATE TABLE t (k TEXT PRIMARY KEY, v)", &[])
+            .map(drop)
+    })
+    .unwrap();
+    s
+}
+
+fn all_or_nothing(s: &impl Storage) {
+    put(s, "a").unwrap();
+    let r: Result<(), _> = s.transaction(|tx| {
+        tx.execute("INSERT INTO t VALUES ('b', 1)", &[])?;
+        tx.execute("DELETE FROM t WHERE k = 'a'", &[])?;
+        Err(StorageError::Aborted("no".into()))
+    });
+    assert_eq!(r, Err(StorageError::Aborted("no".into())));
+    assert_eq!(keys(s), ["a"]);
+    // A failed statement fails the transaction it is in.
+    assert!(matches!(put(s, "a"), Err(StorageError::Backend(_))));
+    assert_eq!(keys(s), ["a"]);
+}
+
+fn a_panic_writes_nothing(s: &impl Storage) {
+    put(s, "a").unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.transaction(|tx| -> Result<(), StorageError> {
+            tx.execute("INSERT INTO t VALUES ('b', 1)", &[])?;
+            panic!("a crash mid-transaction");
+        })
+    }));
+    assert!(caught.is_err());
+    assert_eq!(keys(s), ["a"], "rolled back as it unwound");
+    put(s, "c").unwrap();
+    assert_eq!(keys(s), ["a", "c"], "and the lock it poisoned still works");
+}
+
+fn values_round_trip(s: &impl Storage) {
+    let row = vec![
+        SqlValue::Null,
+        SqlValue::Integer(-7),
+        SqlValue::Real(1.5),
+        text("t"),
+        SqlValue::Blob(vec![1, 2]),
+    ];
+    let (done, read, own) = s
+        .transaction(|tx| {
+            tx.execute("CREATE TABLE v (a, b, c, d, e)", &[])?;
+            let done = tx.execute("INSERT INTO v VALUES (?, ?, ?, ?, ?)", &row)?;
+            let read = tx.query("SELECT * FROM v", &[])?;
+            // A statement that returns rows can be run for its effect.
+            tx.execute("SELECT * FROM v", &[])?;
+            let own = tx.execute("UPDATE v SET a = 1", &[])?.changes;
+            Ok((done, read, own))
+        })
+        .unwrap();
+    assert_eq!(
+        done,
+        Executed {
+            changes: 1,
+            last_insert_rowid: 1
+        }
+    );
+    assert_eq!(read, vec![row]);
+    assert_eq!(own, 1);
+    assert!(matches!(
+        s.transaction(|tx| tx.query("SELECT nope", &[])),
+        Err(StorageError::Backend(_))
+    ));
+}
+
+#[test]
+fn memory_storage_keeps_all_or_nothing() {
+    all_or_nothing(&memory());
+    a_panic_writes_nothing(&memory());
+    values_round_trip(&memory());
+    assert_eq!(format!("{:?}", memory()), "MemoryStorage");
+    let _ = <MemoryStorage as Default>::default();
+}
+
+#[test]
+fn sqlcipher_storage_keeps_all_or_nothing_on_disk() {
+    let k = key("d");
+    let cases: [fn(&SqlCipherStorage); 3] =
+        [all_or_nothing, a_panic_writes_nothing, values_round_trip];
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = made(&dir, &k);
+        case(&SqlCipherStorage::open(&path, &k).unwrap());
+    }
+    // And after a reopen, only what was committed.
+    let dir = tempfile::tempdir().unwrap();
+    let path = made(&dir, &k);
+    let s = SqlCipherStorage::open(&path, &k).unwrap();
+    a_panic_writes_nothing(&s);
+    drop(s);
+    assert_eq!(
+        keys(&SqlCipherStorage::open(&path, &k).unwrap()),
+        ["a", "c"]
+    );
+}
+
+#[test]
+fn it_opens_only_an_existing_file_under_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("none.sqlite3");
+    assert!(matches!(
+        SqlCipherStorage::open(&missing, &key("k")),
+        Err(StorageError::Backend(m)) if m.starts_with("no database at")
+    ));
+    assert!(!missing.exists(), "nothing was created");
+    let path = made(&dir, &key("right"));
+    assert_eq!(
+        SqlCipherStorage::open(&path, &key("wrong")).err(),
+        Some(StorageError::WrongKey)
+    );
+    // A cleartext SQLite file is no encrypted database.
+    let plain = dir.path().join("plain.sqlite3");
+    rusqlite::Connection::open(&plain)
+        .unwrap()
+        .execute_batch("CREATE TABLE x (y)")
+        .unwrap();
+    assert_eq!(
+        SqlCipherStorage::open(&plain, &key("k")).err(),
+        Some(StorageError::WrongKey)
+    );
+}
+
+#[test]
+fn it_runs_as_the_python_store_does_and_writes_no_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("d");
+    let path = made(&dir, &k);
+    let s = SqlCipherStorage::open(&path, &k).unwrap();
+    let pragmas = s
+        .transaction(|tx| {
+            ["journal_mode", "synchronous", "secure_delete"]
+                .iter()
+                .map(|p| Ok(tx.query(&format!("PRAGMA {p}"), &[])?[0][0].clone()))
+                .collect::<Result<Vec<_>, StorageError>>()
+        })
+        .unwrap();
+    assert_eq!(
+        pragmas,
+        [text("wal"), SqlValue::Integer(2), SqlValue::Integer(1)],
+        "WAL, synchronous=FULL, secure_delete"
+    );
+    for i in 0..50 {
+        s.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO t VALUES (?, ?)",
+                &[text(&format!("{MARKER}{i}")), text(MARKER)],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    }
+    assert_eq!(s.schema_version().unwrap(), 0);
+    assert_eq!(format!("{s:?}"), "SqlCipherStorage");
+    let mut bytes = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        bytes.extend(std::fs::read(entry.unwrap().path()).unwrap());
+    }
+    assert!(bytes.len() > 4096, "the database and its WAL were written");
+    assert!(!bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
+}

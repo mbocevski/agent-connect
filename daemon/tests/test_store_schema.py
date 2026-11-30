@@ -1,0 +1,78 @@
+"""The daemon database's schema version, which the Rust runtime checks
+before it opens a file (ADR-011): ``testdata/store-schema.json`` records
+each version's schema, and ``testdata/data-dir/`` is a data directory this
+runtime made, which ``runtime/tests/data_dir.rs`` opens. After a schema
+change, raise ``SCHEMA_VERSION`` in ``agentconnect/store.py`` and run
+``scripts/gen_data_dir_fixture.py``."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import random
+import shutil
+import sys
+from pathlib import Path
+
+import agentconnect_core as ac
+from agentconnect.store import SCHEMA_VERSION, Store
+
+ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location(
+    "gen_data_dir_fixture", ROOT / "scripts" / "gen_data_dir_fixture.py"
+)
+assert _spec is not None
+assert _spec.loader is not None
+gen = importlib.util.module_from_spec(_spec)
+sys.modules["gen_data_dir_fixture"] = gen
+_spec.loader.exec_module(gen)
+
+FIXTURE = ROOT / "testdata" / "data-dir"
+
+
+def _user_version(path: Path, db_key: bytes) -> int:
+    db = ac.Database(str(path), db_key)
+    try:
+        return int(db.query("PRAGMA user_version", [])[0][0])
+    finally:
+        db.close()
+
+
+def test_the_schema_record_is_current() -> None:
+    """A schema change that keeps ``SCHEMA_VERSION`` fails here (the
+    generator refuses to change a recorded version's hash)."""
+    committed = (ROOT / "testdata" / "store-schema.json").read_text(encoding="utf-8")
+    assert committed == gen.render_schema(), "stale: run scripts/gen_data_dir_fixture.py"
+    assert json.loads(committed)["version"] == SCHEMA_VERSION
+
+
+def test_a_store_records_its_schema_version(tmp_path: Path, rng: random.Random) -> None:
+    db_key = rng.randbytes(ac.DB_KEY_LEN)
+    path = tmp_path / "daemon.sqlite3"
+    Store(path, db_key).close()
+    assert _user_version(path, db_key) == SCHEMA_VERSION
+
+
+def test_the_data_dir_fixture_is_at_this_version_and_holds_its_rows(tmp_path: Path) -> None:
+    """The directory the Rust runtime opens is one this code opens as it
+    is: no migration ran on it since it was made."""
+    data = tmp_path / "data"
+    shutil.copytree(FIXTURE, data)
+    db_key = (data / "keys" / "db_key").read_bytes()
+    want = json.loads((ROOT / "testdata" / "data-dir.json").read_text(encoding="utf-8"))
+    assert (
+        _user_version(data / "daemon.sqlite3", db_key) == SCHEMA_VERSION == want["schema_version"]
+    )
+    store = Store(data / "daemon.sqlite3", db_key)
+    try:
+        group = store.group(want["group_id"])
+    finally:
+        store.close()
+    assert group is not None
+    assert (group.name, group.purpose, group.status) == (want["name"], want["purpose"], "active")
+    assert sorted(p.name for p in (FIXTURE / "keys").iterdir()) == [
+        "db_key",
+        "identity",
+        "instance",
+    ]
+    assert {"mls.sqlite3", "daemon.sqlite3"} <= {p.name for p in FIXTURE.iterdir()}

@@ -14,6 +14,13 @@
 //! - [`policy`]: the safety policy's settings and decisions (SPEC §10),
 //!   with the store left out (`agentconnect.policy`)
 //!
+//! And the native storage (phase 1b): [`data_dir`] opens a data directory
+//! the Python runtime made, both databases under the same keys, with no
+//! migration; [`platform::SqlCipherStorage`] is the daemon database behind
+//! the [`platform::Storage`] seam. `tests/data_dir.rs` opens
+//! `testdata/data-dir/`, which `scripts/gen_data_dir_fixture.py` makes with
+//! the Python runtime.
+//!
 //! "The same behaviour" is checked, not only asserted: the Python modules
 //! write their answers for seeded random and edge inputs to
 //! `testdata/runtime-leaves.json` (`scripts/gen_runtime_vectors.py`), and
@@ -47,6 +54,7 @@
 #![warn(clippy::pedantic, missing_docs)]
 
 pub mod backoff;
+pub mod data_dir;
 pub mod limits;
 pub mod platform;
 pub mod policy;
