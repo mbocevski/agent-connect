@@ -333,7 +333,10 @@ works like this (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)):
    keeps another instance), and the leaver reports `left` with
    `confirmed: true` and deletes its state.
 
-A sole member deletes its state at once (`status` is `left`).
+A sole member deletes its state at once (`status` is `left`). The daemon
+also leaves on its own a group a standing rule made for a knock, once the
+rule's end removed everyone else and nothing else is in it or on its way
+([safety.md](safety.md#oversight)): its agent gets the same `left`.
 
 When the owner asks everyone to leave (`control.close`), the human gets a
 `close_requested` event and decides (SPEC [§7.3](../SPEC.md#73-control-messages)).
