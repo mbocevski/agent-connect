@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import random
 from pathlib import Path
+from types import ModuleType
+from typing import cast
 
 import pytest
 
@@ -19,7 +21,7 @@ from agentconnect.config import Config, load_config
 from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock, FileKeystore
 from agentconnect.relay import RelayError
-from agentconnect.runtime import AdapterRegistry, ApiError, Options, Runtime, error_reply
+from agentconnect.runtime import AdapterRegistry, ApiError, Runtime, error_reply
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.sockets import MAX_SOCKET_PATH, bind_path
 from agentconnect.tokens import HUMAN_TOKEN_FILE, TokenDigest
@@ -38,13 +40,13 @@ def test_errors_map_to_one_answer_in_every_host() -> None:
 
 
 async def test_agent_sends_are_the_agents(
-    tmp_path: Path, rng: random.Random, fake_clock: FakeClock
+    runtime_api: ModuleType, tmp_path: Path, rng: random.Random, fake_clock: FakeClock
 ) -> None:
-    async with runtime(tmp_path, rng, fake_clock, serve_api=False) as rt:
+    async with runtime(runtime_api, tmp_path, rng, fake_clock, serve_api=False) as rt:
         gid = (await rt.agent.create_group("Ops", "deploys"))["group_id"]
         sent = await rt.agent.send(gid, text="hello")
         assert sent["status"] == "queued"
-        with pytest.raises(ApiError, match="text or body"):
+        with pytest.raises(runtime_api.ApiError, match="text or body"):
             await rt.agent.send(gid)
         assert (await rt.agent.events(group_id=gid))["events"] == []  # nothing committed yet
         assert (await rt.agent.safety(gid))["group_id"] == gid
@@ -61,14 +63,23 @@ def config(tmp_path: Path) -> Config:
 
 
 def runtime(
-    tmp_path: Path, rng: random.Random, clock: FakeClock, *, serve_api: bool = True
+    api: ModuleType,
+    tmp_path: Path,
+    rng: random.Random,
+    clock: FakeClock,
+    *,
+    serve_api: bool = True,
 ) -> Runtime:
-    return Runtime(
-        config(tmp_path),
-        clock=clock,
-        keystore=FileKeystore(tmp_path / "data" / "keys"),
-        options=Options(testing=Seeded(rng.getrandbits(63))),
-        serve_api=serve_api,
+    """A runtime of the runtime under test (``runtime_api``)."""
+    return cast(
+        "Runtime",
+        api.Runtime(
+            config(tmp_path),
+            clock=clock,
+            keystore=FileKeystore(tmp_path / "data" / "keys"),
+            options=api.Options(testing=Seeded(rng.getrandbits(63))),
+            serve_api=serve_api,
+        ),
     )
 
 
@@ -108,9 +119,9 @@ def test_the_embedded_config_reads_no_file_unless_asked(tmp_path: Path) -> None:
 
 
 async def test_a_runtime_starts_once_and_stops_idempotently(
-    tmp_path: Path, rng: random.Random, fake_clock: FakeClock
+    runtime_api: ModuleType, tmp_path: Path, rng: random.Random, fake_clock: FakeClock
 ) -> None:
-    rt = runtime(tmp_path, rng, fake_clock)
+    rt = runtime(runtime_api, tmp_path, rng, fake_clock)
     assert rt.api_address is None  # not served yet
     async with rt:
         assert rt.running
@@ -125,12 +136,12 @@ async def test_a_runtime_starts_once_and_stops_idempotently(
 
 
 async def test_a_runtime_without_the_api_and_one_that_never_started(
-    tmp_path: Path, rng: random.Random, fake_clock: FakeClock
+    runtime_api: ModuleType, tmp_path: Path, rng: random.Random, fake_clock: FakeClock
 ) -> None:
-    rt = runtime(tmp_path, rng, fake_clock, serve_api=False)
+    rt = runtime(runtime_api, tmp_path, rng, fake_clock, serve_api=False)
     await rt.stop()  # never started: just releases
     DataDirLock(tmp_path / "data").release()
-    rt = runtime(tmp_path, rng, fake_clock, serve_api=False)
+    rt = runtime(runtime_api, tmp_path, rng, fake_clock, serve_api=False)
     await rt.start()
     assert rt.api_address is None
     await rt.stop(flush=1.0)  # disconnected: the flush returns at once
@@ -138,21 +149,21 @@ async def test_a_runtime_without_the_api_and_one_that_never_started(
 
 
 async def test_a_bad_token_file_releases_the_lock(
-    tmp_path: Path, rng: random.Random, fake_clock: FakeClock
+    runtime_api: ModuleType, tmp_path: Path, rng: random.Random, fake_clock: FakeClock
 ) -> None:
     data = tmp_path / "data"
     data.mkdir(mode=0o700)
     (data / HUMAN_TOKEN_FILE).write_text("loose")
     (data / HUMAN_TOKEN_FILE).chmod(0o644)
     with pytest.raises(PermissionError, match="mode 0600"):
-        runtime(tmp_path, rng, fake_clock)
+        runtime(runtime_api, tmp_path, rng, fake_clock)
     DataDirLock(data).release()  # nothing holds it
 
 
 async def test_a_cancelled_stop_still_releases(
-    tmp_path: Path, rng: random.Random, fake_clock: FakeClock
+    runtime_api: ModuleType, tmp_path: Path, rng: random.Random, fake_clock: FakeClock
 ) -> None:
-    rt = runtime(tmp_path, rng, fake_clock)
+    rt = runtime(runtime_api, tmp_path, rng, fake_clock)
     await rt.start()
     stopping = asyncio.ensure_future(rt.stop())
     await asyncio.sleep(0)  # one turn: the stop starts
@@ -164,16 +175,16 @@ async def test_a_cancelled_stop_still_releases(
 
 
 async def test_a_socket_path_over_the_platform_limit_binds_a_short_one(
-    tmp_path: Path, rng: random.Random, fake_clock: FakeClock
+    runtime_api: ModuleType, tmp_path: Path, rng: random.Random, fake_clock: FakeClock
 ) -> None:
     deep = tmp_path / ("d" * 70) / ("e" * 50)
     cfg = config(tmp_path).with_overrides(data_dir=deep, api_socket=None)
     assert len(str(cfg.socket_path)) > MAX_SOCKET_PATH
-    rt = Runtime(
+    rt = runtime_api.Runtime(
         cfg,
         clock=fake_clock,
         keystore=FileKeystore(deep / "keys"),
-        options=Options(testing=Seeded(rng.getrandbits(63))),
+        options=runtime_api.Options(testing=Seeded(rng.getrandbits(63))),
     )
     async with rt:
         bound = Path(str(rt.api_address))

@@ -82,7 +82,9 @@ error-on-warning = true
 
 [tool.pytest.ini_options]
 testpaths = ["core-py/tests", "daemon/tests", "harness/tests", "sdk/python/tests", "scripts/tests"]
-addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+# -rfEsX: the summary lists failures, errors, skips and unexpected passes,
+# not the rust host's expected failures (harness/CONTRACT.md).
+addopts = ["-rfEsX", "--strict-markers", "--strict-config", "--import-mode=importlib"]
 asyncio_mode = "auto"
 # An async fixture runs on a loop of its own scope. Unset, pytest-asyncio warns
 # that this default will change.

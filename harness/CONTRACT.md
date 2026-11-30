@@ -51,10 +51,15 @@ committed as `daemon/tests/contract.toml`.
 - **`host`:** neither. It tests Python code that stays Python
   (configuration, the CLI, the adapters, sockets) without a runtime.
 
-`scripts/tests/test_classify_tests.py` fails when the committed list is out
+The `classify-tests` hook (pre-commit, so `just lint` and CI too) and
+`scripts/tests/test_classify_tests.py` fail when the committed list is out
 of date, so each new test gets classified (`python
-scripts/classify_tests.py --write`). It also fails when a contract test
-doesn't take `runtime_api`.
+scripts/classify_tests.py --write`). The test also fails when a contract
+test doesn't take `runtime_api`.
+
+`Seeded`, from the `identity` leaf module, counts as public: the public
+`Options` takes it for deterministic keys and ids, and a Rust runtime takes
+its seed the same way.
 
 A Python-internal test isn't converted ahead of the port. When ADR-011's
 phase 2 ports a path, the tests of that path's engine code become harness

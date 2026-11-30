@@ -60,6 +60,10 @@ ENTRY_POINTS = frozenset(
 #: The fixture that hands a contract test the runtime under test's public
 #: surface (harness/src/agentconnect_harness/plugin.py).
 RUNTIME_FIXTURE = "runtime_api"
+#: Names from a leaf module that are part of the runtime's public test
+#: surface: the public ``Options`` takes ``Seeded`` for deterministic keys and
+#: ids, and a Rust runtime takes its seed the same way (ADR-011, section 2).
+SEAMS = frozenset({("agentconnect.identity", "Seeded")})
 PATCHERS = frozenset({"setattr", "delattr", "setitem", "delitem"})
 
 
@@ -160,7 +164,7 @@ def _finding(m: Module, node: ast.AST) -> str | None:
     """Why ``node`` makes a test Python-internal, if it does."""
     if isinstance(node, ast.Name) and node.id in m.imports:
         module, name = m.imports[node.id]
-        if internal_module(module):
+        if internal_module(module) and (module, name) not in SEAMS:
             return f"uses {name or module} from {module}"
     if isinstance(node, ast.Attribute):
         dotted = _dotted(m, node)
