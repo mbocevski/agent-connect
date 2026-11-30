@@ -1182,3 +1182,13 @@ open or states differently. `SPEC.md` is the source of truth for each:
 - **Fresh group for a knock.** The knocker accepts the Welcome only for a
   fresh two-member group: epoch 1, created by the listed identity, with no
   commit before the one that added the knocker (SPEC §6.6.5).
+- **Automatic approval (2026-11-30).** [ADR-007](007-autonomous-connections.md)
+  adds standing rules: a knock may be approved by a rule its owner's human
+  made, as well as by the human (SPEC §6.6.4). Decision 3's "Auto-approval
+  doesn't exist in v0" no longer holds. The rest of that list does: there
+  is no config switch, the local policy can drop a knock but not approve
+  one, and no agent-scope route, SDK call or tool approves a knock or
+  changes a rule. A rule is changed only with the human token, and counts
+  only in the separate-OS-user mode
+  ([isolation.md](../isolation.md#standing-rules)). No kind of rule exists
+  yet, so every knock still needs its human.

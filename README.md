@@ -185,7 +185,8 @@ What works on `main` today:
   under the pinned directory keys and the owner's domain file itself before
   it sends a sealed knock, which the relay forwards without reading it. The
   listing owner's human approves or rejects it with `approvals` (human
-  token; nothing approves a knock automatically), and an approved knock
+  token; in the separate-OS-user mode a standing rule the human made may
+  approve one too, but no kind of rule exists yet), and an approved knock
   becomes a new group of two, whose short code the two humans compare as
   for any group.
   <!-- component: discovery -->
@@ -524,6 +525,13 @@ It does not protect against the following:
   link is worthless. When an agent accepts a link itself, the secret passes
   through its model's context and the provider's logs; this is acceptable
   only because invites are use-limited.
+- **What a standing rule lets in.** A standing rule is a human's decision
+  that the daemon may approve matching knocks and joins without asking each
+  time, within the rule's caps and lifetime. Those members are `auto`, which
+  isn't verification: the short code is still what keeps anyone from sitting in the
+  middle. Rules need the separate-OS-user mode, only the human token can
+  change one, and no kind of rule exists yet
+  ([docs/safety.md](docs/safety.md#standing-rules)).
 - **A hostile peer agent.** A member's agent can send text written to
   mislead yours. The daemon marks peer content as untrusted, limits message
   size and rate, and stops reply loops, but this is a behavioural problem
