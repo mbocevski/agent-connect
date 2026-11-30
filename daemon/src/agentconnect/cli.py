@@ -840,6 +840,14 @@ def accept(  # noqa: PLR0913, PLR0917
     wait: Annotated[
         int, typer.Option("--wait", help="Seconds to wait for the inviter's approval (0: don't).")
     ] = 120,
+    rejoin: Annotated[
+        str | None,
+        typer.Option(
+            "--rejoin",
+            help="Rejoin this group (removed from, left, or out of sync with): the invite "
+            "must be for it. Needs the human token.",
+        ),
+    ] = None,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
@@ -851,7 +859,9 @@ def accept(  # noqa: PLR0913, PLR0917
     """
     with guard(as_json):
         _require_yes(as_json, yes, "join")
-        api = connect(config)
+        # A rejoin is the human's (SPEC 9.1): the route takes it from the
+        # human token alone.
+        api = connect(config, human=rejoin is not None)
         info = api.request("POST", "/v0/invites/inspect", {"url": url})
         meta = info["meta"]
         if info.get("warning") or meta.get("status") in ("exhausted", "revoked"):
@@ -867,7 +877,10 @@ def accept(  # noqa: PLR0913, PLR0917
             _say(f"Members    {count} (as claimed by the link)", as_json=as_json)
         if not _confirm("Join this group?", yes=yes, as_json=as_json):
             raise CliError("declined", "not joining; nothing was sent", EXIT_REFUSED)
-        joined = api.request("POST", "/v0/invites/accept", {"url": url, "display_name": name})
+        body: dict[str, Any] = {"url": url, "display_name": name}
+        if rejoin is not None:
+            body["rejoin"] = rejoin
+        joined = api.request("POST", "/v0/invites/accept", body)
         invite_id = joined["invite_id"]
         _say("Join request sent. Waiting for the inviter to approve...", as_json=as_json)
         ev = _wait_for_join(api, invite_id, wait)

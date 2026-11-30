@@ -1635,7 +1635,7 @@ async def test_an_ended_knocks_keypackage_keys_are_gone_from_the_core(
     k.engine.client._set_time_for_testing(world.now)
     with pytest.raises(ac.AgentConnectError):
         k.engine.client.join_knock(
-            ac.PendingKnock.from_secret_bytes(secret), owner.identity.id, NAME, wrapped
+            ac.PendingKnock.from_secret_bytes(secret), owner.identity.id, NAME, wrapped, known=[]
         )
 
 

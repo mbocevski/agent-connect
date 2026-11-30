@@ -63,7 +63,7 @@ pub use db::EncryptedDb;
 pub use error::{Error, ErrorKind, Result};
 pub use group::{
     ApplicationMessage, Client, CommitOut, CommitSummary, Event, Group, MemberInfo, MessageHeader,
-    MessageKind, Routing, VerifiedJoinRequest,
+    MessageKind, Rejoin, Routing, VerifiedJoinRequest,
 };
 pub use identity::{Identity, Instance, InstanceCert};
 pub use invite::{Invite, InviteLink, InviteMeta, InviteSecret};

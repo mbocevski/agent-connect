@@ -335,6 +335,7 @@ agentconnect accept [OPTIONS] URL
 | `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--name` | text | none | Display name to join as. |
 | `--wait` | integer | `120` | Seconds to wait for the inviter's approval (0: don't). |
+| `--rejoin` | text | none | Rejoin this group (removed from, left, or out of sync with): the invite must be for it. Needs the human token. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
 
