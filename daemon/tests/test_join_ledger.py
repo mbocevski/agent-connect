@@ -1085,8 +1085,13 @@ async def test_a_join_a_rule_approved_ends_at_its_lifetime(
     assert owner.engine.rules.next_end() == owner.now + 600
     owner.clock.advance(600)
     owner.engine.rules.end_due()
+    (approving,) = owner.engine.store.approvals("approving")
     intents = [r.payload["intent"] for r in owner.engine.store.outbox() if r.group_id == gid]
-    assert {"type": "remove", "identity": bob.client.identity} in intents
+    assert {
+        "type": "remove_instances",
+        "identity": bob.client.identity,
+        "instances": [approving["instance_id"]],
+    } in intents
     assert owner.engine.rules.next_end() is None
 
 
@@ -1463,3 +1468,76 @@ async def test_a_join_undone_without_its_instance_removes_no_other(
         current, group, payload["intent"], dict(current.payload)
     )
     assert _removals(owner, gid) == []
+
+
+async def test_a_rules_join_approval_is_told_and_audited_for_the_human(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=600)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    (told,) = [
+        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "auto_approved"
+    ]
+    assert {
+        k: told[k] for k in ("rule", "anchor", "source", "request_id", "identity", "expires_at")
+    } == {
+        "rule": "partners",
+        "anchor": "pinned",
+        "source": "join",
+        "request_id": approving["request_id"],
+        "identity": bob.client.identity,
+        "expires_at": owner.now + 600,
+    }
+    rows = [r for r in owner.engine.store.audit(limit=100) if r["decision"] == "auto_approved"]
+    assert [(r["reason"], r["sender"]) for r in rows] == [("pinned", bob.client.identity)]
+    (entry,) = owner.engine.automatic()
+    assert (entry["source"], entry["display_name"], entry["state"]) == ("join", "bob", "auto")
+    assert "listing" not in entry
+
+
+async def test_a_rule_approves_no_join_where_this_daemon_cant_remove(
+    owner: Owner, rng: random.Random
+) -> None:
+    """A connection it couldn't end (a lifetime, a revocation) goes to the
+    human: with remove=owner and another owner, this member can't remove."""
+    url = await owner.invite()
+    gid = group_of(owner, url)
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    owner.engine.store.update_group(
+        gid, policy={**group.policy, "owner": "ac:v0:someone-else", "remove": "owner"}
+    )
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert len(owner.engine.join_approvals()) == 1
+    assert owner.engine.store.auto_connections(gid) == {}
+
+
+async def test_a_second_automatic_approval_of_one_identity_is_told(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite(max_uses=5)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    gid = group_of(owner, url)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.client.identity: ("member", [])}
+    )
+    (first,) = owner.engine.store.approvals("approving")
+    owner.engine.store.set_approval_status(first["request_id"], "approved")
+    owner.engine.store.set_members(gid, {owner.engine.me: ("owner", [])})
+    owner.engine.groups.member_gone(gid, {bob.client.identity})
+    owner.clock.advance(3600)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (second,) = owner.engine.store.approvals("approving")
+    told = [
+        e["data"]["request_id"]
+        for e in owner.engine.store.events(limit=1000)
+        if e["type"] == "auto_approved"
+    ]
+    assert told == [first["request_id"], second["request_id"]]

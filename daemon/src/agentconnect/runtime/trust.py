@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+import agentconnect_core as ac
 from agentconnect.isolation import PeerGate
 from agentconnect.runtime.errors import ApiError
 
@@ -107,6 +108,18 @@ class KindSpec:
     ceilings: Caps = CEILINGS
     anchor: str = ""
     match: Callable[[Mapping[str, Any], Request], Anchor] | None = None
+
+
+#: Recorded events, and entries of the human's list (``list`` is a method of
+#: :class:`RuleService`, so its annotations can't name it).
+EventList = list[Any]
+EntryList = list[dict[str, Any]]
+
+
+def _fingerprint(identity: str) -> str:
+    from agentconnect.runtime.engine import ac_identity_key  # noqa: PLC0415 - import cycle
+
+    return str(ac.fingerprint(ac_identity_key(identity)))
 
 
 KINDS: dict[str, KindSpec] = {}
@@ -256,6 +269,263 @@ class RuleService:
                 "mode on, so connections stay a person's, one at a time",
             )
 
+    def _told(self, kind: str, cause: str, data: dict[str, Any]) -> EventList:
+        """Record a human event in the current transaction: inside
+        ``Engine._apply`` it goes out with the batch; otherwise the caller
+        notifies the returned events once its transaction commits."""
+        engine = self._engine
+        event = engine._record(None, kind, cause, data)
+        if event is None:
+            return []
+        if engine._batch is not None:
+            engine._batch.append(event)
+            return []
+        return [event]
+
+    def approved(self, group_id: str, source: str, request_id: str) -> EventList:
+        """A rule's approval, for the human: ``auto_approved`` and an audit
+        row (ADR-007 Decision 8). Neither carries a name or a note. Call it
+        in the transaction that recorded the connection."""
+        engine = self._engine
+        auto = next(
+            (
+                c
+                for c in engine.store.auto_connections(group_id).values()
+                if c["request_id"] == request_id
+            ),
+            None,
+        )
+        if auto is None:  # pragma: no cover - called right after recording it
+            return []
+        identity = str(auto["identity"])
+        engine.safety.audit(
+            group_id if source == "join" else "",
+            "in",
+            sender=identity,
+            msg_id=request_id,
+            kind=source,
+            size=0,
+            decision="auto_approved",
+            reason=str(auto["anchor"]),
+        )
+        return self._told(
+            "auto_approved",
+            f"auto/{group_id}/{identity}/{request_id}/approved",
+            {
+                "rule": auto["rule"],
+                "anchor": auto["anchor"],
+                "source": source,
+                "request_id": request_id,
+                "group_id": group_id,
+                "identity": identity,
+                "fingerprint": _fingerprint(identity),
+                "detail": None,
+                "expires_at": auto["expires_at"],
+            },
+        )
+
+    def connection_ended(self, group_id: str, identity: str, reason: str) -> EventList:
+        """End a live connection a rule made, and tell the human why
+        (``auto_connection_ended``). Nothing, if it had ended already."""
+        engine = self._engine
+        auto = engine.store.auto_connections(group_id).get(identity)
+        if auto is None or not engine.store.end_auto_connection(group_id, identity, engine.now()):
+            return []
+        # One the human revoked, or ended with its rule, ended for that reason.
+        why = reason if auto["ending"] is None else str(auto["ending"])
+        # Its hold may be the last in the group: what it kept back goes now.
+        engine.card_after_hold(group_id)
+        return self._told(
+            "auto_connection_ended",
+            f"auto/{group_id}/{identity}/{auto['approved_at']}/ended",
+            {"rule": auto["rule"], "group_id": group_id, "identity": identity, "reason": why},
+        )
+
+    def _instances(self, connection: Mapping[str, Any]) -> tuple[str, ...]:
+        """The peer's instances the connection brought in: a join's
+        approved instance, or every instance in the group a knock created.
+        Never the instances of that identity a human approved elsewhere."""
+        engine = self._engine
+        group_id, identity = str(connection["group_id"]), str(connection["identity"])
+        if connection["via"] == "join":
+            approval = engine.store.approval(str(connection["request_id"]))
+            instance = None if approval is None else approval.get("instance_id")
+            return () if not instance else (str(instance),)
+        member = next((m for m in engine.store.members(group_id) if m.identity == identity), None)
+        return () if member is None else tuple(str(i["instance_id"]) for i in member.instances)
+
+    def _end_now(
+        self, connection: Mapping[str, Any], reason: str, *, all_instances: bool = False
+    ) -> None:
+        """Stop a connection's delivery both ways, in the current
+        transaction, and queue the removal of the instances it brought in
+        (ADR-007 Decision 8). Sends to the group stay refused until that
+        lands; if it fails for good, the human hears so
+        (:meth:`removal_failed`) and they stay refused."""
+        engine = self._engine
+        group_id, identity = str(connection["group_id"]), str(connection["identity"])
+        if connection["ending"] is None:
+            engine.store.set_auto_ending(group_id, identity, reason)
+        instances = list(self._instances(connection))
+        removal: dict[str, Any] = {
+            "type": "remove_instances",
+            "identity": identity,
+            "instances": instances,
+        }
+        if all_instances:
+            # The human's choice, after a warning: the identity as a whole,
+            # instances they approved themselves included.
+            removal = {"type": "remove", "identity": identity}
+        if not instances and not all_instances:
+            # Nothing known to remove: the human hears it (and can revoke
+            # with all_instances), and sends stay refused until they act.
+            self.removal_failed(group_id, identity, "no_instance")
+        else:
+            queued = any(
+                r.kind == "commit" and r.group_id == group_id and r.payload["intent"] == removal
+                for r in engine.store.outbox()
+            )
+            if not queued:
+                engine._enqueue("commit", group_id, {"intent": removal})
+
+    def removal_failed(self, group_id: str, identity: str, code: str) -> None:
+        """A removal that ends a connection failed for good: the member is
+        still there, so sends to the group stay refused, and the human hears
+        it (``auto_connection_end_failed``). Revoking it again queues the
+        removal again."""
+        engine = self._engine
+        auto = engine.store.auto_connections(group_id).get(identity)
+        if auto is None or auto["ended_at"] is not None or auto["ending"] is None:
+            return
+        events = self._told(
+            "auto_connection_end_failed",
+            f"auto/{group_id}/{identity}/end_failed/{engine.now()}",
+            {"rule": auto["rule"], "group_id": group_id, "identity": identity, "code": code},
+        )
+        engine._notify_soon(events)
+
+    def _still_matching(self, connection: Mapping[str, Any]) -> EntryList:
+        """The enabled rules whose anchor still holds for a connection's
+        peer: they may connect it again, so the human is told."""
+        engine = self._engine
+        invite_id = None
+        if connection["via"] == "join":
+            approval = engine.store.approval(str(connection["request_id"]))
+            invite_id = None if approval is None else str(approval["invite_id"])
+        request = Request(
+            str(connection["via"]),
+            str(connection["identity"]),
+            directory=connection["directory"],
+            name=connection["name"],
+            invite_id=invite_id,
+        )
+        out: EntryList = []
+        for rule in engine.store.trust_rules():
+            spec = KINDS.get(str(rule["kind"]))
+            if not rule["enabled"] or spec is None or spec.match is None:
+                continue
+            if spec.match(rule["fields"], request) is Anchor.HOLDS:
+                out.append({"rule": rule["name"]})
+        return out
+
+    async def revoke(
+        self,
+        group_id: str,
+        identity: str | None = None,
+        *,
+        all_instances: bool = False,
+        abandon: bool = False,
+    ) -> dict[str, Any]:
+        """**Human-only.** End one connection a rule made: delivery stops in
+        this transaction, then the peer is removed. Disables nothing: a rule
+        that still matches may connect it again, and the answer says which.
+
+        ``abandon``: give up on an ending connection whose removal can't be
+        made: it ends (``human``) with the peer still in the group, an
+        ordinary member under no rule, and sends go out again."""
+        engine = self._engine
+        if abandon and all_instances:
+            raise ApiError(400, "bad_request", "abandon or all_instances, not both")
+        live = {
+            str(c["identity"]): c
+            for c in engine.store.open_auto_connections()
+            if c["group_id"] == group_id
+        }
+        if identity is None and len(live) > 1:
+            raise ApiError(400, "bad_request", "more than one connection here: name the member")
+        chosen = next(iter(live), None) if identity is None else identity
+        connection = None if chosen is None else live.get(chosen)
+        if connection is None or chosen is None or (abandon and connection["ending"] is None):
+            raise ApiError(404, "not_found", "no live connection a rule made with that member")
+        if abandon:
+            queued = engine.store.queued_removals(group_id, chosen)
+            if any("env" in r.payload for r in queued):
+                # Built and sent: the relay may still take it.
+                msg = "a removal is in flight: wait for it to land or fail, then abandon"
+                raise ApiError(409, "removal_in_flight", msg)
+            with engine.store.tx():
+                # Not built yet: it mustn't land after the human gave up.
+                for r in queued:
+                    engine.store.update_outbox(r.seq, state="failed")
+                engine.store.clear_auto_ending(group_id, chosen)
+                events = self.connection_ended(group_id, chosen, "human")
+            engine._notify_soon(events)
+            return {
+                "group_id": group_id,
+                "identity": chosen,
+                "status": "abandoned",
+                "rules_still_matching": [m["rule"] for m in self._still_matching(connection)],
+            }
+        with engine.store.tx():
+            self._end_now(connection, "revoked", all_instances=all_instances)
+        return {
+            "group_id": group_id,
+            "identity": chosen,
+            "status": "ending",
+            "rules_still_matching": [m["rule"] for m in self._still_matching(connection)],
+        }
+
+    def automatic(self) -> EntryList:
+        """The connections rules made, live or ended within the audit
+        retention, for the human's ``approvals list`` (Decision 8)."""
+        engine = self._engine
+        retention = engine.safety.audit_retention_days * 86_400
+        out: EntryList = []
+        for c in engine.store.automatic_connections(engine.now() - retention):
+            group_id, identity = str(c["group_id"]), str(c["identity"])
+            member = next(
+                (m for m in engine.store.members(group_id) if m.identity == identity), None
+            )
+            state = (
+                "ended"
+                if c["ended_at"] is not None
+                else "ending"
+                if c["ending"]
+                else "verified"
+                if member is not None and member.verified
+                else "auto"
+            )
+            entry: dict[str, Any] = {
+                "request_id": c["request_id"],
+                "source": c["via"],
+                "rule": c["rule"],
+                "anchor": c["anchor"],
+                "detail": None,
+                "group_id": group_id,
+                "identity": identity,
+                "fingerprint": _fingerprint(identity),
+                "display_name": c["display_name"] or "",
+                "note": c["note"],
+                "display_name_verified": False,
+                "approved_at": c["approved_at"],
+                "expires_at": self.ends_at(c),
+                "state": state,
+            }
+            if c["directory"] is not None:
+                entry["listing"] = {"directory": c["directory"], "name": c["name"]}
+            out.append(entry)
+        return out
+
     def expiry(self, rule: str, now: int) -> int | None:
         """When a connection ``rule`` approves now ends under its lifetime."""
         row = self._engine.store.trust_rule(rule)
@@ -279,27 +549,28 @@ class RuleService:
         ends = [
             e
             for c in self._engine.store.open_auto_connections()
-            if (e := self.ends_at(c)) is not None
+            if c["ending"] is None and (e := self.ends_at(c)) is not None
         ]
         return min(ends) if ends else None
 
     def end_due(self) -> None:
         """Remove the peers whose connection's lifetime has passed, verified
-        or not: the removal tells both sides what any removal tells them."""
+        or not: the removal tells both sides what any removal tells them. A
+        member's connection ends as a revoked one does: sends to the group
+        are held until its removal lands, it ends (``lifetime``) only once
+        the peer is gone, and a removal that fails for good is the human's to
+        hear (:meth:`removal_failed`)."""
         engine = self._engine
         now = engine.now()
         for c in engine.store.open_auto_connections():
             ends = self.ends_at(c)
-            if ends is None or now < ends:
-                continue
+            if ends is None or now < ends or c["ending"] is not None:
+                continue  # one ending already has its removal queued
             group_id, identity = str(c["group_id"]), str(c["identity"])
             member = any(m.identity == identity for m in engine.store.members(group_id))
             if member:
                 with engine.store.tx():
-                    engine.store.end_auto_connection(group_id, identity, now)
-                    engine._enqueue(
-                        "commit", group_id, {"intent": {"type": "remove", "identity": identity}}
-                    )
+                    self._end_now(c, "lifetime")
             elif c["via"] == "knock":
                 # Not added yet: the approval is withdrawn, its group goes.
                 engine.knocks.add_failed(str(c["request_id"]), "lifetime")
@@ -475,10 +746,15 @@ class RuleService:
         await self._record(plan.action, plan.name, plan.before, plan.after)
         return self._existing(plan.name)
 
-    async def disable(self, name: str) -> dict[str, Any]:
-        """Takes no preview: stopping a rule mustn't wait for anything."""
+    async def disable(self, name: str, *, end_connections: bool = False) -> dict[str, Any]:
+        """Takes no preview: stopping a rule mustn't wait for anything.
+        ``end_connections`` is the kill switch (ADR-007 Decision 8): in the
+        same transaction every live connection the rule made stops
+        delivering both ways and its removal is queued. Later requests wait
+        for the human; a listing's door stays registered."""
         before = self._existing(name)
-        await self._record("disable", name, before, {**before, "enabled": False})
+        after = {**before, "enabled": False}
+        await self._record("disable", name, before, after, end_connections=end_connections)
         return self._existing(name)
 
     async def remove(self, name: str) -> dict[str, Any]:
@@ -492,6 +768,8 @@ class RuleService:
         name: str,
         before: dict[str, Any] | None,
         after: dict[str, Any] | None,
+        *,
+        end_connections: bool = False,
     ) -> None:
         engine = self._engine
 
@@ -503,6 +781,10 @@ class RuleService:
             else:
                 created = now if before is None else before["created_at"]
                 engine.store.put_trust_rule({**after, "created_at": created, "changed_at": now})
+            if end_connections:
+                for c in engine.store.open_auto_connections():
+                    if c["rule"] == name:
+                        self._end_now(c, "rule_disabled")
             before_hash, after_hash = rule_hash(before), rule_hash(after)
             await engine.emit(
                 None,

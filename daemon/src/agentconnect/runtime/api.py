@@ -376,6 +376,26 @@ _RULE_REQUEST: dict[str, Any] = {
     "fields?": "object",
 }
 
+#: A connection a standing rule approved (ADR-007 Decision 8): the human's
+#: ``automatic`` list, next to what waits for a decision.
+_AUTOMATIC = {
+    "request_id": "str",
+    "source": "str",
+    "rule": "str",
+    "anchor": "str",
+    "detail": Opt("str"),
+    "group_id": "str",
+    "identity": "str",
+    "fingerprint": "str",
+    "display_name": "str",
+    "note": Opt("str"),
+    "display_name_verified": "bool",
+    "listing?": {"directory": "str", "name": "str"},
+    "approved_at": "int",
+    "expires_at": Opt("int"),
+    "state": "str",
+}
+
 ROUTE_SPECS: tuple[RouteSpec, ...] = (
     RouteSpec(
         "GET",
@@ -629,10 +649,12 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's "
         "name and note are claims, `known` is what this daemon already knows of its "
         "identity), and the messages the safety policy holds for approval (`messages`, "
-        "metadata only). With the agent token, `approvals` is empty and `messages` lists "
-        "only the agent's own held sends: what is held of the peers' messages, and who "
-        "knocked, is the human's to know.",
-        response={"approvals": [APPROVAL], "messages": [_HELD]},
+        "metadata only). With the human token, `automatic` lists what standing rules "
+        "approved, live or ended within the audit retention, so nothing there is taken "
+        "for a decision still to make. With the agent token, `approvals` is empty, there "
+        "is no `automatic`, and `messages` lists only the agent's own held sends: what is "
+        "held of the peers' messages, and who knocked, is the human's to know.",
+        response={"approvals": [APPROVAL], "messages": [_HELD], "automatic?": [_AUTOMATIC]},
     ),
     RouteSpec(
         "GET",
@@ -941,7 +963,14 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "POST",
         "/v0/trust/rules/{name}/disable",
         "_rule_disable",
-        "Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode.",
+        "Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode. "
+        "`end_connections: true` is the kill switch: in the same transaction every live "
+        "connection the rule made stops delivering both ways, and the removal of its peer's "
+        "instances is queued. Sends to its group are refused (`not_sent`) until that lands; "
+        "if it fails for good, the human gets `auto_connection_end_failed` and they stay "
+        "refused until the human revokes the connection again. Later requests wait for the "
+        "human, and a listing's door stays registered.",
+        request={"end_connections?": "bool"},
         response=_RULE,
         human=True,
     ),
@@ -949,8 +978,51 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "DELETE",
         "/v0/trust/rules/{name}",
         "_rule_remove",
-        "Remove a rule. Works outside the separate-OS-user mode.",
+        "Remove a rule. Works outside the separate-OS-user mode. Its connections stay, "
+        "`auto` with no rule, until their stored lifetime ends.",
         response={"name": "str", "status": "str"},
+        human=True,
+    ),
+    RouteSpec(
+        "GET",
+        "/v0/trust/connections",
+        "_trust_connections",
+        "Every live connection a standing rule made (ADR-007 Decision 8): its rule and "
+        "anchor, its trust state (`auto`, `verified`, `ending`), when it was approved and "
+        "when its lifetime ends. Human only, reads included: an agent that could list them "
+        "would learn the rule set's shape.",
+        response={"connections": [_AUTOMATIC]},
+        human=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/trust/connections/revoke",
+        "_trust_revoke",
+        "End one connection a standing rule made: delivery stops both ways in this "
+        "transaction, then the instances it brought in are removed. Sends to the group are "
+        "refused (`not_sent`) until that lands; if it fails for good, the human gets "
+        "`auto_connection_end_failed`, and revoking it again queues the removal again. "
+        "`all_instances: true` removes the identity as a whole, instances the human "
+        "approved included: the way out when no instance of it is known (`no_instance`). "
+        "`abandon: true` gives up on an ending connection whose removal can't be made: it "
+        "ends (`human`), the peer stays in the group as an ordinary member under no rule, "
+        "and sends go out again; a removal not sent yet is cancelled, and one in flight "
+        "answers `409 removal_in_flight`. "
+        "`identity` may be left out when the group has one such connection. It disables "
+        "nothing: `rules_still_matching` names the enabled rules that would connect it again. "
+        "`404 not_found` if there is no live connection with that member.",
+        request={
+            "group_id": "str",
+            "identity?": "str",
+            "all_instances?": "bool",
+            "abandon?": "bool",
+        },
+        response={
+            "group_id": "str",
+            "identity": "str",
+            "status": "str",
+            "rules_still_matching": ["str"],
+        },
         human=True,
     ),
     RouteSpec(
@@ -1477,7 +1549,11 @@ class ApiServer:
         if p.get(SCOPE) != "human":
             return await self.agent.approvals()
         await self.daemon.expire_held()
-        return {"approvals": self.daemon.approvals(), "messages": self.daemon.held_messages()}
+        return {
+            "approvals": self.daemon.approvals(),
+            "messages": self.daemon.held_messages(),
+            "automatic": self.daemon.automatic(),
+        }
 
     async def _held_message(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         await self.daemon.expire_held()
@@ -1738,6 +1814,10 @@ class ApiServer:
             )
         }
 
+    async def _trust_connections(self, _p: dict[str, str], _b: dict[str, Any]) -> Any:
+        live = [c for c in self.daemon.automatic() if c["state"] != "ended"]
+        return {"connections": live}
+
     async def _rules(self, _p: dict[str, str], _b: dict[str, Any]) -> Any:
         return self.daemon.rules.list()
 
@@ -1750,8 +1830,26 @@ class ApiServer:
     async def _rule_commit(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
         return await self.daemon.rules.commit(b)
 
-    async def _rule_disable(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
-        return await self.daemon.rules.disable(p["name"])
+    async def _rule_disable(self, p: dict[str, str], b: dict[str, Any]) -> Any:
+        end = b.get("end_connections", False)
+        if not isinstance(end, bool) or set(b) - {"end_connections"}:
+            raise ApiError(400, "bad_request", "the body takes only end_connections, a boolean")
+        return await self.daemon.rules.disable(p["name"], end_connections=end)
+
+    async def _trust_revoke(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
+        group_id, identity = b.get("group_id"), b.get("identity")
+        whole, abandon = b.get("all_instances", False), b.get("abandon", False)
+        if (
+            not isinstance(group_id, str)
+            or not (identity is None or isinstance(identity, str))
+            or not isinstance(whole, bool)
+            or not isinstance(abandon, bool)
+        ):
+            msg = "group_id, optionally identity (strings), all_instances and abandon (booleans)"
+            raise ApiError(400, "bad_request", msg)
+        return await self.daemon.rules.revoke(
+            group_id, identity, all_instances=whole, abandon=abandon
+        )
 
     async def _rule_remove(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self.daemon.rules.remove(p["name"])

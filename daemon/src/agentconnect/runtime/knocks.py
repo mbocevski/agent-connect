@@ -622,16 +622,22 @@ class KnockService:
                             "rule_hash": row["rule_hash"],
                             "approved_at": now,
                             "expires_at": engine.rules.expiry(str(row["rule"]), now),
+                            "display_name": row["display_name"],
+                            "note": row["note"],
+                            "directory": row["directory"],
+                            "name": row["name"],
                         }
                     )
-                self._audit(row, "approved", "" if not auto else f"rule:{row['anchor']}")
+                    events = engine.rules.approved(group_id, "knock", request_id)
+                else:
+                    self._audit(row, "approved")
                 event = engine._record(
                     None,
                     "knock_approved",
                     f"knock={request_id}/approved",
                     {"request_id": request_id, "group_id": group_id},
                 )
-                events = [] if event is None else [event]
+                events += [] if event is None else [event]
         except Exception:
             with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
                 engine.client.delete_group(gid)
@@ -1528,6 +1534,8 @@ class KnockService:
             replay.purge(store, "knock", self._ledger, now)
             # No window counts a use older than a day (ADR-007 Decision 7).
             store.purge_rule_uses(now - DAY)
+            # An ended connection stays listed for the audit's retention.
+            store.purge_auto_connections(now - self._engine.safety.audit_retention_days * DAY)
             store.purge_knock_requests(self._now() - RETENTION_SECS)
             store.purge_knocks(self._now() - RETENTION_SECS)
 

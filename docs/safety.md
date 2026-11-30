@@ -758,8 +758,10 @@ human's own approvals.
 A rule is tried on a knock after the policy held it and the replay ledger took
 it, and on a join request after the same checks as the human's queue, and only
 in the separate-OS-user mode. A join request is tried only when it proves it
-holds its KeyPackage (SPEC §6.1), never on a replica invite, and only when the
-group has room. Rules are tried in a fixed order, from the most specific anchor
+holds its KeyPackage (SPEC §6.1), never on a replica invite, only when the
+group has room, and only where this daemon may remove members (its owner, or
+an admin where `remove` is `admins`): a connection it couldn't end is the
+human's to make. Rules are tried in a fixed order, from the most specific anchor
 to the least: `pinned`, `introductions`, `owner_domain`, `open`. The first rule
 that is enabled, whose anchor holds, and that has no live connection with this
 identity approves, as the human's approval would. An anchor check that can't
@@ -799,8 +801,11 @@ then waited for the human, were dropped, or were approved by a later rule. A rel
 `quota_exceeded` holds every rule at a cap (`relay_quota`) for an hour, so the
 human's own approvals keep the mailbox's group budget.
 
-When a connection's lifetime passes, the peer is removed, verified or not; if
-it hasn't been added yet, the approval is withdrawn and nobody is added. A
+When a connection's lifetime passes, the peer is removed, verified or not, as a
+revoked connection is: sends to the group are held until the removal lands,
+the connection ends (`lifetime`) once the peer is gone, and a removal that
+fails for good is reported (`auto_connection_end_failed`). If it hasn't been
+added yet, the approval is withdrawn and nobody is added. A
 lowered lifetime shortens the connections the rule already made; a raised one
 applies to new connections only. Any edit to a rule's caps or lifetime changes
 the rule's hash, so approvals under that rule that haven't been carried out yet
@@ -815,12 +820,60 @@ nothing on the wire says so, and other members can't tell it from
 `trust_state.auto_members` counts these members, and each delivery's
 `sender.trust` is `verified`, `auto` or `unverified`, with `sender.anchor` the
 anchor of the rule that connected the sender. The agent sees the anchor, never
-the rule's name.
+the rule's name, and not even the anchor of an `open` door's connection: that
+is only in the human's list.
 
 Only the human's `agentconnect verify` makes such a member `verified`, and it
 changes nothing else: the connection stays under its rule. `verify` says so
 before the comparison: "Verifying doesn't widen this connection's access: it
 stays under the standing rule that made it."
+
+### Oversight
+
+Everything here is the human token's. The agent hears of a connection only from
+`member_joined`, as `auto`.
+
+- **Events.** `auto_approved` (`rule`, `anchor`, `source` `knock` or `join`,
+  `request_id`, `group_id`, `identity`, `fingerprint`, `detail`, `expires_at`)
+  when a rule approves, and `auto_connection_ended` (`rule`, `group_id`,
+  `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled` or `left`) when its
+  connection ends. Neither carries a knocker's name or note. Each approval is
+  also an audit row: `decision` `auto_approved`, `reason` the anchor, `sender`
+  the identity.
+- **`agentconnect approvals list`** gains `automatic`, next to `approvals`
+  and `messages`: each connection a rule made, live (`auto`, `verified`,
+  `ending`) or `ended` within the audit's retention, so nothing there is taken
+  for a decision still to make. The agent token's answer has no such key.
+- **`agentconnect trust connections`** lists the live ones: rule, anchor,
+  trust state, and when each ends.
+- **`agentconnect trust revoke <group> [<member>]`** ends one: delivery stops
+  both ways at once (the peer's messages are dropped, and nothing is sent to
+  the group until it is out), then the instances the connection brought in are
+  removed. If that removal fails for good, you hear
+  `auto_connection_end_failed`, sends stay refused, and revoking it again
+  queues the removal again. When the daemon doesn't know which instances the
+  connection brought in (the event's `code` is `no_instance`), revoking again
+  can't help: `agentconnect trust revoke <group> <member> --all-instances`
+  removes the member as a whole, including instances of it you approved
+  yourself, and asks before it does. If even that can't be done (you may no
+  longer remove members, say), `--abandon` gives up: the connection ends
+  (`human`), the peer stays in the group as an ordinary member under no rule
+  and no lifetime, and your sends reach it again; a removal not sent yet is
+  cancelled, and while one is in flight `--abandon` waits for it to land or
+  fail. The daemon's own leave notice and capabilities message are never held, so you can
+  always leave the group instead; everything else waits. An Agent Card held
+  back meanwhile (a member joined) goes to the whole group once no connection
+  in it is ending. Revoking disables nothing, and says so when a rule still matches.
+- **`agentconnect trust rule disable <name> --end-connections`** is the kill
+  switch: the rule and every connection it made stop in one step, and the
+  removals are retried until the relay takes them. Later requests wait for
+  you, and your listing's door stays registered.
+
+To stop an identity connecting again, take it out of the rule
+(`agentconnect trust rule change`), or disable the rule. A rule changed that
+way no longer covers it: a connection it made but hasn't finished is withdrawn
+(the re-checks above), and its next knock or join request waits for you. Its
+live connection stays until you revoke it or its lifetime ends.
 
 No kind of rule can be created yet, so no rule approves anything today.
 

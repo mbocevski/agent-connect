@@ -220,6 +220,9 @@ HUMAN_EVENTS = (
             # the rule set's shape, which an injected agent could repeat.
             "rule_changed",
             "rule_cap_reached",
+            "auto_approved",
+            "auto_connection_ended",
+            "auto_connection_end_failed",
             "rules_inert",
         }
     )
@@ -278,6 +281,12 @@ INVITE_WARNING = (
 
 class BodySuspendedError(RuntimeError):
     """A transaction's body suspended (:meth:`Engine._apply`): a bug."""
+
+
+#: What goes out to a group while a connection in it is ending (ADR-007
+#: Decision 8): the daemon's own controls that carry nothing of the agent's,
+#: so the human can always leave.
+UNHELD_KINDS = frozenset({"control.leave", "control.capabilities"})
 
 
 def _run_to_end(path: str, coro: Coroutine[Any, Any, str]) -> str:
@@ -2846,7 +2855,7 @@ class Engine:
         guard_hop = None if inner.get("origin") == "human" else hop
         # SPEC 10.2 next: size, shape and the sender's rates, before anything
         # else that reads the message, so every message counts against them.
-        refused = self.safety.admit(
+        refused = self._ending(group.group_id, identity) or self.safety.admit(
             Inbound(
                 group.group_id,
                 identity,
@@ -3345,11 +3354,19 @@ class Engine:
         if not verified.possession_proven or invite["replica"]:
             return False
         from agentconnect.runtime.evaluation import decide  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.groups import may_remove  # noqa: PLC0415 - import cycle
         from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
 
         group_id = str(invite["group_id"])
         room = self.groups.room(group_id)
-        if room is not None and room < 1:
+        group = self.store.group(group_id)
+        if (
+            (room is not None and room < 1)
+            or group is None
+            or not may_remove(group.policy, self.me)
+        ):
+            # A connection this member couldn't end (a lifetime, a
+            # revocation, the kill switch) is the human's to make.
             return False
         ruled = decide(
             self.store,
@@ -3373,8 +3390,10 @@ class Engine:
                 "rule_hash": approval.hash,
                 "approved_at": self.now(),
                 "expires_at": self.rules.expiry(approval.rule, self.now()),
+                "display_name": verified.display_name,
             }
         )
+        self.rules.approved(group_id, "join", request_id)
         self._approve_join(request_id)
         return True
 
@@ -4363,9 +4382,12 @@ class Engine:
                 row.group_id, "send_failed", msg_id=row.payload.get("msg_id"), code=code
             )
         elif row.kind == "commit" and code != BENIGN and not self._knock_row(row):
+            intent = row.payload.get("intent") or {}
+            if intent.get("type") in ("remove", "remove_instances"):
+                # The removal that ends a rule's connection: the human hears.
+                self.rules.removal_failed(row.group_id, str(intent.get("identity")), code)
             # (An approved knock's Add failing is the human's
             # knock_approval_failed, not the agent's to hear.)
-            intent = row.payload.get("intent") or {}
             await self.emit(
                 row.group_id,
                 "commit_failed",
@@ -4585,7 +4607,7 @@ class Engine:
         self.store.update_outbox(row.seq, payload=payload)
         return self.store.group(group.group_id) or group
 
-    async def _run_commit(self, row: OutboxRow, group: GroupRow) -> str:
+    async def _run_commit(self, row: OutboxRow, group: GroupRow) -> str:  # noqa: PLR0911
         """Build, send and confirm the row's commit. A cadence Update runs
         inside its message's row, and its refusals count toward its own row."""
         gid = unb64(group.group_id)
@@ -4635,6 +4657,13 @@ class Engine:
                     # In the row: every lane waits, usually only until the
                     # winning commit (already on its way) is processed.
                     await self._await_epoch(group.group_id, built_epoch)
+                    current = self.store.outbox_row(row.seq)
+                    if current is None or current.state != "queued":
+                        # Failed from outside meanwhile (a removal the human
+                        # abandoned, say): nothing is rebuilt or sent, and
+                        # nobody is told twice.
+                        self._fail_codes[row.seq] = BENIGN
+                        return "failed" if current is None else current.state
                     continue
                 await self._confirm_own(gid, group.group_id, env)
                 payload["confirmed"] = True
@@ -4852,6 +4881,8 @@ class Engine:
         auto = self.store.auto_connections(group_id).get(identity)
         if auto is None or auto["request_id"] != request_id:
             return False  # the human's approval
+        if auto["ending"] is not None:
+            return True  # revoked, or its rule disabled with its connections
         ends = self.rules.ends_at(auto)
         request = Request("join", identity, invite_id=str(approval["invite_id"]))
         return (
@@ -4941,10 +4972,16 @@ class Engine:
         except DaemonError as e:
             LOG.warning("capabilities_not_sent", code=e.code)
 
-    async def _send_card(self, group_id: str, to: list[str]) -> None:
+    def _own_card(self, group_id: str) -> dict[str, Any] | None:
         # The first of the group's adapters that has an Agent Card speaks for it.
         cards_ = (a.capabilities().agent_card for a in self.targets(group_id))
-        card = next((c for c in cards_ if c is not None), None)
+        return next((c for c in cards_ if c is not None), None)
+
+    async def _send_card(self, group_id: str, to: list[str]) -> None:
+        self._queue_card(group_id, to)
+
+    def _queue_card(self, group_id: str, to: list[str]) -> None:
+        card = self._own_card(group_id)
         if card is not None and convert.parse_card(card) is None:
             LOG.warning("own_card_refused", code="malformed")
             return
@@ -4952,8 +4989,21 @@ class Engine:
             try:
                 self.send_message(group_id, card, to=to, kind="a2a.agent_card", internal=True)
             except DaemonError as e:
+                if e.code == "not_sent":
+                    # Held while a connection here ends: it goes to the whole
+                    # group once that is over (card_after_hold).
+                    self.store.kv_set(f"card_held/{group_id}", "1")
+                    return
                 # Over a card cap (agentconnect.schemas): fix the agent's card.
                 LOG.warning("own_card_refused", code=e.code)
+
+    def card_after_hold(self, group_id: str) -> None:
+        """Send the Agent Card a hold kept back, once no connection in the
+        group is ending: whoever joined meanwhile gets it too."""
+        if self.store.auto_ending(group_id) or self.store.kv_get(f"card_held/{group_id}") is None:
+            return
+        self.store.kv_delete(f"card_held/{group_id}")
+        self._queue_card(group_id, ["*"])
 
     # -- operations (local API and adapters) --------------------------------
 
@@ -5169,6 +5219,11 @@ class Engine:
         )
         return {"invite_id": invite_id, "status": "pending", "meta": meta}
 
+    def automatic(self) -> list[dict[str, Any]]:
+        """**Human-only.** What the standing rules approved (ADR-007
+        Decision 8): ``approvals list``'s ``automatic``."""
+        return self.rules.automatic()
+
     def approvals(self) -> list[dict[str, Any]]:
         """**Human-only.** Join requests (``kind: join``), then knocks
         (``kind: knock``), waiting for the human's decision."""
@@ -5372,6 +5427,24 @@ class Engine:
             addressee=addressee,
         )[0]
 
+    def _refuse_if_ending(self, group_id: str, *, held: bool = True) -> GroupRow:
+        """The group to send to, unless everyone it would reach is a
+        connection that is ending: delivery stopped both ways (ADR-007
+        Decision 8), so nothing is sent."""
+        group = self._group_or_raise(group_id)
+        if held and self.store.auto_ending(group_id):
+            # A member being removed would read it until its removal lands.
+            raise DaemonError("not_sent", "nothing can be sent to this group right now")
+        return group
+
+    def _ending(self, group_id: str, identity: str) -> Decision | None:
+        """A message from a member whose connection is ending (revoked, or
+        its rule disabled with its connections): dropped, delivery having
+        stopped in the transaction that ended it (ADR-007 Decision 8)."""
+        if identity in self.store.auto_ending(group_id):
+            return Decision(Verdict.DROP, "connection_ending")  # the human's audit only
+        return None
+
     def queue_message(  # noqa: PLR0912, PLR0913
         self,
         group_id: str,
@@ -5411,8 +5484,10 @@ class Engine:
         ``instance`` (SPEC 9.4): of the identities the message triggers,
         only this instance is (:func:`with_instance`). Every instance still
         receives and decrypts it."""
-        group = self._group_or_raise(group_id)
         internal = internal or daemon_control
+        # A leave notice and capabilities still go: they carry nothing of the
+        # agent's. Everything else waits, the Agent Card included.
+        group = self._refuse_if_ending(group_id, held=not (internal and kind in UNHELD_KINDS))
         if addressee is not None and not (
             _str_list(addressee) and 0 < len(addressee) <= MAX_ADDRESSEE
         ):

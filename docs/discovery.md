@@ -367,7 +367,9 @@ the events about them. A knock a rule approved doesn't wait in
 `agentconnect approvals`, and the knocker is `auto` in the new group. A rule
 at one of its caps approves nothing more: the knock waits for you, unless only
 an `open` rule matched it, and then it is dropped. Nothing tells the knocker
-either way ([safety.md](safety.md#caps-and-lifetimes)).
+either way ([safety.md](safety.md#caps-and-lifetimes)). What rules approved is
+in `agentconnect approvals list` (`automatic`) and `agentconnect trust
+connections` ([safety.md](safety.md#oversight)).
 
 ```sh
 agentconnect approvals

@@ -31,7 +31,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 
@@ -2182,11 +2182,177 @@ def _commit_rule(
     api = connect(config, human=True)
     preview = api.request("POST", "/v0/trust/rules/preview", body)
     _print_rule(preview["after"], as_json=as_json)
+    before = preview["before"]
+    if before is not None and before.get("fields") != preview["after"].get("fields"):
+        # What it covers changes: the human sees both (a rule's fields say who).
+        _say(
+            f"  fields before  {clean(json.dumps(before['fields'], sort_keys=True))}",
+            as_json=as_json,
+        )
+        after = clean(json.dumps(preview["after"]["fields"], sort_keys=True))
+        _say(f"  fields after   {after}", as_json=as_json)
+    elif before is None:
+        _say(
+            f"  fields  {clean(json.dumps(preview['after']['fields'], sort_keys=True))}",
+            as_json=as_json,
+        )
     if preview["widens"]:
         _say("This lets in more than the rule does now.", as_json=as_json)
     if not _confirm(f"{body['action'].capitalize()} {body['name']}?", yes=yes, as_json=as_json):
         raise CliError("declined", "nothing changed", EXIT_REFUSED)
     return api.request("POST", "/v0/trust/rules", {**body, "hash": preview["hash"]})
+
+
+def _lifetime(raw: str | None) -> int | Literal["keep"] | None:
+    if raw is None:
+        return "keep"
+    if raw == "none":
+        return None
+    try:
+        secs = int(raw)
+    except ValueError:
+        raise CliError("bad_request", "--lifetime is seconds, or none", EXIT_USAGE) from None
+    return secs
+
+
+@trust_rule_app.command(
+    "change",
+    help="Change a rule's caps, lifetime, purpose or fields, after a preview. A change that "
+    f"lets in more needs the separate-OS-user mode. {HUMAN_ONLY_HELP}",
+)
+def trust_rule_change(  # noqa: PLR0913, PLR0917 - one option per setting
+    name: str,
+    new_per_hour: Annotated[int | None, typer.Option(help="New connections an hour.")] = None,
+    new_per_day: Annotated[int | None, typer.Option(help="New connections a day.")] = None,
+    open_at_once: Annotated[int | None, typer.Option(help="Connections open at once.")] = None,
+    lifetime: Annotated[
+        str | None, typer.Option(help="A connection's lifetime in seconds, or none.")
+    ] = None,
+    purpose: Annotated[str | None, typer.Option(help="One line: what the rule is for.")] = None,
+    fields: Annotated[str | None, typer.Option(help="The kind's fields, as JSON.")] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        body: dict[str, Any] = {"action": "change", "name": name}
+        caps = {"new_per_hour": new_per_hour, "new_per_day": new_per_day}
+        caps["open_at_once"] = open_at_once
+        changed: dict[str, int | None] = {k: v for k, v in caps.items() if v is not None}
+        life = _lifetime(lifetime)
+        if life != "keep":
+            changed["lifetime_secs"] = life
+        if changed:
+            rule = connect(config, human=True).request("GET", f"/v0/trust/rules/{name}")
+            body["caps"] = {**rule["caps"], **changed}
+        if purpose is not None:
+            body["purpose"] = purpose
+        if fields is not None:
+            try:
+                body["fields"] = json.loads(fields)
+            except json.JSONDecodeError:
+                raise CliError("bad_request", "--fields must be JSON", EXIT_USAGE) from None
+        if len(body) == 2:  # noqa: PLR2004 - only the action and the name
+            raise CliError("nothing_to_change", "name at least one setting to change", EXIT_USAGE)
+        rule = _commit_rule(config, body, yes=yes, as_json=as_json)
+        if as_json:
+            emit_json(rule)
+        else:
+            typer.echo(f"Changed {name}.")
+
+
+@trust_app.command(
+    "revoke",
+    help="End one connection a rule made: delivery stops at once, then the peer is removed. "
+    f"It disables nothing: a rule that still matches may connect it again. {HUMAN_ONLY_HELP}",
+)
+def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
+    group: str,
+    member: Annotated[
+        str | None, typer.Argument(help="The member, if the group has more than one.")
+    ] = None,
+    all_instances: Annotated[
+        bool,
+        typer.Option(
+            "--all-instances",
+            help="Remove the member as a whole, instances you approved yourself included: "
+            "for a connection whose own instances aren't known.",
+        ),
+    ] = False,
+    abandon: Annotated[
+        bool,
+        typer.Option(
+            "--abandon",
+            help="Give up on removing it: the peer stays in the group, under no rule, and "
+            "sends go out again.",
+        ),
+    ] = False,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        _require_yes(as_json, yes, "revoke a connection")
+        if abandon and all_instances:
+            raise CliError("bad_request", "--abandon or --all-instances, not both", EXIT_USAGE)
+        if abandon:
+            _say(
+                "The peer stays in the group as an ordinary member: no rule covers it, no "
+                "lifetime ends it, and your sends reach it again.",
+                as_json=as_json,
+            )
+        if all_instances:
+            _say(
+                "This removes the member as a whole: it also removes instances of it you "
+                "approved yourself.",
+                as_json=as_json,
+            )
+        if not _confirm("End this connection?", yes=yes, as_json=as_json):
+            raise CliError("declined", "nothing changed", EXIT_REFUSED)
+        body: dict[str, Any] = {"group_id": group}
+        if member is not None:
+            body["identity"] = member
+        if all_instances:
+            body["all_instances"] = True
+        if abandon:
+            body["abandon"] = True
+        out = connect(config, human=True).request("POST", "/v0/trust/connections/revoke", body)
+        if as_json:
+            emit_json(out)
+            return
+        if out["status"] == "abandoned":
+            typer.echo(f"No longer ending {out['identity']}: it stays in the group.")
+            return
+        typer.echo(f"Ending the connection with {out['identity']}: it is removed next.")
+        if out["rules_still_matching"]:
+            names = ", ".join(clean(r) for r in out["rules_still_matching"])
+            typer.echo(
+                f"A rule still matches ({names}): it may connect again. "
+                "To stop that, change or disable the rule."
+            )
+
+
+@trust_app.command(
+    "connections",
+    help="List the live connections standing rules made: rule, anchor, trust state, and "
+    f"when each ends. {HUMAN_ONLY_HELP}",
+)
+def trust_connections(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+    with guard(as_json):
+        out = connect(config, human=True).request("GET", "/v0/trust/connections")
+        if as_json:
+            emit_json(out)
+            return
+        if not out["connections"]:
+            typer.echo("No connections made by a rule.")
+        for c in out["connections"]:
+            ends = "no lifetime" if c["expires_at"] is None else f"ends {_when(c['expires_at'])}"
+            name = clean(c["display_name"] or "?")
+            typer.echo(
+                f"{name}  {c['fingerprint']}  {c['state']}  "
+                f"rule {clean(c['rule'])} ({c['anchor']})  since {_when(c['approved_at'])}, {ends}"
+            )
+            typer.echo(f"  group {c['group_id']}")
 
 
 @trust_rule_app.command("enable", help=f"Enable a rule again. {HUMAN_ONLY_HELP}")
@@ -2204,9 +2370,28 @@ def trust_rule_enable(
 @trust_rule_app.command(
     "disable", help=f"Stop a rule at once. Works in any mode. {HUMAN_ONLY_HELP}"
 )
-def trust_rule_disable(name: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+def trust_rule_disable(
+    name: str,
+    end_connections: Annotated[
+        bool,
+        typer.Option(
+            "--end-connections",
+            help="The kill switch: also end every connection the rule made, at once.",
+        ),
+    ] = False,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
     with guard(as_json):
-        rule = connect(config, human=True).request("POST", f"/v0/trust/rules/{name}/disable")
+        body: dict[str, Any] = {}
+        if end_connections:
+            _require_yes(as_json, yes, "end a rule's connections")
+            if not _confirm(f"Disable {name} and end its connections?", yes=yes, as_json=as_json):
+                raise CliError("declined", "nothing changed", EXIT_REFUSED)
+            body["end_connections"] = True
+        path = f"/v0/trust/rules/{name}/disable"
+        rule = connect(config, human=True).request("POST", path, body)
         if as_json:
             emit_json(rule)
         else:

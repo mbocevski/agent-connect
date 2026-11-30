@@ -112,14 +112,17 @@ def audit_class(group_id: str, decision: str, kind: str, reason: str) -> str:
       (a delivered message or task update, a changed Agent Card), a hold, a
       hold's outcome, and the refusals in :data:`SECURITY_DROPS`. For a
       knock (no group yet), the human's approval or rejection. A change to
-      a standing rule (``rule_changed``), so no stranger's rows trim it.
+      a standing rule (``rule_changed``) and a rule's approval
+      (``auto_approved``), so no stranger's rows trim them.
     * ``decision``: a delivered control that changes state (close, pause,
       resume, floor) or task cancel, and a knock's hold and expiry.
     * ``routine``: the other deliveries (an unchanged card, a leave notice,
       capabilities).
     * ``drop``: every other refusal.
     """
-    if decision == "rule_changed" or (decision == "hold_for_approval" and group_id):
+    if decision in ("rule_changed", "auto_approved") or (
+        decision == "hold_for_approval" and group_id
+    ):
         return "security"
     if decision == "drop":
         return "security" if group_id and reason in SECURITY_DROPS else "drop"
@@ -244,6 +247,11 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     approved_at INTEGER NOT NULL,
     expires_at INTEGER,
     ended_at INTEGER,
+    display_name TEXT,
+    note TEXT,
+    directory TEXT,
+    name TEXT,
+    ending TEXT,
     PRIMARY KEY (group_id, identity)
 );
 CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
@@ -1014,6 +1022,9 @@ class Store:
             (key, value),
         )
 
+    def kv_delete(self, key: str) -> None:
+        self._db.execute("DELETE FROM kv WHERE key = ?", (key,))
+
     def next_seq(self) -> int:
         """The next per-instance inner ``seq`` (SPEC §7.2), persisted."""
         with self.tx():
@@ -1088,6 +1099,16 @@ class Store:
         if "expires_at" not in auto:
             # When the connection ends under its rule's lifetime (ADR-007 Decision 7).
             self._db.execute("ALTER TABLE auto_connections ADD COLUMN expires_at INTEGER")
+        # What the human's list of automatic approvals shows (Decision 8).
+        for column, decl in (
+            ("display_name", "TEXT"),
+            ("note", "TEXT"),
+            ("directory", "TEXT"),
+            ("name", "TEXT"),
+            ("ending", "TEXT"),
+        ):
+            if column not in auto:
+                self._db.execute(f"ALTER TABLE auto_connections ADD COLUMN {column} {decl}")
 
     def delete_group(self, group_id: str) -> None:
         """Forget a group entirely: its row and its data (for a group nobody
@@ -2327,6 +2348,11 @@ class Store:
         "approved_at",
         "expires_at",
         "ended_at",
+        "display_name",
+        "note",
+        "directory",
+        "name",
+        "ending",
     )
 
     def add_auto_connection(self, row: dict[str, Any]) -> None:
@@ -2356,11 +2382,69 @@ class Store:
         )
         return [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
 
-    def end_auto_connection(self, group_id: str, identity: str, at: int) -> None:
-        self._db.execute(
+    def end_auto_connection(self, group_id: str, identity: str, at: int) -> bool:
+        """End a live connection; False if it had ended (or there is none)."""
+        cur = self._db.execute(
             "UPDATE auto_connections SET ended_at = ? "
             "WHERE group_id = ? AND identity = ? AND ended_at IS NULL",
             (at, group_id, identity),
+        )
+        return cur.rowcount == 1
+
+    def set_auto_ending(self, group_id: str, identity: str, reason: str) -> bool:
+        """Mark a live connection as ending (the human revoked it, or its
+        rule was disabled with its connections): delivery stops both ways
+        until its removal lands. False if it isn't live, or already ending."""
+        cur = self._db.execute(
+            "UPDATE auto_connections SET ending = ? WHERE group_id = ? AND identity = ? "
+            "AND ended_at IS NULL AND ending IS NULL",
+            (reason, group_id, identity),
+        )
+        return cur.rowcount == 1
+
+    def queued_removals(self, group_id: str, identity: str) -> list[OutboxRow]:
+        """The queued removals of ``identity`` from a group (any instances)."""
+        return [
+            r
+            for r in self.outbox()
+            if r.kind == "commit"
+            and r.group_id == group_id
+            and r.payload["intent"].get("type") in ("remove", "remove_instances")
+            and r.payload["intent"].get("identity") == identity
+        ]
+
+    def clear_auto_ending(self, group_id: str, identity: str) -> None:
+        """The human gave up on ending a connection: no longer ending."""
+        self._db.execute(
+            "UPDATE auto_connections SET ending = NULL WHERE group_id = ? AND identity = ? "
+            "AND ended_at IS NULL",
+            (group_id, identity),
+        )
+
+    def auto_ending(self, group_id: str) -> set[str]:
+        """The members of a group whose connection is ending."""
+        rows = self._all(
+            "SELECT identity FROM auto_connections WHERE group_id = ? "
+            "AND ended_at IS NULL AND ending IS NOT NULL",
+            group_id,
+        )
+        return {str(r[0]) for r in rows}
+
+    def automatic_connections(self, ended_since: int) -> list[dict[str, Any]]:
+        """Every connection a rule made that is live, or ended since
+        ``ended_since``, newest first."""
+        rows = self._all(
+            f"SELECT {', '.join(self._AUTO_COLUMNS)} FROM auto_connections "  # noqa: S608
+            "WHERE ended_at IS NULL OR ended_at >= ? ORDER BY approved_at DESC, group_id",
+            ended_since,
+        )
+        return [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
+
+    def purge_auto_connections(self, ended_before: int) -> None:
+        """Forget connections that ended before ``ended_before``."""
+        self._db.execute(
+            "DELETE FROM auto_connections WHERE ended_at IS NOT NULL AND ended_at < ?",
+            (ended_before,),
         )
 
     def add_rule_use(self, rule: str, at: int) -> None:

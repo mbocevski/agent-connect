@@ -160,6 +160,16 @@ def may_invite(policy: dict[str, Any], identity: str) -> bool:
     )
 
 
+def may_remove(policy: dict[str, Any], identity: str) -> bool:
+    """Whether the policy lets ``identity`` remove other members (SPEC 9.2):
+    the owner, or an admin where ``remove`` is ``admins``."""
+    admins = policy.get("admins")
+    return bool(
+        identity == policy.get("owner")
+        or (policy.get("remove") == "admins" and isinstance(admins, list) and identity in admins)
+    )
+
+
 def planned_policy(
     current: dict[str, Any], intent: dict[str, Any], present: set[str]
 ) -> dict[str, Any]:
@@ -383,8 +393,18 @@ class GroupService:
             identity: (role_of(policy, identity), instances)
             for identity, instances in grouped.items()
         }
-        e.store.set_members(group_id, members)
+        _joined, gone = e.store.set_members(group_id, members)
         e.store.update_group(group_id, policy=policy, epoch=epoch)
+        self.member_gone(group_id, gone)
+
+    def member_gone(self, group_id: str, identities: set[str]) -> None:
+        """Members no longer in the group: a connection a rule made with one
+        has ended, and the human hears why (``left``, unless it ended
+        already: a lifetime or a revocation removed it)."""
+        events = []
+        for identity in identities:
+            events += self._engine.rules.connection_ended(group_id, identity, "left")
+        self._engine._notify_soon(events)
 
     def trust_state(self, group_id: str) -> dict[str, Any]:
         """SPEC 10.1. A member a rule connected (``auto``) counts as not
@@ -412,7 +432,9 @@ class GroupService:
         makes it ``verified``, and that changes the state only: the
         connection stays under its rule, so the anchor stays."""
         row = self._live_auto(group_id).get(identity)
-        anchor = None if row is None else str(row["anchor"])
+        # An open door's connection: its anchor is the human's to know
+        # (ADR-007 Decision 6); the agent sees only `auto`.
+        anchor = None if row is None or row["anchor"] == "open" else str(row["anchor"])
         if verified:
             return "verified", anchor
         return ("unverified" if row is None else "auto"), anchor

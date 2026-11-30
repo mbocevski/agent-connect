@@ -5,12 +5,14 @@ through SAS."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from typing import Any
 
 import pytest
 
 from agentconnect.isolation import PeerGate
+from agentconnect.runtime.engine import DaemonError, TransientError
 from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
 from agentconnect_harness.cluster import Cluster, Node, unpaired, verify
 from agentconnect_harness.proxy import RelayProxy
@@ -92,3 +94,267 @@ async def test_auto_members_verify_by_sas_only_and_a_fork_still_shows(
     await c.wait(lambda: c.epoch(gid) == a.epoch(gid) + 1)
     await unpaired(a, c, gid)
     assert member(a, gid, c.me)["trust"] == "auto"
+
+
+async def _connected_by_rule(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Node, Node, str]:
+    """Alice's rule `partners` connected bob to her group."""
+    monkeypatch.setitem(KINDS, PINNED.name, PINNED)
+    a = await cluster.node("alice", auto_approve=False)
+    a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+    b = await cluster.node("bob")
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    a.daemon.store.put_trust_rule(
+        {
+            "name": "partners",
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": 0,
+            "changed_at": 0,
+            "caps": caps,
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"identities": [b.me]},
+        }
+    )
+    gid = a.daemon.create_group("Rules", "Members a rule connected")
+    await a.idle()
+    url = (await a.daemon.create_invite(gid))["url"]
+    await b.daemon.accept_invite(url)
+    await b.wait(lambda: b.daemon.store.group(gid) is not None)
+    await cluster.settle(gid, 1)
+    return a, b, gid
+
+
+def ended(node: Node) -> list[dict[str, Any]]:
+    return [
+        e["data"]
+        for e in node.daemon.store.events(limit=1000)
+        if e["type"] == "auto_connection_ended"
+    ]
+
+
+async def test_a_revoked_connection_stops_both_ways_then_ends(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    out = await a.daemon.rules.revoke(gid)
+    assert (out["identity"], out["status"]) == (b.me, "ending")
+    assert out["rules_still_matching"] == ["partners"]  # it may knock or join again
+    # Delivery stops in that transaction, both ways.
+    with pytest.raises(DaemonError) as e:
+        a.daemon.send_message(gid, {"text": "to bob"})
+    assert e.value.code == "not_sent"
+    b.daemon.send_message(gid, {"text": "from bob"})
+    # Then the removal lands, and the human hears why.
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    assert a.adapter.texts(gid) == []
+    assert ended(a) == [
+        {"rule": "partners", "group_id": gid, "identity": b.me, "reason": "revoked"}
+    ]
+
+
+async def test_the_kill_switch_ends_every_connection_of_a_rule(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    rule = await a.daemon.rules.disable("partners", end_connections=True)
+    assert rule["enabled"] is False
+    with pytest.raises(DaemonError) as e:
+        a.daemon.send_message(gid, {"text": "to bob"})
+    assert e.value.code == "not_sent"
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    assert ended(a) == [
+        {"rule": "partners", "group_id": gid, "identity": b.me, "reason": "rule_disabled"}
+    ]
+
+
+async def _three(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> tuple[Node, Node, Node, str]:
+    """Alice's rule `partners` connected bob and carol to her group."""
+    monkeypatch.setitem(KINDS, PINNED.name, PINNED)
+    a = await cluster.node("alice", auto_approve=False)
+    a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+    b, c = await cluster.node("bob"), await cluster.node("carol")
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    a.daemon.store.put_trust_rule(
+        {
+            "name": "partners",
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": 0,
+            "changed_at": 0,
+            "caps": caps,
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"identities": [b.me, c.me]},
+        }
+    )
+    gid = a.daemon.create_group("Rules", "Members a rule connected")
+    await a.idle()
+    for n, epoch in ((b, 1), (c, 2)):
+        url = (await a.daemon.create_invite(gid))["url"]
+        await n.daemon.accept_invite(url)
+        await n.wait(lambda n=n: n.daemon.store.group(gid) is not None)
+        await cluster.settle(gid, epoch)
+    return a, b, c, gid
+
+
+async def test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Carol is still there, but bob would read it until his removal lands."""
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    await a.daemon.rules.revoke(gid, b.me)
+    with pytest.raises(DaemonError) as e:
+        a.daemon.send_message(gid, {"text": "right after the revoke"})
+    assert e.value.code == "not_sent"
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    a.daemon.send_message(gid, {"text": "once he is gone"})
+
+
+async def test_a_removal_that_fails_for_good_is_told_and_keeps_sends_held(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    real_build = a.daemon._build
+
+    def build(gid_bytes: bytes, intent: dict[str, Any]) -> dict[str, Any]:
+        if intent["type"].startswith("remove"):
+            raise DaemonError("not_permitted", "this member may not remove others")
+        return real_build(gid_bytes, intent)
+
+    monkeypatch.setattr(a.daemon, "_build", build)
+    await a.daemon.rules.revoke(gid, b.me)
+    await a.wait(
+        lambda: any(
+            e["type"] == "auto_connection_end_failed" for e in a.daemon.store.events(limit=1000)
+        )
+    )
+    (failed,) = [
+        e["data"]
+        for e in a.daemon.store.events(limit=1000)
+        if e["type"] == "auto_connection_end_failed"
+    ]
+    assert (failed["rule"], failed["identity"], failed["group_id"]) == ("partners", b.me, gid)
+    with pytest.raises(DaemonError) as e:
+        a.daemon.send_message(gid, {"text": "after a failed removal"})
+    assert e.value.code == "not_sent"
+    # The human acts: revoking again queues the removal again.
+    monkeypatch.setattr(a.daemon, "_build", real_build)
+    await a.daemon.rules.revoke(gid, b.me)
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+
+
+def _failing_removes(a: Node, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_build = a.daemon._build
+
+    def build(gid_bytes: bytes, intent: dict[str, Any]) -> dict[str, Any]:
+        if intent["type"] in ("remove", "remove_instances"):
+            raise DaemonError("not_permitted", "this member may not remove others")
+        return real_build(gid_bytes, intent)
+
+    monkeypatch.setattr(a.daemon, "_build", build)
+
+
+async def test_leaving_isnt_held_by_a_connection_that_cant_end(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The daemon's own controls (a leave notice) aren't held: the human can
+    always leave a group whose ending connection can't be removed."""
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    _failing_removes(a, monkeypatch)
+    await a.daemon.rules.revoke(gid, b.me)
+    await a.idle()
+    a.daemon.send_message(gid, {}, kind="control.leave", internal=True)
+
+
+async def test_a_lifetime_removal_that_fails_is_told_and_stays_listed(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not reported as ended while the peer is still there: the human hears
+    the removal failed, and the connection stays in `trust connections`."""
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    rule = a.daemon.store.trust_rule("partners")
+    assert rule is not None
+    a.daemon.store.put_trust_rule({**rule, "caps": {**rule["caps"], "lifetime_secs": 60}})
+    _failing_removes(a, monkeypatch)
+    await cluster.advance(120)
+    a.daemon.rules.end_due()
+    await a.wait(
+        lambda: any(
+            e["type"] == "auto_connection_end_failed" for e in a.daemon.store.events(limit=1000)
+        )
+    )
+    row = a.daemon.store.auto_connections(gid)[b.me]
+    assert (row["ending"], row["ended_at"]) == ("lifetime", None)
+    assert not [
+        e for e in a.daemon.store.events(limit=1000) if e["type"] == "auto_connection_ended"
+    ]
+    live = [c for c in a.daemon.automatic() if c["state"] != "ended"]
+    assert any(c["identity"] == b.me and c["state"] == "ending" for c in live)
+
+
+async def test_abandoning_cancels_a_removal_still_waiting_to_go(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The relay is down when the human gives up: the removal queued for it
+    doesn't land later, and the peer stays as the human was told."""
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    gate = asyncio.Event()
+    real_build = a.daemon._build
+
+    def build(gid_bytes: bytes, intent: dict[str, Any]) -> dict[str, Any]:
+        if intent["type"] in ("remove", "remove_instances") and not gate.is_set():
+            raise TransientError(gid, "relay_down")  # waits, tried again later
+        return real_build(gid_bytes, intent)
+
+    monkeypatch.setattr(a.daemon, "_build", build)
+    await a.daemon.rules.revoke(gid, b.me)
+    out = await a.daemon.rules.revoke(gid, b.me, abandon=True)
+    assert out["status"] == "abandoned"
+    gate.set()
+    await cluster.advance(600)
+    await a.idle()
+    assert b.me in {m.identity for m in a.daemon.store.members(gid)}
+    a.daemon.send_message(gid, {"text": "sends resume"})
+    await b.wait(lambda: "sends resume" in b.adapter.texts(gid))
+
+
+async def test_abandoning_during_an_epoch_conflict_wait_sends_no_removal(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The removal met an epoch conflict and waits to be rebuilt; the human
+    abandons meanwhile. The worker sees the row is no longer queued and
+    neither rebuilds nor sends it."""
+    from agentconnect.relay import RelayError  # noqa: PLC0415
+
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    release, waiting = asyncio.Event(), asyncio.Event()
+    real_request = a.daemon._request
+    sent = {"commits": 0}
+
+    async def request(frame: dict[str, Any], msg_id: str, **kw: Any) -> Any:
+        env = frame.get("env") or {}
+        if frame.get("t") == "send" and env.get("kind") == "commit":
+            sent["commits"] += 1
+            if sent["commits"] == 1:
+                raise RelayError("epoch_conflict", "conflict")
+        return await real_request(frame, msg_id, **kw)
+
+    async def await_epoch(_group_id: str, _built_epoch: int) -> None:
+        waiting.set()
+        await release.wait()
+
+    monkeypatch.setattr(a.daemon, "_request", request)
+    monkeypatch.setattr(a.daemon, "_await_epoch", await_epoch)
+    await a.daemon.rules.revoke(gid, b.me)
+    await asyncio.wait_for(waiting.wait(), 10)
+    assert (await a.daemon.rules.revoke(gid, b.me, abandon=True))["status"] == "abandoned"
+    release.set()
+    for _ in range(200):  # the worker resumes after the wait, its row failed meanwhile
+        await asyncio.sleep(0)
+    await a.idle()
+    assert sent["commits"] == 1
+    assert b.me in {m.identity for m in a.daemon.store.members(gid)}
+    assert not [e for e in a.daemon.store.events(limit=1000) if e["type"] == "commit_failed"]

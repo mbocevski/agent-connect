@@ -26,11 +26,13 @@ from agentconnect.ownerfile import OwnerFetch
 from agentconnect.relay import NotConnectedError, RelayError, b64, unb64
 from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.engine import (
+    HUMAN_EVENTS,
     DaemonError,
     Engine,
     RateLimitedError,
     TransientError,
     _envelope_problem,
+    ac_identity_key,
 )
 from agentconnect.runtime.knocks import (
     GIVE_UP_SECS,
@@ -1824,11 +1826,13 @@ def put_rule(
     )
 
 
-async def rule_knock(world: World, owner: Node, client: ac.Client | None = None) -> dict[str, Any]:
+async def rule_knock(
+    world: World, owner: Node, client: ac.Client | None = None, **kw: Any
+) -> dict[str, Any]:
     """Knock on a new door of ``owner``; the request as stored."""
     door = world.door()
     door_id = owner.add_door(door)
-    await owner.deliver(door_id, world.sealed(door, client))
+    await owner.deliver(door_id, world.sealed(door, client, **kw))
     rows = [r for r in owner.engine.store.knock_requests() if r["door_id"] == door_id]
     assert len(rows) == 1
     return rows[0]
@@ -2257,22 +2261,41 @@ async def test_a_rules_uses_count_even_when_its_approval_fails(world: World, kin
 # -- lifetimes (ADR-007 Decision 7) -------------------------------------------------
 
 
-async def connected(world: World, owner: Node, lifetime: int | None) -> tuple[str, str]:
-    """A connection the rule ``partners`` made, its Add confirmed."""
+BOB_INSTANCE = "c" * 16
+
+
+async def connected(
+    world: World, owner: Node, lifetime: int | None, *, instance: bool = True
+) -> tuple[str, str]:
+    """A connection the rule ``partners`` made, its Add confirmed (the
+    knocker's instance recorded, unless not ``instance``)."""
     bob = world.knocker_client()
     put_rule(
         owner, "partners", "pinned", caps={"lifetime_secs": lifetime}, identities=[bob.identity]
     )
     row = await rule_knock(world, owner, bob)
     gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    if instance:
+        leaf = {"instance_id": BOB_INSTANCE, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}
+        owner.engine.store.set_members(
+            gid, {owner.engine.me: ("owner", []), bob.identity: ("member", [leaf])}
+        )
     return gid, bob.identity
+
+
+def gone(owner: Node, gid: str, identity: str) -> None:
+    """Its removal landed: the member is no longer in the group."""
+    owner.engine.store.set_members(gid, {owner.engine.me: ("owner", [])})
+    owner.engine.groups.member_gone(gid, {identity})
 
 
 def removals(owner: Node, gid: str) -> list[str]:
     return [
         r.payload["intent"]["identity"]
         for r in owner.engine.store.outbox()
-        if r.kind == "commit" and r.group_id == gid and r.payload["intent"]["type"] == "remove"
+        if r.kind == "commit"
+        and r.group_id == gid
+        and r.payload["intent"]["type"] in ("remove", "remove_instances")
     ]
 
 
@@ -2287,7 +2310,10 @@ async def test_a_connection_ends_when_its_lifetime_passes(world: World, kinds: N
     world.clock.advance(1)
     await owner.knocks.step()
     assert removals(owner, gid) == [bob]
-    assert owner.engine.store.auto_connections(gid)[bob]["ended_at"] is not None
+    # Ending, sends held, until the removal lands; then it has ended.
+    row = owner.engine.store.auto_connections(gid)[bob]
+    assert (row["ending"], row["ended_at"]) == ("lifetime", None)
+    assert owner.engine.rules.next_end() is None  # no timer spinning on it
     await owner.knocks.step()
     assert removals(owner, gid) == [bob]  # once
 
@@ -2454,3 +2480,381 @@ async def test_rule_uses_no_window_counts_are_purged(world: World, kinds: None) 
     world.clock.advance(1)
     await owner.knocks.step()
     assert owner.engine.store.rule_uses_since("partners", 0) == 0
+
+
+# -- oversight (ADR-007 Decision 8) -----------------------------------------------------
+
+
+async def test_a_rules_knock_approval_is_told_and_audited_for_the_human(
+    world: World, kinds: None
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 600}, identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    (told,) = owner.events("auto_approved")
+    assert told == {
+        "rule": "partners",
+        "anchor": "pinned",
+        "source": "knock",
+        "request_id": row["request_id"],
+        "group_id": row["group_id"],
+        "identity": bob.identity,
+        "fingerprint": ac.fingerprint(ac_identity_key(bob.identity)),
+        "detail": None,
+        "expires_at": owner.engine.now() + 600,
+    }
+    assert "display_name" not in told
+    assert "note" not in told
+    audit = [
+        (r["decision"], r["reason"], r["sender"])
+        for r in owner.engine.store.audit(limit=100)
+        if r["decision"] == "auto_approved"
+    ]
+    assert audit == [("auto_approved", "pinned", bob.identity)]
+    # The agent hears of the connection only from member_joined.
+    assert {"auto_approved", "auto_connection_ended"} <= HUMAN_EVENTS
+
+
+async def test_a_lifetime_end_and_a_departure_are_told_to_the_human(
+    world: World, kinds: None
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 600)
+    world.clock.advance(600)
+    await owner.knocks.step()
+    assert owner.events("auto_connection_ended") == []  # not until it is out
+    gone(owner, gid, bob)
+    assert owner.events("auto_connection_ended") == [
+        {"rule": "partners", "group_id": gid, "identity": bob, "reason": "lifetime"}
+    ]
+    # A second connection, whose peer leaves.
+    owner2 = world.node("owner2")
+    rules_on(owner2)
+    gid2, carol = await connected(world, owner2, None)
+    owner2.engine.store.set_members(gid2, {owner2.engine.me: ("owner", [])})
+    owner2.engine.groups.member_gone(gid2, {carol})
+    assert owner2.events("auto_connection_ended") == [
+        {"rule": "partners", "group_id": gid2, "identity": carol, "reason": "left"}
+    ]
+
+
+async def test_the_open_anchor_is_never_the_agents(world: World, kinds: None) -> None:
+    """ADR-007 Decision 6: the main agent learns nothing of an open-door
+    connection's anchor; the human's list says it."""
+    owner = world.node("owner")
+    rules_on(owner)
+    put_rule(owner, "door", "open")
+    row = await rule_knock(world, owner)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    info = await owner.rt.agent.group_info(gid)
+    (member,) = [m for m in info["members"] if m["identity"] == row["identity"]]
+    assert (member["trust"], member["anchor"]) == ("auto", None)
+    (entry,) = owner.engine.automatic()
+    assert entry["anchor"] == "open"
+
+
+async def test_approvals_list_the_automatic_ones_for_the_human_only(
+    world: World, kinds: None
+) -> None:
+    from agentconnect.runtime.api import ApiServer  # noqa: PLC0415
+    from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 600}, identities=[bob.identity])
+    row = await rule_knock(world, owner, bob, note="hi")
+    server = ApiServer(owner.engine)
+    data = owner.engine.config.data_dir
+    tokens = {
+        s: (data / f).read_text(encoding="ascii").strip()
+        for s, f in (("agent", API_TOKEN_FILE), ("human", HUMAN_TOKEN_FILE))
+    }
+
+    async def get(scope: str) -> Any:
+        _status, out = await server.handle(
+            "GET", "/v0/approvals", {"authorization": f"Bearer {tokens[scope]}"}, b""
+        )
+        return out
+
+    assert "automatic" not in await get("agent")
+    human = await get("human")
+    assert human["approvals"] == []
+    (entry,) = human["automatic"]
+    assert entry == {
+        "request_id": row["request_id"],
+        "source": "knock",
+        "rule": "partners",
+        "anchor": "pinned",
+        "detail": None,
+        "group_id": row["group_id"],
+        "identity": bob.identity,
+        "fingerprint": entry["fingerprint"],
+        "display_name": "Bob's agent",
+        "note": "hi",
+        "display_name_verified": False,
+        "listing": {"directory": DIR, "name": NAME},
+        "approved_at": owner.engine.now(),
+        "expires_at": owner.engine.now() + 600,
+        "state": "auto",
+    }
+
+
+async def test_the_human_lists_live_connections_and_the_agent_cant(
+    world: World, kinds: None
+) -> None:
+    from agentconnect.runtime.api import ApiServer  # noqa: PLC0415
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+    from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 600)
+    server = ApiServer(owner.engine)
+    data = owner.engine.config.data_dir
+    tokens = {
+        s: (data / f).read_text(encoding="ascii").strip()
+        for s, f in (("agent", API_TOKEN_FILE), ("human", HUMAN_TOKEN_FILE))
+    }
+
+    async def get(scope: str) -> Any:
+        _status, out = await server.handle(
+            "GET", "/v0/trust/connections", {"authorization": f"Bearer {tokens[scope]}"}, b""
+        )
+        return out
+
+    (live,) = (await get("human"))["connections"]
+    assert (live["group_id"], live["identity"], live["rule"], live["state"]) == (
+        gid,
+        bob,
+        "partners",
+        "auto",
+    )
+    with pytest.raises(Refused) as e:
+        await get("agent")
+    assert e.value.code == "human_only"
+    world.clock.advance(600)
+    await owner.knocks.step()
+    (ending,) = (await get("human"))["connections"]
+    assert ending["state"] == "ending"  # until its removal lands
+    gone(owner, gid, bob)
+    assert (await get("human"))["connections"] == []
+
+
+async def test_revoke_needs_a_live_connection_and_names_only_enabled_rules(
+    world: World, kinds: None
+) -> None:
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    instances = [{"instance_id": "b" * 16, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}]
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob: ("member", instances)}
+    )
+    with pytest.raises(Refused) as e:
+        await owner.engine.rules.revoke(gid, "ac:v0:nobody")
+    assert e.value.code == "not_found"
+    put_rule(owner, "partners", "pinned", enabled=False, identities=[bob])
+    put_rule(owner, "door", "open")
+    out = await owner.engine.rules.revoke(gid, bob)
+    assert out["rules_still_matching"] == ["door"]
+    # Revoking it again (after a removal that failed) queues no second one.
+    again = await owner.engine.rules.revoke(gid, bob)
+    assert again["status"] == "ending"
+    commits = [r for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert len([r for r in commits if r.payload["intent"]["type"].startswith("remove")]) == 1
+    (entry,) = owner.engine.automatic()
+    assert entry["state"] == "ending"
+    # The peer's messages are dropped while it ends.
+    assert owner.engine._ending(gid, bob) is not None
+
+
+async def test_the_disable_route_takes_only_end_connections(world: World, kinds: None) -> None:
+    from agentconnect.runtime.api import ApiServer  # noqa: PLC0415
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+    from agentconnect.tokens import HUMAN_TOKEN_FILE  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    put_rule(owner, "partners", "pinned", identities=[])
+    server = ApiServer(owner.engine)
+    token = (owner.engine.config.data_dir / HUMAN_TOKEN_FILE).read_text(encoding="ascii").strip()
+    headers = {"authorization": f"Bearer {token}"}
+    for body in (b'{"end_connections": "yes"}', b'{"other": true}'):
+        with pytest.raises(Refused) as e:
+            await server.handle("POST", "/v0/trust/rules/partners/disable", headers, body)
+        assert e.value.code == "bad_request"
+    for body in (b'{"group_id": 1}', b'{"group_id": "g", "identity": 2}'):
+        with pytest.raises(Refused) as e:
+            await server.handle("POST", "/v0/trust/connections/revoke", headers, body)
+        assert e.value.code == "bad_request"
+
+
+async def test_a_revoked_knock_connection_removes_only_its_own_instances(
+    world: World, kinds: None
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 60)
+    instances = [{"instance_id": "a" * 16, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}]
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob: ("member", instances)}
+    )
+    await owner.engine.rules.revoke(gid, bob)
+    intents = [
+        r.payload["intent"]
+        for r in owner.engine.store.outbox()
+        if r.group_id == gid and r.kind == "commit"
+    ]
+    assert {"type": "remove_instances", "identity": bob, "instances": ["a" * 16]} in intents
+    assert not [i for i in intents if i["type"] == "remove"]
+    # The lifetime passes while it ends: no second removal.
+    world.clock.advance(60)
+    await owner.knocks.step()
+    commits = [r.payload["intent"] for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert len([i for i in commits if i["type"].startswith("remove")]) == 1
+
+
+async def test_a_connection_with_no_known_instance_can_still_be_ended_as_a_whole(
+    world: World, kinds: None
+) -> None:
+    """Revoking finds no instance to remove: the human hears so, and
+    --all-instances is the way out, removing the identity as a whole."""
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None, instance=False)
+    await owner.engine.rules.revoke(gid, bob)
+    (failed,) = owner.events("auto_connection_end_failed")
+    assert (failed["identity"], failed["code"]) == (bob, "no_instance")
+    out = await owner.engine.rules.revoke(gid, bob, all_instances=True)
+    assert out["status"] == "ending"
+    for _ in range(2):  # asked twice: one removal
+        await owner.engine.rules.revoke(gid, bob, all_instances=True)
+    commits = [r.payload["intent"] for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert [i for i in commits if i["type"].startswith("remove")] == [
+        {"type": "remove", "identity": bob}
+    ]
+
+
+async def test_abandoning_an_ending_connection_resumes_sends_and_keeps_the_peer(
+    world: World, kinds: None
+) -> None:
+    """The human's way out of a removal that can't be made: the peer stays,
+    an ordinary member under no rule, and sends go out again."""
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None, instance=False)
+    with pytest.raises(Refused) as e:  # only an ending connection
+        await owner.engine.rules.revoke(gid, bob, abandon=True)
+    assert e.value.code == "not_found"
+    await owner.engine.rules.revoke(gid, bob)
+    with pytest.raises(DaemonError) as d:
+        owner.engine.send_message(gid, {"text": "held"})
+    assert d.value.code == "not_sent"
+    out = await owner.engine.rules.revoke(gid, bob, abandon=True)
+    assert out["status"] == "abandoned"
+    owner.engine.send_message(gid, {"text": "again"})
+    assert owner.events("auto_connection_ended")[-1] == {
+        "rule": "partners",
+        "group_id": gid,
+        "identity": bob,
+        "reason": "human",
+    }
+    assert owner.engine.groups.trust_of(gid, bob, False) == ("unverified", None)
+    assert bob in {m.identity for m in owner.engine.store.members(gid)}
+    with pytest.raises(Refused) as e:
+        await owner.engine.rules.revoke(gid, bob, abandon=True, all_instances=True)
+    assert e.value.code == "bad_request"
+
+
+async def test_only_a_leave_notice_and_capabilities_go_out_while_a_connection_ends(
+    world: World, kinds: None
+) -> None:
+    """The Agent Card carries the agent's own content: the member being
+    removed would read it, so it waits like everything else."""
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    await owner.engine.rules.revoke(gid, bob)
+    with pytest.raises(DaemonError) as e:
+        owner.engine.send_message(gid, {"name": "card"}, kind="a2a.agent_card", internal=True)
+    assert e.value.code == "not_sent"
+    await owner.engine.send_capabilities(gid)
+    owner.engine.send_message(gid, {}, kind="control.leave", internal=True)
+
+
+async def test_abandon_cancels_a_removal_not_yet_sent_and_waits_for_one_that_is(
+    world: World, kinds: None
+) -> None:
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    await owner.engine.rules.revoke(gid, bob)
+    (row,) = owner.engine.store.queued_removals(gid, bob)
+    # Built and sent, not yet confirmed: it may still land.
+    owner.engine.store.update_outbox(row.seq, payload={**row.payload, "env": {"msg_id": "m"}})
+    with pytest.raises(Refused) as e:
+        await owner.engine.rules.revoke(gid, bob, abandon=True)
+    assert e.value.code == "removal_in_flight"
+    # Not built yet: abandoning cancels it, so it can't land later.
+    owner.engine.store.update_outbox(row.seq, payload=row.payload)
+    await owner.engine.rules.revoke(gid, bob, abandon=True)
+    assert owner.engine.store.queued_removals(gid, bob) == []
+
+
+async def test_a_card_held_while_a_connection_ended_goes_out_once_it_has(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member who joined during the hold still gets the Agent Card: it is
+    sent to the group once the last ending connection in it is gone."""
+    from agentconnect.a2a_adapter import convert  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    card = dict(CARD)
+    assert convert.parse_card(card) is not None
+    monkeypatch.setattr(owner.engine, "_own_card", lambda _group_id: card)
+
+    def cards() -> list[Any]:
+        return [
+            r
+            for r in owner.engine.store.outbox()
+            if r.kind == "app" and r.payload["inner"]["kind"] == "a2a.agent_card"
+        ]
+
+    await owner.engine.rules.revoke(gid, bob)
+    await owner.engine._send_card(gid, ["ac:v0:newcomer"])  # someone joined meanwhile
+    assert cards() == []
+    gone(owner, gid, bob)
+    (sent,) = cards()
+    assert sent.payload["inner"]["to"] == ["*"]
+    gone(owner, gid, bob)  # nothing more to send
+    assert len(cards()) == 1
+
+
+async def test_an_agents_own_capabilities_never_leave_while_a_connection_ends(
+    world: World, kinds: None
+) -> None:
+    """Only the daemon's own leave notice and capabilities are exempt: the
+    agent's, with a body it chose, is refused, whichever check stops it."""
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    await owner.engine.rules.revoke(gid, bob)
+    before = len(owner.engine.store.outbox())
+    with pytest.raises(DaemonError) as e:
+        owner.engine.send_message(gid, {"accepts": ["secret"]}, kind="control.capabilities")
+    assert e.value.code == "not_sent"  # the hold, first
+    with pytest.raises((DaemonError, ApiError)):  # the agent API
+        await owner.rt.agent.send(gid, {"accepts": ["x"]}, kind="control.capabilities")
+    assert len(owner.engine.store.outbox()) == before
