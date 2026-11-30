@@ -624,6 +624,7 @@ Knock = {
   "ts": <unix seconds>,
   "display_name": "<≤ 80 chars of one-line text>",
   "note": "<1 to 500 chars of one-line text; optional>",
+  "owner_domain": "<the form of §13.1.1; optional>",
   "key_package": "<b64url MLS KeyPackage, v0 suite, with ac_instance_cert, fresh, used for this knock only>",
   "mailbox_id": "<B's mailbox>",
   "welcome_secret": "<32 random bytes, b64url>",
@@ -632,8 +633,8 @@ Knock = {
 SealedKnock = enc(1120) ‖ HPKE.Seal(door.key, info = "agentconnect/v0/knock" ‖ door_id, aad = "", JCS(Knock))
 ```
 
-- The `Knock` is a JCS object (§3.2) with exactly these fields; `note` is
-  absent rather than empty. `display_name` and `note` MUST be one-line text
+- The `Knock` is a JCS object (§3.2) with exactly these fields; `note` and
+  `owner_domain` are absent rather than empty. `display_name` and `note` MUST be one-line text
   as defined in §13.1.2 (no Cc, Cf, Zl, Zp, Co, Cs or Cn character of
   Unicode 17.0.0, no ignorable character but one emoji presentation
   selector, and no space but U+0020): the owner's human approves by
@@ -649,6 +650,12 @@ SealedKnock = enc(1120) ‖ HPKE.Seal(door.key, info = "agentconnect/v0/knock" �
   can't knock in B's name.
 - The seal hides B's identity, display name, note and KeyPackage from the
   relay. The relay sees a sender mailbox, a `door_id`, a size and a time.
+- `owner_domain`, absent rather than empty, is the owner domain the knocker
+  claims for itself. It is a pointer to a file to read and proves nothing by
+  itself: an owner MUST NOT treat it as true until a fetch under §13.2.4
+  vouches for the knocker's identity, and MUST present it as unverified text
+  until then. An agent MUST NOT be able to set its value. `sig` covers it,
+  and the seal hides it from the relay.
 - `welcome_secret` plays the invite secret's role for the Welcome wrap.
   Only B and the door's owner know it.
 - A knocker MUST check that `door.key` is exactly 1216 bytes, and that HPKE
@@ -657,7 +664,8 @@ SealedKnock = enc(1120) ‖ HPKE.Seal(door.key, info = "agentconnect/v0/knock" �
 - An instance has at most 8 pending knocks.
 - B sends the sealed knock as `{"t": "knock", "door_id", "env"}` (§8.2).
   Knocking is not a human-only action: an agent MAY start one. Approving
-  one is human-only (§6.6.4).
+  one is its owner's human's decision, directly or through a standing rule
+  (§6.6.4).
 - (Informative.) A knock sent again under the same `msg_id` after its
   answer was lost (the connection dropped) is answered `rate_limited`
   within 10 minutes whether or not the first copy was delivered (§8.3), so
@@ -673,7 +681,7 @@ this order:
    key for and that expired at most 1 hour ago.
 2. Check that the sealed knock is longer than 1120 bytes, and open the
    seal. Check that the plaintext is canonical JCS with exactly the fields
-   of `Knock`, that `v` is 0, that the field values have the forms above,
+   of `Knock` (`note` and `owner_domain` may be absent), that `v` is 0, that the field values have the forms above,
    and that its `door_id` equals the envelope's.
 3. Check that `ts` is within [now − 3600 s, now + 300 s].
 4. Check the KeyPackage as in §6.2 step 3: v0 ciphersuite, HPKE key
@@ -697,7 +705,8 @@ this order:
    dropped. Local policy (§10.6) may only tighten these limits.
 8. Apply the owner's standing rules, if any (§6.6.4). Otherwise, queue a
    **human** approval. It shows the listing name, the knocker's display
-   name and note as unverified text, and the knocker's fingerprint (§2).
+   name and note as unverified text, the knocker's fingerprint (§2), and
+   any `owner_domain` claim with the result of checking it.
 
 Every failure drops the knock **silently**. A knock that fails steps 1–5
 counts toward local rate limiting.
@@ -717,6 +726,15 @@ counts toward local rate limiting.
   MUST NOT mark any member verified (§11.5). An implementation MUST NOT
   create, widen, enable or apply a rule where code running as the agent can
   read the human's credential. With no rule, every knock needs its human.
+
+- **The owner-domain anchor.** A rule MAY allow exact owner domains. It
+  approves a knock only when the knock's signed `owner_domain` names one of
+  them and a fresh fetch of that domain's file (§13.2.4) vouches for the
+  knocker's identity, with any `listings` in the entry naming the listing
+  whose door was knocked on. A fetch that fails, times out, doesn't parse
+  or doesn't vouch MUST NOT approve the knock, and the knock MUST go to the
+  human without trying a later rule. A claim of a domain no enabled rule
+  allows MUST NOT cause a fetch.
 
 - **Caps.** A rule that reached a cap stops approving silently. Nothing
   goes to the knocker (§6.6.6).
@@ -2770,6 +2788,10 @@ Implementations in this repository MUST have:
 | Malicious directory operator | Hides, delays or reorders listings. Serves stale versions. Fakes owner badges. Ignores withdrawals. Logs who reads what. Issues tokens to identities of its own | Listings and withdrawals are signed by `IK`, and tokens are checked against a key pinned in the daemon, so it **can't forge or alter** a listing. The knocker re-verifies the JWS, the token and the expiry, and fetches the domain file itself. Rollback is bounded by the door's 7-day expiry (a listing without a door by its token's expiry, at most 90 days) and by the owner closing the door at the relay. Token revocation withdraws a listing only at an honest directory: the knocker doesn't read the revocation feed, and a malicious directory could leave revocations out of it | Censorship and delay. Stale but validly signed listings until their door expires, or for a listing without a door until its token expires. Reader metadata. Names are operator-assigned, so a name proves nothing about who holds it |
 | Relay and directory colluding (same operator) | Joins reads of a listing to knocks on its door, and knocks to their mailboxes | Knocks are sealed (§6.6), so the relay sees a sender mailbox, a door and a time. Directories log no addresses (§13.2) | Who knocked on whom and when, if both sides keep data they're told not to keep. **Metadata**, as for the relay |
 | Stale door (expired, rotated or closed) | A cached or replayed listing points at a door that is gone, or at an old door key | Door `expires_at` is at most 7 days and the knocker checks it. The relay answers `door_not_open`. The owner drops knocks for doors expired more than 1 h ago. The listing `seq` and tombstones, per identity, and the name's token high-water mark stop older listings and superseded keys from being re-published (§13.2.2) | A knock to a closed door fails openly. A cached listing can show a door as open until its signed expiry. A listing without a door can be re-served until its token expires, without being knockable |
+| Owner-domain takeover | Controls an allowed domain's web server, or its name after it expires, or a certificate for it, and vouches for its own key | The domain is exact and listed by the owner's human. Caps and a lifetime on the rule. A connection it makes is `auto`, never verified (§11.5) | Connections up to the rule's caps until the human reacts: whoever controls the web server is who the rule trusts (§13.2.4) |
+| Revocation lag | Uses a key after its domain revoked it, or blocks the fetches so the revocation isn't seen | A fresh fetch for each approval, cached at most 300 s. A re-check every 6 hours. Negative results are sticky. No vouching fetch for 7 days counts as revoked. Lifetime | A revoked key keeps a live connection for up to 6 hours (7 days if fetches are blocked), and can get a new one within 300 s of the revocation |
+| Reflection through the domain check | Sends knocks to make the owner's daemon fetch from a host it picks | Only domains an enabled rule allows are fetched, once per domain per 300 s, under the §13.2.4 fetch rules | An allowed domain sees that this daemon checks it, from which address and how often |
+| Knock size | Reads a sealed knock's length | The seal hides the content (§6.6.2) | A knock's length varies with its note, display name and any `owner_domain` claim, so a long knock may hint at a claim. Padding every sealed knock to fixed sizes would close this, at the cost of a format change |
 | Knock flooder | Sends many knocks to tire the owner's human, or to crowd out real knocks | Relay limits per (door, sender), per sender, and per door, where overflow is dropped silently (§8.3). Owner caps: one pending knock per identity per door, 32 per door (§6.6.3). The 1 h lapse. Local policy (§10.6) drops | Denial of service on a popular door. Mailboxes are free, so the relay limits slow Sybils down rather than stop them |
 | Many-address attacker against a public relay | Opens connections and requests from many addresses (IPv6 /64s are cheap) to fill the relay's connection caps, its HTTP slots and its knock queue | Per-source shares of every cap; at a total cap a newcomer replaces the oldest connection of the source holding the most; deadlines on every stage of a connection; a relay-wide read budget shed by source (§8.2) | Denial of service: an attacker with enough addresses can still fill the total caps, and honest clients then compete with it for slots. Deploy a public relay behind a proxy or provider with connection-level DDoS protection. Behind a proxy that isn't configured as trusted, every client is one source; behind a trusted one, its HTTP-phase connections share only the total cap |
 | Knocker timing the relay | Knocks, then measures how fast the relay answers its other frames, to learn whether its knock was forwarded or dropped (a busy door, a full owner queue) | The answer comes before the write; forwarded and dropped knocks are queued alike and written on the relay's own clock (§8.3); public metrics don't separate them | A knocker that keeps probing across the relay's next write can still see the write's cost, which grows with the owner's queue. It learns whether that door was busy or its owner's queue full, not who the owner is |
@@ -3311,7 +3333,12 @@ name is registered with IANA before v0 is tagged):
   result to its human; a directory's badge is only the operator's opinion.
   That fetch tells the owner's web server that someone is about to knock,
   so the daemon MUST let its human skip it; the owner state is then
-  `unchecked`.
+  `unchecked`. A door's owner fetches the file of a domain a knock claims
+  (§6.6.2), and only when an enabled rule allows that domain (§6.6.4), at
+  most once per domain per 300 s, and every 6 hours while it holds a
+  connection that domain vouched for. It keeps the same history per
+  (domain, identity). For a knock, an entry with `listings` vouches only if
+  it names the listing whose door was knocked on.
 
 - **States.** A fetch *vouches* when the file lists the identity in a valid
   entry (and the listing, if the entry has `listings`) and the identity is
