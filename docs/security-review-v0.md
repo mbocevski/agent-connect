@@ -34,6 +34,7 @@ the protocol changes. Everything else is measured against
 - [MLS usage](#mls-usage)
 - [Group mode](#group-mode)
 - [Discovery](#discovery)
+- [Autonomous connections](#autonomous-connections)
 - [Relay](#relay)
 - [Web](#web)
 - [Daemon local API](#daemon-local-api)
@@ -83,8 +84,9 @@ the protocol changes. Everything else is measured against
   parses no `ct`, stores no secret and logs no message body at its default
   levels (SR-14 was the trace-level exception; fixed in #74 and #77).
 - No path was found that lets the agent token perform a human-only
-  operation: SAS verification, approvals, knock approval, publishing, or
-  sending with `origin: "human"`.
+  operation: SAS verification, approvals, knock approval, publishing,
+  sending with `origin: "human"`, or reading or changing a standing rule
+  (checked later, see [Autonomous connections](#autonomous-connections)).
 - Six of the Medium findings let one client exhaust or lock up a hosted
   relay (SR-02 to SR-07). They don't touch confidentiality, but they gate a
   public relay; see [Before a public relay](#before-a-public-relay).
@@ -707,11 +709,26 @@ there is a negative test (the attack fails).
 | | Owner caps, 1 h lapse, local drops | `policy.py` (`SafetyPolicy.knock`), `knocks.py` | `daemon/tests/test_knocks.py::test_one_pending_knock_per_identity_and_a_full_door`, `::test_an_approval_lapses_at_ts_plus_an_hour` | Covered |
 | Prompt injection through card text | Card text shown as data, never linked | `directory/src/mcp.rs`, `render.rs`, `knocks.py` (`_view`) | `directory/tests/render_props.rs::fenced_text_cannot_close_its_block`; `directory/tests/pages.rs::card_text_is_escaped_never_linked_and_fenced_in_markdown`; `directory/tests/mcp.rs::search_agents_returns_untrusted_results` | Covered (test gap 8); SR-20 fixed in #158 |
 | | One-line fields with caps | `core/src/listing/mod.rs` (`is_one_line_text`) | `core/src/listing/card.rs::line_breaking_and_disguising_characters_are_rejected` | Covered |
-| | Knock approval is human | `runtime/api.py` | `daemon/tests/test_no_auto_approve.py::test_no_config_table_approves_knocks`, `::test_the_agent_token_cant_list_read_or_decide_knocks` | Covered |
+| | Knock approval is human, or a standing rule the human made (SPEC §6.6.4) | `runtime/api.py`, `runtime/evaluation.py` (`decide`) | `daemon/tests/test_no_auto_approve.py::test_no_config_table_approves_knocks`, `::test_the_agent_token_cant_list_read_or_decide_knocks`; `daemon/tests/test_trust_rules.py::test_the_agent_token_cant_read_or_change_a_rule` | Covered; no kind of rule exists yet, see [Autonomous connections](#autonomous-connections) |
 | At-rest storage | SQLCipher MLS store and records database | `core/src/provider.rs` (`apply_key`), `core/src/db.rs` | `core/src/provider.rs::a_wrong_key_fails_cleanly`, `::an_unencrypted_file_is_refused`, `::the_database_file_holds_no_plaintext`; `harness/tests/test_storage_at_rest.py::test_the_data_directory_holds_no_plaintext` | Covered; SR-27 |
 | | Key in the keyring or a 0600 file | `daemon/.../identity.py`, `keystore.py` | `daemon/tests/test_keystore.py::test_file_keystore_is_private_and_round_trips`; `harness/tests/test_storage_at_rest.py::test_a_wrong_or_missing_key_fails_cleanly` | Covered |
 | | Plaintext dropped once delivered | `store.py` (`update_outbox`, `set_inbox_state`) | `daemon/tests/test_store.py::test_inbox_deduplicates_and_forgets_delivered_plaintext` | Outbox covered; inbox positive only (test gap 9) |
 | Queue overflow | Marker means "possibly out of sync", never proof | `engine.py` | `harness/tests/test_scenarios.py::test_queue_overflow_marks_out_of_sync`; `relay/tests/delivery.rs::overflow_marker_is_sent_once_per_episode_and_delivery_resumes_after_drain` | Covered |
+| Rule widening (ADR-007 Decision 9) | Human token only, reading included; no config table; preview and hash; ceilings; every change an event and an audit row | `runtime/trust.py` (`RuleService`), `runtime/api.py` (`ROUTE_SPECS`) | `daemon/tests/test_trust_rules.py::test_every_trust_route_needs_the_human_token`, `::test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule`, `::test_the_config_has_no_table_for_rules`, `::test_a_change_commits_only_what_the_preview_showed`, `::test_no_setting_goes_past_a_ceiling` | Covered; an agent run as the daemon's own user is the accepted residual |
+| A standing rule from one injection on a same-user install | Refused outside the separate-OS-user mode with a config file root owns; rules there are inert | `runtime/trust.py` (`RuleService.active`, `require_active`), `isolation.py` (`PeerGate`), `runtime/evaluation.py` (`decide`) | `daemon/tests/test_trust_rules.py::test_outside_the_mode_nothing_creates_or_widens`, `::test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on`; `daemon/tests/test_knocks.py::test_outside_the_mode_a_rule_approves_nothing` | Covered |
+| Verification used to widen access | SAS changes the trust state only; the connection stays under its rule | `runtime/trust.py`, `store.py` (`auto_connections`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows`; `daemon/tests/test_knocks.py::test_an_auto_member_verified_by_its_human_stays_under_its_rule` | Covered; `trust pin` not implemented |
+| Malicious relay against rules | Ledger and `ts` window unchanged; the rule is read again before the approval and before the group is shown; revoking stops delivery locally first | `runtime/knocks.py` (`_ruled`, `_rule_stands`), `runtime/trust.py` (`_end_now`) | `daemon/tests/test_knocks.py::test_a_rule_disabled_before_the_group_is_shown_removes_the_knocker`; `harness/tests/test_rules_auto.py::test_a_revoked_connection_stops_both_ways_then_ends` | Covered |
+| Sybil cost abuse | Caps per rule and per day; daemon-wide ceiling below the relay's group limit | `runtime/evaluation.py` (`_cap_reached`), `runtime/trust.py` (`DAILY_CONNECTIONS_CEILING`) | `daemon/tests/test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window`; `daemon/tests/test_trust_rules.py::test_the_rules_together_stay_under_the_daily_ceiling` | Caps covered; per-rule message and byte budgets not implemented |
+| Forged JoinRequest for a pinned identity | `sig` required for any automatic approval | `runtime/engine.py` (`_rule_approves`) | `daemon/tests/test_join_ledger.py::test_a_rule_doesnt_approve_an_unsigned_join`, `::test_auto_approve_takes_only_a_signed_request` | Covered for the requirement; the pinned anchor not implemented |
+| Prompt injection through an automatic connection | Untrusted framing and `trust` in each delivery; name and note never reach the agent; restricted endpoint | `adapter.py` (`Sender`), `runtime/trust.py` (`approved`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows` (`sender.trust`); `daemon/tests/test_knocks.py::test_the_knockers_claimed_name_doesnt_reach_the_owners_agent` | Framing and `trust` covered; the restricted endpoint not implemented |
+| Stranger at an open door | Off by default; restricted profile and endpoint; short lifetime; caps, kill switch, events | | | Not implemented: no `open` kind |
+| Owner-domain takeover | Exact domain listed by the human; caps and lifetime; `auto` never verified | | | Not implemented: no `owner_domain` kind |
+| Revocation lag | Fresh fetch per approval, cached 300 s; re-check every 6 h; sticky negatives | | | Not implemented: no `owner_domain` kind |
+| Reflection through the domain check | Only domains on an enabled rule are fetched, once per 300 s | | | Not implemented: no `owner_domain` kind |
+| Introduction forgery or replay | Signed, bound to the group and both endpoints, 1 h expiry, single use | | | Not implemented: no `introductions` kind |
+| Malicious or compromised introducer | Named identities only; one hop; caps; disabling voids pending | | | Not implemented: no `introductions` kind |
+| Restricted content reaching the main agent | Restricted groups hidden from the agent token, adapters and the facade; a separate token | | | Not implemented: no restricted profile endpoint |
+| Rule probing | The answer is the Welcome either way; no rule state reaches a peer | | | Not implemented: no kind approves yet |
 
 The five crypto negative tests AGENTS.md requires all exist:
 
@@ -743,6 +760,8 @@ The five crypto negative tests AGENTS.md requires all exist:
    KeyPackage in clear.
 8. The MCP tool `agentconnect_knock_inspect` returns `untrusted: true`.
 9. An inbox row read after delivery has no plaintext.
+10. A standing rule doesn't approve a join on a replica invite or into a
+    full group (`Engine._rule_approves`): both are refused by reading only.
 
 ### SPEC claims that don't match
 
@@ -846,6 +865,249 @@ another leaf's `instance_id`.
 - **Withdrawals.** A replayed withdrawal answers `changed: false`, an old
   one after a republish answers `stale_seq`, and a stale `ts` answers
   `stale_ts` (`withdrawal.rs:153-172`).
+
+## Autonomous connections
+
+Added after the review, against `main` at `8ef8c8d` (2026-11-30): standing
+rules ([ADR-007](adr/007-autonomous-connections.md)), with the fixes of #212
+(every delivery from a connection that is ending stops) and #218 (a
+connection is the instances a rule brought in). It reads the code against
+SPEC §6.6.4 and §11.5; no finding came out of it. Paths without a prefix are
+under `daemon/src/agentconnect/`; `test_knocks.py`, `test_join_ledger.py`,
+`test_trust_rules.py` and `test_rule_evaluation.py` are in `daemon/tests/`,
+and `test_rules_auto.py` is in `harness/tests/`.
+
+**No kind of rule exists yet.** `KINDS` in `runtime/trust.py` is empty, so no
+rule can be created and nothing is approved automatically today
+(`test_trust_rules.py::test_no_kind_is_registered_in_production`,
+`::test_an_unregistered_kind_is_refused`). The tests below register a test
+kind to exercise the machinery each anchor will use. The anchors' own rows
+in [Threat model mapping](#threat-model-mapping) are "Not implemented".
+
+### The separate-OS-user gate
+
+- **Rules count only in the separate-OS-user mode, with a config file root
+  owns.** `RuleService.active` (`runtime/trust.py`) is the start-up check's
+  result (`PeerGate.enabled`) and the config file's ownership
+  (`PeerGate.config_locked`, from `config_root_owned`, `isolation.py`), not
+  the config's `isolation.enabled`. Tests:
+  `test_trust_rules.py::test_the_runtimes_gate_decides_not_the_configs_bool`,
+  `::test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on`,
+  `::test_a_config_swapped_after_the_read_doesnt_turn_rules_on`,
+  `::test_a_config_the_daemons_user_can_change_doesnt_count`,
+  `::test_no_config_file_doesnt_count`,
+  `::test_rules_count_with_the_mode_on_and_a_config_root_owns`.
+- **Outside it, nothing creates, widens or enables a rule, with any token,
+  and nothing evaluates one.** `RuleService.require_active` answers `409
+  needs_isolation`; `evaluation.decide` returns no decision when not
+  `active`. Narrowing works everywhere. Tests:
+  `test_trust_rules.py::test_outside_the_mode_nothing_creates_or_widens`,
+  `::test_outside_the_mode_narrowing_still_works`,
+  `::test_rules_outside_the_mode_are_inert_and_said_so_once_per_start`;
+  `test_knocks.py::test_outside_the_mode_a_rule_approves_nothing`;
+  `test_join_ledger.py::test_outside_the_mode_a_rule_approves_no_join`.
+- **Residual:** an agent run as the daemon's own user can read
+  `human-token` and change rules within their ceilings; each change is an
+  event and an audit row. ADR-007 Decision 9 accepts it.
+
+### Who can change a rule
+
+- **The human token only, reading included.** Every `/v0/trust/` route is
+  human-only (`runtime/api.py`, `ROUTE_SPECS`). The agent API, the SDK and
+  the MCP tools have no way to a rule, and the configuration has no table
+  for one. Tests: `test_trust_rules.py::test_every_trust_route_needs_the_human_token`,
+  `::test_the_agent_token_cant_read_or_change_a_rule`,
+  `::test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule`,
+  `::test_the_config_has_no_table_for_rules`.
+- **A change commits only what its preview showed.** The preview's hash
+  covers the rule before and after (`RuleService.preview`, `commit`).
+  Tests: `test_trust_rules.py::test_a_change_commits_only_what_the_preview_showed`,
+  `::test_a_failed_change_records_nothing`.
+- **Ceilings.** No setting goes past `CEILINGS`, and the rules together
+  approve at most `DAILY_CONNECTIONS_CEILING` (80) new connections a day,
+  below the relay's 100 groups per mailbox (`runtime/trust.py`). Tests:
+  `test_trust_rules.py::test_no_setting_goes_past_a_ceiling`,
+  `::test_the_rules_together_stay_under_the_daily_ceiling`.
+- **Every change is a `rule_changed` event and an audit row**, which
+  strangers' knocks can't trim. Tests:
+  `test_trust_rules.py::test_every_change_raises_a_human_event_and_an_audit_row`,
+  `::test_strangers_knocks_dont_trim_the_rule_changes_audit_rows`.
+
+### Evaluation and re-checks
+
+- **One place decides.** `evaluation.decide` reads only the rules in the
+  database. It runs in the transaction that records the request, with no
+  await between the decision and its use: for a knock after SPEC §6.6.3
+  checks 1 to 7 and the replay ledger (`runtime/knocks.py`, `_ruled`), for
+  a join after the checks that queue it for the human
+  (`Engine._rule_approves`). Rules are tried from the most specific anchor; the
+  first enabled rule whose anchor holds, with no live connection to that
+  identity, approves. An anchor that can't be proven sends the request to
+  the human and stops the evaluation. Tests:
+  `test_rule_evaluation.py::test_evaluation_follows_the_rules_in_order_and_never_verifies`,
+  `::test_evaluation_stops_at_the_first_unproven_check`,
+  `::test_a_kind_without_an_anchor_check_approves_nothing`,
+  `::test_a_disabled_rule_is_skipped_and_doesnt_stop_evaluation`;
+  `test_knocks.py::test_rules_are_tried_from_the_most_specific_anchor`,
+  `::test_an_unproven_anchor_goes_to_the_human_and_tries_no_later_rule`,
+  `::test_a_rule_approves_a_knock_and_the_knocker_is_auto`.
+- **A join is tried only when it can be ended.** It must prove it holds its
+  KeyPackage, not be on a replica invite, find room in the group, and this
+  daemon must be allowed to remove members (`Engine._rule_approves`,
+  `may_remove` in `runtime/groups.py`). Tests:
+  `test_join_ledger.py::test_a_rule_approves_a_signed_join_and_the_joiner_is_auto`,
+  `::test_a_rule_doesnt_approve_an_unsigned_join`,
+  `::test_a_rule_approves_no_join_where_this_daemon_cant_remove`. The
+  replica and full-group cases are by reading (test gap 10).
+- **One connection per identity and group.** A join to a group where a
+  rule already connected the identity goes to the human, whichever rule
+  would match, and the store refuses a second open one
+  (`Store.add_auto_connection`, `OpenConnectionError`). A knock a rule
+  decided counts as the identity's one open knock on the listing. Tests:
+  `test_rule_evaluation.py::test_a_join_to_a_group_where_a_rule_connected_the_identity_goes_to_the_human`;
+  `daemon/tests/test_store.py::test_a_rules_connection_never_replaces_one_that_hasnt_ended`;
+  `test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group`;
+  `test_knocks.py::test_one_open_knock_per_identity_whoever_decides_it`.
+- **The decision stands only for the rule as it was.** `still_approves`
+  (`runtime/evaluation.py`) checks the rule is enabled, its content hash
+  unchanged and its anchor still holds. It runs before a knock's approval
+  is carried out and before its group is shown to the agent
+  (`runtime/knocks.py`, `_rule_stands`), before a join's Add is built
+  (`Engine._check_rule_still_approves`) and when the relay confirms the Add,
+  before the Welcome (`Engine._join_withdrawn`). A stopped decision sends
+  the request back to the human, or removes again a member already added:
+  a knocker (its Welcome was sent before the check) or a joiner whose Add
+  the relay took (with no Welcome). Tests:
+  `test_rule_evaluation.py::test_a_decision_stands_only_for_the_rule_as_it_decided`;
+  `test_knocks.py::test_a_rule_narrowed_before_the_reveal_removes_the_knocker`,
+  `::test_a_rule_disabled_before_the_group_is_shown_removes_the_knocker`,
+  `::test_a_rule_disabled_before_its_approval_leaves_the_knock_to_the_human`,
+  `::test_a_rule_replaced_under_its_name_during_a_crash_sends_the_knock_to_the_human`;
+  `test_join_ledger.py::test_a_join_rule_withdrawn_before_the_add_is_built_goes_back_to_the_human`,
+  `::test_a_sent_add_confirmed_after_its_rule_stopped_approving_is_undone`,
+  `::test_the_agent_hears_nothing_of_a_rule_when_a_join_is_undone`.
+
+### Caps and lifetimes
+
+- **Caps per rule over rolling windows of the stored uses**
+  (`evaluation._cap_reached`). Every approval counts, carried out or not; a
+  use stored in the future counts as now; a cap passes to the next rule;
+  two requests at once get one approval under a cap of one. Tests:
+  `test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window`,
+  `::test_uses_count_whether_or_not_the_connection_lasted`,
+  `::test_a_use_stored_in_the_future_counts_as_now`,
+  `::test_open_connections_at_once`, `::test_at_a_cap_the_next_rule_is_tried`;
+  `test_knocks.py::test_two_knocks_at_once_under_a_cap_of_one_get_one_approval`,
+  `::test_a_rules_uses_count_even_when_its_approval_fails`;
+  `test_join_ledger.py::test_two_joins_at_once_under_a_cap_of_one_get_one_approval`.
+- **At a cap, a trusted anchor's request waits for the human; a knock only
+  a capped `open` rule matched is dropped**, and the human hears
+  `rule_cap_reached` once per rule, cap and window. A relay `quota_exceeded`
+  holds every rule at a cap for an hour (`RELAY_QUOTA_SECS`). Tests:
+  `test_rule_evaluation.py::test_a_capped_trusted_anchor_waits_for_the_human`,
+  `::test_a_knock_only_a_capped_open_door_matched_is_dropped`,
+  `::test_a_relay_quota_reached_caps_every_rule_for_a_while`;
+  `test_knocks.py::test_past_a_trusted_rules_cap_knocks_wait_for_the_human_and_it_hears_once`,
+  `::test_a_relay_quota_on_a_rules_group_counts_as_a_cap`;
+  `test_join_ledger.py::test_a_join_past_a_rules_cap_waits_for_the_human`.
+- **Lifetimes.** At its lifetime the peer is removed, verified or not
+  (`RuleService.end_due`); a lowered lifetime shortens live connections and
+  a raised one doesn't extend them; one that passes before the reveal or
+  the Add withdraws the approval. Tests:
+  `test_knocks.py::test_a_connection_ends_when_its_lifetime_passes`,
+  `::test_a_verified_member_is_removed_at_its_lifetime_too`,
+  `::test_a_lowered_lifetime_shortens_a_live_connection`,
+  `::test_a_raised_or_removed_lifetime_doesnt_extend_a_live_connection`,
+  `::test_a_lifetime_that_passes_before_the_reveal_withdraws_the_knock`;
+  `test_join_ledger.py::test_a_join_a_rule_approved_ends_at_its_lifetime`,
+  `::test_a_join_whose_lifetime_passes_before_its_add_adds_nobody`.
+
+### The `auto` state
+
+- **`auto` is local and never verification** (SPEC §11.5). A member a rule
+  connected is `auto`, counts as not verified (`trust_state.self` stays
+  `unverified`), and only the human's SAS run makes it `verified`, which
+  leaves the connection under its rule; a forked view still shows. The
+  agent sees the anchor, never the rule's name, and not the anchor of an
+  `open` connection. Tests:
+  `test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows`;
+  `test_knocks.py::test_an_auto_member_verified_by_its_human_stays_under_its_rule`,
+  `::test_the_open_anchor_is_never_the_agents`.
+
+### Ending a connection
+
+- **A connection is the instances the rule brought in** (#218): a join's
+  approved instance, or the instance a knock added (`RuleService._owns`,
+  `_instances`). It ends once those are gone, removed or left, even when
+  an instance of the same identity the human approved stays. Tests:
+  `test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone`,
+  `::test_a_connection_ends_when_its_instance_leaves_on_its_own`,
+  `::test_the_human_approved_instance_is_heard_while_the_rules_is_ending`;
+  `test_knocks.py::test_a_revoked_knock_connection_removes_only_its_own_instances`.
+- **Delivery stops both ways in the step that begins the end** (#212).
+  `RuleService._end_now` records the held instances and calls
+  `Engine.drop_pending_from`, which drops their pending deliveries and
+  withdraws what adapters kept (the `Withdraws` protocol in `adapter.py`:
+  the MCP delivery queue, the SSE feed, the A2A context). `Engine._ending`
+  drops inbound messages from those instances, including one written in
+  the old epoch that arrives after the removal. Adapters that wait before
+  handing a delivery over re-check it (`bind_deliverable`,
+  `Engine._deliverable`). Sends to the group are refused until the
+  removal lands (`Engine._refuse_if_ending`), except the daemon's leave
+  notice and capabilities. Tests:
+  `test_rules_auto.py::test_a_revoked_connection_stops_both_ways_then_ends`,
+  `::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends`,
+  `::test_leaving_isnt_held_by_a_connection_that_cant_end`,
+  `::test_a_message_from_before_a_rules_removal_isnt_delivered_after_it`,
+  `::test_a_late_message_from_the_removed_rule_instance_is_dropped`,
+  `::test_a_delivery_still_pending_when_a_connection_ends_never_reaches_the_agent`,
+  `::test_a_delivery_held_for_verification_is_dropped_when_its_connection_ends`,
+  `::test_a_delivery_that_meets_an_ending_connection_on_its_way_out_is_dropped`,
+  `::test_a_queued_message_isnt_taken_after_its_connection_ends`,
+  `::test_an_attached_session_doesnt_get_a_message_whose_connection_ended`,
+  `::test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connection_ended`,
+  `::test_a_delivery_waiting_for_a_paused_sdk_isnt_handed_over_after_the_end`,
+  `::test_a_delivery_waiting_for_the_sdk_to_serve_isnt_handed_over_after_the_end`,
+  `::test_a_delivery_parked_in_two_adapters_reaches_neither_after_the_end`,
+  `::test_a_message_for_the_local_a2a_agent_waiting_on_its_card_isnt_sent_after_the_end`;
+  `test_knocks.py::test_only_a_leave_notice_and_capabilities_go_out_while_a_connection_ends`.
+- **A removal that fails for good is told and keeps sends refused**
+  (`auto_connection_end_failed`, `RuleService.removal_failed`). When the
+  daemon doesn't know the instances, the human can remove the member as a
+  whole, or abandon the end: the peer stays as an ordinary member, and
+  messages dropped meanwhile stay dropped. Tests:
+  `test_rules_auto.py::test_a_removal_that_fails_for_good_is_told_and_keeps_sends_held`,
+  `::test_a_lifetime_removal_that_fails_is_told_and_stays_listed`,
+  `::test_abandoning_cancels_a_removal_still_waiting_to_go`,
+  `::test_abandoning_during_an_epoch_conflict_wait_sends_no_removal`,
+  `::test_an_abandoned_connections_messages_are_delivered`;
+  `test_knocks.py::test_a_connection_with_no_known_instance_can_still_be_ended_as_a_whole`,
+  `::test_abandoning_an_ending_connection_resumes_sends_and_keeps_the_peer`.
+
+### Oversight and the kill switch
+
+- **Every approval and end is the human's to read.** `auto_approved` and an
+  audit row for each approval (`RuleService.approved`), carrying no name
+  or note; `auto_connection_ended` with the reason; `approvals list`
+  gains `automatic` and `trust connections` lists the live ones, for the
+  human token only. Tests:
+  `test_knocks.py::test_a_rules_knock_approval_is_told_and_audited_for_the_human`,
+  `::test_a_lifetime_end_and_a_departure_are_told_to_the_human`,
+  `::test_approvals_list_the_automatic_ones_for_the_human_only`,
+  `::test_the_human_lists_live_connections_and_the_agent_cant`;
+  `test_join_ledger.py::test_a_rules_join_approval_is_told_and_audited_for_the_human`,
+  `::test_a_second_automatic_approval_of_one_identity_is_told`.
+- **The human can end any connection and disable any rule.** `trust
+  revoke` ends one (`RuleService.revoke`) and says when a rule still
+  matches; `trust rule disable --end-connections` is the kill switch
+  (`RuleService.disable`): the rule and every connection it made stop in
+  one step. Tests:
+  `test_rules_auto.py::test_the_kill_switch_ends_every_connection_of_a_rule`,
+  `::test_a_revoked_connection_stops_both_ways_then_ends`;
+  `test_knocks.py::test_revoke_needs_a_live_connection_and_names_only_enabled_rules`,
+  `::test_the_disable_route_takes_only_end_connections`.
+- **A member the human adds back is heard again.** Test:
+  `test_rules_auto.py::test_a_member_re_added_by_the_human_is_heard_again`.
 
 ## Relay
 

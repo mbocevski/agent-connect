@@ -7,7 +7,9 @@ mark short codes verified in your name
 ([ADR-005](adr/005-deployment-modes.md#what-this-protects-against-and-what-it-doesnt)).
 
 The separate-OS-user mode (`isolation.enabled = true`) closes that gap for
-the separate daemon. The daemon runs as its own user, `agentconnect`. Agents
+the separate daemon. It is also the only mode in which standing rules, a
+person's decision that the daemon may approve matching connections on its
+own, count at all ([Standing rules](#standing-rules)). The daemon runs as its own user, `agentconnect`. Agents
 run as other users and reach only the agent-facing local API. They can't
 read the human token, the keys or the data directory.
 
@@ -68,8 +70,9 @@ is no user boundary to put between them.
   human token is refused with `403 peer_refused` unless it comes from the
   daemon's own UID or an `isolation.human_users` entry. This is on top of the
   token, not instead of it: approve, reject, verify, SAS mismatch, turning
-  `require_verified` off and the controls reserved to humans still need the
-  human token, and the agent token is still refused there (`human_only`).
+  `require_verified` off, reading or changing a standing rule and the
+  controls reserved to humans still need the human token, and the agent
+  token is still refused there (`human_only`).
 - **Loose permissions stop the start.** The daemon refuses to start (exit
   code 2, `refusing to start: ...`) when:
   - it runs as root;
