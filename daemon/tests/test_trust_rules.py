@@ -1015,3 +1015,16 @@ async def test_a_pinned_only_invite_needs_an_identity_that_may_remove(
     assert group is not None
     monkeypatch.setattr("agentconnect.runtime.groups.may_remove", lambda _policy, _identity: False)
     assert await _answer(daemon, {"pinned_only": True}, gid) == (403, "forbidden")
+
+
+def test_unpinning_by_identity_finds_a_pin_made_by_its_fingerprint(rng: random.Random) -> None:
+    """`trust unpin <identity>` takes out the fingerprint pin that approves
+    that identity, as the rule matches it, and the other way round."""
+    from agentconnect import cli  # noqa: PLC0415 - the command's own matching
+
+    bob = _identity(rng)
+    by_fp = PINNED.validate({"entries": [{"fingerprint": _fingerprint(bob)}]})["entries"][0]
+    assert cli._same_pin(by_fp, cli._pin_entry(bob))
+    by_id = PINNED.validate({"entries": [{"identity": bob}]})["entries"][0]
+    assert cli._same_pin(by_id, cli._pin_entry(_fingerprint(bob)))
+    assert not cli._same_pin(by_fp, cli._pin_entry(_identity(rng)))

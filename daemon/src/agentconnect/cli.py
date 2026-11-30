@@ -70,6 +70,7 @@ from agentconnect.cli_support import (
 from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import KeystoreError
+from agentconnect.relay import unb64
 
 # Pretty tracebacks with locals would print envelopes, plaintext and secrets.
 app = typer.Typer(
@@ -2424,11 +2425,24 @@ def _pin_entry(value: str) -> dict[str, str]:
     return {"identity": value} if value.startswith("ac:v0:") else {"fingerprint": value}
 
 
+def _pin_keys(pin: dict[str, Any]) -> set[str]:
+    """What a pin, or an identity or fingerprint named on the command line,
+    covers: a fingerprint, and an identity with its own fingerprint."""
+    if "fingerprint" in pin:
+        return {"fp:" + str(pin["fingerprint"]).replace(" ", "").lower()}
+    identity = str(pin["identity"])
+    keys = {"id:" + identity}
+    try:
+        fingerprint = agentconnect_core.fingerprint(unb64(identity.removeprefix("ac:v0:")))
+    except (ValueError, agentconnect_core.AgentConnectError):
+        return keys
+    return keys | {"fp:" + str(fingerprint).replace(" ", "")}
+
+
 def _same_pin(entry: dict[str, Any], key: dict[str, str]) -> bool:
-    if "identity" in key:
-        return bool(entry.get("identity") == key["identity"])
-    flat = key["fingerprint"].replace(" ", "").lower()
-    return str(entry.get("fingerprint", "")).replace(" ", "") == flat
+    """Whether ``entry`` pins what ``key`` names, as the rule matches it:
+    an identity is pinned by itself or by its fingerprint."""
+    return bool(_pin_keys(entry) & _pin_keys(key))
 
 
 def _pinned_rule(api: ApiClient) -> dict[str, Any] | None:

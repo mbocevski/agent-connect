@@ -25,10 +25,12 @@ Every knock that fails a check, a limit or a policy is dropped silently and
 the knocker learns nothing (SPEC 6.6.6): no event, no reply. A knock that
 passes checks 1-5 is first recorded in the replay ledger, which is persisted
 in the same transaction as everything else the knock leads to, and then
-held for **the human**. Nothing approves a knock but the human token's
-``approve`` route: no config key, no policy verdict, no agent route or SDK
-call (SPEC 6.6.4). Knock events and counts are the human's: an agent learns
-of the group once the knocker has been added (``member_joined``).
+held for **the human**, unless a standing rule the human made approves it
+(SPEC 6.6.3 step 8, in the separate-OS-user mode). Nothing else approves a
+knock but the human token's ``approve`` route: no config key, no policy
+verdict, no agent route or SDK call (SPEC 6.6.4). Knock events and counts
+are the human's: an agent learns of the group once the knocker has been
+added (``member_joined``).
 
 Request ids are derived here from the knock's id, so neither the knocker nor
 the relay chooses them. Peer text (the knocker's name and note, the listing's

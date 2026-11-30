@@ -849,11 +849,15 @@ class RuleService:
             plan = self._plan_enable(name, body)
         else:
             raise _bad("action must be create, change or enable")
+        if plan.after["kind"] == PINNED.name and plan.after["enabled"]:
+            moves = self._moves(plan.after)
+            # A move replaces a connection's lifetime with the pinned rule's,
+            # which may be none: a change that moves one widens, whatever it
+            # does to the pins (ADR-007 Decision 4).
+            plan = dataclasses.replace(plan, moves=moves, widening=plan.widening or bool(moves))
         if plan.widening:
             self.require_active()
             self._check_daily_total(plan.after)
-        if plan.after["kind"] == PINNED.name:
-            plan = dataclasses.replace(plan, moves=self._moves(plan.after))
         return plan
 
     def _moves(self, pinned: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:

@@ -3062,3 +3062,77 @@ async def test_the_human_sees_the_pins_label_and_the_agent_doesnt(world: World) 
     gid = str(row["group_id"])
     await after_add(owner, row, None, added=True, approved=gid)
     assert "laptop" not in json.dumps(await owner.rt.agent.group_info(gid))
+
+
+async def _door_connection(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Node, ac.Client, ac.Client, str]:
+    """Pinned {bob, carol} was disabled when bob knocked, so the `door`
+    rule (lifetime 600 s) connected him."""
+    monkeypatch.setitem(KINDS, "pinned", PINNED)
+    owner = world.node("owner")
+    bob, carol = world.knocker_client(), world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity}, {"identity": carol.identity})
+    await owner.engine.rules.disable("pinned")
+    put_rule(owner, "door", "open", caps={"lifetime_secs": 600})
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    return owner, bob, carol, gid
+
+
+async def test_a_change_to_a_disabled_pinned_rule_moves_nothing(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unpinning carol from a disabled rule, even outside the mode, leaves
+    bob's connection under the rule that made it, with its lifetime."""
+    owner, bob, _carol, gid = await _door_connection(world, monkeypatch)
+    before = owner.engine.store.auto_connections(gid)[bob.identity]
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    body = {
+        "action": "change",
+        "name": "pinned",
+        "fields": {"entries": [{"identity": bob.identity}]},
+    }
+    preview = owner.engine.rules.preview(body)
+    assert (preview["moves"], preview["widens"]) == ([], False)
+    await owner.engine.rules.commit({**body, "hash": preview["hash"]})
+    assert owner.engine.store.auto_connections(gid)[bob.identity] == before
+
+
+async def test_a_change_that_moves_a_connection_is_a_widening(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Moving a connection replaces its lifetime: even a narrowing change
+    (unpinning carol) that moves one needs the mode, and says it widens."""
+    owner, bob, _carol, gid = await _door_connection(world, monkeypatch)
+    before = owner.engine.store.auto_connections(gid)[bob.identity]
+    enable = {"action": "enable", "name": "pinned"}
+    preview = owner.engine.rules.preview(enable)
+    assert (len(preview["moves"]), preview["widens"]) == (1, True)
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    with pytest.raises(ApiError) as e:
+        owner.engine.rules.preview(enable)
+    assert e.value.code == "needs_isolation"
+    # Enabled meanwhile (in the mode): a narrowing change that moves bob is a widening too.
+    rules_on(owner)
+    await owner.engine.rules.commit({**enable, "hash": owner.engine.rules.preview(enable)["hash"]})
+    owner.engine.store.move_auto_connection(
+        gid,
+        bob.identity,
+        rule=before["rule"],
+        anchor=before["anchor"],
+        rule_hash=before["rule_hash"],
+        expires_at=before["expires_at"],
+    )
+    narrow = {
+        "action": "change",
+        "name": "pinned",
+        "fields": {"entries": [{"identity": bob.identity}]},
+    }
+    assert owner.engine.rules.preview(narrow)["widens"] is True
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    with pytest.raises(ApiError) as e:
+        owner.engine.rules.preview(narrow)
+    assert e.value.code == "needs_isolation"
+    assert owner.engine.store.auto_connections(gid)[bob.identity] == before

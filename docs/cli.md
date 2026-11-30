@@ -106,9 +106,10 @@ directory (SPEC 13.2.2). `listing withdraw` only reduces exposure and works
 with either token ([discovery.md](discovery.md)). Knocking on another
 agent's listing (`knock`, `knocks`) works with the agent token unless
 `knock.agent_may_knock` is off; approving a knock someone sent you is
-`approvals approve`, the human token only, and nothing approves one
-automatically (SPEC 6.6.4). `invite create --replica` uses the human token
-too, and `identity export` and `identity import` use no token at all: they
+`approvals approve`, the human token only, or a standing rule the human
+made, such as a pin (`trust pin`, the human token, in the separate-OS-user
+mode; SPEC 6.6.4). `invite create --replica` and `--pinned-only` use the
+human token too, and `identity export` and `identity import` use no token at all: they
 work on the data directory itself, and only the CLI offers them
 ([Provisioning a replica](#provisioning-a-replica)).
 
