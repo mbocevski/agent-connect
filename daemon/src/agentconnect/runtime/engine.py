@@ -219,6 +219,7 @@ HUMAN_EVENTS = (
             # ADR-007: what the human's rules are, and whether they count, is
             # the rule set's shape, which an injected agent could repeat.
             "rule_changed",
+            "rule_cap_reached",
             "rules_inert",
         }
     )
@@ -1583,6 +1584,9 @@ class Engine:
         if group is None or group.out_of_sync:
             return
         LOG.warning("group_not_created", group=log.hid(group_id), code=code)
+        request = self.store.knock_request_for_group(group_id)
+        if code == "quota_exceeded" and request is not None and request["rule"] is not None:
+            await self.rules.relay_quota_reached(str(request["rule"]))
         await self.mark_out_of_sync(group_id, "not_created", code=code)
 
     # -- group state ----------------------------------------------------------
@@ -3213,7 +3217,7 @@ class Engine:
                 identity_requests=self._identity_requests(invite_id, verified.identity),
                 possession_proven=verified.possession_proven,
             )
-            if not self._rule_approves(invite, verified, request_id) and (
+            if not await self._rule_approves(invite, verified, request_id) and (
                 self.config.auto_approve
                 and verified.possession_proven
                 and not (invite["replica"] and invite["instance"] is None)
@@ -3278,7 +3282,7 @@ class Engine:
         since = self.now() - APPROVAL_TIMEOUT_SECS
         return self.store.pending_approvals_of(invite_id, identity, since)
 
-    def _rule_approves(
+    async def _rule_approves(
         self, invite: dict[str, Any], verified: ac.VerifiedJoinRequest, request_id: str
     ) -> bool:
         """SPEC 6.2 step 4: approve under a standing rule for this invite
@@ -3288,20 +3292,24 @@ class Engine:
         room in the group: a full group's request waits for the human."""
         if not verified.possession_proven or invite["replica"]:
             return False
-        from agentconnect.runtime.evaluation import evaluate  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.evaluation import decide  # noqa: PLC0415 - import cycle
         from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
 
         group_id = str(invite["group_id"])
         room = self.groups.room(group_id)
         if room is not None and room < 1:
             return False
-        approval = evaluate(
+        ruled = decide(
             self.store,
             Request("join", verified.identity, invite_id=str(invite["invite_id"])),
             active=self.rules.active,
+            now=self.now(),
         )
+        await self.rules.tell_capped(ruled.capped)
+        approval = ruled.approval
         if approval is None:
             return False
+        self.store.add_rule_use(approval.rule, self.now())
         self.store.add_auto_connection(
             {
                 "group_id": group_id,
@@ -3312,6 +3320,7 @@ class Engine:
                 "request_id": request_id,
                 "rule_hash": approval.hash,
                 "approved_at": self.now(),
+                "expires_at": self.rules.expiry(approval.rule, self.now()),
             }
         )
         self._approve_join(request_id)

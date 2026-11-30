@@ -952,11 +952,11 @@ PINNED = KindSpec(
 )
 
 
-def pin(owner: Owner, *identities: str, active: bool = True) -> None:
+def pin(owner: Owner, *identities: str, active: bool = True, lifetime: int | None = None) -> None:
     """A pinned rule for ``identities``, where rules count when ``active``."""
     owner.monkeypatch.setitem(KINDS, PINNED.name, PINNED)
     owner.engine.rules.gate = PeerGate(enabled=active, config_locked=active)
-    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": lifetime}
     owner.engine.store.put_trust_rule(
         {
             "name": "partners",
@@ -1066,3 +1066,41 @@ async def test_a_join_rule_that_still_stands_builds_its_add(
     await owner.deliver(bob.request(url), bob.mailbox)
     (approving,) = owner.engine.store.approvals("approving")
     assert _build_add(owner, url, approving["request_id"])["welcome"] is not None
+
+
+async def test_a_join_a_rule_approved_ends_at_its_lifetime(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=600)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    gid = group_of(owner, url)
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.client.identity: ("member", [])}
+    )
+    assert owner.engine.rules.next_end() == owner.now + 600
+    owner.clock.advance(600)
+    owner.engine.rules.end_due()
+    intents = [r.payload["intent"] for r in owner.engine.store.outbox() if r.group_id == gid]
+    assert {"type": "remove", "identity": bob.client.identity} in intents
+    assert owner.engine.rules.next_end() is None
+
+
+async def test_a_join_past_a_rules_cap_waits_for_the_human(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, carol.client.identity)
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "caps": {**rule["caps"], "new_per_hour": 1}})
+    await owner.deliver(bob.request(url), bob.mailbox)
+    await owner.deliver(carol.request(url), carol.mailbox)
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["identity"] == carol.client.identity
+    told = [
+        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "rule_cap_reached"
+    ]
+    assert told == [{"rule": "partners", "cap": "new_per_hour", "dropped": 1}]

@@ -20,7 +20,13 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from agentconnect.runtime.evaluation import Approval, evaluate, still_approves
+from agentconnect.runtime.evaluation import (
+    RELAY_QUOTA_KEY,
+    Approval,
+    decide,
+    evaluate,
+    still_approves,
+)
 from agentconnect.runtime.trust import (
     KIND_ORDER,
     KINDS,
@@ -35,6 +41,7 @@ from agentconnect.store import GroupRow, Store
 ME = "ac:v0:me"
 IDENTITIES = [f"ac:v0:peer{i}" for i in range(4)]
 RULE_NAMES = ["a", "b", "c", "d"]
+NOW = 1_800_000_000
 CAPS = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
 
 
@@ -69,14 +76,16 @@ def kinds() -> Iterator[None]:
     KINDS.update(saved)
 
 
-def _rule(name: str, kind: str, enabled: bool, ids: list[str]) -> dict[str, Any]:
+def _rule(
+    name: str, kind: str, enabled: bool, ids: list[str], caps: dict[str, Any] | None = None
+) -> dict[str, Any]:
     return {
         "name": name,
         "kind": kind,
         "enabled": enabled,
         "created_at": 0,
         "changed_at": 0,
-        "caps": CAPS,
+        "caps": CAPS if caps is None else caps,
         "profile": "standard",
         "purpose": None,
         "fields": {"ids": ids},
@@ -87,23 +96,46 @@ def _group(group_id: str) -> GroupRow:
     return GroupRow(group_id, "g", "", {}, "none", "active", False, None, 0, 0, 0, 0)
 
 
+#: Small caps, so that sequences reach them.
+PROP_CAPS: dict[str, Any] = {
+    "new_per_hour": 2,
+    "new_per_day": 3,
+    "open_at_once": 2,
+    "lifetime_secs": None,
+}
+
+
 def _expected(
-    rules: dict[str, dict[str, Any]], live: set[tuple[str, str]], identity: str
-) -> str | None:
-    """The reference: the rule that approves ``identity``, or None."""
+    rules: dict[str, dict[str, Any]],
+    live: set[tuple[str, str]],
+    uses: dict[str, int],
+    identity: str,
+) -> tuple[str | None, bool]:
+    """The reference: the rule that approves ``identity`` (or None), and
+    whether the knock is dropped. Every use in the model is at the same
+    time, so both windows hold all of them."""
     order = sorted(
         rules.values(),
         key=lambda r: (KIND_ORDER.index(r["kind"]), r["name"]),
     )
+    capped, trusted = False, False
     for rule in order:
+        name = str(rule["name"])
         if not rule["enabled"]:
             continue
         found = FAKES[rule["kind"]](rule["fields"], Request("knock", identity))
         if found is Anchor.UNPROVEN:
-            return None
-        if found is Anchor.HOLDS and (rule["name"], identity) not in live:
-            return str(rule["name"])
-    return None
+            return None, False
+        if found is not Anchor.HOLDS or (name, identity) in live:
+            continue
+        caps = rule["caps"]
+        at_once = sum(1 for r, _ in live if r == name)
+        full = min(caps["new_per_hour"], caps["new_per_day"])
+        if uses.get(name, 0) >= full or at_once >= caps["open_at_once"]:
+            capped, trusted = True, trusted or rule["kind"] != "open"
+            continue
+        return name, False
+    return None, capped and not trusted
 
 
 STEP = st.one_of(
@@ -127,6 +159,7 @@ def _reset(store: Store) -> None:
         store.delete_trust_rule(str(rule["name"]))
     for group in store.groups():
         store.delete_group(group.group_id)
+    store.purge_rule_uses(NOW + 1)
 
 
 def test_evaluation_follows_the_rules_in_order_and_never_verifies(
@@ -156,16 +189,26 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
             ("request", peer, True),
         ]
     )
+    @example(
+        steps=[
+            ("put", "a", "pinned", True, IDENTITIES[:3]),
+            ("put", "b", "open", True, []),
+            *(("request", p, True) for p in IDENTITIES[:3]),
+            ("put", "b", "open", False, []),
+            ("request", IDENTITIES[3], True),
+        ]
+    )
     @given(steps=st.lists(STEP, max_size=25))
     def run(steps: list[tuple[Any, ...]]) -> None:
         _reset(store)
         rules: dict[str, dict[str, Any]] = {}
         live: set[tuple[str, str]] = set()
+        uses: dict[str, int] = {}
         connections: list[tuple[str, str, str]] = []  # group, identity, rule
         for step in steps:
             if step[0] == "put":
                 _, name, kind, enabled, ids = step
-                rules[name] = _rule(name, kind, enabled, ids)
+                rules[name] = _rule(name, kind, enabled, ids, PROP_CAPS)
                 store.put_trust_rule(rules[name])
             elif step[0] == "remove":
                 rules.pop(step[1], None)
@@ -176,11 +219,17 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
                 live.discard((rule, identity))
             elif step[0] == "request":
                 _, identity, active = step
-                got = evaluate(store, Request("knock", identity), active=active)
-                want = _expected(rules, live, identity) if active else None
-                assert (None if got is None else got.rule) == want
+                decision = decide(store, Request("knock", identity), active=active, now=NOW)
+                got = decision.approval
+                want = _expected(rules, live, uses, identity) if active else (None, False)
+                assert (None if got is None else got.rule, decision.drop) == want
                 if got is None:
                     continue
+                # The caller records the use with the decision.
+                store.add_rule_use(got.rule, NOW)
+                uses[got.rule] = uses.get(got.rule, 0) + 1
+                # Never past a cap.
+                assert uses[got.rule] <= PROP_CAPS["new_per_hour"]
                 assert got == Approval(
                     got.rule, str(rules[got.rule]["kind"]), str(rule_hash(rules[got.rule]))
                 )
@@ -217,7 +266,7 @@ def test_a_kind_without_an_anchor_check_approves_nothing(
     KINDS["pinned"] = KindSpec("pinned", Caps(10, 20, 50, None), dict, lambda _o, _n: True)
     store = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
     store.put_trust_rule(_rule("a", "pinned", True, IDENTITIES))
-    assert evaluate(store, Request("knock", IDENTITIES[0]), active=True) is None
+    assert evaluate(store, Request("knock", IDENTITIES[0]), active=True, now=NOW) is None
     store.close()
 
 
@@ -234,7 +283,7 @@ def test_a_decision_stands_only_for_the_rule_as_it_decided(
     request = Request("knock", IDENTITIES[0])
     rule = _rule("a", "pinned", True, [IDENTITIES[0], IDENTITIES[1]])
     store.put_trust_rule(rule)
-    got = evaluate(store, request, active=True)
+    got = evaluate(store, request, active=True, now=NOW)
     assert got is not None
 
     def stands() -> bool:
@@ -283,34 +332,37 @@ def test_each_kind_approves_only_when_its_anchor_holds(
     store: Store, kind: str, ids: list[str], approves: bool
 ) -> None:
     store.put_trust_rule(_rule("r", kind, True, ids))
-    got = evaluate(store, Request("knock", PEER), active=True)
+    got = evaluate(store, Request("knock", PEER), active=True, now=NOW)
     assert _named(got) == (("r", kind) if approves else None)
-    assert evaluate(store, Request("knock", PEER), active=False) is None
+    assert evaluate(store, Request("knock", PEER), active=False, now=NOW) is None
 
 
 def test_evaluation_stops_at_the_first_unproven_check(store: Store) -> None:
     """A check that failed never falls through to a wider rule."""
     store.put_trust_rule(_rule("domain", "owner_domain", True, [PEER]))
     store.put_trust_rule(_rule("door", "open", True, []))
-    assert evaluate(store, Request("knock", PEER), active=True) is None
+    assert evaluate(store, Request("knock", PEER), active=True, now=NOW) is None
     # A pinned rule comes first in the order, so it still approves.
     store.put_trust_rule(_rule("zz-pinned", "pinned", True, [PEER]))
-    assert _named(evaluate(store, Request("knock", PEER), active=True)) == ("zz-pinned", "pinned")
+    assert _named(evaluate(store, Request("knock", PEER), active=True, now=NOW)) == (
+        "zz-pinned",
+        "pinned",
+    )
     # Another identity isn't covered by the domain rule: the open door takes it.
     other = Request("knock", IDENTITIES[1])
-    assert _named(evaluate(store, other, active=True)) == ("door", "open")
+    assert _named(evaluate(store, other, active=True, now=NOW)) == ("door", "open")
 
 
 def test_a_disabled_rule_is_skipped_and_doesnt_stop_evaluation(store: Store) -> None:
     store.put_trust_rule(_rule("domain", "owner_domain", False, [PEER]))
     store.put_trust_rule(_rule("door", "open", True, []))
-    assert _named(evaluate(store, Request("knock", PEER), active=True)) == ("door", "open")
+    assert _named(evaluate(store, Request("knock", PEER), active=True, now=NOW)) == ("door", "open")
 
 
 def test_a_rule_with_a_live_connection_to_the_identity_is_skipped(store: Store) -> None:
     store.put_trust_rule(_rule("a-pinned", "pinned", True, [PEER]))
     store.put_trust_rule(_rule("door", "open", True, []))
-    got = evaluate(store, Request("knock", PEER), active=True)
+    got = evaluate(store, Request("knock", PEER), active=True, now=NOW)
     assert got is not None
     assert got.rule == "a-pinned"
     store.add_group(_group("g"))
@@ -327,4 +379,113 @@ def test_a_rule_with_a_live_connection_to_the_identity_is_skipped(store: Store) 
             "approved_at": 0,
         }
     )
-    assert _named(evaluate(store, Request("knock", PEER), active=True)) == ("door", "open")
+    assert _named(evaluate(store, Request("knock", PEER), active=True, now=NOW)) == ("door", "open")
+
+
+# -- caps (ADR-007 Decision 7) --------------------------------------------------------
+
+HOUR, DAY = 3600, 86_400
+
+
+def _capped_rule(name: str, kind: str, ids: list[str], **caps: Any) -> dict[str, Any]:
+    return {**_rule(name, kind, True, ids), "caps": {**CAPS, **caps}}
+
+
+def _connect(store: Store, rule: str, identity: str, group_id: str) -> None:
+    """A live connection ``rule`` made with ``identity``."""
+    store.add_group(_group(group_id))
+    store.set_members(group_id, {ME: ("owner", []), identity: ("member", [])})
+    store.add_auto_connection(
+        {
+            "group_id": group_id,
+            "identity": identity,
+            "rule": rule,
+            "anchor": "pinned",
+            "via": "knock",
+            "request_id": group_id,
+            "rule_hash": "h",
+            "approved_at": NOW,
+        }
+    )
+
+
+@pytest.mark.parametrize(("cap", "window"), [("new_per_hour", HOUR), ("new_per_day", DAY)])
+def test_a_rule_approves_at_most_its_cap_in_a_rolling_window(
+    store: Store, cap: str, window: int
+) -> None:
+    store.put_trust_rule(_capped_rule("a", "pinned", IDENTITIES, **{cap: 2}))
+    for _ in range(2):
+        store.add_rule_use("a", NOW - window + 10)
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert (got.approval, got.drop, got.capped) == (None, False, [("a", cap)])
+    # The oldest use leaves the window: room again.
+    later = decide(store, Request("knock", PEER), active=True, now=NOW + 11)
+    assert later.approval is not None
+    assert later.capped == []
+
+
+def test_uses_count_whether_or_not_the_connection_lasted(store: Store) -> None:
+    """A use is recorded at the decision: an Add that failed still spent it."""
+    store.put_trust_rule(_capped_rule("a", "pinned", IDENTITIES, new_per_hour=1))
+    store.add_rule_use("a", NOW)
+    assert decide(store, Request("knock", PEER), active=True, now=NOW).capped == [
+        ("a", "new_per_hour")
+    ]
+
+
+def test_a_use_stored_in_the_future_counts_as_now(store: Store) -> None:
+    """A clock that jumps back can't reopen a window."""
+    store.put_trust_rule(_capped_rule("a", "pinned", IDENTITIES, new_per_day=1))
+    store.add_rule_use("a", NOW + 10 * DAY)
+    assert decide(store, Request("knock", PEER), active=True, now=NOW).approval is None
+
+
+def test_open_connections_at_once(store: Store) -> None:
+    store.put_trust_rule(_capped_rule("a", "pinned", IDENTITIES, open_at_once=2))
+    _connect(store, "a", IDENTITIES[1], "g1")
+    _connect(store, "a", IDENTITIES[2], "g2")
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert got.capped == [("a", "open_at_once")]
+    store.end_auto_connection("g1", IDENTITIES[1], NOW)
+    assert decide(store, Request("knock", PEER), active=True, now=NOW).approval is not None
+
+
+def test_at_a_cap_the_next_rule_is_tried(store: Store) -> None:
+    store.put_trust_rule(_capped_rule("a", "pinned", IDENTITIES, new_per_hour=1))
+    store.put_trust_rule(_capped_rule("b", "pinned", IDENTITIES))
+    store.add_rule_use("a", NOW)
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert got.approval is not None
+    assert got.approval.rule == "b"
+    assert got.capped == [("a", "new_per_hour")]
+
+
+def test_a_capped_trusted_anchor_waits_for_the_human(store: Store) -> None:
+    """Someone the human trusts doesn't vanish: it isn't dropped."""
+    store.put_trust_rule(_capped_rule("a", "pinned", IDENTITIES, new_per_hour=1))
+    store.put_trust_rule(_capped_rule("door", "open", [], new_per_hour=1))
+    store.add_rule_use("a", NOW)
+    store.add_rule_use("door", NOW)
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert (got.approval, got.drop) == (None, False)
+    assert got.capped == [("a", "new_per_hour"), ("door", "new_per_hour")]
+
+
+def test_a_knock_only_a_capped_open_door_matched_is_dropped(store: Store) -> None:
+    """So that a flood of strangers can't fill the human's queue."""
+    store.put_trust_rule(_capped_rule("door", "open", [], new_per_hour=1))
+    store.add_rule_use("door", NOW)
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert (got.approval, got.drop, got.capped) == (None, True, [("door", "new_per_hour")])
+    # Only a knock: a join request never drops this way.
+    join = decide(store, Request("join", PEER, invite_id="i"), active=True, now=NOW)
+    assert (join.approval, join.drop) == (None, False)
+
+
+def test_a_relay_quota_reached_caps_every_rule_for_a_while(store: Store) -> None:
+    """``quota_exceeded`` from the relay counts as a cap reached (Decision 7)."""
+    store.put_trust_rule(_capped_rule("a", "pinned", IDENTITIES))
+    store.kv_set(RELAY_QUOTA_KEY, str(NOW + HOUR))
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert (got.approval, got.capped) == (None, [("a", "relay_quota")])
+    assert decide(store, Request("knock", PEER), active=True, now=NOW + HOUR).approval is not None

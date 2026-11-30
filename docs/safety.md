@@ -776,6 +776,27 @@ then removed again (`knock_approval_failed`, code `rule_disabled`), and a knock
 not yet carried out, or a join whose Add wasn't built, waits for the human
 instead, with the invite's use given back.
 
+### Caps and lifetimes
+
+Every rule has four caps: new connections per hour and per day, connections
+open at once, and a connection lifetime. The hour and day windows roll over the
+stored approvals, so a restart doesn't reset them, and an approval stored after
+the current time counts as now, so a clock put back can't reopen a window. Every
+approval counts, whether or not its connection was made.
+
+A rule at a cap is passed over and the next one tried. Nothing tells the
+requester. If a rule with another anchor matched, the request waits for the
+human; a knock whose only match was an `open` rule at its cap is dropped, so a
+flood can't fill the human's queue. The human hears `rule_cap_reached` (`rule`,
+`cap`, and `dropped`, the requests that met it since the last time) once per
+rule and cap per window. A relay that refuses a rule's group with
+`quota_exceeded` holds every rule at a cap (`relay_quota`) for an hour, so the
+human's own approvals keep the mailbox's group budget.
+
+When a connection's lifetime passes, the peer is removed, verified or not. A
+lowered lifetime shortens the connections the rule already made; a raised one
+applies to new connections only.
+
 ### `auto` members
 
 A member a rule connected is `auto` in that group. It is this daemon's record:

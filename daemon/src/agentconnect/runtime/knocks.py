@@ -73,7 +73,7 @@ from agentconnect.runtime.engine import (
     new_msg_id,
 )
 from agentconnect.runtime.errors import ApiError
-from agentconnect.runtime.evaluation import evaluate, still_approves
+from agentconnect.runtime.evaluation import Decision, decide, still_approves
 from agentconnect.runtime.trust import Request
 from agentconnect.store import GroupRow, Store
 
@@ -300,6 +300,22 @@ class KnockService:
             return
         await self._record(env, verified, door_id, len(sealed))
 
+    async def _ruled(self, identity: str, directory: str, name: str, now: int) -> Decision:
+        """SPEC 6.6.3 step 8: the owner's standing rules, in the transaction
+        with the ledger entry and the request (ADR-007 Decision 1). The human
+        hears of a rule at a cap; the knocker doesn't."""
+        ruled = decide(
+            self._store,
+            Request("knock", identity, directory=directory, name=name),
+            active=self._engine.rules.active,
+            now=now,
+        )
+        await self._engine.rules.tell_capped(ruled.capped)
+        if ruled.approval is not None:
+            # Its caps count it from now, whatever becomes of it (Decision 7).
+            self._store.add_rule_use(ruled.approval.rule, now)
+        return ruled
+
     async def _drop(
         self, env: dict[str, Any], sender: str, size: int, reason: str, *, failed: bool = False
     ) -> None:
@@ -365,15 +381,13 @@ class KnockService:
             decision = SafetyPolicy.knock(
                 KnockInbound(identity, door_id, on_door, for_identity, self._max_pending)
             )
-            if decision.verdict is not Verdict.HOLD_FOR_APPROVAL:
-                return drop_it(decision.reason)
-            # SPEC 6.6.3 step 8: the owner's standing rules, in this
-            # transaction with the ledger entry (ADR-007 Decision 1).
-            approval = evaluate(
-                store,
-                Request("knock", identity, directory=directory, name=name),
-                active=engine.rules.active,
-            )
+            held = decision.verdict is Verdict.HOLD_FOR_APPROVAL
+            ruled = await self._ruled(identity, directory, name, now) if held else None
+            if ruled is None or ruled.drop:
+                # Only an open door matched, and it is full (ADR-007
+                # Decision 7): a flood mustn't fill the human's queue.
+                return drop_it(decision.reason if ruled is None else "knock_rule_cap")
+            approval = ruled.approval
             store.add_knock_request(
                 {
                     "request_id": request_id,
@@ -592,6 +606,7 @@ class KnockService:
                             "request_id": request_id,
                             "rule_hash": row["rule_hash"],
                             "approved_at": now,
+                            "expires_at": engine.rules.expiry(str(row["rule"]), now),
                         }
                     )
                 self._audit(row, "approved", "" if not auto else f"rule:{row['anchor']}")
@@ -1482,6 +1497,7 @@ class KnockService:
     async def step(self) -> float | None:
         """One pass: lapse what is due, purge, and say when next."""
         self.expire_due()
+        self._engine.rules.end_due()
         for r in self._store.knock_requests("auto"):
             try:
                 self.approve_auto(str(r["request_id"]))
@@ -1503,6 +1519,9 @@ class KnockService:
         rows = self._store.ledger_rows(self._now())
         if rows:
             times.append(rows[0][2] + 1)
+        ends = self._engine.rules.next_end()
+        if ends is not None:
+            times.append(ends)
         return float(min(times)) if times else None
 
     async def run(self) -> None:
