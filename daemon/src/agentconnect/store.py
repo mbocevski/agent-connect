@@ -251,7 +251,7 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     note TEXT,
     directory TEXT,
     name TEXT,
-    ending INTEGER NOT NULL DEFAULT 0,
+    ending TEXT,
     PRIMARY KEY (group_id, identity)
 );
 CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
@@ -1102,7 +1102,7 @@ class Store:
             ("note", "TEXT"),
             ("directory", "TEXT"),
             ("name", "TEXT"),
-            ("ending", "INTEGER NOT NULL DEFAULT 0"),
+            ("ending", "TEXT"),
         ):
             if column not in auto:
                 self._db.execute(f"ALTER TABLE auto_connections ADD COLUMN {column} {decl}")
@@ -2387,6 +2387,26 @@ class Store:
             (at, group_id, identity),
         )
         return cur.rowcount == 1
+
+    def set_auto_ending(self, group_id: str, identity: str, reason: str) -> bool:
+        """Mark a live connection as ending (the human revoked it, or its
+        rule was disabled with its connections): delivery stops both ways
+        until its removal lands. False if it isn't live, or already ending."""
+        cur = self._db.execute(
+            "UPDATE auto_connections SET ending = ? WHERE group_id = ? AND identity = ? "
+            "AND ended_at IS NULL AND ending IS NULL",
+            (reason, group_id, identity),
+        )
+        return cur.rowcount == 1
+
+    def auto_ending(self, group_id: str) -> set[str]:
+        """The members of a group whose connection is ending."""
+        rows = self._all(
+            "SELECT identity FROM auto_connections WHERE group_id = ? "
+            "AND ended_at IS NULL AND ending IS NOT NULL",
+            group_id,
+        )
+        return {str(r[0]) for r in rows}
 
     def automatic_connections(self, ended_since: int) -> list[dict[str, Any]]:
         """Every connection a rule made that is live, or ended since

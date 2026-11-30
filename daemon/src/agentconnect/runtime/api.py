@@ -963,7 +963,12 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "POST",
         "/v0/trust/rules/{name}/disable",
         "_rule_disable",
-        "Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode.",
+        "Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode. "
+        "`end_connections: true` is the kill switch: in the same transaction every live "
+        "connection the rule made stops delivering both ways, and its peer's removal is "
+        "queued and retried until the relay takes it. Later requests wait for the human, and "
+        "a listing's door stays registered.",
+        request={"end_connections?": "bool"},
         response=_RULE,
         human=True,
     ),
@@ -985,6 +990,24 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "when its lifetime ends. Human only, reads included: an agent that could list them "
         "would learn the rule set's shape.",
         response={"connections": [_AUTOMATIC]},
+        human=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/trust/connections/revoke",
+        "_trust_revoke",
+        "End one connection a standing rule made: delivery stops both ways in this "
+        "transaction, then the peer is removed (retried until the relay takes it). "
+        "`identity` may be left out when the group has one such connection. It disables "
+        "nothing: `rules_still_matching` names the enabled rules that would connect it again. "
+        "`404 not_found` if there is no live connection with that member.",
+        request={"group_id": "str", "identity?": "str"},
+        response={
+            "group_id": "str",
+            "identity": "str",
+            "status": "str",
+            "rules_still_matching": ["str"],
+        },
         human=True,
     ),
     RouteSpec(
@@ -1792,8 +1815,17 @@ class ApiServer:
     async def _rule_commit(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
         return await self.daemon.rules.commit(b)
 
-    async def _rule_disable(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
-        return await self.daemon.rules.disable(p["name"])
+    async def _rule_disable(self, p: dict[str, str], b: dict[str, Any]) -> Any:
+        end = b.get("end_connections", False)
+        if not isinstance(end, bool) or set(b) - {"end_connections"}:
+            raise ApiError(400, "bad_request", "the body takes only end_connections, a boolean")
+        return await self.daemon.rules.disable(p["name"], end_connections=end)
+
+    async def _trust_revoke(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
+        group_id, identity = b.get("group_id"), b.get("identity")
+        if not isinstance(group_id, str) or not (identity is None or isinstance(identity, str)):
+            raise ApiError(400, "bad_request", "group_id, and optionally identity, as strings")
+        return await self.daemon.rules.revoke(group_id, identity)
 
     async def _rule_remove(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self.daemon.rules.remove(p["name"])

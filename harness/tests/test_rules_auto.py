@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from agentconnect.isolation import PeerGate
+from agentconnect.runtime.engine import DaemonError
 from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
 from agentconnect_harness.cluster import Cluster, Node, unpaired, verify
 from agentconnect_harness.proxy import RelayProxy
@@ -92,3 +93,75 @@ async def test_auto_members_verify_by_sas_only_and_a_fork_still_shows(
     await c.wait(lambda: c.epoch(gid) == a.epoch(gid) + 1)
     await unpaired(a, c, gid)
     assert member(a, gid, c.me)["trust"] == "auto"
+
+
+async def _connected_by_rule(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Node, Node, str]:
+    """Alice's rule `partners` connected bob to her group."""
+    monkeypatch.setitem(KINDS, PINNED.name, PINNED)
+    a = await cluster.node("alice", auto_approve=False)
+    a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+    b = await cluster.node("bob")
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    a.daemon.store.put_trust_rule(
+        {
+            "name": "partners",
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": 0,
+            "changed_at": 0,
+            "caps": caps,
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"identities": [b.me]},
+        }
+    )
+    gid = a.daemon.create_group("Rules", "Members a rule connected")
+    await a.idle()
+    url = (await a.daemon.create_invite(gid))["url"]
+    await b.daemon.accept_invite(url)
+    await b.wait(lambda: b.daemon.store.group(gid) is not None)
+    await cluster.settle(gid, 1)
+    return a, b, gid
+
+
+def ended(node: Node) -> list[dict[str, Any]]:
+    return [
+        e["data"]
+        for e in node.daemon.store.events(limit=1000)
+        if e["type"] == "auto_connection_ended"
+    ]
+
+
+async def test_a_revoked_connection_stops_both_ways_then_ends(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    out = await a.daemon.rules.revoke(gid)
+    assert (out["identity"], out["status"]) == (b.me, "ending")
+    assert out["rules_still_matching"] == ["partners"]  # it may knock or join again
+    # Delivery stops in that transaction, both ways.
+    with pytest.raises(DaemonError) as e:
+        a.daemon.send_message(gid, {"text": "to bob"})
+    assert e.value.code == "connection_ending"
+    b.daemon.send_message(gid, {"text": "from bob"})
+    # Then the removal lands, and the human hears why.
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    assert a.adapter.texts(gid) == []
+    assert ended(a) == [{"rule": "partners", "group_id": gid, "identity": b.me, "reason": "human"}]
+
+
+async def test_the_kill_switch_ends_every_connection_of_a_rule(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    rule = await a.daemon.rules.disable("partners", end_connections=True)
+    assert rule["enabled"] is False
+    with pytest.raises(DaemonError) as e:
+        a.daemon.send_message(gid, {"text": "to bob"})
+    assert e.value.code == "connection_ending"
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    assert ended(a) == [
+        {"rule": "partners", "group_id": gid, "identity": b.me, "reason": "rule_disabled"}
+    ]

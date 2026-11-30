@@ -414,6 +414,12 @@ SCHEMAS: dict[str, Any] = {
     "trust rule remove": {"name": "str", "status": "str"},
     "trust rule change": RULE,
     "trust connections": {"connections": [AUTOMATIC]},
+    "trust revoke": {
+        "group_id": "str",
+        "identity": "str",
+        "status": "str",
+        "rules_still_matching": ["str"],
+    },
     "knock (joined)": {
         "status": "str",
         "knock_id": "str",

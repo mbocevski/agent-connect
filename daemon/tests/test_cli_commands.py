@@ -1695,3 +1695,31 @@ def test_trust_rule_change_previews_what_it_sends(fake: Fake) -> None:
     assert fake.posts("/v0/trust/rules/preview")[-1][1]["caps"]["lifetime_secs"] is None
     code, data = fake.json("trust", "rule", "change", "r1", "--yes")
     assert (code, data["error"]["code"]) == (2, "nothing_to_change")
+
+
+def test_trust_revoke_ends_one_connection_and_says_if_a_rule_still_matches(fake: Fake) -> None:
+    answer = {"group_id": GID, "identity": BOB, "status": "ending", "rules_still_matching": ["r1"]}
+    fake.routes["POST /v0/trust/connections/revoke"] = answer
+    result = fake.run("trust", "revoke", GID, BOB, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "still matches" in result.stdout
+    assert "r1" in result.stdout
+    assert fake.posts("/v0/trust/connections/revoke")[-1] == (
+        True,
+        {"group_id": GID, "identity": BOB},
+    )
+    fake.routes["POST /v0/trust/connections/revoke"] = {**answer, "rules_still_matching": []}
+    code, data = fake.json("trust", "revoke", GID, "--yes")
+    assert (code, conforms(data, SCHEMAS["trust revoke"])) == (0, True)
+    assert fake.posts("/v0/trust/connections/revoke")[-1] == (True, {"group_id": GID})
+    assert fake.json("trust", "revoke", GID)[0] == 2  # --yes for JSON
+
+
+def test_the_kill_switch_ends_a_rules_connections(fake: Fake) -> None:
+    fake.routes["POST /v0/trust/rules/r1/disable"] = {**RULE, "enabled": False}
+    code, data = fake.json("trust", "rule", "disable", "r1", "--end-connections", "--yes")
+    assert (code, data["enabled"]) == (0, False)
+    assert fake.posts("/v0/trust/rules/r1/disable")[-1] == (True, {"end_connections": True})
+    fake.json("trust", "rule", "disable", "r1")
+    assert fake.posts("/v0/trust/rules/r1/disable")[-1] == (True, {})
+    assert fake.json("trust", "rule", "disable", "r1", "--end-connections")[0] == 2

@@ -148,6 +148,7 @@ def test_real_cli_reference_lists_every_command() -> None:
         "approvals approve",
         "approvals reject",
         "safety set",
+        "trust revoke",
         "trust connections",
         "trust rule list",
         "trust rule show",

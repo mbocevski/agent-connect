@@ -2248,6 +2248,40 @@ def trust_rule_change(  # noqa: PLR0913, PLR0917 - one option per setting
 
 
 @trust_app.command(
+    "revoke",
+    help="End one connection a rule made: delivery stops at once, then the peer is removed. "
+    f"It disables nothing: a rule that still matches may connect it again. {HUMAN_ONLY_HELP}",
+)
+def trust_revoke(
+    group: str,
+    member: Annotated[
+        str | None, typer.Argument(help="The member, if the group has more than one.")
+    ] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        _require_yes(as_json, yes, "revoke a connection")
+        if not _confirm("End this connection?", yes=yes, as_json=as_json):
+            raise CliError("declined", "nothing changed", EXIT_REFUSED)
+        body: dict[str, Any] = {"group_id": group}
+        if member is not None:
+            body["identity"] = member
+        out = connect(config, human=True).request("POST", "/v0/trust/connections/revoke", body)
+        if as_json:
+            emit_json(out)
+            return
+        typer.echo(f"Ending the connection with {out['identity']}: it is removed next.")
+        if out["rules_still_matching"]:
+            names = ", ".join(clean(r) for r in out["rules_still_matching"])
+            typer.echo(
+                f"A rule still matches ({names}): it may connect again. "
+                "To stop that, change or disable the rule."
+            )
+
+
+@trust_app.command(
     "connections",
     help="List the live connections standing rules made: rule, anchor, trust state, and "
     f"when each ends. {HUMAN_ONLY_HELP}",
@@ -2285,9 +2319,28 @@ def trust_rule_enable(
 @trust_rule_app.command(
     "disable", help=f"Stop a rule at once. Works in any mode. {HUMAN_ONLY_HELP}"
 )
-def trust_rule_disable(name: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+def trust_rule_disable(
+    name: str,
+    end_connections: Annotated[
+        bool,
+        typer.Option(
+            "--end-connections",
+            help="The kill switch: also end every connection the rule made, at once.",
+        ),
+    ] = False,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
     with guard(as_json):
-        rule = connect(config, human=True).request("POST", f"/v0/trust/rules/{name}/disable")
+        body: dict[str, Any] = {}
+        if end_connections:
+            _require_yes(as_json, yes, "end a rule's connections")
+            if not _confirm(f"Disable {name} and end its connections?", yes=yes, as_json=as_json):
+                raise CliError("declined", "nothing changed", EXIT_REFUSED)
+            body["end_connections"] = True
+        path = f"/v0/trust/rules/{name}/disable"
+        rule = connect(config, human=True).request("POST", path, body)
         if as_json:
             emit_json(rule)
         else:

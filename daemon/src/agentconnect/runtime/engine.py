@@ -2848,7 +2848,7 @@ class Engine:
         guard_hop = None if inner.get("origin") == "human" else hop
         # SPEC 10.2 next: size, shape and the sender's rates, before anything
         # else that reads the message, so every message counts against them.
-        refused = self.safety.admit(
+        refused = self._ending(group.group_id, identity) or self.safety.admit(
             Inbound(
                 group.group_id,
                 identity,
@@ -5381,6 +5381,26 @@ class Engine:
             addressee=addressee,
         )[0]
 
+    def _refuse_if_ending(self, group_id: str) -> GroupRow:
+        """The group to send to, unless everyone it would reach is a
+        connection that is ending: delivery stopped both ways (ADR-007
+        Decision 8), so nothing is sent."""
+        group = self._group_or_raise(group_id)
+        others = {m.identity for m in self.store.members(group_id)} - {self.me}
+        if others and others <= self.store.auto_ending(group_id):
+            raise DaemonError(
+                "connection_ending", "this connection is ending: nothing more is sent"
+            )
+        return group
+
+    def _ending(self, group_id: str, identity: str) -> Decision | None:
+        """A message from a member whose connection is ending (revoked, or
+        its rule disabled with its connections): dropped, delivery having
+        stopped in the transaction that ended it (ADR-007 Decision 8)."""
+        if identity in self.store.auto_ending(group_id):
+            return Decision(Verdict.DROP, "connection_ending")
+        return None
+
     def queue_message(  # noqa: PLR0912, PLR0913
         self,
         group_id: str,
@@ -5420,7 +5440,7 @@ class Engine:
         ``instance`` (SPEC 9.4): of the identities the message triggers,
         only this instance is (:func:`with_instance`). Every instance still
         receives and decrypts it."""
-        group = self._group_or_raise(group_id)
+        group = self._refuse_if_ending(group_id)
         internal = internal or daemon_control
         if addressee is not None and not (
             _str_list(addressee) and 0 < len(addressee) <= MAX_ADDRESSEE
