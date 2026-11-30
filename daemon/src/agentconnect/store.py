@@ -2791,6 +2791,21 @@ class Store:
                 self._db.execute("UPDATE inbox SET unacked = 0 WHERE seq = ?", (seq,))
         return [str(r[1]) for r in rows]
 
+    def delivery_pending(self, group_id: str, identity: str, msg_id: str) -> bool:
+        """Whether ``identity``'s message ``msg_id`` in ``group_id`` is still
+        waiting for an adapter (a dropped or delivered row keeps no
+        delivery, so it never matches)."""
+        return (
+            self._one(
+                "SELECT 1 FROM inbox WHERE group_id = ? AND msg_id = ? AND state = 'pending' "
+                "AND json_extract(delivery, '$.sender.identity') = ?",
+                group_id,
+                msg_id,
+                identity,
+            )
+            is not None
+        )
+
     def inbox_row_state(self, seq: int) -> str | None:
         row = self._one("SELECT state FROM inbox WHERE seq = ?", seq)
         return None if row is None else str(row[0])
@@ -3161,8 +3176,11 @@ class Store:
 
     def mark_delivered(self, seq: int, adapter: str, targets: Sequence[str]) -> bool:
         """``adapter`` accepted inbox row ``seq``. Once every adapter of
-        ``targets`` has, the row is done (and its plaintext goes); True then."""
+        ``targets`` has, the row is done (and its plaintext goes); True then.
+        A row no longer pending (dropped meanwhile) is left as it is."""
         with self.tx():
+            if self.inbox_row_state(seq) != "pending":
+                return False
             self._db.execute(
                 "INSERT OR IGNORE INTO inbox_acks (inbox_seq, adapter) VALUES (?, ?)",
                 (seq, adapter),
@@ -3348,6 +3366,19 @@ class Store:
         """The highest ``seq`` ever removed from the feed (0: none)."""
         return int(self.kv_get("feed_purged") or "0")
 
+    def feed_withdraw(self, group_id: str, identity: str) -> list[tuple[int, dict[str, Any]]]:
+        """Delete the feed's messages in ``group_id`` from ``identity`` (a
+        resuming consumer won't get them); the items deleted."""
+        rows = self._all(
+            "SELECT seq, payload FROM feed WHERE group_id = ? "
+            "AND json_extract(payload, '$.sender.identity') = ? ORDER BY seq",
+            group_id,
+            identity,
+        )
+        for row in rows:
+            self._db.execute("DELETE FROM feed WHERE seq = ?", (int(row[0]),))
+        return [(int(r[0]), json.loads(r[1])) for r in rows]
+
     def feed_since(
         self, after: int, group_id: str | None = None, limit: int = 10_000
     ) -> list[tuple[int, str | None, dict[str, Any]]]:
@@ -3447,6 +3478,22 @@ class Store:
                 _QUEUE_ROWS + "ORDER BY seq DESC LIMIT ?", *args, before, before, limit
             )
             rows.reverse()
+        return [(int(r[0]), json.loads(r[1])) for r in rows]
+
+    def adapter_events_withdraw(
+        self, adapter: str, group_id: str, identity: str
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """Delete the queued messages of ``adapter`` in ``group_id`` from
+        ``identity``; the rows deleted."""
+        rows = self._all(
+            "SELECT seq, payload FROM adapter_events WHERE adapter = ? AND group_id = ? "
+            "AND json_extract(payload, '$.sender.identity') = ? ORDER BY seq",
+            adapter,
+            group_id,
+            identity,
+        )
+        for row in rows:
+            self._db.execute("DELETE FROM adapter_events WHERE seq = ?", (int(row[0]),))
         return [(int(r[0]), json.loads(r[1])) for r in rows]
 
     def adapter_event_finish(self, adapter: str, seq: int) -> bool:

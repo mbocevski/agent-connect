@@ -66,6 +66,7 @@ from agentconnect.adapter import (
     OutboundSend,
     Sender,
     SendReceipt,
+    Withdraws,
 )
 from agentconnect.backoff import Backoff
 from agentconnect.clock import Clock, SystemClock, unix_seconds
@@ -133,7 +134,14 @@ from agentconnect.runtime.sas import (
     SasService,
 )
 from agentconnect.schemas import normalize
-from agentconnect.store import GROUP_ADAPTERS_KEY, SAS_RESET_NOTICE, GroupRow, OutboxRow, Store
+from agentconnect.store import (
+    GROUP_ADAPTERS_KEY,
+    SAS_RESET_NOTICE,
+    GroupRow,
+    InboxRow,
+    OutboxRow,
+    Store,
+)
 from agentconnect.tasks import cancel_and_wait
 
 LOG = log.get("agentconnect.engine")
@@ -957,6 +965,9 @@ class Engine:
             bind = getattr(adapter, "bind_store", None)
             if bind is not None:
                 bind(self.store)  # optional hook: adapters that keep a durable feed
+            bind_deliverable = getattr(adapter, "bind_deliverable", None)
+            if bind_deliverable is not None:
+                bind_deliverable(self._deliverable)  # optional hook: adapters that wait first
             bind_clock = getattr(adapter, "bind_clock", None)
             if bind_clock is not None:
                 bind_clock(self.clock)  # optional hook: adapters that stamp what they keep
@@ -4201,6 +4212,8 @@ class Engine:
                     return
                 if row.delivery is None or self.store.inbox_row_state(row.seq) != "pending":
                     continue
+                if self._drop_if_ending(row):
+                    continue
                 delivery = self._framed(Delivery.from_json(row.delivery), adapter.name)
                 view = self._view(delivery.group_id)
                 if view is None:
@@ -4229,6 +4242,63 @@ class Engine:
                 await self._release(group_id)  # old pending messages stall it by age alone
             elif delivered == 0:
                 return  # nothing left, or only rows that can't go out yet
+
+    def _deliverable(self, delivery: Delivery) -> bool:
+        """Whether a delivery an adapter holds may still reach the agent:
+        the store still has it pending (not dropped meanwhile), and its
+        sender's connection isn't ending or ended (:meth:`_ending`)."""
+        group_id, identity = delivery.group_id, delivery.sender.identity
+        if not self.store.delivery_pending(group_id, identity, delivery.msg_id):
+            return False
+        return self._ending(group_id, identity) is None
+
+    def drop_pending_from(self, group_id: str, identity: str) -> None:
+        """Drop the group's deliveries from ``identity`` still waiting for
+        an adapter (received before its connection began ending, not taken
+        yet): in the caller's transaction, so none goes out after it."""
+        for row in self.store.pending_deliveries(group_id):
+            self._drop_if_ending(row, identity)
+        # And what an adapter took but keeps for the agent to get later.
+        for adapter in self.adapters.values():
+            if not isinstance(adapter, Withdraws):
+                continue
+            for gone in adapter.withdraw(group_id, identity):
+                self.safety.audit(
+                    group_id,
+                    "in",
+                    sender=identity,
+                    msg_id=gone["msg_id"],
+                    kind=gone["kind"],
+                    size=gone["size"],
+                    decision=Verdict.DROP,
+                    reason="connection_ending",
+                )
+
+    def _drop_if_ending(self, row: InboxRow, identity: str | None = None) -> bool:
+        """Drop a pending delivery whose sender's connection is ending or
+        ended (:meth:`_ending`), or, with ``identity``, that is from it.
+        True if it was dropped."""
+        if row.delivery is None or row.group_id is None:
+            return False
+        delivery = Delivery.from_json(row.delivery)
+        sender = delivery.sender.identity
+        if identity is not None and sender != identity:
+            return False
+        if identity is None and self._ending(row.group_id, sender) is None:
+            return False
+        with self.store.tx():
+            self.store.set_inbox_state(row.seq, "dropped")
+            self.safety.audit(
+                row.group_id,
+                "in",
+                sender=sender,
+                msg_id=row.msg_id,
+                kind=delivery.kind,
+                size=len(json.dumps(delivery.inner)),
+                decision=Verdict.DROP,
+                reason="connection_ending",
+            )
+        return True
 
     # -- outbox ---------------------------------------------------------------
 
@@ -5438,10 +5508,19 @@ class Engine:
         return group
 
     def _ending(self, group_id: str, identity: str) -> Decision | None:
-        """A message from a member whose connection is ending (revoked, or
-        its rule disabled with its connections): dropped, delivery having
-        stopped in the transaction that ended it (ADR-007 Decision 8)."""
-        if identity in self.store.auto_ending(group_id):
+        """A message from a member whose connection is ending (revoked, its
+        rule disabled with its connections, or its lifetime over): dropped,
+        delivery having stopped in the transaction that began ending it
+        (ADR-007 Decision 8). So is one that arrives after the removal
+        landed: written in an older epoch, before the sender saw its
+        removal, the core still opens it. Unless the human abandoned the
+        removal, or added the identity back (it is a member again)."""
+        row = self.store.auto_connections(group_id).get(identity)
+        if row is None or row["ending"] is None:
+            return None
+        if row["ended_at"] is None or identity not in {
+            m.identity for m in self.store.members(group_id)
+        }:
             return Decision(Verdict.DROP, "connection_ending")  # the human's audit only
         return None
 

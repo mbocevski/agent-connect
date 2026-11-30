@@ -40,7 +40,7 @@ import json
 import logging
 import secrets
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -187,6 +187,7 @@ class A2AAdapter:
         self._running: set[asyncio.Task[None]] = set()
         self.facade: Facade | None = None
         self.facade_token: str | None = None
+        self._deliverable: Callable[[Delivery], bool] | None = None
 
     def bind_store(self, store: Store) -> None:
         """The daemon's database: the local agent's tasks are kept there,
@@ -439,6 +440,22 @@ class A2AAdapter:
         limit = max(self.options.context_messages, 0)
         self._context.setdefault(d.group_id, deque(maxlen=limit)).append(entry)
 
+    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
+        """Forget ``identity``'s messages kept as context for the next
+        message to the local agent in ``group_id``
+        (:class:`~agentconnect.adapter.Withdraws`)."""
+        context = self._context.get(group_id)
+        if context is None:
+            return []
+        gone = [e for e in context if e["sender"] == identity]
+        kept = [e for e in context if e["sender"] != identity]
+        context.clear()
+        context.extend(kept)
+        return [
+            {"msg_id": str(e["msg_id"]), "kind": "a2a.message", "size": len(json.dumps(e))}
+            for e in gone
+        ]
+
     def _local_message(self, d: Delivery) -> Message:
         peer = convert.parse_message(d.body)
         msg = Message(role=Role.ROLE_USER, message_id=message_id(d), context_id=d.group_id)
@@ -486,9 +503,18 @@ class A2AAdapter:
     async def _ensure_client(self) -> bool:
         return self._client is not None or await self._load_card()
 
+    def bind_deliverable(self, check: Callable[[Delivery], bool]) -> None:
+        """Called by the runtime at start: whether a delivery may still go to
+        the local agent. The first call waits for the agent's card; a
+        delivery dropped meanwhile (its sender's connection ended) is
+        checked again before it is sent."""
+        self._deliverable = check
+
     async def _trigger(self, group: GroupView, d: Delivery) -> DeliveryResult:
         if not await self._ensure_client() or self._client is None or self._plain is None:
             return DeliveryResult.RETRY  # the local agent is unreachable for now
+        if self._deliverable is not None and not self._deliverable(d):
+            return DeliveryResult.ACK  # dropped meanwhile: the local agent never sees it
         request = SendMessageRequest(message=self._local_message(d))
         try:
             try:

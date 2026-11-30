@@ -236,6 +236,9 @@ is its sequence number, so `Last-Event-ID` resume works across a daemon
 restart. The feed is a short window: items are deleted `sse.retention_secs`
 after they were written (default 3600, one hour, see
 [config.md](../config.md)), and in any case only the newest 10000 are kept.
+When a standing rule's connection ends (see [Safety](../safety.md)), that
+member's messages in the group are taken out of the feed, and out of what a
+connected consumer hasn't read yet.
 A consumer that resumes from an id older than the window first receives one
 `sse_gap` event:
 

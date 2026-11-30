@@ -118,6 +118,8 @@ class CallbackAdapter:
         self._handlers: set[asyncio.Future[None]] = set()
         self._idle = asyncio.Event()
         self._idle.set()
+        self.waiting = 0  # deliveries waiting for open() (status and tests)
+        self._deliverable: Callable[[Delivery], bool] | None = None
 
     def capabilities(self) -> Capabilities:
         # Sends go through the runtime's AgentApi, not through on_outbound.
@@ -126,6 +128,13 @@ class CallbackAdapter:
     def bind_store(self, queue: EventQueue) -> None:
         """Called by the runtime at start with its store."""
         self._queue = queue
+
+    def bind_deliverable(self, check: Callable[[Delivery], bool]) -> None:
+        """Called by the runtime at start: whether a delivery may still go to
+        the handler. A delivery waits here while the adapter is paused or
+        not serving yet; meanwhile it may have been dropped (its sender's
+        connection ended), so it is checked again before the handler runs."""
+        self._deliverable = check
 
     async def on_outbound(self, send: OutboundSend) -> None:
         if self._worker is None or self._worker.done():
@@ -237,7 +246,13 @@ class CallbackAdapter:
     async def deliver(
         self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
     ) -> DeliveryResult:
-        await self._open.wait()
+        self.waiting += 1
+        try:
+            await self._open.wait()
+        finally:
+            self.waiting -= 1
+        if self._deliverable is not None and not self._deliverable(inner):
+            return DeliveryResult.ACK  # dropped meanwhile: the handler never sees it
         try:
             await self._call(self._on_message, message_payload(group, inner))
         except Exception as e:

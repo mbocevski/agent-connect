@@ -216,13 +216,36 @@ class SendReceipt(str):
             await self._withdraw()
 
 
+@runtime_checkable
+class Withdraws(Protocol):
+    """An adapter that keeps messages after acknowledging them (a queue a
+    tool call takes from, a feed consumers resume from, context for a later
+    message). The daemon withdraws a sender's messages from one group when
+    their connection ends, in the step that ends it."""
+
+    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
+        """Forget what ``identity`` sent in ``group_id`` that the agent may
+        still get. Each one withdrawn: its ``msg_id``, ``kind`` and
+        ``size`` (for the audit log)."""
+        ...
+
+
 # group_id, body, to, kind, reply_to, addressee -> msg_id (a SendReceipt)
 OutboundSend = Callable[..., Awaitable[str]]
 
 
 @runtime_checkable
 class Adapter(Protocol):
-    """The contract between the daemon and an agent integration."""
+    """The contract between the daemon and an agent integration.
+
+    A delivery stops when its sender's standing-rule connection ends, and
+    the daemon can only stop what it still holds. So an adapter that waits
+    before handing a delivery to its agent (until it is serving, or for the
+    agent's card) takes ``bind_deliverable(check)`` and calls ``check`` after
+    the wait, acknowledging without handing over when it is false; and one
+    that keeps messages after acknowledging them implements
+    :class:`Withdraws`. An adapter that does neither doesn't keep that
+    promise."""
 
     name: str
 

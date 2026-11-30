@@ -52,7 +52,7 @@ from agentconnect.adapter import (
     Sender,
 )
 from agentconnect.clock import Clock
-from agentconnect.payloads import message_payload
+from agentconnect.payloads import message_payload, withdrawn
 
 ADAPTER_NAME = "mcp"
 CONTENT_KINDS = frozenset(
@@ -88,6 +88,9 @@ class QueueStore(Protocol):
         before: int | None = ...,
     ) -> list[tuple[int, dict[str, Any]]]: ...
     def adapter_event_finish(self, adapter: str, seq: int) -> bool: ...
+    def adapter_events_withdraw(
+        self, adapter: str, group_id: str, identity: str
+    ) -> list[tuple[int, dict[str, Any]]]: ...
     def handled_has(self, key: str) -> bool: ...
 
 
@@ -168,6 +171,15 @@ class DeliveryQueue:
         ):
             self._changed.set()
         return DeliveryResult.ACK
+
+    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
+        """Take ``identity``'s messages in ``group_id`` off the queue,
+        leased ones included: no later take returns them, and their
+        holder's ack finds nothing (:class:`~agentconnect.adapter.Withdraws`)."""
+        rows = self._queue().adapter_events_withdraw(self.name, group_id, identity)
+        for seq, _ in rows:
+            self._holders.pop(seq, None)
+        return [withdrawn(payload) for _, payload in rows]
 
     async def on_event(self, group: GroupView | None, event: Event) -> None:
         """Events are read from the agent's event log, not queued here."""

@@ -267,6 +267,30 @@ async def test_peer_metadata_cannot_override_the_framing(
     await adapter.aclose()
 
 
+async def test_a_withdrawn_senders_context_never_reaches_the_local_agent(
+    hello: AgentServer, tmp_path: Path
+) -> None:
+    """Context kept for the next message: a sender's withdrawn (their
+    connection ended), the others' kept, in order."""
+    adapter, sent = await started(
+        A2AOptions(local_agent_url=hello.url, data_dir=tmp_path, context_messages=5)
+    )
+    gone = "ac:v0:gone"
+    for msg_id, sender in (("k1", PEER), ("g1", gone), ("k2", PEER), ("g2", gone)):
+        d = delivery(msg_id, text(msg_id), addressed=False, sender=sender)
+        await adapter.deliver(view(), d.sender, d.to, d)
+    out = adapter.withdraw(GID, gone)
+    assert [w["msg_id"] for w in out] == ["g1", "g2"]
+    assert {w["kind"] for w in out} == {"a2a.message"}
+    assert adapter.withdraw("another-group", PEER) == []
+    d = delivery("t1", text("now you"))
+    await adapter.deliver(view(), d.sender, d.to, d)
+    await sent.wait_for(1)
+    context = convert.to_json(received(hello)[0].message)["metadata"]["context_messages"]
+    assert [m["msg_id"] for m in context] == ["k1", "k2"]
+    await adapter.aclose()
+
+
 async def test_context_is_batched_and_bounded(hello: AgentServer, tmp_path: Path) -> None:
     adapter, sent = await started(
         A2AOptions(local_agent_url=hello.url, data_dir=tmp_path, context_messages=3)

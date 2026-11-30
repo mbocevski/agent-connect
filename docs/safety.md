@@ -847,8 +847,11 @@ Everything here is the human token's. The agent hears of a connection only from
 - **`agentconnect trust connections`** lists the live ones: rule, anchor,
   trust state, and when each ends.
 - **`agentconnect trust revoke <group> [<member>]`** ends one: delivery stops
-  both ways at once (the peer's messages are dropped, and nothing is sent to
-  the group until it is out), then the instances the connection brought in are
+  both ways at once (the peer's messages are dropped, also one it wrote
+  before its removal that arrives after it and one received earlier that your
+  agent hasn't taken yet, from the daemon's queue or an adapter's: the MCP
+  delivery queue, the SSE feed, the A2A context; and nothing is sent to the
+  group until it is out), then the instances the connection brought in are
   removed. If that removal fails for good, you hear
   `auto_connection_end_failed`, sends stay refused, and revoking it again
   queues the removal again. When the daemon doesn't know which instances the
@@ -858,7 +861,9 @@ Everything here is the human token's. The agent hears of a connection only from
   yourself, and asks before it does. If even that can't be done (you may no
   longer remove members, say), `--abandon` gives up: the connection ends
   (`human`), the peer stays in the group as an ordinary member under no rule
-  and no lifetime, and your sends reach it again; a removal not sent yet is
+  and no lifetime, and your sends reach it again. Messages dropped when the
+  connection began ending stay dropped: abandoning resumes delivery only for
+  new messages. A removal not sent yet is
   cancelled, and while one is in flight `--abandon` waits for it to land or
   fail. The daemon's own leave notice and capabilities message are never held, so you can
   always leave the group instead; everything else waits. An Agent Card held

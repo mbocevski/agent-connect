@@ -42,7 +42,7 @@ from agentconnect.adapter import (
     Sender,
 )
 from agentconnect.clock import Clock, SystemClock, unix_seconds
-from agentconnect.payloads import event_payload, message_payload
+from agentconnect.payloads import event_payload, message_payload, withdrawn
 from agentconnect.tasks import cancel_and_wait
 
 FEED_KEEP = 10_000
@@ -68,6 +68,8 @@ class Feed(Protocol):
     ) -> list[tuple[int, str | None, dict[str, Any]]]: ...
 
     def feed_last(self) -> int: ...
+
+    def feed_withdraw(self, group_id: str, identity: str) -> list[tuple[int, dict[str, Any]]]: ...
 
 
 @dataclass(frozen=True)
@@ -165,6 +167,19 @@ class SseAdapter:
                 # Too slow: drop it. It resumes with Last-Event-ID.
                 sub.overflowed = True
                 self._subs.discard(sub)
+
+    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
+        """Take ``identity``'s messages in ``group_id`` out of the feed (a
+        consumer that resumes won't get them) and out of what connected
+        consumers haven't read yet (:class:`~agentconnect.adapter.Withdraws`)."""
+        rows = self.feed.feed_withdraw(group_id, identity)
+        gone = {seq for seq, _ in rows}
+        for sub in self._subs:
+            items = [sub.queue.get_nowait() for _ in range(sub.queue.qsize())]
+            for item in items:
+                if item.seq not in gone:
+                    sub.queue.put_nowait(item)
+        return [withdrawn(payload) for _, payload in rows]
 
     def has_listener(self, group_id: str) -> bool:
         return any(s.group_id in (None, group_id) for s in self._subs)
