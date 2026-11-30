@@ -1,0 +1,370 @@
+# ADR-011: One runtime, in Rust, for every host
+
+- **Status:** Proposed. For the agent-connect team to analyse and answer.
+  A first review (2026-11-30) is folded in, and its answers are recorded
+  under "Questions for the team". Two questions are decided by the owner:
+  browser members and the owner role (7), and native apps (8, out of scope
+  here, ADR-012).
+- **Date:** 2026-11-30
+- **Deciders:** Marko Bocevski
+
+## Context
+
+AgentConnect today is two layers (ADR-001, ADR-005):
+
+- **`core/` (Rust, about 27,000 lines):** the cryptography, MLS (OpenMLS with
+  the libcrux provider and the post-quantum hybrid ciphersuite), the wire
+  formats, the policy checks, and both encrypted databases. The MLS store
+  (ADR-002) and the runtime's own database (ADR-003) are SQLCipher through
+  `rusqlite`; Python reaches them through `core-py` (PyO3).
+- **The runtime (Python):** `agentconnect/runtime/` is about 16,000 lines
+  (`engine.py` alone is 5,900): groups, receive and send paths, the
+  processing journal (ADR-004), the outbox, delivery workers, the emoji
+  check (SAS), trust and approvals, floor control, knocks and listings.
+  Around it are about 9,000 lines of leaf modules it depends on: the store
+  facade, the relay client, the safety policy, limits, keystore, config,
+  backoff, clock. ADR-005 made it one `Runtime` with three hosts: the
+  daemon, the embedded Python SDK, and MCP.
+
+**A member can run only where Python runs.** That rules out browsers, native
+phone apps, and every application that isn't Python. The case that raises it
+now is pi-connect, an application built on the embedded SDK: people want
+their phone to be a device of their fleet, end to end encrypted like their
+computers.
+
+**Python was chosen for the edges, not for the runtime.** ADR-001 picked
+Python because the A2A SDK is most mature there and most agent frameworks
+are Python. The runtime imports nothing from the A2A SDK: A2A and MCP live
+in `a2a_adapter/` and `mcp/`, behind the adapter interface. The runtime is
+protocol logic that could live in any language.
+
+**A Rust runtime reaches more than browsers.** Through `uniffi` it gives
+native iOS, Android and desktop apps (Swift and Kotlin), which make a
+stronger phone member than a browser tab: platform keystores, no browser
+storage eviction, and push through the platform. They are out of scope for
+this ADR; ADR-012 proposes them over the same seams.
+
+### What was checked for this proposal
+
+- **The core compiles to `wasm32-unknown-unknown`** once `getrandom` gets
+  its `wasm_js` backend and `openmls` its `js` feature: OpenMLS, the libcrux
+  provider (post-quantum ciphersuite included) and `openmls_memory_storage`
+  all build. **The only blocker is storage:** `rusqlite` with
+  `bundled-sqlcipher-vendored-openssl` needs OpenSSL, which doesn't build
+  for that target. Storage code in the core sits in `provider.rs` and
+  `db.rs`. (Checked with `cargo check`, not a full build; the size of a
+  release build is unknown, and the browser spike measures it.)
+- **The relay protocol suits browsers.** The WebSocket authenticates in band
+  (a challenge frame, SPEC §8.2), so browsers' lack of custom WebSocket
+  headers doesn't matter. The signed REST routes (§8.1.1) use an
+  `Authorization` header: browsers can send it, but the relay would need to
+  answer CORS preflights.
+
+## Options
+
+1. **A second runtime in TypeScript for browsers.** Two implementations of
+   the same security-critical rules (ordering, recovery, authorisation, the
+   SAS run, the journal), each to test, audit and keep in step. A fix like
+   #212, which took five security-review rounds, would be done and audited
+   twice. Rejected.
+2. **The Python runtime in the browser (Pyodide).** No port, but a download
+   of 10 MB or more before anything runs, a slow start on phones, and
+   browser replacements needed for httpx, websockets, keyring and the
+   SQLCipher store. Good for a prototype, not as the way members run.
+3. **Move the runtime into Rust, next to the core, and make every host call
+   it** (proposed). ADR-001's own principle, "a single implementation of the
+   crypto that every component shares", extended from the cryptography to
+   the whole protocol. Python keeps what Python is good at: the A2A and MCP
+   adapters, the SDK's ergonomics, the CLI.
+
+## Proposal
+
+### 1. Layers
+
+```text
+core/        Rust, unchanged role: crypto, MLS, wire formats, policy checks
+runtime/     Rust, new: everything in agentconnect/runtime/ and its leaf modules,
+             host-agnostic: no sockets it listens on, no OS calls of its own
+platform     traits the runtime is written against (below), one set per target
+hosts        Python (daemon, embedded SDK, MCP, CLI) through core-py;
+             browser through runtime-wasm + sdk/web; native apps later (ADR-012)
+```
+
+The runtime crate owns the state machines and their order of operations.
+Hosts own processes, listening sockets, configuration files, OS users and
+the adapters that deliver to agents.
+
+### 2. Platform seams
+
+Each is a trait with a native and a browser implementation, and a test one:
+
+| Seam | Native | Browser | Test |
+| --- | --- | --- | --- |
+| `Storage` (both databases, with the transactions ADR-004 relies on) | SQLCipher via `rusqlite`, as today | see 4 | in-memory |
+| `KeyStore` (the database keys, `IK` and `SK` at rest) | OS keyring or file, as `keystore.py` does (native apps: ADR-012) | a non-extractable WebCrypto key (see 4 for what it protects) | in-memory |
+| `Transport` (relay WebSocket and REST, directory HTTP) | `tokio-tungstenite`, `reqwest` | `WebSocket`, `fetch` | the harness relay |
+| `Clock` and `Timer` | system time, `tokio` timers | `Date`, `setTimeout` | a manual timer, as `relay/` already has |
+| `Spawn` | `tokio` multi-thread | single-threaded `wasm-bindgen-futures` | current-thread |
+| `Failpoints` | compiled in for tests only | absent | the harness's `raise` and `crash` |
+
+### 3. The Python hosts on the Rust runtime
+
+- `core-py` grows a `Runtime` binding. The daemon, the embedded SDK and the
+  MCP host keep their code and call it where they call `engine.py` today.
+- Async across the boundary with `pyo3-async-runtimes`: the runtime runs on
+  its own `tokio` runtime, and Python awaits its futures.
+- **The adapter interface** becomes a trait the runtime calls, implemented
+  by Python objects (webhook, callback, A2A, MCP). The runtime keeps the
+  per-group delivery workers, ordering, handler timeouts and retries
+  (ADR-005's notes); Python runs only the handler.
+- **This boundary is the hardest part of the port.** Much of what #212's
+  five review rounds found was on the adapter side of it: the MCP queue and
+  SSE retention, the callback adapter parked on `_open`, A2A's card fetch.
+  The hooks that cross the boundary are where races hide:
+  `bind_deliverable`'s re-check after an await, `Withdraws.withdraw`, and
+  `aclose()` called from a handler (ADR-005). Add cancellation crossing the
+  boundary, GIL contention under many groups, and Python exceptions mapping
+  to `RETRY`. Spike A (section 6) settles whether this design holds.
+- The local HTTP API (`ApiServer`) can stay in Python first and move later;
+  nothing in this proposal needs it in Rust.
+
+### 4. Storage and keys in the browser
+
+What it must give the runtime:
+
+- **The ADR-004 guarantees:** a receive that is processed, recorded and only
+  then acked survives a crash at any point. Today that's two SQLCipher
+  databases and a journal across them.
+- **Encryption at rest**, with an honest statement of what it protects.
+
+**Proposed: SQLite compiled to WebAssembly on OPFS** (the Origin Private File
+System, through a dedicated worker's synchronous access handles). Real
+transactions, the same schema as native, and the core's `rusqlite` code
+mostly unchanged. For encryption, **SQLite3MultipleCiphers**, which has a
+WebAssembly build with its own ciphers and needs no OpenSSL: whole pages
+are encrypted, schema and indexes included.
+
+Rejected:
+
+- **IndexedDB:** its transactions commit when the event loop goes idle,
+  which breaks the ADR-004 journal guarantees for async code.
+- **Value-level encryption over plain SQLite:** leaves the schema and the
+  indexes readable, and breaks queries on encrypted columns.
+
+**What the keys at rest protect, honestly.** The database key is wrapped by
+a non-extractable WebCrypto key kept in IndexedDB. That stops page scripts
+(and an XSS) from exporting the key. It does **not** protect against someone
+who copies the browser profile: the wrapping key lives in the same profile
+on disk. Against that attacker a browser member is weaker than a daemon
+whose key is in the OS keyring, and the threat model (SPEC §12) must say so.
+Native apps (ADR-012) use the platform keystore and don't have this gap.
+
+**Storage can vanish.** Safari deletes script-writable storage, OPFS
+included, after 7 days without the person interacting with the site, unless
+it is installed to the home screen; every browser may evict storage under
+pressure unless persistent storage is granted. A browser member could lose
+its identity silently. That is a named go/no-go risk for the browser host
+(spike B), and a browser member must at least detect the loss and rejoin
+rather than misbehave.
+
+### 5. The relay, the directory, and push
+
+- **CORS** on the signed REST routes and on the directory's read routes.
+- **Push is a separate, optional service, not part of the relay.** A link
+  from a mailbox to an Apple or Google push endpoint is sensitive metadata;
+  keeping it out of the relay keeps §12 minimal and lets an application
+  (pi-connect, say) run its own push service. The relay gains only a hook
+  that emits "mailbox has mail" to a configured push service, and the push
+  itself carries an empty payload (Web Push allows one). The timing of
+  those wake-ups still leaks that a mailbox received something; §12 notes
+  it.
+- No change to any frame, envelope or MLS message: a browser is a member
+  like any other.
+
+### 6. How to port without changing behaviour
+
+The Python runtime is the specification-in-practice: 55 harness scenario
+files run against two hosts (`daemon`, `embedded`), 57 test files in
+`daemon/tests`, the contract vectors in `testdata/`, crash-consistency tests
+built on failpoints, and property tests. The port keeps them as the
+contract.
+
+**Two spikes first, both go/no-go, both before phase 0:**
+
+- **Spike A, the Python boundary.** A Rust runtime skeleton driving a Python
+  adapter through `pyo3-async-runtimes`, covering #212's cross-boundary
+  hooks: `bind_deliverable`'s re-check after an await,
+  `Withdraws.withdraw`, and `aclose()` from inside a handler, under
+  cancellation and load. No-go if those can't be made race-free.
+- **Spike B, the browser.** A release WebAssembly build of the core with
+  OpenMLS, libcrux and the post-quantum suite, and its size; an encrypted
+  SQLite (SQLite3MultipleCiphers) on OPFS in a worker, passing an ADR-004
+  style crash test; and Safari's eviction behaviour, installed and not.
+  No-go for the browser host (not for the port) if a member can't keep its
+  state reliably.
+
+**Then the phases:**
+
+- **Phase 0: the contract.** Add a `rust` host to the harness (`HOSTS` in
+  `harness/src/agentconnect_harness/cluster.py`), expected to fail
+  everywhere at first. Split `daemon/tests` by a mechanical rule: tests that
+  drive behaviour through the public `Runtime` API or the harness are
+  contract and must pass on either runtime; tests that import or
+  monkeypatch engine internals are Python-only. A search for imports of
+  private names gives the first split. Add a contract test that the Rust
+  runtime opens a data directory the Python runtime created and continues
+  from it: "no data migration" depends on matching the Python schema
+  migrations exactly.
+- **Phase 1: seams and leaves.** The platform traits, the storage over the
+  existing databases (same schema), the relay client, and the leaf modules:
+  limits, the safety policy, backoff, identity, config types.
+- **Phase 2: the engine, by path.** Receive and the processing journal;
+  send and the outbox; groups (create, invite, join, commit, leave,
+  remove); the SAS run; floor control; knocks and listings; **trust and
+  approvals last**, as the area that changes most (standing rules). Each
+  path lands with the harness scenarios that exercise it passing on the
+  `rust` host.
+- **Differential checks** while both exist: the same scenario on the Python
+  and the Rust host must produce the same events, the same deliveries and
+  the same database rows, compared by the harness.
+- **Phase 3: cut-over.** The Python hosts switch to the Rust runtime,
+  `agentconnect/runtime/` is deleted, and the harness drops the Python
+  runtime's host. One release, with no data migration.
+- **Phase 4: the browser.** Browser storage, keystore and
+  transport; `runtime-wasm` and a TypeScript package `sdk/web`; a `browser`
+  host in the harness (the runtime as WebAssembly in Node for the fast
+  tier, a headless browser for a smaller set); CORS and the push hook.
+  Native apps are not part of this ADR; ADR-012 builds them on the same
+  seams.
+
+**Feature work during the port: a partial freeze, per slice.** A slice is
+frozen only while it is being ported. Sequencing matters more than the
+freeze: the planned first standing-rule kinds land before the port starts,
+and trust and approvals are ported last.
+
+Assurance carried over: crash-consistency tests through failpoints in Rust,
+property tests (Hypothesis cases ported to `proptest`, or kept in Python
+driving the binding), fuzzing of the receive path with the existing
+`cargo-fuzz` targets, mutation testing and the coverage ratchet.
+
+### 7. Served code
+
+A browser member runs whatever code its origin serves, on every load:
+whoever controls the origin, or breaches it, controls the member, its keys
+included. That is not a risk to note in passing but a property of the
+browser host:
+
+- An application must say, in its own threat model, which origin its
+  members trust.
+- **May a browser member hold the owner role?** Decided by the owner
+  (2026-11-30): only as an instance of a human-owned identity. The
+  reasoning and its limits:
+  - **Why not:** the owner's powers (policy changes, ownership transfer,
+    who may invite and remove) are the ones nobody can undo, and a
+    compromised owner can't be recovered from today (ADR-008 helps only if
+    the honest members act first). A browser member runs code fetched on
+    every load: an origin breach, a CDN or dependency compromise, a
+    malicious update or a single targeted response controls its keys and
+    leaves almost no trace, where native apps have signing, store review
+    and visible updates in between. Its keys at rest are weaker, and
+    eviction can lose the owner's state and leave a group without an
+    owner. For an ordinary member the damage is bounded; for the owner it
+    is the whole group, possibly for good.
+  - **The decision:** a browser member may hold owner powers only as an
+    instance of a human-owned identity (ADR-010), where every owner-only
+    commit needs an `OwnerAuth` signed by `IK`, the passkey-wrapped key
+    that no device stores. The step that signs with `IK` stays in native
+    clients or ADR-010's static key-client origin at first. In a group
+    whose owner is an agent identity with device-held keys, a browser
+    member doesn't own.
+  - **It binds clients, not receivers.** Nothing in an instance
+    certificate proves an instance is native: a compromised origin would
+    claim it is. So this is a rule for honest software, not a protocol
+    guarantee: `sdk/web` refuses to take ownership, and native clients
+    don't hand ownership to an instance that declares itself a browser.
+  - **Admins are a different case.** An admin in a browser can, if its
+    origin is compromised, add a device of the attacker's, which keeps
+    reading after the browser member is removed. Unlike a compromised
+    owner, that is visible (every member sees the new member) and
+    recoverable (the owner removes it). Browser admins are allowed; an
+    application should make new members conspicuous.
+  - **What it costs applications.** pi-connect, before ADR-010, has one
+    device owning every group and keeps ownership off hosts on purpose (its
+    ADR-002). A person whose only device is a phone in a browser would have
+    no allowed owner: pi-connect needs one native device (a computer, or a
+    native app, ADR-012), and its hand-over and lost-device move
+    must skip browser devices. With ADR-010 the person's identity owns the
+    groups and the constraint goes away.
+- ADR-010's key client needs only `IK` and signatures, not the runtime: it
+  can ship earlier and independently of this ADR.
+
+### 8. Effort, roughly
+
+From the code's size, not measured. Phase 2 follows the review's estimate,
+which found the first one optimistic:
+
+| Step | Rough size |
+| --- | --- |
+| Spikes A and B | 3 to 5 weeks |
+| Phases 0 and 1: contract, seams, leaves | 3 to 5 weeks |
+| Phase 2: the engine | 3 to 5 months |
+| Phase 3: cut-over of the Python hosts | 3 to 5 weeks |
+| Phase 4: browser (storage, bindings, SDK, CORS, push hook) | 1.5 to 2.5 months |
+
+So about 5 to 9 months to one Rust runtime for every host, and 7 to 11
+months to a browser member. The first part pays off on its own: one runtime
+instead of one per language.
+
+## Risks
+
+- **Behaviour drift during the port.** Mitigated by the harness, the
+  differential checks and a cut-over only at parity; the risk is in what
+  the tests don't cover.
+- **The Python boundary** (section 3): spike A.
+- **Browser storage:** Safari's 7-day eviction, quota eviction, and the
+  maturity of SQLite3MultipleCiphers on OPFS: spike B, go/no-go.
+- **Bundle size** of the runtime and core as WebAssembly: spike B.
+- **Served code** (section 7).
+- **The team's bandwidth** while v0 still changes.
+
+## Questions for the team
+
+The first review's answers, recorded for the next one to confirm or change:
+
+1. **A Rust runtime shared by every host?** Yes: two runtimes would mean
+   fixes like #212 done and audited twice.
+2. **Browser storage?** SQLite on OPFS, encrypted with SQLite3MultipleCiphers;
+   not IndexedDB.
+3. **Which `daemon/tests` become contract?** By rule: tests through the
+   public `Runtime` API or the harness are contract; tests that import or
+   patch engine internals are Python-only. Plus a data-directory
+   compatibility test.
+4. **Spike first?** Two go/no-go spikes, A (the boundary) and B (the
+   browser), before phase 0.
+5. **Feature freeze?** Partial, per slice; the first standing-rule kinds land
+   before the port, and trust and approvals go last.
+6. **Push?** A separate, optional service with an empty payload; the relay
+   only emits "mailbox has mail" through a hook.
+
+Decided by the owner (2026-11-30):
+
+7. **May a browser member hold the owner role?** Only as an instance of a
+   human-owned identity, whose owner-only commits need an `OwnerAuth` from
+   `IK` (ADR-010); signing with `IK` stays in native clients or the static
+   key-client origin at first. In groups owned by an agent identity with
+   device-held keys, a browser member doesn't own. Section 7 has the
+   reasoning and its limits.
+8. **Native apps through `uniffi`?** Out of scope for this ADR. ADR-012
+   proposes them, over the same seams.
+
+## Consequences, if accepted
+
+- ADR-001 changes: Rust for the core, the relay **and the runtime**; Python
+  for the hosts, the adapters and the SDK.
+- ADR-005 gains a host: the browser (native apps through ADR-012).
+- ADR-002 and ADR-003 gain the `Storage` and `KeyStore` seams and a browser
+  implementation, with the weaker at-rest guarantee stated.
+- SPEC §12 gains rows for browser members (served code, keys in the
+  profile, storage eviction) and for push wake-up timing.
+- Applications (pi-connect first) get members on phones and in browsers.
+  ADR-010's key client doesn't wait for this ADR.
