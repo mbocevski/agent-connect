@@ -57,6 +57,8 @@ struct Row {
 #[derive(Default)]
 struct Store {
     rows: BTreeMap<u64, Row>,
+    /// Each group's rows, in order.
+    by_group: HashMap<String, Vec<u64>>,
     next: u64,
     /// (group, identity) whose connection is ending or ended.
     ending: HashSet<(String, String)>,
@@ -95,6 +97,8 @@ struct Config {
     start_check: bool,
     /// `deliverable` releases the GIL while it waits for the store lock.
     detach_on_lock: bool,
+    /// One dispatcher thread takes the GIL for hand-overs, in batches.
+    batch: bool,
 }
 
 struct AdapterRef {
@@ -108,6 +112,7 @@ struct Stats {
     latencies_us: Vec<u64>,
     gil_wait_us: Vec<u64>,
     handed: u64,
+    batches: Vec<u64>,
     retries: u64,
     timeouts: u64,
 }
@@ -125,6 +130,8 @@ struct Inner {
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     failpoints: Mutex<HashMap<String, Arc<Failpoint>>>,
     stats: Mutex<Stats>,
+    /// Hand-overs go through the dispatcher thread (batched), when set.
+    dispatch: Mutex<Option<std::sync::mpsc::Sender<Req>>>,
     cfg: Config,
 }
 
@@ -251,7 +258,7 @@ enum Outcome {
 /// Cancels the Python task when the Rust side stops waiting for it.
 struct CancelOnDrop {
     call: Option<Py<PyAny>>,
-    event_loop: Py<PyAny>,
+    inner: Arc<Inner>,
 }
 
 impl CancelOnDrop {
@@ -265,16 +272,23 @@ impl Drop for CancelOnDrop {
         if let Some(call) = self.call.take() {
             Python::attach(|py| {
                 if let Ok(cancel) = call.bind(py).getattr("cancel") {
-                    let _ = self.event_loop.bind(py).call_method1("call_soon_threadsafe", (cancel,));
+                    let _ = self.inner.event_loop.bind(py).call_method1("call_soon_threadsafe", (cancel,));
                 }
             });
         }
     }
 }
 
-async fn hand_over(inner: &Arc<Inner>, adapter: usize, seq: u64) -> Outcome {
-    let (tx, rx) = oneshot::channel::<(String, Option<String>)>();
-    let started = attach_timed(inner, |py| -> PyResult<Py<PyAny>> {
+type Reported = (String, Option<String>);
+
+/// Build one hand-over's `Call` (not started yet). Holds the GIL.
+fn prepare<'py>(
+    py: Python<'py>,
+    inner: &Arc<Inner>,
+    adapter: usize,
+    seq: u64,
+    tx: oneshot::Sender<Reported>,
+) -> PyResult<Bound<'py, PyAny>> {
         let delivery = {
             let store = lock(&inner.store);
             let Some(row) = store.rows.get(&seq) else {
@@ -345,15 +359,71 @@ async fn hand_over(inner: &Arc<Inner>, adapter: usize, seq: u64) -> Outcome {
             label,
             inner.cfg.start_check,
         ))?;
-        let start = call.getattr("start")?;
-        inner.event_loop.bind(py).call_method1("call_soon_threadsafe", (start,))?;
-        Ok(call.unbind())
-    });
+        Ok(call)
+}
+
+/// A hand-over the dispatcher thread prepares and starts, in a batch.
+struct Req {
+    adapter: usize,
+    seq: u64,
+    tx: oneshot::Sender<Reported>,
+    call: oneshot::Sender<Py<PyAny>>,
+}
+
+/// The one thread that takes the GIL for hand-overs: it drains what the
+/// workers asked for, prepares the batch under one GIL acquisition and
+/// starts it with one `call_soon_threadsafe`.
+fn dispatcher(weak: std::sync::Weak<Inner>, rx: std::sync::mpsc::Receiver<Req>) {
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while batch.len() < 4096 {
+            match rx.try_recv() {
+                Ok(r) => batch.push(r),
+                Err(_) => break,
+            }
+        }
+        let Some(inner) = weak.upgrade() else { return };
+        lock(&inner.stats).batches.push(batch.len() as u64);
+        attach_timed(&inner, |py| {
+            let starts = PyList::empty(py);
+            for req in batch {
+                let Req { adapter, seq, tx, call } = req;
+                if let Ok(c) = prepare(py, &inner, adapter, seq, tx) {
+                    if let Ok(start) = c.getattr("start") {
+                        let _ = starts.append(start);
+                        let _ = call.send(c.unbind());
+                    }
+                }
+            }
+            if let Ok(start_all) = inner.bridge.bind(py).getattr("start_all") {
+                let _ = inner.event_loop.bind(py).call_method1("call_soon_threadsafe", (start_all, starts));
+            }
+        });
+    }
+}
+
+async fn hand_over(inner: &Arc<Inner>, adapter: usize, seq: u64) -> Outcome {
+    let (tx, rx) = oneshot::channel::<Reported>();
+    let dispatch = lock(&inner.dispatch).clone();
+    let started: PyResult<Py<PyAny>> = if let Some(dispatch) = dispatch {
+        let (ctx, crx) = oneshot::channel();
+        if dispatch.send(Req { adapter, seq, tx, call: ctx }).is_err() {
+            return Outcome::Retry;
+        }
+        crx.await.map_err(|_| PyRuntimeError::new_err("not started"))
+    } else {
+        attach_timed(inner, |py| -> PyResult<Py<PyAny>> {
+            let call = prepare(py, inner, adapter, seq, tx)?;
+            let start = call.getattr("start")?;
+            inner.event_loop.bind(py).call_method1("call_soon_threadsafe", (start,))?;
+            Ok(call.unbind())
+        })
+    };
     let call = match started {
         Ok(c) => c,
         Err(_) => return Outcome::Retry,
     };
-    let mut guard = CancelOnDrop { call: Some(call), event_loop: Python::attach(|py| inner.event_loop.clone_ref(py)) };
+    let mut guard = CancelOnDrop { call: Some(call), inner: inner.clone() };
     let mut rx = rx;
     let reported = tokio::select! {
         r = &mut rx => Some(r),
@@ -383,18 +453,23 @@ async fn hand_over(inner: &Arc<Inner>, adapter: usize, seq: u64) -> Outcome {
     }
 }
 
-/// The next pending row of a group after `cursor`, oldest first.
-fn next_row(store: &Store, group: &str, adapter: usize, cursor: u64) -> Option<u64> {
-    store
-        .rows
-        .range(cursor + 1..)
-        .find(|(_, r)| r.group == group && r.state == State::Pending && !r.acks.contains(&adapter))
-        .map(|(s, _)| *s)
+/// The next pending row of a group at or after index `pos` of its rows,
+/// oldest first; `pos` moves past rows that are no longer pending.
+fn next_row(store: &Store, group: &str, adapter: usize, pos: &mut usize) -> Option<u64> {
+    let seqs = store.by_group.get(group)?;
+    while let Some(seq) = seqs.get(*pos) {
+        let r = &store.rows[seq];
+        if r.state == State::Pending && !r.acks.contains(&adapter) {
+            return Some(*seq);
+        }
+        *pos += 1;
+    }
+    None
 }
 
 async fn worker(inner: Arc<Inner>, group: String, adapter: usize) {
     let wake = inner.wake(&group, adapter);
-    let mut cursor = 0_u64;
+    let mut pos = 0_usize;
     let mut backoff = inner.cfg.retry_base;
     loop {
         if inner.closing.load(Ordering::SeqCst) {
@@ -403,7 +478,7 @@ async fn worker(inner: Arc<Inner>, group: String, adapter: usize) {
         let notified = wake.notified();
         let next = {
             let mut store = lock(&inner.store);
-            let next = next_row(&store, &group, adapter, cursor);
+            let next = next_row(&store, &group, adapter, &mut pos);
             if let Some(seq) = next {
                 // At receipt the engine already drops an ending sender's
                 // messages; a row that became so meanwhile is dropped here.
@@ -414,7 +489,6 @@ async fn worker(inner: Arc<Inner>, group: String, adapter: usize) {
                         r.state = State::Dropped;
                     }
                     store.audit.push((msg_id, "drop", "connection_ending", String::new()));
-                    cursor = seq;
                     continue;
                 }
             }
@@ -478,7 +552,6 @@ async fn worker(inner: Arc<Inner>, group: String, adapter: usize) {
                         }
                     }
                 }
-                cursor = seq;
                 backoff = inner.cfg.retry_base;
             }
             Outcome::Retry | Outcome::Timeout | Outcome::Cancelled => {
@@ -512,7 +585,7 @@ impl Runtime {
     #[new]
     #[pyo3(signature = (adapters, *, timeout=5.0, grace=0.5, retry=0.01, retry_cap=0.5,
                         step_on_loop=true, late_ack_withdraw=true, start_check=true,
-                        detach_on_lock=true))]
+                        detach_on_lock=true, batch=true))]
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn new(
         py: Python<'_>,
@@ -525,6 +598,7 @@ impl Runtime {
         late_ack_withdraw: bool,
         start_check: bool,
         detach_on_lock: bool,
+        batch: bool,
     ) -> PyResult<Self> {
         let asyncio = py.import("asyncio")?;
         let event_loop = asyncio.call_method0("get_running_loop")?.unbind();
@@ -550,6 +624,7 @@ impl Runtime {
             workers: Mutex::new(Vec::new()),
             failpoints: Mutex::new(HashMap::new()),
             stats: Mutex::new(Stats::default()),
+            dispatch: Mutex::new(None),
             cfg: Config {
                 timeout: Duration::from_secs_f64(timeout),
                 grace: Duration::from_secs_f64(grace),
@@ -559,8 +634,18 @@ impl Runtime {
                 late_ack_withdraw,
                 start_check,
                 detach_on_lock,
+                batch,
             },
         });
+        if batch {
+            let (dtx, drx) = std::sync::mpsc::channel();
+            *lock(&inner.dispatch) = Some(dtx);
+            let weak = Arc::downgrade(&inner);
+            std::thread::Builder::new()
+                .name("boundary-dispatch".into())
+                .spawn(move || dispatcher(weak, drx))
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        }
         let rt = Runtime { inner, started: Mutex::new(HashSet::new()) };
         // bind_deliverable: adapters that wait get the check.
         for a in &rt.inner.adapters {
@@ -589,6 +674,7 @@ impl Runtime {
             if ending {
                 store.audit.push((msg_id_.clone(), "drop", "connection_ending", String::new()));
             }
+            store.by_group.entry(group_.clone()).or_default().push(seq);
             store.rows.insert(
                 seq,
                 Row {
@@ -751,9 +837,9 @@ impl Runtime {
 
     /// {latencies_us, gil_wait_us, handed, retries, timeouts}
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let (lat, gil, handed, retries, timeouts) = py.detach(|| {
+        let (lat, gil, handed, retries, timeouts, batches) = py.detach(|| {
             let s = lock(&self.inner.stats);
-            (s.latencies_us.clone(), s.gil_wait_us.clone(), s.handed, s.retries, s.timeouts)
+            (s.latencies_us.clone(), s.gil_wait_us.clone(), s.handed, s.retries, s.timeouts, s.batches.clone())
         });
         let d = PyDict::new(py);
         d.set_item("latencies_us", lat)?;
@@ -761,6 +847,7 @@ impl Runtime {
         d.set_item("handed", handed)?;
         d.set_item("retries", retries)?;
         d.set_item("timeouts", timeouts)?;
+        d.set_item("batches", batches)?;
         Ok(d.unbind())
     }
 

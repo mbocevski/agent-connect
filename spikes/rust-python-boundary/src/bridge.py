@@ -87,6 +87,12 @@ class Call:
             self.task.cancel()
 
 
+def start_all(starts: list[Callable[[], None]]) -> None:
+    """A dispatcher batch: start each hand-over, in order, in one callback."""
+    for start in starts:
+        start()
+
+
 def in_handler() -> bool:
     return IN_HANDLER.get() is not None
 
