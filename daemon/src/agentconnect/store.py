@@ -1982,12 +1982,12 @@ class Store:
     def open_knock_counts(
         self, door_id: str, directory: str, name: str, identity: str
     ) -> tuple[int, int]:
-        """Knocks waiting for a decision on ``door_id`` (the human's, or a
-        rule's being carried out), and the open knocks of ``identity`` on any
-        door of the listing, including one being approved: SPEC 6.6.3 allows
-        one per identity, whoever decides it."""
+        """Open knocks on ``door_id``, and those of ``identity`` on any door of
+        the listing: waiting for the human, decided by a rule, or being
+        approved. SPEC 6.6.3's limits count every open knock, whoever decides
+        it, and one stuck being approved holds its place until it resolves."""
         row = self._one(
-            "SELECT COALESCE(SUM(door_id = ? AND status IN ('pending', 'auto')), 0), "
+            "SELECT COALESCE(SUM(door_id = ?), 0), "
             "COALESCE(SUM(identity = ? AND directory = ? AND name = ?), 0) "
             "FROM knock_requests WHERE status IN ('pending', 'auto', 'approving')",
             door_id,

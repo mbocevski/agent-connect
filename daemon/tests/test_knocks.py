@@ -427,6 +427,31 @@ async def test_32_knocks_wait_on_a_door_at_most(world: World) -> None:
     assert owner.audit()[-1] == "knock_door_full"
 
 
+async def test_a_doors_32_count_every_open_knock_whoever_decides_it(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Waiting for the human, decided by a rule, or being approved: a knock
+    holds its place on the door until it resolves (SPEC 6.6.3)."""
+    owner = world.node("owner", knock_opened_per_door_per_minute=10)
+    rules_on(owner)
+    door = world.door()
+    door_id = owner.add_door(door)
+    ruled = [world.knocker_client() for _ in range(2)]
+    put_rule(owner, "partners", "pinned", identities=[c.identity for c in ruled])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    for i in range(32):
+        if i and i % 10 == 0:
+            world.clock.advance(60)  # the opened-per-minute budget
+        await owner.deliver(door_id, world.sealed(door, ruled[i] if i < 2 else None))
+    statuses = [r["status"] for r in owner.engine.store.knock_requests()]
+    assert sorted(statuses).count("auto") == 2
+    owner.engine.approve(owner.knocks.approvals()[0]["request_id"])  # one approving
+    world.clock.advance(60)
+    await owner.deliver(door_id, world.sealed(door))
+    assert owner.audit()[-1] == "knock_door_full"
+    assert len(owner.engine.store.knock_requests()) == 32
+
+
 async def test_knocks_over_a_doors_minute_budget_arent_opened(world: World) -> None:
     owner = world.node("owner", knock_opened_per_door_per_minute=2)
     door = world.door()
