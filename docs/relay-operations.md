@@ -155,6 +155,7 @@ server {
 - `X-Forwarded-For $remote_addr` replaces whatever the client sent with the
   address nginx saw, so the header has one entry and
   `AC_RELAY_PROXY_HOPS=1` is right.
+
 - Behind a chain of your own proxies (a load balancer in front of nginx),
   use `$proxy_add_x_forwarded_for` so each proxy appends, and set
   `AC_RELAY_PROXY_HOPS` to the number of proxies that append. The relay
@@ -162,6 +163,7 @@ server {
   wrote itself; above 1, every hop's addresses must belong to proxies only
   you use. `AC_RELAY_CLIENT_IP_HEADER=forwarded` reads RFC 7239
   `Forwarded` headers instead.
+
 - Behind a CDN, don't list its ranges or raise the hop count: anyone
   sending from inside them (an edge worker, say) could reach nginx directly
   and choose the entry the relay believes. Let nginx take the client
@@ -178,9 +180,11 @@ server {
 - `proxy_read_timeout` must be longer than the relay's ping interval
   (`AC_RELAY_PING_INTERVAL_SECS`, 30 s), or the proxy closes quiet
   WebSockets.
+
 - If you enable upstream keep-alive, keep its idle timeout below the relay's
   HTTP idle timeout (`AC_RELAY_HTTP_IDLE_TIMEOUT_SECS`, 75 s), or the proxy may
   reuse a connection the relay is closing.
+
 - The proxy must not rewrite the request path: signed REST requests sign
   it.
 

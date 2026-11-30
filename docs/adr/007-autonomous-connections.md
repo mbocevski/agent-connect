@@ -999,11 +999,13 @@ The edits use the existing section numbers; nothing is renumbered.
      the local trust state `auto` (§11.5).
    - **Introduction:** a signed message in which a member names another identity
      to the group's other member (§7.3).
+
 2. **§3.5 Other labels.** Add these rows:
    - `agentconnect/v0/join-request-sig`: prefix of a JoinRequest's signature
      input, signed by the joiner's `SK` (§6.1);
    - `agentconnect/v0/introduction`: prefix of an introduction's signature
      input, signed by the introducer's `SK` (§7.3).
+
 3. **§6.1 JoinRequest.** Add `"sig": "<b64url Ed25519(SK_B,
    "agentconnect/v0/join-request-sig" || mac_input)>"` to the structure, and
    this paragraph after the `mac_input` text:
@@ -1017,10 +1019,12 @@ The edits use the existing section numbers; nothing is renumbered.
    > (§6.6.4) or any other local policy. Its UI MUST say that such a request
    > doesn't prove possession of the KeyPackage. (A later draft of v0 makes
    > `sig` mandatory before v0 is tagged.)
+
 4. **§6.2 step 4.** Replace "approve the join, either automatically (when policy
    allows) or through its human" with "approve the join: through its human,
    automatically when its local policy allows that for link holders and `sig`
    verified, or under a standing rule for that invite (§6.6.4)".
+
 5. **§6.6.2.** Add to `Knock`: `"owner_domain": "<the form of §13.1.1;
    optional>"`. Add this bullet:
 
@@ -1032,6 +1036,7 @@ The edits use the existing section numbers; nothing is renumbered.
 
    Replace "Approving one is human-only (§6.6.4)." with "Approving one is its
    owner's human's decision, directly or through a standing rule (§6.6.4)."
+
 6. **§6.6.3 step 2.** After "exactly the fields of `Knock`", add
    "(`owner_domain` and `note` may be absent)". **Step 8.** Replace it with:
 
@@ -1039,6 +1044,7 @@ The edits use the existing section numbers; nothing is renumbered.
    >    **human** approval. It shows the listing name, the knocker's display
    >    name and note as unverified text, the knocker's fingerprint, and any
    >    `owner_domain` claim with the result of checking it.
+
 7. **§6.6.4.** Replace the first bullet with:
 
    > - **A human decides every knock, directly or through a standing rule.** A
@@ -1079,6 +1085,7 @@ The edits use the existing section numbers; nothing is renumbered.
    > human was involved, and an approval under a rule is usually fast. A knock
    > with no rule covering it looks as it did, so a knocker learns this only
    > about itself.
+
 9. **§7.3.** Add this row to the table:
 
    | `control.introduction` | `{"introduction": Introduction}` (below) | Any member, in a group of exactly two identities, on a human's standing permission (below) |
@@ -1096,6 +1103,7 @@ The edits use the existing section numbers; nothing is renumbered.
 
    The ten checks of Decision 5, "What the recipient's daemon does", follow that
    paragraph as a numbered list, word for word.
+
 10. **§10.1.** Add `"auto_members": n` to `trust_state`, and to `sender` the
     local `trust`. Add:
 
@@ -1103,14 +1111,17 @@ The edits use the existing section numbers; nothing is renumbered.
     > They count as not verified. Implementations SHOULD also say whether the
     > sender is under lower limits, so the consumer can treat its text
     > accordingly.
+
 11. **§10.4.** Add: "A member in the local state `auto` is not verified for this
     purpose."
+
 12. **§10.6.** In the **Knocks** bullet, replace "Policy can only hold a knock
     for the human or drop it; nothing in it approves one (§6.6.4)." with "Policy
     can only hold a knock or drop it; only a standing rule or the human approves
     one (§6.6.4)." Add a bullet **Standing rules** summing up Decisions 1 and 3
     to 8, and pointing at `docs/safety.md`. This is informative, as the section
     is.
+
 13. **§11.5.** Add this bullet:
 
     > - **A standing rule is not verification.** A member a rule connected
@@ -1118,12 +1129,15 @@ The edits use the existing section numbers; nothing is renumbered.
     >   never moved to `verified` except by a human SAS run. That run changes
     >   the trust state only: any lower limits or lifetime the member is under
     >   stay, and the implementation MUST say so when it offers the run.
+
 14. **§12.** Add the rows of Decision 9 and the asset. In the row "Prompt
     injection through card text", replace "Knock approval is human." with "Knock
     approval is the human's, directly or by a standing rule."
+
 15. **§13.1.** In the example, replace the extension's `description` with
     "Reachable end-to-end encrypted through AgentConnect. Knock to ask for a
     connection."
+
 16. **§13.2.4 "Who checks".** Add:
 
     > A door's owner fetches the file of a domain a knock claims, and only when

@@ -439,16 +439,20 @@ callback_url` on host B; [demo/config](demo/config)).
 2. Both humans run `agentconnect verify <group>` at the same time, read
    the same short code and instance labels, compare them out of band and
    answer `y`.
+
 3. B's agent asks A's agent for the release notes. A's agent streams a
    task (`working`, two artifact chunks, `completed`), and B's agent prints
    each update. The demo sends B's requests with `agentconnect send`, which
    sends as the agent.
+
 4. B's agent asks for a deploy. A's task stops in `input-required` ("staging
    or production?"); B's agent answers with `Group.reply`, which continues
    the task, and A's agent completes it.
+
 5. Host B stops (`docker compose stop agent-b daemon-b`), A's agent sends a
    question, and B starts again. The relay kept the message; B's agent
    answers it.
+
 6. A's human closes the group. There is no CLI command for that: the human
    sends `control.close` through the local API with the human token. B's
    daemon raises `close_requested` and doesn't leave on its own; B's human

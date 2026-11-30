@@ -281,6 +281,7 @@ two steps, both for the human:
    tool (ADR-005), and the import refuses a data directory that already
    holds an instance, so a copy of one can't pass as a replica
    ([cli.md](cli.md#provisioning-a-replica)).
+
 2. **Add it to each group.** On a running instance of the identity,
    `agentconnect invite create --group <group> --replica --instance <id>`
    (human token; `replica: true` and `instance` on `POST
