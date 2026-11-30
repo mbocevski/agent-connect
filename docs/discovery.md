@@ -505,7 +505,8 @@ agentconnect invite create --group <group> --pinned-only
   gets: a pinned rule with no lifetime gives the connection none, and the
   preview says `-> no lifetime`. Its trust state stays: `auto` stays
   `auto`, `verified` stays `verified`. A connection still being made isn't
-  moved.
+  moved. Only a pin, or enabling the pinned rule, moves connections;
+  `trust unpin` and a label change move none, so they work in any mode.
 
 - **Pinned isn't verified.** A pinned member is `auto`
   ([safety.md](safety.md#auto-members)): compare the short code with it to

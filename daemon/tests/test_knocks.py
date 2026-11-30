@@ -3100,11 +3100,12 @@ async def test_a_change_to_a_disabled_pinned_rule_moves_nothing(
     assert owner.engine.store.auto_connections(gid)[bob.identity] == before
 
 
-async def test_a_change_that_moves_a_connection_is_a_widening(
+async def test_an_enable_moves_a_connection_and_a_narrowing_change_moves_none(
     world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Moving a connection replaces its lifetime: even a narrowing change
-    (unpinning carol) that moves one needs the mode, and says it widens."""
+    """Moving a connection replaces its lifetime, so only a change that
+    widens (a pin, an enable) moves one, in the mode. A narrowing change
+    (unpinning carol) moves nothing and works outside the mode."""
     owner, bob, _carol, gid = await _door_connection(world, monkeypatch)
     before = owner.engine.store.auto_connections(gid)[bob.identity]
     enable = {"action": "enable", "name": "pinned"}
@@ -3114,7 +3115,8 @@ async def test_a_change_that_moves_a_connection_is_a_widening(
     with pytest.raises(ApiError) as e:
         owner.engine.rules.preview(enable)
     assert e.value.code == "needs_isolation"
-    # Enabled meanwhile (in the mode): a narrowing change that moves bob is a widening too.
+    # Enabled meanwhile (in the mode); bob back under his rule, as if he
+    # had settled since: a narrowing change leaves him there.
     rules_on(owner)
     await owner.engine.rules.commit({**enable, "hash": owner.engine.rules.preview(enable)["hash"]})
     owner.engine.store.move_auto_connection(
@@ -3130,9 +3132,8 @@ async def test_a_change_that_moves_a_connection_is_a_widening(
         "name": "pinned",
         "fields": {"entries": [{"identity": bob.identity}]},
     }
-    assert owner.engine.rules.preview(narrow)["widens"] is True
     owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
-    with pytest.raises(ApiError) as e:
-        owner.engine.rules.preview(narrow)
-    assert e.value.code == "needs_isolation"
+    shown = owner.engine.rules.preview(narrow)
+    assert (shown["moves"], shown["widens"]) == ([], False)
+    await owner.engine.rules.commit({**narrow, "hash": shown["hash"]})
     assert owner.engine.store.auto_connections(gid)[bob.identity] == before

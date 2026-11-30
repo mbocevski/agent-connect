@@ -1732,3 +1732,25 @@ async def test_a_settled_join_moves_but_an_ending_or_pinned_connection_doesnt(
     assert owner.engine.rules.detail("pinned", dave.client.identity) is None
     assert owner.engine.rules.detail("pinned", eve.client.identity) is None
     assert owner.engine.rules.detail("partners", bob.client.identity) is None
+
+
+async def test_an_unpin_outside_the_mode_moves_nothing(owner: Owner, rng: random.Random) -> None:
+    """Moves belong to a change that widens (a pin, an enable). An unpin
+    narrows: it works in any mode and moves nothing, even when a connection
+    the pinned rule covers was still being made at pin time and has settled
+    since."""
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)  # the stand-in, `partners`, connects bob
+    url = await owner.invite()
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    entries = [{"identity": bob.client.identity}, {"identity": carol.client.identity}]
+    await real_pin(owner, *entries)  # bob's connection isn't settled: no move
+    owner.engine.store.set_approval_status(approving["request_id"], "approved")
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    unpin = {"action": "change", "name": "pinned", "fields": {"entries": entries[:1]}}
+    preview = owner.engine.rules.preview(unpin)
+    assert (preview["moves"], preview["widens"]) == ([], False)
+    await owner.engine.rules.commit({**unpin, "hash": preview["hash"]})
+    (connection,) = owner.engine.store.auto_connections(group_of(owner, url)).values()
+    assert connection["rule"] == "partners"

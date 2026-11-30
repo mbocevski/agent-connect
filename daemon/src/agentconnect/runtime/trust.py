@@ -849,12 +849,13 @@ class RuleService:
             plan = self._plan_enable(name, body)
         else:
             raise _bad("action must be create, change or enable")
-        if plan.after["kind"] == PINNED.name and plan.after["enabled"]:
-            moves = self._moves(plan.after)
-            # A move replaces a connection's lifetime with the pinned rule's,
-            # which may be none: a change that moves one widens, whatever it
-            # does to the pins (ADR-007 Decision 4).
-            plan = dataclasses.replace(plan, moves=moves, widening=plan.widening or bool(moves))
+        if plan.after["kind"] == PINNED.name and plan.after["enabled"] and plan.widening:
+            # Moves belong to a change that widens (a pin, an enable), which
+            # needs the separate-OS-user mode anyway: a move replaces a
+            # connection's lifetime with the pinned rule's, which may be
+            # none (ADR-007 Decision 4). A narrowing change (an unpin, a
+            # label) moves nothing and works in any mode.
+            plan = dataclasses.replace(plan, moves=self._moves(plan.after))
         if plan.widening:
             self.require_active()
             self._check_daily_total(plan.after)

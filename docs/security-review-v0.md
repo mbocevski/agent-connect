@@ -1188,9 +1188,13 @@ test kinds, which exercise what every anchor uses; the other anchors' rows in
   lifetime, in the rule change's transaction; the preview names it, with
   when it ends now and the lifetime it gets (none, when the pinned rule has
   none), and its hash covers both; the trust state stays (`RuleService._moves`,
-  `Store.move_auto_connection`). Tests:
+  `Store.move_auto_connection`). Only a change that widens (a pin, an
+  enable) moves, and it needs the mode anyway; a narrowing change (an
+  unpin, a label) moves nothing and works in any mode. Tests:
   `test_knocks.py::test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust`,
-  `::test_a_connection_still_being_made_isnt_moved`.
+  `::test_a_connection_still_being_made_isnt_moved`,
+  `::test_an_enable_moves_a_connection_and_a_narrowing_change_moves_none`;
+  `test_join_ledger.py::test_an_unpin_outside_the_mode_moves_nothing`.
 - **The label is the human's.** It is the `detail` of `auto_approved` and of
   the human's connection lists (`RuleService.detail`), never the agent's.
   Test: `test_knocks.py::test_the_human_sees_the_pins_label_and_the_agent_doesnt`.
