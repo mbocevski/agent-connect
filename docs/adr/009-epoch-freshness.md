@@ -14,9 +14,12 @@ member sends. Nothing tells the stale member: it sees fewer messages, never a
 wrong one (SPEC [§14.4](../../SPEC.md#144-forked-view-detected-by-sas) covers
 forks between members who compare codes; this member compares nothing).
 
-pi-connect found the case (its ADR-003): a host whose group has removed a
-stolen device can be kept on the old epoch, and the device keeps reading the
-host's sessions. It needs both a compromised relay and the stolen device.
+The case comes from pi-connect, an application that reaches a person's coding
+agents on several machines: each machine's sessions go to a group of that
+machine and the person's devices. When a stolen device is removed, a relay
+that withholds the removal commit from the machine keeps it in the old epoch,
+and the stolen device keeps reading the machine's sessions. It needs both a
+compromised relay and the stolen device.
 
 ## Why no in-band check can be complete
 
@@ -40,7 +43,15 @@ traffic from identities other than its own.
    application messages there until it hears from `k` again. It keeps
    receiving and committing. `T` and `k` are group policy
    (`freshness: {"interval": T, "identities": k}`), default off.
-3. **Reporting.** `stale` is a group state next to `out_of_sync`, with an
+   **Time is the receiver's own:** a message counts from when this instance
+   received and decrypted it, by its local monotonic clock. The timestamp
+   inside a beacon is informational and never used for the rule, so a
+   colluding member can't backdate or forward-date its way into the count,
+   and the relay holding messages back makes them count late, not early.
+3. **Beacons are not content.** `control.beacon` never triggers an agent
+   (§9.3), never reaches an adapter's inbox or the audit log as a message,
+   and doesn't count as an agent turn for the loop guard (§10.3).
+4. **Reporting.** `stale` is a group state next to `out_of_sync`, with an
    event (`group_stale`, `group_fresh`) for the human and the agent.
 
 With `k = 2`, a removed member alone can't keep a stale member sending: it
@@ -50,12 +61,12 @@ two colluding identities that were both in the old epoch.
 ## Costs and limits
 
 - One small message per instance per `T` per group: with `T` = 5 minutes and
-  pi-connect's handful of groups, negligible; it counts against the sender's
-  rates (§10.2).
-- A group of two can't use `k = 2`. pi-connect's host groups have the host
-  and its devices: `k = 2` works with two or more devices, and does nothing
-  for a single device, which is then also the only one that could have been
-  removed.
+  a handful of groups, negligible; it counts against the sender's rates
+  (§10.2).
+- A group of two can't use `k = 2`. In the case above, a machine's group has
+  the machine and the person's devices: `k = 2` works with two or more
+  devices, and does nothing for a single device, which is then also the only
+  one that could have been removed.
 - An honest member that goes offline makes the others stale sooner, when the
   group is small; `k` and `T` trade safety for availability, so the policy
   sets them per group.
@@ -76,5 +87,5 @@ two colluding identities that were both in the old epoch.
 - SPEC §7.3 gains `control.beacon`, §9.1 the `freshness` policy, and the
   group states a `stale` state. The reference runtime sends beacons from its
   worker loop and checks freshness before each application send.
-- pi-connect would set `freshness` on its host groups and close the gap its
-  ADR-003 records.
+- pi-connect would set `freshness` on its machines' groups and close the
+  gap described above.
