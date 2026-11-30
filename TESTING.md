@@ -372,7 +372,11 @@ scenarios are in `harness/tests/`.
   that fails the test as a stuck event worker, unless the scenario sets
   `node.events_may_fail` (an adapter that is down, a failpoint). A handler's own
   state (a list an SDK handler appends to) has no pulse: poll it with a loop
-  of `asyncio.sleep(0)` under `asyncio.wait_for`. `FakeClock.sleepers` counts
+  of `asyncio.sleep(0.001)` under `asyncio.wait_for`. Not `sleep(0)`: that
+  loop never lets the event loop block, and under coverage it keeps the
+  thread busy enough that work on another thread of the same process (a
+  CLI command run with `to_thread`, a reader thread) gets the GIL back only
+  once per switch interval, so a wait of milliseconds takes seconds. `FakeClock.sleepers` counts
   pauses before a retry, not deadlines (`sleep(..., deadline=True)`, such as
   the handler timeout), so "the runtime is backing off" stays readable.
 - **Fixtures:**

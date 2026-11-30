@@ -16,14 +16,17 @@ in different threads, or one inside another, don't wait for each other.
 
 from __future__ import annotations
 
+import functools
 import io
 import os
 import sys
 import threading
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, TextIO, cast
+
+import typer.main
 
 from agentconnect.cli import app
 
@@ -126,6 +129,17 @@ def _text(raw: io.BytesIO) -> io.TextIOWrapper:
     return io.TextIOWrapper(raw, encoding="utf-8", write_through=True)
 
 
+@functools.cache
+def _command() -> Callable[..., Any]:
+    """The CLI's Click command, built once. ``app(...)`` rebuilds the whole
+    command tree from the functions' signatures on every call: tens of
+    milliseconds of Python, more under coverage, holding the GIL while the
+    daemon the command talks to runs in this same process. Click makes a new
+    context for each invocation, so one command serves every call, also
+    from several threads at once."""
+    return typer.main.get_command(app)
+
+
 def run_cli(
     args: list[str], input: str | None = None, env: Mapping[str, str | None] | None = None
 ) -> CliResult:
@@ -137,7 +151,7 @@ def run_cli(
     buffers = (_text(io.BytesIO((input or "").encode())), _text(out), _text(err))
     with _environ(env or {}), _streams(buffers):
         try:
-            app(args=args, prog_name="agentconnect")
+            _command()(args=args, prog_name="agentconnect")
             code = 0
         except SystemExit as e:
             code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
