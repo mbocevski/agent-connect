@@ -198,6 +198,25 @@ RULE: dict[str, Any] = {
     "fields": "object",
 }
 
+#: A connection a standing rule made (``trust connections``; ADR-007 Decision 8).
+AUTOMATIC = {
+    "request_id": "str",
+    "source": "str",
+    "rule": "str",
+    "anchor": "str",
+    "detail": Opt("str"),
+    "group_id": "str",
+    "identity": "str",
+    "fingerprint": "str",
+    "display_name": "str",
+    "note": Opt("str"),
+    "display_name_verified": "bool",
+    "listing?": {"directory": "str", "name": "str"},
+    "approved_at": "int",
+    "expires_at": Opt("int"),
+    "state": "str",
+}
+
 SCHEMAS: dict[str, Any] = {
     "group create": {"group_id": "str", "name": "str", "purpose": "str"},
     "group policy": {"group_id": "str", "status": "str", "changes": "object"},
@@ -393,6 +412,8 @@ SCHEMAS: dict[str, Any] = {
     "trust rule enable": RULE,
     "trust rule disable": RULE,
     "trust rule remove": {"name": "str", "status": "str"},
+    "trust rule change": RULE,
+    "trust connections": {"connections": [AUTOMATIC]},
     "knock (joined)": {
         "status": "str",
         "knock_id": "str",

@@ -1621,3 +1621,77 @@ def test_needs_isolation_reads_as_what_it_is(fake: Fake) -> None:
     result = fake.run("trust", "rule", "enable", "r1", "--yes")
     assert result.exit_code != 0
     assert "separate-OS-user mode" in result.output
+
+
+CONNECTION = {
+    "request_id": "r",
+    "source": "knock",
+    "rule": "r1",
+    "anchor": "pinned",
+    "detail": None,
+    "group_id": GID,
+    "identity": BOB,
+    "fingerprint": "fp-bob",
+    "display_name": "bob",
+    "note": None,
+    "display_name_verified": False,
+    "listing": {"directory": "directory.example.org", "name": "planner"},
+    "approved_at": 1000,
+    "expires_at": 4600,
+    "state": "auto",
+}
+
+
+def test_trust_connections_lists_what_rules_made(fake: Fake) -> None:
+    fake.routes["GET /v0/trust/connections"] = {"connections": [CONNECTION]}
+    out = fake.run("trust", "connections").stdout
+    assert "r1" in out
+    assert "pinned" in out
+    assert "fp-bob" in out
+    code, data = fake.json("trust", "connections")
+    assert (code, conforms(data, SCHEMAS["trust connections"])) == (0, True)
+    fake.routes["GET /v0/trust/connections"] = {"connections": []}
+    assert "No connections" in fake.run("trust", "connections").stdout
+    assert all(human for human, key, _ in fake.calls if "/trust/" in key)
+
+
+def test_trust_rule_change_previews_what_it_sends(fake: Fake) -> None:
+    preview = {
+        "action": "change",
+        "name": "r1",
+        "before": RULE,
+        "after": RULE,
+        "widens": False,
+        "hash": "h2",
+    }
+    fake.routes |= {
+        "GET /v0/trust/rules/r1": RULE,
+        "POST /v0/trust/rules/preview": preview,
+        "POST /v0/trust/rules": RULE,
+    }
+    code, data = fake.json(
+        "trust",
+        "rule",
+        "change",
+        "r1",
+        "--new-per-day",
+        "1",
+        "--lifetime",
+        "600",
+        "--purpose",
+        "Deploys",
+        "--yes",
+    )
+    assert (code, conforms(data, SCHEMAS["trust rule change"])) == (0, True)
+    sent = fake.posts("/v0/trust/rules/preview")[-1][1]
+    assert sent == {
+        "action": "change",
+        "name": "r1",
+        "caps": {"new_per_hour": 1, "new_per_day": 1, "open_at_once": 3, "lifetime_secs": 600},
+        "purpose": "Deploys",
+    }
+    assert fake.posts("/v0/trust/rules")[-1][1]["hash"] == "h2"
+    fake.json("trust", "rule", "change", "r1", "--lifetime", "none", "--yes")
+    assert fake.posts("/v0/trust/rules/preview")[-1][1]["caps"]["lifetime_secs"] is None
+    code, data = fake.json("trust", "rule", "change", "r1", "--yes")
+    assert (code, data["error"]["code"]) == (2, "nothing_to_change")

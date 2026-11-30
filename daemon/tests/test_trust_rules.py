@@ -173,6 +173,7 @@ def test_every_trust_route_needs_the_human_token() -> None:
         f"POST {RULES}",
         f"POST {RULES}/{{name}}/disable",
         f"DELETE {RULES}/{{name}}",
+        "GET /v0/trust/connections",
     }
     assert all(s.human for s in TRUST_ROUTES), [s.path for s in TRUST_ROUTES if not s.human]
 

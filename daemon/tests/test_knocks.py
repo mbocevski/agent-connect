@@ -2577,3 +2577,41 @@ async def test_approvals_list_the_automatic_ones_for_the_human_only(
         "expires_at": owner.engine.now() + 600,
         "state": "auto",
     }
+
+
+async def test_the_human_lists_live_connections_and_the_agent_cant(
+    world: World, kinds: None
+) -> None:
+    from agentconnect.runtime.api import ApiServer  # noqa: PLC0415
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+    from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 600)
+    server = ApiServer(owner.engine)
+    data = owner.engine.config.data_dir
+    tokens = {
+        s: (data / f).read_text(encoding="ascii").strip()
+        for s, f in (("agent", API_TOKEN_FILE), ("human", HUMAN_TOKEN_FILE))
+    }
+
+    async def get(scope: str) -> Any:
+        _status, out = await server.handle(
+            "GET", "/v0/trust/connections", {"authorization": f"Bearer {tokens[scope]}"}, b""
+        )
+        return out
+
+    (live,) = (await get("human"))["connections"]
+    assert (live["group_id"], live["identity"], live["rule"], live["state"]) == (
+        gid,
+        bob,
+        "partners",
+        "auto",
+    )
+    with pytest.raises(Refused) as e:
+        await get("agent")
+    assert e.value.code == "human_only"
+    world.clock.advance(600)
+    await owner.knocks.step()
+    assert (await get("human"))["connections"] == []

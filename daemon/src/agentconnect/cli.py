@@ -31,7 +31,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 
@@ -2187,6 +2187,87 @@ def _commit_rule(
     if not _confirm(f"{body['action'].capitalize()} {body['name']}?", yes=yes, as_json=as_json):
         raise CliError("declined", "nothing changed", EXIT_REFUSED)
     return api.request("POST", "/v0/trust/rules", {**body, "hash": preview["hash"]})
+
+
+def _lifetime(raw: str | None) -> int | Literal["keep"] | None:
+    if raw is None:
+        return "keep"
+    if raw == "none":
+        return None
+    try:
+        secs = int(raw)
+    except ValueError:
+        raise CliError("bad_request", "--lifetime is seconds, or none", EXIT_USAGE) from None
+    return secs
+
+
+@trust_rule_app.command(
+    "change",
+    help="Change a rule's caps, lifetime, purpose or fields, after a preview. A change that "
+    f"lets in more needs the separate-OS-user mode. {HUMAN_ONLY_HELP}",
+)
+def trust_rule_change(  # noqa: PLR0913, PLR0917 - one option per setting
+    name: str,
+    new_per_hour: Annotated[int | None, typer.Option(help="New connections an hour.")] = None,
+    new_per_day: Annotated[int | None, typer.Option(help="New connections a day.")] = None,
+    open_at_once: Annotated[int | None, typer.Option(help="Connections open at once.")] = None,
+    lifetime: Annotated[
+        str | None, typer.Option(help="A connection's lifetime in seconds, or none.")
+    ] = None,
+    purpose: Annotated[str | None, typer.Option(help="One line: what the rule is for.")] = None,
+    fields: Annotated[str | None, typer.Option(help="The kind's fields, as JSON.")] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        body: dict[str, Any] = {"action": "change", "name": name}
+        caps = {"new_per_hour": new_per_hour, "new_per_day": new_per_day}
+        caps["open_at_once"] = open_at_once
+        changed: dict[str, int | None] = {k: v for k, v in caps.items() if v is not None}
+        life = _lifetime(lifetime)
+        if life != "keep":
+            changed["lifetime_secs"] = life
+        if changed:
+            rule = connect(config, human=True).request("GET", f"/v0/trust/rules/{name}")
+            body["caps"] = {**rule["caps"], **changed}
+        if purpose is not None:
+            body["purpose"] = purpose
+        if fields is not None:
+            try:
+                body["fields"] = json.loads(fields)
+            except json.JSONDecodeError:
+                raise CliError("bad_request", "--fields must be JSON", EXIT_USAGE) from None
+        if len(body) == 2:  # noqa: PLR2004 - only the action and the name
+            raise CliError("nothing_to_change", "name at least one setting to change", EXIT_USAGE)
+        rule = _commit_rule(config, body, yes=yes, as_json=as_json)
+        if as_json:
+            emit_json(rule)
+        else:
+            typer.echo(f"Changed {name}.")
+
+
+@trust_app.command(
+    "connections",
+    help="List the live connections standing rules made: rule, anchor, trust state, and "
+    f"when each ends. {HUMAN_ONLY_HELP}",
+)
+def trust_connections(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+    with guard(as_json):
+        out = connect(config, human=True).request("GET", "/v0/trust/connections")
+        if as_json:
+            emit_json(out)
+            return
+        if not out["connections"]:
+            typer.echo("No connections made by a rule.")
+        for c in out["connections"]:
+            ends = "no lifetime" if c["expires_at"] is None else f"ends {_when(c['expires_at'])}"
+            name = clean(c["display_name"] or "?")
+            typer.echo(
+                f"{name}  {c['fingerprint']}  {c['state']}  "
+                f"rule {clean(c['rule'])} ({c['anchor']})  since {_when(c['approved_at'])}, {ends}"
+            )
+            typer.echo(f"  group {c['group_id']}")
 
 
 @trust_rule_app.command("enable", help=f"Enable a rule again. {HUMAN_ONLY_HELP}")

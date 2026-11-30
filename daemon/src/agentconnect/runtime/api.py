@@ -971,8 +971,20 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "DELETE",
         "/v0/trust/rules/{name}",
         "_rule_remove",
-        "Remove a rule. Works outside the separate-OS-user mode.",
+        "Remove a rule. Works outside the separate-OS-user mode. Its connections stay, "
+        "`auto` with no rule, until their stored lifetime ends.",
         response={"name": "str", "status": "str"},
+        human=True,
+    ),
+    RouteSpec(
+        "GET",
+        "/v0/trust/connections",
+        "_trust_connections",
+        "Every live connection a standing rule made (ADR-007 Decision 8): its rule and "
+        "anchor, its trust state (`auto`, `verified`, `ending`), when it was approved and "
+        "when its lifetime ends. Human only, reads included: an agent that could list them "
+        "would learn the rule set's shape.",
+        response={"connections": [_AUTOMATIC]},
         human=True,
     ),
     RouteSpec(
@@ -1763,6 +1775,10 @@ class ApiServer:
                 p["gid"], run if isinstance(run, str) else None
             )
         }
+
+    async def _trust_connections(self, _p: dict[str, str], _b: dict[str, Any]) -> Any:
+        live = [c for c in self.daemon.automatic() if c["state"] != "ended"]
+        return {"connections": live}
 
     async def _rules(self, _p: dict[str, str], _b: dict[str, Any]) -> Any:
         return self.daemon.rules.list()
