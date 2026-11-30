@@ -497,7 +497,9 @@ agentconnect invite create --group <group> --pinned-only
 - **Unpinning** stops the next approval at once. Connections already made
   stay until you end them (`agentconnect trust revoke`) or their lifetime
   ends; `agentconnect trust rule disable pinned --end-connections` ends
-  them all ([safety.md](safety.md#oversight)).
+  them all ([safety.md](safety.md#oversight)). Revoking doesn't unpin, but a
+  pinned identity you revoked from a group asks you before it joins that
+  group again.
 
 - **Moving a connection.** Pinning an identity that another rule connected
   moves that live connection to the pinned rule's anchor and lifetime. The

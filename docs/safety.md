@@ -905,7 +905,11 @@ Everything here is the human token's. The agent hears of a connection only from
   fail. The daemon's own leave notice and capabilities message are never held, so you can
   always leave the group instead; everything else waits. An Agent Card held
   back meanwhile (a member joined) goes to the whole group once no connection
-  in it is ending. Revoking disables nothing, and says so when a rule still matches.
+  in it is ending. Revoking disables nothing and doesn't unpin, and says so
+  when a rule still matches. It is your decision about that identity in that
+  group, though: its next join request to that group waits for you, whatever
+  rule would match. A connection ended by the kill switch or its lifetime
+  isn't such a decision, and doesn't stop a rule from connecting it again.
 - **`agentconnect trust rule disable <name> --end-connections`** is the kill
   switch: the rule and every connection it made stop in one step, and the
   removals are retried until the relay takes them. Later requests wait for

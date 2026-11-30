@@ -1195,6 +1195,12 @@ test kinds, which exercise what every anchor uses; the other anchors' rows in
   `::test_a_connection_still_being_made_isnt_moved`,
   `::test_an_enable_moves_a_connection_and_a_narrowing_change_moves_none`;
   `test_join_ledger.py::test_an_unpin_outside_the_mode_moves_nothing`.
+- **A revocation is the human's decision about that group.** A join from
+  an identity whose connection to the group the human revoked goes to the
+  human, whatever rule would match (`Engine._rule_decision`); a connection
+  the kill switch or a lifetime ended doesn't count. Tests:
+  `harness/tests/test_rejoin.py::test_a_pinned_peer_the_human_revoked_from_a_group_asks_to_come_back`
+  (with and without `--rejoin`).
 - **The label is the human's.** It is the `detail` of `auto_approved` and of
   the human's connection lists (`RuleService.detail`), never the agent's.
   Test: `test_knocks.py::test_the_human_sees_the_pins_label_and_the_agent_doesnt`.

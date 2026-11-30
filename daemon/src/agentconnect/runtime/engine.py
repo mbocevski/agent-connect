@@ -3396,6 +3396,13 @@ class Engine:
             # A connection this member couldn't end (a lifetime, a
             # revocation, the kill switch) is the human's to make.
             return None
+        earlier = self.store.auto_connections(group_id).get(verified.identity)
+        if earlier is not None and earlier["ending"] == "revoked":
+            # The human revoked this identity's connection to this group:
+            # whether it comes back is theirs to decide, not a rule's. A
+            # connection the kill switch or a lifetime ended doesn't count:
+            # that ended with the rule, not by a decision about this peer.
+            return None
         return decide(
             self.store,
             Request(

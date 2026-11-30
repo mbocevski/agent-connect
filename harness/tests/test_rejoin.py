@@ -15,10 +15,12 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.backoff import Backoff
+from agentconnect.isolation import PeerGate
 from agentconnect.relay import b64, unb64
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Postponed
 from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.trust import PINNED
 from agentconnect.tokens import API_TOKEN_FILE
 from agentconnect_harness.cluster import WAIT, Cluster, Node, verify
 
@@ -403,3 +405,66 @@ def _row_fields(n: Node, gid: str) -> tuple[Any, ...]:
     g = n.daemon.store.group(gid)
     assert g is not None
     return (g.name, g.purpose, g.status, g.out_of_sync, g.epoch, g.policy)
+
+
+# -- a pinned peer the human revoked from a group (ADR-007 Decision 4) -------------
+
+
+async def _pinned_then_revoked(cluster: Cluster) -> tuple[Node, Node, str]:
+    """Bob, pinned, joins alice's group through a --pinned-only invite, and
+    alice's human revokes that connection."""
+    a = await cluster.node("alice", auto_approve=False)
+    a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("Ops", "Deploys")
+    await a.idle()
+    a.daemon.store.put_trust_rule(
+        {
+            "name": "pinned",
+            "kind": PINNED.name,
+            "enabled": True,
+            "created_at": 0,
+            "changed_at": 0,
+            "caps": {
+                "new_per_hour": 10,
+                "new_per_day": 20,
+                "open_at_once": 50,
+                "lifetime_secs": None,
+            },
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"entries": [{"identity": b.me, "label": None}]},
+        }
+    )
+    url = (await a.daemon.create_invite(gid, pinned_only=True))["url"]
+    await b.daemon.accept_invite(url)
+    await b.wait(lambda: _status(b, gid) == "active")
+    await cluster.settle(gid, a.epoch(gid))
+    await a.daemon.rules.revoke(gid, b.me)
+    await b.wait(lambda: _status(b, gid) == "removed")
+    await a.wait(lambda: b.me not in _members(a, gid))
+    return a, b, gid
+
+
+def _asked(a: Node, identity: str) -> Callable[[], bool]:
+    return lambda: [x["identity"] for x in a.daemon.join_approvals()] == [identity]
+
+
+@pytest.mark.parametrize("rejoin", [False, True])
+async def test_a_pinned_peer_the_human_revoked_from_a_group_asks_to_come_back(
+    cluster: Cluster, rejoin: bool
+) -> None:
+    """Revoking is the human's decision about this identity in this group:
+    the pinned rule doesn't re-admit it there, with or without --rejoin. Its
+    next join waits for alice's human, and no Add is made unasked (without
+    --rejoin, bob's daemon would refuse its Welcome and leave a dead leaf)."""
+    a, b, gid = await _pinned_then_revoked(cluster)
+    epoch = a.epoch(gid)
+    url = (await a.daemon.create_invite(gid, pinned_only=True))["url"]
+    await b.daemon.accept_invite(url, **({"rejoin": gid} if rejoin else {}))
+    await a.wait(_asked(a, b.me))
+    row = a.daemon.store.auto_connections(gid)[b.me]
+    assert (row["ending"], row["ended_at"] is not None) == ("revoked", True)
+    assert a.daemon.store.approvals("approving") == []
+    assert a.epoch(gid) == epoch
+    assert b.me not in _members(a, gid)
