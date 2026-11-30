@@ -144,7 +144,7 @@ repos:
       - id: no-tool-refs
         name: no AI-tool attribution / tooling references
         language: system
-        entry: uv run --frozen python scripts/hygiene.py files
+        entry: uv run --no-project python scripts/hygiene.py files
         types: [text]
         # Upstream data (it contains a robot emoji entry), kept byte-for-byte,
         # and the SAS vectors that render codes with that table's emoji.
@@ -152,7 +152,7 @@ repos:
       - id: no-tool-refs-msg
         name: commit message has no AI-tool attribution
         language: system
-        entry: uv run --frozen python scripts/hygiene.py msg
+        entry: uv run --no-project python scripts/hygiene.py msg
         stages: [commit-msg]
 
       # pre-push gates (see CONTRIBUTING.md)
