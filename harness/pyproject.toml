@@ -9,7 +9,7 @@ dependencies = [
     "agentconnect-cli",
     "agentconnect-sdk",
     "pytest>=9.2.0",
-    "pytest-asyncio>=1.4.0",
+    "pytest-asyncio>=1.5.0",
     "websockets>=17.3",
 ]
 

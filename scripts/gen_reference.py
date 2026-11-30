@@ -28,7 +28,7 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 import typer
 import typer.core
@@ -155,11 +155,13 @@ def walk_cli(app: typer.Typer = cli.app) -> Iterator[CliCommand]:
 def _option_type(option: typer.core.TyperOption) -> str:
     if option.is_flag:
         return "flag"
-    kind = option.type
-    name = {"str": "text", "int": "integer", "float": "number"}.get(str(kind.name), str(kind.name))
-    low, high = getattr(kind, "min", None), getattr(kind, "max", None)
-    if low is not None or high is not None:
-        name = f"integer {low if low is not None else ''}..{high if high is not None else ''}"
+    kind = option.type_descriptor
+    annotation = get_args(kind.annotation)[0] if kind.is_list else kind.annotation
+    names = {str: "text", int: "integer", float: "number", Path: "path"}
+    name = "choice" if kind.is_choice else names.get(annotation) or str(annotation.__name__)
+    if kind.is_ranged:
+        low, high = kind.parameter_info.min, kind.parameter_info.max
+        name = f"{name} {'' if low is None else low}..{'' if high is None else high}"
     return f"{name}, repeatable" if option.multiple else name
 
 
