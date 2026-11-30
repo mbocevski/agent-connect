@@ -3227,6 +3227,9 @@ async def test_a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it(
     assert (shown["rule"], shown["detail"]) == ("partners", f"owner domain {DOMAIN}")
     (told,) = owner.events("auto_approved")
     assert told["detail"] == f"owner domain {DOMAIN}"
+    # The file still vouches: revoking says the rule would connect bob again.
+    out = await owner.engine.rules.revoke(gid, bob.identity)
+    assert out["rules_still_matching"] == ["door", "partners"]
 
 
 @pytest.mark.parametrize(
@@ -3601,3 +3604,21 @@ async def test_a_knock_on_another_listing_doesnt_mask_a_revocation(
     assert live(owner, gid, bob.identity)["ending"] == "owner_domain_revoked"
     assert len(owner.events("owner_domain_revoked")) == 1
     assert len(owner.owners.asked) == 2
+
+
+async def test_a_revocation_counts_after_the_knock_row_is_purged(world: World) -> None:
+    """The connection keeps its domain and listing itself: a decided knock
+    row goes after a week, and the re-checks and the human's detail don't."""
+    owner = domain_owner(world)
+    bob, gid = await domain_connected(world, owner)
+    request_id = str(live(owner, gid, bob.identity)["request_id"])
+    for _ in range(8 * 4):  # eight days of passes, 6 hours apart
+        world.clock.advance(6 * 3600)
+        await owner.knocks.step()
+    assert owner.engine.store.knock_request(request_id) is None
+    assert owner.engine.rules.automatic()[0]["detail"] == f"owner domain {DOMAIN}"
+    vouches(owner, bob.identity, revoked=(bob.identity,))
+    world.clock.advance(6 * 3600)
+    await owner.knocks.step()
+    assert live(owner, gid, bob.identity)["ending"] == "owner_domain_revoked"
+    assert len(owner.events("owner_domain_revoked")) == 1

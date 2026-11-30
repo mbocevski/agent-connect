@@ -150,14 +150,11 @@ class OwnerDomainChecks:
     def _connected_domains(self) -> set[str]:
         """Domains an owner-domain rule's live connections rest on."""
         kinds = {r["name"]: r["kind"] for r in self._store.trust_rules()}
-        out: set[str] = set()
-        for c in self._store.open_auto_connections():
-            if c["via"] != "knock" or kinds.get(str(c["rule"])) != OWNER_DOMAIN.name:
-                continue
-            row = self._store.knock_request(str(c["request_id"]))
-            if row is not None and row["owner_domain"] is not None:
-                out.add(str(row["owner_domain"]))
-        return out
+        return {
+            str(c["owner_domain"])
+            for c in self._store.open_auto_connections()
+            if c["owner_domain"] is not None and kinds.get(str(c["rule"])) == OWNER_DOMAIN.name
+        }
 
     def _due_at(self, domain: str, every: int) -> int:
         fetch = self._store.owner_domain_fetch(domain)

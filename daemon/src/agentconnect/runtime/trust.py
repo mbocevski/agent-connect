@@ -522,12 +522,11 @@ class RuleService:
 
     def _detail(self, connection: Mapping[str, Any]) -> str | None:
         """What the human reads next to the anchor (never the agent's to see:
-        Decision 2): the owner domain whose file vouched, or the label of
-        the pin that covers the peer."""
-        if connection["anchor"] == OWNER_DOMAIN.anchor and connection["via"] == "knock":
-            knock = self._engine.store.knock_request(str(connection["request_id"]))
-            domain = None if knock is None else knock["owner_domain"]
-            return None if domain is None else f"owner domain {domain}"
+        Decision 2): the owner domain whose file vouched, kept on the
+        connection, or the label of the pin that covers the peer."""
+        domain = connection["owner_domain"]
+        if domain is not None:
+            return f"owner domain {domain}"
         return self.detail(str(connection["rule"]), str(connection["identity"]))
 
     def connection_ended(self, group_id: str, identity: str, reason: str) -> EventList:
@@ -687,13 +686,20 @@ class RuleService:
             invite_id=invite_id,
             pinned_only=pinned_only,
         )
-        knock = (
-            engine.store.knock_request(str(connection["request_id"]))
-            if connection["via"] == "knock"
-            else None
-        )
-        if knock is not None:
-            request = engine.knocks.request_of(knock)
+        domain = connection["owner_domain"]
+        if domain is not None:
+            # What the latest fetch says of it, as for a knock (SPEC 13.2.4).
+            request = dataclasses.replace(
+                request,
+                owner_domain=str(domain),
+                owner_check=engine.knocks.owner_domains.standing(
+                    str(domain),
+                    str(connection["identity"]),
+                    str(connection["directory"]),
+                    str(connection["name"]),
+                    engine.now(),
+                ),
+            )
         out: EntryList = []
         for rule in engine.store.trust_rules():
             spec = KINDS.get(str(rule["kind"]))
@@ -846,16 +852,13 @@ class RuleService:
         events: EventList = []
         for c in engine.store.open_auto_connections():
             rule = engine.store.trust_rule(str(c["rule"]))
-            if c["via"] != "knock" or rule is None or rule["kind"] != OWNER_DOMAIN.name:
-                continue
-            knock = engine.store.knock_request(str(c["request_id"]))
-            domain = None if knock is None else knock["owner_domain"]
-            if knock is None or domain not in fetched:
+            domain = c["owner_domain"]
+            if rule is None or rule["kind"] != OWNER_DOMAIN.name or domain not in fetched:
                 continue
             identity = str(c["identity"])
-            # This connection's own listing: the file vouches per listing, and
-            # another listing's verdict (a knock there, say) says nothing here.
-            key = (str(domain), identity, str(knock["directory"]), str(knock["name"]))
+            # This connection's own listing, kept with it: the file vouches per
+            # listing, and another listing's verdict says nothing here.
+            key = (str(domain), identity, str(c["directory"]), str(c["name"]))
             with engine.store.tx():
                 checks.check(*key, now)
                 history = checks.history(key)

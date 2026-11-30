@@ -255,6 +255,7 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     name TEXT,
     ending TEXT,
     instances TEXT,
+    owner_domain TEXT,
     PRIMARY KEY (group_id, identity)
 );
 CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
@@ -1170,6 +1171,9 @@ class Store:
             ("ending", "TEXT"),
             # The instances an ending connection holds back: JSON, or NULL.
             ("instances", "TEXT"),
+            # The owner domain whose file vouched, for its re-checks (ADR-007
+            # Decision 3): the knock's row is gone after a week.
+            ("owner_domain", "TEXT"),
         ):
             if column not in auto:
                 self._db.execute(f"ALTER TABLE auto_connections ADD COLUMN {column} {decl}")
@@ -2535,6 +2539,7 @@ class Store:
         "name",
         "ending",
         "instances",
+        "owner_domain",
     )
 
     def add_auto_connection(self, row: dict[str, Any]) -> None:

@@ -685,6 +685,9 @@ class KnockService:
                             "note": row["note"],
                             "directory": row["directory"],
                             "name": row["name"],
+                            "owner_domain": row["owner_domain"]
+                            if row["anchor"] == "owner_domain"
+                            else None,
                         }
                     )
                     events = engine.rules.approved(group_id, "knock", request_id)
