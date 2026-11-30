@@ -901,9 +901,10 @@ class GroupService:
         e.safety.forget_group(group_id)
         return before
 
-    async def tell_rejoined(self, group_id: str, before: dict[str, Any], inviter: str) -> None:
+    async def tell_rejoined(self, group_id: str, before: dict[str, Any], inviter_name: str) -> None:
         """After a rejoin, once the group is read again from the core: the
-        human hears what changed (``group_rejoined``: who invited, the owner
+        human hears what changed (``group_rejoined``: who invited, by the
+        identity that sent the Welcome and the name it claimed, the owner
         before and after, who joined or went meanwhile) and that every
         member is unverified again, so the short codes are compared anew. A
         member of the group could have given another group its id, its
@@ -916,7 +917,8 @@ class GroupService:
         await e.emit(
             group_id,
             "group_rejoined",
-            inviter_name=inviter,
+            inviter=e.client.welcome_sender(unb64(group_id)),
+            inviter_name=inviter_name,
             owner_before=before["owner"],
             owner_after=None if g is None else g.policy.get("owner"),
             members_added=sorted(set(now) - set(before["members"])),

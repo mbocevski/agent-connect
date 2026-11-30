@@ -149,6 +149,12 @@ fn an_out_of_sync_member_rejoins_the_group_it_names() {
         w.b.load_group(&w.gid).unwrap().unwrap().epoch(),
         w.ga.epoch()
     );
+    // Who invited it: the Welcome's sender leaf, whatever name it claimed.
+    assert_eq!(
+        w.b.welcome_sender(&w.gid).unwrap().as_deref(),
+        Some(w.a.instance().identity())
+    );
+    assert_eq!(w.a.welcome_sender(&w.gid).unwrap(), None); // its creator
 }
 
 #[test]

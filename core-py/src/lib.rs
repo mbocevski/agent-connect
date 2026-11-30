@@ -1448,6 +1448,12 @@ impl Client {
         Ok(PyBytes::new(py, &m))
     }
 
+    /// The identity of the member whose Welcome this client joined the group
+    /// by (the Welcome's sender leaf, not a name it claimed), or None.
+    fn welcome_sender(&self, group_id: &[u8]) -> PyResult<Option<String>> {
+        with_client!(self, |c, _groups| Ok(c.welcome_sender(group_id)?))
+    }
+
     fn has_pending_commit(&self, group_id: &[u8]) -> PyResult<bool> {
         with_client!(self, |c, groups| group(c, groups, group_id)
             .map(|g| g.has_pending_commit()))

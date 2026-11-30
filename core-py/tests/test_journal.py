@@ -107,3 +107,42 @@ def test_journalled_processing_replays_until_consumed(rng: random.Random, tmp_pa
         b._arm_failpoint_for_testing("no.such.point")
     with pytest.raises(ac.AgentConnectError, match="error or panic"):
         b._arm_failpoint_for_testing("process.after_mls", "explode")
+
+
+def _welcome(
+    inviter: ac.Client, gid: bytes, joiner: ac.Client
+) -> tuple[ac.InviteLink, ac.Invite, bytes]:
+    invite = inviter.create_invite("relay.example", 3600)
+    link = ac.parse_invite_url(invite.url)
+    verified = inviter.verify_join_request(
+        joiner.create_join_request(link, "b"), invite, joiner.mailbox_id
+    )
+    out = inviter.add_member(gid, verified, invite)
+    inviter.confirm_pending_commit(gid, out["msg_id"])
+    welcome = out["welcome"]
+    assert isinstance(welcome, bytes)
+    return link, invite, welcome
+
+
+@pytest.mark.parametrize("with_key", [False, True])
+def test_known_is_checked_with_or_without_a_key(rng: random.Random, with_key: bool) -> None:
+    """`known` lists G; B's state for G is gone (as after a removal). Mallory
+    gives another group G's id and invites B: refused, journalled or not
+    (SPEC 9.1, "Rejoining")."""
+    a, b, m = make_client(rng), make_client(rng), make_client(rng)
+    gid = a.create_group(NAME, PURPOSE)
+    link, invite, welcome = _welcome(a, gid, b)
+    assert b.join(link, invite_meta(invite), welcome, key="first", known=[]) == gid
+    b.delete_group(gid)  # removed: the daemon deletes the core's state
+    m._create_group_with_id_for_testing(NAME, PURPOSE, gid)
+    link, invite, welcome = _welcome(m, gid, b)
+    if with_key:
+        joining = lambda: b.join(  # noqa: E731
+            link, invite_meta(invite), welcome, known=[gid], key="second", context=b""
+        )
+    else:
+        joining = lambda: b.join(link, invite_meta(invite), welcome, known=[gid])  # noqa: E731
+    with pytest.raises(ac.AgentConnectError, match="already in use"):
+        joining()
+    with pytest.raises(ac.AgentConnectError):
+        b.epoch(gid)  # nothing joined

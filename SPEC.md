@@ -1619,7 +1619,8 @@ Notes on the table:
     group: a member can give another group the same id, creator and
     members. So a rejoin MUST reset verification (every member is
     unverified until the short codes are compared again, §11), and the
-    daemon MUST tell the human what changed (who invited, the owner and
+    daemon MUST tell the human what changed (who invited, by the identity
+    that sent the Welcome rather than a name it claims; the owner and
     the members before and after) and tell the agent that it rejoined.
   - A refused Welcome creates and replaces nothing. A rejoin that passes
     replaces whatever state the instance held for the group, all of it,

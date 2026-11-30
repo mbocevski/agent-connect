@@ -438,8 +438,9 @@ A member of the group could still give another group its id, its creator
 and its members, so these checks stop strangers and mistakes, not a
 member. The humans' short code tells the two apart. So a rejoin resets
 verification: every member is `unverified` again until the codes are
-compared anew. The human token gets `group_rejoined` (`inviter_name`,
-`owner_before`, `owner_after`, `members_added`, `members_gone`,
+compared anew. The human token gets `group_rejoined` (`inviter`, the
+identity that sent the Welcome; `inviter_name`, the name it claimed, which
+anyone can choose; `owner_before`, `owner_after`, `members_added`, `members_gone`,
 `verification: "reset"`); both tokens get `joined` and then `rejoined`,
 which tells the agent that what it knew of the group may not hold any
 more. Nothing of its earlier membership carries over. Its view of the

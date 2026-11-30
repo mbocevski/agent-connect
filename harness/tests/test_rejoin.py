@@ -16,7 +16,10 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.backoff import Backoff
 from agentconnect.relay import b64, unb64
+from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Postponed
+from agentconnect.runtime.errors import ApiError
+from agentconnect.tokens import API_TOKEN_FILE
 from agentconnect_harness.cluster import WAIT, Cluster, Node, verify
 
 
@@ -104,6 +107,7 @@ async def test_a_rejoin_resets_verification_and_tells_the_human_what_changed(
     told = [e for e in events if e["type"] == "group_rejoined"]
     assert len(told) == 1
     assert told[0]["data"] == {
+        "inviter": a.me,
         "inviter_name": "alice",
         "owner_before": a.me,
         "owner_after": a.me,
@@ -117,6 +121,53 @@ async def test_a_rejoin_resets_verification_and_tells_the_human_what_changed(
     # The human's event is for the human: the agent's token doesn't see it.
     assert not b.daemon.store.agent_visible(told[0]["event_id"])
     await _talk(a, b, gid, "after")
+
+
+async def test_the_human_hears_who_invited_by_identity_not_by_a_claimed_name(
+    cluster: Cluster,
+) -> None:
+    """Carol, a member, invites bob back under the name "alice". The human's
+    ``group_rejoined`` names carol by the identity that sent the Welcome;
+    the name is only what she claimed."""
+    a, b, gid = await _pair(cluster)
+    c = await cluster.node("carol")
+    await cluster.invite(a, c, gid)
+    a.daemon.set_policy(gid, invite="members")
+    await cluster.settle(gid, a.epoch(gid) + 1)
+    a.daemon.remove_member(gid, b.me)
+    await b.wait(lambda: _status(b, gid) == "removed")
+    await a.wait(lambda: b.me not in _members(a, gid))
+    url = (await c.daemon.create_invite(gid, inviter_name="alice"))["url"]
+    await b.daemon.accept_invite(url, rejoin=gid)
+    await b.wait(_active(b, gid))
+    told = [
+        e["data"]
+        for e in b.daemon.store.events(limit=1000)
+        if e["group_id"] == gid and e["type"] == "group_rejoined"
+    ]
+    assert len(told) == 1
+    assert (told[0]["inviter"], told[0]["inviter_name"]) == (c.me, "alice")
+
+
+async def test_the_agent_token_cant_rejoin(cluster: Cluster) -> None:
+    """A rejoin replaces what bob's daemon holds of a group: through the
+    local API, the agent token is refused and nothing is joined."""
+    a, b, gid = await _pair(cluster)
+    a.daemon.remove_member(gid, b.me)
+    await b.wait(lambda: _status(b, gid) == "removed")
+    url = (await a.daemon.create_invite(gid))["url"]
+    server = ApiServer(b.daemon)
+    token = (b.daemon.config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
+    with pytest.raises(ApiError) as refused:
+        await server.handle(
+            "POST",
+            "/v0/invites/accept",
+            {"authorization": f"Bearer {token}"},
+            json.dumps({"url": url, "rejoin": gid}).encode(),
+        )
+    assert (refused.value.status, refused.value.code) == (403, "human_only")
+    assert b.daemon.store.pending_joins() == []
+    assert _status(b, gid) == "removed"
 
 
 def _verified(n: Node, gid: str, identity: str) -> bool:

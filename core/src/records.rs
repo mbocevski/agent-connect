@@ -156,10 +156,25 @@ pub(crate) fn mark_key_packages_used<S: Store>(store: &S, kp_refs: &[Vec<u8>]) -
     Ok(())
 }
 
+/// Records the identity of the member whose Welcome a group was joined by.
+pub(crate) fn save_welcome_sender<S: Store>(
+    store: &S,
+    group_id: &[u8],
+    identity: &str,
+) -> Result<()> {
+    save(store, &group_key("welcome-sender", group_id), &identity)
+}
+
+/// The identity of the member whose Welcome a group was joined by.
+pub(crate) fn welcome_sender<S: Store>(store: &S, group_id: &[u8]) -> Result<Option<String>> {
+    load(store, &group_key("welcome-sender", group_id))
+}
+
 /// Deletes a group's records (with the group).
 pub(crate) fn delete_group<S: Store>(store: &S, group_id: &[u8]) -> Result<()> {
     store.put_record(&group_key("own-commits", group_id), None)?;
-    store.put_record(&group_key("previous-members", group_id), None)
+    store.put_record(&group_key("previous-members", group_id), None)?;
+    store.put_record(&group_key("welcome-sender", group_id), None)
 }
 
 #[cfg(test)]

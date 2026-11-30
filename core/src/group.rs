@@ -1052,7 +1052,9 @@ impl<S: Store> Client<S> {
         if let Some(mut old) = MlsGroup::load(self.provider.storage(), gid).map_err(storage)? {
             delete_mls_group(self, &mut old)?;
         }
-        Ok(())
+        // The held group's own records go with it (its own commits, the
+        // previous epoch's members, who invited it).
+        records::delete_group(self.provider.records(), gid.as_slice())
     }
 
     fn join_inner(&self, joining: &Joining<'_>, wrapped: &[u8]) -> Result<Group> {
@@ -1136,8 +1138,8 @@ impl<S: Store> Client<S> {
             }
             let ctx = check_group_context(staged.group_context().extensions())?;
             joining.check_context(&ctx, staged.group_context().epoch().as_u64())?;
+            let inviter = validate_leaf(staged.welcome_sender().map_err(mls)?)?.identity;
             if let Some(r) = rejoin {
-                let inviter = validate_leaf(staged.welcome_sender().map_err(mls)?)?.identity;
                 self.make_room_for(r, &ctx.meta.created_by, &inviter, &gid)?;
             }
             let mut group = Group {
@@ -1155,8 +1157,21 @@ impl<S: Store> Client<S> {
                 delete_mls_group(self, &mut group.mls)?;
                 return Err(e);
             }
+            records::save_welcome_sender(self.provider.records(), gid.as_slice(), &inviter)?;
             Ok(group)
         })
+    }
+
+    /// The identity of the member whose Welcome this client joined `group_id`
+    /// by (the leaf that sent it, so the Welcome's signer, not a name it
+    /// claimed). `None` for a group it created, or joined before this was
+    /// kept.
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn welcome_sender(&self, group_id: &[u8]) -> Result<Option<String>> {
+        records::welcome_sender(self.provider.records(), group_id)
     }
 }
 
