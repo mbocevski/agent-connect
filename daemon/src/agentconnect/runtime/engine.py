@@ -49,7 +49,7 @@ import secrets
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import keyring.errors
@@ -145,6 +145,10 @@ from agentconnect.store import (
     auto_instances,
 )
 from agentconnect.tasks import cancel_and_wait
+
+if TYPE_CHECKING:
+    from agentconnect.runtime.evaluation import Decision as RuleDecision
+    from agentconnect.runtime.trust import Request
 
 LOG = log.get("agentconnect.engine")
 
@@ -3247,8 +3251,10 @@ class Engine:
                 return drop_it(refused)
             if refused is not None:
                 return drop_it(refused)
+            ruled = self._rule_decision(invite, verified)
             if (
                 taken := self._join_taken(request_id, kp_ref, invite_id, verified.identity)
+                or self._not_pinned(invite, ruled, capped)
             ) is not None:
                 return await flooded(taken) if taken == JOIN_IDENTITY_FULL else drop_it(taken)
             waiting = self.store.pending_approvals_for(
@@ -3285,10 +3291,12 @@ class Engine:
                 identity_requests=self._identity_requests(invite_id, verified.identity),
                 possession_proven=verified.possession_proven,
             )
-            if not self._rule_approves(invite, verified, request_id, capped) and (
+            if not self._rule_approves(invite, verified, request_id, ruled, capped) and (
                 self.config.auto_approve
                 and verified.possession_proven
                 and not (invite["replica"] and invite["instance"] is None)
+                # Only the pinned rule decides on a --pinned-only invite.
+                and not invite["pinned_only"]
             ):
                 # Joins only: a knock is approved by the human or a standing
                 # rule (SPEC 6.6.4), never by this; nor a request on an
@@ -3361,23 +3369,18 @@ class Engine:
         if identity in self.store.auto_connections(group_id):
             self.knocks.wake()
 
-    def _rule_approves(
-        self,
-        invite: dict[str, Any],
-        verified: ac.VerifiedJoinRequest,
-        request_id: str,
-        capped: list[tuple[str, str]],
-    ) -> bool:
-        """SPEC 6.2 step 4: approve under a standing rule for this invite
-        (ADR-007 Decision 1), in the request's transaction. Only a request
-        that proves it holds its KeyPackage (SPEC 6.1), never on a replica
-        invite (every request there claims this identity), and only with
-        room in the group: a full group's request waits for the human.
-        The decision, its use and the approval are one step with no await, so
-        no concurrent request passes the same cap; the rules found at a cap
-        go into ``capped``, for the human once the transaction commits."""
+    def _rule_decision(
+        self, invite: dict[str, Any], verified: ac.VerifiedJoinRequest
+    ) -> RuleDecision | None:
+        """SPEC 6.2 step 4: what the standing rules decide for this join
+        (ADR-007 Decision 1), in the request's transaction, or ``None`` where
+        no rule may decide. Only a request that proves it holds its
+        KeyPackage (SPEC 6.1), never on a replica invite (every request there
+        claims this identity), and only with room in the group: a full
+        group's request waits for the human. A `--pinned-only` invite says
+        so in the request, for the `pinned` kind (Decision 4)."""
         if not verified.possession_proven or invite["replica"]:
-            return False
+            return None
         from agentconnect.runtime.evaluation import decide  # noqa: PLC0415 - import cycle
         from agentconnect.runtime.groups import may_remove  # noqa: PLC0415 - import cycle
         from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
@@ -3392,22 +3395,53 @@ class Engine:
         ):
             # A connection this member couldn't end (a lifetime, a
             # revocation, the kill switch) is the human's to make.
-            return False
-        ruled = decide(
+            return None
+        return decide(
             self.store,
             Request(
                 "join",
                 verified.identity,
                 invite_id=str(invite["invite_id"]),
                 group_id=group_id,
+                pinned_only=bool(invite["pinned_only"]),
             ),
             active=self.rules.active,
             now=self.now(),
         )
+
+    @staticmethod
+    def _not_pinned(
+        invite: dict[str, Any], ruled: RuleDecision | None, capped: list[tuple[str, str]]
+    ) -> str | None:
+        """A `--pinned-only --no-fallback` invite drops, unseen, what the
+        pinned rule doesn't approve (ADR-007 Decision 4): ``join_not_pinned``.
+        The rules it found at a cap still go to the human, in ``capped``."""
+        if not invite["no_fallback"] or (ruled is not None and ruled.approval is not None):
+            return None
+        if ruled is not None:
+            capped.extend(ruled.capped)
+        return "join_not_pinned"
+
+    def _rule_approves(
+        self,
+        invite: dict[str, Any],
+        verified: ac.VerifiedJoinRequest,
+        request_id: str,
+        ruled: RuleDecision | None,
+        capped: list[tuple[str, str]],
+    ) -> bool:
+        """Carry out what the rules decided for this join
+        (:meth:`_rule_decision`), in the request's transaction. The
+        decision, its use and the approval are one step with no await, so no
+        concurrent request passes the same cap; the rules found at a cap go
+        into ``capped``, for the human once the transaction commits."""
+        if ruled is None:
+            return False
         capped.extend(ruled.capped)
         approval = ruled.approval
         if approval is None:
             return False
+        group_id = str(invite["group_id"])
         try:
             self.store.add_auto_connection(
                 {
@@ -5009,13 +5043,26 @@ class Engine:
             return 0
         return int(invite["expires_at"]) + JOIN_CLOSED_GRACE_SECS - WELCOME_MARGIN_SECS
 
+    def _join_request_of(self, approval: dict[str, Any]) -> Request:
+        """A rule's view of an approved join, as it decided on it: its invite's
+        `--pinned-only` included. An invite gone since reads as an ordinary one,
+        which the `pinned` rule doesn't cover, so the re-check fails closed."""
+        from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
+
+        invite = self.store.invite(str(approval["invite_id"]))
+        return Request(
+            "join",
+            str(approval["identity"]),
+            invite_id=str(approval["invite_id"]),
+            pinned_only=invite is not None and bool(invite["pinned_only"]),
+        )
+
     def _join_withdrawn(self, group_id: str, approval: dict[str, Any]) -> bool:
         """Whether a join whose Add the relay just accepted may no longer be
         admitted: no longer being approved, or a rule's approval whose
         connection ended, passed its lifetime, or whose rule no longer
         approves it as it was when it decided."""
         from agentconnect.runtime.evaluation import still_approves  # noqa: PLC0415 - import cycle
-        from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
 
         if approval["status"] != "approving":
             return True
@@ -5026,7 +5073,7 @@ class Engine:
         if auto["ending"] is not None:
             return True  # revoked, or its rule disabled with its connections
         ends = self.rules.ends_at(auto)
-        request = Request("join", identity, invite_id=str(approval["invite_id"]))
+        request = self._join_request_of(approval)
         return (
             auto["ended_at"] is not None
             or (ends is not None and self.now() >= ends)
@@ -5200,6 +5247,28 @@ class Engine:
         LOG.info("group_created", group=log.hid(group_id))
         return group_id
 
+    def _check_pinned_only(
+        self, group: GroupRow, *, replica: bool, pinned_only: bool, no_fallback: bool
+    ) -> None:
+        """A `--pinned-only` invite (ADR-007 Decision 4): never a replica's,
+        only in the separate-OS-user mode, and only where this identity may
+        remove members, since caps and revocation end connections that way."""
+        from agentconnect.runtime.groups import may_remove  # noqa: PLC0415 - import cycle
+
+        if no_fallback and not pinned_only:
+            raise DaemonError("bad_request", "--no-fallback goes with --pinned-only")
+        if not pinned_only:
+            return
+        if replica:
+            raise DaemonError("bad_request", "a replica invite can't be --pinned-only")
+        self.rules.require_active()
+        if not may_remove(group.policy, self.me):
+            msg = (
+                "--pinned-only needs an identity that may remove members, "
+                "so that a pinned connection can be ended"
+            )
+            raise DaemonError("forbidden", msg)
+
     async def create_invite(  # noqa: PLR0913
         self,
         group_id: str,
@@ -5209,8 +5278,16 @@ class Engine:
         *,
         replica: bool = False,
         instance: str | None = None,
+        pinned_only: bool = False,
+        no_fallback: bool = False,
     ) -> dict[str, Any]:
-        """Create and register an invite. ``replica`` (**human-only**, the
+        """Create and register an invite. ``pinned_only`` (**human-only**, the
+        API checks the token) lets the `pinned` rule approve its joins, and
+        nothing else approve them automatically; with ``no_fallback`` a
+        request the rule doesn't approve is dropped, not shown to the human
+        (ADR-007 Decision 4). Only in the separate-OS-user mode, never for a
+        replica, and only where this identity may remove members: caps and
+        revocation end connections by removing. ``replica`` (**human-only**, the
         API checks the token) makes it an invite for another instance of
         this identity: it may be created whatever ``invite`` says, and a
         join request from any other identity is dropped (SPEC 9.2, 9.4).
@@ -5228,6 +5305,9 @@ class Engine:
                 msg = "that is this instance: pin the replica's, which `identity import` printed"
                 raise DaemonError("bad_request", msg)
         group = self._group_or_raise(group_id)
+        self._check_pinned_only(
+            group, replica=replica, pinned_only=pinned_only, no_fallback=no_fallback
+        )
         if group.out_of_sync:
             # Its commits can't land, so no one could join through it.
             raise DaemonError(
@@ -5278,6 +5358,8 @@ class Engine:
             status="registering",
             replica=replica,
             instance=instance,
+            pinned_only=pinned_only,
+            no_fallback=no_fallback,
         )
         # The secret stays local; only public metadata goes to the relay.
         self.keystore.put(f"invite/{invite_id}", invite.secret_bytes())
@@ -5504,7 +5586,6 @@ class Engine:
         commit waited), the request goes back to the human, the reserved use
         of the invite with it, and nothing is added."""
         from agentconnect.runtime.evaluation import still_approves  # noqa: PLC0415 - import cycle
-        from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
 
         request_id, identity = str(approval["request_id"]), str(approval["identity"])
         auto = self.store.auto_connections(group_id).get(identity)
@@ -5514,7 +5595,7 @@ class Engine:
             # Its lifetime passed before the Add: the connection is over.
             self.rules.withdraw_join(group_id, identity, request_id)
             raise DaemonError("lifetime", "the connection's lifetime passed before its Add")
-        request = Request("join", identity, invite_id=str(approval["invite_id"]))
+        request = self._join_request_of(approval)
         if still_approves(
             self.store,
             request,

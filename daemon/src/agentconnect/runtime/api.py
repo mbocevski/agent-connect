@@ -477,13 +477,21 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "from any other identity are dropped. `instance` (16 lowercase hex, with `replica` "
         "only) pins it to the instance `identity import` printed: requests from any other "
         "instance are dropped too, and only a pinned replica invite is approved by "
-        "`auto_approve` ([groups.md](groups.md#replicas)).",
+        "`auto_approve` ([groups.md](groups.md#replicas)). `pinned_only: true` (human token "
+        "only, and only in the separate-OS-user mode, else `409 needs_isolation`) lets the "
+        "`pinned` standing rule approve its joins from pinned identities, and nothing else "
+        "approve them automatically, `auto_approve` included; `no_fallback: true` with it "
+        "drops the other requests instead of showing them to the human. It needs an "
+        "identity that may remove members (`403 forbidden`) and can't be a replica invite "
+        "([discovery.md](discovery.md#pinned-identities)).",
         request={
             "ttl_secs?": "int",
             "max_uses?": "int",
             "inviter_name?": "str",
             "replica?": "bool",
             "instance?": "str",
+            "pinned_only?": "bool",
+            "no_fallback?": "bool",
         },
         response={"url": "str", "invite_id": "str", "expires_at": "int"},
     ),
@@ -1651,9 +1659,10 @@ class ApiServer:
         return await self.agent.create_group(name, purpose, require_verified=verified)
 
     async def _create_invite(self, p: dict[str, str], b: dict[str, Any]) -> Any:
-        """Either token, except a replica invite: provisioning a replica is
-        the human's (ADR-005), so ``replica: true`` needs the human token
-        and goes past :class:`AgentApi`, which has no such parameter."""
+        """Either token, except a replica invite and a `--pinned-only` one:
+        provisioning a replica is the human's (ADR-005), and so is letting a
+        standing rule admit joins (ADR-007 Decision 4). Those need the human
+        token and go past :class:`AgentApi`, which has no such parameters."""
         name = b.get("inviter_name")
         if name is not None and not isinstance(name, str):
             raise ApiError(400, "bad_request", "inviter_name must be a string")
@@ -1663,7 +1672,23 @@ class ApiServer:
         instance = b.get("instance")
         if instance is not None and (not replica or not isinstance(instance, str)):
             raise ApiError(400, "bad_request", "instance is a replica invite's pin: a string")
+        pinned_only, no_fallback = b.get("pinned_only", False), b.get("no_fallback", False)
+        if not isinstance(pinned_only, bool) or not isinstance(no_fallback, bool):
+            raise ApiError(400, "bad_request", "pinned_only and no_fallback are booleans")
         ttl_secs, max_uses = _int(b, "ttl_secs", 86_400), _int(b, "max_uses", 1)
+        if pinned_only or no_fallback:
+            if p.get(SCOPE) != "human":
+                raise ApiError(403, "human_only", "a --pinned-only invite needs the human token")
+            return await self.daemon.create_invite(
+                p["gid"],
+                ttl_secs,
+                max_uses,
+                name,
+                replica=replica,
+                instance=instance,
+                pinned_only=pinned_only,
+                no_fallback=no_fallback,
+            )
         if not replica:
             return await self.agent.create_invite(
                 p["gid"], ttl_secs=ttl_secs, max_uses=max_uses, inviter_name=name

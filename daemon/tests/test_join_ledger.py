@@ -37,6 +37,7 @@ from agentconnect.runtime.engine import (
     Engine,
 )
 from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
+from agentconnect.runtime.trust import PINNED as REAL_PINNED
 
 RELAY = "127.0.0.1:1"
 
@@ -81,14 +82,27 @@ class Owner:
         self.cfg |= cfg
         self.rt = self._runtime()
 
-    async def invite(self, ttl_secs: int = 7 * 86_400, max_uses: int = 10) -> str:
+    async def invite(
+        self,
+        ttl_secs: int = 7 * 86_400,
+        max_uses: int = 10,
+        *,
+        pinned_only: bool = False,
+        no_fallback: bool = False,
+    ) -> str:
         async def registered(_meta: dict[str, Any]) -> dict[str, Any]:
             return {}
 
         self.engine.client._set_time_for_testing(self.now)
         gid = self.engine.create_group("Replay", "")
         self.monkeypatch.setattr(self.engine.rest, "create_invite", registered)
-        out = await self.engine.create_invite(gid, ttl_secs=ttl_secs, max_uses=max_uses)
+        out = await self.engine.create_invite(
+            gid,
+            ttl_secs=ttl_secs,
+            max_uses=max_uses,
+            pinned_only=pinned_only,
+            no_fallback=no_fallback,
+        )
         return str(out["url"])
 
     async def revoke(self, url: str) -> None:
@@ -1541,3 +1555,149 @@ async def test_a_second_automatic_approval_of_one_identity_is_told(
         if e["type"] == "auto_approved"
     ]
     assert told == [first["request_id"], second["request_id"]]
+
+
+# -- the pinned kind on invites (ADR-007 Decision 4) -------------------------------------
+
+
+async def real_pin(owner: Owner, *entries: dict[str, Any]) -> None:
+    """The production `pinned` rule with ``entries``, committed through the
+    human's preview, in the separate-OS-user mode."""
+    owner.engine.rules.gate = PeerGate(enabled=True, config_locked=True)
+    owner.monkeypatch.setitem(KINDS, "pinned", REAL_PINNED)
+    rule = owner.engine.store.trust_rule("pinned")
+    body: dict[str, Any] = {"name": "pinned", "fields": {"entries": list(entries)}}
+    body |= {"action": "change"} if rule is not None else {"action": "create", "kind": "pinned"}
+    preview = owner.engine.rules.preview(body)
+    await owner.engine.rules.commit({**body, "hash": preview["hash"]})
+
+
+def fingerprint(identity: str) -> str:
+    return str(ac.fingerprint(unb64(identity.removeprefix("ac:v0:"))))
+
+
+def pending_events(owner: Owner) -> list[dict[str, Any]]:
+    return [e for e in owner.engine.store.events(limit=1000) if e["type"] == "pending_approval"]
+
+
+async def test_a_pinned_only_invite_admits_a_pinned_identity_with_a_valid_sig(
+    owner: Owner, rng: random.Random
+) -> None:
+    bob = Joiner(rng, owner.now)
+    await real_pin(owner, {"identity": bob.client.identity, "label": "bob's laptop"})
+    url = await owner.invite(pinned_only=True)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert owner.engine.join_approvals() == []
+    (approving,) = owner.engine.store.approvals("approving")
+    row = owner.engine.store.auto_connections(group_of(owner, url))[bob.client.identity]
+    assert (row["rule"], row["anchor"], row["via"]) == ("pinned", "pinned", "join")
+    assert row["request_id"] == approving["request_id"]
+
+
+async def test_a_fingerprint_pin_admits_its_identity(owner: Owner, rng: random.Random) -> None:
+    bob = Joiner(rng, owner.now)
+    await real_pin(owner, {"fingerprint": fingerprint(bob.client.identity)})
+    url = await owner.invite(pinned_only=True)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert owner.engine.join_approvals() == []
+    assert bob.client.identity in owner.engine.store.auto_connections(group_of(owner, url))
+
+
+async def test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human(
+    owner: Owner, rng: random.Random
+) -> None:
+    """A pin is authority for joins only on an invite that says so."""
+    bob = Joiner(rng, owner.now)
+    await real_pin(owner, {"identity": bob.client.identity})
+    url = await owner.invite()
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["identity"] == bob.client.identity
+    assert owner.engine.store.auto_connections(group_of(owner, url)) == {}
+
+
+async def test_a_pinned_only_invite_sends_anyone_else_to_the_human(
+    owner: Owner, rng: random.Random
+) -> None:
+    await real_pin(owner, {"identity": Joiner(rng, owner.now).client.identity})
+    url = await owner.invite(pinned_only=True)
+    carol = Joiner(rng, owner.now)
+    await owner.deliver(carol.request(url), carol.mailbox)
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["identity"] == carol.client.identity
+
+
+async def test_with_no_fallback_anyone_else_is_dropped_silently(
+    owner: Owner, rng: random.Random
+) -> None:
+    await real_pin(owner, {"identity": Joiner(rng, owner.now).client.identity})
+    url = await owner.invite(pinned_only=True, no_fallback=True)
+    carol = Joiner(rng, owner.now)
+    await owner.deliver(carol.request(url), carol.mailbox)
+    assert owner.engine.join_approvals() == []
+    assert owner.engine.store.approvals("approving") == []
+    assert pending_events(owner) == []
+    assert owner.audit()[-1] == "join_not_pinned"
+
+
+@pytest.mark.parametrize("no_fallback", [False, True])
+async def test_a_pinned_identitys_unsigned_request_isnt_approved(
+    owner: Owner, rng: random.Random, no_fallback: bool
+) -> None:
+    """SPEC 6.1: without `sig` a relay with the link may be sending it."""
+    bob = Joiner(rng, owner.now)
+    await real_pin(owner, {"identity": bob.client.identity})
+    url = await owner.invite(pinned_only=True, no_fallback=no_fallback)
+    await owner.deliver(unsigned(bob.request(url)), bob.mailbox)
+    assert owner.engine.store.approvals("approving") == []
+    assert owner.engine.store.auto_connections(group_of(owner, url)) == {}
+    waiting = owner.engine.join_approvals()
+    if no_fallback:
+        assert waiting == []
+        assert owner.audit()[-1] == "join_not_pinned"
+    else:
+        assert [w["possession_proven"] for w in waiting] == [False]
+
+
+async def test_a_pinned_identitys_bad_sig_is_dropped(owner: Owner, rng: random.Random) -> None:
+    bob = Joiner(rng, owner.now)
+    await real_pin(owner, {"identity": bob.client.identity})
+    url = await owner.invite(pinned_only=True)
+    await owner.deliver(bad_signature(bob.request(url)), bob.mailbox)
+    assert owner.engine.join_approvals() == []
+    assert owner.engine.store.approvals("approving") == []
+    assert owner.audit()[-1] == "join_check:sig"
+
+
+async def test_auto_approve_doesnt_approve_on_a_pinned_only_invite(
+    owner: Owner, rng: random.Random
+) -> None:
+    await owner.restart(auto_approve=True)
+    await real_pin(owner, {"identity": Joiner(rng, owner.now).client.identity})
+    url = await owner.invite(pinned_only=True)
+    carol = Joiner(rng, owner.now)
+    await owner.deliver(carol.request(url), carol.mailbox)
+    assert owner.engine.store.approvals("approving") == []
+    assert [w["identity"] for w in owner.engine.join_approvals()] == [carol.client.identity]
+
+
+async def test_unpinning_stops_the_next_approval(owner: Owner, rng: random.Random) -> None:
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    await real_pin(owner, {"identity": bob.client.identity}, {"identity": carol.client.identity})
+    await real_pin(owner, {"identity": carol.client.identity})
+    url = await owner.invite(pinned_only=True)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert [w["identity"] for w in owner.engine.join_approvals()] == [bob.client.identity]
+
+
+async def test_a_pinned_join_still_stands_when_its_add_is_built(
+    owner: Owner, rng: random.Random
+) -> None:
+    """The re-check before the Add reads the invite as the decision did."""
+    bob = Joiner(rng, owner.now)
+    await real_pin(owner, {"identity": bob.client.identity})
+    url = await owner.invite(pinned_only=True)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    assert _build_add(owner, url, approving["request_id"])["welcome"] is not None
+    assert not owner.engine._join_withdrawn(group_of(owner, url), approving)

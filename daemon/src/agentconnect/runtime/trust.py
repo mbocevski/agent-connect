@@ -46,6 +46,7 @@ CAP_LIMITS = ("new_per_hour", "new_per_day", "open_at_once")
 RULE_FIELDS = frozenset({"kind", "caps", "profile", "purpose", "fields"})
 NOT_ONE_LINE = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn"})
 HOW = "`agentconnect trust rule`, with the human token"
+IDENTITY_KEY_LEN = 32
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,9 @@ class Request:
     # rule made goes to the human (connections are one per group and
     # identity).
     group_id: str | None = None
+    # A join on an invite the human made with `--pinned-only`: only then
+    # may the `pinned` kind approve a join (ADR-007 Decision 4).
+    pinned_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,13 +125,113 @@ EventList = list[Any]
 EntryList = list[dict[str, Any]]
 
 
-def _fingerprint(identity: str) -> str:
-    from agentconnect.runtime.engine import ac_identity_key  # noqa: PLC0415 - import cycle
+def ac_identity_key(identity: str) -> bytes:
+    from agentconnect.runtime.engine import ac_identity_key as key  # noqa: PLC0415 - import cycle
 
+    return key(identity)
+
+
+def _fingerprint(identity: str) -> str:
     return str(ac.fingerprint(ac_identity_key(identity)))
 
 
-KINDS: dict[str, KindSpec] = {}
+#: At most this many pins (ADR-007 Decision 4), and this long a label.
+MAX_PINS = 256
+MAX_PIN_LABEL_CHARS = 64
+IDENTITY = re.compile(r"ac:v0:[A-Za-z0-9_-]{43}")
+FINGERPRINT_HEX = re.compile(r"[0-9a-f]{32}")
+
+
+def _pin_key(entry: Mapping[str, Any]) -> tuple[str, str]:
+    """What a pin admits: an identity, or a fingerprint (its canonical form)."""
+    if "identity" in entry:
+        return "identity", str(entry["identity"])
+    return "fingerprint", str(entry["fingerprint"])
+
+
+def _pin(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) - {"identity", "fingerprint", "label"}:
+        raise ValueError("a pin has an identity or a fingerprint, and an optional label")
+    if ("identity" in raw) == ("fingerprint" in raw):
+        raise ValueError("a pin has exactly one of identity and fingerprint")
+    label = raw.get("label")
+    if label is not None and (
+        not isinstance(label, str) or len(label) > MAX_PIN_LABEL_CHARS or not _one_line(label)
+    ):
+        raise ValueError(f"a label is one line of at most {MAX_PIN_LABEL_CHARS} characters")
+    if "identity" in raw:
+        identity = raw["identity"]
+        if not isinstance(identity, str) or not IDENTITY.fullmatch(identity):
+            raise ValueError("an identity is ac:v0: and its key, as agentconnect status prints")
+        try:
+            key = ac_identity_key(identity)
+        except ValueError:
+            key = b""
+        if len(key) != IDENTITY_KEY_LEN:
+            raise ValueError("an identity is ac:v0: and its key, as agentconnect status prints")
+        return {"identity": identity, "label": label}
+    fingerprint = raw["fingerprint"]
+    flat = fingerprint.replace(" ", "").lower() if isinstance(fingerprint, str) else ""
+    if not FINGERPRINT_HEX.fullmatch(flat):
+        raise ValueError("a fingerprint is 32 hex characters, as agentconnect status prints")
+    canonical = " ".join(flat[i : i + 4] for i in range(0, 32, 4))
+    return {"fingerprint": canonical, "label": label}
+
+
+def _pins(fields: dict[str, Any]) -> dict[str, Any]:
+    if set(fields) != {"entries"} or not isinstance(fields["entries"], list):
+        raise ValueError("fields must be exactly entries, a list of pins")
+    raw = fields["entries"]
+    if not 0 < len(raw) <= MAX_PINS:
+        raise ValueError(f"a pin list holds 1 to {MAX_PINS} pins")
+    entries = [_pin(e) for e in raw]
+    keys: set[tuple[str, str]] = set()
+    for entry in entries:
+        key = _pin_key(entry)
+        # An identity and its fingerprint are the same pin twice.
+        same = ("fingerprint", _fingerprint(key[1])) if key[0] == "identity" else None
+        if key in keys or same in keys:
+            raise ValueError("each identity is pinned once")
+        keys.add(key)
+        if same is not None:
+            keys.add(same)
+    return {"entries": entries}
+
+
+def _fewer_pins(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Only dropping pins narrows; a label is the human's note and admits nothing."""
+    return {_pin_key(e) for e in new["entries"]} <= {_pin_key(e) for e in old["entries"]}
+
+
+def _pinned(fields: Mapping[str, Any], request: Request) -> Anchor:
+    """A knock, or a join on a `--pinned-only` invite, from a pinned identity.
+    The identity is the one the request's `sig` and instance certificate
+    authenticated."""
+    if request.via == "join" and not request.pinned_only:
+        return Anchor.NOT_COVERED
+    keys = {_pin_key(e) for e in fields["entries"]}
+    if ("identity", request.identity) in keys:
+        return Anchor.HOLDS
+    if any(k[0] == "fingerprint" for k in keys) and (
+        ("fingerprint", _fingerprint(request.identity)) in keys
+    ):
+        return Anchor.HOLDS
+    return Anchor.NOT_COVERED
+
+
+#: ADR-007 Decision 4: exact identities, one rule per daemon named `pinned`.
+PINNED = KindSpec(
+    name="pinned",
+    default_caps=Caps(new_per_hour=10, new_per_day=20, open_at_once=50, lifetime_secs=None),
+    validate=_pins,
+    narrows=_fewer_pins,
+    anchor="pinned",
+    match=_pinned,
+)
+
+KINDS: dict[str, KindSpec] = {PINNED.name: PINNED}
+#: Kinds of which a daemon has one rule, under the kind's own name.
+SINGLETON_KINDS = frozenset({PINNED.name})
 #: The order rules are tried in, from the most specific anchor to the least
 #: (ADR-007 Decision 1). A kind not listed here goes last.
 KIND_ORDER = ("pinned", "introductions", "owner_domain", "open")
@@ -735,6 +839,8 @@ class RuleService:
 
     def _plan_create(self, name: str, body: Mapping[str, Any]) -> _Plan:
         spec = _spec(body.get("kind"))
+        if spec.name in SINGLETON_KINDS and name != spec.name:
+            raise _bad(f"a daemon has one {spec.name} rule, named {spec.name}")
         if self._engine.store.trust_rule(name) is not None:
             raise ApiError(409, "rule_exists", "a rule with this name exists")
         after = {

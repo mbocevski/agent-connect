@@ -2911,3 +2911,59 @@ async def test_an_agents_own_capabilities_never_leave_while_a_connection_ends(
     with pytest.raises((DaemonError, ApiError)):  # the agent API
         await owner.rt.agent.send(gid, {"accepts": ["x"]}, kind="control.capabilities")
     assert len(owner.engine.store.outbox()) == before
+
+
+# -- the pinned kind, as registered (ADR-007 Decision 4) ---------------------------------
+
+
+async def real_pin(node: Node, *entries: dict[str, Any]) -> None:
+    """The production `pinned` rule with ``entries``, committed through the
+    human's preview."""
+    rules_on(node)
+    rule = node.engine.store.trust_rule("pinned")
+    body: dict[str, Any] = {"name": "pinned", "fields": {"entries": list(entries)}}
+    body |= {"action": "change"} if rule is not None else {"action": "create", "kind": "pinned"}
+    preview = node.engine.rules.preview(body)
+    await node.engine.rules.commit({**body, "hash": preview["hash"]})
+
+
+def fingerprint(identity: str) -> str:
+    return str(ac.fingerprint(unb64(identity.removeprefix("ac:v0:"))))
+
+
+@pytest.mark.parametrize("by", ["identity", "fingerprint"])
+async def test_a_pinned_identitys_knock_is_approved_by_the_pinned_rule(
+    world: World, by: str
+) -> None:
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    value = bob.identity if by == "identity" else fingerprint(bob.identity)
+    await real_pin(owner, {by: value, "label": "bob"})
+    row = await rule_knock(world, owner, bob)
+    assert (row["status"], row["rule"], row["anchor"]) == ("approving", "pinned", "pinned")
+    assert owner.knocks.approvals() == []
+
+
+async def test_an_unpinned_identitys_knock_waits_for_the_human(world: World) -> None:
+    owner = world.node("owner")
+    await real_pin(owner, {"identity": world.knocker_client().identity})
+    carol = world.knocker_client()
+    row = await rule_knock(world, owner, carol)
+    assert (row["status"], row["rule"]) == ("pending", None)
+    assert [a["identity"] for a in owner.knocks.approvals()] == [carol.identity]
+
+
+async def test_unpinning_stops_the_next_knock_being_approved(world: World) -> None:
+    owner = world.node("owner")
+    bob, carol = world.knocker_client(), world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity}, {"identity": carol.identity})
+    await real_pin(owner, {"identity": carol.identity})  # bob unpinned
+    assert (await rule_knock(world, owner, bob))["status"] == "pending"
+
+
+async def test_outside_the_mode_the_pinned_rule_approves_no_knock(world: World) -> None:
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity})
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    assert (await rule_knock(world, owner, bob))["status"] == "pending"
