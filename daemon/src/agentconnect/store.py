@@ -2461,6 +2461,24 @@ class Store:
         )
         return [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
 
+    def move_auto_connection(  # noqa: PLR0913
+        self,
+        group_id: str,
+        identity: str,
+        *,
+        rule: str,
+        anchor: str,
+        rule_hash: str,
+        expires_at: int | None,
+    ) -> None:
+        """Put a live connection under another rule (`trust pin`, ADR-007
+        Decision 4): its anchor, rule hash and lifetime change, nothing else."""
+        self._db.execute(
+            "UPDATE auto_connections SET rule = ?, anchor = ?, rule_hash = ?, expires_at = ? "
+            "WHERE group_id = ? AND identity = ? AND ended_at IS NULL",
+            (rule, anchor, rule_hash, expires_at, group_id, identity),
+        )
+
     def end_auto_connection(self, group_id: str, identity: str, at: int) -> bool:
         """End a live connection; False if it had ended (or there is none)."""
         cur = self._db.execute(

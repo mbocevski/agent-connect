@@ -1771,3 +1771,151 @@ def test_trust_revoke_abandon_says_the_peer_stays(fake: Fake) -> None:
     )
     code, _data = fake.json("trust", "revoke", GID, BOB, "--abandon", "--all-instances", "--yes")
     assert code == 2
+
+
+# -- pins (ADR-007 Decision 4) ----------------------------------------------------------
+
+CAROL = "ac:v0:carol"
+PINNED_RULE = {
+    **RULE,
+    "name": "pinned",
+    "kind": "pinned",
+    "fields": {"entries": [{"identity": BOB, "label": "laptop"}]},
+}
+NOT_PINNED = ApiClientError(404, "not_found", "no such rule")
+
+
+def _preview(body: dict[str, Any], moves: list[dict[str, str]] | None = None) -> dict[str, Any]:
+    return {
+        "action": body["action"],
+        "name": "pinned",
+        "before": None,
+        "after": {**PINNED_RULE, "fields": body["fields"]},
+        "widens": True,
+        "moves": moves or [],
+        "hash": "h1",
+    }
+
+
+def test_the_first_pin_creates_the_pinned_rule(fake: Fake) -> None:
+    fake.routes |= {
+        "GET /v0/trust/rules/pinned": NOT_PINNED,
+        "POST /v0/trust/rules/preview": _preview,
+        "POST /v0/trust/rules": PINNED_RULE,
+    }
+    code, out = fake.json("trust", "pin", BOB, "--label", "laptop", "--yes")
+    assert (code, conforms(out, SCHEMAS["trust pin"])) == (0, True)
+    (_human, sent) = fake.posts("/v0/trust/rules")[-1]
+    assert sent == {
+        "action": "create",
+        "kind": "pinned",
+        "name": "pinned",
+        "fields": {"entries": [{"identity": BOB, "label": "laptop"}]},
+        "hash": "h1",
+    }
+    assert all(human for human, key, _ in fake.calls if "/trust/" in key)
+
+
+def test_a_pin_adds_to_the_rule_and_a_fingerprint_is_a_pin_too(fake: Fake) -> None:
+    fp = "0123 4567 89ab cdef 0123 4567 89ab cdef"
+    fake.routes |= {
+        "GET /v0/trust/rules/pinned": PINNED_RULE,
+        "POST /v0/trust/rules/preview": _preview,
+        "POST /v0/trust/rules": PINNED_RULE,
+    }
+    assert fake.run("trust", "pin", fp, "--yes").exit_code == 0
+    (_human, sent) = fake.posts("/v0/trust/rules")[-1]
+    assert sent["action"] == "change"
+    assert sent["fields"]["entries"] == [
+        {"identity": BOB, "label": "laptop"},
+        {"fingerprint": fp, "label": None},
+    ]
+
+
+def test_pinning_again_changes_the_label_not_the_count(fake: Fake) -> None:
+    fake.routes |= {
+        "GET /v0/trust/rules/pinned": PINNED_RULE,
+        "POST /v0/trust/rules/preview": _preview,
+        "POST /v0/trust/rules": PINNED_RULE,
+    }
+    assert fake.run("trust", "pin", BOB, "--label", "desktop", "--yes").exit_code == 0
+    (_human, sent) = fake.posts("/v0/trust/rules")[-1]
+    assert sent["fields"]["entries"] == [{"identity": BOB, "label": "desktop"}]
+
+
+def test_a_pins_preview_names_the_connections_it_moves(fake: Fake) -> None:
+    moves = [{"group_id": GID, "identity": BOB, "rule": "door"}]
+    fake.routes |= {
+        "GET /v0/trust/rules/pinned": NOT_PINNED,
+        "POST /v0/trust/rules/preview": lambda b: _preview(b, moves),
+        "POST /v0/trust/rules": PINNED_RULE,
+    }
+    result = fake.run("trust", "pin", BOB, input="n\n")
+    assert result.exit_code == 3
+    assert "moves the connection" in result.output
+    assert f"group {GID} from door" in result.output
+    assert not fake.posts("/v0/trust/rules")
+    code, out = fake.json("trust", "pin", BOB, "--yes")
+    assert (code, out["moved"]) == (0, moves)
+
+
+def test_unpin_takes_the_pin_out(fake: Fake) -> None:
+    two = {
+        **PINNED_RULE,
+        "fields": {
+            "entries": [{"identity": BOB, "label": None}, {"identity": CAROL, "label": None}]
+        },
+    }
+    fake.routes |= {
+        "GET /v0/trust/rules/pinned": two,
+        "POST /v0/trust/rules/preview": lambda b: {**_preview(b), "widens": False},
+        "POST /v0/trust/rules": PINNED_RULE,
+    }
+    code, out = fake.json("trust", "unpin", BOB, "--yes")
+    assert (code, conforms(out, SCHEMAS["trust unpin"])) == (0, True)
+    (_human, sent) = fake.posts("/v0/trust/rules")[-1]
+    assert sent["fields"]["entries"] == [{"identity": CAROL, "label": None}]
+
+
+def test_unpinning_the_last_pin_removes_the_rule(fake: Fake) -> None:
+    fake.routes |= {
+        "GET /v0/trust/rules/pinned": PINNED_RULE,
+        "DELETE /v0/trust/rules/pinned": {"name": "pinned", "status": "removed"},
+    }
+    code, out = fake.json("trust", "unpin", BOB, "--yes")
+    assert (code, out) == (0, {"rule": None})
+    assert ("DELETE /v0/trust/rules/pinned" in [k for _h, k, _b in fake.calls]) is True
+
+
+def test_unpinning_what_isnt_pinned_fails(fake: Fake) -> None:
+    fake.routes["GET /v0/trust/rules/pinned"] = PINNED_RULE
+    assert fake.run("trust", "unpin", CAROL, "--yes").exit_code != 0
+
+
+def test_trust_list_shows_the_pins(fake: Fake) -> None:
+    fake.routes["GET /v0/trust/rules/pinned"] = PINNED_RULE
+    code, out = fake.json("trust", "list")
+    assert (code, conforms(out, SCHEMAS["trust list"])) == (0, True)
+    assert out["pins"] == [{"identity": BOB, "label": "laptop"}]
+    assert "laptop" in fake.run("trust", "list").stdout
+    fake.routes["GET /v0/trust/rules/pinned"] = NOT_PINNED
+    assert "Nothing is pinned" in fake.run("trust", "list").stdout
+
+
+def test_a_pinned_only_invite_uses_the_human_token(fake: Fake) -> None:
+    fake.routes[f"POST /v0/groups/{GID}/invites"] = {
+        "url": URL,
+        "invite_id": "abc",
+        "expires_at": 5,
+    }
+    code, out = fake.json("invite", "create", "--group", GID[:6], "--pinned-only", "--no-fallback")
+    assert (code, conforms(out, SCHEMAS["invite create"])) == (0, True)
+    assert (out["pinned_only"], out["no_fallback"]) == (True, True)
+    (human, sent) = fake.posts("/invites")[0]
+    assert human is True
+    assert (sent["pinned_only"], sent["no_fallback"]) == (True, True)
+
+
+def test_no_fallback_needs_pinned_only(fake: Fake) -> None:
+    assert fake.run("invite", "create", "--group", GID[:6], "--no-fallback").exit_code != 0
+    assert not fake.posts("/invites")

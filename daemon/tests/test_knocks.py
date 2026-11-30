@@ -43,6 +43,7 @@ from agentconnect.runtime.knocks import (
 from agentconnect.runtime.trust import (
     DAILY_CONNECTIONS_CEILING,
     KINDS,
+    PINNED,
     Anchor,
     Caps,
     KindSpec,
@@ -2967,3 +2968,89 @@ async def test_outside_the_mode_the_pinned_rule_approves_no_knock(world: World) 
     await real_pin(owner, {"identity": bob.identity})
     owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
     assert (await rule_knock(world, owner, bob))["status"] == "pending"
+
+
+async def test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`trust pin` is the way to move a connection from the open tier to
+    the pinned rule: its anchor, caps and lifetime, not its trust state
+    (ADR-007 Decision 4). The preview names what it moves."""
+    monkeypatch.setitem(KINDS, "pinned", PINNED)
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "door", "open", caps={"lifetime_secs": 600})
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    before = owner.engine.store.auto_connections(gid)[bob.identity]
+    assert (before["rule"], before["anchor"]) == ("door", "open")
+    trust = await owner.rt.agent.group_info(gid)
+
+    body = {
+        "action": "create",
+        "name": "pinned",
+        "kind": "pinned",
+        "caps": {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": 7200},
+        "fields": {"entries": [{"identity": bob.identity, "label": "bob"}]},
+    }
+    preview = owner.engine.rules.preview(body)
+    assert preview["moves"] == [{"group_id": gid, "identity": bob.identity, "rule": "door"}]
+    await owner.engine.rules.commit({**body, "hash": preview["hash"]})
+
+    after = owner.engine.store.auto_connections(gid)[bob.identity]
+    assert (after["rule"], after["anchor"]) == ("pinned", "pinned")
+    assert after["expires_at"] == owner.engine.now() + 7200
+    assert (after["approved_at"], after["ended_at"], after["ending"]) == (
+        before["approved_at"],
+        None,
+        None,
+    )
+
+    def states(info: dict[str, Any]) -> list[tuple[str, bool, str]]:
+        return [(m["identity"], m["verified"], m["trust"]) for m in info["members"]]
+
+    moved = await owner.rt.agent.group_info(gid)
+    assert states(moved) == states(trust)
+    (member,) = [m for m in moved["members"] if m["identity"] == bob.identity]
+    assert (member["trust"], member["anchor"]) == ("auto", "pinned")
+
+
+async def test_a_connection_still_being_made_isnt_moved(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its re-checks still read the rule that decided on it."""
+    monkeypatch.setitem(KINDS, "pinned", PINNED)
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "door", "open")
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    assert row["status"] == "auto"
+    body = {
+        "action": "create",
+        "name": "pinned",
+        "kind": "pinned",
+        "fields": {"entries": [{"identity": bob.identity}]},
+    }
+    assert owner.engine.rules.preview(body)["moves"] == []
+
+
+async def test_the_human_sees_the_pins_label_and_the_agent_doesnt(world: World) -> None:
+    """`auto (pinned: <label>)`: the label is the human's note, shown only to
+    the human (ADR-007 Decision 4)."""
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity, "label": "bob's laptop"})
+    row = await rule_knock(world, owner, bob)
+    (told,) = [
+        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "auto_approved"
+    ]
+    assert (told["anchor"], told["detail"]) == ("pinned", "bob's laptop")
+    (entry,) = owner.engine.automatic()
+    assert (entry["request_id"], entry["detail"]) == (row["request_id"], "bob's laptop")
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    assert "laptop" not in json.dumps(await owner.rt.agent.group_info(gid))

@@ -181,6 +181,10 @@ SAFETY: dict[str, Any] = {"group_id": "str", "settings": "object", "overrides": 
 
 # Label (the command, plus a qualifier where one command has several
 # outcomes) to the shape of its stdout with ``--json``.
+#: One pin of the `pinned` rule (ADR-007 Decision 4): an identity or a fingerprint.
+PIN: dict[str, Any] = {"identity?": "str", "fingerprint?": "str", "label": Opt("str")}
+#: A connection `trust pin` moved from another rule.
+MOVE: dict[str, Any] = {"group_id": "str", "identity": "str", "rule": "str"}
 RULE: dict[str, Any] = {
     "name": "str",
     "kind": "str",
@@ -238,6 +242,8 @@ SCHEMAS: dict[str, Any] = {
         "require_verified": "bool",
         "replica": "bool",
         "instance": Opt("str"),
+        "pinned_only": "bool",
+        "no_fallback": "bool",
         "reminder": "str",
     },
     "invite revoke": {"revoked": "str"},
@@ -407,6 +413,9 @@ SCHEMAS: dict[str, Any] = {
         "forced": "bool",
     },
     "listing status": {"listing": Opt(LISTING)},
+    "trust pin": {"rule": RULE, "moved": [MOVE]},
+    "trust unpin": {"rule": Opt(RULE)},
+    "trust list": {"pins": [PIN]},
     "trust rule list": {"rules": [RULE]},
     "trust rule show": RULE,
     "trust rule enable": RULE,

@@ -19,6 +19,7 @@ evaluates would do nothing, silently.
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import hashlib
 import json
@@ -337,6 +338,9 @@ class _Plan:
     before: dict[str, Any] | None
     after: dict[str, Any]
     widening: bool
+    #: Connections other rules made that this change moves to the
+    #: `pinned` rule (ADR-007 Decision 4): group, identity and their rule.
+    moves: tuple[dict[str, str], ...] = ()
 
     @property
     def hash(self) -> str:
@@ -345,6 +349,7 @@ class _Plan:
             "name": self.name,
             "before": None if self.before is None else _content(self.before),
             "after": _content(self.after),
+            "moves": list(self.moves),
         }
         return hashlib.sha256(_canonical(shown)).hexdigest()
 
@@ -428,7 +433,7 @@ class RuleService:
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
-                "detail": None,
+                "detail": self.detail(str(auto["rule"]), identity),
                 "expires_at": auto["expires_at"],
             },
         )
@@ -575,16 +580,20 @@ class RuleService:
         """The enabled rules whose anchor still holds for a connection's
         peer: they may connect it again, so the human is told."""
         engine = self._engine
-        invite_id = None
+        invite_id, pinned_only = None, False
         if connection["via"] == "join":
             approval = engine.store.approval(str(connection["request_id"]))
             invite_id = None if approval is None else str(approval["invite_id"])
+            invite = None if invite_id is None else engine.store.invite(invite_id)
+            # As the rules saw it: a join on a --pinned-only invite.
+            pinned_only = invite is not None and bool(invite["pinned_only"])
         request = Request(
             str(connection["via"]),
             str(connection["identity"]),
             directory=connection["directory"],
             name=connection["name"],
             invite_id=invite_id,
+            pinned_only=pinned_only,
         )
         out: EntryList = []
         for rule in engine.store.trust_rules():
@@ -677,7 +686,7 @@ class RuleService:
                 "source": c["via"],
                 "rule": c["rule"],
                 "anchor": c["anchor"],
-                "detail": None,
+                "detail": self.detail(str(c["rule"]), identity),
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
@@ -692,6 +701,20 @@ class RuleService:
                 entry["listing"] = {"directory": c["directory"], "name": c["name"]}
             out.append(entry)
         return out
+
+    def detail(self, rule: str, identity: str) -> str | None:
+        """What the human wrote about a connection's peer: the label of the
+        pin that covers it, for the `pinned` rule (`auto (pinned: <label>)`).
+        Shown to the human only."""
+        row = self._engine.store.trust_rule(rule) if rule == PINNED.name else None
+        if row is None:
+            return None
+        fingerprint = _fingerprint(identity)
+        for entry in row["fields"].get("entries", []):
+            if entry.get("identity") == identity or entry.get("fingerprint") == fingerprint:
+                label = entry.get("label")
+                return None if label is None else str(label)
+        return None
 
     def expiry(self, rule: str, now: int) -> int | None:
         """When a connection ``rule`` approves now ends under its lifetime."""
@@ -835,7 +858,33 @@ class RuleService:
         if plan.widening:
             self.require_active()
             self._check_daily_total(plan.after)
+        if plan.after["kind"] == PINNED.name:
+            plan = dataclasses.replace(plan, moves=self._moves(plan.after))
         return plan
+
+    def _moves(self, pinned: Mapping[str, Any]) -> tuple[dict[str, str], ...]:
+        """Another rule's live connections whose identity ``pinned`` covers:
+        pinning is the way to move one to the pinned rule (ADR-007 Decision
+        4). Not one still being made, whose re-checks read the rule that
+        decided on it, nor one ending."""
+        moves = []
+        for c in self._engine.store.open_auto_connections():
+            if c["rule"] == PINNED.name or c["ending"] is not None or not self._settled(c):
+                continue
+            if _pinned(pinned["fields"], Request("knock", str(c["identity"]))) is Anchor.HOLDS:
+                moves.append(
+                    {"group_id": c["group_id"], "identity": c["identity"], "rule": c["rule"]}
+                )
+        return tuple(sorted(moves, key=lambda m: (m["group_id"], m["identity"])))
+
+    def _settled(self, connection: Mapping[str, Any]) -> bool:
+        """Whether the request that made a connection was carried out."""
+        store, request_id = self._engine.store, str(connection["request_id"])
+        if connection["via"] == "join":
+            approval = store.approval(request_id)
+            return approval is not None and bool(approval["status"] == "approved")
+        knock = store.knock_request(request_id)
+        return knock is not None and bool(knock["status"] == "approved")
 
     def _plan_create(self, name: str, body: Mapping[str, Any]) -> _Plan:
         spec = _spec(body.get("kind"))
@@ -902,6 +951,7 @@ class RuleService:
             "before": plan.before,
             "after": plan.after,
             "widens": plan.widening,
+            "moves": list(plan.moves),
             "hash": plan.hash,
         }
 
@@ -912,7 +962,7 @@ class RuleService:
             raise _bad("hash is required: preview the change first")
         if shown != plan.hash:
             raise ApiError(409, "stale_preview", "the rule or the change differs: preview again")
-        await self._record(plan.action, plan.name, plan.before, plan.after)
+        await self._record(plan.action, plan.name, plan.before, plan.after, moves=plan.moves)
         return self._existing(plan.name)
 
     async def disable(self, name: str, *, end_connections: bool = False) -> dict[str, Any]:
@@ -931,7 +981,7 @@ class RuleService:
         await self._record("remove", name, before, None)
         return {"name": name, "status": "removed"}
 
-    async def _record(
+    async def _record(  # noqa: PLR0913 - keyword-only options
         self,
         action: str,
         name: str,
@@ -939,6 +989,7 @@ class RuleService:
         after: dict[str, Any] | None,
         *,
         end_connections: bool = False,
+        moves: Sequence[Mapping[str, str]] = (),
     ) -> None:
         engine = self._engine
 
@@ -950,6 +1001,17 @@ class RuleService:
             else:
                 created = now if before is None else before["created_at"]
                 engine.store.put_trust_rule({**after, "created_at": created, "changed_at": now})
+                for move in moves:
+                    # The pinned rule's anchor and lifetime, from now; its
+                    # trust state and its approval time stay as they are.
+                    engine.store.move_auto_connection(
+                        move["group_id"],
+                        move["identity"],
+                        rule=name,
+                        anchor=PINNED.anchor,
+                        rule_hash=str(rule_hash(after)),
+                        expires_at=self.expiry(name, now),
+                    )
             if end_connections:
                 for c in engine.store.open_auto_connections():
                     if c["rule"] == name:
