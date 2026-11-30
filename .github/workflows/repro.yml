@@ -4,8 +4,16 @@
 name: repro
 
 on:
+  # A push that changes only documents can't change an artifact. A release
+  # doesn't rely on this run: it calls the workflow itself (workflow_call).
+  # Only paths that go into no wheel, sdist or binary belong here.
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "styles/**"
+      - "changelog.d/**"
+      - "*.md"
   pull_request:
     paths:
       - ".github/workflows/repro.yml"
