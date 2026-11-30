@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+import agentconnect_core as ac
 from agentconnect.isolation import PeerGate
 from agentconnect.runtime.errors import ApiError
 
@@ -107,6 +108,18 @@ class KindSpec:
     ceilings: Caps = CEILINGS
     anchor: str = ""
     match: Callable[[Mapping[str, Any], Request], Anchor] | None = None
+
+
+#: Recorded events, and entries of the human's list (``list`` is a method of
+#: :class:`RuleService`, so its annotations can't name it).
+EventList = list[Any]
+EntryList = list[dict[str, Any]]
+
+
+def _fingerprint(identity: str) -> str:
+    from agentconnect.runtime.engine import ac_identity_key  # noqa: PLC0415 - import cycle
+
+    return str(ac.fingerprint(ac_identity_key(identity)))
 
 
 KINDS: dict[str, KindSpec] = {}
@@ -256,6 +269,115 @@ class RuleService:
                 "mode on, so connections stay a person's, one at a time",
             )
 
+    def _told(self, kind: str, cause: str, data: dict[str, Any]) -> EventList:
+        """Record a human event in the current transaction: inside
+        ``Engine._apply`` it goes out with the batch; otherwise the caller
+        notifies the returned events once its transaction commits."""
+        engine = self._engine
+        event = engine._record(None, kind, cause, data)
+        if event is None:
+            return []
+        if engine._batch is not None:
+            engine._batch.append(event)
+            return []
+        return [event]
+
+    def approved(self, group_id: str, source: str, request_id: str) -> EventList:
+        """A rule's approval, for the human: ``auto_approved`` and an audit
+        row (ADR-007 Decision 8). Neither carries a name or a note. Call it
+        in the transaction that recorded the connection."""
+        engine = self._engine
+        auto = next(
+            (
+                c
+                for c in engine.store.auto_connections(group_id).values()
+                if c["request_id"] == request_id
+            ),
+            None,
+        )
+        if auto is None:  # pragma: no cover - called right after recording it
+            return []
+        identity = str(auto["identity"])
+        engine.safety.audit(
+            group_id if source == "join" else "",
+            "in",
+            sender=identity,
+            msg_id=request_id,
+            kind=source,
+            size=0,
+            decision="auto_approved",
+            reason=str(auto["anchor"]),
+        )
+        return self._told(
+            "auto_approved",
+            f"auto/{group_id}/{identity}/approved",
+            {
+                "rule": auto["rule"],
+                "anchor": auto["anchor"],
+                "source": source,
+                "request_id": request_id,
+                "group_id": group_id,
+                "identity": identity,
+                "fingerprint": _fingerprint(identity),
+                "detail": None,
+                "expires_at": auto["expires_at"],
+            },
+        )
+
+    def connection_ended(self, group_id: str, identity: str, reason: str) -> EventList:
+        """End a live connection a rule made, and tell the human why
+        (``auto_connection_ended``). Nothing, if it had ended already."""
+        engine = self._engine
+        auto = engine.store.auto_connections(group_id).get(identity)
+        if auto is None or not engine.store.end_auto_connection(group_id, identity, engine.now()):
+            return []
+        return self._told(
+            "auto_connection_ended",
+            f"auto/{group_id}/{identity}/{auto['approved_at']}/ended",
+            {"rule": auto["rule"], "group_id": group_id, "identity": identity, "reason": reason},
+        )
+
+    def automatic(self) -> EntryList:
+        """The connections rules made, live or ended within the audit
+        retention, for the human's ``approvals list`` (Decision 8)."""
+        engine = self._engine
+        retention = engine.safety.audit_retention_days * 86_400
+        out: EntryList = []
+        for c in engine.store.automatic_connections(engine.now() - retention):
+            group_id, identity = str(c["group_id"]), str(c["identity"])
+            member = next(
+                (m for m in engine.store.members(group_id) if m.identity == identity), None
+            )
+            state = (
+                "ended"
+                if c["ended_at"] is not None
+                else "ending"
+                if c["ending"]
+                else "verified"
+                if member is not None and member.verified
+                else "auto"
+            )
+            entry: dict[str, Any] = {
+                "request_id": c["request_id"],
+                "source": c["via"],
+                "rule": c["rule"],
+                "anchor": c["anchor"],
+                "detail": None,
+                "group_id": group_id,
+                "identity": identity,
+                "fingerprint": _fingerprint(identity),
+                "display_name": c["display_name"] or "",
+                "note": c["note"],
+                "display_name_verified": False,
+                "approved_at": c["approved_at"],
+                "expires_at": self.ends_at(c),
+                "state": state,
+            }
+            if c["directory"] is not None:
+                entry["listing"] = {"directory": c["directory"], "name": c["name"]}
+            out.append(entry)
+        return out
+
     def expiry(self, rule: str, now: int) -> int | None:
         """When a connection ``rule`` approves now ends under its lifetime."""
         row = self._engine.store.trust_rule(rule)
@@ -296,10 +418,11 @@ class RuleService:
             member = any(m.identity == identity for m in engine.store.members(group_id))
             if member:
                 with engine.store.tx():
-                    engine.store.end_auto_connection(group_id, identity, now)
+                    events = self.connection_ended(group_id, identity, "lifetime")
                     engine._enqueue(
                         "commit", group_id, {"intent": {"type": "remove", "identity": identity}}
                     )
+                engine._notify_soon(events)
             elif c["via"] == "knock":
                 # Not added yet: the approval is withdrawn, its group goes.
                 engine.knocks.add_failed(str(c["request_id"]), "lifetime")

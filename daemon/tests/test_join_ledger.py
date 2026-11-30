@@ -1463,3 +1463,31 @@ async def test_a_join_undone_without_its_instance_removes_no_other(
         current, group, payload["intent"], dict(current.payload)
     )
     assert _removals(owner, gid) == []
+
+
+async def test_a_rules_join_approval_is_told_and_audited_for_the_human(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=600)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    (told,) = [
+        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "auto_approved"
+    ]
+    assert {
+        k: told[k] for k in ("rule", "anchor", "source", "request_id", "identity", "expires_at")
+    } == {
+        "rule": "partners",
+        "anchor": "pinned",
+        "source": "join",
+        "request_id": approving["request_id"],
+        "identity": bob.client.identity,
+        "expires_at": owner.now + 600,
+    }
+    rows = [r for r in owner.engine.store.audit(limit=100) if r["decision"] == "auto_approved"]
+    assert [(r["reason"], r["sender"]) for r in rows] == [("pinned", bob.client.identity)]
+    (entry,) = owner.engine.automatic()
+    assert (entry["source"], entry["display_name"], entry["state"]) == ("join", "bob", "auto")
+    assert "listing" not in entry

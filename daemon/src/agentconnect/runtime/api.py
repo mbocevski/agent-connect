@@ -376,6 +376,26 @@ _RULE_REQUEST: dict[str, Any] = {
     "fields?": "object",
 }
 
+#: A connection a standing rule approved (ADR-007 Decision 8): the human's
+#: ``automatic`` list, next to what waits for a decision.
+_AUTOMATIC = {
+    "request_id": "str",
+    "source": "str",
+    "rule": "str",
+    "anchor": "str",
+    "detail": Opt("str"),
+    "group_id": "str",
+    "identity": "str",
+    "fingerprint": "str",
+    "display_name": "str",
+    "note": Opt("str"),
+    "display_name_verified": "bool",
+    "listing?": {"directory": "str", "name": "str"},
+    "approved_at": "int",
+    "expires_at": Opt("int"),
+    "state": "str",
+}
+
 ROUTE_SPECS: tuple[RouteSpec, ...] = (
     RouteSpec(
         "GET",
@@ -629,10 +649,12 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's "
         "name and note are claims, `known` is what this daemon already knows of its "
         "identity), and the messages the safety policy holds for approval (`messages`, "
-        "metadata only). With the agent token, `approvals` is empty and `messages` lists "
-        "only the agent's own held sends: what is held of the peers' messages, and who "
-        "knocked, is the human's to know.",
-        response={"approvals": [APPROVAL], "messages": [_HELD]},
+        "metadata only). With the human token, `automatic` lists what standing rules "
+        "approved, live or ended within the audit retention, so nothing there is taken "
+        "for a decision still to make. With the agent token, `approvals` is empty, there "
+        "is no `automatic`, and `messages` lists only the agent's own held sends: what is "
+        "held of the peers' messages, and who knocked, is the human's to know.",
+        response={"approvals": [APPROVAL], "messages": [_HELD], "automatic?": [_AUTOMATIC]},
     ),
     RouteSpec(
         "GET",
@@ -1477,7 +1499,11 @@ class ApiServer:
         if p.get(SCOPE) != "human":
             return await self.agent.approvals()
         await self.daemon.expire_held()
-        return {"approvals": self.daemon.approvals(), "messages": self.daemon.held_messages()}
+        return {
+            "approvals": self.daemon.approvals(),
+            "messages": self.daemon.held_messages(),
+            "automatic": self.daemon.automatic(),
+        }
 
     async def _held_message(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         await self.daemon.expire_held()

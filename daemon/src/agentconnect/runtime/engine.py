@@ -220,6 +220,8 @@ HUMAN_EVENTS = (
             # the rule set's shape, which an injected agent could repeat.
             "rule_changed",
             "rule_cap_reached",
+            "auto_approved",
+            "auto_connection_ended",
             "rules_inert",
         }
     )
@@ -3373,8 +3375,10 @@ class Engine:
                 "rule_hash": approval.hash,
                 "approved_at": self.now(),
                 "expires_at": self.rules.expiry(approval.rule, self.now()),
+                "display_name": verified.display_name,
             }
         )
+        self.rules.approved(group_id, "join", request_id)
         self._approve_join(request_id)
         return True
 
@@ -5168,6 +5172,11 @@ class Engine:
             {"frame": {"t": "join", "invite_id": invite_id, "env": env}, "msg_id": msg_id},
         )
         return {"invite_id": invite_id, "status": "pending", "meta": meta}
+
+    def automatic(self) -> list[dict[str, Any]]:
+        """**Human-only.** What the standing rules approved (ADR-007
+        Decision 8): ``approvals list``'s ``automatic``."""
+        return self.rules.automatic()
 
     def approvals(self) -> list[dict[str, Any]]:
         """**Human-only.** Join requests (``kind: join``), then knocks

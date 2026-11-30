@@ -26,11 +26,13 @@ from agentconnect.ownerfile import OwnerFetch
 from agentconnect.relay import NotConnectedError, RelayError, b64, unb64
 from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.engine import (
+    HUMAN_EVENTS,
     DaemonError,
     Engine,
     RateLimitedError,
     TransientError,
     _envelope_problem,
+    ac_identity_key,
 )
 from agentconnect.runtime.knocks import (
     GIVE_UP_SECS,
@@ -1824,11 +1826,13 @@ def put_rule(
     )
 
 
-async def rule_knock(world: World, owner: Node, client: ac.Client | None = None) -> dict[str, Any]:
+async def rule_knock(
+    world: World, owner: Node, client: ac.Client | None = None, **kw: Any
+) -> dict[str, Any]:
     """Knock on a new door of ``owner``; the request as stored."""
     door = world.door()
     door_id = owner.add_door(door)
-    await owner.deliver(door_id, world.sealed(door, client))
+    await owner.deliver(door_id, world.sealed(door, client, **kw))
     rows = [r for r in owner.engine.store.knock_requests() if r["door_id"] == door_id]
     assert len(rows) == 1
     return rows[0]
@@ -2454,3 +2458,122 @@ async def test_rule_uses_no_window_counts_are_purged(world: World, kinds: None) 
     world.clock.advance(1)
     await owner.knocks.step()
     assert owner.engine.store.rule_uses_since("partners", 0) == 0
+
+
+# -- oversight (ADR-007 Decision 8) -----------------------------------------------------
+
+
+async def test_a_rules_knock_approval_is_told_and_audited_for_the_human(
+    world: World, kinds: None
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 600}, identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    (told,) = owner.events("auto_approved")
+    assert told == {
+        "rule": "partners",
+        "anchor": "pinned",
+        "source": "knock",
+        "request_id": row["request_id"],
+        "group_id": row["group_id"],
+        "identity": bob.identity,
+        "fingerprint": ac.fingerprint(ac_identity_key(bob.identity)),
+        "detail": None,
+        "expires_at": owner.engine.now() + 600,
+    }
+    assert "display_name" not in told
+    assert "note" not in told
+    audit = [
+        (r["decision"], r["reason"], r["sender"])
+        for r in owner.engine.store.audit(limit=100)
+        if r["decision"] == "auto_approved"
+    ]
+    assert audit == [("auto_approved", "pinned", bob.identity)]
+    # The agent hears of the connection only from member_joined.
+    assert {"auto_approved", "auto_connection_ended"} <= HUMAN_EVENTS
+
+
+async def test_a_lifetime_end_and_a_departure_are_told_to_the_human(
+    world: World, kinds: None
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 600)
+    world.clock.advance(600)
+    await owner.knocks.step()
+    assert owner.events("auto_connection_ended") == [
+        {"rule": "partners", "group_id": gid, "identity": bob, "reason": "lifetime"}
+    ]
+    # A second connection, whose peer leaves.
+    owner2 = world.node("owner2")
+    rules_on(owner2)
+    gid2, carol = await connected(world, owner2, None)
+    owner2.engine.store.set_members(gid2, {owner2.engine.me: ("owner", [])})
+    owner2.engine.groups.member_gone(gid2, {carol})
+    assert owner2.events("auto_connection_ended") == [
+        {"rule": "partners", "group_id": gid2, "identity": carol, "reason": "left"}
+    ]
+
+
+async def test_the_open_anchor_is_never_the_agents(world: World, kinds: None) -> None:
+    """ADR-007 Decision 6: the main agent learns nothing of an open-door
+    connection's anchor; the human's list says it."""
+    owner = world.node("owner")
+    rules_on(owner)
+    put_rule(owner, "door", "open")
+    row = await rule_knock(world, owner)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    info = await owner.rt.agent.group_info(gid)
+    (member,) = [m for m in info["members"] if m["identity"] == row["identity"]]
+    assert (member["trust"], member["anchor"]) == ("auto", None)
+    (entry,) = owner.engine.automatic()
+    assert entry["anchor"] == "open"
+
+
+async def test_approvals_list_the_automatic_ones_for_the_human_only(
+    world: World, kinds: None
+) -> None:
+    from agentconnect.runtime.api import ApiServer  # noqa: PLC0415
+    from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 600}, identities=[bob.identity])
+    row = await rule_knock(world, owner, bob, note="hi")
+    server = ApiServer(owner.engine)
+    data = owner.engine.config.data_dir
+    tokens = {
+        s: (data / f).read_text(encoding="ascii").strip()
+        for s, f in (("agent", API_TOKEN_FILE), ("human", HUMAN_TOKEN_FILE))
+    }
+
+    async def get(scope: str) -> Any:
+        _status, out = await server.handle(
+            "GET", "/v0/approvals", {"authorization": f"Bearer {tokens[scope]}"}, b""
+        )
+        return out
+
+    assert "automatic" not in await get("agent")
+    human = await get("human")
+    assert human["approvals"] == []
+    (entry,) = human["automatic"]
+    assert entry == {
+        "request_id": row["request_id"],
+        "source": "knock",
+        "rule": "partners",
+        "anchor": "pinned",
+        "detail": None,
+        "group_id": row["group_id"],
+        "identity": bob.identity,
+        "fingerprint": entry["fingerprint"],
+        "display_name": "Bob's agent",
+        "note": "hi",
+        "display_name_verified": False,
+        "listing": {"directory": DIR, "name": NAME},
+        "approved_at": owner.engine.now(),
+        "expires_at": owner.engine.now() + 600,
+        "state": "auto",
+    }
