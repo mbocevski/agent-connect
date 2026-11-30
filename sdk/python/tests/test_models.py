@@ -94,6 +94,28 @@ def test_text_is_framed_unless_the_group_turns_it_off(make_payload: Payload) -> 
     assert empty.text == "", "nothing to frame"
 
 
+def test_a_sender_a_rule_connected_is_auto_and_not_verified(make_payload: Payload) -> None:
+    sender = {"identity": "ac:v0:p", "instance_id": "i1", "display_name": None, "verified": False}
+    trust = {"self": "unverified", "verified_members": 0, "auto_members": 1, "members": 2}
+    msg = parse_payload(
+        make_payload(sender={**sender, "trust": "auto", "anchor": "pinned"}, trust_state=trust)
+    )
+    assert isinstance(msg, Message)
+    assert (msg.sender.verified, msg.sender.trust, msg.sender.anchor) == (False, "auto", "pinned")
+    assert msg.trust_state.auto_members == 1
+    # A daemon from before standing rules sends neither.
+    old = parse_payload(make_payload(sender={**sender, "verified": True}))
+    assert isinstance(old, Message)
+    assert (old.sender.trust, old.sender.anchor, old.trust_state.auto_members) == (
+        "verified",
+        None,
+        0,
+    )
+    odd = parse_payload(make_payload(sender={**sender, "trust": "trusted", "anchor": 1}))
+    assert isinstance(odd, Message)
+    assert (odd.sender.trust, odd.sender.anchor) == ("unverified", None)
+
+
 def test_sender_without_a_name_is_labelled_by_identity(make_payload: Payload) -> None:
     payload = make_payload()
     payload["sender"]["display_name"] = None
