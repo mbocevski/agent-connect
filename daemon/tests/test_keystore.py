@@ -52,7 +52,7 @@ class MemoryKeyring(keyring.backend.KeyringBackend):
 class BrokenPriority(MemoryKeyring):
     @property
     @override
-    def priority(self) -> float:  # ty: ignore[invalid-property-type-override]
+    def priority(self) -> float:  # ty: ignore[incompatible-property-override]
         raise RuntimeError
 
 
