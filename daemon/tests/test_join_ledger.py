@@ -1373,3 +1373,93 @@ async def test_a_sent_add_confirmed_after_its_rule_stopped_approving_is_undone(
     assert removes[0]["identity"] == bob.client.identity
     assert owner.engine.store.auto_connections(gid)[bob.client.identity]["ended_at"] is not None
     assert owner.engine.rules.next_end() is None
+
+
+async def _sent_then_withdrawn(owner: Owner, rng: random.Random) -> tuple[Any, ...]:
+    """A rule's join whose Add was sent, then its rule disabled, then the
+    Add confirmed (bob a member): the follow-ups are about to run."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    gid = group_of(owner, url)
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    (row,) = [r for r in owner.engine.store.outbox() if r.kind == "commit"]
+    payload = dict(row.payload)
+    owner.engine.client._set_time_for_testing(owner.now)
+    assert owner.engine._build_commit(row, group, payload)
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.client.identity: ("member", [])}
+    )
+
+    async def accepted(_frame: dict[str, Any], _msg_id: str, **_kw: Any) -> dict[str, Any]:
+        return {"t": "accepted"}
+
+    owner.monkeypatch.setattr(owner.engine, "_request", accepted)
+    return bob, approving, gid, group, row, payload
+
+
+def _removals(owner: Owner, gid: str) -> list[dict[str, Any]]:
+    return [
+        r.payload["intent"]
+        for r in owner.engine.store.outbox()
+        if r.group_id == gid
+        and r.kind == "commit"
+        and r.payload["intent"]["type"].startswith("remove")
+    ]
+
+
+async def test_the_agent_hears_nothing_of_a_rule_when_a_join_is_undone(
+    owner: Owner, rng: random.Random
+) -> None:
+    """ADR-007: a rule's name, and that a rule was involved, are the human's."""
+    _bob, _approving, _gid, group, row, payload = await _sent_then_withdrawn(owner, rng)
+    current = owner.engine.store.outbox_row(row.seq)
+    assert current is not None
+    assert not await owner.engine._commit_followups(
+        current, group, payload["intent"], dict(current.payload)
+    )
+    await owner.engine._row_failed(current, owner.engine._fail_codes.pop(row.seq, "failed"))
+    (failed,) = [
+        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "commit_failed"
+    ]
+    assert failed == {"intent": "add", "code": "not_built"}
+    assert "rule" not in json.dumps(failed)
+
+
+async def test_a_join_undone_twice_queues_one_removal(owner: Owner, rng: random.Random) -> None:
+    """The follow-ups run again after a crash: the removal isn't queued twice
+    (a second would fail to build and tell the agent so)."""
+    bob, approving, gid, group, row, payload = await _sent_then_withdrawn(owner, rng)
+    for _ in range(2):
+        current = owner.engine.store.outbox_row(row.seq)
+        assert current is not None
+        assert not await owner.engine._commit_followups(
+            current, group, payload["intent"], dict(current.payload)
+        )
+    instance = approving["instance_id"]
+    assert _removals(owner, gid) == [
+        {"type": "remove_instances", "identity": bob.client.identity, "instances": [instance]}
+    ]
+
+
+async def test_a_join_undone_without_its_instance_removes_no_other(
+    owner: Owner, rng: random.Random
+) -> None:
+    """With no instance recorded, removing the identity would take the
+    human-approved instances of it too: nothing is removed."""
+    _bob, approving, gid, group, row, payload = await _sent_then_withdrawn(owner, rng)
+    owner.engine.store._db.execute(
+        "UPDATE approvals SET instance_id = NULL WHERE request_id = ?", (approving["request_id"],)
+    )
+    current = owner.engine.store.outbox_row(row.seq)
+    assert current is not None
+    assert not await owner.engine._commit_followups(
+        current, group, payload["intent"], dict(current.payload)
+    )
+    assert _removals(owner, gid) == []

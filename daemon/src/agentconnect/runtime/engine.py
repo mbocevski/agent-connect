@@ -4871,20 +4871,30 @@ class Engine:
     ) -> None:
         """Remove again a joiner the relay added after its approval was
         withdrawn: the connection ends, a still-running approval fails (which
-        gives back its use), and nothing goes to the joiner."""
+        gives back its use), and nothing goes to the joiner. The agent hears
+        only that the Add didn't go through (``not_built``): that a rule was
+        involved is the human's (ADR-007 Decision 2). Run again after a
+        crash, it queues no second removal."""
         identity = str(approval["identity"])
-        self._fail_codes[row.seq] = "rule_withdrawn"
+        instance = approval.get("instance_id")
+        self._fail_codes[row.seq] = "not_built"
         with self.store.tx():
-            self._fail_intent(intent, "rule_withdrawn")
+            self._fail_intent(intent, "not_built")
             self.store.end_auto_connection(group.group_id, identity, self.now())
-            instance = approval.get("instance_id")
-            removal: dict[str, Any] = (
-                {"type": "remove_instances", "identity": identity, "instances": [str(instance)]}
-                if instance
-                else {"type": "remove", "identity": identity}
+            removal = {"type": "remove_instances", "identity": identity, "instances": [instance]}
+            queued = any(
+                r.kind == "commit"
+                and r.group_id == group.group_id
+                and r.payload["intent"] == removal
+                for r in self.store.outbox()
             )
-            self._enqueue("commit", group.group_id, {"intent": removal})
-        LOG.info("join_withdrawn_after_add")
+            if instance and not queued:
+                self._enqueue("commit", group.group_id, {"intent": removal})
+        if not instance:
+            # Removing the identity would take its human-approved instances
+            # too: the human removes it, if need be (as for _welcome_failed).
+            LOG.warning("join_withdrawn_no_instance")
+        LOG.info("join_withdrawn_after_add", reason="rule_withdrawn")
 
     def _welcome_failed(
         self, row: OutboxRow, group: GroupRow, intent: dict[str, Any], approval: dict[str, Any]
