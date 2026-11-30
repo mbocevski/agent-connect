@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "boundary-spike"
+version = "0.0.0"
+requires-python = ">=3.12"
+description = "Throwaway prototype for spike A (ADR-011): not a product package."
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+
+[dependency-groups]
+dev = ["maturin>=1.16,<2", "pytest>=8", "pytest-asyncio>=1.5", "pytest-timeout>=2"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+timeout = 60
