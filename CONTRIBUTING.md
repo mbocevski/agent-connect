@@ -41,12 +41,16 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
 To merge several PRs, use `just merge-train <pr-number> [<pr-number>...]`. It
 takes them in order: `just update-branch` if the PR is behind, a wait for its
 checks of up to 90 minutes (only the newest run of each workflow counts, so a run
-that a newer one replaced doesn't stop it), then `just merge`. It stops at the first PR with a
-rebase conflict, a failed check, a timeout or a refusal, says which and why,
-pushes nothing for that PR and doesn't start the ones after it. It adds no way
-around a gate. The rebase runs in the worktree that has the PR's branch, or in a
-temporary one under `target/` when none does, so run it where your signing key
-is unlocked, and expect the `pre-push` hook's test run for each PR it rebases.
+that a newer one replaced doesn't stop it), then `just merge`. For a PR that
+changes only documents (the base branch's `scripts/changes.py` finds no job to
+run) it doesn't wait for pending CodeQL checks, since nothing they scan has
+changed; a failed one still stops it, and the push to `main` is scanned. The
+train stops at the first PR with a rebase conflict, a failed check, a timeout or
+a refusal, says which and why, pushes nothing for that PR and doesn't start the
+ones after it. It adds no way around a gate. The rebase runs in the worktree
+that has the PR's branch, or in a temporary one under `target/` when none does,
+so run it where your signing key is unlocked, and expect the `pre-push` hook's
+test run for each PR it rebases.
 
 ## Merge gating
 

@@ -11,6 +11,10 @@
 # one under target/ when none does, since update-branch signs locally. A rebase
 # that stops on a conflict is aborted, so the branch stays as it was.
 #
+# One wait is shorter: for a PR that changes only documents, pending CodeQL
+# checks aren't waited for, since none of the languages it scans can have
+# changed. A failed one still stops the train.
+#
 # usage: scripts/merge-train.sh <pr-number> [<pr-number>...]
 set -euo pipefail
 
@@ -148,11 +152,34 @@ current_checks() {
         ))' <<<"$listed" 2>/dev/null
 }
 
+# Succeeds when the commits about to be merged change only documents: the base
+# branch's copy of scripts/changes.py, never the PR's own, finds no job that
+# needs to run. Anything that can't be established counts as not.
+docs_only() {
+    local paths flags script
+    git fetch --quiet "$remote" "+refs/heads/$base:refs/remotes/$remote/$base" >/dev/null 2>&1 || return 1
+    if ! git cat-file -e "$expected^{commit}" 2>/dev/null; then
+        git fetch --quiet "$remote" "refs/heads/$branch" >/dev/null 2>&1 || return 1
+    fi
+    # --no-renames lists both paths of a rename, as the CI job does.
+    paths="$(git diff --no-renames --name-only "refs/remotes/$remote/$base...$expected" 2>/dev/null)" || return 1
+    [[ -n "$paths" ]] || return 1
+    script="$(git show "refs/remotes/$remote/$base:scripts/changes.py" 2>/dev/null)" || return 1
+    flags="$(python3 -I -c "$script" classify <<<"$paths" 2>/dev/null)" || return 1
+    grep -q '^run_[a-z]*=false$' <<<"$flags" || return 1
+    ! grep -q '^run_[a-z]*=true$' <<<"$flags"
+}
+
 # Polls until every check has finished, every required one passed and nothing
 # failed. Right after a push GitHub may still show the old head, or only some
 # of the new one's checks, so green alone isn't enough.
 wait_for_checks() {
     local start="$SECONDS" checks failed pending required missing check bucket
+    local unawaited='^$'
+    if docs_only; then
+        unawaited='^(CodeQL|Analyze \([a-z-]+\))$'
+        step checks "documents only: not waiting for pending CodeQL"
+    fi
     while :; do
         if view; then
             if [[ "$head" == "$expected" ]]; then
@@ -164,7 +191,8 @@ wait_for_checks() {
             if [[ "$rebased" == 0 ]] && jq -e 'type == "array"' <<<"$checks" >/dev/null 2>&1; then
                 failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")"
                 [[ -z "$failed" ]] || stop "failed checks: $failed"
-                pending="$(jq -r '[.[] | select(.bucket == "pending")] | length' <<<"$checks")"
+                pending="$(jq -r --arg skip "$unawaited" \
+                    '[.[] | select(.bucket == "pending" and (.name | test($skip) | not))] | length' <<<"$checks")"
                 missing=0
                 required=0
                 while IFS= read -r check; do

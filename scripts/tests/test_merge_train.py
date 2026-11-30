@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "merge-train.sh"
+CHANGES = Path(__file__).resolve().parents[1] / "changes.py"
 JUSTFILE = Path(__file__).resolve().parents[2] / "justfile"
 CONTRIBUTING = Path(__file__).resolve().parents[2] / "CONTRIBUTING.md"
 pytestmark = pytest.mark.skipif(
@@ -162,8 +163,9 @@ class Train:
         """A pushed branch with one commit, not checked out anywhere."""
         self.git("switch", "-q", "-c", name, "main")
         path = self.repo / (file or f"{name}.txt")
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-        self.git("add", path.name)
+        self.git("add", str(path.relative_to(self.repo)))
         self.git("commit", "-q", "-m", f"add {path.name}")
         self.git("push", "-q", "origin", name)
         head = self.git("rev-parse", "HEAD")
@@ -468,6 +470,105 @@ def test_it_waits_for_checks_that_are_still_pending(train: Train) -> None:
     assert result.returncode == 0, result.stderr
     assert train.calls().count("sleep") == 2
     assert train.recipes() == ["merge 1"]
+
+
+CODEQL_PENDING = [
+    *GREEN,
+    {"name": "Analyze (rust)", "bucket": "pending"},
+    {"name": "Analyze (actions)", "bucket": "pending"},
+    {"name": "CodeQL", "bucket": "pending"},
+]
+
+
+def with_classifier(train: Train, script: str | None = None) -> None:
+    """Put scripts/changes.py on the base branch."""
+    path = train.repo / "scripts" / "changes.py"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(script or CHANGES.read_text(encoding="utf-8"), encoding="utf-8")
+    train.git("add", "scripts/changes.py")
+    train.git("commit", "-q", "-m", "add the classifier")
+    train.git("push", "-q", "origin", "main")
+
+
+def docs_pr(train: Train, file: str = "docs/notes.md", **overrides: Any) -> None:
+    head = train.branch("feat-1", file)
+    train.prs(p1={"branch": "feat-1", "head": head, **overrides})
+
+
+def test_a_documents_only_pr_doesnt_wait_for_pending_codeql(train: Train) -> None:
+    with_classifier(train)
+    docs_pr(train, checks=[CODEQL_PENDING])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 0, result.stderr
+    assert "documents only: not waiting for pending CodeQL" in result.stdout
+    assert train.recipes() == ["merge 1"]
+
+
+@pytest.mark.parametrize("name", ["Analyze (rust)", "CodeQL"])
+def test_a_failed_codeql_check_still_stops_a_documents_only_pr(train: Train, name: str) -> None:
+    with_classifier(train)
+    docs_pr(train, checks=[[*GREEN, {"name": name, "bucket": "fail"}]])
+    result = train.run("1")
+    assert result.returncode == 1
+    assert f"failed checks: {name}" in result.stderr
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize("name", ["lint", "build (x86_64-a)", "Analyze everything"])
+def test_a_documents_only_pr_still_waits_for_every_other_check(train: Train, name: str) -> None:
+    with_classifier(train)
+    docs_pr(train, checks=[[GREEN[0], {"name": name, "bucket": "pending"}]])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+def test_a_documents_only_pr_still_needs_the_required_check(train: Train) -> None:
+    with_classifier(train)
+    docs_pr(train, checks=[[{"name": "CodeQL", "bucket": "pending"}]])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize(
+    "file", ["README.md", "docs/cli.md", "daemon/README.md", "feat.txt", ".github/x.yml"]
+)
+def test_a_pr_that_runs_any_job_waits_for_codeql(train: Train, file: str) -> None:
+    with_classifier(train)
+    docs_pr(train, file, checks=[CODEQL_PENDING])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+def test_without_a_classifier_on_the_base_it_waits_for_codeql(train: Train) -> None:
+    docs_pr(train, checks=[CODEQL_PENDING])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert train.recipes() == []
+
+
+def test_a_failing_classifier_means_it_waits_for_codeql(train: Train) -> None:
+    with_classifier(train, "raise SystemExit(1)\n")
+    docs_pr(train, checks=[CODEQL_PENDING])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert train.recipes() == []
+
+
+def test_the_prs_own_classifier_is_not_the_one_that_decides(train: Train) -> None:
+    """A PR that says everything is a document still waits."""
+    with_classifier(train)
+    forged = "print('run_rust=false')\n"
+    head = train.branch("feat-1", "scripts/changes.py", forged)
+    train.git("switch", "-q", "feat-1")
+    train.prs(p1={"branch": "feat-1", "head": head, "checks": [CODEQL_PENDING]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert train.recipes() == []
 
 
 def test_green_checks_without_the_required_one_arent_enough(train: Train) -> None:
