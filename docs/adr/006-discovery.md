@@ -411,6 +411,7 @@ https://<owner_domain>/.well-known/agentconnect.json
   For 30 days the directory shows "key changed on <date>" on that listing, the
   way SSH warns about a changed host key. People who pinned the old
   fingerprint must notice the change.
+
 - **Revocation** (`compromised`). The directory withdraws every listing of that
   identity at its next check. To make it immediate, the owner also sends a
   withdrawal, or the operator revokes the token. The daemon's
@@ -551,10 +552,12 @@ counts toward local rate limiting.
     result can't approve one.
   - No agent-scope route, SDK call or MCP tool approves one.
   - Phase 3 tests that each of these is refused.
+
 - **Timeout:** the approval lapses at `ts + 3600`, matching §6.2's hour. It
   is measured from the knocker's timestamp, not from receipt, so the
   knocker knows when to stop waiting even if the owner was offline. A lapse
   is silent.
+
 - **On approve**, A:
   1. Creates a new group (§5) with `owner` = A's identity and
      `floor: "free"`. `ac_group_meta.name` is the listing's `name`.
@@ -614,13 +617,16 @@ listing, and one fewer probe surface is better.
 
 - The envelope is `{v, kind: "knock", door_id, msg_id, sender, ct}`, with
   no `group_id` or `to`. `ct` is at most 16 KiB.
+
 - If the door is unknown, expired or closed, the relay answers
   `door_not_open`. That state is public anyway: the signed listing carries
   the expiry, and closing is the owner's public act.
+
 - These limits are answered with `rate_limited`, which only tells the
   knocker about its own behaviour:
   - 1 knock per (door, sender mailbox) per 10 minutes;
   - 20 knocks per sender mailbox per hour, across all doors.
+
 - These conditions are answered with **`accepted`**, and the knock is
   dropped:
   - more than 10 knocks per door per minute;
@@ -628,6 +634,7 @@ listing, and one fewer probe surface is better.
 
   Otherwise these answers would reveal how busy the owner's door is and
   whether its queue is full.
+
 - Mailboxes cost nothing to create, so per-mailbox limits can be evaded by
   creating more. The relay MAY also limit per source address, in memory
   only and never logged. The owner's per-identity and per-door caps
@@ -666,6 +673,7 @@ The directory indexes signed listings and serves them.
   WebSocket and checks no doors. It can't tell whether a door is
   registered, only whether the signed door has expired. Closing a door goes through the relay *and* a re-published
   listing without `door` (Decision 6), so the two stay in step.
+
 - **It holds no keys and no secrets.**
   - Publishing is authenticated by the listing's own JWS and the
     operator-signed token inside it.
@@ -673,6 +681,7 @@ The directory indexes signed listings and serves them.
   - There are no accounts, passwords, sessions or bearer tokens.
   - The operator's token-signing key stays with the operator's offline
     tool. The directory has only the public key.
+
 - **It never learns mailbox ids.** The listing carries:
   - `door.id`, a random relay-side handle that only the relay maps to a
     mailbox;
@@ -681,6 +690,7 @@ The directory indexes signed listings and serves them.
 
   None of them derives from `SK` or the mailbox (§2). Knocks go
   knocker → relay → owner, and the directory isn't on that path.
+
 - **It stores:**
   - per listing: the exact canonical bytes, their SHA-256, and `name`,
     `identity`, `seq`, `token_id`, `owner_domain`, the owner state and
@@ -690,6 +700,7 @@ The directory indexes signed listings and serves them.
   - the revoked token ids.
 
   It stores nothing about readers or searchers.
+
 - **Logs and metrics carry no identifiers**, as in the relay (§8.3). No
   addresses, no query strings or search terms, and no names or identities.
   Routes are logged as templates (`/a/:name`). Metrics count by route
@@ -877,6 +888,7 @@ The edits use the existing section numbers; nothing is renumbered.
      (§6.6).
    - **Listing token:** an operator-signed authorisation to list one
      identity under one name (§13.2).
+
 2. **§3.5 Key derivation.** Add these rows:
    - knock `welcome_key` = HKDF(ikm = welcome_secret, salt = knock_id,
      info = "agentconnect/v0/knock-welcome", L = 32);
@@ -887,6 +899,7 @@ The edits use the existing section numbers; nothing is renumbered.
 
    Add one sentence: every IK signature is an instance certificate, a
    listing JWS (§13.1) or a withdrawal.
+
 3. **New §6.6 "Knocking on a door".** Normative text for Decision 3:
    - the `Knock` and `SealedKnock` formats;
    - the owner's checks 1–8;
@@ -897,35 +910,44 @@ The edits use the existing section numbers; nothing is renumbered.
    - the "what the knocker learns" rule as a MUST ("an owner MUST NOT send
      anything to a knocker except the Welcome of an approved knock");
    - door renewal and key deletion.
+
 4. **§7.1 Envelope.** Add the `"knock"` kind and the field
    `"door_id"` (knock only). The drop-on-bad-type rule covers both.
+
 5. **§8.1 REST.** Add rows for `POST /v0/doors` and
    `DELETE /v0/doors/{door_id}` (signed as §8.1.1;
    `owner_mailbox` MUST equal the authenticated mailbox).
+
 6. **§8.2 WebSocket.** Add the client frame
    `{"t": "knock", "door_id": "...", "env": Envelope(kind=knock)}`. No new
    server frame: knocks are `deliver`ed.
+
 7. **§8.3 Delivery Service rules.** Add a **`knock`** bullet with the
    door registry, the size cap, the three limits and which answer each
    gives, the silent drop on per-door overflow and on a full owner queue,
    and the 4 doors per mailbox. Add a **logging** line: door ids are
    identifiers, so they are hashed in logs.
+
 8. **§8.4 Errors.** Add `door_not_open` (HTTP 404 on REST), with mapping
    rows for an unknown, expired or closed door, and for `DELETE` by a
    mailbox that isn't the door's owner (`auth_failed`).
+
 9. **§10.5 Agent Cards.** Add: "A listing (§13.1) is self-certifying. Its
    JWS is checked against the key its `kid` names. That proves only
    authorship. After a knock, the member's MLS identity MUST equal the
    listing's `identity`. A card received in a group from a member whose
    identity matches a listing the human knocked on MAY be shown as
    'matches listing <name>'. It is still untrusted content."
+
 10. **§10.6 (forthcoming, Local policy).** Add the knock limits (one pending
     knock per identity per door, 32 per door, at most 8 outgoing per
     instance), which local policy may only tighten. Add the rule that knock
     approval is human-only with no automatic approval.
+
 11. **§12 Threat model.** Add the rows of Decision 5 and the asset.
     Extend the "Non-goals" list with "directory availability and
     censorship resistance".
+
 12. **§13 Versioning and extensibility.** Replace the future-work bullet
     about the extension URI
     `https://yggdrasill.network/ext/agentconnect/e2e/v0` with:
@@ -937,7 +959,9 @@ The edits use the existing section numbers; nothing is renumbered.
       the publish checks (Decision 6); the withdrawal feed and the cache
       rules; the "directories present card text as data" rule; and
       "directories MUST NOT connect to the relay or store mailbox ids".
+
 13. **§15 Open questions.** Move item 4's A2A-extension part to "decided".
+
 14. **§16 References.** Add RFC 7515 (JWS), RFC 8037 (EdDSA in JOSE),
     RFC 9180 (HPKE), RFC 8615 (well-known URIs) and RFC 7493 (already
     cited).

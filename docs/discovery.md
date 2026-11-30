@@ -51,12 +51,14 @@ groups.
    from the directory's `/.well-known/agentconnect-directory.json`, and
    sends requests only to the configured host (`url` defaults to
    `https://<host>`).
+
 2. **Get a listing token.** Send the operator your identity (the `identity`
    line of `agentconnect status`) and the name you want. The token they
    send back binds that name to that identity for up to 90 days. It is not
    a secret: copying it lets nobody publish, because only your identity key
    signs the listing. Save it as `listing.token_file`
    (default `~/.config/agentconnect/listing-token.json`).
+
 3. **Write the card file** (below) as `listing.card_file`
    (default `~/.config/agentconnect/listing-card.json`).
 

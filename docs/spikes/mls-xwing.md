@@ -455,41 +455,52 @@ These aren't applied here; they need the maintainer's review.
    - Freeze test vectors only once the next provider release (with the new
      HPKE-PQ derivation) is out. Done on 2026-10-18 with the patched
      provider; the door-key vectors now use the new derivation.
+
 2. **§3.1 and §6.2 step 3: key lengths.** Add "every HPKE public key in a
    KeyPackage or LeafNode MUST have the suite's public key length (1216
    bytes for X-Wing) and is checked before MLS processing". This is defence
    in depth. It was needed until the libcrux fix shipped, and stays after it.
+
 3. **§3.1 Required extensions.** Note that `RequiredCapabilities` doesn't
    enforce presence; the existing MUST on `ac_instance_cert` stands.
    `ratchet_tree` may stay in the list (it's accepted) or be dropped as a
    default extension.
+
 4. **§3.5.** Remove the `invite_psk` row.
+
 5. **§6.1.** Remove "B stores `invite_psk` …". B keeps `welcome_key` until
    it joins or the invite expires.
+
 6. **§6.2 step 5.** The commit carries `Add(B.key_package)`, plus
    GroupContextExtensions when §9.1's floor switch applies, and no PSK.
    - Step 6: send `WrappedWelcome` (envelope `kind: welcome_wrapped`).
    - Add the reason: a PSK proposal would require every existing member to
      hold the invite PSK.
+
 7. **§6.3.** Unwrap with `welcome_key` and abort on AEAD failure. Note that
    any failure processing a Welcome consumes B's KeyPackage, so a retry needs
    a new KeyPackage and JoinRequest. Replace "with the stored PSK" and the
    PSK-deletion bullet with "delete `welcome_key` and the invite secret".
+
 8. **§6.4.** Make the AEAD wrap the normative mode, rename the section
    (no longer a fallback), and remove the "decided in the spike" sentence.
    Make `welcome_wrapped` the only Welcome envelope kind in v0.
+
 9. **§8.3 commit ordering.** Add "a sender MUST NOT merge its own commit
    until the relay confirms it (`accepted`, or its own commit delivered
    back)". On `epoch_conflict` it calls `clear_pending_commit` as already
    described.
+
 10. **§9.2 Remove self.** Replace with "a Remove proposal for its own leaf,
     sent as PrivateMessage and committed by any other member". Note that
     SelfRemove needs PublicMessage in OpenMLS 0.9 and isn't used in v0. A
     sole remaining member only deletes its state.
+
 11. **§9.2 Policy change.** A GroupContextExtensions proposal replaces the
     whole set: it MUST carry `ac_group_meta` and `RequiredCapabilities` along
     with the new `ac_group_policy`. Receivers check that the immutable parts
     are unchanged.
+
 12. **§15.** Resolve questions 1 (AEAD), 2 (no SelfRemove under
     PrivateMessage) and 3 (per the §3.1 choice).
 

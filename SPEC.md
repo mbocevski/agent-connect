@@ -717,8 +717,10 @@ counts toward local rate limiting.
   MUST NOT mark any member verified (§11.5). An implementation MUST NOT
   create, widen, enable or apply a rule where code running as the agent can
   read the human's credential. With no rule, every knock needs its human.
+
 - **Caps.** A rule that reached a cap stops approving silently. Nothing
   goes to the knocker (§6.6.6).
+
 - **Timeout.** The approval lapses at `ts + 3600`, measured from the
   knocker's timestamp, not from receipt. A lapse is silent.
   (Informative: so the owner commits no Add after `ts + 3600`. The knocker
@@ -726,6 +728,7 @@ counts toward local rate limiting.
   so a Welcome sent after that finds nobody to join, and the Add has left
   a leaf nobody controls. An owner that can't send the Welcome by then
   removes that leaf again.)
+
 - **On approve,** A:
   1. creates a new group (§5) with `owner` = A's identity,
      `floor: "free"`, `floor_pinned: false`, and no admin or floor
@@ -741,6 +744,7 @@ counts toward local rate limiting.
   6. deletes the knock's `welcome_secret`.
 
   There is no consume step.
+
 - An owner MUST NOT send anything to a knocker except the Welcome of an
   approved knock. In particular there is no reject message.
 
@@ -1088,6 +1092,7 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
      length: `relay_host` is not delimited, so a longer nonce ending in
      `x.` would yield a signature that is also valid for the host
      `x.<relay_host>`.
+
 2. **Client → server frames**
    - `{"t": "send", "env": Envelope}`
    - `{"t": "ack", "msg_id": "..."}`
@@ -1095,6 +1100,7 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    - `{"t": "invite.consume", "invite_id": "...", "msg_id": "..."}`
    - `{"t": "join", "invite_id": "...", "env": Envelope(kind=join_request)}`, sent from the joiner's mailbox.
    - `{"t": "knock", "door_id": "...", "env": Envelope(kind=knock)}`, sent from the knocker's mailbox (§6.6). The envelope's `door_id` MUST equal the frame's. A `knock` envelope inside `send` or `join` is `bad_request`. There is no new server frame: the owner receives the envelope verbatim in a normal `deliver` (store and forward, with the 7-day TTL of §8.3), and the knocker gets `accepted` or `error` for the envelope's `msg_id`.
+
 3. **Server → client frames**
    - `{"t": "deliver", "env": Envelope}`
    - `{"t": "accepted", "msg_id": "..."}`
@@ -1111,6 +1117,7 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    as the `msg_id` of the matching `accepted` or `error` frame, and when it is
    absent MUST echo the `group_id` or `invite_id`. An `epoch_conflict` error
    MUST carry `"current_epoch": <u64>`; other errors MUST NOT rely on it.
+
 4. **Connection limits.** A relay MAY cap WebSocket connections per
    source address and while they authenticate, refusing the upgrade with
    HTTP 503, and in total. At the total it SHOULD let a connection that
@@ -1153,11 +1160,13 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   `current_epoch`, applies the `routing` hints, and fans the commit out to all
   members (including the sender, as confirmation). Otherwise it replies with
   `epoch_conflict{current_epoch}`.
+
 - **Commit fan-out set:** the commit goes to the membership as it was *before*
   the commit's hints are applied. That includes the sender and any mailbox the
   commit removes, so it learns of its removal. Mailboxes added by the commit
   do not receive it; they join through the Welcome. Nothing sent after the
   commit reaches a removed mailbox.
+
 - **Merging own commits:** a sender MUST NOT merge its own commit until the
   relay confirms it. Until then the commit stays pending. Exactly two things
   confirm it:
@@ -1185,31 +1194,38 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     means the pending commit lost. It is processed like any commit,
     including every policy check (§9.2); merging it discards the pending
     commit, and the daemon rebuilds its commit if still needed.
+
 - **Discarding a pending commit:** only when the relay rejects its send
   (`epoch_conflict`, or another `error` for its `msg_id`). After a timeout
   the sender MUST resend the same bytes under the same `msg_id` rather than
   build a new commit: `msg_id` is idempotent, so a commit that was already
   accepted is not fanned out twice.
+
 - **On `epoch_conflict`,** the sender MUST discard its pending commit, process
   the winning commit from its queue, and then rebuild and resend its own
   commit if it is still needed.
+
 - **While a commit is pending** the instance sends no application messages
   or proposals (they would belong to an epoch that is about to end). It
   queues them until the commit is confirmed or discarded.
+
 - **Application messages:** accepted when `env.epoch == current_epoch` or
   `current_epoch - 1` (a grace window), and the sender is a member. They are
   fanned out to every member except the sender.
+
 - **Grace window at the endpoints:** members keep the previous epoch's
   application secrets for exactly one epoch, matching the relay. A message
   from the previous epoch MUST be attributed to its sender **as it was in
   that epoch**, even if the commit that ended the epoch removed it (its
   last messages are still delivered), and MUST be rejected if its leaf
   was not a member in that epoch. Older messages can't be decrypted.
+
 - **Proposals** (standalone, e.g. a Remove for the sender's own leaf, §9.2):
   accepted only when `env.epoch == current_epoch` and the sender is a member,
   and fanned out to every member except the sender. A proposal from an older
   epoch is stale and gets `epoch_conflict`; the sender resends it after
   catching up.
+
 - **Welcome** (`welcome_wrapped`): the envelope MUST carry `group_id` and
   1 to 50 `to` mailboxes, and the sender MUST be a member of that group
   (`unknown_group` / `not_member` otherwise). Its `ct` is at most 256 KiB
@@ -1222,9 +1238,11 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   doesn't exist yet, the relay creates it. (Informative: the Welcome that
   brings a group to 50 members is about 147 KB once every member has
   committed an update path, the full ratchet tree.)
+
 - **`join`:** forwarded to the invite's `inviter_mailbox` if the invite is
   open. Its `ct` is at most 16 KiB once decoded (`too_large`). It is
   rate-limited per invite: 10 per minute by default.
+
 - **Doors and `knock`:** the relay keeps a door registry
   `{door_id → (owner_mailbox, expires_at, open)}`, filled by
   `POST /v0/doors` and closed by `DELETE /v0/doors/{door_id}` (§8.1). A
@@ -1270,9 +1288,11 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     more. The relay MAY also limit knocks per source address, in memory
     only and never logged. The owner's per-identity and per-door caps
     (§6.6.3) are the backstop.
+
 - **`invite.consume`:** accepted only from the inviter mailbox. It decrements
   `uses_left`. The decrement MUST be atomic: of two concurrent consumes of the
   last use, exactly one succeeds.
+
 - **`group.create`:** the sender becomes the only member at epoch 0. `epoch`
   MUST be 0. The relay records the creator: a repeat from the creator's
   mailbox (its `accepted` was lost) is answered `accepted` and changes
@@ -1285,6 +1305,7 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   frame again later. A member whose `group.create` is refused otherwise
   holds a group the relay doesn't: it MUST tell its human and MUST NOT
   register invites for it.
+
 - **Creation limits** (invites and groups alike): they count per
   **creation key**, an IPv4 address or an IPv6 /48 (one site; rates keep
   the /64), in memory only. A key's limit tightens as the relay fills:
@@ -1297,6 +1318,7 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   - At the cap, nothing is created. An attacker with thousands of /48s or
     IPv4 addresses (2,500 for the reserve alone, at the defaults) can
     still fill the cap, reserve included, two rows per key (§12).
+
 - **Idle groups:** the relay MAY delete a group's state (its epoch and its
   members) once the group is **idle**: for 30 days by default, no
   `commit`, `proposal`, `application` or `welcome_wrapped` for it was
@@ -1318,6 +1340,7 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     Only members and the relay know a `group_id`, and both can already
     stop a group (§12), so this adds no attack.
   - A member learns that the group is gone only when it sends to it.
+
 - **Storage:** messages are stored until acked by the recipient, or for the
   TTL (7 days), whichever comes first. When a commit removes a member, the
   relay stops charging the senders for what is still queued for that
@@ -1337,6 +1360,7 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   duplicate `(sender, msg_id)` returns `accepted` and is not fanned out again,
   and a send that is rejected does not consume its `msg_id`. A different
   sender may reuse the same `msg_id`.
+
 - **Limits (defaults):**
   - Frame size: 2 MiB of JSON text. This fits the largest padded
     application message (the 1 MiB bucket, §7.1), which is about 1.4 MiB
@@ -1383,6 +1407,7 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     any message, so a group can shed a member and renew its keys while
     the relay is full. (Informative: an Update in a 50-member group with
     a sparse tree sends a path secret to every other member, about 67 KB.)
+
 - **Queue overflow:** a fan-out of group traffic MUST queue the message for
   every recipient that has room and MUST NOT fail because some recipient
   is full. The sender
@@ -1404,6 +1429,7 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   re-sync (rejoin with a new invite), and the group's admins SHOULD remove an
   instance that stays unresponsive. A direct send to a full mailbox (a `join`
   to the inviter) and a Welcome are instead refused with `quota_exceeded`.
+
 - **Logging:** the relay MUST NOT log `ct`, and MUST NOT log fragments or
   secrets, nor client addresses. Identifiers in logs SHOULD be replaced
   by a keyed hash under a key the relay draws at random when it starts
@@ -2912,13 +2938,16 @@ wrapped for reading (the published form is one canonical line):
   equal to the listing's canonical URL `https://<directory>/a/<name>.json`.
   It is stable across door rotations. Plaintext A2A endpoints are not
   allowed in v0 listings: they would lead around the end-to-end path.
+
 - **Exactly one extension,** the `e2e` extension above, with
   `required: true`. A2A clients that don't speak it can't reach the agent,
   and A2A says to fail rather than guess.
+
 - **`provider`.** If present, `owner_domain` MUST be set and `provider.url`
   MUST be `https://<owner_domain>` or a path under it (`https://<owner_domain>/…`),
   with no query or fragment. A directory shows `provider.organization` only
   next to a verified owner domain (§13.2.4).
+
 - **Text.** All text is attacker-controlled (§10.5). Every string anywhere
   in a listing is **one-line text**: it MUST NOT contain a character whose
   Unicode 17.0.0 general category is Cc (controls, tabs and newlines
@@ -3090,9 +3119,11 @@ and receivers MUST reject them otherwise (§3.2).
   (§13.2.7). At most
   two `key_id`s are valid for one directory at a time, so `DK` can be
   rotated.
+
 - **Scope.** One directory, one name and one identity, plus optionally one
   owner domain. The token is not a secret: copying it lets nobody publish,
   because only `IK` can sign the listing.
+
 - **Checks.** A token is valid for a listing when all of these hold:
   - its `key_id` names a pinned `DK` and `sig` verifies under it (strict
     Ed25519);
@@ -3105,10 +3136,12 @@ and receivers MUST reject them otherwise (§3.2).
 
   A listing whose token has expired is treated as withdrawn. A daemon warns
   its human 14 days before its own token expires.
+
 - **Rotation.** When the operator issues a token for a new identity under a
   name, it MUST revoke the previous identity's token for that name in the
   same step, and it MUST NOT renew or re-issue a token for a superseded
   identity: a token issued later would win the name back (§13.2.2).
+
 - **Revocation.** The operator signs a `TokenRevocation` and posts it
   (`POST /v0/revocations`). The directory stores the `token_id` and
   withdraws the listing in the same transaction.
@@ -3235,12 +3268,15 @@ name is registered with IANA before v0 is tagged):
     therefore neither turns a verified owner into `failed` at once nor
     clears an earlier revocation: it ages like an unreachable server. Hosts
     that revoke a key should check that their file still parses.
+
 - **The fetch.** `https`, port 443, a valid WebPKI certificate, no
   redirects, `Content-Type: application/json`, a 5 s timeout, and only
   public addresses after DNS resolution: loopback, private, link-local and
   ULA addresses are refused.
+
 - There is no signature on the file: the HTTPS origin proves what is being
   claimed, "whoever controls this domain's web server vouches for this key".
+
 - **Who checks.** A directory checks on every publish, every 6 hours
   afterwards, and when a withdrawal or revocation names the identity. A
   knocker's daemon fetches the file itself before it knocks and shows the
@@ -3248,6 +3284,7 @@ name is registered with IANA before v0 is tagged):
   That fetch tells the owner's web server that someone is about to knock,
   so the daemon MUST let its human skip it; the owner state is then
   `unchecked`.
+
 - **States.** A fetch *vouches* when the file lists the identity in a valid
   entry (and the listing, if the entry has `listings`) and the identity is
   not in `revoked`. A fetch is *negative* when it gets a file that parses
@@ -3303,6 +3340,7 @@ name is registered with IANA before v0 is tagged):
   revokes the old identity's token, §13.2.1), and then moves the old
   identity to `revoked` with `superseded`. For 30 days a
   directory shows "key changed on `<date>`" on that listing.
+
 - **Revocation** (`compromised`). A directory withdraws every listing of the
   identity at its next check. To make it immediate, the owner also closes
   the door and sends a withdrawal, or the operator revokes the token.

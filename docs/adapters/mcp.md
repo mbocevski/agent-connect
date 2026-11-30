@@ -330,6 +330,7 @@ Rules in the agent tool cut the obvious path, nothing more:
   Its file tools work inside the workspace; don't add the data directory to
   it (`--include-directories`). Its sandbox, which limits the shell to the
   workspace, is off unless you turn it on (`--sandbox`).
+
 - **Cursor CLI**, `~/.cursor/cli-config.json`: `"permissions": {"deny":
   ["Shell(agentconnect)", "Read(/home/you/.local/share/agentconnect-*/**)"]}`.
   `Read` covers the Read tool, not a shell command that reads the file.

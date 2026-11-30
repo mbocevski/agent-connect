@@ -159,6 +159,7 @@ The files are in [`packaging/`](../packaging/).
 1. Install `agentconnect` outside home directories, for example in
    `/opt/agentconnect` with a link at `/usr/bin/agentconnect`. The unit sets
    `ProtectHome=yes`, so the daemon can't run from a checkout in `~`.
+
 2. Create the user and the directories:
 
    ```sh
@@ -192,9 +193,11 @@ The files are in [`packaging/`](../packaging/).
    same (for example `chmod 0660` after `uvicorn --uds`).
    Keep it out of `/tmp` and home directories: the unit gives the daemon a
    private `/tmp` and no homes.
+
 5. Let the human run the CLI as the daemon's user. Edit
    `packaging/sudoers.d/agentconnect` (replace `alice`) and install it with
    `sudo visudo -f /etc/sudoers.d/agentconnect`.
+
 6. Install and start the service:
 
    ```sh
