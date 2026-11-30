@@ -154,7 +154,19 @@ def describe_tasks(loop: asyncio.AbstractEventLoop) -> str:
     return out.getvalue()
 
 
-HOSTS = ("daemon", "embedded")
+#: The runtimes a scenario runs on: the Python runtime under ``agentconnectd``
+#: (``daemon``) and under the embedded SDK (``embedded``), and the Rust runtime
+#: ADR-011 ports it to (``rust``). Every scenario is expected to fail on
+#: ``rust`` until its path is ported (harness/CONTRACT.md).
+HOSTS = ("daemon", "embedded", "rust")
+
+
+class RustRuntimeMissingError(NotImplementedError):
+    """The ``rust`` host has no runtime yet (ADR-011, phase 0): a scenario on
+    it fails with this, which the plugin expects (``xfail``, strict)."""
+
+    def __init__(self) -> None:
+        super().__init__("ADR-011: the Rust runtime isn't built yet")
 
 
 class EmbeddedTap(RecordingAdapter):
@@ -594,6 +606,8 @@ class Cluster:
         ``serve_api`` serves the local API on the node's socket, in
         ``data_dir`` (default ``<tmp>/<name>``) unless ``api_socket`` says
         otherwise. ``options`` adds Options seams to each start."""
+        if (host or self.host) == "rust":
+            raise RustRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()

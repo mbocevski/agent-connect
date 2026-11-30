@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from types import ModuleType
 from typing import Any, cast
 
 import pytest
@@ -108,17 +109,19 @@ def test_role_and_ownership_routes_need_the_human_token() -> None:
     }
 
 
-def test_the_agent_api_changes_no_role_and_only_raises_require_verified() -> None:
-    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
+def test_the_agent_api_changes_no_role_and_only_raises_require_verified(
+    runtime_api: ModuleType,
+) -> None:
+    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
     assert not [n for n in names if any(w in n for w in GOVERNING)]
     assert [n for n in names if "policy" in n] == ["set_policy"]
     # Its only policy knob is require_verified, at creation too.
-    assert list(inspect.signature(AgentApi.set_policy).parameters) == [
+    assert list(inspect.signature(runtime_api.AgentApi.set_policy).parameters) == [
         "self",
         "group_id",
         "require_verified",
     ]
-    assert list(inspect.signature(AgentApi.create_group).parameters) == [
+    assert list(inspect.signature(runtime_api.AgentApi.create_group).parameters) == [
         "self",
         "name",
         "purpose",
@@ -139,10 +142,12 @@ def test_no_mcp_tool_changes_a_role_or_the_policy() -> None:
     assert not [n for n in names if any(w in n for w in (*GOVERNING, *ROLES_AND_POLICY))]
 
 
-def test_the_agent_grants_the_floor_but_never_sets_its_mode_or_moderator() -> None:
-    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
+def test_the_agent_grants_the_floor_but_never_sets_its_mode_or_moderator(
+    runtime_api: ModuleType,
+) -> None:
+    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
     assert [n for n in names if "floor" in n or "moderat" in n] == ["grant_floor"]
-    assert list(inspect.signature(AgentApi.grant_floor).parameters) == [
+    assert list(inspect.signature(runtime_api.AgentApi.grant_floor).parameters) == [
         "self",
         "group_id",
         "holder",
@@ -183,10 +188,10 @@ def test_provisioning_a_replica_is_the_clis_alone() -> None:
         assert "replica" not in json.dumps(tool.schema), tool.name
 
 
-def test_which_adapters_a_group_delivers_to_is_the_humans() -> None:
+def test_which_adapters_a_group_delivers_to_is_the_humans(runtime_api: ModuleType) -> None:
     """Pinning a group's adapters decides which endpoint receives its
     plaintext: no agent method, SDK call or MCP tool sets it."""
-    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
+    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
     assert not [n for n in names if "adapters" in n]
     public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
     for obj in (*public, agentconnect_sdk.Group, embedded.EmbeddedHost):

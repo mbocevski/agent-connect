@@ -13,6 +13,7 @@ import json
 import random
 from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -28,7 +29,7 @@ from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.policy import KNOCK_VERDICTS, KnockInbound, SafetyPolicy, Verdict
 from agentconnect.relay import b64, unb64
-from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
+from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.api import ROUTE_SPECS, ApiServer
 from agentconnect.runtime.engine import HUMAN_EVENTS, KNOCK_OWNER_EVENTS, DaemonError
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
@@ -49,8 +50,8 @@ def test_every_route_that_decides_needs_the_human_token() -> None:
     assert all(s.human for s in deciding), [s.path for s in deciding if not s.human]
 
 
-def test_the_agent_api_has_no_deciding_method() -> None:
-    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
+def test_the_agent_api_has_no_deciding_method(runtime_api: ModuleType) -> None:
+    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
     assert not [n for n in names if any(w in n for w in DECIDING)]
 
 
