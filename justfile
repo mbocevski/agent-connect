@@ -68,6 +68,17 @@ test-rust:
 
 # The harness (harness/) runs the real relay and directory binaries; build them first.
 test-py: build-relay-dev
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # The stores commit every write to disk. On a copy-on-write or encrypted disk
+    # (btrfs, LUKS) with a worker per core, that is most of the run, and the tests
+    # that write thousands of rows pass their 10 s limit. RAM, where there is some,
+    # unless TMPDIR says otherwise.
+    if [ -z "${TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+        TMPDIR=$(mktemp -d /dev/shm/agentconnect-tests.XXXXXX)
+        export TMPDIR
+        trap 'rm -rf "$TMPDIR"' EXIT
+    fi
     uv run --all-packages --frozen pytest -q -n auto
 
 # Regenerate the core test vectors in testdata/ (review the diff before committing)
