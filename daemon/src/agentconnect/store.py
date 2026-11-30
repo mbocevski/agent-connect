@@ -2791,6 +2791,21 @@ class Store:
                 self._db.execute("UPDATE inbox SET unacked = 0 WHERE seq = ?", (seq,))
         return [str(r[1]) for r in rows]
 
+    def delivery_pending(self, group_id: str, identity: str, msg_id: str) -> bool:
+        """Whether ``identity``'s message ``msg_id`` in ``group_id`` is still
+        waiting for an adapter (a dropped or delivered row keeps no
+        delivery, so it never matches)."""
+        return (
+            self._one(
+                "SELECT 1 FROM inbox WHERE group_id = ? AND msg_id = ? AND state = 'pending' "
+                "AND json_extract(delivery, '$.sender.identity') = ?",
+                group_id,
+                msg_id,
+                identity,
+            )
+            is not None
+        )
+
     def inbox_row_state(self, seq: int) -> str | None:
         row = self._one("SELECT state FROM inbox WHERE seq = ?", seq)
         return None if row is None else str(row[0])

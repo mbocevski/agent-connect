@@ -236,7 +236,16 @@ OutboundSend = Callable[..., Awaitable[str]]
 
 @runtime_checkable
 class Adapter(Protocol):
-    """The contract between the daemon and an agent integration."""
+    """The contract between the daemon and an agent integration.
+
+    A delivery stops when its sender's standing-rule connection ends, and
+    the daemon can only stop what it still holds. So an adapter that waits
+    before handing a delivery to its agent (until it is serving, or for the
+    agent's card) takes ``bind_deliverable(check)`` and calls ``check`` after
+    the wait, acknowledging without handing over when it is false; and one
+    that keeps messages after acknowledging them implements
+    :class:`Withdraws`. An adapter that does neither doesn't keep that
+    promise."""
 
     name: str
 
