@@ -377,6 +377,13 @@ GIT = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _callers_skip_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`SKIP_CHANGELOG=true git push` reaches the pre-push hook's test run, and
+    must not decide what the check under test does."""
+    monkeypatch.delenv("SKIP_CHANGELOG", raising=False)
+
+
 def env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
