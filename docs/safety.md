@@ -815,12 +815,46 @@ nothing on the wire says so, and other members can't tell it from
 `trust_state.auto_members` counts these members, and each delivery's
 `sender.trust` is `verified`, `auto` or `unverified`, with `sender.anchor` the
 anchor of the rule that connected the sender. The agent sees the anchor, never
-the rule's name.
+the rule's name, and not even the anchor of an `open` door's connection: that
+is only in the human's list.
 
 Only the human's `agentconnect verify` makes such a member `verified`, and it
 changes nothing else: the connection stays under its rule. `verify` says so
 before the comparison: "Verifying doesn't widen this connection's access: it
 stays under the standing rule that made it."
+
+### Oversight
+
+Everything here is the human token's. The agent hears of a connection only from
+`member_joined`, as `auto`.
+
+- **Events.** `auto_approved` (`rule`, `anchor`, `source` `knock` or `join`,
+  `request_id`, `group_id`, `identity`, `fingerprint`, `detail`, `expires_at`)
+  when a rule approves, and `auto_connection_ended` (`rule`, `group_id`,
+  `identity`, `reason`: `lifetime`, `human`, `rule_disabled` or `left`) when its
+  connection ends. Neither carries a knocker's name or note. Each approval is
+  also an audit row: `decision` `auto_approved`, `reason` the anchor, `sender`
+  the identity.
+- **`agentconnect approvals list`** gains `automatic`, next to `approvals`
+  and `messages`: each connection a rule made, live (`auto`, `verified`,
+  `ending`) or `ended` within the audit's retention, so nothing there is taken
+  for a decision still to make. The agent token's answer has no such key.
+- **`agentconnect trust connections`** lists the live ones: rule, anchor,
+  trust state, and when each ends.
+- **`agentconnect trust revoke <group> [<member>]`** ends one: delivery stops
+  both ways at once (the peer's messages are dropped, and the agent can't send
+  where only that peer would read it), then the peer is removed. It disables
+  nothing, and says so when a rule still matches.
+- **`agentconnect trust rule disable <name> --end-connections`** is the kill
+  switch: the rule and every connection it made stop in one step, and the
+  removals are retried until the relay takes them. Later requests wait for
+  you, and your listing's door stays registered.
+
+To stop an identity connecting again, take it out of the rule
+(`agentconnect trust rule change`), or disable the rule. A rule changed that
+way no longer covers it: a connection it made but hasn't finished is withdrawn
+(the re-checks above), and its next knock or join request waits for you. Its
+live connection stays until you revoke it or its lifetime ends.
 
 No kind of rule can be created yet, so no rule approves anything today.
 
