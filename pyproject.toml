@@ -84,6 +84,9 @@ error-on-warning = true
 testpaths = ["core-py/tests", "daemon/tests", "harness/tests", "sdk/python/tests", "scripts/tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
 asyncio_mode = "auto"
+# An async fixture runs on a loop of its own scope. Unset, pytest-asyncio warns
+# that this default will change.
+asyncio_default_fixture_loop_scope = "fixture-scope"
 timeout = 10
 # A passing test's tmp_path goes when it ends; a failing one's stays to look
 # at. Otherwise a run keeps every one (2.6 GB for the whole suite), in RAM
