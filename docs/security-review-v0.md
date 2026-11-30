@@ -718,7 +718,7 @@ there is a negative test (the attack fails).
 | A standing rule from one injection on a same-user install | Refused outside the separate-OS-user mode with a config file root owns; rules there are inert | `runtime/trust.py` (`RuleService.active`, `require_active`), `isolation.py` (`PeerGate`), `runtime/evaluation.py` (`decide`) | `daemon/tests/test_trust_rules.py::test_outside_the_mode_nothing_creates_or_widens`, `::test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on`; `daemon/tests/test_knocks.py::test_outside_the_mode_a_rule_approves_nothing` | Covered |
 | Verification used to widen access | SAS changes the trust state only; the connection stays under its rule | `runtime/trust.py`, `store.py` (`auto_connections`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows`; `daemon/tests/test_knocks.py::test_an_auto_member_verified_by_its_human_stays_under_its_rule` | Covered; `trust pin` not implemented |
 | Malicious relay against rules | Ledger and `ts` window unchanged; the rule is read again before the approval and before the group is shown; revoking stops delivery locally first | `runtime/knocks.py` (`_ruled`, `_rule_stands`), `runtime/trust.py` (`_end_now`) | `daemon/tests/test_knocks.py::test_a_rule_disabled_before_the_group_is_shown_removes_the_knocker`; `harness/tests/test_rules_auto.py::test_a_revoked_connection_stops_both_ways_then_ends` | Covered |
-| Sybil cost abuse | Caps per rule and per day; the enabled rules' configured daily caps bounded below the relay's group limit, with the `relay_quota` hold as the backstop | `runtime/evaluation.py` (`_cap_reached`), `runtime/trust.py` (`DAILY_CONNECTIONS_CEILING`) | `daemon/tests/test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window`; `daemon/tests/test_trust_rules.py::test_the_rules_together_stay_under_the_daily_ceiling`; `daemon/tests/test_knocks.py::test_a_relay_quota_on_a_rules_group_counts_as_a_cap` | Caps covered; the daily bound is on configured caps, not on approvals across rules (a rule disabled and another created can pass it in one day); per-rule message and byte budgets not implemented |
+| Sybil cost abuse | Caps per rule and per day; a ceiling across rules of 80 approvals in any 24 hours, below the relay's group limit; the `relay_quota` hold | `runtime/evaluation.py` (`_cap_reached`), `runtime/trust.py` (`DAILY_CONNECTIONS_CEILING`) | `daemon/tests/test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window`; `daemon/tests/test_trust_rules.py::test_the_rules_together_stay_under_the_daily_ceiling`; `daemon/tests/test_knocks.py::test_a_relay_quota_on_a_rules_group_counts_as_a_cap`, `::test_a_new_rule_doesnt_get_back_the_days_ceiling_a_disabled_one_used` | Caps covered; per-rule message and byte budgets not implemented |
 | Forged JoinRequest for a pinned identity | `sig` required for any automatic approval | `runtime/engine.py` (`_rule_approves`) | `daemon/tests/test_join_ledger.py::test_a_rule_doesnt_approve_an_unsigned_join`, `::test_auto_approve_takes_only_a_signed_request` | Covered for the requirement; the pinned anchor not implemented |
 | Prompt injection through an automatic connection | Untrusted framing and `trust` in each delivery; name and note never reach the agent; restricted endpoint | `adapter.py` (`Sender`), `runtime/trust.py` (`approved`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows` (`sender.trust`); `daemon/tests/test_knocks.py::test_the_knockers_claimed_name_doesnt_reach_the_owners_agent` | Framing and `trust` covered; the restricted endpoint not implemented |
 | Stranger at an open door | Off by default; restricted profile and endpoint; short lifetime; caps, kill switch, events | | | Not implemented: no `open` kind |
@@ -927,17 +927,21 @@ in [Threat model mapping](#threat-model-mapping) are "Not implemented".
   covers the rule before and after (`RuleService.preview`, `commit`).
   Tests: `test_trust_rules.py::test_a_change_commits_only_what_the_preview_showed`,
   `::test_a_failed_change_records_nothing`.
-- **Ceilings.** No setting goes past `CEILINGS`, and a change is refused
-  when the enabled rules' configured `new_per_day` caps would add up to more
-  than `DAILY_CONNECTIONS_CEILING` (80), below the relay's 100 groups per
-  mailbox (`RuleService._check_daily_total`). That bounds the caps at change
-  time, not the approvals: uses are counted per rule name, so a rule
-  disabled after its day's uses and a new one under another name can
-  approve more in one day. The backstop against the relay's limit is the
-  `relay_quota` hold, which a relay `quota_exceeded` puts on every rule
-  for an hour. Tests:
-  `test_trust_rules.py::test_no_setting_goes_past_a_ceiling`,
-  `::test_the_rules_together_stay_under_the_daily_ceiling`.
+- **Ceilings.** No setting goes past `CEILINGS`, and the rules together
+  approve at most `DAILY_CONNECTIONS_CEILING` (80) new connections in any
+  rolling 24 hours, below the relay's 100 groups per mailbox, whichever
+  rules approved them: `evaluation._cap_reached` counts every rule's uses
+  (`Store.all_rule_uses_since`), and a removed rule's uses stay in that
+  count until they leave the window (`Store.delete_rule_uses`). Past it a
+  request goes to the human (cap `daily_ceiling`). A change is also
+  refused when the enabled rules' configured `new_per_day` caps would add
+  up to more than 80 (`RuleService._check_daily_total`). A relay
+  `quota_exceeded` holds every rule at a cap for an hour (`relay_quota`).
+  Tests: `test_trust_rules.py::test_no_setting_goes_past_a_ceiling`,
+  `::test_the_rules_together_stay_under_the_daily_ceiling`;
+  `test_rule_evaluation.py::test_the_daily_ceiling_counts_across_rules`,
+  `::test_removing_a_rule_doesnt_give_back_the_daily_ceiling`;
+  `test_knocks.py::test_a_new_rule_doesnt_get_back_the_days_ceiling_a_disabled_one_used`.
 - **Every change is a `rule_changed` event and an audit row**, which
   strangers' knocks can't trim. Tests:
   `test_trust_rules.py::test_every_change_raises_a_human_event_and_an_audit_row`,
