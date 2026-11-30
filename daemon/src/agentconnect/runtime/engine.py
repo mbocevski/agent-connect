@@ -5438,10 +5438,19 @@ class Engine:
         return group
 
     def _ending(self, group_id: str, identity: str) -> Decision | None:
-        """A message from a member whose connection is ending (revoked, or
-        its rule disabled with its connections): dropped, delivery having
-        stopped in the transaction that ended it (ADR-007 Decision 8)."""
-        if identity in self.store.auto_ending(group_id):
+        """A message from a member whose connection is ending (revoked, its
+        rule disabled with its connections, or its lifetime over): dropped,
+        delivery having stopped in the transaction that began ending it
+        (ADR-007 Decision 8). So is one that arrives after the removal
+        landed: written in an older epoch, before the sender saw its
+        removal, the core still opens it. Unless the human abandoned the
+        removal, or added the identity back (it is a member again)."""
+        row = self.store.auto_connections(group_id).get(identity)
+        if row is None or row["ending"] is None:
+            return None
+        if row["ended_at"] is None or identity not in {
+            m.identity for m in self.store.members(group_id)
+        }:
             return Decision(Verdict.DROP, "connection_ending")  # the human's audit only
         return None
 

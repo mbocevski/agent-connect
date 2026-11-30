@@ -358,3 +358,120 @@ async def test_abandoning_during_an_epoch_conflict_wait_sends_no_removal(
     assert sent["commits"] == 1
     assert b.me in {m.identity for m in a.daemon.store.members(gid)}
     assert not [e for e in a.daemon.store.events(limit=1000) if e["type"] == "commit_failed"]
+
+
+# -- a revoked member's old-epoch messages ------------------------------------------------
+
+
+class _Held:
+    """Bob's application messages, held at alice's relay proxy until
+    released: a relay may hand them to alice after her removal commit."""
+
+    def __init__(self, proxy: RelayProxy, mailbox: str) -> None:
+        self.proxy, self.frames = proxy, []
+        self.caught = asyncio.Event()
+
+        def hold(frame: dict[str, Any]) -> list[dict[str, Any]]:
+            env = frame.get("env") or {}
+            if (
+                frame.get("t") == "deliver"
+                and env.get("kind") == "application"
+                and env.get("sender") == mailbox
+            ):
+                self.frames.append(frame)
+                self.caught.set()
+                return []
+            return [frame]
+
+        self._filter = hold
+        proxy.server_filters.append(hold)
+
+    async def release(self) -> None:
+        self.proxy.server_filters.remove(self._filter)
+        for frame in self.frames:
+            await self.proxy.inject(frame)
+
+
+async def _sent_then_held(a: Node, b: Node, gid: str) -> _Held:
+    held = _Held(a.proxy, b.daemon.mailbox)
+    b.daemon.send_message(gid, {"text": "from bob, before his removal"})
+    await b.idle()
+    await asyncio.wait_for(held.caught.wait(), 10)
+    return held
+
+
+def _gone(a: Node, b: Node, gid: str) -> Callable[[], bool]:
+    return lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)}
+
+
+@pytest.mark.parametrize("how", ["revoked", "rule_disabled", "lifetime"])
+async def test_a_message_from_before_a_rules_removal_isnt_delivered_after_it(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Bob wrote in the old epoch; the relay hands it to alice only after
+    she merged his removal. The connection has ended by then, and its
+    message still doesn't reach the agent: delivery stopped when it began
+    ending."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    held = await _sent_then_held(a, b, gid)
+    if how == "revoked":
+        await a.daemon.rules.revoke(gid)
+    elif how == "rule_disabled":
+        await a.daemon.rules.disable("partners", end_connections=True)
+    else:
+        rule = a.daemon.store.trust_rule("partners")
+        assert rule is not None
+        a.daemon.store.put_trust_rule({**rule, "caps": {**rule["caps"], "lifetime_secs": 60}})
+        await cluster.advance(120)
+        a.daemon.rules.end_due()
+    await a.wait(_gone(a, b, gid))
+    assert a.daemon.store.auto_connections(gid)[b.me]["ended_at"] is not None
+    await held.release()
+    await a.wait(
+        lambda: (
+            a.daemon.store.inbox_state(b.daemon.mailbox, held.frames[-1]["env"]["msg_id"])
+            is not None
+        )
+    )
+    await a.idle()
+    assert a.adapter.texts(gid) == []
+
+
+async def test_an_abandoned_connections_messages_are_delivered(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The human gave up on the removal: bob stays, an ordinary member,
+    and what he sends reaches the agent again."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    _failing_removes(a, monkeypatch)
+    held = await _sent_then_held(a, b, gid)
+    await a.daemon.rules.revoke(gid)
+    await a.wait(
+        lambda: any(
+            e["type"] == "auto_connection_end_failed" for e in a.daemon.store.events(limit=1000)
+        )
+    )
+    await a.daemon.rules.revoke(gid, b.me, abandon=True)
+    await held.release()
+    assert await a.wait_texts(gid, 1) == ["from bob, before his removal"]
+
+
+async def test_a_member_re_added_by_the_human_is_heard_again(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bob's identity, added back by the human after the rule's connection
+    ended (here from a new instance: the old one keeps its removed group),
+    is an ordinary member again, and what it sends reaches the agent."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    await a.daemon.rules.disable("partners")
+    await a.daemon.rules.revoke(gid)
+    await a.wait(_gone(a, b, gid))
+    again = await cluster.node("bob-again", identity_of=b)
+    url = (await a.daemon.create_invite(gid))["url"]
+    await again.daemon.accept_invite(url)
+    await a.wait(lambda: len(a.daemon.join_approvals()) == 1)
+    a.daemon.approve(a.daemon.join_approvals()[0]["request_id"])
+    await again.wait(lambda: again.daemon.store.group(gid) is not None)
+    await cluster.settle(gid, a.epoch(gid))
+    again.daemon.send_message(gid, {"text": "bob, back"})
+    assert await a.wait_texts(gid, 1) == ["bob, back"]
