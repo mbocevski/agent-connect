@@ -105,6 +105,11 @@ impl World {
         Rejoin {
             group_id: self.gid.clone(),
             created_by: self.a.instance().identity().to_owned(),
+            // The roster B last knew: A and B.
+            roster: vec![
+                self.a.instance().identity().to_owned(),
+                self.b.instance().identity().to_owned(),
+            ],
         }
     }
 
@@ -282,4 +287,135 @@ fn another_group_reusing_the_id_of_a_group_left_behind_is_refused() {
         Err(Error::GroupIdInUse)
     ));
     assert!(w.b.load_group(&w.gid).unwrap().is_none());
+}
+
+#[test]
+fn a_rejoin_invited_by_someone_outside_the_last_known_roster_is_refused() {
+    // The right group, the right creator, but the invite comes from an
+    // identity B never saw in G: refused.
+    let mut w = out_of_sync();
+    let again = invite(&w.a, &mut w.ga, &w.b, "g");
+    let mut rejoin = w.rejoin();
+    rejoin.roster = vec![w.b.instance().identity().to_owned()];
+    assert!(matches!(
+        w.join(&again, "rejoin", Some(&rejoin)),
+        Err(Error::RejoinMismatch("inviter"))
+    ));
+    w.untouched();
+}
+
+// -- the security review's probes of the first version, as regressions ------------------
+
+/// Mallory: her own identity, but a client RNG seeded like another client's,
+/// so her first group gets the same group id as that client's first group:
+/// a stand-in for a modified client that picks the id it wants.
+fn client_with_rng_of(identity_seed: u64, rng_of: u64, clock: &Arc<FakeClock>) -> C {
+    let rng = Rng::for_test(&format!("rejoin-{identity_seed}"));
+    let id = Identity::generate(&rng).unwrap();
+    let inst = id.create_instance(&rng, clock.as_ref()).unwrap();
+    Client::new(
+        MemoryStore::new(),
+        Rng::for_test(&format!("rejoin-{}", rng_of + 7)),
+        inst,
+        clock.clone(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_foreign_group_with_the_same_id_doesnt_replace_an_out_of_sync_members() {
+    let w = out_of_sync();
+    let m = client_with_rng_of(99, 10, &w.clock);
+    let mut gm = m.create_group("g", "p").unwrap();
+    assert_eq!(
+        gm.group_id(),
+        w.gid.as_slice(),
+        "Mallory's group reuses G's id"
+    );
+    let plain = invite(&m, &mut gm, &w.b, "g");
+    assert!(matches!(
+        w.join(&plain, "plain", None),
+        Err(Error::GroupIdInUse)
+    ));
+    w.untouched();
+    // As a rejoin of G: another creator, and an inviter B never saw in G.
+    let m3 = client_with_rng_of(97, 10, &w.clock);
+    let mut g3 = m3.create_group("g", "p").unwrap();
+    let as_rejoin = invite(&m3, &mut g3, &w.b, "g");
+    assert!(w.join(&as_rejoin, "rejoin", Some(&w.rejoin())).is_err());
+    w.untouched();
+    // A's messages in the real G still open for B's held state; nothing of
+    // Mallory's does.
+    let mut held = w.b.load_group(&w.gid).unwrap().unwrap();
+    let from_m = gm.seal(&m, &inner(&m)).unwrap();
+    assert!(!matches!(
+        held.process(&w.b, &from_m),
+        Ok(Event::Application(_))
+    ));
+}
+
+#[test]
+fn after_a_removal_a_foreign_group_with_gs_id_is_refused() {
+    let clock = Arc::new(FakeClock::default());
+    let a = client(10, &clock);
+    let b = client(20, &clock);
+    let m = client_with_rng_of(99, 10, &clock);
+    let mut ga = a.create_group("g", "p").unwrap();
+    let w = invite(&a, &mut ga, &b, "g");
+    let mut gb = b
+        .join_from_wrapped_welcome(w.invite.secret(), &w.meta, &w.wrapped)
+        .unwrap();
+    let gid = gb.group_id().to_vec();
+    // A removes B, and B processes it: B's MLS state for G is gone.
+    let out = ga.remove(&a, b.instance().identity()).unwrap();
+    ga.confirm_pending_commit(&a, &out.msg_id).unwrap();
+    let _ = gb.process(&b, &out.commit);
+    gb.delete(&b).unwrap();
+    assert!(b.load_group(&gid).unwrap().is_none());
+    let mut gm = m.create_group("g", "p").unwrap();
+    assert_eq!(gm.group_id(), gid.as_slice());
+    let wm = invite(&m, &mut gm, &b, "g");
+    // The daemon's join: with the ids it knows.
+    let joined = b.join_journaled_rejoining(
+        wm.invite.secret(),
+        &wm.meta,
+        &wm.wrapped,
+        "mallory",
+        b"",
+        std::slice::from_ref(&gid),
+        None,
+    );
+    assert!(matches!(joined, Err(Error::GroupIdInUse)));
+    assert!(b.load_group(&gid).unwrap().is_none());
+}
+
+#[test]
+fn a_tampered_or_wrong_secret_welcome_keeps_the_held_group() {
+    let mut w = out_of_sync();
+    let again = invite(&w.a, &mut w.ga, &w.b, "g");
+    let mut flipped = again.wrapped.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x01;
+    let tampered = w.b.join_journaled_rejoining(
+        again.invite.secret(),
+        &again.meta,
+        &flipped,
+        "tampered",
+        b"",
+        std::slice::from_ref(&w.gid),
+        Some(&w.rejoin()),
+    );
+    let other =
+        Invite::create(w.b.rng(), w.b.clock(), "r.example", Duration::from_secs(60)).unwrap();
+    let wrong = w.b.join_journaled_rejoining(
+        other.secret(),
+        &InviteMeta::expected(other.secret().id(), "g", "p"),
+        &again.wrapped,
+        "wrong",
+        b"",
+        std::slice::from_ref(&w.gid),
+        Some(&w.rejoin()),
+    );
+    assert!(tampered.is_err() && wrong.is_err());
+    w.untouched();
 }

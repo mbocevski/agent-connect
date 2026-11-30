@@ -838,6 +838,9 @@ class GroupService:
         gid = unb64(group_id)
         e.store.update_group(group_id, status=kind)
         await e._drop_group_holds(group_id)
+        # Who was in it, kept for a rejoin's check of its inviter (SPEC §9.1).
+        roster = sorted(m.identity for m in e.store.members(group_id))
+        e.store.kv_set(f"group_roster/{group_id}", json.dumps(roster))
         e.store.delete_group_data(group_id)
         self._end_leave(group_id)
         self.close_invites(group_id)
@@ -850,7 +853,7 @@ class GroupService:
 
         e._defer(forget)
 
-    async def rejoined(self, group_id: str, meta: dict[str, Any]) -> None:
+    async def rejoined(self, group_id: str, meta: dict[str, Any]) -> dict[str, Any]:
         """This instance joined again a group it had a row for: it was removed
         or left (SPEC §9.1: added again), or it was out of sync and rejoined
         with a new invite (§8). The core replaced the old MLS state; here the
@@ -864,8 +867,15 @@ class GroupService:
         and what arrived while it was a member was its own."""
         e = self._engine
         gid = unb64(group_id)
+        old = e.store.group(group_id)
+        before = {
+            "owner": None if old is None else old.policy.get("owner"),
+            "members": sorted(m.identity for m in e.store.members(group_id))
+            or json.loads(e.store.kv_get(f"group_roster/{group_id}") or "[]"),
+        }
         await e._drop_group_holds(group_id)
         e.store.delete_group_data(group_id)
+        e.store.kv_delete(f"group_roster/{group_id}")
         self._end_leave(group_id)
         self.close_invites(group_id)
         for key in ("close_pending", "card_held", "trigger_from", "trigger_hop", "trigger_msg"):
@@ -889,6 +899,31 @@ class GroupService:
                 await e._row_failed(row, "rejoined")
         e.sas.on_epoch_changed(group_id, None)
         e.safety.forget_group(group_id)
+        return before
+
+    async def tell_rejoined(self, group_id: str, before: dict[str, Any], inviter: str) -> None:
+        """After a rejoin, once the group is read again from the core: the
+        human hears what changed (``group_rejoined``: who invited, the owner
+        before and after, who joined or went meanwhile) and that every
+        member is unverified again, so the short codes are compared anew. A
+        member of the group could have given another group its id, its
+        creator and its members, and only the humans' comparison tells them
+        apart (SPEC §9.1, "Rejoining"). The agent gets ``rejoined``: what it
+        knew of the group may not hold any more."""
+        e = self._engine
+        g = e.store.group(group_id)
+        now = sorted(m.identity for m in e.store.members(group_id))
+        await e.emit(
+            group_id,
+            "group_rejoined",
+            inviter_name=inviter,
+            owner_before=before["owner"],
+            owner_after=None if g is None else g.policy.get("owner"),
+            members_added=sorted(set(now) - set(before["members"])),
+            members_gone=sorted(set(before["members"]) - set(now)),
+            verification="reset",
+        )
+        await e.emit(group_id, "rejoined")
 
     # -- leaves ---------------------------------------------------------------
 

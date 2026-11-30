@@ -17,7 +17,7 @@ import agentconnect_core as ac
 from agentconnect.backoff import Backoff
 from agentconnect.relay import b64, unb64
 from agentconnect.runtime.engine import Postponed
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, verify
 
 
 def _status(n: Node, gid: str) -> str | None:
@@ -78,6 +78,49 @@ async def test_a_removed_instance_invited_back_is_a_member_again(cluster: Cluste
     assert _members(b, gid) == _members(a, gid)
     assert b.daemon.groups.leave_state(gid) is None
     await _talk(a, b, gid, "after")
+
+
+@pytest.mark.parametrize("state", ["removed", "out_of_sync"])
+async def test_a_rejoin_resets_verification_and_tells_the_human_what_changed(
+    cluster: Cluster, state: str
+) -> None:
+    """Bob's human verified alice before. A member of the group could give
+    another group its id, creator and members, so after a rejoin alice is
+    unverified again, the human hears what changed, and the agent hears it
+    rejoined (SPEC §9.1, "Rejoining")."""
+    a, b, gid = await _pair(cluster)
+    await verify(b, a, gid)
+    assert _verified(b, gid, a.me)
+    if state == "removed":
+        a.daemon.remove_member(gid, b.me)
+        await b.wait(lambda: _status(b, gid) == "removed")
+    else:
+        await b.daemon.mark_out_of_sync(gid, "commit_dropped")
+        a.daemon.remove_member(gid, b.me)
+        await a.wait(lambda: b.me not in _members(a, gid))
+    await _invite_back(cluster, a, b, gid)
+    assert not _verified(b, gid, a.me)
+    events = [e for e in b.daemon.store.events(limit=1000) if e["group_id"] == gid]
+    told = [e for e in events if e["type"] == "group_rejoined"]
+    assert len(told) == 1
+    assert told[0]["data"] == {
+        "inviter_name": "alice",
+        "owner_before": a.me,
+        "owner_after": a.me,
+        "members_added": [],
+        "members_gone": [],
+        "verification": "reset",
+    }
+    types = [e["type"] for e in events]
+    last = len(types) - 1 - types[::-1].index("joined")
+    assert types[last : last + 3] == ["joined", "group_rejoined", "rejoined"]
+    # The human's event is for the human: the agent's token doesn't see it.
+    assert not b.daemon.store.agent_visible(told[0]["event_id"])
+    await _talk(a, b, gid, "after")
+
+
+def _verified(n: Node, gid: str, identity: str) -> bool:
+    return any(m.identity == identity and m.verified for m in n.daemon.store.members(gid))
 
 
 async def test_a_send_queued_for_the_old_membership_isnt_sent_to_the_new_one(
@@ -238,7 +281,7 @@ def _mallory(cluster: Cluster, gid: str) -> ac.Client:
     return m
 
 
-async def _hijack(cluster: Cluster, b: Node, gid: str, rejoin: dict[str, str] | None) -> None:
+async def _hijack(cluster: Cluster, b: Node, gid: str, rejoin: dict[str, Any] | None) -> None:
     """Bob has a pending join for Mallory's invite (with ``rejoin``, as if
     he asked to rejoin G with it); her Welcome for her group with G's id
     reaches his runtime."""
@@ -293,7 +336,7 @@ async def test_another_group_reusing_the_id_takes_nothing_over(
     history = list(_types(b, gid))
     epoch = b.epoch(gid) if state == "out_of_sync" else None
     await _hijack(cluster, b, gid, None)
-    await _hijack(cluster, b, gid, {"group_id": gid, "created_by": a.me})
+    await _hijack(cluster, b, gid, {"group_id": gid, "created_by": a.me, "roster": [a.me, b.me]})
     assert _failed(b) == [
         "a Welcome for a group id already in use",
         "rejoin mismatch: created_by",

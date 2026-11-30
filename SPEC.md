@@ -1601,8 +1601,8 @@ Notes on the table:
   keys of the epoch before that commit.
 - **Rejoining.** An instance may join again a group it was removed from or
   left, and one it is out of sync with (§8), from a new invite, when it
-  joins to rejoin that group: it names the group before the join, and the
-  creator it recorded for it. Group ids are chosen by their creators, so
+  joins to rejoin that group: it names the group before the join, the
+  creator it recorded for it, and the members it last knew in it. Group ids are chosen by their creators, so
   another group can be given a known group's id:
   - A Welcome for a group id the instance has a record of (a group it is
     in, was removed from, left, or is out of sync with) MUST be refused,
@@ -1610,7 +1610,15 @@ Notes on the table:
     for such an id: a knock makes a new group.
   - A rejoin's Welcome MUST be for the group it named, and its
     `ac_group_meta.created_by` (fixed for a group's life) MUST be the
-    creator recorded for that group. Otherwise it is refused.
+    creator recorded for that group, and the member that sent it MUST be
+    one of the members the instance last knew in it. Otherwise it is
+    refused.
+  - These checks stop an outsider and a mistake, not a member of the
+    group: a member can give another group the same id, creator and
+    members. So a rejoin MUST reset verification (every member is
+    unverified until the short codes are compared again, §11), and the
+    daemon MUST tell the human what changed (who invited, the owner and
+    the members before and after) and tell the agent that it rejoined.
   - A refused Welcome creates and replaces nothing. A rejoin that passes
     replaces whatever state the instance held for the group, all of it,
     and keeps nothing of the earlier membership (members, roles,

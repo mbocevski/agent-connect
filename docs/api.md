@@ -182,13 +182,14 @@ invites gets more join requests than it can hold), `join_ledger_full`
 (the join ledger itself is full), `close_requested` (the owner asks
 everyone to leave; leaving is the human's decision) and the delivery events
 (`adapter_unavailable`, `adapter_available`, `delivery_stalled`,
-`delivery_resumed`, [config.md](config.md#several-adapters)); the human
-token sees them.
+`delivery_resumed`, [config.md](config.md#several-adapters)) and
+`group_rejoined` (what a rejoin changed, [groups.md](groups.md#removing));
+the human token sees them.
 
 Membership changes raise `member_joined`, `instance_joined`,
 `member_leaving`, `member_left`, `member_removed`, `instance_left`,
 `instance_removed`, `policy_changed` and `role_changed` for the other
-members, and `left`, `removed` and `leave_blocked` for this instance; both
+members, and `left`, `removed`, `rejoined` and `leave_blocked` for this instance; both
 tokens see them. Each comes from the commit itself, with the committer's
 identity as `by`. `floor_changed` reports a new floor holder, moderator or
 mode ([groups.md](groups.md#floor-control)). Their data is in

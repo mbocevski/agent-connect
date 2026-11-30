@@ -428,9 +428,20 @@ is refused (`join_failed`, `rejoin mismatch`). Without `--rejoin`, an
 invite whose group has the id of a group the daemon knows is refused
 (`join_failed`, `a Welcome for a group id already in use`): group ids are
 chosen by their creators, so another group could have been given that id.
-A group the daemon lost before it recorded creators can't be rejoined
-(`rejoin_unverifiable`); invite the instance to a new group instead. The
-rejoined instance reports `joined` again. Nothing of its earlier membership carries over. Its view of the
+The inviter must also be a member the daemon last saw in the group
+(`rejoin mismatch: inviter`). A group the daemon lost before it recorded
+creators and members can't be rejoined (`rejoin_unverifiable`); invite the
+instance to a new group instead.
+
+A member of the group could still give another group its id, its creator
+and its members, so these checks stop strangers and mistakes, not a
+member. The humans' short code tells the two apart. So a rejoin resets
+verification: every member is `unverified` again until the codes are
+compared anew. The human token gets `group_rejoined` (`inviter_name`,
+`owner_before`, `owner_after`, `members_added`, `members_gone`,
+`verification: "reset"`); both tokens get `joined` and then `rejoined`,
+which tells the agent that what it knew of the group may not hold any
+more. Nothing of its earlier membership carries over. Its view of the
 members, roles and verification comes from the group as it is now, and its
 cards, rule connections, floor, tasks, short-code runs and held messages are
 gone. A send its agent queued for the earlier membership fails
@@ -464,6 +475,7 @@ identity of the member that made the commit.
 | `floor_changed` | `mode`, `moderator`, `effective_moderator`, `holder`, `by`, `reason` | The floor holder, the moderator or the floor mode changed ([Floor control](#floor-control)). |
 | `left` | `confirmed`, `by` | This instance left. `confirmed` is false after a timeout or a short-code mismatch. |
 | `removed` | `by` | This instance was removed. |
+| `rejoined` | | This instance rejoined the group ([Removing](#removing)): what it knew of the group (members, roles, verification, its conversation) may not hold any more. |
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
 | `commit_failed` | `intent`, `code` | A commit this instance queued didn't land. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal. `code` is `not_permitted` when the core refused it as it was built. |
 

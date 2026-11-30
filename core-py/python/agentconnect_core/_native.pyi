@@ -166,7 +166,7 @@ class Client:
         key: str | None = None,
         context: bytes | None = None,
         known: list[bytes] | None = None,
-        rejoin: tuple[bytes, str] | None = None,
+        rejoin: tuple[bytes, str, list[str]] | None = None,
     ) -> bytes: ...
     def process(
         self, group_id: bytes, message: bytes, key: str | None = None, context: bytes | None = None

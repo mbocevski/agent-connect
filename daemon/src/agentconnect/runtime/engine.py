@@ -234,6 +234,8 @@ HUMAN_EVENTS = (
             "auto_connection_ended",
             "auto_connection_end_failed",
             "rules_inert",
+            # SPEC §9.1: what a rejoin changed is for the human to check.
+            "group_rejoined",
         }
     )
     | KNOCK_OWNER_EVENTS
@@ -3683,14 +3685,15 @@ class Engine:
             LOG.info("welcome_unmatched")
         return joined
 
-    def _rejoin_target(self, invite_id: str) -> tuple[bytes, str] | None:
-        """The group a pending join rejoins, and its creator
-        (:meth:`accept_invite` with ``rejoin``)."""
+    def _rejoin_target(self, invite_id: str) -> tuple[bytes, str, list[str]] | None:
+        """The group a pending join rejoins, its creator and the roster last
+        known for it (:meth:`accept_invite` with ``rejoin``)."""
         raw = self.store.kv_get(f"{REJOIN_KEY}/{invite_id}")
         if raw is None or raw == "":
             return None
         target = json.loads(raw)
-        return unb64(str(target["group_id"])), str(target["created_by"])
+        roster = [str(m) for m in target.get("roster", [])]
+        return unb64(str(target["group_id"])), str(target["created_by"]), roster
 
     @staticmethod
     def _rejoinable(group: GroupRow) -> bool:
@@ -3709,8 +3712,17 @@ class Engine:
             meta = json.loads(self.client.meta(gid))
             # The core joined only a group this join named as its rejoin, or
             # one this daemon had no record of (SPEC §9.1, "Rejoining").
+            before: dict[str, Any] | None = None
+            inviter = next(
+                (
+                    str(j["meta"].get("inviter_name", ""))
+                    for j in self.store.pending_joins()
+                    if j["invite_id"] == invite_id
+                ),
+                "",
+            )
             if self.store.group(group_id) is not None:
-                await self.groups.rejoined(group_id, meta)
+                before = await self.groups.rejoined(group_id, meta)
             else:
                 self.store.add_group(
                     GroupRow(
@@ -3738,6 +3750,8 @@ class Engine:
             # SPEC §6.3: the invite secret goes once the join succeeded.
             self._defer(lambda: self._forget_secret(f"join/{invite_id}"))
             await self.emit(group_id, "joined", invite_id=invite_id)
+            if before is not None:
+                await self.groups.tell_rejoined(group_id, before, inviter)
             await self.send_capabilities(group_id)
             await self._send_card(group_id, ["*"])
             return "done"
@@ -5328,7 +5342,7 @@ class Engine:
         for it, and replaces what is held for it. Without ``rejoin``, a
         Welcome for any group id this daemon knows is refused: another group
         may be reusing the id."""
-        target: dict[str, str] | None = None
+        target: dict[str, Any] | None = None
         if rejoin is not None:
             group = self.store.group(rejoin)
             if group is None or not self._rejoinable(group):
@@ -5337,12 +5351,16 @@ class Engine:
                     "only a group this instance was removed from, left, or is out of sync with",
                 )
             creator = self.store.kv_get(f"{CREATOR_KEY}/{rejoin}")
-            if creator is None or creator == "":
+            roster = sorted(m.identity for m in self.store.members(rejoin)) or json.loads(
+                self.store.kv_get(f"group_roster/{rejoin}") or "[]"
+            )
+            if creator is None or creator == "" or not roster:
                 raise DaemonError(
                     "rejoin_unverifiable",
-                    "this daemon has no record of the group's creator to check the rejoin against",
+                    "this daemon has no record of the group's creator and members to check "
+                    "the rejoin against",
                 )
-            target = {"group_id": rejoin, "created_by": creator}
+            target = {"group_id": rejoin, "created_by": creator, "roster": roster}
         link = self._link(url)
         info = await self.inspect_invite(url)
         meta = info["meta"]

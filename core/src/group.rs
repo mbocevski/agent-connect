@@ -961,9 +961,18 @@ impl<S: Store> Client<S> {
     /// A rejoin's last check, then its replacement of the state held for
     /// the group: the Welcome is the same group, not another one given its
     /// id, since the creator is fixed for the group's life.
-    fn make_room_for(&self, rejoin: &Rejoin, created_by: &str, gid: &GroupId) -> Result<()> {
+    fn make_room_for(
+        &self,
+        rejoin: &Rejoin,
+        created_by: &str,
+        inviter: &str,
+        gid: &GroupId,
+    ) -> Result<()> {
         if created_by != rejoin.created_by {
             return Err(Error::RejoinMismatch("created_by"));
+        }
+        if !rejoin.roster.iter().any(|m| m == inviter) {
+            return Err(Error::RejoinMismatch("inviter"));
         }
         if let Some(mut old) = MlsGroup::load(self.provider.storage(), gid).map_err(storage)? {
             delete_mls_group(self, &mut old)?;
@@ -1053,7 +1062,8 @@ impl<S: Store> Client<S> {
             let ctx = check_group_context(staged.group_context().extensions())?;
             joining.check_context(&ctx, staged.group_context().epoch().as_u64())?;
             if let Some(r) = rejoin {
-                self.make_room_for(r, &ctx.meta.created_by, &gid)?;
+                let inviter = validate_leaf(staged.welcome_sender().map_err(mls)?)?.identity;
+                self.make_room_for(r, &ctx.meta.created_by, &inviter, &gid)?;
             }
             let mut group = Group {
                 mls: staged.into_group(&self.provider).map_err(mls)?,
@@ -1075,15 +1085,21 @@ impl<S: Store> Client<S> {
     }
 }
 
-/// The group a join rejoins (SPEC §8, §9.1): its id, and the creator the
-/// caller recorded for it, which a Welcome for it must carry
-/// (`ac_group_meta.created_by` never changes in a group's life).
+/// The group a join rejoins (SPEC §8, §9.1), as the caller last knew it. A
+/// Welcome for it must carry its id and creator
+/// (`ac_group_meta.created_by`, fixed for a group's life), and come from
+/// a member of the roster the caller last knew. Each of these stops an
+/// outsider or an accident; a member of the group can copy all of them
+/// into another group, which is why a rejoin also resets verification and
+/// tells the human (SPEC §9.1, "Rejoining").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejoin {
     /// The group's id.
     pub group_id: Vec<u8>,
     /// Its creator's identity.
     pub created_by: String,
+    /// The identities of its members as the caller last knew them.
+    pub roster: Vec<String>,
 }
 
 /// What a Welcome is joined under and checked against.
