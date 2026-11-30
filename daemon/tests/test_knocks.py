@@ -1912,6 +1912,59 @@ async def test_a_decision_left_by_a_crash_is_carried_out_by_the_timer(
     assert owner.engine.store.knock_request(row["request_id"])["status"] == "approving"  # ty: ignore[not-subscriptable]
 
 
+def _knock_groups(owner: Node) -> list[str]:
+    return [g.group_id for g in owner.engine.store.groups() if g.origin is not None]
+
+
+def _adds(owner: Node) -> list[dict[str, Any]]:
+    return [
+        r.payload["intent"]
+        for r in owner.engine.store.outbox()
+        if r.kind == "commit" and r.payload["intent"]["type"] == "knock_add"
+    ]
+
+
+async def test_a_decision_left_by_a_crash_is_carried_out_exactly_once(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    await owner.restart()  # the crash: the decision is all that was written
+    rules_on(owner)
+    for _ in range(3):
+        await owner.knocks.step()
+        owner.knocks.approve_auto(str(row["request_id"]))
+    (gid,) = _knock_groups(owner)
+    assert _adds(owner) == [{"type": "knock_add", "request_id": row["request_id"]}]
+    assert list(owner.engine.store.auto_connections(gid)) == [bob.identity]
+    assert len(owner.events("knock_approved")) == 1
+
+
+async def test_a_rule_disabled_during_a_crash_leaves_the_knock_to_the_human(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    await owner.restart()
+    rules_on(owner)
+    put_rule(owner, "partners", "pinned", enabled=False, identities=[bob.identity])
+    for _ in range(2):
+        await owner.knocks.step()
+    assert _knock_groups(owner) == []
+    assert _adds(owner) == []
+    (request,) = owner.knocks.approvals()
+    assert request["request_id"] == row["request_id"]
+    assert len(owner.events("knock_received")) == 1
+
+
 async def test_a_rule_disabled_before_its_approval_leaves_the_knock_to_the_human(
     world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

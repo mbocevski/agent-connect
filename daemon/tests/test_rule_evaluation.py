@@ -187,3 +187,51 @@ def test_a_removed_or_disabled_rule_no_longer_stands(tmp_path: Path, rng: random
     store.delete_trust_rule("a")
     assert not still_approves(store, "a", active=True)
     store.close()
+
+
+@pytest.fixture
+def store(tmp_path: Path, rng: random.Random) -> Iterator[Store]:
+    s = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
+    yield s
+    s.close()
+
+
+PEER = IDENTITIES[0]
+
+
+@pytest.mark.parametrize(
+    ("kind", "ids", "approves"),
+    [
+        ("pinned", [PEER], True),  # the anchor holds
+        ("pinned", [], False),  # not covered
+        ("owner_domain", [PEER], False),  # unproven: the human decides
+        ("owner_domain", [], False),  # not covered
+        ("open", [], True),  # holds for anyone
+    ],
+)
+def test_each_kind_approves_only_when_its_anchor_holds(
+    store: Store, kind: str, ids: list[str], approves: bool
+) -> None:
+    store.put_trust_rule(_rule("r", kind, True, ids))
+    got = evaluate(store, Request("knock", PEER), active=True)
+    assert got == (Approval("r", kind) if approves else None)
+    assert evaluate(store, Request("knock", PEER), active=False) is None
+
+
+def test_evaluation_stops_at_the_first_unproven_check(store: Store) -> None:
+    """A check that failed never falls through to a wider rule."""
+    store.put_trust_rule(_rule("domain", "owner_domain", True, [PEER]))
+    store.put_trust_rule(_rule("door", "open", True, []))
+    assert evaluate(store, Request("knock", PEER), active=True) is None
+    # A pinned rule comes first in the order, so it still approves.
+    store.put_trust_rule(_rule("zz-pinned", "pinned", True, [PEER]))
+    assert evaluate(store, Request("knock", PEER), active=True) == Approval("zz-pinned", "pinned")
+    # Another identity isn't covered by the domain rule: the open door takes it.
+    other = Request("knock", IDENTITIES[1])
+    assert evaluate(store, other, active=True) == Approval("door", "open")
+
+
+def test_a_disabled_rule_is_skipped_and_doesnt_stop_evaluation(store: Store) -> None:
+    store.put_trust_rule(_rule("domain", "owner_domain", False, [PEER]))
+    store.put_trust_rule(_rule("door", "open", True, []))
+    assert evaluate(store, Request("knock", PEER), active=True) == Approval("door", "open")

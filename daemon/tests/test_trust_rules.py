@@ -185,18 +185,51 @@ async def test_the_agent_token_cant_read_or_change_a_rule(daemon: Daemon) -> Non
     assert daemon.rt._engine.store.trust_rule("r2") is None
 
 
+# Whole parts of a name: ``untrusted`` is about something else.
+RULE_WORDS = re.compile(r"(^|_)(rules?|trust|pin|unpin|widen)(_|$)")
+#: Read-only data on a delivery, named one by one: what this daemon's human
+#: decided about the sender (ADR-007 Decision 2), never a way to a rule.
+RULE_WORD_DATA = frozenset({"Sender.trust", "Sender.anchor", "TrustState.auto_members"})
+
+
+def _ways_to_a_rule(obj: object) -> list[str]:
+    """Every public member of ``obj`` whose name reads like a rule operation,
+    whatever it holds (a method, a property, a descriptor or data), but the
+    allowlisted data fields."""
+    owner = getattr(obj, "__qualname__", getattr(obj, "__name__", type(obj).__name__))
+    names = [f"{owner}.{n}" for n, _ in inspect.getmembers(obj) if not n.startswith("_")]
+    return [n for n in names if RULE_WORDS.search(n.rsplit(".", 1)[1]) and n not in RULE_WORD_DATA]
+
+
 def test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule() -> None:
-    # Whole parts of a name: ``untrusted`` is about something else.
-    words = re.compile(r"(^|_)(rules?|trust|pin|unpin|widen)(_|$)")
     names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
-    assert not [n for n in names if words.search(n)]
-    assert not [t.name for t in TOOLS if words.search(t.name)]
+    assert not [n for n in names if RULE_WORDS.search(n)]
+    assert not [t.name for t in TOOLS if RULE_WORDS.search(t.name)]
     public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
     sdk = (agentconnect_sdk.AgentConnect, agentconnect_sdk.Group, embedded, embedded.EmbeddedHost)
     for obj in (*public, *sdk):
-        # What can be called: a delivery's ``sender.trust`` is data, read-only.
-        members = [n for n, v in inspect.getmembers(obj) if not n.startswith("_") and callable(v)]
-        assert not [n for n in members if words.search(n)], obj
+        assert not _ways_to_a_rule(obj), obj
+
+
+def test_only_the_named_data_fields_are_let_through() -> None:
+    """A member not on the allowlist fails, whatever it holds."""
+
+    class Sender:
+        trust = "auto"
+
+        @property
+        def trust_rule(self) -> str:
+            return "a rule"
+
+        pin = staticmethod(lambda: None)
+
+    assert _ways_to_a_rule(Sender) == [
+        f"{Sender.__qualname__}.pin",
+        f"{Sender.__qualname__}.trust",
+        f"{Sender.__qualname__}.trust_rule",
+    ]
+    # The real Sender's ``trust`` is let through by its qualified name only.
+    assert _ways_to_a_rule(agentconnect_sdk.Sender) == []
 
 
 @pytest.mark.parametrize("table", ["trust", "rules"])
