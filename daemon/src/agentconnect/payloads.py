@@ -62,6 +62,18 @@ def event_name(kind: str) -> str:
     return MESSAGE_EVENTS.get(kind, kind)
 
 
+def withdrawn(payload: dict[str, Any]) -> dict[str, Any]:
+    """What the audit log keeps of a message payload an adapter withdrew:
+    its ``msg_id``, ``kind`` and the size of its body, never the body."""
+    event = str(payload.get("event"))
+    kind = next((k for k, e in MESSAGE_EVENTS.items() if e == event), event)
+    return {
+        "msg_id": str(payload.get("msg_id")),
+        "kind": kind,
+        "size": len(json.dumps(payload.get("a2a"))),
+    }
+
+
 def message_payload(group: GroupView, delivery: Delivery) -> dict[str, Any]:
     sender = delivery.sender
     out: dict[str, Any] = {

@@ -66,6 +66,7 @@ from agentconnect.adapter import (
     OutboundSend,
     Sender,
     SendReceipt,
+    Withdraws,
 )
 from agentconnect.backoff import Backoff
 from agentconnect.clock import Clock, SystemClock, unix_seconds
@@ -4245,6 +4246,21 @@ class Engine:
         yet): in the caller's transaction, so none goes out after it."""
         for row in self.store.pending_deliveries(group_id):
             self._drop_if_ending(row, identity)
+        # And what an adapter took but keeps for the agent to get later.
+        for adapter in self.adapters.values():
+            if not isinstance(adapter, Withdraws):
+                continue
+            for gone in adapter.withdraw(group_id, identity):
+                self.safety.audit(
+                    group_id,
+                    "in",
+                    sender=identity,
+                    msg_id=gone["msg_id"],
+                    kind=gone["kind"],
+                    size=gone["size"],
+                    decision=Verdict.DROP,
+                    reason="connection_ending",
+                )
 
     def _drop_if_ending(self, row: InboxRow, identity: str | None = None) -> bool:
         """Drop a pending delivery whose sender's connection is ending or

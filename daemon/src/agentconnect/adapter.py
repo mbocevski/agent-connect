@@ -216,6 +216,20 @@ class SendReceipt(str):
             await self._withdraw()
 
 
+@runtime_checkable
+class Withdraws(Protocol):
+    """An adapter that keeps messages after acknowledging them (a queue a
+    tool call takes from, a feed consumers resume from, context for a later
+    message). The daemon withdraws a sender's messages from one group when
+    their connection ends, in the step that ends it."""
+
+    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
+        """Forget what ``identity`` sent in ``group_id`` that the agent may
+        still get. Each one withdrawn: its ``msg_id``, ``kind`` and
+        ``size`` (for the audit log)."""
+        ...
+
+
 # group_id, body, to, kind, reply_to, addressee -> msg_id (a SendReceipt)
 OutboundSend = Callable[..., Awaitable[str]]
 

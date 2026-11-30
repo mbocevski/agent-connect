@@ -3348,6 +3348,19 @@ class Store:
         """The highest ``seq`` ever removed from the feed (0: none)."""
         return int(self.kv_get("feed_purged") or "0")
 
+    def feed_withdraw(self, group_id: str, identity: str) -> list[tuple[int, dict[str, Any]]]:
+        """Delete the feed's messages in ``group_id`` from ``identity`` (a
+        resuming consumer won't get them); the items deleted."""
+        rows = self._all(
+            "SELECT seq, payload FROM feed WHERE group_id = ? "
+            "AND json_extract(payload, '$.sender.identity') = ? ORDER BY seq",
+            group_id,
+            identity,
+        )
+        for row in rows:
+            self._db.execute("DELETE FROM feed WHERE seq = ?", (int(row[0]),))
+        return [(int(r[0]), json.loads(r[1])) for r in rows]
+
     def feed_since(
         self, after: int, group_id: str | None = None, limit: int = 10_000
     ) -> list[tuple[int, str | None, dict[str, Any]]]:
@@ -3447,6 +3460,22 @@ class Store:
                 _QUEUE_ROWS + "ORDER BY seq DESC LIMIT ?", *args, before, before, limit
             )
             rows.reverse()
+        return [(int(r[0]), json.loads(r[1])) for r in rows]
+
+    def adapter_events_withdraw(
+        self, adapter: str, group_id: str, identity: str
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """Delete the queued messages of ``adapter`` in ``group_id`` from
+        ``identity``; the rows deleted."""
+        rows = self._all(
+            "SELECT seq, payload FROM adapter_events WHERE adapter = ? AND group_id = ? "
+            "AND json_extract(payload, '$.sender.identity') = ? ORDER BY seq",
+            adapter,
+            group_id,
+            identity,
+        )
+        for row in rows:
+            self._db.execute("DELETE FROM adapter_events WHERE seq = ?", (int(row[0]),))
         return [(int(r[0]), json.loads(r[1])) for r in rows]
 
     def adapter_event_finish(self, adapter: str, seq: int) -> bool:

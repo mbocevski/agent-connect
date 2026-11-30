@@ -439,6 +439,22 @@ class A2AAdapter:
         limit = max(self.options.context_messages, 0)
         self._context.setdefault(d.group_id, deque(maxlen=limit)).append(entry)
 
+    def withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
+        """Forget ``identity``'s messages kept as context for the next
+        message to the local agent in ``group_id``
+        (:class:`~agentconnect.adapter.Withdraws`)."""
+        context = self._context.get(group_id)
+        if context is None:
+            return []
+        gone = [e for e in context if e["sender"] == identity]
+        kept = [e for e in context if e["sender"] != identity]
+        context.clear()
+        context.extend(kept)
+        return [
+            {"msg_id": str(e["msg_id"]), "kind": "a2a.message", "size": len(json.dumps(e))}
+            for e in gone
+        ]
+
     def _local_message(self, d: Delivery) -> Message:
         peer = convert.parse_message(d.body)
         msg = Message(role=Role.ROLE_USER, message_id=message_id(d), context_id=d.group_id)

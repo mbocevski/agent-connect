@@ -9,11 +9,16 @@ import asyncio
 from collections.abc import Callable, Mapping
 from typing import Any
 
+import httpx
 import pytest
 
+from agentconnect.deliveries import LEASE_SECS, DeliveryQueue
 from agentconnect.isolation import PeerGate
 from agentconnect.runtime.engine import DaemonError, TransientError
 from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
+from agentconnect.sockets import bind_path
+from agentconnect.sse import SseAdapter
+from agentconnect.tokens import API_TOKEN_FILE
 from agentconnect_harness.cluster import Cluster, Node, unpaired, verify
 from agentconnect_harness.proxy import RelayProxy
 
@@ -97,11 +102,12 @@ async def test_auto_members_verify_by_sas_only_and_a_fork_still_shows(
 
 
 async def _connected_by_rule(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, **alice: Any
 ) -> tuple[Node, Node, str]:
-    """Alice's rule `partners` connected bob to her group."""
+    """Alice's rule `partners` connected bob to her group (``alice``: more
+    options for her node)."""
     monkeypatch.setitem(KINDS, PINNED.name, PINNED)
-    a = await cluster.node("alice", auto_approve=False)
+    a = await cluster.node("alice", auto_approve=False, **alice)
     a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
     b = await cluster.node("bob")
     caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
@@ -567,3 +573,87 @@ async def test_a_delivery_that_meets_an_ending_connection_on_its_way_out_is_drop
     await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped")
     assert _decisions(a, msg_id)[-1] == ("drop", "connection_ending")
     assert a.adapter.texts(gid) == []
+
+
+# -- deliveries an adapter kept after taking them ------------------------------------
+
+
+def _with(adapter: Any) -> Callable[[Any, Any], list[Any]]:
+    def make(_cfg: Any, _clock: Any) -> list[Any]:
+        return [adapter]
+
+    return make
+
+
+@pytest.mark.hosts("daemon")
+async def test_a_queued_message_isnt_taken_after_its_connection_ends(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The MCP host's queue took bob's message (the engine's row is done)
+    and keeps it for the model's next tool call: the end withdraws it, a
+    leased one included, so no tool call returns it."""
+    queue = DeliveryQueue(cluster.clock)
+    a, b, gid = await _connected_by_rule(
+        cluster, monkeypatch, default_adapter="mcp", make_adapters=_with(queue)
+    )
+    first = b.daemon.send_message(gid, {"text": "from bob, taken but not acked"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, first) == "done")
+    leased = await queue.take(gid)
+    assert len(leased.items) == 1
+    second = b.daemon.send_message(gid, {"text": "from bob, queued"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, second) == "done")
+    await a.daemon.rules.revoke(gid)
+    for msg_id in (first, second):
+        assert _decisions(a, msg_id)[-1] == ("drop", "connection_ending")
+    await a.wait(_gone(a, b, gid))
+    await cluster.advance(LEASE_SECS + 1)  # the lease ran out: it would come back
+    assert (await queue.take(gid)).items == []
+    assert queue.ack(leased.lease, [t.delivery_id for t in leased.items]) == []
+
+
+@pytest.mark.hosts("daemon")
+async def test_an_attached_session_doesnt_get_a_message_whose_connection_ended(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same queue behind ``GET /v0/deliveries`` (an MCP session attached
+    to the daemon): nothing of bob's after the end."""
+    queue = DeliveryQueue(cluster.clock)
+    a, b, gid = await _connected_by_rule(
+        cluster, monkeypatch, default_adapter="mcp", make_adapters=_with(queue), serve_api=True
+    )
+    msg_id = b.daemon.send_message(gid, {"text": "from bob, queued"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "done")
+    await a.daemon.rules.revoke(gid)
+    await a.wait(_gone(a, b, gid))
+    token = (a.config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
+    transport = httpx.AsyncHTTPTransport(uds=str(bind_path(a.config.socket_path)))
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://ac", headers={"authorization": f"Bearer {token}"}
+    ) as api:
+        resp = await api.get("/v0/deliveries", params={"group": gid, "timeout": 0})
+    assert resp.status_code == 200
+    assert resp.json()["deliveries"] == []
+
+
+@pytest.mark.hosts("daemon")
+async def test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connection_ended(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SSE feed kept bob's message for consumers that resume with
+    Last-Event-ID: the end takes it out of the feed and out of what a
+    connected consumer hasn't read yet."""
+    hub = SseAdapter(cluster.clock)
+    a, b, gid = await _connected_by_rule(
+        cluster, monkeypatch, default_adapter="sse", make_adapters=_with(hub)
+    )
+    live = hub.subscribe(gid, None)
+    msg_id = b.daemon.send_message(gid, {"text": "from bob, in the feed"})
+    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "done")
+    await a.daemon.rules.revoke(gid)
+    assert _decisions(a, msg_id)[-1] == ("drop", "connection_ending")
+    await a.wait(_gone(a, b, gid))
+    unread = [live.queue.get_nowait() for _ in range(live.queue.qsize())]
+    resumed = hub.subscribe(gid, "0")
+    replay = [resumed.queue.get_nowait() for _ in range(resumed.queue.qsize())]
+    for item in unread + replay:
+        assert item.payload.get("msg_id") != msg_id
