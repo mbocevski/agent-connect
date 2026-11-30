@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "core-py", "directory", "relay"]
+members = ["core", "core-py", "directory", "relay", "runtime"]
 
 [workspace.package]
 version = "0.1.0-alpha.5.dev.0"

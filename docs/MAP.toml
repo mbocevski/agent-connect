@@ -71,6 +71,8 @@ internal = [
     "daemon/src/agentconnect/tasks.py",
     # harness: test tooling.
     "harness/src/**",
+    # runtime: the Rust runtime of ADR-011, not wired to any host yet.
+    "runtime/src/**",
 ]
 
 [[rule]]
