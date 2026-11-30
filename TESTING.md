@@ -99,6 +99,12 @@ job that was skipped produces no report. Changing a job's `if:` or the group
 table means changing `scripts/changes.py` and its tests, which compare the
 two.
 
+The reproducibility check (`repro.yml`) has its own filters. On a pull
+request it runs when a manifest, a lockfile, the toolchain or the release
+workflows change. On a push to `main` it runs unless every changed file is
+under `docs/`, `styles/` or `changelog.d/`, or is Markdown in the repository
+root. A release always runs it, on the commit being released.
+
 ## Where tests live
 
 | Kind | Location |
