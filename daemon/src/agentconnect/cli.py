@@ -2279,12 +2279,28 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
             "for a connection whose own instances aren't known.",
         ),
     ] = False,
+    abandon: Annotated[
+        bool,
+        typer.Option(
+            "--abandon",
+            help="Give up on removing it: the peer stays in the group, under no rule, and "
+            "sends go out again.",
+        ),
+    ] = False,
     yes: YesOpt = False,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
         _require_yes(as_json, yes, "revoke a connection")
+        if abandon and all_instances:
+            raise CliError("bad_request", "--abandon or --all-instances, not both", EXIT_USAGE)
+        if abandon:
+            _say(
+                "The peer stays in the group as an ordinary member: no rule covers it, no "
+                "lifetime ends it, and your sends reach it again.",
+                as_json=as_json,
+            )
         if all_instances:
             _say(
                 "This removes the member as a whole: it also removes instances of it you "
@@ -2298,9 +2314,14 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
             body["identity"] = member
         if all_instances:
             body["all_instances"] = True
+        if abandon:
+            body["abandon"] = True
         out = connect(config, human=True).request("POST", "/v0/trust/connections/revoke", body)
         if as_json:
             emit_json(out)
+            return
+        if out["status"] == "abandoned":
+            typer.echo(f"No longer ending {out['identity']}: it stays in the group.")
             return
         typer.echo(f"Ending the connection with {out['identity']}: it is removed next.")
         if out["rules_still_matching"]:

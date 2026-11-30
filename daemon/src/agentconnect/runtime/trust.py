@@ -427,12 +427,23 @@ class RuleService:
         return out
 
     async def revoke(
-        self, group_id: str, identity: str | None = None, *, all_instances: bool = False
+        self,
+        group_id: str,
+        identity: str | None = None,
+        *,
+        all_instances: bool = False,
+        abandon: bool = False,
     ) -> dict[str, Any]:
         """**Human-only.** End one connection a rule made: delivery stops in
         this transaction, then the peer is removed. Disables nothing: a rule
-        that still matches may connect it again, and the answer says which."""
+        that still matches may connect it again, and the answer says which.
+
+        ``abandon``: give up on an ending connection whose removal can't be
+        made: it ends (``human``) with the peer still in the group, an
+        ordinary member under no rule, and sends go out again."""
         engine = self._engine
+        if abandon and all_instances:
+            raise ApiError(400, "bad_request", "abandon or all_instances, not both")
         live = {
             str(c["identity"]): c
             for c in engine.store.open_auto_connections()
@@ -442,8 +453,19 @@ class RuleService:
             raise ApiError(400, "bad_request", "more than one connection here: name the member")
         chosen = next(iter(live), None) if identity is None else identity
         connection = None if chosen is None else live.get(chosen)
-        if connection is None or chosen is None:
+        if connection is None or chosen is None or (abandon and connection["ending"] is None):
             raise ApiError(404, "not_found", "no live connection a rule made with that member")
+        if abandon:
+            with engine.store.tx():
+                engine.store.clear_auto_ending(group_id, chosen)
+                events = self.connection_ended(group_id, chosen, "human")
+            engine._notify_soon(events)
+            return {
+                "group_id": group_id,
+                "identity": chosen,
+                "status": "abandoned",
+                "rules_still_matching": [m["rule"] for m in self._still_matching(connection)],
+            }
         with engine.store.tx():
             self._end_now(connection, "revoked", all_instances=all_instances)
         return {
@@ -517,13 +539,17 @@ class RuleService:
         ends = [
             e
             for c in self._engine.store.open_auto_connections()
-            if (e := self.ends_at(c)) is not None
+            if c["ending"] is None and (e := self.ends_at(c)) is not None
         ]
         return min(ends) if ends else None
 
     def end_due(self) -> None:
         """Remove the peers whose connection's lifetime has passed, verified
-        or not: the removal tells both sides what any removal tells them."""
+        or not: the removal tells both sides what any removal tells them. A
+        member's connection ends as a revoked one does: sends to the group
+        are held until its removal lands, it ends (``lifetime``) only once
+        the peer is gone, and a removal that fails for good is the human's to
+        hear (:meth:`removal_failed`)."""
         engine = self._engine
         now = engine.now()
         for c in engine.store.open_auto_connections():
@@ -534,11 +560,7 @@ class RuleService:
             member = any(m.identity == identity for m in engine.store.members(group_id))
             if member:
                 with engine.store.tx():
-                    events = self.connection_ended(group_id, identity, "lifetime")
-                    engine._enqueue(
-                        "commit", group_id, {"intent": {"type": "remove", "identity": identity}}
-                    )
-                engine._notify_soon(events)
+                    self._end_now(c, "lifetime")
             elif c["via"] == "knock":
                 # Not added yet: the approval is withdrawn, its group goes.
                 engine.knocks.add_failed(str(c["request_id"]), "lifetime")

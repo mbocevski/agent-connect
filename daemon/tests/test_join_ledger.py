@@ -1085,8 +1085,13 @@ async def test_a_join_a_rule_approved_ends_at_its_lifetime(
     assert owner.engine.rules.next_end() == owner.now + 600
     owner.clock.advance(600)
     owner.engine.rules.end_due()
+    (approving,) = owner.engine.store.approvals("approving")
     intents = [r.payload["intent"] for r in owner.engine.store.outbox() if r.group_id == gid]
-    assert {"type": "remove", "identity": bob.client.identity} in intents
+    assert {
+        "type": "remove_instances",
+        "identity": bob.client.identity,
+        "instances": [approving["instance_id"]],
+    } in intents
     assert owner.engine.rules.next_end() is None
 
 

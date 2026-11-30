@@ -5395,12 +5395,12 @@ class Engine:
             addressee=addressee,
         )[0]
 
-    def _refuse_if_ending(self, group_id: str) -> GroupRow:
+    def _refuse_if_ending(self, group_id: str, *, held: bool = True) -> GroupRow:
         """The group to send to, unless everyone it would reach is a
         connection that is ending: delivery stopped both ways (ADR-007
         Decision 8), so nothing is sent."""
         group = self._group_or_raise(group_id)
-        if self.store.auto_ending(group_id):
+        if held and self.store.auto_ending(group_id):
             # A member being removed would read it until its removal lands.
             raise DaemonError("not_sent", "nothing can be sent to this group right now")
         return group
@@ -5452,8 +5452,9 @@ class Engine:
         ``instance`` (SPEC 9.4): of the identities the message triggers,
         only this instance is (:func:`with_instance`). Every instance still
         receives and decrypts it."""
-        group = self._refuse_if_ending(group_id)
         internal = internal or daemon_control
+        # The daemon's own controls (a leave notice, capabilities) still go.
+        group = self._refuse_if_ending(group_id, held=not internal)
         if addressee is not None and not (
             _str_list(addressee) and 0 < len(addressee) <= MAX_ADDRESSEE
         ):

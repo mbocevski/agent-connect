@@ -1757,3 +1757,17 @@ def test_trust_revoke_all_instances_warns_what_else_it_removes(fake: Fake) -> No
         {"group_id": GID, "identity": BOB, "all_instances": True},
     )
     assert fake.run("trust", "revoke", GID, BOB, "--all-instances", input="n\n").exit_code == 3
+
+
+def test_trust_revoke_abandon_says_the_peer_stays(fake: Fake) -> None:
+    answer = {"group_id": GID, "identity": BOB, "status": "abandoned", "rules_still_matching": []}
+    fake.routes["POST /v0/trust/connections/revoke"] = answer
+    result = fake.run("trust", "revoke", GID, BOB, "--abandon", input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "stays in the group" in result.output
+    assert fake.posts("/v0/trust/connections/revoke")[-1] == (
+        True,
+        {"group_id": GID, "identity": BOB, "abandon": True},
+    )
+    code, _data = fake.json("trust", "revoke", GID, BOB, "--abandon", "--all-instances", "--yes")
+    assert code == 2

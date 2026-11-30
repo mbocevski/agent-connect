@@ -801,8 +801,11 @@ then waited for the human, were dropped, or were approved by a later rule. A rel
 `quota_exceeded` holds every rule at a cap (`relay_quota`) for an hour, so the
 human's own approvals keep the mailbox's group budget.
 
-When a connection's lifetime passes, the peer is removed, verified or not; if
-it hasn't been added yet, the approval is withdrawn and nobody is added. A
+When a connection's lifetime passes, the peer is removed, verified or not, as a
+revoked connection is: sends to the group are held until the removal lands,
+the connection ends (`lifetime`) once the peer is gone, and a removal that
+fails for good is reported (`auto_connection_end_failed`). If it hasn't been
+added yet, the approval is withdrawn and nobody is added. A
 lowered lifetime shortens the connections the rule already made; a raised one
 applies to new connections only. Any edit to a rule's caps or lifetime changes
 the rule's hash, so approvals under that rule that haven't been carried out yet
@@ -852,8 +855,12 @@ Everything here is the human token's. The agent hears of a connection only from
   connection brought in (the event's `code` is `no_instance`), revoking again
   can't help: `agentconnect trust revoke <group> <member> --all-instances`
   removes the member as a whole, including instances of it you approved
-  yourself, and asks before it does. It disables nothing, and says so when a
-  rule still matches.
+  yourself, and asks before it does. If even that can't be done (you may no
+  longer remove members, say), `--abandon` gives up: the connection ends
+  (`human`), the peer stays in the group as an ordinary member under no rule
+  and no lifetime, and your sends reach it again. The daemon's own controls,
+  such as a leave notice, are never held, so you can always leave the group
+  instead. Revoking disables nothing, and says so when a rule still matches.
 - **`agentconnect trust rule disable <name> --end-connections`** is the kill
   switch: the rule and every connection it made stop in one step, and the
   removals are retried until the relay takes them. Later requests wait for

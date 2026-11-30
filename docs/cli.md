@@ -964,6 +964,7 @@ Uses the **human token**: a person makes this decision.
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `--all-instances` | flag | off | Remove the member as a whole, instances you approved yourself included: for a connection whose own instances aren't known. |
+| `--abandon` | flag | off | Give up on removing it: the peer stays in the group, under no rule, and sends go out again. |
 | `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |

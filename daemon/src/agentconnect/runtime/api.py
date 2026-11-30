@@ -1004,10 +1004,18 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "`auto_connection_end_failed`, and revoking it again queues the removal again. "
         "`all_instances: true` removes the identity as a whole, instances the human "
         "approved included: the way out when no instance of it is known (`no_instance`). "
+        "`abandon: true` gives up on an ending connection whose removal can't be made: it "
+        "ends (`human`), the peer stays in the group as an ordinary member under no rule, "
+        "and sends go out again. "
         "`identity` may be left out when the group has one such connection. It disables "
         "nothing: `rules_still_matching` names the enabled rules that would connect it again. "
         "`404 not_found` if there is no live connection with that member.",
-        request={"group_id": "str", "identity?": "str", "all_instances?": "bool"},
+        request={
+            "group_id": "str",
+            "identity?": "str",
+            "all_instances?": "bool",
+            "abandon?": "bool",
+        },
         response={
             "group_id": "str",
             "identity": "str",
@@ -1829,15 +1837,18 @@ class ApiServer:
 
     async def _trust_revoke(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
         group_id, identity = b.get("group_id"), b.get("identity")
-        whole = b.get("all_instances", False)
+        whole, abandon = b.get("all_instances", False), b.get("abandon", False)
         if (
             not isinstance(group_id, str)
             or not (identity is None or isinstance(identity, str))
             or not isinstance(whole, bool)
+            or not isinstance(abandon, bool)
         ):
-            msg = "group_id, and optionally identity (strings) and all_instances (a boolean)"
+            msg = "group_id, optionally identity (strings), all_instances and abandon (booleans)"
             raise ApiError(400, "bad_request", msg)
-        return await self.daemon.rules.revoke(group_id, identity, all_instances=whole)
+        return await self.daemon.rules.revoke(
+            group_id, identity, all_instances=whole, abandon=abandon
+        )
 
     async def _rule_remove(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self.daemon.rules.remove(p["name"])

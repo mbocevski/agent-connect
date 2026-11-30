@@ -2399,6 +2399,14 @@ class Store:
         )
         return cur.rowcount == 1
 
+    def clear_auto_ending(self, group_id: str, identity: str) -> None:
+        """The human gave up on ending a connection: no longer ending."""
+        self._db.execute(
+            "UPDATE auto_connections SET ending = NULL WHERE group_id = ? AND identity = ? "
+            "AND ended_at IS NULL",
+            (group_id, identity),
+        )
+
     def auto_ending(self, group_id: str) -> set[str]:
         """The members of a group whose connection is ending."""
         rows = self._all(

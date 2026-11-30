@@ -243,3 +243,52 @@ async def test_a_removal_that_fails_for_good_is_told_and_keeps_sends_held(
     monkeypatch.setattr(a.daemon, "_build", real_build)
     await a.daemon.rules.revoke(gid, b.me)
     await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+
+
+def _failing_removes(a: Node, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_build = a.daemon._build
+
+    def build(gid_bytes: bytes, intent: dict[str, Any]) -> dict[str, Any]:
+        if intent["type"] in ("remove", "remove_instances"):
+            raise DaemonError("not_permitted", "this member may not remove others")
+        return real_build(gid_bytes, intent)
+
+    monkeypatch.setattr(a.daemon, "_build", build)
+
+
+async def test_leaving_isnt_held_by_a_connection_that_cant_end(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The daemon's own controls (a leave notice) aren't held: the human can
+    always leave a group whose ending connection can't be removed."""
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    _failing_removes(a, monkeypatch)
+    await a.daemon.rules.revoke(gid, b.me)
+    await a.idle()
+    a.daemon.send_message(gid, {}, kind="control.leave", internal=True)
+
+
+async def test_a_lifetime_removal_that_fails_is_told_and_stays_listed(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not reported as ended while the peer is still there: the human hears
+    the removal failed, and the connection stays in `trust connections`."""
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    rule = a.daemon.store.trust_rule("partners")
+    assert rule is not None
+    a.daemon.store.put_trust_rule({**rule, "caps": {**rule["caps"], "lifetime_secs": 60}})
+    _failing_removes(a, monkeypatch)
+    await cluster.advance(120)
+    a.daemon.rules.end_due()
+    await a.wait(
+        lambda: any(
+            e["type"] == "auto_connection_end_failed" for e in a.daemon.store.events(limit=1000)
+        )
+    )
+    row = a.daemon.store.auto_connections(gid)[b.me]
+    assert (row["ending"], row["ended_at"]) == ("lifetime", None)
+    assert not [
+        e for e in a.daemon.store.events(limit=1000) if e["type"] == "auto_connection_ended"
+    ]
+    live = [c for c in a.daemon.automatic() if c["state"] != "ended"]
+    assert any(c["identity"] == b.me and c["state"] == "ending" for c in live)

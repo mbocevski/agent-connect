@@ -2261,22 +2261,41 @@ async def test_a_rules_uses_count_even_when_its_approval_fails(world: World, kin
 # -- lifetimes (ADR-007 Decision 7) -------------------------------------------------
 
 
-async def connected(world: World, owner: Node, lifetime: int | None) -> tuple[str, str]:
-    """A connection the rule ``partners`` made, its Add confirmed."""
+BOB_INSTANCE = "c" * 16
+
+
+async def connected(
+    world: World, owner: Node, lifetime: int | None, *, instance: bool = True
+) -> tuple[str, str]:
+    """A connection the rule ``partners`` made, its Add confirmed (the
+    knocker's instance recorded, unless not ``instance``)."""
     bob = world.knocker_client()
     put_rule(
         owner, "partners", "pinned", caps={"lifetime_secs": lifetime}, identities=[bob.identity]
     )
     row = await rule_knock(world, owner, bob)
     gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    if instance:
+        leaf = {"instance_id": BOB_INSTANCE, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}
+        owner.engine.store.set_members(
+            gid, {owner.engine.me: ("owner", []), bob.identity: ("member", [leaf])}
+        )
     return gid, bob.identity
+
+
+def gone(owner: Node, gid: str, identity: str) -> None:
+    """Its removal landed: the member is no longer in the group."""
+    owner.engine.store.set_members(gid, {owner.engine.me: ("owner", [])})
+    owner.engine.groups.member_gone(gid, {identity})
 
 
 def removals(owner: Node, gid: str) -> list[str]:
     return [
         r.payload["intent"]["identity"]
         for r in owner.engine.store.outbox()
-        if r.kind == "commit" and r.group_id == gid and r.payload["intent"]["type"] == "remove"
+        if r.kind == "commit"
+        and r.group_id == gid
+        and r.payload["intent"]["type"] in ("remove", "remove_instances")
     ]
 
 
@@ -2291,7 +2310,10 @@ async def test_a_connection_ends_when_its_lifetime_passes(world: World, kinds: N
     world.clock.advance(1)
     await owner.knocks.step()
     assert removals(owner, gid) == [bob]
-    assert owner.engine.store.auto_connections(gid)[bob]["ended_at"] is not None
+    # Ending, sends held, until the removal lands; then it has ended.
+    row = owner.engine.store.auto_connections(gid)[bob]
+    assert (row["ending"], row["ended_at"]) == ("lifetime", None)
+    assert owner.engine.rules.next_end() is None  # no timer spinning on it
     await owner.knocks.step()
     assert removals(owner, gid) == [bob]  # once
 
@@ -2503,6 +2525,8 @@ async def test_a_lifetime_end_and_a_departure_are_told_to_the_human(
     gid, bob = await connected(world, owner, 600)
     world.clock.advance(600)
     await owner.knocks.step()
+    assert owner.events("auto_connection_ended") == []  # not until it is out
+    gone(owner, gid, bob)
     assert owner.events("auto_connection_ended") == [
         {"rule": "partners", "group_id": gid, "identity": bob, "reason": "lifetime"}
     ]
@@ -2614,6 +2638,9 @@ async def test_the_human_lists_live_connections_and_the_agent_cant(
     assert e.value.code == "human_only"
     world.clock.advance(600)
     await owner.knocks.step()
+    (ending,) = (await get("human"))["connections"]
+    assert ending["state"] == "ending"  # until its removal lands
+    gone(owner, gid, bob)
     assert (await get("human"))["connections"] == []
 
 
@@ -2700,7 +2727,7 @@ async def test_a_connection_with_no_known_instance_can_still_be_ended_as_a_whole
     --all-instances is the way out, removing the identity as a whole."""
     owner = world.node("owner")
     rules_on(owner)
-    gid, bob = await connected(world, owner, None)  # bob's instances aren't recorded
+    gid, bob = await connected(world, owner, None, instance=False)
     await owner.engine.rules.revoke(gid, bob)
     (failed,) = owner.events("auto_connection_end_failed")
     assert (failed["identity"], failed["code"]) == (bob, "no_instance")
@@ -2712,3 +2739,36 @@ async def test_a_connection_with_no_known_instance_can_still_be_ended_as_a_whole
     assert [i for i in commits if i["type"].startswith("remove")] == [
         {"type": "remove", "identity": bob}
     ]
+
+
+async def test_abandoning_an_ending_connection_resumes_sends_and_keeps_the_peer(
+    world: World, kinds: None
+) -> None:
+    """The human's way out of a removal that can't be made: the peer stays,
+    an ordinary member under no rule, and sends go out again."""
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None, instance=False)
+    with pytest.raises(Refused) as e:  # only an ending connection
+        await owner.engine.rules.revoke(gid, bob, abandon=True)
+    assert e.value.code == "not_found"
+    await owner.engine.rules.revoke(gid, bob)
+    with pytest.raises(DaemonError) as d:
+        owner.engine.send_message(gid, {"text": "held"})
+    assert d.value.code == "not_sent"
+    out = await owner.engine.rules.revoke(gid, bob, abandon=True)
+    assert out["status"] == "abandoned"
+    owner.engine.send_message(gid, {"text": "again"})
+    assert owner.events("auto_connection_ended")[-1] == {
+        "rule": "partners",
+        "group_id": gid,
+        "identity": bob,
+        "reason": "human",
+    }
+    assert owner.engine.groups.trust_of(gid, bob, False) == ("unverified", None)
+    assert bob in {m.identity for m in owner.engine.store.members(gid)}
+    with pytest.raises(Refused) as e:
+        await owner.engine.rules.revoke(gid, bob, abandon=True, all_instances=True)
+    assert e.value.code == "bad_request"
