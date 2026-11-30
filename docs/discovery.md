@@ -344,7 +344,9 @@ several are started at once.
 **Joining.** A Welcome that opens under one of your pending knocks is
 joined only if it is the new group the knock asked for (SPEC §6.6.5): owned
 and created by the listed identity, named after the listing, with exactly
-the two of you in it. One that opens but isn't raises
+the two of you in it, and with a group id your daemon has no record of (a
+knock makes a new group, so one with a known group's id is another group
+given that id, SPEC §9.1). One that opens but isn't raises
 `relay_misbehaviour` (`knock_welcome_mismatch`) and ends the knock
 (`knock_failed`, `welcome_invalid`): only the two ends knew the key, so the
 owner is broken or the key leaked. After joining, the other member is
