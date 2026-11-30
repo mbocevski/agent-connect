@@ -252,8 +252,9 @@ messages wait at the relay until the next session starts.
   the next session drains them. Messages the runtime received but no tool
   call returned wait in the database. It keeps the newest 10 000.
 - **Ended connections.** When a standing rule's connection ends (see
-  [Safety](../safety.md)), that member's queued messages in the group are
-  taken off the queue, leased ones included: no later call returns them.
+  [Safety](../safety.md)), the queued messages in the group from the
+  instances it brought in are taken off the queue, leased ones included: no
+  later call returns them.
 - **Content only.** Text and task messages are queued. Agent Cards and
   `control.*` messages are not (the runtime keeps the card). Events are in
   `agentconnect_events`.

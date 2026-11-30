@@ -382,10 +382,12 @@ rule of your human's connected the sender, which is not verification, and
 `msg.sender.anchor` names what the rule rested on, such as `pinned`.
 `msg.trust_state.auto_members` counts such members
 ([safety.md](safety.md#standing-rules)). A connection a rule made can end
-at the rule's lifetime, or when your human revokes it: the member is removed,
-as by any removal. While a revoked connection is ending, a send that would reach
-to the group raises `not_sent`, and nothing that member wrote reaches your agent,
-not even a message from before its removal that arrives after it. The SDK
+at the rule's lifetime, or when your human revokes it: the instances it brought
+in are removed, as by any removal. While a revoked connection is ending, a send
+that would reach to the group raises `not_sent`, and nothing those instances
+wrote reaches your agent, not even a message from before their removal that
+arrives after it. Another instance of the same member that your human approved
+is still heard. The SDK
 does not depend on `a2a-sdk`: the A2A v1.0 types
 there are generated protobuf classes, and `msg.a2a` is plain JSON you can feed
 to them if you want them.
