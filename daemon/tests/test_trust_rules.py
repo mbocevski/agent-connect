@@ -338,10 +338,10 @@ def test_the_config_has_no_table_for_rules(tmp_path: Path, table: str) -> None:
         load_config(path, {"HOME": str(tmp_path)})
 
 
-def test_only_the_pinned_kind_is_registered_in_production() -> None:
+def test_only_built_anchors_are_registered_in_production() -> None:
     """Each kind is registered with its anchor (ADR-007): a rule of a kind
     nothing evaluates would do nothing, silently."""
-    assert set(KINDS) == {"pinned"}
+    assert set(KINDS) == {"pinned", "owner_domain"}
 
 
 async def test_an_unregistered_kind_is_refused(tmp_path: Path, rng: random.Random) -> None:

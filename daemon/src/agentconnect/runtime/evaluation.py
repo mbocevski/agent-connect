@@ -73,6 +73,9 @@ class Decision:
     approval: Approval | None = None
     drop: bool = False
     capped: list[tuple[str, str]] = field(default_factory=list)
+    #: A rule's check isn't done yet (an owner domain's fetch is due): the
+    #: request waits for it, neither approved nor the human's yet.
+    pending: bool = False
 
 
 def _order(rule: dict[str, Any]) -> tuple[int, str]:
@@ -128,6 +131,10 @@ def decide(store: Store, request: Request, *, active: bool, now: int) -> Decisio
         found = spec.match(rule["fields"], request)
         if found is Anchor.UNPROVEN:
             return Decision(capped=capped)
+        if found is Anchor.PENDING:
+            # The check runs first; then the rules decide again (ADR-007
+            # Decision 3). No later rule is tried meanwhile.
+            return Decision(capped=capped, pending=True)
         if found is not Anchor.HOLDS:
             continue
         trusted = trusted or rule["kind"] != "open"

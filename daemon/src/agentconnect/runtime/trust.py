@@ -79,6 +79,9 @@ class Anchor(enum.Enum):
     #: The check couldn't prove the anchor (a fetch failed or didn't vouch):
     #: the request goes to the human and no later rule is tried.
     UNPROVEN = "unproven"
+    #: The check isn't done yet (a fetch is due): the request waits for it,
+    #: and no later rule is tried meanwhile.
+    PENDING = "pending"
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,10 @@ class Request:
     # A join on an invite the human made with `--pinned-only`: only then
     # may the `pinned` kind approve a join (ADR-007 Decision 4).
     pinned_only: bool = False
+    # A knock's signed owner_domain claim (SPEC 6.6.2), and what checking it
+    # found: a fetch result for (domain, identity), or None before a fetch.
+    owner_domain: str | None = None
+    owner_check: str | None = None
 
 
 @dataclass(frozen=True)
@@ -224,8 +231,73 @@ PINNED = KindSpec(
     match=_pinned,
 )
 
-KINDS: dict[str, KindSpec] = {PINNED.name: PINNED}
 #: Kinds of which a daemon has one rule, under the kind's own name.
+
+
+#: At most this many domains in an owner-domain rule (ADR-007 Decision 3).
+MAX_OWNER_DOMAINS = 16
+ON_REVOKE = ("remove", "leave")
+
+
+def _is_owner_domain(domain: Any) -> bool:
+    """The §13.1.1 form: the core refuses to build a file URL otherwise."""
+    if not isinstance(domain, str):
+        return False
+    try:
+        ac.owner_file_url(domain)
+    except ac.AgentConnectError:
+        return False
+    return True
+
+
+def _domains(fields: dict[str, Any]) -> dict[str, Any]:
+    if set(fields) - {"domains", "on_revoke"} or "domains" not in fields:
+        raise ValueError("fields must be domains, and optionally on_revoke")
+    domains = fields["domains"]
+    if not isinstance(domains, list) or not 0 < len(domains) <= MAX_OWNER_DOMAINS:
+        raise ValueError(f"domains is a list of 1 to {MAX_OWNER_DOMAINS} owner domains")
+    if not all(_is_owner_domain(d) for d in domains):
+        raise ValueError(
+            "a domain is an exact owner domain: lower case, no wildcard or dot at the end"
+        )
+    if len(set(domains)) != len(domains):
+        raise ValueError("each domain is listed once")
+    on_revoke = fields.get("on_revoke", "remove")
+    if on_revoke not in ON_REVOKE:
+        raise ValueError("on_revoke is remove or leave")
+    return {"domains": list(domains), "on_revoke": on_revoke}
+
+
+def _fewer_domains(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Dropping domains narrows, and so does `remove` in place of `leave`."""
+    fewer = set(new["domains"]) <= set(old["domains"])
+    return fewer and new["on_revoke"] in (old["on_revoke"], "remove")
+
+
+def _vouched(fields: Mapping[str, Any], request: Request) -> Anchor:
+    """A knock whose signed claim names an allowed domain: held when the
+    domain's file vouches for the knocker (SPEC 13.2.4), pending before the
+    fetch, unproven when it doesn't vouch or the fetch failed."""
+    if request.via != "knock" or request.owner_domain not in fields["domains"]:
+        return Anchor.NOT_COVERED
+    if request.owner_check is None:
+        return Anchor.PENDING
+    return Anchor.HOLDS if request.owner_check == "vouches" else Anchor.UNPROVEN
+
+
+#: ADR-007 Decision 3: exact owner domains whose file vouches for the knocker.
+OWNER_DOMAIN = KindSpec(
+    name="owner_domain",
+    default_caps=Caps(new_per_hour=5, new_per_day=20, open_at_once=20, lifetime_secs=30 * 86_400),
+    validate=_domains,
+    narrows=_fewer_domains,
+    anchor="owner_domain",
+    match=_vouched,
+)
+
+
+KINDS: dict[str, KindSpec] = {PINNED.name: PINNED, OWNER_DOMAIN.name: OWNER_DOMAIN}
+
 SINGLETON_KINDS = frozenset({PINNED.name})
 #: The order rules are tried in, from the most specific anchor to the least
 #: (ADR-007 Decision 1). A kind not listed here goes last.
