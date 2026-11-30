@@ -180,7 +180,9 @@ instructions.
 `metadata.context_messages`, then cleared. Each entry has `msg_id`, `sender`,
 `sender_name`, `to`, `hop` and `parts`. An entry over 64 KiB keeps its
 fields but loses its `parts` (`"omitted": "too_large"`). The context is
-kept in memory: a restart loses it.
+kept in memory: a restart loses it. When a standing rule's connection ends
+(see [Safety](../safety.md)), that member's entries are taken out of the
+group's context.
 
 ### Replies
 
