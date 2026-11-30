@@ -861,8 +861,9 @@ Everything here is the human token's. The agent hears of a connection only from
   and no lifetime, and your sends reach it again; a removal not sent yet is
   cancelled, and while one is in flight `--abandon` waits for it to land or
   fail. A leave notice and the capabilities message are never held, so you can
-  always leave the group instead; everything else, the Agent Card included,
-  waits. Revoking disables nothing, and says so when a rule still matches.
+  always leave the group instead; everything else waits. An Agent Card held
+  back meanwhile (a member joined) goes to the whole group once no connection
+  in it is ending. Revoking disables nothing, and says so when a rule still matches.
 - **`agentconnect trust rule disable <name> --end-connections`** is the kill
   switch: the rule and every connection it made stop in one step, and the
   removals are retried until the relay takes them. Later requests wait for

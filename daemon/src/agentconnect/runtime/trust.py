@@ -333,6 +333,8 @@ class RuleService:
             return []
         # One the human revoked, or ended with its rule, ended for that reason.
         why = reason if auto["ending"] is None else str(auto["ending"])
+        # Its hold may be the last in the group: what it kept back goes now.
+        engine.card_after_hold(group_id)
         return self._told(
             "auto_connection_ended",
             f"auto/{group_id}/{identity}/{auto['approved_at']}/ended",

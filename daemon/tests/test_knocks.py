@@ -2809,3 +2809,34 @@ async def test_abandon_cancels_a_removal_not_yet_sent_and_waits_for_one_that_is(
     owner.engine.store.update_outbox(row.seq, payload=row.payload)
     await owner.engine.rules.revoke(gid, bob, abandon=True)
     assert owner.engine.store.queued_removals(gid, bob) == []
+
+
+async def test_a_card_held_while_a_connection_ended_goes_out_once_it_has(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member who joined during the hold still gets the Agent Card: it is
+    sent to the group once the last ending connection in it is gone."""
+    from agentconnect.a2a_adapter import convert  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    card = dict(CARD)
+    assert convert.parse_card(card) is not None
+    monkeypatch.setattr(owner.engine, "_own_card", lambda _group_id: card)
+
+    def cards() -> list[Any]:
+        return [
+            r
+            for r in owner.engine.store.outbox()
+            if r.kind == "app" and r.payload["inner"]["kind"] == "a2a.agent_card"
+        ]
+
+    await owner.engine.rules.revoke(gid, bob)
+    await owner.engine._send_card(gid, ["ac:v0:newcomer"])  # someone joined meanwhile
+    assert cards() == []
+    gone(owner, gid, bob)
+    (sent,) = cards()
+    assert sent.payload["inner"]["to"] == ["*"]
+    gone(owner, gid, bob)  # nothing more to send
+    assert len(cards()) == 1

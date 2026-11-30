@@ -4965,10 +4965,16 @@ class Engine:
         except DaemonError as e:
             LOG.warning("capabilities_not_sent", code=e.code)
 
-    async def _send_card(self, group_id: str, to: list[str]) -> None:
+    def _own_card(self, group_id: str) -> dict[str, Any] | None:
         # The first of the group's adapters that has an Agent Card speaks for it.
         cards_ = (a.capabilities().agent_card for a in self.targets(group_id))
-        card = next((c for c in cards_ if c is not None), None)
+        return next((c for c in cards_ if c is not None), None)
+
+    async def _send_card(self, group_id: str, to: list[str]) -> None:
+        self._queue_card(group_id, to)
+
+    def _queue_card(self, group_id: str, to: list[str]) -> None:
+        card = self._own_card(group_id)
         if card is not None and convert.parse_card(card) is None:
             LOG.warning("own_card_refused", code="malformed")
             return
@@ -4976,8 +4982,21 @@ class Engine:
             try:
                 self.send_message(group_id, card, to=to, kind="a2a.agent_card", internal=True)
             except DaemonError as e:
+                if e.code == "not_sent":
+                    # Held while a connection here ends: it goes to the whole
+                    # group once that is over (card_after_hold).
+                    self.store.kv_set(f"card_held/{group_id}", "1")
+                    return
                 # Over a card cap (agentconnect.schemas): fix the agent's card.
                 LOG.warning("own_card_refused", code=e.code)
+
+    def card_after_hold(self, group_id: str) -> None:
+        """Send the Agent Card a hold kept back, once no connection in the
+        group is ending: whoever joined meanwhile gets it too."""
+        if self.store.auto_ending(group_id) or self.store.kv_get(f"card_held/{group_id}") is None:
+            return
+        self.store.kv_delete(f"card_held/{group_id}")
+        self._queue_card(group_id, ["*"])
 
     # -- operations (local API and adapters) --------------------------------
 

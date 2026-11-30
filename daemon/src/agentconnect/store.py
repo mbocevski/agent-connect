@@ -1022,6 +1022,9 @@ class Store:
             (key, value),
         )
 
+    def kv_delete(self, key: str) -> None:
+        self._db.execute("DELETE FROM kv WHERE key = ?", (key,))
+
     def next_seq(self) -> int:
         """The next per-instance inner ``seq`` (SPEC §7.2), persisted."""
         with self.tx():
