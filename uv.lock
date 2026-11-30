@@ -108,7 +108,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "a2a-sdk", extras = ["http-server"], specifier = ">=1.2.3" },
+    { name = "a2a-sdk", extras = ["http-server"], specifier = ">=1.3.1" },
     { name = "agentconnect-cli", editable = "daemon" },
     { name = "agentconnect-sdk", editable = "sdk/python" },
     { name = "pytest", specifier = ">=9.2.0" },
