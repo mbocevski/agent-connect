@@ -150,6 +150,19 @@ def relay_code(code: str) -> str:
     return code if code in RELAY_CODES else "relay"
 
 
+#: The owner domain this daemon's knocks claim (``trust claim-domain``).
+CLAIM_KEY = "knock/owner_domain"
+
+
+def _check_claim(domain: str) -> None:
+    """An owner domain in the §13.1.1 form, or ``400 bad_request``."""
+    try:
+        ac.owner_file_url(domain)
+    except ac.AgentConnectError:
+        msg = "an owner domain is a lower-case DNS name, without a dot at the end"
+        raise ApiError(400, "bad_request", msg) from None
+
+
 def _claim(domain: Any, check: Any) -> dict[str, Any]:
     """A knock's owner-domain claim, for the human: unverified text until a
     check vouches (SPEC 6.6.2), and what the check found."""
@@ -553,6 +566,7 @@ class KnockService:
                     "ts": r["ts"],
                     "lapses_at": r["lapses_at"],
                     "known": self._known(str(r["identity"])),
+                    **_claim(r["owner_domain"], r["owner_check"]),
                 }
             )
         return out
@@ -1201,22 +1215,55 @@ class KnockService:
         note: str | None = None,
         domain_check: bool | None = None,
         human: bool = False,
+        owner_domain: str | None = None,
     ) -> dict[str, Any]:
         """Knock on a listing (SPEC 6.6.2): checked again, then built by the
         core and queued. The knock waits for an answer until ``gives_up_at``;
-        only a Welcome is an answer."""
+        only a Welcome is an answer. It claims the human's owner domain
+        (:meth:`claim_domain`), or ``owner_domain``, which only the human
+        names."""
         if not human and not self._engine.config.knock_agent_may_knock:
             raise ApiError(403, "human_only", "knocking needs the human token here")
+        if owner_domain is not None and not human:
+            raise ApiError(403, "human_only", "only the human claims an owner domain")
+        claim = owner_domain if owner_domain is not None else self._claim()
+        if claim is not None:
+            _check_claim(claim)
         async with self._knock_lock:
-            return await self._knock(ref, listing_sha256, display_name, note, domain_check)
+            return await self._knock(
+                ref, listing_sha256, display_name, note, domain_check, claim=claim
+            )
 
-    async def _knock(
+    def _claim(self) -> str | None:
+        return self._store.kv_get(CLAIM_KEY)
+
+    def claimed_domain(self) -> dict[str, Any]:
+        """**Human-only.** The owner domain this daemon's knocks claim."""
+        return {"owner_domain": self._claim()}
+
+    def claim_domain(self, domain: str | None) -> dict[str, Any]:
+        """**Human-only.** Claim ``domain`` on every knock from now on
+        (``None`` stops). The claim is a pointer: a door owner's rule trusts
+        it only once that domain's file vouches for this identity (SPEC
+        6.6.2, 13.2.4). An owner that doesn't know the field drops the knock,
+        so it is off until the human sets it."""
+        with self._store.tx():
+            if domain is None:
+                self._store.kv_delete(CLAIM_KEY)
+            else:
+                _check_claim(domain)
+                self._store.kv_set(CLAIM_KEY, domain)
+        return self.claimed_domain()
+
+    async def _knock(  # noqa: PLR0913 - the route's fields, and the claim
         self,
         ref: str,
         listing_sha256: str | None,
         display_name: str | None,
         note: str | None,
         domain_check: bool | None,
+        *,
+        claim: str | None,
     ) -> dict[str, Any]:
         engine, store, config = self._engine, self._store, self._engine.config
         entry, name = self._ref(ref)
@@ -1244,7 +1291,7 @@ class KnockService:
         try:
             with self._core_clock():
                 sealed, pending = engine.client.create_knock(
-                    door["id"], door["key"], name_shown, note, ts=now
+                    door["id"], door["key"], name_shown, note, ts=now, owner_domain=claim
                 )
         except ac.AgentConnectError as e:
             if e.kind in ("bad_door_key", "key_length"):
@@ -1325,6 +1372,7 @@ class KnockService:
             "gives_up_at": pending.gives_up_at,
             "listing": summary,
             "owner": {"domain": owner["domain"], "state": owner["state"]},
+            "owner_domain": claim,
         }
 
     async def send_frame(self, payload: dict[str, Any]) -> str:

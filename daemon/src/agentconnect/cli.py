@@ -138,6 +138,10 @@ app.add_typer(invite_app, name="invite")
 app.add_typer(groups_app, name="groups")
 app.add_typer(approvals_app, name="approvals")
 app.add_typer(safety_app, name="safety")
+trust_rule_add_app = typer.Typer(
+    help="Create a standing rule of one kind, after a preview. Needs the separate-OS-user mode."
+)
+trust_rule_app.add_typer(trust_rule_add_app, name="add")
 trust_app.add_typer(trust_rule_app, name="rule")
 app.add_typer(trust_app, name="trust")
 
@@ -2245,6 +2249,8 @@ def _commit_rule_moves(
             f"  fields  {clean(json.dumps(preview['after']['fields'], sort_keys=True))}",
             as_json=as_json,
         )
+    for note in preview.get("notes", []):
+        _say(f"  note  {clean(note)}", as_json=as_json)
     if preview["widens"]:
         _say("This lets in more than the rule does now.", as_json=as_json)
     moves = list(preview.get("moves", []))
@@ -2320,6 +2326,103 @@ def trust_rule_change(  # noqa: PLR0913, PLR0917 - one option per setting
             emit_json(rule)
         else:
             typer.echo(f"Changed {name}.")
+
+
+@trust_rule_add_app.command(
+    "owner-domain",
+    help="Approve knocks from identities these exact owner domains vouch for in their "
+    "/.well-known/agentconnect.json, checked by this daemon (ADR-007). Each domain's web "
+    f"server sees this daemon's address and a rough knock rate. {HUMAN_ONLY_HELP}",
+)
+def trust_rule_add_owner_domain(  # noqa: PLR0913, PLR0917 - one option per setting
+    name: str,
+    domain: Annotated[
+        list[str], typer.Option("--domain", help="An exact owner domain (repeat, up to 16).")
+    ],
+    on_revoke: Annotated[
+        str,
+        typer.Option(
+            "--on-revoke",
+            help="When a domain stops vouching: remove the peer, or leave it connected.",
+        ),
+    ] = "remove",
+    new_per_hour: Annotated[int | None, typer.Option(help="New connections an hour.")] = None,
+    new_per_day: Annotated[int | None, typer.Option(help="New connections a day.")] = None,
+    open_at_once: Annotated[int | None, typer.Option(help="Connections open at once.")] = None,
+    lifetime: Annotated[
+        str | None, typer.Option(help="A connection's lifetime in seconds, or none.")
+    ] = None,
+    profile: Annotated[str | None, typer.Option(help="standard, or restricted.")] = None,
+    purpose: Annotated[str | None, typer.Option(help="One line: what the rule is for.")] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    from agentconnect.runtime.trust import OWNER_DOMAIN  # noqa: PLC0415 - only here
+
+    with guard(as_json):
+        body: dict[str, Any] = {
+            "action": "create",
+            "name": name,
+            "kind": OWNER_DOMAIN.name,
+            "fields": {"domains": list(domain), "on_revoke": on_revoke},
+        }
+        given = {"new_per_hour": new_per_hour, "new_per_day": new_per_day}
+        given["open_at_once"] = open_at_once
+        caps: dict[str, int | None] = {k: v for k, v in given.items() if v is not None}
+        life = _lifetime(lifetime)
+        if life != "keep":
+            caps["lifetime_secs"] = life
+        if caps:
+            defaults = OWNER_DOMAIN.default_caps
+            body["caps"] = {
+                "new_per_hour": defaults.new_per_hour,
+                "new_per_day": defaults.new_per_day,
+                "open_at_once": defaults.open_at_once,
+                "lifetime_secs": defaults.lifetime_secs,
+                **caps,
+            }
+        if profile is not None:
+            body["profile"] = profile
+        if purpose is not None:
+            body["purpose"] = purpose
+        rule = _commit_rule(config, body, yes=yes, as_json=as_json)
+        if as_json:
+            emit_json(rule)
+        else:
+            typer.echo(f"Created {name}.")
+
+
+@trust_app.command(
+    "claim-domain",
+    help="Show, set or clear the owner domain this daemon's knocks claim. A door owner's "
+    "owner-domain rule trusts it only once that domain's /.well-known/agentconnect.json "
+    "vouches for this identity. A daemon that doesn't know the claim drops such a knock, "
+    f"so it is off until set. {HUMAN_ONLY_HELP}",
+)
+def trust_claim_domain(
+    domain: Annotated[
+        str | None, typer.Argument(help="The owner domain to claim (omit to show the claim).")
+    ] = None,
+    clear: Annotated[bool, typer.Option("--clear", help="Stop claiming a domain.")] = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        if clear and domain is not None:
+            raise CliError("bad_args", "a domain, or --clear, not both", EXIT_USAGE)
+        api = connect(config, human=True)
+        path = "/v0/trust/claim-domain"
+        if domain is None and not clear:
+            out = api.request("GET", path)
+        else:
+            out = api.request("POST", path, {"domain": domain})
+        if as_json:
+            emit_json(out)
+        elif out["owner_domain"] is None:
+            typer.echo("No owner domain is claimed: knocks carry none.")
+        else:
+            typer.echo(f"Knocks claim {clean(out['owner_domain'])}.")
 
 
 @trust_app.command(
@@ -2411,7 +2514,8 @@ def trust_connections(config: ConfigOpt = None, as_json: JsonOpt = False) -> Non
             name = clean(c["display_name"] or "?")
             typer.echo(
                 f"{name}  {c['fingerprint']}  {c['state']}  "
-                f"rule {clean(c['rule'])} ({c['anchor']})  since {_when(c['approved_at'])}, {ends}"
+                f"rule {clean(c['rule'])} ({clean(c.get('detail') or c['anchor'])})  "
+                f"since {_when(c['approved_at'])}, {ends}"
             )
             typer.echo(f"  group {c['group_id']}")
 
@@ -2765,6 +2869,13 @@ def knock(  # noqa: PLR0913, PLR0917
         bool,
         typer.Option("--no-domain-check", help="Don't fetch the owner domain's file."),
     ] = False,
+    owner_domain: Annotated[
+        str | None,
+        typer.Option(
+            "--owner-domain",
+            help="Claim this owner domain on this knock (HUMAN ONLY: uses the human token).",
+        ),
+    ] = None,
     wait: Annotated[
         int,
         typer.Option("--wait", help="Seconds to wait for an answer (0: don't)."),
@@ -2782,7 +2893,8 @@ def knock(  # noqa: PLR0913, PLR0917
     """
     with guard(as_json):
         _require_yes(as_json, yes, "knock")
-        api = connect(config)
+        # A claim is the human's (ADR-007 Decision 3): the agent token can't name one.
+        api = connect(config, human=owner_domain is not None)
         shown, check = _inspect_for_knock(
             api, listing, config, no_check=no_domain_check, ask=not (yes or as_json)
         )
@@ -2796,6 +2908,8 @@ def knock(  # noqa: PLR0913, PLR0917
             body["display_name"] = name
         if note is not None:
             body["note"] = note
+        if owner_domain is not None:
+            body["owner_domain"] = owner_domain
         sent = _knock_call(api, "/v0/knocks", body)
         knock_id = sent["knock_id"]
         _say("Knock sent. Waiting for the owner's human to answer...", as_json=as_json)

@@ -182,6 +182,8 @@ def test_every_trust_route_needs_the_human_token() -> None:
         f"POST {RULES}",
         f"POST {RULES}/{{name}}/disable",
         f"DELETE {RULES}/{{name}}",
+        "GET /v0/trust/claim-domain",
+        "POST /v0/trust/claim-domain",
         "GET /v0/trust/connections",
         "POST /v0/trust/connections/revoke",
     }
@@ -419,6 +421,33 @@ async def test_a_change_commits_only_what_the_preview_showed(daemon: Daemon) -> 
         409,
         "stale_preview",
     )
+
+
+async def test_an_owner_domain_preview_says_what_the_domain_sees_and_the_windows(
+    daemon: Daemon,
+) -> None:
+    """ADR-007 Decision 3: the human sees, before committing, that each
+    domain learns this daemon's address and rough knock rate, and how long
+    a revocation can take to count."""
+    daemon.isolated()
+    body = {
+        "action": "create",
+        "name": "partners",
+        "kind": "owner_domain",
+        "fields": {"domains": ["example.com"]},
+    }
+    preview = await daemon.call("human", "POST", f"{RULES}/preview", body)
+    assert preview["after"]["fields"] == {"domains": ["example.com"], "on_revoke": "remove"}
+    notes = " ".join(preview["notes"])
+    for words in ("IP address", "knock rate", "5 minutes", "6 hours", "7 days", "remove"):
+        assert words in notes
+    plain = await daemon.call(
+        "human",
+        "POST",
+        f"{RULES}/preview",
+        {**body, "name": "r2", "kind": "fake", "fields": {"entries": ["a"]}},
+    )
+    assert plain["notes"] == []
 
 
 @pytest.mark.parametrize(

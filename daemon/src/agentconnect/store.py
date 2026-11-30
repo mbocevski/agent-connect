@@ -2197,22 +2197,6 @@ class Store:
             "UPDATE owner_domain_fetches SET failure_told_at = ? WHERE domain = ?", (at, domain)
         )
 
-    def owner_domain_fetches(self) -> list[dict[str, Any]]:
-        rows = self._all("SELECT domain FROM owner_domain_fetches ORDER BY domain")
-        return [f for f in (self.owner_domain_fetch(str(r[0])) for r in rows) if f is not None]
-
-    def forget_owner_domains(self, keep: Sequence[str]) -> None:
-        """Forget the fetches and history of domains no rule allows now."""
-        listed = json.dumps(list(keep))
-        self._db.execute(
-            "DELETE FROM owner_domain_fetches WHERE domain NOT IN (SELECT value FROM json_each(?))",
-            (listed,),
-        )
-        self._db.execute(
-            "DELETE FROM owner_domain_history WHERE domain NOT IN (SELECT value FROM json_each(?))",
-            (listed,),
-        )
-
     _DOMAIN_HISTORY = (
         "last_vouched_at",
         "last_negative_at",

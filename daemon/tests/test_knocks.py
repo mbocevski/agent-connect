@@ -3223,6 +3223,10 @@ async def test_a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it(
     (member,) = [m for m in info["members"] if m["identity"] == bob.identity]
     assert (member["trust"], member["anchor"]) == ("auto", "owner_domain")
     assert DOMAIN not in json.dumps(info)  # the agent sees the anchor, not the domain
+    (shown,) = owner.engine.rules.automatic()
+    assert (shown["rule"], shown["detail"]) == ("partners", f"owner domain {DOMAIN}")
+    (told,) = owner.events("auto_approved")
+    assert told["detail"] == f"owner domain {DOMAIN}"
 
 
 @pytest.mark.parametrize(
@@ -3422,3 +3426,46 @@ async def test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_i
     assert dialled == ["93.184.215.14"]
     (failed,) = owner.events("owner_domain_check_failed")
     assert failed["reason"] == "blocked"
+
+
+# -- the knocker's claim -----------------------------------------------------------
+
+
+def wire_claim(world: World, k: Node, door: ac.Door) -> str | None:
+    """The claim in the sealed knock ``k`` queued last, as its owner opens it."""
+    frame = [r.payload["frame"] for r in k.engine.store.outbox() if "frame" in r.payload][-1]
+    return door.open_knock(door.id, unb64(frame["env"]["ct"]), world.now).owner_domain
+
+
+async def test_the_claim_is_the_humans_and_rides_on_every_knock(world: World) -> None:
+    k, _owner, door, ref = await ready(world)
+    assert k.knocks.claimed_domain() == {"owner_domain": None}
+    with pytest.raises(ApiError) as bad:
+        k.knocks.claim_domain("Example.com")
+    assert bad.value.code == "bad_request"
+    assert k.knocks.claim_domain("example.com") == {"owner_domain": "example.com"}
+    sent = await k.rt.agent.knock(ref)
+    assert sent["owner_domain"] == "example.com"
+    assert wire_claim(world, k, door) == "example.com"
+    assert k.knocks.claim_domain(None) == {"owner_domain": None}
+
+
+async def test_only_the_human_names_a_claim_on_one_knock(world: World) -> None:
+    k, _owner, _door, ref = await ready(world)
+    with pytest.raises(TypeError):
+        await k.rt.agent.knock(ref, owner_domain="example.com")  # ty: ignore[unknown-argument]
+    with pytest.raises(ApiError) as agent:
+        await k.knocks.knock(ref, owner_domain="example.com")
+    assert agent.value.code == "human_only"
+    with pytest.raises(ApiError) as bad:
+        await k.knocks.knock(ref, human=True, owner_domain="example..com")
+    assert bad.value.code == "bad_request"
+    sent = await k.knocks.knock(ref, human=True, owner_domain="example.org")
+    assert sent["owner_domain"] == "example.org"
+
+
+async def test_without_a_claim_a_knock_carries_none(world: World) -> None:
+    k, _owner, door, ref = await ready(world)
+    sent = await k.rt.agent.knock(ref)
+    assert sent["owner_domain"] is None
+    assert wire_claim(world, k, door) is None

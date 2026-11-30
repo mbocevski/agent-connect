@@ -140,7 +140,9 @@ KNOCK_SUMMARY: dict[str, Any] = {
     "gives_up_at": "int",
     "listing": KNOCK_LISTING,
     "owner": KNOCK_OWNER,
+    "owner_domain": Opt("str"),
 }
+CLAIM: dict[str, Any] = {"owner_domain": Opt("str")}
 KNOCKS: dict[str, Any] = {
     "knock_id": "str",
     "directory": "str",
@@ -175,6 +177,8 @@ APPROVAL: dict[str, Any] = {
     "ts?": "int",
     "lapses_at?": "int",
     "known?": {"groups": "int", "verified_in": ["str"]},
+    "owner_domain?": "str",
+    "owner_domain_check?": Opt("str"),
 }
 HELD_DECISION: dict[str, Any] = {"hold_id": "str", "group_id": "str", "status": "str"}
 SAFETY: dict[str, Any] = {"group_id": "str", "settings": "object", "overrides": "object"}
@@ -428,6 +432,8 @@ SCHEMAS: dict[str, Any] = {
     "trust rule disable": RULE,
     "trust rule remove": {"name": "str", "status": "str"},
     "trust rule change": RULE,
+    "trust rule add owner-domain": RULE,
+    "trust claim-domain": CLAIM,
     "trust connections": {"connections": [AUTOMATIC]},
     "trust revoke": {
         "group_id": "str",

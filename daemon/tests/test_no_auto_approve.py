@@ -197,3 +197,48 @@ async def test_the_agent_token_cant_list_read_or_decide_knocks(owner: Any) -> No
     assert status["pending_approvals"] == 1
     _, out = await server.handle("POST", f"/v0/approvals/{rid}/approve", headers("human"), b"")
     assert out["status"] == "approving"
+
+
+async def test_the_agent_token_cant_touch_owner_domain_rules_or_the_claim(owner: Any) -> None:
+    """ADR-007 Decision 3: whose domain vouches for this daemon, and which
+    domains its rules trust, are the human's. The agent token can't read,
+    create or change an owner-domain rule, set the claim, or name one on a
+    knock; and the claim is never a config key."""
+    rt, _ = owner
+    engine = rt._engine
+    server = ApiServer(engine)
+    agent = {
+        "authorization": "Bearer "
+        + (engine.config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
+    }
+    rule = json.dumps(
+        {
+            "action": "create",
+            "name": "partners",
+            "kind": "owner_domain",
+            "fields": {"domains": ["example.com"]},
+        }
+    ).encode()
+    calls = [
+        ("GET", "/v0/trust/rules", b""),
+        ("GET", "/v0/trust/rules/partners", b""),
+        ("POST", "/v0/trust/rules/preview", rule),
+        ("POST", "/v0/trust/rules", rule),
+        ("GET", "/v0/trust/claim-domain", b""),
+        ("POST", "/v0/trust/claim-domain", b'{"domain": "example.com"}'),
+        ("POST", "/v0/knocks", b'{"listing": "d.example/a/x", "owner_domain": "example.com"}'),
+    ]
+    for method, path, body in calls:
+        with pytest.raises(ApiError) as e:
+            await server.handle(method, path, agent, body)
+        assert (e.value.status, e.value.code) == (403, "human_only"), path
+    assert engine.store.trust_rules() == []
+    assert engine.knocks.claimed_domain() == {"owner_domain": None}
+    assert not hasattr(AgentApi, "claim_domain")
+
+
+def test_the_owner_domain_claim_is_not_a_config_key(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text('[knock]\nowner_domain = "example.com"\n')
+    with pytest.raises(ConfigError, match="not a setting"):
+        load_config(path, {"HOME": str(tmp_path)})

@@ -295,10 +295,26 @@ OWNER_DOMAIN = KindSpec(
     match=_vouched,
 )
 
-
 KINDS: dict[str, KindSpec] = {PINNED.name: PINNED, OWNER_DOMAIN.name: OWNER_DOMAIN}
 
 SINGLETON_KINDS = frozenset({PINNED.name})
+
+
+def _notes(rule: Mapping[str, Any]) -> list[str]:
+    """What the human reads before committing a rule, beyond its fields."""
+    if rule["kind"] != OWNER_DOMAIN.name:
+        return []
+    return [
+        "Each listed domain's web server sees this daemon's IP address, and a rough knock "
+        "rate, from its fetches of /.well-known/agentconnect.json. Whoever controls it "
+        "decides who this rule lets in, within its caps.",
+        "A knock is approved on a fetch up to 5 minutes old, so a revocation can take that "
+        "long to stop new connections.",
+        "Live connections are checked again every 6 hours. A revocation found then, or 7 days "
+        f"without a fetch that vouches, applies on_revoke ({rule['fields']['on_revoke']}).",
+    ]
+
+
 #: The order rules are tried in, from the most specific anchor to the least
 #: (ADR-007 Decision 1). A kind not listed here goes last.
 KIND_ORDER = ("pinned", "introductions", "owner_domain", "open")
@@ -499,10 +515,20 @@ class RuleService:
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
-                "detail": self.detail(str(auto["rule"]), identity),
+                "detail": self._detail(auto),
                 "expires_at": auto["expires_at"],
             },
         )
+
+    def _detail(self, connection: Mapping[str, Any]) -> str | None:
+        """What the human reads next to the anchor (never the agent's to see:
+        Decision 2): the owner domain whose file vouched, or the label of
+        the pin that covers the peer."""
+        if connection["anchor"] == OWNER_DOMAIN.anchor and connection["via"] == "knock":
+            knock = self._engine.store.knock_request(str(connection["request_id"]))
+            domain = None if knock is None else knock["owner_domain"]
+            return None if domain is None else f"owner domain {domain}"
+        return self.detail(str(connection["rule"]), str(connection["identity"]))
 
     def connection_ended(self, group_id: str, identity: str, reason: str) -> EventList:
         """End a live connection a rule made, and tell the human why
@@ -759,7 +785,7 @@ class RuleService:
                 "source": c["via"],
                 "rule": c["rule"],
                 "anchor": c["anchor"],
-                "detail": self.detail(str(c["rule"]), identity),
+                "detail": self._detail(c),
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
@@ -1096,6 +1122,7 @@ class RuleService:
             "widens": plan.widening,
             "moves": list(plan.moves),
             "hash": plan.hash,
+            "notes": _notes(plan.after),
         }
 
     async def commit(self, body: Mapping[str, Any]) -> dict[str, Any]:

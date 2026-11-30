@@ -54,6 +54,8 @@ HUMAN = {
     "POST /v0/trust/rules",
     "POST /v0/trust/rules/{name}/disable",
     "DELETE /v0/trust/rules/{name}",
+    "GET /v0/trust/claim-domain",
+    "POST /v0/trust/claim-domain",
     "GET /v0/trust/connections",
     "POST /v0/trust/connections/revoke",
 }
