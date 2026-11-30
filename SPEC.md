@@ -1327,19 +1327,26 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 
 - **`group.delete`:** a group's sole remaining member releases it. The
   relay deletes the group (its epoch and members) only if the sender's
-  mailbox is the group's only member, counting a member added but not yet
-  confirmed, decided in the same step as the delete; then it is as after
-  the idle sweep below: every send for the group gets `unknown_group`, the
-  id is free to register again, and the relay keeps no record of it.
-  Otherwise it changes nothing and answers `not_member` (the sender isn't
-  a member), `unknown_group` (no such group, including one already
-  released: a repeat whose `accepted` was lost) or `bad_request` (other
-  members remain). Messages already queued for the group's members or
-  former members stay until delivered or expired: a member removed while
-  away still gets the commit that removed it. Creation limits already
-  counted for the group are not given back. A sole member that deletes
-  its state for the group (§9.2) SHOULD send it, treats `unknown_group`
-  and `not_member` as done, and never re-creates the group.
+  mailbox is the group's only member in its member set, counting a member
+  added but not yet confirmed, decided in the same step as the delete; then
+  it is as after the idle sweep below: every send for the group gets
+  `unknown_group`, the id is free to register again, and the relay keeps no
+  record of it. Otherwise it changes nothing and answers `not_member` (the
+  sender isn't a member), `unknown_group` (no such group, including one
+  already released: a repeat whose `accepted` was lost) or `bad_request`
+  (other members remain). Messages already queued for the group's members
+  or former members stay until delivered or expired: a member removed
+  while away still gets the commit that removed it. Creation limits already
+  counted for the group are not given back. A sole member that deletes its
+  state for the group (§9.2) SHOULD send it, treats `unknown_group` and
+  `not_member` as done, and never re-creates the group.
+  - The relay's member set comes from the routing hints of accepted
+    commits (above), which any member writes. So a member can drop the
+    others from it, release a group they are still in, and register its id
+    again: the group stops at the relay at once, as a commit the others
+    reject already stops it (§12). The others keep their own record of the
+    group's id and refuse a Welcome for it (§9.1), so the id can't take
+    over a group they hold.
 
 - **Creation limits** (invites and groups alike): they count per
   **creation key**, an IPv4 address or an IPv6 /48 (one site; rates keep
@@ -2792,7 +2799,7 @@ Implementations in this repository MUST have:
 | Malicious relay without the invite link | Drops, delays, reorders, replays, injects, forks | Join requires the invite MAC and the AEAD-wrapped Welcome; single-use KeyPackages and the inviter's replay record stop JoinRequest replays (§6.2); MLS signatures and epochs; replay protection via generation counters and `msg_id`; own commits confirmed only by `msg_id` or exact bytes (§8.3); routing-hint checks; SAS runs detect forks, as different codes or as runs that never pair (§11) | Denial of service, SAS runs included; forking that goes undetected if the SAS isn't compared, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | **Link leaked before use** (chat/email provider, inbox access, LLM logs, tampered landing page) | Joins as a member | Use limits and the "already used" warning; inviter approval; **SAS** | **Becomes a member if approved. Full MITM if the relay colludes and the SAS isn't compared**, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | Link leaked after exhaustion or expiry | — | The secret only authenticates joins | None |
-| Malicious member | Reads everything while a member; injects content | Roles and policy; removal (new epoch); endpoint policy (§10) | Everything it saw while it was a member. It can stop the group by sending a commit the honest members reject (the relay advances its epoch, the honest members don't); recovery is a new group (§9.2 "SHOULD leave"). It can abort SAS runs, which their humans see (§11.5) |
+| Malicious member | Reads everything while a member; injects content | Roles and policy; removal (new epoch); endpoint policy (§10) | Everything it saw while it was a member. It can stop the group by sending a commit the honest members reject (the relay advances its epoch, the honest members don't); recovery is a new group (§9.2 "SHOULD leave"). The relay's member set comes from the routing hints of commits, which any member writes, so it can also drop the others from that set, release the group with `group.delete` and register its id again (§8.3): the group stops at the relay at once rather than when its commit is rejected. Members keep their own record of the group's id and refuse a Welcome for it (§9.1), so the id can't take over a group they hold. It can abort SAS runs, which their humans see (§11.5) |
 | Removed member | Holds old keys | MLS forward secrecy across epochs | Past epochs it was part of |
 | Quantum adversary recording traffic | Future decryption | Hybrid ML-KEM-768 + X25519 KEM in every path secret; Update cadence | Rests on ML-KEM-768 (and X25519 until a quantum computer exists) |
 | **Model provider of any member's agent** | Sees what that agent processes | — (inherent) | **Sees plaintext. E2E runs daemon to daemon, not to the model.** |

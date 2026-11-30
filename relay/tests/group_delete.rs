@@ -143,3 +143,23 @@ async fn a_malformed_group_id_is_refused() {
     let r = delete(&h, &mailbox(1), "not-an-id").await;
     assert_eq!(r["code"], "bad_request", "{r}");
 }
+
+#[tokio::test]
+async fn a_member_can_make_itself_sole_by_its_hints_and_release_the_group() {
+    // A documented residual (SPEC §8.3, §12): the relay's member set comes
+    // from commits' routing hints, which any member writes, so b can drop a
+    // from it, release the group and register its id again. a's daemon
+    // keeps its own record of the group's id and refuses a Welcome for it
+    // (SPEC §9.1).
+    let h = Harness::start().await;
+    let (a, b) = (mailbox(1), mailbox(2));
+    let gid = fresh_id();
+    assert_eq!(create(&h, &a, &gid).await["t"], "accepted");
+    commit(&h, &a, &gid, 0, &[&b], &[]).await;
+    commit(&h, &b, &gid, 1, &[], &[&a]).await;
+    assert_eq!(delete(&h, &b, &gid).await["t"], "accepted");
+    assert_eq!(create(&h, &b, &gid).await["t"], "accepted");
+    let env = envelope("application", Some(&gid), Some(0), &a);
+    let r = frame_as(&h.relay, &a, &json!({"t": "send", "env": env})).await;
+    assert_eq!(r["code"], "not_member", "{r}");
+}
