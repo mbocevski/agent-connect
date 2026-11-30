@@ -918,18 +918,22 @@ Everything here is the human token's. The agent hears of a connection only from
   removals are retried until the relay takes them. Later requests wait for
   you, and your listing's door stays registered.
 - **A group a rule made closes when nobody is left.** A knock a rule
-  approved got a group of its own. Once a revocation, the kill switch or a
-  connection's lifetime has removed the peers there, this daemon leaves that
-  group as a sole member leaves any group: its state for the group goes,
-  and the agent hears `left`, with nothing about a rule. Your record stays:
-  the connection is listed as `ended` in `approvals list` (and its audit
-  rows and transcript) until their retention ends. The relay forgets the
-  group once it has been idle for its idle period (SPEC §8.3), as it does
-  any group nobody uses. The group stays if anything else is in it or on
-  its way: another instance of your identity, an invite or a join request
-  you made since, a commit still queued, or a removal that failed. A group
-  you made yourself, which a rule let someone join, also stays, as it would
-  after any member left.
+  approved got a group of its own. When a revocation, the kill switch or a
+  connection's lifetime removes its peer and that removal leaves this daemon
+  alone in the group, it leaves the group as a sole member leaves any group,
+  in the same step: its state for the group goes, and the agent hears
+  `left`, with nothing about a rule. Your record stays: the connection is
+  listed as `ended` in `approvals list` (and its audit rows and transcript)
+  until their retention ends. The relay forgets the group once it has been
+  idle for its idle period (SPEC §8.3), as it does any group nobody uses.
+  The group stays if anything else is in it or on its way at that moment:
+  another instance of your identity, an invite (one still being registered
+  too) or a join request you made since, a commit still queued, or a
+  removal that failed. A group that stays then is yours from there on, like
+  any other: it isn't closed later because its rule connection ended, even
+  when its last member leaves or after you rejoin it. A group you made
+  yourself, which a rule let someone join, also stays, as it would after any
+  member left.
 
 To stop an identity connecting again, take it out of the rule
 (`agentconnect trust rule change`), or disable the rule. A rule changed that

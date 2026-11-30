@@ -742,6 +742,7 @@ class GroupService:
         docs), so a replay of the same journal entry emits the same ones."""
         e = self._engine
         gid = unb64(group_id)
+        ending = self._ending(group_id)
         self.refresh(group_id)
         if env is not None:
             # Shapes were checked before processing (_envelope_problem).
@@ -790,6 +791,12 @@ class GroupService:
         committer = str(summary["committer"]["identity"])
         others = [str(m["identity"]) for m in summary.get("left") or [] if m["identity"] != e.me]
         e.sas.on_epoch_changed(group_id, others[0] if committer == e.me and others else committer)
+        ended = ending - self._ending(group_id)
+        if ended and self._alone_now(group_id, ended):
+            # As a sole member's own leave, in this commit's transaction: no
+            # rule in what the agent hears.
+            await self.gone(group_id, "left", cause=f"alone/{group_id}", confirmed=True)
+            return
         if self.leaving(group_id):
             await self._propose_again(group_id)
         e._defer(self.wake)
@@ -1184,47 +1191,61 @@ class GroupService:
                 continue  # an out-of-sync view decides nothing
             try:
                 due = [self.check_leaves(group.group_id), await self._leave_timeout(group)]
-                if self._alone_after_rule(group):
-                    # As a sole member's own leave: no rule in what the agent hears.
-                    await self._gone_atomically(
-                        "alone",
-                        group.group_id,
-                        "left",
-                        cause=f"alone/{group.group_id}",
-                        confirmed=True,
-                    )
-                    continue
             except (ac.AgentConnectError, ac.CoreError) as err:
                 LOG.info("group_timer_skipped", reason=type(err).__name__)
                 continue
             times.extend(d for d in due if d is not None)
         return min(times) if times else None
 
-    def _alone_after_rule(self, group: GroupRow) -> bool:
-        """ADR-007 Decision 8: a group a rule made (a knock's new group) whose
-        peers' connections ended by a removal the rule's end queued (a
-        revocation, the kill switch, a lifetime), with this instance now
-        alone in it. Nothing else may keep it: another leaf (another instance
-        of this identity included), an open invite, a join request waiting,
-        or a commit or proposal still queued. A connection whose peer left on
-        its own, or whose removal failed, doesn't count."""
+    def _ending(self, group_id: str) -> set[str]:
+        """The identities whose rule connection in the group is ending: its
+        removal queued by a revocation, the kill switch or a lifetime."""
+        rows = self._engine.store.auto_connections(group_id)
+        return {i for i, c in rows.items() if c["ended_at"] is None and c["ending"] is not None}
+
+    def _alone_now(self, group_id: str, ended: set[str]) -> bool:
+        """ADR-007 Decision 8: the commit just merged ended the connections
+        of ``ended`` (their removal landed), and that leaves this instance
+        alone in a group a rule made (a knock's new group). Nothing else may
+        keep it: another leaf (another instance of this identity included),
+        a live connection, an invite open or still registering, a join
+        request waiting, or a commit or proposal queued (but the removals
+        that just ended these connections). Checked in the commit's own
+        transaction, never later: a connection that ended long ago doesn't
+        close a group the human kept, or rejoined, since."""
         e = self._engine
-        group_id = group.group_id
-        if (group.origin or {}).get("kind") != "knock" or self.leaving(group_id):
-            return False
-        connections = e.store.auto_connections(group_id).values()
-        if not connections or any(
-            c["ended_at"] is None or c["ending"] is None for c in connections
+        group = e.store.group(group_id)
+        if (
+            group is None
+            or group.status != "active"
+            or self.leaving(group_id)
+            or (group.origin or {}).get("kind") != "knock"
+            or len(self._client.members(unb64(group_id))) != 1
         ):
             return False
-        if len(self._client.members(unb64(group_id))) != 1:
+        if any(c["ended_at"] is None for c in e.store.auto_connections(group_id).values()):
             return False
-        if any(i["group_id"] == group_id for i in e.store.invites("open")):
+        invites = [
+            *e.store.invites("open"),
+            *e.store.invites("registering"),
+            *(i for i in map(e.store.invite, e._registering) if i is not None),
+        ]
+        if any(i["group_id"] == group_id for i in invites):
             return False
         if any(a["group_id"] == group_id for a in e.store.approvals("pending")):
             return False
+
+        def removal(row: OutboxRow) -> bool:
+            intent = row.payload.get("intent") or {}
+            return (
+                row.kind == "commit"
+                and intent.get("type") in ("remove", "remove_instances")
+                and intent.get("identity") in ended
+            )
+
         return not any(
-            r.group_id == group_id and r.kind in ("commit", "proposal") for r in e.store.outbox()
+            r.group_id == group_id and r.kind in ("commit", "proposal") and not removal(r)
+            for r in e.store.outbox()
         )
 
     async def run(self) -> None:

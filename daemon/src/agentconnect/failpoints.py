@@ -42,9 +42,7 @@ Action = Literal["raise", "crash"]
 #: Joins: ``join_request.in_tx`` and ``join_request.after_tx`` around the
 #: inviter's record of a verified JoinRequest (replay ledger, approval, inbox).
 #: Leaves: ``leave_timeout.in_tx`` and ``leave_timeout.after_tx`` around a
-#: timed-out leave's deletion of the group and its ``left`` event;
-#: ``alone.in_tx`` and ``alone.after_tx`` around closing a group a rule made
-#: once revoking its peer left this instance alone in it.
+#: timed-out leave's deletion of the group and its ``left`` event.
 #: A message that fails alone: ``poison.in_tx`` and ``poison.after_tx``
 #: around recording it as failed (inbox, audit row, ``message_failed``).
 PATHS = ("receive", "confirm", "welcome", "knock_welcome")
@@ -59,7 +57,6 @@ POINTS = frozenset(
     | {"knock_approve.after_group", "knock_add.after_welcome"}
     | {"join_request.in_tx", "join_request.after_tx"}
     | {"leave_timeout.in_tx", "leave_timeout.after_tx"}
-    | {"alone.in_tx", "alone.after_tx"}
     | {"poison.in_tx", "poison.after_tx"}
 )
 
