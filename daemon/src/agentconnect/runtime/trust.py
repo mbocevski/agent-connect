@@ -456,7 +456,15 @@ class RuleService:
         if connection is None or chosen is None or (abandon and connection["ending"] is None):
             raise ApiError(404, "not_found", "no live connection a rule made with that member")
         if abandon:
+            queued = engine.store.queued_removals(group_id, chosen)
+            if any("env" in r.payload for r in queued):
+                # Built and sent: the relay may still take it.
+                msg = "a removal is in flight: wait for it to land or fail, then abandon"
+                raise ApiError(409, "removal_in_flight", msg)
             with engine.store.tx():
+                # Not built yet: it mustn't land after the human gave up.
+                for r in queued:
+                    engine.store.update_outbox(r.seq, state="failed")
                 engine.store.clear_auto_ending(group_id, chosen)
                 events = self.connection_ended(group_id, chosen, "human")
             engine._notify_soon(events)

@@ -283,6 +283,12 @@ class BodySuspendedError(RuntimeError):
     """A transaction's body suspended (:meth:`Engine._apply`): a bug."""
 
 
+#: What goes out to a group while a connection in it is ending (ADR-007
+#: Decision 8): the daemon's own controls that carry nothing of the agent's,
+#: so the human can always leave.
+UNHELD_KINDS = frozenset({"control.leave", "control.capabilities"})
+
+
 def _run_to_end(path: str, coro: Coroutine[Any, Any, str]) -> str:
     """Run a transaction's body to its end in one step. It must not suspend
     (:meth:`Engine._apply`): if it does, it is closed and this raises, so
@@ -5453,8 +5459,9 @@ class Engine:
         only this instance is (:func:`with_instance`). Every instance still
         receives and decrypts it."""
         internal = internal or daemon_control
-        # The daemon's own controls (a leave notice, capabilities) still go.
-        group = self._refuse_if_ending(group_id, held=not internal)
+        # A leave notice and capabilities still go: they carry nothing of the
+        # agent's. Everything else waits, the Agent Card included.
+        group = self._refuse_if_ending(group_id, held=kind not in UNHELD_KINDS)
         if addressee is not None and not (
             _str_list(addressee) and 0 < len(addressee) <= MAX_ADDRESSEE
         ):

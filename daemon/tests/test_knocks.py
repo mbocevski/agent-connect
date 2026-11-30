@@ -2772,3 +2772,40 @@ async def test_abandoning_an_ending_connection_resumes_sends_and_keeps_the_peer(
     with pytest.raises(Refused) as e:
         await owner.engine.rules.revoke(gid, bob, abandon=True, all_instances=True)
     assert e.value.code == "bad_request"
+
+
+async def test_only_a_leave_notice_and_capabilities_go_out_while_a_connection_ends(
+    world: World, kinds: None
+) -> None:
+    """The Agent Card carries the agent's own content: the member being
+    removed would read it, so it waits like everything else."""
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    await owner.engine.rules.revoke(gid, bob)
+    with pytest.raises(DaemonError) as e:
+        owner.engine.send_message(gid, {"name": "card"}, kind="a2a.agent_card", internal=True)
+    assert e.value.code == "not_sent"
+    await owner.engine.send_capabilities(gid)
+    owner.engine.send_message(gid, {}, kind="control.leave", internal=True)
+
+
+async def test_abandon_cancels_a_removal_not_yet_sent_and_waits_for_one_that_is(
+    world: World, kinds: None
+) -> None:
+    from agentconnect.runtime.errors import ApiError as Refused  # noqa: PLC0415
+
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, None)
+    await owner.engine.rules.revoke(gid, bob)
+    (row,) = owner.engine.store.queued_removals(gid, bob)
+    # Built and sent, not yet confirmed: it may still land.
+    owner.engine.store.update_outbox(row.seq, payload={**row.payload, "env": {"msg_id": "m"}})
+    with pytest.raises(Refused) as e:
+        await owner.engine.rules.revoke(gid, bob, abandon=True)
+    assert e.value.code == "removal_in_flight"
+    # Not built yet: abandoning cancels it, so it can't land later.
+    owner.engine.store.update_outbox(row.seq, payload=row.payload)
+    await owner.engine.rules.revoke(gid, bob, abandon=True)
+    assert owner.engine.store.queued_removals(gid, bob) == []

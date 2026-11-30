@@ -5,13 +5,14 @@ through SAS."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from typing import Any
 
 import pytest
 
 from agentconnect.isolation import PeerGate
-from agentconnect.runtime.engine import DaemonError
+from agentconnect.runtime.engine import DaemonError, TransientError
 from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
 from agentconnect_harness.cluster import Cluster, Node, unpaired, verify
 from agentconnect_harness.proxy import RelayProxy
@@ -292,3 +293,29 @@ async def test_a_lifetime_removal_that_fails_is_told_and_stays_listed(
     ]
     live = [c for c in a.daemon.automatic() if c["state"] != "ended"]
     assert any(c["identity"] == b.me and c["state"] == "ending" for c in live)
+
+
+async def test_abandoning_cancels_a_removal_still_waiting_to_go(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The relay is down when the human gives up: the removal queued for it
+    doesn't land later, and the peer stays as the human was told."""
+    a, b, _c, gid = await _three(cluster, monkeypatch)
+    gate = asyncio.Event()
+    real_build = a.daemon._build
+
+    def build(gid_bytes: bytes, intent: dict[str, Any]) -> dict[str, Any]:
+        if intent["type"] in ("remove", "remove_instances") and not gate.is_set():
+            raise TransientError(gid, "relay_down")  # waits, tried again later
+        return real_build(gid_bytes, intent)
+
+    monkeypatch.setattr(a.daemon, "_build", build)
+    await a.daemon.rules.revoke(gid, b.me)
+    out = await a.daemon.rules.revoke(gid, b.me, abandon=True)
+    assert out["status"] == "abandoned"
+    gate.set()
+    await cluster.advance(600)
+    await a.idle()
+    assert b.me in {m.identity for m in a.daemon.store.members(gid)}
+    a.daemon.send_message(gid, {"text": "sends resume"})
+    await b.wait(lambda: "sends resume" in b.adapter.texts(gid))

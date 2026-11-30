@@ -1006,7 +1006,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "approved included: the way out when no instance of it is known (`no_instance`). "
         "`abandon: true` gives up on an ending connection whose removal can't be made: it "
         "ends (`human`), the peer stays in the group as an ordinary member under no rule, "
-        "and sends go out again. "
+        "and sends go out again; a removal not sent yet is cancelled, and one in flight "
+        "answers `409 removal_in_flight`. "
         "`identity` may be left out when the group has one such connection. It disables "
         "nothing: `rules_still_matching` names the enabled rules that would connect it again. "
         "`404 not_found` if there is no live connection with that member.",

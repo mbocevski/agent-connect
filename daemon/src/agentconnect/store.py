@@ -2399,6 +2399,17 @@ class Store:
         )
         return cur.rowcount == 1
 
+    def queued_removals(self, group_id: str, identity: str) -> list[OutboxRow]:
+        """The queued removals of ``identity`` from a group (any instances)."""
+        return [
+            r
+            for r in self.outbox()
+            if r.kind == "commit"
+            and r.group_id == group_id
+            and r.payload["intent"].get("type") in ("remove", "remove_instances")
+            and r.payload["intent"].get("identity") == identity
+        ]
+
     def clear_auto_ending(self, group_id: str, identity: str) -> None:
         """The human gave up on ending a connection: no longer ending."""
         self._db.execute(

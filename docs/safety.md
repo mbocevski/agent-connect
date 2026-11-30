@@ -858,9 +858,11 @@ Everything here is the human token's. The agent hears of a connection only from
   yourself, and asks before it does. If even that can't be done (you may no
   longer remove members, say), `--abandon` gives up: the connection ends
   (`human`), the peer stays in the group as an ordinary member under no rule
-  and no lifetime, and your sends reach it again. The daemon's own controls,
-  such as a leave notice, are never held, so you can always leave the group
-  instead. Revoking disables nothing, and says so when a rule still matches.
+  and no lifetime, and your sends reach it again; a removal not sent yet is
+  cancelled, and while one is in flight `--abandon` waits for it to land or
+  fail. A leave notice and the capabilities message are never held, so you can
+  always leave the group instead; everything else, the Agent Card included,
+  waits. Revoking disables nothing, and says so when a rule still matches.
 - **`agentconnect trust rule disable <name> --end-connections`** is the kill
   switch: the rule and every connection it made stop in one step, and the
   removals are retried until the relay takes them. Later requests wait for
