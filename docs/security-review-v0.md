@@ -1045,11 +1045,14 @@ in [Threat model mapping](#threat-model-mapping) are "Not implemented".
   `::test_the_open_anchor_is_never_the_agents`.
 - **The peer isn't told, but the timing shows it.** On both hosts, a knock
   a rule approved and one the human approved the moment it waited reached
-  `joined` in the same time (medians of about 175 ms over five runs each),
-  with the same frames in the same order (`accepted`, then one
-  `welcome_wrapped` of the same size) and the same view of the group. Only
-  the human's response time separates them, and a rule's lifetime removal
-  shows when it ends; join requests behave the same way. A random delay was
+  `joined` in the same time (a one-off measurement, not a tested property:
+  medians of about 175 ms over five runs each). The test checks the rest:
+  the same frames in the same order, with envelopes of the same sizes,
+  through the join and a message each way, and the same view of the group.
+  Only the human's response time separates them on the wire, and a rule's
+  lifetime removal shows when it ends; join requests behave the same way.
+  Off the wire, the owner's agent is told the member is `auto` (and the
+  anchor, except for `open`), and its replies can reveal that. A random delay was
   considered and not added (ADR-007 Decision 2). The residual is in SPEC §12
   ("Knocker or joiner timing its approval") and `docs/safety.md`. Test:
   `test_rules_auto.py::test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing`.

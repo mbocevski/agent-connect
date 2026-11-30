@@ -263,8 +263,10 @@ rule approved starts as **`auto`**, which records that a rule connected it:
   and it would invite peers to act on a value they can't check. The response
   time tells them anyway: a rule approves within a second, and a rule with a
   lifetime removes the peer that long after. Nothing else differs on the wire:
-  the same frames, in the same order, with a Welcome of the same size
-  (`test_rules_auto.py`). A random delay before a rule's approval was
+  the same frames, in the same order, with envelopes of the same sizes,
+  through the join and a message each way (`test_rules_auto.py`). Off the
+  wire, the owner's agent is told the member is `auto` (and the anchor,
+  except for `open`), and what it says to the peer can reveal that. A random delay before a rule's approval was
   considered and not added: it can't look like a given human's response
   times, repeated knocks would tell the two apart, and a long one would use up
   the knock's hour. So `trust rule add open` says, before

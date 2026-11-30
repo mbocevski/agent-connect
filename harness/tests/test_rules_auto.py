@@ -1010,10 +1010,11 @@ async def test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group
 
 async def _knocked(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random, tag: str, *, by_rule: bool
-) -> tuple[list[tuple[str, int]], dict[str, Any]]:
+) -> tuple[list[tuple[str, int]], dict[str, Any], tuple[Any, ...]]:
     """A knock on a fresh listing, approved by a rule or by the human the
-    moment it waits: what the knocker's relay connection delivered up to the
-    Welcome, and its view of the group it joined."""
+    moment it waits, then one message each way: every frame the knocker's
+    relay connection delivered (with each envelope's kind and size), its view
+    of the group it joined, and what the owner's agent was told of it."""
     owner = await cluster.node(f"owner-{tag}", directories=(directory.config,), auto_approve=False)
     name = unique_name(rng)
     await publish(owner, directory, name)
@@ -1041,13 +1042,16 @@ async def _knocked(
     seen: list[tuple[str, int]] = []
 
     def tap(frame: dict[str, Any]) -> list[dict[str, Any]]:
-        if any(kind == "welcome_wrapped" for kind, _ in seen):
-            return [frame]  # after the Welcome: answers to the knocker's own sends
-        if frame.get("t") == "deliver":
+        t = str(frame.get("t"))
+        if t == "drained":
+            # The end of the knocker's own connection's first drain, before
+            # anything of the knock: when it lands is the connection's timing.
+            return [frame]
+        if t == "deliver":
             env = frame.get("env") or {}
-            seen.append((str(env.get("kind")), len(str(env.get("ct", "")))))
-        elif frame.get("t") == "accepted":
-            seen.append(("accepted", 0))
+            seen.append((f"deliver:{env.get('kind')}", len(str(env.get("ct", "")))))
+        else:
+            seen.append((t, 0))
         return [frame]
 
     k.proxy.server_filters.append(tap)
@@ -1059,6 +1063,12 @@ async def _knocked(
         owner.daemon.approve(request["request_id"])
     gid = await joined(k, sent["knock_id"])
     await cluster.settle(gid, 1)
+    k.daemon.send_message(gid, {"text": "from the knocker"})
+    await owner.wait(lambda: any(d.sender.identity == k.me for d in owner.adapter.deliveries))
+    owner.daemon.send_message(gid, {"text": "from the owner"})
+    assert await k.wait_texts(gid, 1) == ["from the owner"]
+    await k.idle()
+    await owner.idle()
     k.proxy.server_filters.remove(tap)
     info = k.daemon.group_info(gid)
     (other,) = [m for m in info["members"] if m["identity"] == owner.me]
@@ -1071,7 +1081,9 @@ async def _knocked(
     }
     if by_rule:
         assert owner.daemon.store.auto_connections(gid)[k.me]["rule"] == "partners"
-    return seen, view
+    d = next(d for d in owner.adapter.deliveries if d.sender.identity == k.me)
+    told = (d.sender.trust, d.sender.anchor, d.trust_state.get("auto_members"))
+    return seen, view, told
 
 
 async def test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing(
@@ -1081,12 +1093,22 @@ async def test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_t
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ADR-007 Decision 2: the knocker isn't told how its knock was approved.
-    What reaches it, a rule's approval or the human's, is the same frames in
-    the same order, a Welcome of the same size and the same view of the group;
-    only how long the approval took differs (SPEC §12, docs/safety.md)."""
+    On the wire, a rule's approval and the human's are the same frames in the
+    same order, envelopes of the same sizes, through the join and a message
+    each way, and the knocker sees the same group. The differences are how
+    long the approval took, and the owner's own agent, which is told the
+    member is ``auto`` and could say so (SPEC §12, docs/safety.md)."""
     monkeypatch.setitem(KINDS, PINNED.name, PINNED)
-    by_rule = await _knocked(cluster, directory, rng, "rule", by_rule=True)
-    by_human = await _knocked(cluster, directory, rng, "human", by_rule=False)
-    assert by_rule == by_human
-    frames, _ = by_rule
-    assert [kind for kind, _ in frames] == ["accepted", "welcome_wrapped"]
+    rule_frames, rule_view, rule_told = await _knocked(
+        cluster, directory, rng, "rule", by_rule=True
+    )
+    human_frames, human_view, human_told = await _knocked(
+        cluster, directory, rng, "human", by_rule=False
+    )
+    assert rule_frames == human_frames
+    assert rule_view == human_view
+    kinds = [kind for kind, _ in rule_frames]
+    assert kinds[:2] == ["accepted", "deliver:welcome_wrapped"]
+    assert "deliver:application" in kinds
+    # The owner's agent channel: it is told, and its replies can show it.
+    assert (rule_told, human_told) == (("auto", "pinned", 1), ("unverified", None, 0))
