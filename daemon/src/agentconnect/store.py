@@ -831,6 +831,14 @@ def _instances_args(instances: Collection[str] | None) -> tuple[str | None, str 
     return raw, raw
 
 
+class OpenConnectionError(Exception):
+    """A rule's connection would replace one that hasn't ended."""
+
+    def __init__(self, group_id: str, identity: str) -> None:
+        super().__init__("a connection a rule made there hasn't ended")
+        self.group_id, self.identity = group_id, identity
+
+
 def _instances_json(instances: Sequence[str] | None) -> str | None:
     return None if instances is None or len(instances) == 0 else json.dumps(sorted(instances))
 
@@ -2383,11 +2391,29 @@ class Store:
     )
 
     def add_auto_connection(self, row: dict[str, Any]) -> None:
-        """A member a rule approved into a group: it is ``auto`` there."""
+        """A member a rule approved into a group: it is ``auto`` there. An
+        ended connection of that identity in the group is replaced; an open
+        one never is (:class:`OpenConnectionError`): its hold, lifetime and
+        revocation would be lost."""
+        if self.open_auto_connection(str(row["group_id"]), str(row["identity"])):
+            raise OpenConnectionError(str(row["group_id"]), str(row["identity"]))
         self._db.execute(
             f"INSERT OR REPLACE INTO auto_connections ({', '.join(self._AUTO_COLUMNS)}) "  # noqa: S608
             f"VALUES ({', '.join('?' for _ in self._AUTO_COLUMNS)})",
             [row.get(k) for k in self._AUTO_COLUMNS],
+        )
+
+    def open_auto_connection(self, group_id: str, identity: str) -> bool:
+        """Whether a rule's connection with ``identity`` in the group hasn't
+        ended (under any rule)."""
+        return (
+            self._one(
+                "SELECT 1 FROM auto_connections WHERE group_id = ? AND identity = ? "
+                "AND ended_at IS NULL",
+                group_id,
+                identity,
+            )
+            is not None
         )
 
     def auto_connections(self, group_id: str) -> dict[str, dict[str, Any]]:

@@ -969,3 +969,31 @@ async def test_a_connection_ends_when_its_instance_leaves_on_its_own(
     await a.wait(_instance_gone(a, b, gid))
     await a.wait(lambda: a.daemon.store.auto_connections(gid)[b.me]["ended_at"] is not None)
     assert [e["data"]["reason"] for e in _told(a, "auto_connection_ended")] == ["left"]
+
+
+async def test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two rules cover bob. One connected his first instance; his second
+    instance's request to the same group goes to the human, not to the
+    other rule (a connection is one per group and identity): the first
+    connection stays whole, and revoking it still ends it."""
+    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    first = a.daemon.store.trust_rule("partners")
+    assert first is not None
+    a.daemon.store.put_trust_rule({**first, "name": "z-partners"})
+    row = a.daemon.store.auto_connections(gid)[b.me]
+    b2 = await cluster.node("bob-2", identity_of=b)
+    url = (await a.daemon.create_invite(gid))["url"]
+    await b2.daemon.accept_invite(url)
+    await a.wait(lambda: len(a.daemon.join_approvals()) == 1)
+    assert a.daemon.store.auto_connections(gid)[b.me] == row
+    assert len(_told(a, "auto_approved")) == 1
+    a.daemon.approve(a.daemon.join_approvals()[0]["request_id"])
+    await b2.wait(lambda: b2.daemon.store.group(gid) is not None)
+    await cluster.settle(gid, a.epoch(gid))
+    await a.daemon.rules.revoke(gid, b.me)
+    await a.wait(_instance_gone(a, b, gid))
+    await a.wait(lambda: a.daemon.store.auto_connections(gid)[b.me]["ended_at"] is not None)
+    assert [e["data"]["rule"] for e in _told(a, "auto_connection_ended")] == ["partners"]
+    await _heard(a, b2, gid, "from bob's second instance")

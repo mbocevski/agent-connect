@@ -90,6 +90,10 @@ class Request:
     directory: str | None = None
     name: str | None = None
     invite_id: str | None = None
+    # A join's group: one where the identity already has a connection a
+    # rule made goes to the human (connections are one per group and
+    # identity).
+    group_id: str | None = None
 
 
 @dataclass(frozen=True)

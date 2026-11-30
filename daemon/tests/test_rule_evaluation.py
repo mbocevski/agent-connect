@@ -382,6 +382,36 @@ def test_a_rule_with_a_live_connection_to_the_identity_is_skipped(store: Store) 
     assert _named(evaluate(store, Request("knock", PEER), active=True, now=NOW)) == ("door", "open")
 
 
+def test_a_join_to_a_group_where_a_rule_connected_the_identity_goes_to_the_human(
+    store: Store,
+) -> None:
+    """Connections are one per group and identity: another rule covering
+    the identity doesn't approve its join to that group (it would replace
+    the first's hold and end), and the request waits for the human."""
+    store.put_trust_rule(_rule("a-pinned", "pinned", True, [PEER]))
+    store.put_trust_rule(_rule("z-pinned", "pinned", True, [PEER]))
+    store.add_group(_group("g"))
+    store.set_members("g", {ME: ("owner", []), PEER: ("member", [])})
+    store.add_auto_connection(
+        {
+            "group_id": "g",
+            "identity": PEER,
+            "rule": "a-pinned",
+            "anchor": "pinned",
+            "via": "join",
+            "request_id": "r",
+            "rule_hash": "h",
+            "approved_at": 0,
+        }
+    )
+    got = decide(store, Request("join", PEER, group_id="g"), active=True, now=NOW)
+    assert got.approval is None
+    assert not got.drop
+    # Another group is a connection of its own.
+    other = decide(store, Request("join", PEER, group_id="h"), active=True, now=NOW)
+    assert _named(other.approval) == ("z-pinned", "pinned")
+
+
 # -- caps (ADR-007 Decision 7) --------------------------------------------------------
 
 HOUR, DAY = 3600, 86_400

@@ -841,7 +841,9 @@ Everything here is the human token's. The agent hears of a connection only from
   join's approved instance, or the instance a knock added), not the whole
   identity: it ends once those are gone, removed or left, even when another
   instance of the same identity that you approved yourself stays in the
-  group (`left` if they went on their own). Neither carries a knocker's name or note. Each approval is
+  group (`left` if they went on their own). An identity has at most one such
+  connection in a group: when a rule has connected it there, its next
+  request to join that group waits for you, whichever rule would match. Neither carries a knocker's name or note. Each approval is
   also an audit row: `decision` `auto_approved`, `reason` the anchor, `sender`
   the identity.
 - **`agentconnect approvals list`** gains `automatic`, next to `approvals`

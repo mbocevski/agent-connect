@@ -139,6 +139,7 @@ from agentconnect.store import (
     SAS_RESET_NOTICE,
     GroupRow,
     InboxRow,
+    OpenConnectionError,
     OutboxRow,
     Store,
     auto_instances,
@@ -3382,7 +3383,12 @@ class Engine:
             return False
         ruled = decide(
             self.store,
-            Request("join", verified.identity, invite_id=str(invite["invite_id"])),
+            Request(
+                "join",
+                verified.identity,
+                invite_id=str(invite["invite_id"]),
+                group_id=group_id,
+            ),
             active=self.rules.active,
             now=self.now(),
         )
@@ -3390,21 +3396,26 @@ class Engine:
         approval = ruled.approval
         if approval is None:
             return False
+        try:
+            self.store.add_auto_connection(
+                {
+                    "group_id": group_id,
+                    "identity": verified.identity,
+                    "rule": approval.rule,
+                    "anchor": approval.anchor,
+                    "via": "join",
+                    "request_id": request_id,
+                    "rule_hash": approval.hash,
+                    "approved_at": self.now(),
+                    "expires_at": self.rules.expiry(approval.rule, self.now()),
+                    "display_name": verified.display_name,
+                }
+            )
+        except OpenConnectionError:
+            # Never reached through decide(), which sends this to the human.
+            LOG.warning("auto_connection_open", group=log.hid(group_id))
+            return False
         self.store.add_rule_use(approval.rule, self.now())
-        self.store.add_auto_connection(
-            {
-                "group_id": group_id,
-                "identity": verified.identity,
-                "rule": approval.rule,
-                "anchor": approval.anchor,
-                "via": "join",
-                "request_id": request_id,
-                "rule_hash": approval.hash,
-                "approved_at": self.now(),
-                "expires_at": self.rules.expiry(approval.rule, self.now()),
-                "display_name": verified.display_name,
-            }
-        )
         self.rules.approved(group_id, "join", request_id)
         self._approve_join(request_id)
         return True
