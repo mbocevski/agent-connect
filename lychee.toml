@@ -10,6 +10,13 @@ accept = ["200..=299", "429"]
 
 exclude_path = ["target", "\\.venv", "testdata"]
 
+# github.com answers CI runners' requests for file pages ("blob" URLs) with
+# 503, and the token doesn't help: lychee's GitHub API fallback only checks
+# that a repository exists, not a file in it. Check the same file at the same
+# ref on the raw host instead, which still fails on a missing file, ref or
+# heading anchor.
+remap = ["^https://github\\.com/([^/]+/[^/]+)/blob/(.*)$ https://raw.githubusercontent.com/$1/$2"]
+
 exclude = [
     # Placeholders in prose and examples.
     "^https?://(127\\.0\\.0\\.1|localhost)",
