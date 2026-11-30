@@ -769,12 +769,42 @@ human, as before.
 
 A rule's decision is bound to the rule as it was when it decided. It is checked
 again before the approval is carried out, before an approved knock's group is
-shown to the agent, and before a join's Add is built: the rule must be enabled,
-unchanged, and its anchor must still hold. A rule disabled, narrowed, or removed
-and made again under its name meanwhile stops it. An approved knock's knocker is
-then removed again (`knock_approval_failed`, code `rule_disabled`), and a knock
-not yet carried out, or a join whose Add wasn't built, waits for the human
-instead, with the invite's use given back.
+shown to the agent, before a join's Add is built, and when the relay confirms a
+join's Add, before its Welcome goes out: the rule must be enabled, unchanged,
+and its anchor must still hold, and the connection's lifetime must not have
+passed. A rule disabled, narrowed, or removed and made again under its name
+meanwhile stops it. An approved knock's knocker, or a joiner whose Add was
+already sent, is then removed again with no Welcome (for a knock,
+`knock_approval_failed`, code `rule_disabled`), and a knock not yet carried
+out, or a join whose Add wasn't built, waits for the human instead, with the
+invite's use given back.
+
+### Caps and lifetimes
+
+Every rule has four caps: new connections per hour and per day, connections
+open at once, and a connection lifetime. The hour and day windows roll over the
+stored approvals, so a restart doesn't reset them, and an approval stored after
+the current time counts as now, so a clock put back can't reopen a window. Every
+approval counts, whether or not its connection was made.
+
+A rule at a cap is passed over and the next one tried. Nothing tells the
+requester. If a rule with another anchor matched, the request waits for the
+human; a knock whose only match was an `open` rule at its cap is dropped, so a
+flood can't fill the human's queue. A rule passed over because it already has a
+live connection with that identity counts as a match too. The human hears
+`rule_cap_reached` once per rule and cap per window, with `rule`, `cap`
+(`new_per_hour`, `new_per_day`, `open_at_once` or `relay_quota`) and
+`dropped`: the requests that met this cap since the last notice, whether they
+then waited for the human, were dropped, or were approved by a later rule. A relay that refuses a rule's group with
+`quota_exceeded` holds every rule at a cap (`relay_quota`) for an hour, so the
+human's own approvals keep the mailbox's group budget.
+
+When a connection's lifetime passes, the peer is removed, verified or not; if
+it hasn't been added yet, the approval is withdrawn and nobody is added. A
+lowered lifetime shortens the connections the rule already made; a raised one
+applies to new connections only. Any edit to a rule's caps or lifetime changes
+the rule's hash, so approvals under that rule that haven't been carried out yet
+go to the human.
 
 ### `auto` members
 

@@ -24,7 +24,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -256,6 +256,107 @@ class RuleService:
                 "mode on, so connections stay a person's, one at a time",
             )
 
+    def expiry(self, rule: str, now: int) -> int | None:
+        """When a connection ``rule`` approves now ends under its lifetime."""
+        row = self._engine.store.trust_rule(rule)
+        lifetime = None if row is None else row["caps"]["lifetime_secs"]
+        return None if lifetime is None else now + int(lifetime)
+
+    def ends_at(self, connection: Mapping[str, Any]) -> int | None:
+        """When a connection ends: its own lifetime from its approval, or the
+        rule's lifetime now if that is shorter. A lowered lifetime shortens
+        live connections; a raised one, or a rule removed, doesn't lengthen
+        them (ADR-007 Decisions 1 and 7)."""
+        ends = [] if connection["expires_at"] is None else [int(connection["expires_at"])]
+        row = self._engine.store.trust_rule(str(connection["rule"]))
+        lifetime = None if row is None else row["caps"]["lifetime_secs"]
+        if lifetime is not None:
+            ends.append(int(connection["approved_at"]) + int(lifetime))
+        return min(ends) if ends else None
+
+    def next_end(self) -> int | None:
+        """When the next connection a rule made ends, if one does."""
+        ends = [
+            e
+            for c in self._engine.store.open_auto_connections()
+            if (e := self.ends_at(c)) is not None
+        ]
+        return min(ends) if ends else None
+
+    def end_due(self) -> None:
+        """Remove the peers whose connection's lifetime has passed, verified
+        or not: the removal tells both sides what any removal tells them."""
+        engine = self._engine
+        now = engine.now()
+        for c in engine.store.open_auto_connections():
+            ends = self.ends_at(c)
+            if ends is None or now < ends:
+                continue
+            group_id, identity = str(c["group_id"]), str(c["identity"])
+            member = any(m.identity == identity for m in engine.store.members(group_id))
+            if member:
+                with engine.store.tx():
+                    engine.store.end_auto_connection(group_id, identity, now)
+                    engine._enqueue(
+                        "commit", group_id, {"intent": {"type": "remove", "identity": identity}}
+                    )
+            elif c["via"] == "knock":
+                # Not added yet: the approval is withdrawn, its group goes.
+                engine.knocks.add_failed(str(c["request_id"]), "lifetime")
+            else:
+                self.withdraw_join(group_id, identity, str(c["request_id"]))
+
+    def withdraw_join(self, group_id: str, identity: str, request_id: str) -> None:
+        """A join a rule approved whose lifetime passed before its Add: the
+        approval expires, which gives the invite's use back, and the
+        connection ends. The queued Add then builds nothing."""
+        engine = self._engine
+        with engine.store.tx():
+            approval = engine.store.approval(request_id)
+            if approval is not None and approval["status"] in ("pending", "approving"):
+                engine.store.set_approval_status(request_id, "expired")
+            engine.store.end_auto_connection(group_id, identity, engine.now())
+            engine.store.fail_queued_add(request_id)
+
+    async def relay_quota_reached(self, rule: str) -> None:
+        """The relay refused a group a rule's approval needed with
+        ``quota_exceeded``: that counts as a cap reached, for every rule, for
+        a while (ADR-007 Decision 7), so the human's own approvals keep the
+        mailbox's group budget."""
+        from agentconnect.runtime.evaluation import (  # noqa: PLC0415 - import cycle
+            RELAY_QUOTA_KEY,
+            RELAY_QUOTA_SECS,
+        )
+
+        engine = self._engine
+        engine.store.kv_set(RELAY_QUOTA_KEY, str(engine.now() + RELAY_QUOTA_SECS))
+        await self.tell_capped([(rule, "relay_quota")])
+
+    async def tell_capped(self, capped: Sequence[tuple[str, str]]) -> None:
+        """Tell the human of rules at a cap (``rule_cap_reached``): once per
+        rule and cap per window, with how many requests met it since the
+        last time (ADR-007 Decision 7). Nothing tells the requester."""
+        from agentconnect.runtime.evaluation import CAP_WINDOWS  # noqa: PLC0415 - import cycle
+
+        engine = self._engine
+        now = engine.now()
+        for rule, cap in capped:
+            key = f"rules/cap_told/{rule}/{cap}"
+            raw = engine.store.kv_get(key)
+            seen: dict[str, Any] = {"told": None, "dropped": 0} if raw is None else json.loads(raw)
+            seen["dropped"] = int(seen["dropped"]) + 1
+            told = seen["told"]
+            if told is not None and int(told) > now:
+                # Stored while the clock was ahead: it counts as now, so the
+                # clock put right neither repeats nor holds back the notice.
+                told = seen["told"] = now
+            if told is None or now >= int(told) + CAP_WINDOWS[cap]:
+                await engine.emit(
+                    None, "rule_cap_reached", rule=rule, cap=cap, dropped=seen["dropped"]
+                )
+                seen = {"told": now, "dropped": 0}
+            engine.store.kv_set(key, json.dumps(seen))
+
     async def announce_inert(self) -> None:
         """Tell the human, once per start, of rules that count for nothing here."""
         engine = self._engine
@@ -398,6 +499,7 @@ class RuleService:
             now = engine.now()
             if after is None:
                 engine.store.delete_trust_rule(name)
+                engine.store.delete_rule_uses(name)
             else:
                 created = now if before is None else before["created_at"]
                 engine.store.put_trust_rule({**after, "created_at": created, "changed_at": now})
@@ -425,3 +527,6 @@ class RuleService:
             return action
 
         await engine._apply("rule_change", body)
+        # A lowered lifetime may end a connection sooner than the timer
+        # expects: it looks again.
+        engine.knocks.wake()

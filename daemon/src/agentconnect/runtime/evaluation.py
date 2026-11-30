@@ -16,7 +16,7 @@ is tried, so a failed check never falls through to a wider one.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from agentconnect.runtime.trust import KIND_ORDER, KINDS, Anchor, Request, rule_hash
@@ -37,6 +37,34 @@ class Approval:
 
 #: No rule approved, and the request waits for the human.
 HUMAN = None
+#: kv key: until when a relay ``quota_exceeded`` holds every rule at a cap.
+RELAY_QUOTA_KEY = "rules/relay_quota_until"
+#: How long a relay ``quota_exceeded`` on an automatic approval holds them.
+RELAY_QUOTA_SECS = 3600
+HOUR, DAY = 3600, 86_400
+#: The rolling window of each cap that has one; ``open_at_once`` is told about
+#: at most once an hour too.
+CAP_WINDOWS = {
+    "new_per_hour": HOUR,
+    "new_per_day": DAY,
+    "open_at_once": HOUR,
+    "relay_quota": RELAY_QUOTA_SECS,
+}
+
+
+@dataclass(frozen=True)
+class Decision:
+    """What the rules decided for one request (ADR-007 Decisions 1 and 7).
+
+    ``approval``: the rule that approves it, if one does. Otherwise the
+    request waits for the human, unless ``drop``: a knock whose only match
+    was an ``open`` rule at a cap is dropped, so a flood can't fill the
+    human's queue. ``capped``: the rules that matched but were at a cap, and
+    which cap, for the human's ``rule_cap_reached``."""
+
+    approval: Approval | None = None
+    drop: bool = False
+    capped: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _order(rule: dict[str, Any]) -> tuple[int, str]:
@@ -45,14 +73,34 @@ def _order(rule: dict[str, Any]) -> tuple[int, str]:
     return rank, str(rule["name"])
 
 
-def evaluate(store: Store, request: Request, *, active: bool) -> Approval | None:
-    """The rule that approves ``request``, or ``None`` for the human.
+def _cap_reached(store: Store, rule: dict[str, Any], now: int) -> str | None:
+    """The first cap ``rule`` is at, or ``None`` with room. Windows are
+    rolling, over the stored uses (Decision 7)."""
+    name, caps = str(rule["name"]), rule["caps"]
+    held = store.kv_get(RELAY_QUOTA_KEY)
+    if held is not None and now < int(held):
+        return "relay_quota"
+    for cap in ("new_per_hour", "new_per_day"):
+        if store.rule_uses_since(name, now - CAP_WINDOWS[cap]) >= int(caps[cap]):
+            return cap
+    if store.live_auto_connections(name) >= int(caps["open_at_once"]):
+        return "open_at_once"
+    return None
+
+
+def decide(store: Store, request: Request, *, active: bool, now: int) -> Decision:
+    """What the rules decide for ``request`` at ``now``.
 
     ``active`` is whether rules count in this runtime (the separate-OS-user
-    mode with a config file root owns): without it nothing is evaluated.
+    mode with a config file root owns): without it nothing is evaluated. A
+    rule at a cap is passed over, and the next one tried.
     """
     if not active:
-        return HUMAN
+        return Decision()
+    capped: list[tuple[str, str]] = []
+    # A rule other than `open` matched, whether or not it could approve: the
+    # request then waits for the human, never dropped (Decision 7).
+    trusted = False
     for rule in sorted(store.trust_rules(), key=_order):
         if not rule["enabled"]:
             continue
@@ -61,13 +109,27 @@ def evaluate(store: Store, request: Request, *, active: bool) -> Approval | None
             continue
         found = spec.match(rule["fields"], request)
         if found is Anchor.UNPROVEN:
-            return HUMAN
+            return Decision(capped=capped)
         if found is not Anchor.HOLDS:
             continue
+        trusted = trusted or rule["kind"] != "open"
         if store.live_auto_connection(str(rule["name"]), request.identity):
             continue
-        return Approval(str(rule["name"]), spec.anchor or str(rule["kind"]), str(rule_hash(rule)))
-    return HUMAN
+        cap = _cap_reached(store, rule, now)
+        if cap is not None:
+            capped.append((str(rule["name"]), cap))
+            continue
+        approval = Approval(
+            str(rule["name"]), spec.anchor or str(rule["kind"]), str(rule_hash(rule))
+        )
+        return Decision(approval=approval, capped=capped)
+    drop = bool(capped) and not trusted and request.via == "knock"
+    return Decision(drop=drop, capped=capped)
+
+
+def evaluate(store: Store, request: Request, *, active: bool, now: int) -> Approval | None:
+    """The rule that approves ``request``, or ``None`` (:func:`decide`)."""
+    return decide(store, request, active=active, now=now).approval
 
 
 def still_approves(store: Store, request: Request, rule: str, digest: str, *, active: bool) -> bool:

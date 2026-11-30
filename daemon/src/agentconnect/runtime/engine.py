@@ -47,7 +47,7 @@ import random
 import re
 import secrets
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Generator, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -219,6 +219,7 @@ HUMAN_EVENTS = (
             # ADR-007: what the human's rules are, and whether they count, is
             # the rule set's shape, which an injected agent could repeat.
             "rule_changed",
+            "rule_cap_reached",
             "rules_inert",
         }
     )
@@ -273,6 +274,23 @@ INVITE_WARNING = (
     "This invite was already used or revoked. If you didn't expect this, "
     "the link may have been intercepted. Tell the sender."
 )
+
+
+class BodySuspendedError(RuntimeError):
+    """A transaction's body suspended (:meth:`Engine._apply`): a bug."""
+
+
+def _run_to_end(path: str, coro: Coroutine[Any, Any, str]) -> str:
+    """Run a transaction's body to its end in one step. It must not suspend
+    (:meth:`Engine._apply`): if it does, it is closed and this raises, so
+    the transaction rolls back and nothing interleaves with it."""
+    try:
+        coro.send(None)
+    except StopIteration as done:
+        return str(done.value)
+    coro.close()
+    msg = f"{path}: a transaction's body suspended"
+    raise BodySuspendedError(msg)
 
 
 class DaemonError(Exception):
@@ -1411,20 +1429,35 @@ class Engine:
         else:
             action()
 
-    async def _apply(self, path: str, body: Callable[[], Awaitable[str]]) -> str:
+    async def _apply(self, path: str, body: Callable[[], Coroutine[Any, Any, str]]) -> str:
         """Record the effects of one journal entry in one daemon transaction.
 
         ``body`` must not suspend (it only touches the store and the core and
         emits events, which are batched), so no other task's writes can
-        interleave with the transaction. Deferred actions run and the
+        interleave with the transaction: one that does raises, and the
+        transaction rolls back. Deferred actions run and the
         adapter hears about the events after it commits."""
         batch: list[Event] = []
         after: list[Callable[[], None]] = []
         self._batch, self._after = batch, after
         try:
             with self.store.tx():
-                result = await body()
+                result = _run_to_end(path, body())
                 self.failpoints.hit(f"{path}.in_tx")
+        except BodySuspendedError:
+            # Rolled back: what it handled is lost, so say so where it shows.
+            LOG.error("transaction_body_suspended", path=path)
+            self.safety.audit(
+                "",
+                "local",
+                sender="daemon",
+                msg_id="",
+                kind=path,
+                size=0,
+                decision="drop",
+                reason="processing_failed",
+            )
+            raise
         finally:
             self._batch = self._after = None
         self.failpoints.hit(f"{path}.after_tx")
@@ -1583,6 +1616,9 @@ class Engine:
         if group is None or group.out_of_sync:
             return
         LOG.warning("group_not_created", group=log.hid(group_id), code=code)
+        request = self.store.knock_request_for_group(group_id)
+        if code == "quota_exceeded" and request is not None and request["rule"] is not None:
+            await self.rules.relay_quota_reached(str(request["rule"]))
         await self.mark_out_of_sync(group_id, "not_created", code=code)
 
     # -- group state ----------------------------------------------------------
@@ -3156,6 +3192,8 @@ class Engine:
             )
             return drop_it(reason)
 
+        capped: list[tuple[str, str]] = []  # told to the human after the commit
+
         async def body() -> str:
             key = replay.entry_key("join", request_id)
             if (early := self._early_drop(invite, key, verified)) is not None:
@@ -3213,7 +3251,7 @@ class Engine:
                 identity_requests=self._identity_requests(invite_id, verified.identity),
                 possession_proven=verified.possession_proven,
             )
-            if not self._rule_approves(invite, verified, request_id) and (
+            if not self._rule_approves(invite, verified, request_id, capped) and (
                 self.config.auto_approve
                 and verified.possession_proven
                 and not (invite["replica"] and invite["instance"] is None)
@@ -3230,6 +3268,7 @@ class Engine:
 
         try:
             await self._apply("join_request", body)
+            await self._join_recorded(capped, str(invite["group_id"]), verified.identity)
         except BaseException:
             # The in-memory ledger has no remove: rebuild it from the store.
             self._join_ledger = self._load_join_ledger()
@@ -3278,30 +3317,51 @@ class Engine:
         since = self.now() - APPROVAL_TIMEOUT_SECS
         return self.store.pending_approvals_of(invite_id, identity, since)
 
+    async def _join_recorded(
+        self, capped: list[tuple[str, str]], group_id: str, identity: str
+    ) -> None:
+        """After a join request's transaction committed: the human hears of
+        rules at a cap, and the timer that ends a rule's connections looks
+        again if one approved this request."""
+        await self.rules.tell_capped(capped)
+        if identity in self.store.auto_connections(group_id):
+            self.knocks.wake()
+
     def _rule_approves(
-        self, invite: dict[str, Any], verified: ac.VerifiedJoinRequest, request_id: str
+        self,
+        invite: dict[str, Any],
+        verified: ac.VerifiedJoinRequest,
+        request_id: str,
+        capped: list[tuple[str, str]],
     ) -> bool:
         """SPEC 6.2 step 4: approve under a standing rule for this invite
         (ADR-007 Decision 1), in the request's transaction. Only a request
         that proves it holds its KeyPackage (SPEC 6.1), never on a replica
         invite (every request there claims this identity), and only with
-        room in the group: a full group's request waits for the human."""
+        room in the group: a full group's request waits for the human.
+        The decision, its use and the approval are one step with no await, so
+        no concurrent request passes the same cap; the rules found at a cap
+        go into ``capped``, for the human once the transaction commits."""
         if not verified.possession_proven or invite["replica"]:
             return False
-        from agentconnect.runtime.evaluation import evaluate  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.evaluation import decide  # noqa: PLC0415 - import cycle
         from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
 
         group_id = str(invite["group_id"])
         room = self.groups.room(group_id)
         if room is not None and room < 1:
             return False
-        approval = evaluate(
+        ruled = decide(
             self.store,
             Request("join", verified.identity, invite_id=str(invite["invite_id"])),
             active=self.rules.active,
+            now=self.now(),
         )
+        capped.extend(ruled.capped)
+        approval = ruled.approval
         if approval is None:
             return False
+        self.store.add_rule_use(approval.rule, self.now())
         self.store.add_auto_connection(
             {
                 "group_id": group_id,
@@ -3312,6 +3372,7 @@ class Engine:
                 "request_id": request_id,
                 "rule_hash": approval.hash,
                 "approved_at": self.now(),
+                "expires_at": self.rules.expiry(approval.rule, self.now()),
             }
         )
         self._approve_join(request_id)
@@ -4487,7 +4548,10 @@ class Engine:
             approval = self.store.approval(intent["request_id"])
             invite = None if approval is None else self.store.invite(approval["invite_id"])
             obj = None if invite is None else self._invite_object(invite)
-            if approval is None or obj is None:
+            # Only an approved request builds: not one that expired or failed
+            # meanwhile, nor one handed back to the human (a rule withdrawn
+            # while its Add waited) whose intent is still queued.
+            if approval is None or obj is None or approval["status"] != "approving":
                 msg = "approval or invite no longer available"
                 raise DaemonError("gone", msg)
             self._check_approval_sender(approval)
@@ -4698,11 +4762,15 @@ class Engine:
         if intent["type"] == "knock_add":
             await self.knocks.after_add(row.seq, group, intent, payload)
             return True
-        if intent["type"] != "add":
-            return True
-        approval = self.store.approval(intent["request_id"])
+        approval = self.store.approval(intent["request_id"]) if intent["type"] == "add" else None
         if approval is None:
             return True
+        if not payload.get("welcome_sent") and self._join_withdrawn(group.group_id, approval):
+            # Its rule stopped approving (or its lifetime passed) after the
+            # Add was sent: the joiner gets no Welcome and is removed again,
+            # as an approved knock's knocker would be (ADR-007).
+            self._undo_join(row, group, intent, approval)
+            return False
         if "welcome" in payload and not payload.get("welcome_sent"):
             if self.now() >= self._welcome_deadline(approval):
                 # Checked before every try: a Welcome sent this late could
@@ -4769,6 +4837,64 @@ class Engine:
         if invite is None:
             return 0
         return int(invite["expires_at"]) + JOIN_CLOSED_GRACE_SECS - WELCOME_MARGIN_SECS
+
+    def _join_withdrawn(self, group_id: str, approval: dict[str, Any]) -> bool:
+        """Whether a join whose Add the relay just accepted may no longer be
+        admitted: no longer being approved, or a rule's approval whose
+        connection ended, passed its lifetime, or whose rule no longer
+        approves it as it was when it decided."""
+        from agentconnect.runtime.evaluation import still_approves  # noqa: PLC0415 - import cycle
+        from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
+
+        if approval["status"] != "approving":
+            return True
+        request_id, identity = str(approval["request_id"]), str(approval["identity"])
+        auto = self.store.auto_connections(group_id).get(identity)
+        if auto is None or auto["request_id"] != request_id:
+            return False  # the human's approval
+        ends = self.rules.ends_at(auto)
+        request = Request("join", identity, invite_id=str(approval["invite_id"]))
+        return (
+            auto["ended_at"] is not None
+            or (ends is not None and self.now() >= ends)
+            or not still_approves(
+                self.store,
+                request,
+                str(auto["rule"]),
+                str(auto["rule_hash"]),
+                active=self.rules.active,
+            )
+        )
+
+    def _undo_join(
+        self, row: OutboxRow, group: GroupRow, intent: dict[str, Any], approval: dict[str, Any]
+    ) -> None:
+        """Remove again a joiner the relay added after its approval was
+        withdrawn: the connection ends, a still-running approval fails (which
+        gives back its use), and nothing goes to the joiner. The agent hears
+        only that the Add didn't go through (``not_built``): that a rule was
+        involved is the human's (ADR-007 Decision 2). Run again after a
+        crash, it queues no second removal."""
+        identity = str(approval["identity"])
+        instance = approval.get("instance_id")
+        self._fail_codes[row.seq] = "not_built"
+        with self.store.tx():
+            self._fail_intent(intent, "not_built")
+            self.store.end_auto_connection(group.group_id, identity, self.now())
+            removal = {"type": "remove_instances", "identity": identity, "instances": [instance]}
+            queued = any(
+                r.kind == "commit"
+                and r.group_id == group.group_id
+                and r.payload["intent"] == removal
+                for r in self.store.outbox()
+            )
+            if instance and not queued:
+                self._enqueue("commit", group.group_id, {"intent": removal})
+        if not instance:
+            # Removing the identity would take its human-approved instances
+            # too: the human removes it, if need be (as for _welcome_failed).
+            LOG.warning("join_withdrawn_no_instance")
+        LOG.info("join_withdrawn_after_add", reason="rule_withdrawn")
 
     def _welcome_failed(
         self, row: OutboxRow, group: GroupRow, intent: dict[str, Any], approval: dict[str, Any]
@@ -5157,6 +5283,10 @@ class Engine:
         auto = self.store.auto_connections(group_id).get(identity)
         if auto is None or auto["request_id"] != request_id or auto["ended_at"] is not None:
             return
+        if auto["expires_at"] is not None and self.now() >= int(auto["expires_at"]):
+            # Its lifetime passed before the Add: the connection is over.
+            self.rules.withdraw_join(group_id, identity, request_id)
+            raise DaemonError("lifetime", "the connection's lifetime passed before its Add")
         request = Request("join", identity, invite_id=str(approval["invite_id"]))
         if still_approves(
             self.store,
@@ -5169,6 +5299,9 @@ class Engine:
         with self.store.tx():
             self.store.set_approval_status(request_id, "pending")
             self.store.end_auto_connection(group_id, identity, self.now())
+            # In the same transaction: a crash after this can't leave the
+            # intent queued for a retry to build.
+            self.store.fail_queued_add(request_id)
         LOG.info("join_rule_withdrawn")
         raise DaemonError("rule_withdrawn", "the rule no longer approves this request")
 

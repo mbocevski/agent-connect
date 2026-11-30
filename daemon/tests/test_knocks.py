@@ -1793,9 +1793,22 @@ def rules_on(node: Node) -> None:
     node.engine.rules.gate = PeerGate(enabled=True, config_locked=True)
 
 
-def put_rule(node: Node, name: str, kind: str, enabled: bool = True, **fields: Any) -> None:
+def put_rule(
+    node: Node,
+    name: str,
+    kind: str,
+    enabled: bool = True,
+    caps: dict[str, Any] | None = None,
+    **fields: Any,
+) -> None:
     now = node.engine.now()
-    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    caps = {
+        "new_per_hour": 10,
+        "new_per_day": 20,
+        "open_at_once": 50,
+        "lifetime_secs": None,
+        **(caps or {}),
+    }
     node.engine.store.put_trust_rule(
         {
             "name": name,
@@ -2162,3 +2175,282 @@ async def test_an_auto_member_verified_by_its_human_stays_under_its_rule(
     assert (member["trust"], member["anchor"]) == ("verified", "pinned")
     assert info["trust_state"]["auto_members"] == 0
     assert info["trust_state"]["self"] == "verified"
+
+
+# -- caps (ADR-007 Decision 7) ------------------------------------------------------
+
+
+def cap_events(owner: Node) -> list[dict[str, Any]]:
+    return owner.events("rule_cap_reached")
+
+
+async def test_past_a_trusted_rules_cap_knocks_wait_for_the_human_and_it_hears_once(
+    world: World, kinds: None
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    peers = [world.knocker_client() for _ in range(4)]
+    put_rule(
+        owner,
+        "partners",
+        "pinned",
+        caps={"new_per_hour": 1},
+        identities=[p.identity for p in peers],
+    )
+    assert (await rule_knock(world, owner, peers[0]))["status"] == "approving"
+    for peer in peers[1:3]:
+        row = await rule_knock(world, owner, peer)
+        assert (row["status"], row["rule"]) == ("pending", None)
+    # Nothing tells the knocker; the human hears once in the window.
+    assert cap_events(owner) == [{"rule": "partners", "cap": "new_per_hour", "dropped": 1}]
+    assert len(owner.knocks.approvals()) == 2
+    # The window rolls, across a restart: the use is stored.
+    await owner.restart()
+    rules_on(owner)
+    world.clock.advance(3599)
+    assert (await rule_knock(world, owner, peers[3]))["status"] == "pending"
+    assert len(cap_events(owner)) == 1
+    world.clock.advance(1)
+    late = world.knocker_client()
+    put_rule(
+        owner,
+        "partners",
+        "pinned",
+        caps={"new_per_hour": 1},
+        identities=[p.identity for p in [*peers, late]],
+    )
+    assert (await rule_knock(world, owner, late))["status"] == "approving"
+
+
+async def test_a_knock_only_a_full_open_door_matched_is_dropped(world: World, kinds: None) -> None:
+    """So that a flood of strangers can't fill the human's queue."""
+    owner = world.node("owner")
+    rules_on(owner)
+    put_rule(owner, "door", "open", caps={"new_per_hour": 1})
+    assert (await rule_knock(world, owner))["status"] == "approving"
+    door = world.door()
+    await owner.deliver(owner.add_door(door), world.sealed(door))
+    assert owner.audit()[-1] == "knock_rule_cap"
+    assert owner.knocks.approvals() == []
+    assert len(owner.engine.store.knock_requests()) == 1
+    (told,) = cap_events(owner)
+    assert (told["rule"], told["cap"]) == ("door", "new_per_hour")
+
+
+async def test_a_rules_uses_count_even_when_its_approval_fails(world: World, kinds: None) -> None:
+    """A failing Welcome can't be used to spend the relay's group budget."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob, carol = world.knocker_client(), world.knocker_client()
+    put_rule(
+        owner,
+        "partners",
+        "pinned",
+        caps={"new_per_hour": 1},
+        identities=[bob.identity, carol.identity],
+    )
+    row = await rule_knock(world, owner, bob)
+    owner.knocks.add_failed(str(row["request_id"]), "not_built")
+    assert (await rule_knock(world, owner, carol))["status"] == "pending"
+
+
+# -- lifetimes (ADR-007 Decision 7) -------------------------------------------------
+
+
+async def connected(world: World, owner: Node, lifetime: int | None) -> tuple[str, str]:
+    """A connection the rule ``partners`` made, its Add confirmed."""
+    bob = world.knocker_client()
+    put_rule(
+        owner, "partners", "pinned", caps={"lifetime_secs": lifetime}, identities=[bob.identity]
+    )
+    row = await rule_knock(world, owner, bob)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    return gid, bob.identity
+
+
+def removals(owner: Node, gid: str) -> list[str]:
+    return [
+        r.payload["intent"]["identity"]
+        for r in owner.engine.store.outbox()
+        if r.kind == "commit" and r.group_id == gid and r.payload["intent"]["type"] == "remove"
+    ]
+
+
+async def test_a_connection_ends_when_its_lifetime_passes(world: World, kinds: None) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 3600)
+    assert await owner.knocks.step() is not None
+    world.clock.advance(3599)
+    await owner.knocks.step()
+    assert removals(owner, gid) == []
+    world.clock.advance(1)
+    await owner.knocks.step()
+    assert removals(owner, gid) == [bob]
+    assert owner.engine.store.auto_connections(gid)[bob]["ended_at"] is not None
+    await owner.knocks.step()
+    assert removals(owner, gid) == [bob]  # once
+
+
+async def test_a_verified_member_is_removed_at_its_lifetime_too(world: World, kinds: None) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 600)
+    owner.engine.store.set_verified(gid, bob, True, 1)
+    world.clock.advance(600)
+    await owner.knocks.step()
+    assert removals(owner, gid) == [bob]
+
+
+async def test_a_lowered_lifetime_shortens_a_live_connection(world: World, kinds: None) -> None:
+    """Narrowing applies at once (ADR-007 Decision 1)."""
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 7200)
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 600}, identities=[bob])
+    world.clock.advance(600)
+    await owner.knocks.step()
+    assert removals(owner, gid) == [bob]
+
+
+async def test_a_raised_or_removed_lifetime_doesnt_extend_a_live_connection(
+    world: World, kinds: None
+) -> None:
+    """Widening applies to new connections only."""
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 600)
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": None}, identities=[bob])
+    world.clock.advance(600)
+    await owner.knocks.step()
+    assert removals(owner, gid) == [bob]
+
+
+async def test_a_removed_rule_keeps_its_connections_lifetime(world: World, kinds: None) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, bob = await connected(world, owner, 600)
+    owner.engine.store.delete_trust_rule("partners")
+    world.clock.advance(600)
+    await owner.knocks.step()
+    assert removals(owner, gid) == [bob]
+
+
+async def test_a_connection_without_a_lifetime_doesnt_end(world: World, kinds: None) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    gid, _bob = await connected(world, owner, None)
+    world.clock.advance(365 * 86_400)
+    await owner.knocks.step()
+    assert removals(owner, gid) == []
+
+
+async def test_a_relay_quota_on_a_rules_group_counts_as_a_cap(world: World, kinds: None) -> None:
+    """``quota_exceeded`` from the relay counts as a cap reached (Decision 7)."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob, carol = world.knocker_client(), world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity, carol.identity])
+    row = await rule_knock(world, owner, bob)
+    await owner.engine.on_group_create_refused(str(row["group_id"]), "quota_exceeded")
+    (told,) = cap_events(owner)
+    assert (told["rule"], told["cap"]) == ("partners", "relay_quota")
+    assert (await rule_knock(world, owner, carol))["status"] == "pending"
+    world.clock.advance(3600)
+    dave = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity, carol.identity, dave.identity])
+    assert (await rule_knock(world, owner, dave))["status"] == "approving"
+
+
+async def test_two_knocks_at_once_under_a_cap_of_one_get_one_approval(
+    world: World, kinds: None
+) -> None:
+    """As for joins: no await between the decision, the use and the request."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob, carol = world.knocker_client(), world.knocker_client()
+    ids = [bob.identity, carol.identity]
+    put_rule(owner, "a-full", "pinned", caps={"new_per_hour": 1}, identities=ids)
+    owner.engine.store.add_rule_use("a-full", owner.engine.now())
+    put_rule(owner, "b-one", "pinned", caps={"new_per_hour": 1}, identities=ids)
+    doors = [world.door(), world.door()]
+    door_ids = [owner.add_door(d) for d in doors]
+    await asyncio.gather(
+        owner.deliver(door_ids[0], world.sealed(doors[0], bob)),
+        owner.deliver(door_ids[1], world.sealed(doors[1], carol)),
+    )
+    statuses = sorted(r["status"] for r in owner.engine.store.knock_requests())
+    assert statuses == ["approving", "pending"]
+    assert {(e["rule"], e["cap"]) for e in cap_events(owner)} == {
+        ("a-full", "new_per_hour"),
+        ("b-one", "new_per_hour"),
+    }
+
+
+# -- review regressions (#207) -------------------------------------------------------
+
+
+async def test_a_lifetime_that_passes_before_the_reveal_withdraws_the_knock(
+    world: World, kinds: None
+) -> None:
+    """The timer gets there first: the approval fails, nobody is added."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 60}, identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    world.clock.advance(120)
+    owner.engine.rules.end_due()
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "failed"
+    (failed,) = owner.events("knock_approval_failed")
+    assert failed["code"] == "lifetime"
+    assert owner.engine.store.group(str(row["group_id"])) is None
+
+
+async def test_a_lifetime_passed_by_the_reveal_removes_the_knocker(
+    world: World, kinds: None
+) -> None:
+    """The Add gets there first: the reveal refuses an expired connection."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", caps={"lifetime_secs": 60}, identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    world.clock.advance(60)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    assert owner.engine.store.knock_request(row["request_id"])["status"] == "failed"  # ty: ignore[not-subscriptable]
+    assert removals(owner, gid) == [bob.identity]
+    assert (await owner.rt.agent.list_groups())["groups"] == []
+    assert owner.engine.rules.next_end() is None
+
+
+async def test_a_pinned_peer_with_a_live_connection_isnt_dropped_at_a_full_open_door(
+    world: World, kinds: None
+) -> None:
+    """A trusted rule passed over for its live connection still counts as a
+    trusted match: the knock waits for the human, it isn't dropped."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    first = await rule_knock(world, owner, bob)
+    await after_add(owner, first, None, added=True, approved=str(first["group_id"]))
+    put_rule(owner, "door", "open", caps={"new_per_hour": 1})
+    owner.engine.store.add_rule_use("door", owner.engine.now())
+    second = await rule_knock(world, owner, bob)
+    assert (second["status"], second["rule"]) == ("pending", None)
+
+
+async def test_rule_uses_no_window_counts_are_purged(world: World, kinds: None) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    put_rule(owner, "partners", "pinned", identities=[])
+    owner.engine.store.add_rule_use("partners", owner.engine.now())
+    world.clock.advance(86_400)
+    await owner.knocks.step()
+    assert owner.engine.store.rule_uses_since("partners", 0) == 1  # still in the day
+    world.clock.advance(1)
+    await owner.knocks.step()
+    assert owner.engine.store.rule_uses_since("partners", 0) == 0

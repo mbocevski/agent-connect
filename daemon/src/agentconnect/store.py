@@ -242,10 +242,16 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     request_id TEXT NOT NULL,
     rule_hash TEXT NOT NULL,
     approved_at INTEGER NOT NULL,
+    expires_at INTEGER,
     ended_at INTEGER,
     PRIMARY KEY (group_id, identity)
 );
 CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
+CREATE TABLE IF NOT EXISTS rule_uses (
+    rule TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rule_uses_rule ON rule_uses (rule, at);
 CREATE TABLE IF NOT EXISTS joins (
     invite_id TEXT PRIMARY KEY,
     meta TEXT NOT NULL,
@@ -1078,6 +1084,10 @@ class Store:
         for column in ("rule", "anchor", "rule_hash"):
             if column not in columns:
                 self._db.execute(f"ALTER TABLE knock_requests ADD COLUMN {column} TEXT")
+        auto = {r[0] for r in self._all("SELECT name FROM pragma_table_info('auto_connections')")}
+        if "expires_at" not in auto:
+            # When the connection ends under its rule's lifetime (ADR-007 Decision 7).
+            self._db.execute("ALTER TABLE auto_connections ADD COLUMN expires_at INTEGER")
 
     def delete_group(self, group_id: str) -> None:
         """Forget a group entirely: its row and its data (for a group nobody
@@ -1225,6 +1235,20 @@ class Store:
             "ON CONFLICT(group_id, peer) DO UPDATE SET count = excluded.count, "
             "committers = excluded.committers",
             (group_id, peer, count, json.dumps(committers[-16:])),
+        )
+
+    def fail_queued_add(self, request_id: str) -> None:
+        """The queued Add of a join request fails: the request was handed back
+        to the human, so no retry of it may build the Add. Only a row not
+        built yet (no stored envelope): one built and sent may still be
+        accepted by the relay, and failing it here would leave this MLS
+        state out of step with the group's."""
+        self._db.execute(
+            "UPDATE outbox SET state = 'failed' WHERE state = 'queued' AND kind = 'commit' "
+            "AND json_extract(payload, '$.env') IS NULL "
+            "AND json_extract(payload, '$.intent.type') = 'add' "
+            "AND json_extract(payload, '$.intent.request_id') = ?",
+            (request_id,),
         )
 
     def drop_queued_sas(self) -> int:
@@ -2301,6 +2325,7 @@ class Store:
         "request_id",
         "rule_hash",
         "approved_at",
+        "expires_at",
         "ended_at",
     )
 
@@ -2322,12 +2347,58 @@ class Store:
         out = [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
         return {str(r["identity"]): r for r in out}
 
+    def open_auto_connections(self) -> list[dict[str, Any]]:
+        """Every connection a rule made that hasn't ended, in an active group."""
+        rows = self._all(
+            f"SELECT {', '.join('c.' + k for k in self._AUTO_COLUMNS)} "  # noqa: S608
+            "FROM auto_connections c JOIN groups g USING (group_id) "
+            "WHERE c.ended_at IS NULL AND g.status = 'active'"
+        )
+        return [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
+
     def end_auto_connection(self, group_id: str, identity: str, at: int) -> None:
         self._db.execute(
             "UPDATE auto_connections SET ended_at = ? "
             "WHERE group_id = ? AND identity = ? AND ended_at IS NULL",
             (at, group_id, identity),
         )
+
+    def add_rule_use(self, rule: str, at: int) -> None:
+        """A rule approved a connection at ``at`` (its caps count it, whatever
+        became of the connection)."""
+        self._db.execute("INSERT INTO rule_uses (rule, at) VALUES (?, ?)", (rule, at))
+
+    def rule_uses_since(self, rule: str, since: int) -> int:
+        """Uses after ``since``. A use stored after the current time counts as
+        the current time, so it is in every window that ends now."""
+        row = self._one("SELECT COUNT(*) FROM rule_uses WHERE rule = ? AND at > ?", rule, since)
+        return 0 if row is None else int(row[0])
+
+    def delete_rule_uses(self, rule: str) -> None:
+        """A removed rule's uses go with it."""
+        self._db.execute("DELETE FROM rule_uses WHERE rule = ?", (rule,))
+
+    def purge_rule_uses(self, before: int) -> None:
+        """Forget uses no window can count any more."""
+        self._db.execute("DELETE FROM rule_uses WHERE at < ?", (before,))
+
+    def live_auto_connections(self, rule: str) -> int:
+        """The connections ``rule`` has that are still live (as
+        :meth:`live_auto_connection`, for every identity)."""
+        row = self._one(
+            "SELECT COUNT(*) FROM (SELECT identity FROM knock_requests WHERE rule = ? "
+            "AND status IN ('auto', 'approving') "
+            "UNION ALL SELECT c.identity FROM auto_connections c JOIN groups g USING (group_id) "
+            "WHERE c.rule = ? AND c.ended_at IS NULL AND g.status = 'active' "
+            "AND (EXISTS (SELECT 1 FROM members m WHERE m.group_id = c.group_id "
+            "AND m.identity = c.identity) OR EXISTS (SELECT 1 FROM approvals a "
+            "WHERE a.request_id = c.request_id AND a.status IN ('pending', 'approving'))) "
+            "AND NOT EXISTS (SELECT 1 FROM knock_requests k WHERE k.request_id = c.request_id "
+            "AND k.status IN ('auto', 'approving')))",
+            rule,
+            rule,
+        )
+        return 0 if row is None else int(row[0])
 
     def live_auto_connection(self, rule: str, identity: str) -> bool:
         """Whether ``rule`` has a connection with ``identity`` that is still

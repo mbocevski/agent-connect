@@ -9,6 +9,7 @@ end-to-end scenarios, on both hosts, are in ``harness/tests/test_join_replay.py`
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import string
@@ -281,6 +282,8 @@ async def test_an_approval_an_older_daemon_stored_from_another_sender_is_refused
         }
     )
     owner.engine.store.record_inbox(attacker.mailbox, rid, None, "done", owner.now)
+    # As the older daemon queued it: approved, its Add waiting.
+    owner.engine.store.set_approval_status(rid, "approving")
     with pytest.raises(DaemonError, match="mailbox it names"):
         owner.engine._build(unb64(inv["group_id"]), {"type": "add", "request_id": rid})
     assert (owner.engine.store.approval(rid) or {})["status"] == "expired"
@@ -952,11 +955,11 @@ PINNED = KindSpec(
 )
 
 
-def pin(owner: Owner, *identities: str, active: bool = True) -> None:
+def pin(owner: Owner, *identities: str, active: bool = True, lifetime: int | None = None) -> None:
     """A pinned rule for ``identities``, where rules count when ``active``."""
     owner.monkeypatch.setitem(KINDS, PINNED.name, PINNED)
     owner.engine.rules.gate = PeerGate(enabled=active, config_locked=active)
-    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": lifetime}
     owner.engine.store.put_trust_rule(
         {
             "name": "partners",
@@ -1066,3 +1069,397 @@ async def test_a_join_rule_that_still_stands_builds_its_add(
     await owner.deliver(bob.request(url), bob.mailbox)
     (approving,) = owner.engine.store.approvals("approving")
     assert _build_add(owner, url, approving["request_id"])["welcome"] is not None
+
+
+async def test_a_join_a_rule_approved_ends_at_its_lifetime(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=600)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    gid = group_of(owner, url)
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.client.identity: ("member", [])}
+    )
+    assert owner.engine.rules.next_end() == owner.now + 600
+    owner.clock.advance(600)
+    owner.engine.rules.end_due()
+    intents = [r.payload["intent"] for r in owner.engine.store.outbox() if r.group_id == gid]
+    assert {"type": "remove", "identity": bob.client.identity} in intents
+    assert owner.engine.rules.next_end() is None
+
+
+async def test_a_join_past_a_rules_cap_waits_for_the_human(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, carol.client.identity)
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "caps": {**rule["caps"], "new_per_hour": 1}})
+    await owner.deliver(bob.request(url), bob.mailbox)
+    await owner.deliver(carol.request(url), carol.mailbox)
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["identity"] == carol.client.identity
+    told = [
+        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "rule_cap_reached"
+    ]
+    assert told == [{"rule": "partners", "cap": "new_per_hour", "dropped": 1}]
+
+
+def _rule_row(owner: Owner, name: str, ids: list[str], **caps: Any) -> None:
+    base = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    owner.engine.store.put_trust_rule(
+        {
+            "name": name,
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": owner.now,
+            "changed_at": owner.now,
+            "caps": {**base, **caps},
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"identities": ids},
+        }
+    )
+
+
+@pytest.mark.parametrize("cap", ["new_per_hour", "open_at_once"])
+async def test_two_joins_at_once_under_a_cap_of_one_get_one_approval(
+    owner: Owner, rng: random.Random, cap: str
+) -> None:
+    """The decision, the use and the approval are one step with no await:
+    a concurrent request can't pass the same cap. An earlier rule already at
+    its cap gives the human's notice something to do on the way."""
+    url = await owner.invite()
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    ids = [bob.client.identity, carol.client.identity]
+    pin(owner, *ids)  # registers the kind and turns rules on
+    owner.engine.store.delete_trust_rule("partners")
+    _rule_row(owner, "a-full", ids, new_per_hour=1)
+    owner.engine.store.add_rule_use("a-full", owner.now)
+    _rule_row(owner, "b-one", ids, **{cap: 1})
+    await asyncio.gather(
+        owner.deliver(bob.request(url), bob.mailbox),
+        owner.deliver(carol.request(url), carol.mailbox),
+    )
+    assert len(owner.engine.store.approvals("approving")) == 1
+    assert len(owner.engine.join_approvals()) == 1
+    told = {
+        (e["data"]["rule"], e["data"]["cap"])
+        for e in owner.engine.store.events(limit=100)
+        if e["type"] == "rule_cap_reached"
+    }
+    assert told == {("a-full", "new_per_hour"), ("b-one", cap)}
+
+
+@pytest.mark.parametrize("timer_first", [True, False])
+async def test_a_join_whose_lifetime_passes_before_its_add_adds_nobody(
+    owner: Owner, rng: random.Random, timer_first: bool
+) -> None:
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=60)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    owner.clock.advance(120)
+    if timer_first:
+        owner.engine.rules.end_due()
+    with pytest.raises(DaemonError):
+        _build_add(owner, url, approving["request_id"])
+    owner.engine._fail_intent({"type": "add", "request_id": approving["request_id"]})
+    stored = owner.engine.store.approval(approving["request_id"])
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert owner.engine.store.uses_taken(invite_id(url)) == 0
+    assert owner.engine.rules.next_end() is None
+
+
+async def test_a_join_with_a_lifetime_and_a_rule_change_wake_the_timer(
+    owner: Owner, rng: random.Random
+) -> None:
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=60)
+    timer = owner.engine.knocks._wake
+    timer.clear()
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert timer.is_set()
+    timer.clear()
+    await owner.engine.rules.disable("partners")
+    assert timer.is_set()
+
+
+async def test_a_rules_uses_go_with_it(owner: Owner, rng: random.Random) -> None:
+    pin(owner, "ac:v0:nobody")
+    owner.engine.store.add_rule_use("partners", owner.now)
+    await owner.engine.rules.remove("partners")
+    assert owner.engine.store.rule_uses_since("partners", 0) == 0
+
+
+async def test_a_notice_time_ahead_of_the_clock_doesnt_hold_notices(
+    owner: Owner, rng: random.Random
+) -> None:
+    pin(owner, "ac:v0:nobody")
+    ahead = {"told": owner.now + 30 * 86_400, "dropped": 0}
+    owner.engine.store.kv_set("rules/cap_told/partners/new_per_hour", json.dumps(ahead))
+    for _ in range(3):
+        owner.clock.advance(3600)
+        await owner.engine.rules.tell_capped([("partners", "new_per_hour")])
+    told = [e for e in owner.engine.store.events(limit=100) if e["type"] == "rule_cap_reached"]
+    assert len(told) == 2  # the first pass puts the time right, then one an hour
+
+
+async def test_a_transaction_body_that_suspends_fails_and_commits_nothing(
+    owner: Owner, rng: random.Random
+) -> None:
+    """``Engine._apply``'s body must not suspend: nothing may interleave with
+    its transaction (a rule's decision and its use, say). One that does fails
+    loudly, and its writes roll back."""
+
+    async def suspends() -> str:
+        owner.engine.store.add_rule_use("partners", owner.now)
+        await asyncio.sleep(0)
+        return "done"
+
+    with pytest.raises(RuntimeError, match="suspended"):
+        await owner.engine._apply("test", suspends)
+    assert owner.engine.store.rule_uses_since("partners", 0) == 0
+    # It doesn't go unseen: an audit row (and an error in the log).
+    rows = [r for r in owner.engine.store.audit(limit=100) if r["kind"] == "test"]
+    assert [(r["decision"], r["reason"]) for r in rows] == [("drop", "processing_failed")]
+
+
+async def test_a_join_handed_back_to_the_human_builds_no_add_from_its_queued_intent(
+    owner: Owner, rng: random.Random
+) -> None:
+    """The rule was withdrawn while the Add waited: the request is the
+    human's again, so the intent still queued (or retried) builds nothing
+    until the human approves it."""
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    with pytest.raises(DaemonError, match="no longer approves"):
+        _build_add(owner, url, approving["request_id"])
+    for _ in range(2):  # the same intent, retried
+        with pytest.raises(DaemonError, match="no longer available"):
+            _build_add(owner, url, approving["request_id"])
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["request_id"] == approving["request_id"]
+
+
+async def test_a_handed_back_joins_add_isnt_left_queued_by_a_crash(
+    owner: Owner, rng: random.Random
+) -> None:
+    """The hand-back and its queued Add's failure are one transaction: a
+    crash right after the refused build leaves no intent to retry, and a
+    retry anyway builds nothing."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    request_id = approving["request_id"]
+
+    def queued_adds() -> list[Any]:
+        return [
+            r
+            for r in owner.engine.store.outbox()
+            if r.kind == "commit"
+            and r.payload["intent"] == {"type": "add", "request_id": request_id}
+        ]
+
+    assert len(queued_adds()) == 1
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    with pytest.raises(DaemonError, match="no longer approves"):
+        _build_add(owner, url, request_id)
+    # The crash: nothing after the refused build ran.
+    await owner.restart()
+    assert queued_adds() == []
+    with pytest.raises(DaemonError, match="no longer available"):
+        _build_add(owner, url, request_id)
+    (waiting,) = owner.engine.join_approvals()
+    assert waiting["request_id"] == request_id
+
+
+async def test_a_sent_add_is_left_to_the_relay_when_its_join_is_handed_back(
+    owner: Owner, rng: random.Random
+) -> None:
+    """Only an Add not built yet fails with its hand-back: one already sent
+    may still be accepted, and the commit's own handling decides it."""
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    (row,) = [r for r in owner.engine.store.outbox() if r.kind == "commit"]
+    sent = {**row.payload, "env": {"kind": "commit", "msg_id": "m"}}
+    owner.engine.store.update_outbox(row.seq, payload=sent)
+    owner.engine.rules.withdraw_join(
+        group_of(owner, url), bob.client.identity, approving["request_id"]
+    )
+    commits = lambda: [r.seq for r in owner.engine.store.outbox() if r.kind == "commit"]  # noqa: E731
+    assert commits() == [row.seq]
+    # Not built yet: it fails with the hand-back.
+    owner.engine.store.update_outbox(row.seq, payload=row.payload)
+    owner.engine.store.fail_queued_add(approving["request_id"])
+    assert commits() == []
+
+
+@pytest.mark.parametrize("change", ["lifetime", "disable", "narrow"])
+async def test_a_sent_add_confirmed_after_its_rule_stopped_approving_is_undone(
+    owner: Owner, rng: random.Random, change: str
+) -> None:
+    """The Add was built and sent; then the lifetime passed, or the rule was
+    disabled or narrowed; then the relay accepted it. The joiner gets no
+    Welcome and is removed again, as a knock's would be."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity, lifetime=60)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    gid = group_of(owner, url)
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    (row,) = [r for r in owner.engine.store.outbox() if r.kind == "commit"]
+    payload = dict(row.payload)
+    owner.engine.client._set_time_for_testing(owner.now)
+    assert owner.engine._build_commit(row, group, payload)  # built and sent
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    if change == "lifetime":
+        owner.clock.advance(120)
+        owner.engine.rules.end_due()
+    elif change == "disable":
+        owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    else:
+        owner.engine.store.put_trust_rule({**rule, "fields": {"identities": []}})
+    # The relay accepts the commit: bob is a member; the follow-ups run.
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.client.identity: ("member", [])}
+    )
+    sent: list[dict[str, Any]] = []
+
+    async def accepted(frame: dict[str, Any], _msg_id: str, **_kw: Any) -> dict[str, Any]:
+        sent.append(frame)
+        return {"t": "accepted"}
+
+    owner.monkeypatch.setattr(owner.engine, "_request", accepted)
+    current = owner.engine.store.outbox_row(row.seq)
+    assert current is not None
+    done = await owner.engine._commit_followups(
+        current, group, payload["intent"], dict(current.payload)
+    )
+    assert done is False
+    assert sent == []  # no Welcome
+    status = owner.engine.store.approval(approving["request_id"])["status"]  # ty: ignore[not-subscriptable]
+    assert status in ("expired", "failed")
+    assert owner.engine.store.uses_taken(invite_id(url)) == 0
+    removes = [
+        r.payload["intent"]
+        for r in owner.engine.store.outbox()
+        if r.kind == "commit" and r.payload["intent"]["type"].startswith("remove")
+    ]
+    assert len(removes) == 1
+    assert removes[0]["identity"] == bob.client.identity
+    assert owner.engine.store.auto_connections(gid)[bob.client.identity]["ended_at"] is not None
+    assert owner.engine.rules.next_end() is None
+
+
+async def _sent_then_withdrawn(owner: Owner, rng: random.Random) -> tuple[Any, ...]:
+    """A rule's join whose Add was sent, then its rule disabled, then the
+    Add confirmed (bob a member): the follow-ups are about to run."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    gid = group_of(owner, url)
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    (row,) = [r for r in owner.engine.store.outbox() if r.kind == "commit"]
+    payload = dict(row.payload)
+    owner.engine.client._set_time_for_testing(owner.now)
+    assert owner.engine._build_commit(row, group, payload)
+    rule = owner.engine.store.trust_rule("partners")
+    assert rule is not None
+    owner.engine.store.put_trust_rule({**rule, "enabled": False})
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.client.identity: ("member", [])}
+    )
+
+    async def accepted(_frame: dict[str, Any], _msg_id: str, **_kw: Any) -> dict[str, Any]:
+        return {"t": "accepted"}
+
+    owner.monkeypatch.setattr(owner.engine, "_request", accepted)
+    return bob, approving, gid, group, row, payload
+
+
+def _removals(owner: Owner, gid: str) -> list[dict[str, Any]]:
+    return [
+        r.payload["intent"]
+        for r in owner.engine.store.outbox()
+        if r.group_id == gid
+        and r.kind == "commit"
+        and r.payload["intent"]["type"].startswith("remove")
+    ]
+
+
+async def test_the_agent_hears_nothing_of_a_rule_when_a_join_is_undone(
+    owner: Owner, rng: random.Random
+) -> None:
+    """ADR-007: a rule's name, and that a rule was involved, are the human's."""
+    _bob, _approving, _gid, group, row, payload = await _sent_then_withdrawn(owner, rng)
+    current = owner.engine.store.outbox_row(row.seq)
+    assert current is not None
+    assert not await owner.engine._commit_followups(
+        current, group, payload["intent"], dict(current.payload)
+    )
+    await owner.engine._row_failed(current, owner.engine._fail_codes.pop(row.seq, "failed"))
+    (failed,) = [
+        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "commit_failed"
+    ]
+    assert failed == {"intent": "add", "code": "not_built"}
+    assert "rule" not in json.dumps(failed)
+
+
+async def test_a_join_undone_twice_queues_one_removal(owner: Owner, rng: random.Random) -> None:
+    """The follow-ups run again after a crash: the removal isn't queued twice
+    (a second would fail to build and tell the agent so)."""
+    bob, approving, gid, group, row, payload = await _sent_then_withdrawn(owner, rng)
+    for _ in range(2):
+        current = owner.engine.store.outbox_row(row.seq)
+        assert current is not None
+        assert not await owner.engine._commit_followups(
+            current, group, payload["intent"], dict(current.payload)
+        )
+    instance = approving["instance_id"]
+    assert _removals(owner, gid) == [
+        {"type": "remove_instances", "identity": bob.client.identity, "instances": [instance]}
+    ]
+
+
+async def test_a_join_undone_without_its_instance_removes_no_other(
+    owner: Owner, rng: random.Random
+) -> None:
+    """With no instance recorded, removing the identity would take the
+    human-approved instances of it too: nothing is removed."""
+    _bob, approving, gid, group, row, payload = await _sent_then_withdrawn(owner, rng)
+    owner.engine.store._db.execute(
+        "UPDATE approvals SET instance_id = NULL WHERE request_id = ?", (approving["request_id"],)
+    )
+    current = owner.engine.store.outbox_row(row.seq)
+    assert current is not None
+    assert not await owner.engine._commit_followups(
+        current, group, payload["intent"], dict(current.payload)
+    )
+    assert _removals(owner, gid) == []

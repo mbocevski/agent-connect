@@ -717,6 +717,8 @@ counts toward local rate limiting.
   MUST NOT mark any member verified (§11.5). An implementation MUST NOT
   create, widen, enable or apply a rule where code running as the agent can
   read the human's credential. With no rule, every knock needs its human.
+- **Caps.** A rule that reached a cap stops approving silently. Nothing
+  goes to the knocker (§6.6.6).
 - **Timeout.** The approval lapses at `ts + 3600`, measured from the
   knocker's timestamp, not from receipt. A lapse is silent.
   (Informative: so the owner commits no Add after `ts + 3600`. The knocker
