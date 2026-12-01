@@ -83,6 +83,10 @@
       "description": "What the Python runtime's leaf modules (agentconnect.backoff, agentconnect.limits) answer for seeded random and edge inputs: backoff ceilings, JSON depth, part kinds and sizes, hops, inner and content problems, and rate-window and drain sequences. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/leaf_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-policy.json": {
+      "description": "What the Python runtime's safety policy (agentconnect.policy) answers, the held queue left out: setting checks with their messages, override and settings sequences with the limits they make, task-state helpers, knock verdicts, and inbound and outbound decision sequences with their rate windows. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/policy_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "sas-emoji.json": {
       "description": "Matrix SAS emoji table (64 entries) used for SAS rendering, SPEC section 11. Kept byte-for-byte as published upstream.",
       "suites": ["rust", "python"],

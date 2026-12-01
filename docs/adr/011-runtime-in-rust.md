@@ -225,8 +225,11 @@ contract.
   existing databases (same schema), the relay client, and the leaf modules:
   limits, the safety policy, backoff, identity, config types.
   Started in `runtime/`: the platform traits, each with a test
-  implementation, and backoff and limits ported with their tests. The
-  crate docs state spike A's conditions as design rules.
+  implementation; backoff, limits and the safety policy's settings and
+  decisions (the held queue stays with the store) ported with their tests;
+  and shared vectors (`testdata/runtime-leaves.json`,
+  `testdata/runtime-policy.json`) that the Python modules write and both
+  runtimes check. The crate docs state spike A's conditions as design rules.
 - **Phase 2: the engine, by path.** Receive and the processing journal;
   send and the outbox; groups (create, invite, join, commit, leave,
   remove); the SAS run; floor control; knocks and listings; **trust and

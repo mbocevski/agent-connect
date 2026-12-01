@@ -11,6 +11,8 @@
 //! - [`backoff`]: exponential backoff with jitter (`agentconnect.backoff`)
 //! - [`limits`]: the SPEC §10.2 endpoint limits and the §7.2 kind, part and
 //!   depth checks (`agentconnect.limits`)
+//! - [`policy`]: the safety policy's settings and decisions (SPEC §10),
+//!   with the store left out (`agentconnect.policy`)
 //!
 //! "The same behaviour" is checked, not only asserted: the Python modules
 //! write their answers for seeded random and edge inputs to
@@ -47,3 +49,4 @@
 pub mod backoff;
 pub mod limits;
 pub mod platform;
+pub mod policy;

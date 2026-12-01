@@ -1195,7 +1195,7 @@
 "test_runtime.py::test_a_token_digest_matches_without_keeping_the_token" = ""
 "test_runtime.py::test_the_embedded_config_reads_no_file_unless_asked" = ""
 "test_runtime.py::test_the_registry_holds_adapters_by_name_and_closes_at_start" = ""
-"test_runtime_vectors.py::test_the_runtime_leaves_vectors_are_what_the_python_answers" = ""
+"test_runtime_vectors.py::test_the_runtime_vectors_are_what_the_python_answers" = ""
 "test_sas_emoji_vector.py::test_field_is_non_empty_and_unique" = ""
 "test_sas_emoji_vector.py::test_numbers_are_unique_and_cover_0_to_63" = ""
 "test_sas_emoji_vector.py::test_packaged_table_matches_the_vector" = ""

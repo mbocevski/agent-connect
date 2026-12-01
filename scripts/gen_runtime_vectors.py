@@ -17,7 +17,7 @@ import json
 import random
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from agentconnect.backoff import Backoff
 from agentconnect.clock import FakeClock
@@ -32,9 +32,28 @@ from agentconnect.limits import (
     part_kind,
     valid_hop,
 )
+from agentconnect.policy import (
+    KNOBS,
+    Inbound,
+    KnockInbound,
+    Outbound,
+    PolicyError,
+    SafetyPolicy,
+    Settings,
+    acts_on,
+    apply_changes,
+    check_changes,
+    task_ended,
+    task_of,
+    task_state,
+)
+
+if TYPE_CHECKING:
+    from agentconnect.store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "testdata" / "runtime-leaves.json"
+POLICY_OUT = ROOT / "testdata" / "runtime-policy.json"
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 ALPHABET = ['"', "\\", "[", "]", "{", "}", ",", ":", "a", " ", "\n", "é", "\U0001f600"]
@@ -307,6 +326,281 @@ def drains(rng: random.Random) -> list[dict[str, Any]]:
     return sequences
 
 
+# No integer past 64 bits: serde_json reads one as a float, where Python keeps
+# an int; which behaviour both runtimes keep there is decided separately.
+KNOB_VALUES: list[Any] = [
+    0,
+    1,
+    2,
+    3,
+    5,
+    30,
+    31,
+    60,
+    120,
+    1024,
+    2048,
+    262_144,
+    262_145,
+    -1,
+    1.0,
+    True,
+    False,
+    "off",
+    "both",
+    "inbound",
+    "sometimes",
+    None,
+    2**63 - 1,
+]
+
+
+def changes(rng: random.Random) -> list[dict[str, Any]]:
+    """``check_changes`` on one setting at a time (the first bad key's
+    message depends on key order, which a JSON object doesn't keep)."""
+    names = [k.name for k in KNOBS] + ["nope", "senders", "it's"]
+    cases = []
+    for _ in range(300):
+        raw = {rng.choice(names): rng.choice(KNOB_VALUES)}
+        sender, clear = rng.random() < 0.3, rng.random() < 0.8
+        try:
+            result: dict[str, Any] = {"ok": check_changes(raw, sender=sender, clear=clear)}
+        except PolicyError as e:
+            result = {"error": str(e)}
+        cases.append({"changes": raw, "sender": sender, "clear": clear} | result)
+    return cases
+
+
+class _Overrides:
+    """The one part of the store the policy's settings read."""
+
+    def __init__(self) -> None:
+        self.groups: dict[str, dict[str, Any]] = {}
+
+    def safety_overrides(self, group_id: str) -> dict[str, Any]:
+        return json.loads(json.dumps(self.groups.get(group_id, {})))
+
+    def set_safety_overrides(self, group_id: str, overrides: dict[str, Any]) -> None:
+        self.groups[group_id] = json.loads(json.dumps(overrides))
+
+
+def _valid_change(rng: random.Random, sender: bool) -> dict[str, Any]:
+    knobs = [k for k in KNOBS if k.per_sender or not sender]
+    knob = rng.choice(knobs)
+    if rng.random() < 0.2:
+        return {knob.name: None}
+    if knob.kind is bool:
+        return {knob.name: rng.random() < 0.5}
+    if knob.kind is str:
+        return {knob.name: rng.choice(knob.choices)}
+    return {knob.name: rng.randint(knob.lo, min(knob.hi, knob.lo + 40))}
+
+
+def settings_sequences(rng: random.Random) -> list[dict[str, Any]]:
+    """Valid changes for a group or a sender, applied one after another:
+    the overrides kept, and the settings and limits they make."""
+    sequences = []
+    for _ in range(6):
+        overrides: dict[str, Any] = {}
+        steps = []
+        for _ in range(15):
+            sender = rng.choice([None, None, "ac:v0:alice", "ac:v0:bob"])
+            change = _valid_change(rng, sender is not None)
+            overrides = apply_changes(
+                overrides, check_changes(change, sender=sender is not None), sender
+            )
+            settings = Settings().merged(overrides)
+            steps.append(
+                {
+                    "change": change,
+                    "sender": sender,
+                    "overrides": overrides,
+                    "settings": settings.as_json(),
+                    "limits": {
+                        who or "": vars(settings.limits(who))
+                        for who in (None, "ac:v0:alice", "ac:v0:bob")
+                    },
+                    "approve_inbound": settings.approve_inbound,
+                    "approve_outbound": settings.approve_outbound,
+                }
+            )
+        sequences.append({"steps": steps})
+    return sequences
+
+
+def tasks(rng: random.Random) -> list[dict[str, Any]]:
+    states: list[Any] = [
+        "working",
+        "completed",
+        "input-required",
+        "TASK_STATE_FAILED",
+        "TASK_STATE_WORKING",
+        "auth-required",
+        "rejected",
+        "",
+        3,
+        None,
+        "straße",
+    ]
+    cases = []
+    for _ in range(80):
+        kind = rng.choice(["a2a.task_status", "a2a.task_artifact", "a2a.message", 7])
+        task = rng.choice(["t1", "", "x" * 257, "x" * 256, 3, None])
+        body: Any = rng.choice(
+            [
+                {"taskId": task, "status": {"state": rng.choice(states)}},
+                {"taskId": task, "status": "done"},
+                {"taskId": task},
+                "x",
+            ]
+        )
+        inner = {"kind": kind, "body": body}
+        state = task_state(inner)
+        cases.append(
+            {
+                "inner": inner,
+                "task_of": task_of(inner),
+                "task_state": state,
+                "acts_on": acts_on(state),
+                "task_ended": task_ended(inner),
+            }
+        )
+    return cases
+
+
+def knocks() -> list[dict[str, Any]]:
+    cases = []
+    for on_door in (0, 1, 3, 31, 32, 33):
+        for for_identity in (0, 1):
+            for most in (1, 3, 32, 100):
+                d = SafetyPolicy.knock(KnockInbound("ac:v0:k", "d", on_door, for_identity, most))
+                cases.append(
+                    {
+                        "pending_on_door": on_door,
+                        "pending_for_identity": for_identity,
+                        "max_pending_per_door": most,
+                        "verdict": str(d.verdict),
+                        "reason": d.reason,
+                    }
+                )
+    return cases
+
+
+INNERS: list[dict[str, Any]] = [
+    {"kind": "a2a.message", "origin": "agent", "body": {"parts": [{"text": "hi"}]}},
+    {"kind": "a2a.message", "origin": "human", "body": {"parts": [{"text": "hi"}]}},
+    {"kind": "a2a.message", "body": {"parts": [{"raw": "QUFB"}]}},
+    {"kind": "a2a.message", "body": {"parts": [{"raw": "Q" * 600}]}},
+    {"kind": "a2a.message", "body": []},
+    {"kind": "a2a.task_status", "body": {"taskId": "t1", "status": {"state": "working"}}},
+    {"kind": "a2a.task_status", "body": {"taskId": "t2", "status": {"state": "completed"}}},
+    {"kind": "a2a.task_artifact", "body": {"taskId": "t1", "artifact": {}}},
+    {"kind": "control.resume", "origin": "agent", "body": {}},
+    {"kind": "control.resume", "origin": "human", "body": {}},
+    {"kind": "control.close", "body": {}},
+    {"kind": "control.leave", "body": {}},
+    {"kind": "x.evil", "body": {}},
+]
+
+
+def decisions(rng: random.Random) -> list[dict[str, Any]]:
+    """Sequences of inbound and outbound decisions on one group, with
+    approval off (holding needs the store's queue), settings changed between
+    them, and the clock moving."""
+    sequences = []
+    for _ in range(10):
+        clock = FakeClock()
+        store = _Overrides()
+        policy = SafetyPolicy(Settings(), cast("Store", store), clock)
+        # Low rates, so the windows fill within a sequence.
+        low = {"sender_per_minute": rng.randint(1, 4), "group_per_minute": rng.randint(2, 10)}
+        policy.update("g", low)
+        steps: list[dict[str, Any]] = [
+            {"advance_ms": 0, "op": "update", "change": low, "sender": None}
+        ]
+        for _ in range(50):
+            step: dict[str, Any] = {"advance_ms": rng.choice([0, 0, 0, 0, 0, 1000, 30_000, 61_000])}
+            clock.advance(step["advance_ms"] / 1000)
+            if rng.random() < 0.1:
+                sender = rng.choice([None, "ac:v0:alice"])
+                change = _valid_change(rng, sender is not None)
+                if "require_approval" in change:
+                    change = {"require_approval": "off"}
+                if "max_message_bytes" in change and change["max_message_bytes"] is not None:
+                    change = {"max_message_bytes": rng.choice([2048, 262_144])}
+                policy.update("g", change, sender=sender)
+                steps.append(step | {"op": "update", "change": change, "sender": sender})
+                continue
+            inner = json.loads(json.dumps(rng.choice(INNERS)))
+            size = rng.choice([100, 100, 100, 100, 100, 2049, 300_000])
+            if rng.random() < 0.6:
+                fields = {
+                    "sender": rng.choice(["ac:v0:alice", "ac:v0:bob"]),
+                    "instance": rng.choice(["i1", "i2"]),
+                    "owner": rng.choice(["ac:v0:bob", None]),
+                    "hop": rng.choice([0, 1, 20, 21]),
+                    "max_turns": 20,
+                    "addressed": rng.random() < 0.8,
+                    "replayed": rng.random() < 0.1,
+                    "drain_exempt": rng.random() < 0.1,
+                    "card_problem": rng.choice(["", "", "", "bad_signature"]),
+                    "requested": rng.random() < 0.8,
+                    "progress": rng.random() < 0.2,
+                    "trigger": rng.random() < 0.2,
+                }
+                m = Inbound(
+                    "g",
+                    fields["sender"],
+                    fields["instance"],
+                    inner,
+                    size,
+                    fields["owner"],
+                    fields["hop"],
+                    fields["max_turns"],
+                    fields["addressed"],
+                    replayed=fields["replayed"],
+                    drain_exempt=lambda d=fields["drain_exempt"]: d,
+                    card_problem=fields["card_problem"],
+                    requested=fields["requested"],
+                    progress=fields["progress"],
+                    trigger=fields["trigger"],
+                )
+                d = policy.inbound(m)
+                steps.append(
+                    step
+                    | {"op": "inbound", "inner": inner, "size": size}
+                    | fields
+                    | {"verdict": str(d.verdict), "reason": d.reason}
+                )
+            else:
+                fields = {
+                    "sender": "ac:v0:bob",
+                    "instance": rng.choice(["i1", "i2"]),
+                    "internal": rng.random() < 0.15,
+                    "grant": rng.random() < 0.1,
+                    "trigger": rng.random() < 0.1,
+                }
+                o = Outbound(
+                    "g",
+                    fields["sender"],
+                    fields["instance"],
+                    inner,
+                    size,
+                    fields["internal"],
+                    grant=fields["grant"],
+                    trigger=fields["trigger"],
+                )
+                d = policy.outbound(o)
+                steps.append(
+                    step
+                    | {"op": "outbound", "inner": inner, "size": size}
+                    | fields
+                    | {"verdict": str(d.verdict), "reason": d.reason}
+                )
+        sequences.append({"steps": steps})
+    return sequences
+
+
 def vectors() -> dict[str, Any]:
     rng = random.Random(SEED)  # noqa: S311 - test vectors, not secrets
     return {
@@ -326,10 +620,27 @@ def vectors() -> dict[str, Any]:
     }
 
 
-def render() -> str:
+def policy_vectors() -> dict[str, Any]:
+    """``agentconnect.policy``'s answers, for ``testdata/runtime-policy.json``."""
+    rng = random.Random(SEED + 1)  # noqa: S311 - test vectors, not secrets
+    return {
+        "description": (
+            "What the Python runtime's safety policy (agentconnect.policy) answers for these "
+            "inputs, the held queue left out; the Rust runtime must answer the same (ADR-011). "
+            "Written by scripts/gen_runtime_vectors.py."
+        ),
+        "check_changes": changes(rng),
+        "settings": settings_sequences(rng),
+        "tasks": tasks(rng),
+        "knock": knocks(),
+        "decisions": decisions(rng),
+    }
+
+
+def render(data: dict[str, Any] | None = None) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
-    items = list(vectors().items())
+    items = list((vectors() if data is None else data).items())
     for i, (key, value) in enumerate(items):
         comma = "," if i < len(items) - 1 else ""
         if isinstance(value, list):
@@ -348,17 +659,21 @@ def _compact(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def outputs() -> dict[Path, str]:
+    """Each vector file and what it should hold."""
+    return {OUT: render(), POLICY_OUT: render(policy_vectors())}
+
+
 def main(argv: list[str]) -> int:
-    text = render()
-    if "--check" in argv:
-        if OUT.read_text(encoding="utf-8") != text:
+    for path, text in outputs().items():
+        if "--check" not in argv:
+            path.write_text(text, encoding="utf-8")
+        elif path.read_text(encoding="utf-8") != text:
             print(
-                f"{OUT.relative_to(ROOT)} is stale: run scripts/gen_runtime_vectors.py",
+                f"{path.relative_to(ROOT)} is stale: run scripts/gen_runtime_vectors.py",
                 file=sys.stderr,
             )
             return 1
-        return 0
-    OUT.write_text(text, encoding="utf-8")
     return 0
 
 
