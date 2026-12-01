@@ -82,7 +82,9 @@ def schema_record() -> dict[str, Any]:
     if recorded is not None and recorded != current:
         msg = (
             f"the daemon database's schema changed but SCHEMA_VERSION is still {SCHEMA_VERSION}: "
-            "raise it in daemon/src/agentconnect/store.py"
+            "raise it in daemon/src/agentconnect/store.py, run scripts/gen_data_dir_fixture.py "
+            "again, and raise DAEMON_SCHEMA_VERSION in runtime/src/data_dir.rs to match "
+            "(TESTING.md, Daemon database schema)"
         )
         raise SystemExit(msg)
     versions[str(SCHEMA_VERSION)] = current
