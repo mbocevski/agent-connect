@@ -1451,6 +1451,20 @@ class Store:
             (request_id,),
         )
 
+    def knock_add_built(self, request_id: str) -> bool:
+        """Whether a knock's queued Add is built (its envelope stored): it may
+        be on its way, and the relay may still take it."""
+        return (
+            self._one(
+                "SELECT 1 FROM outbox WHERE state = 'queued' AND kind = 'commit' "
+                "AND json_extract(payload, '$.env') IS NOT NULL "
+                "AND json_extract(payload, '$.intent.type') = 'knock_add' "
+                "AND json_extract(payload, '$.intent.request_id') = ?",
+                request_id,
+            )
+            is not None
+        )
+
     def drop_queued_sas(self) -> int:
         """Queued ceremony messages of runs a restart ended: never sent."""
         rows = self._all(

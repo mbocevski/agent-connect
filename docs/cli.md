@@ -1214,6 +1214,7 @@ Uses the **human token**: a person makes this decision.
 |---|---|---|---|
 | `--end-connections` | flag | off | The kill switch: also end every connection the rule made, at once. |
 | `--withdraw-listing` | flag | off | An open rule: also withdraw its listing, so the relay refuses knocks. |
+| `--withdraw` | flag | off | Also end the rule's approvals not carried out yet, instead of leaving them to you. |
 | `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |

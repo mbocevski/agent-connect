@@ -1014,13 +1014,17 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "connection the rule made stops delivering both ways, and the removal of its peer's "
         "instances is queued. Sends to its group are refused (`not_sent`) until that lands; "
         "if it fails for good, the human gets `auto_connection_end_failed` and they stay "
-        "refused until the human revokes the connection again. Later requests wait for the "
+        "refused until the human revokes the connection again. The rule's approvals not "
+        "carried out yet go to the human at their next check, unless `withdraw: true`: then, "
+        "in the same transaction, a knock it decided fails (`knock_approval_failed`, code "
+        "`rule_disabled`) and a join's approval expires, giving back its invite use; an Add "
+        "already built is removed again once the relay takes it. Later requests wait for the "
         "human, and a listing's door stays registered, unless `withdraw_listing: true` (an open "
         "rule only): once the rule is off its listing is withdrawn as with "
         "`POST /v0/listing/withdraw`, whose answer is `withdrawal` (`null` when this "
         "daemon's listing isn't the rule's), and the relay then answers knocks "
         "`door_not_open`.",
-        request={"end_connections?": "bool", "withdraw_listing?": "bool"},
+        request={"end_connections?": "bool", "withdraw_listing?": "bool", "withdraw?": "bool"},
         response={**_RULE, "withdrawal?": Opt("object")},
         human=True,
     ),
@@ -2011,16 +2015,15 @@ class ApiServer:
         return await self.daemon.rules.commit(b)
 
     async def _rule_disable(self, p: dict[str, str], b: dict[str, Any]) -> Any:
-        end, listing = b.get("end_connections", False), b.get("withdraw_listing", False)
-        if (
-            not isinstance(end, bool)
-            or not isinstance(listing, bool)
-            or set(b) - {"end_connections", "withdraw_listing"}
-        ):
-            msg = "the body takes only end_connections and withdraw_listing, booleans"
+        flags = ("end_connections", "withdraw_listing", "withdraw")
+        if set(b) - set(flags) or not all(isinstance(b.get(f, False), bool) for f in flags):
+            msg = "the body takes only end_connections, withdraw_listing and withdraw, booleans"
             raise ApiError(400, "bad_request", msg)
         return await self.daemon.rules.disable(
-            p["name"], end_connections=end, withdraw_listing=listing
+            p["name"],
+            end_connections=b.get("end_connections", False),
+            withdraw_listing=b.get("withdraw_listing", False),
+            withdraw=b.get("withdraw", False),
         )
 
     async def _trust_revoke(self, _p: dict[str, str], b: dict[str, Any]) -> Any:

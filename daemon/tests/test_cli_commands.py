@@ -1723,6 +1723,18 @@ def test_the_kill_switch_ends_a_rules_connections(fake: Fake) -> None:
     assert fake.json("trust", "rule", "disable", "r1", "--end-connections")[0] == 2
 
 
+def test_withdraw_ends_a_rules_approvals_in_flight(fake: Fake) -> None:
+    fake.routes["POST /v0/trust/rules/r1/disable"] = {**RULE, "enabled": False}
+    code, _ = fake.json("trust", "rule", "disable", "r1", "--withdraw", "--yes")
+    assert code == 0
+    assert fake.posts("/v0/trust/rules/r1/disable")[-1] == (True, {"withdraw": True})
+    both = ("--end-connections", "--withdraw", "--yes")
+    assert fake.json("trust", "rule", "disable", "r1", *both)[0] == 0
+    sent = {"end_connections": True, "withdraw": True}
+    assert fake.posts("/v0/trust/rules/r1/disable")[-1] == (True, sent)
+    assert fake.json("trust", "rule", "disable", "r1", "--withdraw")[0] == 2  # --yes for JSON
+
+
 def test_a_rule_change_shows_who_it_covers_before_and_after(fake: Fake) -> None:
     before = {**RULE, "fields": {"identities": ["ac:v0:a", "ac:v0:b"]}}
     after = {**RULE, "fields": {"identities": ["ac:v0:a"]}}

@@ -985,7 +985,7 @@ class KnockService:
         events, end = [], False
         with store.tx():
             if not store.decide_knock_request(
-                request_id, "failed", self._now(), expect=("pending", "approving")
+                request_id, "failed", self._now(), expect=("pending", "auto", "approving")
             ):
                 return
             self._audit(req, "drop", f"knock_approval_failed:{code}")
