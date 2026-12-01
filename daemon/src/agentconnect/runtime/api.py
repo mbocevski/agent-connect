@@ -1296,7 +1296,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "and 100000 at most; the human's own (those the agent token doesn't see) only once "
         "the human token read them without `group`. `oldest_available` is the lowest "
         "`seq` retention may have left, and `gap` says that events after `after` are "
-        "gone.",
+        "gone. The restricted token reads the restricted tier's events as JSON, by that "
+        "agent's own sequence; it has no stream (`409 no_sse_adapter`).",
         query="`after`: only events with a greater `seq` (default 0). `group`: only "
         "that group (`404 not_found` on a stream for an unknown group).",
         response={
@@ -1313,6 +1314,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "gap": "bool",
             "oldest_available": "int",
         },
+        restricted=True,
     ),
     RouteSpec(
         "GET",
@@ -2108,7 +2110,7 @@ class ApiServer:
         if "text/event-stream" not in p.get(ACCEPT, ""):
             after = int(p.get("after", "0") or 0)
             if p.get(SCOPE) != "human":
-                return await self.agent.events(after, group)
+                return await self._agent(p).events(after, group)
             store = self.daemon.store
             rows = store.events(after, group_id=group)
             if group is None and rows:
@@ -2117,7 +2119,9 @@ class ApiServer:
             purged, _ = store.events_purged()
             return {"events": rows, "gap": after < purged, "oldest_available": purged + 1}
         hub = self.daemon.adapters.get("sse")
-        if not isinstance(hub, SseAdapter):
+        # The feed holds the main agent's messages and events: never the
+        # restricted tier's to read.
+        if p.get(SCOPE) == "restricted" or not isinstance(hub, SseAdapter):
             raise ApiError(409, "no_sse_adapter", 'add "sse" to daemon.adapters')
         if group is not None and (
             self.daemon.store.group(group) is None

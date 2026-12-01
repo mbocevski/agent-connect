@@ -6,11 +6,16 @@ from agentconnect.adapter import Adapter
 from agentconnect.clock import Clock
 from agentconnect.config import Config
 from agentconnect.deliveries import DeliveryQueue
-from agentconnect.isolation import receiver_uids
+from agentconnect.isolation import receiver_uids, restricted_receiver_uids
 from agentconnect.sockets import receiver_async_transport
 from agentconnect.sse import SseAdapter
 from agentconnect.tokens import load_token
-from agentconnect.webhook import SECRET_FILE, SOCKET_URL, WebhookAdapter
+from agentconnect.webhook import (
+    RESTRICTED_SECRET_FILE,
+    SECRET_FILE,
+    SOCKET_URL,
+    WebhookAdapter,
+)
 
 
 def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
@@ -53,6 +58,22 @@ def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
             adapters.append(SseAdapter(clock, config.sse_retention))
         elif name == "mcp":
             adapters.append(DeliveryQueue(clock))
+    if config.webhook_restricted_socket is not None:
+        # The restricted tier's receiver: a tier group delivers here and
+        # nowhere else (ADR-007 Decision 6), whatever the names above say.
+        config.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        adapters.append(
+            WebhookAdapter(
+                SOCKET_URL,
+                load_token(config.data_dir / RESTRICTED_SECRET_FILE),
+                clock,
+                transport=receiver_async_transport(
+                    config.webhook_restricted_socket, restricted_receiver_uids(config)
+                ),
+                timeout=config.webhook_timeout,
+                restricted=True,
+            )
+        )
     if config.a2a_enabled:
         from agentconnect.a2a_adapter import A2AAdapter, A2AOptions  # noqa: PLC0415
 

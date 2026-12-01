@@ -1222,15 +1222,22 @@ class Engine:
         (nothing; :meth:`unavailable`), never sent elsewhere. Only a list
         that names nothing (``default_adapter = "none"``) means the first
         adapter registered."""
+        # A restricted tier's group goes to the restricted endpoints only, and
+        # is held while none runs; no other group ever goes there (ADR-007
+        # Decision 6).
+        restricted = [n for n, a in self.adapters.items() if getattr(a, "restricted", False)]
+        group = None if group_id is None else self.store.group(group_id)
+        if group is not None and group.tier:
+            return restricted
         names = self.listed_adapters(group_id)
-        found = [n for n in names if n in self.adapters]
-        for name in set(names) - set(found) - self._unregistered:
+        found = [n for n in names if n in self.adapters and n not in restricted]
+        for name in set(names) - set(found) - set(restricted) - self._unregistered:
             self._unregistered.add(name)
             LOG.warning("adapter_not_registered", adapter=name)
         if found or names:
             return found
-        first = self.adapters.first()
-        return [] if first is None else [first.name]
+        first = next((n for n in self.adapters if n not in restricted), None)
+        return [] if first is None else [first]
 
     def unavailable(self, group_id: str | None) -> list[str] | None:
         """The group's listed adapters when none of them runs (its messages
@@ -1436,7 +1443,14 @@ class Engine:
         notify, or None if the adapter already has it."""
         event_id = self._event_id(group_id, kind, cause, data)
         agent = kind not in HUMAN_EVENTS and not self.hidden_from_agent(group_id)
-        new = self.store.add_event(group_id, kind, data, self.now(), event_id, agent=agent)
+        restricted = (
+            kind not in HUMAN_EVENTS
+            and group_id is not None
+            and self.visible_to_restricted(group_id)
+        )
+        new = self.store.add_event(
+            group_id, kind, data, self.now(), event_id, agent=agent, restricted=restricted
+        )
         LOG.info("event", type=kind, group=log.hid(group_id), event_id=log.hid(event_id))
         if not new and self.store.event_notified(event_id):
             return None  # regenerated after a crash, and the adapter already has it
@@ -4196,7 +4210,7 @@ class Engine:
         the knocker is in), they wait in the inbox too."""
         if group_id is None:
             return False
-        if self.hidden_from_agent(group_id):
+        if self.hidden_from_agent(group_id) and not self.visible_to_restricted(group_id):
             return True
         g = self.store.group(group_id)
         if g is None:

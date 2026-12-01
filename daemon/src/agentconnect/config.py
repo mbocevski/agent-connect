@@ -186,6 +186,7 @@ class Config:
     relay_rest_url: str | None = None
     webhook_url: str | None = None
     webhook_socket: Path | None = None
+    webhook_restricted_socket: Path | None = None
     webhook_allow_remote: bool = False
     webhook_timeout: int = 120
     sse_retention: int = 3600
@@ -520,6 +521,15 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "Where the webhook adapter POSTs. Required when `daemon.adapters` lists "
         '`webhook` (or `default_adapter = "webhook"`), unless `webhook.callback_socket` '
         "is set. Loopback unless `webhook.allow_remote` is set.",
+    ),
+    ConfigKey(
+        "webhook.restricted_callback_socket",
+        "webhook_restricted_socket",
+        "none",
+        "The restricted tier's webhook receiver, a Unix socket served by a user in "
+        "`isolation.restricted_users` (ADR-007 Decision 6): a tier group delivers here and "
+        "nowhere else, signed with `restricted-webhook-secret`. Only in the "
+        "separate-OS-user mode, with restricted users set.",
     ),
     ConfigKey(
         "webhook.callback_socket",
@@ -1407,6 +1417,7 @@ def load_config(
         "api_tcp_port": port,
         "webhook_url": _typed(webhook, "callback_url", str, "") or None,
         "webhook_socket": _path(webhook, "callback_socket"),
+        "webhook_restricted_socket": _path(webhook, "restricted_callback_socket"),
         "webhook_allow_remote": _typed(webhook, "allow_remote", bool, False),
         "webhook_timeout": _typed(webhook, "timeout_secs", int, 120),
         "sse_retention": _typed(sse, "retention_secs", int, 3600),
@@ -1426,6 +1437,12 @@ def load_config(
         check_callback_url(values["webhook_url"], values["webhook_allow_remote"])
     _resolve_relay(values)
     cfg = Config(**values)
+    if cfg.webhook_restricted_socket is not None and not cfg.isolation_restricted_users:
+        msg = (
+            "webhook.restricted_callback_socket needs isolation.restricted_users: the tier's "
+            "receiver must be served by one of its own users"
+        )
+        raise ConfigError(msg)
     if cfg.webhook_url is None and cfg.webhook_socket is None and "webhook" in cfg.adapter_names:
         msg = 'adapter "webhook" needs webhook.callback_url or webhook.callback_socket'
         raise ConfigError(msg)

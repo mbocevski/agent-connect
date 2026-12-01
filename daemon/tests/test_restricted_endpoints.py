@@ -1,0 +1,129 @@
+"""The restricted tier's endpoints (ADR-007 Decision 6): a tier group's
+content goes to a restricted endpoint and nowhere else, and no other group's
+content ever goes there."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from agentconnect.adapter import RecordingAdapter
+from agentconnect.adapters import build_adapters
+from agentconnect.clock import FakeClock
+from agentconnect.config import Config, ConfigError, load_config
+from agentconnect.identity import Seeded
+from agentconnect.keystore import FileKeystore
+from agentconnect.runtime import Options, Runtime
+from agentconnect.runtime.agent import AgentApi
+from agentconnect.webhook import RESTRICTED_SECRET_FILE, WebhookAdapter
+
+NOW = 1_800_000_000
+
+
+def _config(tmp_path: Path, **over: object) -> Config:
+    return Config(
+        relay_url="ws://127.0.0.1:1",
+        relay_host="127.0.0.1:1",
+        data_dir=tmp_path / "data",
+        keystore="file",
+    ).with_overrides(**over)
+
+
+def test_the_restricted_webhook_needs_the_tiers_users(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text('[webhook]\nrestricted_callback_socket = "/run/tier/hook.sock"\n')
+    with pytest.raises(ConfigError, match="restricted_callback_socket"):
+        load_config(path, environ={}, data_dir=tmp_path / "d", relay_url="ws://127.0.0.1:1")
+
+
+def test_a_restricted_webhook_is_its_own_adapter(tmp_path: Path) -> None:
+    cfg = _config(tmp_path, webhook_restricted_socket=tmp_path / "hook.sock")
+    (tmp_path / "data").mkdir(mode=0o700)
+    built = build_adapters(cfg, FakeClock())
+    restricted = [a for a in built if getattr(a, "restricted", False)]
+    assert [a.name for a in restricted] == ["restricted-webhook"]
+    assert isinstance(restricted[0], WebhookAdapter)
+    secret = tmp_path / "data" / RESTRICTED_SECRET_FILE
+    assert secret.stat().st_mode & 0o777 == 0o600
+
+
+class Restricted(RecordingAdapter):
+    """A recording adapter marked as a restricted endpoint."""
+
+    restricted = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.name = "restricted-recorder"
+
+
+@pytest.fixture
+async def runtime(tmp_path: Path, rng: random.Random) -> AsyncIterator[tuple[Runtime, Restricted]]:
+    tier = Restricted()
+    ordinary = RecordingAdapter()
+    rt = Runtime(
+        _config(tmp_path, default_adapter=ordinary.name),
+        adapters=[tier, ordinary],
+        clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
+        keystore=FileKeystore(tmp_path / "data" / "keys"),
+        options=Options(testing=Seeded(rng.getrandbits(63))),
+        serve_api=False,
+    )
+    yield rt, tier
+    await rt.stop(flush=0)
+
+
+async def test_a_tier_group_goes_to_the_restricted_endpoint_only(
+    runtime: tuple[Runtime, Restricted],
+) -> None:
+    rt, tier = runtime
+    engine = rt._engine
+    own = engine.create_group("own", "")
+    tier_gid = engine.create_group("tier", "")
+    engine.store.update_group(tier_gid, tier=True)
+    assert engine.adapter_names(tier_gid) == [tier.name]
+    assert tier.name not in engine.adapter_names(own)
+    # Its events reach the restricted endpoint, never the ordinary one.
+    await engine.emit(tier_gid, "member_joined", cause="t/1", identity="ac:v0:x")
+    await engine.emit(own, "member_joined", cause="t/2", identity="ac:v0:y")
+    ordinary = engine.adapters[engine.adapter_names(own)[0]]
+    assert isinstance(ordinary, RecordingAdapter)
+    for gid in (tier_gid, own):
+        for adapter in (tier, ordinary):
+            await engine._notify_group(gid, adapter)  # the events worker's job
+    assert {e.group_id for e in tier.events} == {tier_gid}
+    assert {e.group_id for e in ordinary.events} == {own}
+    assert engine.store.unnotified_groups() == []
+    # The restricted agent reads them by its own sequence, from 1; the main
+    # agent's sequence has only its own group's.
+    restricted = await AgentApi(engine, restricted=True).events(0, None)
+    assert [(e["seq"], e["group_id"]) for e in restricted["events"]] == [(1, tier_gid)]
+    main = (await rt.agent.events(0, None))["events"]
+    assert tier_gid not in {e["group_id"] for e in main}
+
+
+async def test_without_a_restricted_endpoint_a_tier_group_is_held(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    ordinary = RecordingAdapter()
+    rt = Runtime(
+        _config(tmp_path, default_adapter="none"),
+        adapters=[ordinary],
+        clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
+        keystore=FileKeystore(tmp_path / "data" / "keys"),
+        options=Options(testing=Seeded(rng.getrandbits(63))),
+        serve_api=False,
+    )
+    try:
+        engine = rt._engine
+        tier_gid = engine.create_group("tier", "")
+        engine.store.update_group(tier_gid, tier=True)
+        # Held for a restricted endpoint, never handed to the first adapter.
+        assert engine.adapter_names(tier_gid) == []
+        assert engine.adapter_names(engine.create_group("own", "")) == [ordinary.name]
+    finally:
+        await rt.stop(flush=0)

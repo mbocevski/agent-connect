@@ -30,7 +30,14 @@ from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.agent import AgentApi
 from agentconnect.runtime.api import RESTRICTED_SOCKET, ROUTE_SPECS, ApiServer, Connection
 from agentconnect.runtime.engine import DaemonError
-from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE
+from agentconnect.tokens import (
+    API_TOKEN_FILE,
+    HUMAN_TOKEN_FILE,
+    RESTRICTED_TOKEN_FILE,
+    load_token,
+)
+from agentconnect.webhook import RESTRICTED_SECRET_FILE
+from agentconnect.webhook import SECRET_FILE as WEBHOOK_SECRET_FILE
 
 NOW = 1_800_000_000
 EUID = os.geteuid()
@@ -81,8 +88,15 @@ class Tier:
             )
         }
 
-    async def call(
-        self, scope: str, method: str, path: str, body: bytes = b"", *, restricted: bool = False
+    async def call(  # noqa: PLR0913
+        self,
+        scope: str,
+        method: str,
+        path: str,
+        body: bytes = b"",
+        *,
+        restricted: bool = False,
+        extra: dict[str, str] | None = None,
     ) -> Any:
         """A request with the token of ``scope``, from that scope's user, on
         the restricted socket or the main one; the gate admits it first."""
@@ -90,7 +104,7 @@ class Tier:
         self.peer["uid"] = uid
         if not self.gate.admit(FakeTransport(), restricted=restricted):
             raise ApiError(403, "peer_refused", "user refused")
-        headers = {"authorization": f"Bearer {self.tokens[scope]}"}
+        headers = {"authorization": f"Bearer {self.tokens[scope]}", **(extra or {})}
         _status, out = await self.server.handle(
             method, path, headers, body, Connection(restricted=restricted)
         )
@@ -141,6 +155,7 @@ async def test_the_restricted_token_reaches_only_its_allowlist(tier: Tier) -> No
         "GET /v0/groups/{gid}",
         "POST /v0/groups/{gid}/messages",
         "POST /v0/groups/{gid}/leave",
+        "GET /v0/events",
     }
     gid = tier.tier_group()
     for spec in ROUTE_SPECS:
@@ -222,6 +237,8 @@ async def test_the_restricted_socket_is_served_and_published(
         t.rt._engine.config = t.rt._engine.config.with_overrides(
             api_socket=Path(tempfile.mkdtemp(prefix="ac-m-")) / "s.sock"
         )
+        data = t.rt._engine.config.data_dir
+        load_token(data / RESTRICTED_SECRET_FILE)  # the restricted webhook's, if set
         # A socket left by an earlier run is replaced.
         stale = socket.socket(socket.AF_UNIX)
         stale.bind(str(tier_dir / RESTRICTED_SOCKET))
@@ -232,7 +249,10 @@ async def test_the_restricted_socket_is_served_and_published(
         copied = tier_dir / RESTRICTED_TOKEN_FILE
         assert copied.read_text(encoding="ascii").strip() == t.tokens["restricted"]
         assert stat.S_IMODE(copied.stat().st_mode) == 0o640
+        secret = tier_dir / RESTRICTED_SECRET_FILE
+        assert secret.read_bytes() == (data / RESTRICTED_SECRET_FILE).read_bytes()
         assert not (tier_dir / API_TOKEN_FILE).exists()
+        assert not (tier_dir / WEBHOOK_SECRET_FILE).exists()
         t.peer["uid"] = t.tier_uid
         assert await _get(sock, t.tokens["restricted"], "/v0/groups") == (200, {"groups": []})
         status, _ = await _get(sock, t.tokens["agent"], "/v0/groups")
@@ -326,3 +346,24 @@ async def test_the_main_agents_status_counts_no_held_send_of_a_tier_group(tier: 
         )
     assert (await tier.rt.agent.status())["held_messages"] == 1
     assert (await AgentApi(engine, restricted=True).status())["held_messages"] == 2
+
+
+async def test_the_restricted_token_reads_the_tiers_events_by_its_own_sequence(
+    tier: Tier,
+) -> None:
+    engine = tier.rt._engine
+    own = engine.create_group("own", "")
+    gid = tier.tier_group()
+    for i in range(4):
+        await engine.emit(gid if i % 2 else own, "member_joined", cause=f"t/{i}", identity="x")
+    got = await tier.call("restricted", "GET", "/v0/events", restricted=True)
+    assert [(e["seq"], e["group_id"]) for e in got["events"]] == [(1, gid), (2, gid)]
+    assert got["gap"] is False
+    mine = await tier.call("agent", "GET", "/v0/events")
+    assert gid not in {e["group_id"] for e in mine["events"]}
+    # The SSE feed holds the main agent's content: never the tier's to read.
+    stream = {"accept": "text/event-stream"}
+    assert await tier.refused("restricted", "GET", "/v0/events", restricted=True, extra=stream) == (
+        409,
+        "no_sse_adapter",
+    )

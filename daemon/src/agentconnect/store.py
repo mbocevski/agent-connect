@@ -942,6 +942,7 @@ class Store:
             ("event_id", "TEXT"),
             ("notified", "INTEGER NOT NULL DEFAULT 0"),
             ("agent_seq", "INTEGER"),
+            ("restricted_seq", "INTEGER"),
         ):
             if column not in columns:
                 self._db.execute(f"ALTER TABLE events ADD COLUMN {column} {decl}")
@@ -1000,6 +1001,7 @@ class Store:
         self._db.executescript(
             "CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events (event_id);"
             "CREATE UNIQUE INDEX IF NOT EXISTS events_agent_seq ON events (agent_seq);"
+            "CREATE UNIQUE INDEX IF NOT EXISTS events_restricted_seq ON events (restricted_seq);"
             "CREATE INDEX IF NOT EXISTS events_unnotified ON events (notified, group_id, seq);"
             "CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (state, group_id, seq);"
             "CREATE INDEX IF NOT EXISTS inbox_unacked ON inbox (unacked, group_id);"
@@ -3677,19 +3679,31 @@ class Store:
         event_id: str,
         *,
         agent: bool = True,
+        restricted: bool = False,
     ) -> bool:
         """Record an event, not yet notified. ``False`` if an event with this
         id is already recorded (the same cause, regenerated after a crash).
         An event the agent may see (``agent``) also gets the next number of
         the agent's own sequence, so the events it may not see leave no gap
-        in what it reads."""
+        in what it reads; one the restricted tier's agent may see
+        (``restricted``), the next of that agent's own."""
         cur = self._db.execute(
             "INSERT OR IGNORE INTO events (group_id, type, data, at, event_id, agent_seq, "
-            "notified) VALUES (?, ?, ?, ?, ?, CASE WHEN ? THEN "
-            "(SELECT COALESCE(MAX(agent_seq), 0) + 1 FROM events) END, ?)",
-            # An event the agent may not see is never for an adapter: it is
+            "restricted_seq, notified) VALUES (?, ?, ?, ?, ?, CASE WHEN ? THEN "
+            "(SELECT COALESCE(MAX(agent_seq), 0) + 1 FROM events) END, CASE WHEN ? THEN "
+            "(SELECT COALESCE(MAX(restricted_seq), 0) + 1 FROM events) END, ?)",
+            # An event no agent may see is never for an adapter: it is
             # notified as it is recorded (SPEC 10.2), whatever crashes next.
-            (group_id, kind, json.dumps(data), now, event_id, int(agent), int(not agent)),
+            (
+                group_id,
+                kind,
+                json.dumps(data),
+                now,
+                event_id,
+                int(agent),
+                int(restricted),
+                int(not (agent or restricted)),
+            ),
         )
         return cur.rowcount == 1
 
@@ -3741,9 +3755,14 @@ class Store:
         return [self._event(r) for r in out]
 
     def agent_visible(self, event_id: str) -> bool:
-        """Whether the agent may see this event (it has an agent sequence number)."""
-        row = self._one("SELECT agent_seq FROM events WHERE event_id = ?", event_id)
-        return row is not None and row[0] is not None
+        """Whether an agent, the main one or the restricted tier's, may see
+        this event (it has a number in that agent's sequence)."""
+        row = self._one(
+            "SELECT agent_seq IS NOT NULL OR restricted_seq IS NOT NULL FROM events "
+            "WHERE event_id = ?",
+            event_id,
+        )
+        return row is not None and bool(row[0])
 
     # -- SSE feed -----------------------------------------------------------
 
@@ -3984,23 +4003,32 @@ class Store:
         """Retention: events stamped before ``before`` that every adapter
         has, human-only ones (no agent number) only once the human read them
         (:meth:`events_read`), and any beyond the newest ``keep``, read or
-        not. The event holding the agent's highest number stays, so the
-        agent's sequence never runs backwards. The highest number gone, in
-        each sequence, is kept (:meth:`events_purged`)."""
+        not. The event holding each agent's highest number stays, so neither
+        agent's sequence runs backwards. The highest number gone, in each
+        sequence, is kept (:meth:`events_purged`, :meth:`restricted_purged`)."""
         gone = (
-            "((at < ? AND notified = 1 AND (agent_seq IS NOT NULL OR seq <= ?)) OR seq <= "
+            "((at < ? AND notified = 1 AND (agent_seq IS NOT NULL "
+            "OR restricted_seq IS NOT NULL OR seq <= ?)) OR seq <= "
             "(SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?)) "
-            "AND (agent_seq IS NULL OR agent_seq < (SELECT MAX(agent_seq) FROM events))"
+            "AND (agent_seq IS NULL OR agent_seq < (SELECT MAX(agent_seq) FROM events)) "
+            "AND (restricted_seq IS NULL OR restricted_seq < "
+            "(SELECT MAX(restricted_seq) FROM events))"
         )
         args = (before, self._human_read(), keep)
         with self.tx():
-            row = self._one(f"SELECT MAX(seq), MAX(agent_seq) FROM events WHERE {gone}", *args)  # noqa: S608 - constant
+            row = self._one(
+                f"SELECT MAX(seq), MAX(agent_seq), MAX(restricted_seq) FROM events WHERE {gone}",  # noqa: S608 - constant
+                *args,
+            )
             if row is None or row[0] is None:
                 return
             seq, agent_seq = self.events_purged()
             self.kv_set("events/purged", str(max(seq, int(row[0]))))
             if row[1] is not None:
                 self.kv_set("events/purged_agent", str(max(agent_seq, int(row[1]))))
+            if row[2] is not None:
+                restricted = self.restricted_purged()
+                self.kv_set("events/purged_restricted", str(max(restricted, int(row[2]))))
             self._db.execute(f"DELETE FROM events WHERE {gone}", args)  # noqa: S608 - constant
             self._db.execute(
                 "DELETE FROM event_acks WHERE event_id NOT IN "
@@ -4015,6 +4043,11 @@ class Store:
             int(self.kv_get("events/purged") or "0"),
             int(self.kv_get("events/purged_agent") or "0"),
         )
+
+    def restricted_purged(self) -> int:
+        """The highest number of the restricted tier's sequence retention
+        removed (0: none)."""
+        return int(self.kv_get("events/purged_restricted") or "0")
 
     def events_read(self, seq: int) -> None:
         """The human has read every event up to ``seq`` (it never moves back)."""
@@ -4059,15 +4092,17 @@ class Store:
         return [
             r[0]
             for r in self._all(
-                "SELECT DISTINCT group_id FROM events WHERE notified = 0 AND agent_seq IS NOT NULL"
+                "SELECT DISTINCT group_id FROM events WHERE notified = 0 AND "
+                "(agent_seq IS NOT NULL OR restricted_seq IS NOT NULL)"
             )
         ]
 
     def settle_unseen_events(self) -> int:
-        """Mark notified the events the agent may not see that an older
-        database left unnotified: no adapter is ever told of them."""
+        """Mark notified the events no agent may see that an older database
+        left unnotified: no adapter is ever told of them."""
         cur = self._db.execute(
-            "UPDATE events SET notified = 1 WHERE notified = 0 AND agent_seq IS NULL"
+            "UPDATE events SET notified = 1 WHERE notified = 0 AND agent_seq IS NULL "
+            "AND restricted_seq IS NULL"
         )
         return int(cur.rowcount)
 
@@ -4077,7 +4112,7 @@ class Store:
         """The group's events ``adapter`` hasn't accepted yet, oldest first."""
         rows = self._all(
             "SELECT seq, group_id, type, data, at, event_id FROM events e WHERE notified = 0 "
-            "AND agent_seq IS NOT NULL AND group_id IS ? "
+            "AND (agent_seq IS NOT NULL OR restricted_seq IS NOT NULL) AND group_id IS ? "
             "AND NOT EXISTS (SELECT 1 FROM event_acks a "
             "WHERE a.event_id = e.event_id AND a.adapter = ?) ORDER BY seq LIMIT ?",
             group_id,
@@ -4134,6 +4169,22 @@ class Store:
         rows = self._all(
             "SELECT seq, group_id, type, data, at, event_id FROM events WHERE seq > ? "
             "AND (? IS NULL OR group_id = ?) ORDER BY seq LIMIT ?",
+            after,
+            group_id,
+            group_id,
+            limit,
+        )
+        return [self._event(r) for r in rows]
+
+    def restricted_events(
+        self, after: int = 0, limit: int = 200, group_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """The events the restricted tier's agent may see, by that agent's
+        own sequence, gap-free like :meth:`agent_events`."""
+        rows = self._all(
+            "SELECT restricted_seq, group_id, type, data, at, event_id FROM events "
+            "WHERE restricted_seq > ? AND (? IS NULL OR group_id = ?) "
+            "ORDER BY restricted_seq LIMIT ?",
             after,
             group_id,
             group_id,
