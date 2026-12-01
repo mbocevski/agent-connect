@@ -711,6 +711,7 @@ fn member<'py>(py: Python<'py>, m: &MemberInfo) -> PyResult<Bound<'py, PyDict>> 
     d.set_item("instance_id", m.instance_id)?;
     d.set_item("instance_id_hex", m.instance_id_hex())?;
     d.set_item("mailbox_id", &m.mailbox_id)?;
+    d.set_item("signature_key", PyBytes::new(py, &m.signature_key))?;
     Ok(d)
 }
 

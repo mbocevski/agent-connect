@@ -75,6 +75,11 @@ pub struct MemberInfo {
     pub instance_id: u64,
     /// Relay mailbox id derived from the leaf signature key.
     pub mailbox_id: String,
+    /// The leaf's Ed25519 signature key (`SK`'s public half): what an
+    /// introduction this instance sent is checked against (ADR-007
+    /// Decision 5). Empty in a record written before it was kept.
+    #[serde(default, with = "crate::encoding::b64_serde")]
+    pub signature_key: Vec<u8>,
 }
 
 impl MemberInfo {
@@ -84,6 +89,7 @@ impl MemberInfo {
             identity: info.identity.clone(),
             instance_id: info.instance_id,
             mailbox_id: leaf_mailbox(info),
+            signature_key: info.sig_key.clone(),
         }
     }
 
