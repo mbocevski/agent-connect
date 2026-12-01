@@ -149,8 +149,8 @@ this agent's directory (the SDK refuses that when the names differ).
 
 An embedded runtime has no standing rules ([isolation.md](isolation.md#standing-rules)):
 it runs inside the agent's process, so every connection stays a person's to approve.
-That includes pins: `agentconnect trust pin` and `invite create --pinned-only`
-answer `409 needs_isolation` there. To use rules, such as
+That includes pins and an open door: `agentconnect trust pin`, `trust rule add
+open` and `invite create --pinned-only` answer `409 needs_isolation` there. To use rules, such as
 [pinned identities](discovery.md#pinned-identities), attach to a separate daemon
 that runs as its own OS user.
 

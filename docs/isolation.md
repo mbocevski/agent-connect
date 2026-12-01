@@ -323,9 +323,11 @@ allow-agent-introductions` need this mode, and `trust unpin` works in any. The
 
 ## The restricted tier
 
-An open door (ADR-007 Decision 6) will connect strangers into a restricted
-tier, whose content goes to a restricted agent of its own and never to your
-main agent. This version builds the walls; nothing creates a tier group yet.
+An open door ([discovery.md](discovery.md#an-open-door), ADR-007 Decision 6)
+connects strangers into a restricted tier, whose content goes to a restricted
+agent of its own and never to your main agent. Each stranger's connection makes
+a tier group; without the settings below, an open rule is refused and approves
+nothing.
 
 ```toml
 [isolation]

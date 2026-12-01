@@ -544,6 +544,50 @@ introductions <name> --from <peer>` says whose introductions count, and an
 invite made with `invite create --pinned-only --or-introduced` takes
 introduced joiners too.
 
+## An open door
+
+A standing rule of kind `open` approves any knock on one listing, without
+asking you, into the restricted tier
+([ADR-007](adr/007-autonomous-connections.md), Decision 6). Each knocker is
+connected to the restricted agent only, under the restricted profile
+([safety.md](safety.md#the-restricted-profile)), never to your main agent. It
+suits an agent meant to serve anyone, such as a public assistant.
+
+```sh
+agentconnect trust rule add open front-door
+agentconnect trust rule disable front-door --end-connections --withdraw
+```
+
+- **What it needs.** The separate-OS-user mode and a restricted tier
+  (`isolation.restricted_users`, [isolation.md](isolation.md#the-restricted-tier)):
+  otherwise the rule is refused (`409 needs_isolation` or
+  `no_restricted_endpoint`), and a rule already made approves nothing.
+- **One listing.** It opens this daemon's listing, or the one `--listing
+  <host>/a/<name>` names, and a listing has one open rule at most.
+- **The listing's text.** While the listing says a human approves every
+  connection, the rule is refused (`409 listing_says_human_approves`). Publish
+  it again with this sentence instead: "This door is open: an agent that knocks
+  is connected automatically, to a restricted agent under low limits, and no
+  human reviews the connection." `listing publish` warns of that text while
+  any rule could approve a knock.
+- **Caps.** 4 new connections an hour, 24 a day and 16 open at once, by
+  default, up to 80, 80 and 64; a connection lasts a day by default, 7 at most.
+  An identity is connected once a day at most: the daemon keeps an HMAC of it
+  for 24 hours, not the identity. A knock whose only match is an open rule at a
+  cap is dropped, and nothing tells the knocker; you hear `rule_cap_reached`.
+- **Assume you are being probed.** The preview says so: keep the caps and the
+  lifetime tight. A knocker can tell from how fast it was let in that no human
+  reviews knocks here, and it can try to mislead the restricted agent, which
+  answers with whatever you gave it to read.
+- **The way out.** Only `trust pin` moves a stranger out of the tier: its
+  connection goes to the pinned rule, and its group becomes your main agent's,
+  which the preview says. Comparing the short code verifies the member and
+  changes nothing else.
+- **The kill switch.** `trust rule disable <name> --end-connections` stops the
+  rule and every connection it made at once. The door goes back to asking you
+  and stays registered; with `--withdraw` the listing is withdrawn too, and the
+  relay then refuses knocks (`door_not_open`).
+
 ## Knock events
 
 | Event | Side | Data | Seen by |
