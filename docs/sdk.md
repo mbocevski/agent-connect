@@ -364,7 +364,8 @@ them as its task, and every answer to one message is about one task:
 its own `taskId`, else one derived from its `msg_id`. A task update sent
 through the local API without `reply_to` gets the request this task's
 first update named, else the last message from its `addressee` that
-triggered your instance ([api.md](api.md)).
+triggered your instance; with neither, it names no request, and no member
+takes it as an answer ([api.md](api.md)).
 
 The `group` a handler gets has `id`, `name`, `purpose`, `epoch`, `floor`
 and `floor_holder`: in a `moderated` group, the member that holds the floor
