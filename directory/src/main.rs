@@ -73,16 +73,19 @@ async fn serve<S: Store>(
     verifier: Arc<dyn Verifier>,
 ) -> std::io::Result<()> {
     let fetcher = Arc::new(HttpsFetcher::new()?);
-    let dir = Arc::new(Directory::new(
-        store,
-        verifier,
-        fetcher,
-        Arc::new(SystemClock),
-        Settings {
-            host: config.host.clone(),
-            relays: config.relays.clone(),
-        },
-    ));
+    let dir = Arc::new(
+        Directory::new(
+            store,
+            verifier,
+            fetcher,
+            Arc::new(SystemClock),
+            Settings {
+                host: config.host.clone(),
+                relays: config.relays.clone(),
+            },
+        )
+        .with_limits(config.rate_limits()),
+    );
 
     // Rate windows are swept on their own timer, so slow owner checks in
     // the maintenance pass can't hold them up.

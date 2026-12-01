@@ -7,6 +7,8 @@ use std::time::Duration;
 use agentconnect_core::identity::canonical_relay_host;
 use agentconnect_core::operator::{OperatorLinks, web_url};
 
+use crate::ratelimit::Limits as RateLimits;
+
 /// Default listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8090";
 /// `AC_DIRECTORY_DB` value for a throwaway in-memory store.
@@ -109,6 +111,9 @@ impl Cidr {
 
 /// Longest operator name or home link label, in characters.
 pub const MAX_SITE_TEXT: usize = 80;
+/// Most `AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR` accepts: the limiter
+/// keeps one timestamp per counted write.
+const MAX_WRITES_PER_HOUR: usize = 1_000_000;
 /// Longest operator notice (`AC_DIRECTORY_NOTICE`), in characters.
 pub const MAX_NOTICE: usize = 200;
 
@@ -195,6 +200,9 @@ pub struct Config {
     /// `AC_DIRECTORY_FONT_DIR`: a directory of font files served under
     /// `/static/fonts/`; it also adds `font-src 'self'` to the CSP.
     pub font_dir: Option<PathBuf>,
+    /// `AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR`: write requests per source
+    /// address per hour, 1 to 1000000.
+    pub writes_per_address: usize,
     /// `AC_DIRECTORY_METRICS_ADDR`: serve `/metrics` on this address only
     /// (for example a private interface) instead of the public listener.
     pub metrics_addr: Option<SocketAddr>,
@@ -318,6 +326,22 @@ fn hop_count(v: Option<String>) -> Result<usize, String> {
     }
 }
 
+/// `AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR`: a whole number, 1 to
+/// [`MAX_WRITES_PER_HOUR`].
+fn writes_per_hour(get: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
+    let Some(v) = get("AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR") else {
+        return Ok(RateLimits::default().write.max);
+    };
+    v.parse::<usize>()
+        .ok()
+        .filter(|n| (1..=MAX_WRITES_PER_HOUR).contains(n))
+        .ok_or_else(|| {
+            format!(
+                "AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR must be 1 to {MAX_WRITES_PER_HOUR}: {v}"
+            )
+        })
+}
+
 /// `AC_DIRECTORY_SHUTDOWN_GRACE_SECS`: whole seconds, 1 to
 /// [`MAX_SHUTDOWN_GRACE_SECS`].
 fn shutdown_grace(v: Option<String>) -> Result<Duration, String> {
@@ -427,7 +451,6 @@ impl Config {
             .map(|n| site_text("AC_DIRECTORY_NOTICE", "notice", &n, MAX_NOTICE))
             .transpose()?;
         let links = OperatorLinks::from_lookup("AC_DIRECTORY", &get)?;
-        let shutdown_grace = shutdown_grace(get("AC_DIRECTORY_SHUTDOWN_GRACE_SECS"))?;
         Ok(Self {
             addr,
             db,
@@ -444,14 +467,23 @@ impl Config {
             font_dir: get("AC_DIRECTORY_FONT_DIR")
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
+            writes_per_address: writes_per_hour(&get)?,
             metrics_addr,
             name,
             home,
             notice,
             links,
-            shutdown_grace,
+            shutdown_grace: shutdown_grace(get("AC_DIRECTORY_SHUTDOWN_GRACE_SECS"))?,
             connections: ConnectionConfig::from_lookup(&get)?,
         })
+    }
+
+    /// The rate limits: the defaults, with the configured write limit.
+    #[must_use]
+    pub fn rate_limits(&self) -> RateLimits {
+        let mut limits = RateLimits::default();
+        limits.write.max = self.writes_per_address;
+        limits
     }
 
     /// Read the configuration from the process environment.
@@ -478,6 +510,7 @@ mod tests {
     }
 
     const DB: (&str, &str) = ("AC_DIRECTORY_DB", "memory:");
+    const WRITES: &str = "AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR";
     const KEYS: (&str, &str) = ("AC_DIRECTORY_TOKEN_KEYS", "k");
     const HOST: (&str, &str) = ("AC_DIRECTORY_HOST", "directory.example.org");
     const RELAYS: (&str, &str) = ("AC_DIRECTORY_RELAYS", "relay.example.org");
@@ -496,6 +529,36 @@ mod tests {
         assert!(c.stylesheet.is_none());
         assert!(c.font_dir.is_none());
         assert!(c.metrics_addr.is_none());
+        assert_eq!(c.writes_per_address, 120);
+        assert_eq!(c.rate_limits(), RateLimits::default());
+    }
+
+    #[test]
+    fn the_write_limit_changes_only_the_per_address_writes() {
+        let c = Config::from_lookup(lookup(&[DB, KEYS, HOST, RELAYS, (WRITES, "100000")])).unwrap();
+        let (got, default) = (c.rate_limits(), RateLimits::default());
+        assert_eq!(got.write.max, 100_000);
+        assert_eq!(got.write.window_secs, 3600);
+        assert_eq!(
+            got,
+            RateLimits {
+                write: got.write,
+                ..default
+            }
+        );
+    }
+
+    #[test]
+    fn a_bad_write_limit_names_the_variable() {
+        for value in ["0", "-1", "", "1000001", "many"] {
+            let err = Config::from_lookup(lookup(&[DB, KEYS, HOST, RELAYS, (WRITES, value)]))
+                .unwrap_err();
+            assert_eq!(
+                err,
+                format!("{WRITES} must be 1 to 1000000: {value}"),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
