@@ -233,6 +233,26 @@ def test_an_action_after_commit_waits_for_the_outermost_commit(
     assert ran == ["now", "inner"]
 
 
+def test_an_action_after_commit_that_raises_stops_neither_the_others_nor_the_caller(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """The transaction committed: its exit doesn't raise, and the actions
+    after a failing one still run."""
+    s = opened(tmp_path / "d.sqlite3")
+    ran: list[str] = []
+
+    def fails() -> None:
+        raise RuntimeError
+
+    with s.tx():
+        s.kv_set("k", "v")
+        s.after_commit(lambda: ran.append("first"))
+        s.after_commit(fails)
+        s.after_commit(lambda: ran.append("last"))
+    assert ran == ["first", "last"]
+    assert s.kv_get("k") == "v"
+
+
 def test_transactions_nest_as_savepoints(tmp_path: Path, opened: Opener) -> None:
     s = opened(tmp_path / "d.sqlite3")
 

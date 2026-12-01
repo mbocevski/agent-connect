@@ -31,9 +31,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 import agentconnect_core as ac
+from agentconnect import log
 from agentconnect.keystore import private_file
 from agentconnect.limits import TASK_UPDATE_KINDS
 
+LOG = log.get("agentconnect.store")
 SqlParam = None | int | float | str | bytes
 HANDLED_KEEP = 50_000  # ids an in-process agent finished with (Runtime.handled, the MCP host)
 #: The owner's replay ledgers (SPEC 6.2 "Replays", 6.6.3 step 6): table and id column.
@@ -1182,7 +1184,12 @@ class Store:
         if depth == 0:
             actions, self._after_commit = self._after_commit, []
             for action in actions:
-                action()
+                # Committed already: one failing action mustn't stop the
+                # others, nor make the transaction look as if it failed.
+                try:
+                    action()
+                except Exception as e:
+                    LOG.warning("after_commit_failed", error=type(e).__name__)
 
     def _one(self, sql: str, *args: Any) -> tuple[Any, ...] | None:
         return self._db.execute(sql, args).fetchone()

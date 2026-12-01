@@ -757,6 +757,7 @@
 "test_store.py::test_a_tasks_requester_is_the_sender_of_the_request_it_answers" = "uses Store from agentconnect.store"
 "test_store.py::test_a_verification_from_before_its_epoch_was_recorded_reads_as_unknown" = "uses Store from agentconnect.store"
 "test_store.py::test_a_wake_costs_the_same_however_much_is_pending" = "uses Store from agentconnect.store"
+"test_store.py::test_an_action_after_commit_that_raises_stops_neither_the_others_nor_the_caller" = "uses Store from agentconnect.store"
 "test_store.py::test_an_action_after_commit_waits_for_the_outermost_commit" = "uses Store from agentconnect.store"
 "test_store.py::test_an_invite_from_before_replica_invites_is_a_plain_one" = "uses Store from agentconnect.store"
 "test_store.py::test_an_update_keeps_a_live_tasks_requester_past_the_hop_memory" = "uses Store from agentconnect.store"
