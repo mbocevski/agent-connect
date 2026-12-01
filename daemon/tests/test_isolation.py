@@ -698,3 +698,15 @@ def test_the_restricted_socket_admits_only_restricted_users(
     assert connect(agent, restricted=False) == (True, False, False)
     off = PeerGate.from_config(cfg.with_overrides(isolation=False))
     assert in_connection(off.restricted_allowed) is False
+
+
+@pytest.mark.parametrize("group", ['""', "true"])
+def test_a_bad_restricted_group_is_refused(short_dir: Path, group: str) -> None:
+    path = short_dir / "c.toml"
+    path.write_text(f"[isolation]\nrestricted_group = {group}\n")
+    with pytest.raises(ConfigError, match="restricted_group"):
+        load_config(path, environ={}, data_dir=short_dir / "d", relay_url="ws://127.0.0.1:1")
+
+
+def test_publishing_the_restricted_socket_needs_its_directory(short_dir: Path) -> None:
+    PeerGate(enabled=True).publish_restricted(short_dir / "nothing")  # nothing to do

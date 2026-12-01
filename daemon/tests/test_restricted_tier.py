@@ -10,6 +10,7 @@ import json
 import os
 import random
 import shutil
+import socket
 import stat
 import tempfile
 from collections.abc import AsyncIterator
@@ -219,6 +220,10 @@ async def test_the_restricted_socket_is_served_and_published(
         t.rt._engine.config = t.rt._engine.config.with_overrides(
             api_socket=Path(tempfile.mkdtemp(prefix="ac-m-")) / "s.sock"
         )
+        # A socket left by an earlier run is replaced.
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(tier_dir / RESTRICTED_SOCKET))
+        stale.close()
         await t.server.start()
         sock = tier_dir / RESTRICTED_SOCKET
         assert stat.S_IMODE(sock.stat().st_mode) == 0o660
@@ -230,6 +235,26 @@ async def test_the_restricted_socket_is_served_and_published(
         assert await _get(sock, t.tokens["restricted"], "/v0/groups") == (200, {"groups": []})
         status, _ = await _get(sock, t.tokens["agent"], "/v0/groups")
         assert status == 403
+    finally:
+        await t.server.stop()
+        await t.rt.stop(flush=0)
+        shutil.rmtree(tier_dir, ignore_errors=True)
+
+
+async def test_a_file_in_the_restricted_sockets_place_is_not_replaced(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    t = Tier(tmp_path, rng)
+    tier_dir = Path(tempfile.mkdtemp(prefix="ac-t-"))
+    try:
+        t.gate.restricted_dir, t.gate.restricted_gid = tier_dir, GID
+        t.gate.data_dir = t.rt._engine.config.data_dir
+        t.rt._engine.config = t.rt._engine.config.with_overrides(
+            api_socket=Path(tempfile.mkdtemp(prefix="ac-m-")) / "s.sock"
+        )
+        (tier_dir / RESTRICTED_SOCKET).write_text("not a socket")
+        with pytest.raises(FileExistsError, match="not a socket"):
+            await t.server.start()
     finally:
         await t.server.stop()
         await t.rt.stop(flush=0)
