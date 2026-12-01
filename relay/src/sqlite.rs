@@ -27,9 +27,9 @@ use sqlx::{Row, SqlitePool};
 use crate::proto::{Kind, ServerFrame};
 use crate::store::{
     CloseDoorOutcome, ConsumeOutcome, CreateDoorOutcome, CreateGroupOutcome, CreateInviteOutcome,
-    DirectOutcome, DoorRecord, GroupOutcome, GroupSend, GroupState, IdleGroup, InviteRecord,
-    Limits, LiveCounts, NewMessage, PurgeStats, RevokeOutcome, Store, StoreError, StoreResult,
-    StoredMessage,
+    DeleteWhen, DirectOutcome, DoorRecord, GroupOutcome, GroupSend, GroupState, IdleGroup,
+    InviteRecord, Limits, LiveCounts, NewMessage, PurgeStats, RevokeOutcome, Store, StoreError,
+    StoreResult, StoredMessage,
 };
 
 /// How stale a group's `active_at` may get before a send rewrites it: the
@@ -1537,16 +1537,33 @@ impl Store for SqliteStore {
         Ok(out)
     }
 
-    async fn delete_idle_group(&self, group_id: &str, cutoff_ms: u64) -> StoreResult<bool> {
-        // Memberships go with the group (ON DELETE CASCADE).
-        let res = sqlx::query(
-            "DELETE FROM groups WHERE group_id = ? AND active_at <= ? AND created_at <= ?",
-        )
-        .bind(group_id)
-        .bind(i64_of(cutoff_ms))
-        .bind(i64_of(cutoff_ms))
-        .execute(&self.pool)
-        .await?;
+    async fn delete_group(&self, group_id: &str, when: DeleteWhen<'_>) -> StoreResult<bool> {
+        // Memberships and due Welcomes go with the group (ON DELETE
+        // CASCADE); the condition is checked in the same statement.
+        let res =
+            match when {
+                DeleteWhen::IdleSince(cutoff_ms) => sqlx::query(
+                    "DELETE FROM groups WHERE group_id = ? AND active_at <= ? AND created_at <= ?",
+                )
+                .bind(group_id)
+                .bind(i64_of(cutoff_ms))
+                .bind(i64_of(cutoff_ms))
+                .execute(&self.pool)
+                .await?,
+                DeleteWhen::SoleMember(mailbox) => {
+                    sqlx::query(
+                        "DELETE FROM groups WHERE group_id = ? \
+                     AND EXISTS (SELECT 1 FROM group_members WHERE group_id = ? AND mailbox = ?) \
+                     AND (SELECT COUNT(*) FROM group_members WHERE group_id = ?) = 1",
+                    )
+                    .bind(group_id)
+                    .bind(group_id)
+                    .bind(mailbox)
+                    .bind(group_id)
+                    .execute(&self.pool)
+                    .await?
+                }
+            };
         Ok(res.rows_affected() == 1)
     }
 }

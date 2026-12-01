@@ -349,6 +349,15 @@ pub enum ClientFrame {
         #[serde(default)]
         msg_id: Option<String>,
     },
+    /// Release a group its sender is the sole member of (SPEC §8.3).
+    #[serde(rename = "group.delete")]
+    GroupDelete {
+        /// The group.
+        group_id: String,
+        /// Optional correlation id echoed in the reply.
+        #[serde(default)]
+        msg_id: Option<String>,
+    },
     /// Consume one use of an invite.
     #[serde(rename = "invite.consume")]
     InviteConsume {
@@ -378,8 +387,9 @@ pub enum ClientFrame {
 
 impl ClientFrame {
     /// The `msg_id` the reply to this frame carries (SPEC §8.2): the
-    /// envelope's, or for `group.create` and `invite.consume` the optional
-    /// `msg_id` and else the group or invite id. `None` for `auth` and
+    /// envelope's, or for `group.create`, `group.delete` and
+    /// `invite.consume` the optional `msg_id` and else the group or invite
+    /// id. `None` for `auth` and
     /// `ack`, which get no reply.
     #[must_use]
     pub fn correlation(&self) -> Option<String> {
@@ -390,7 +400,10 @@ impl ClientFrame {
             | ClientFrame::Knock { env, .. } => Some(env.msg_id.clone()),
             ClientFrame::GroupCreate {
                 group_id, msg_id, ..
-            } => Some(msg_id.clone().unwrap_or_else(|| group_id.clone())),
+            }
+            | ClientFrame::GroupDelete { group_id, msg_id } => {
+                Some(msg_id.clone().unwrap_or_else(|| group_id.clone()))
+            }
             ClientFrame::InviteConsume { invite_id, msg_id } => {
                 Some(msg_id.clone().unwrap_or_else(|| invite_id.clone()))
             }
@@ -535,6 +548,9 @@ pub fn parse_client_frame(text: &str, max_len: usize) -> Result<ClientFrame, (Er
             return Err((ErrorCode::BadRequest, "malformed msg_id".into()));
         }
         ClientFrame::GroupCreate {
+            msg_id: Some(m), ..
+        }
+        | ClientFrame::GroupDelete {
             msg_id: Some(m), ..
         }
         | ClientFrame::InviteConsume {

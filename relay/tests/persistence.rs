@@ -3,8 +3,8 @@
 use agentconnect_relay::SqliteStore;
 use agentconnect_relay::proto::Kind;
 use agentconnect_relay::store::{
-    CreateGroupOutcome, CreateInviteOutcome, DirectOutcome, GroupOutcome, GroupSend, InviteRecord,
-    Limits, NewMessage, RevokeOutcome, Store,
+    CreateGroupOutcome, CreateInviteOutcome, DeleteWhen, DirectOutcome, GroupOutcome, GroupSend,
+    InviteRecord, Limits, NewMessage, RevokeOutcome, Store,
 };
 
 const NOW: u64 = 1_735_689_600_000;
@@ -362,16 +362,30 @@ async fn idle_groups_are_listed_by_last_use_and_deleted_only_while_idle() {
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].group_id, gid(1));
 
-    assert!(!s.delete_idle_group(&gid(2), cutoff).await.unwrap());
+    assert!(
+        !s.delete_group(&gid(2), DeleteWhen::IdleSince(cutoff))
+            .await
+            .unwrap()
+    );
     used(&s, &gid(3), "a3", NOW + 6 * DAY).await;
     assert!(
-        !s.delete_idle_group(&gid(3), cutoff).await.unwrap(),
+        !s.delete_group(&gid(3), DeleteWhen::IdleSince(cutoff))
+            .await
+            .unwrap(),
         "used since"
     );
 
-    assert!(s.delete_idle_group(&gid(1), cutoff).await.unwrap());
+    assert!(
+        s.delete_group(&gid(1), DeleteWhen::IdleSince(cutoff))
+            .await
+            .unwrap()
+    );
     assert!(s.get_group(&gid(1)).await.unwrap().is_none());
-    assert!(!s.delete_idle_group(&gid(1), cutoff).await.unwrap());
+    assert!(
+        !s.delete_group(&gid(1), DeleteWhen::IdleSince(cutoff))
+            .await
+            .unwrap()
+    );
     // Its memberships went with it, so the id starts afresh.
     assert_eq!(
         s.create_group(&gid(1), B, cutoff).await.unwrap(),
@@ -390,7 +404,11 @@ async fn idle_groups_are_listed_by_last_use_and_deleted_only_while_idle() {
         msg: &app,
         ct_bytes: 0,
     };
-    assert!(s.delete_idle_group(&gid(0), cutoff).await.unwrap());
+    assert!(
+        s.delete_group(&gid(0), DeleteWhen::IdleSince(cutoff))
+            .await
+            .unwrap()
+    );
     assert_eq!(
         s.deliver_group(&send, &limits, cutoff).await.unwrap(),
         GroupOutcome::UnknownGroup
@@ -400,7 +418,7 @@ async fn idle_groups_are_listed_by_last_use_and_deleted_only_while_idle() {
     // time is that coarse, which the relay's sweep allows for.
     used(&s, &gid(2), "a4", NOW + 10 * DAY + 1000).await;
     assert!(
-        s.delete_idle_group(&gid(2), NOW + 10 * DAY + 500)
+        s.delete_group(&gid(2), DeleteWhen::IdleSince(NOW + 10 * DAY + 500))
             .await
             .unwrap()
     );
@@ -436,7 +454,11 @@ async fn a_send_between_the_sweeps_listing_and_its_delete_keeps_the_group() {
     let cutoff = NOW + 1;
     assert_eq!(s.idle_groups(cutoff, "", 10).await.unwrap().len(), 1);
     used(&s, GID, "late", cutoff + 10).await;
-    assert!(!s.delete_idle_group(GID, cutoff).await.unwrap());
+    assert!(
+        !s.delete_group(GID, DeleteWhen::IdleSince(cutoff))
+            .await
+            .unwrap()
+    );
     assert!(s.get_group(GID).await.unwrap().is_some());
 }
 
@@ -478,7 +500,11 @@ async fn the_upgrade_counts_every_existing_group_as_used_now() {
     // used when the migration ran.
     let at_upgrade = before - 1000;
     assert!(s.idle_groups(at_upgrade, "", 10).await.unwrap().is_empty());
-    assert!(!s.delete_idle_group(GID, at_upgrade).await.unwrap());
+    assert!(
+        !s.delete_group(GID, DeleteWhen::IdleSince(at_upgrade))
+            .await
+            .unwrap()
+    );
     assert_eq!(s.get_group(GID).await.unwrap().unwrap().current_epoch, 3);
     // A group from before the creator was recorded has none.
     assert_eq!(s.group_creator(GID).await.unwrap(), None);

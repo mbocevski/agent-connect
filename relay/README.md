@@ -323,6 +323,7 @@ counted as frames.
 | `accepted_total`, `duplicates_total`, `deliveries_total`, `queue_overflows_total`, `commits_total`, `joins_forwarded_total`, `invites_created_total`, `invites_consumed_total`, `doors_registered_total`, `doors_closed_total`, `knocks_accepted_total` | counter | Delivery Service events. Forwarded and dropped knocks are one number. |
 | `errors_total{code}` | counter | Errors returned, by SPEC 8.4 code. |
 | `idle_groups_deleted_total` | counter | Idle groups deleted (SPEC 8.3, "Idle groups"). |
+| `groups_released_total` | counter | Groups their sole member released with `group.delete` (SPEC 8.3). |
 | `invites`, `invites_max`, `groups`, `groups_max` | gauge | Invite rows and groups held, and their caps. |
 | `ws_connections_open` | gauge | WebSocket connections open now, authenticated or not. |
 | `ws_connections_unauthenticated` | gauge | WebSocket connections open now that haven't authenticated. |
@@ -418,6 +419,13 @@ nothing else: no door key, no listing, no card text.
   sync (reason `unknown_group`) and tells its human, without rejoining or
   re-creating it. A database from before this version counts every group
   as used at the upgrade.
+- `group.delete` releases a group at once when its sender's mailbox is
+  the group's only member, a member added but not confirmed included
+  (SPEC 8.3). The group goes as the idle sweep deletes it, in one
+  statement that checks the membership; messages already queued stay
+  until delivered or expired. Otherwise: `not_member`, `unknown_group`
+  (a repeat, too), or `bad_request` while other members remain. Creation
+  limits aren't given back.
 - Commits fan out to the members from before the commit (including the sender
   and any member the commit removes); members added by the commit receive a
   Welcome instead. After the commit, removed mailboxes receive nothing new.
@@ -491,7 +499,7 @@ nothing else: no door key, no listing, no card text.
   reserve, the WAL and a migration fit the free space.
 - `msg_id` idempotency is scoped to the sender and lasts as long as the
   message TTL (7 days). A rejected send does not consume its `msg_id`.
-- `group.create` and `invite.consume` echo an optional client-supplied
+- `group.create`, `group.delete` and `invite.consume` echo an optional client-supplied
   `msg_id` (up to 64 characters) in their `accepted` or `error` reply, and
   otherwise the group or invite id. `epoch_conflict` errors carry
   `current_epoch`.
