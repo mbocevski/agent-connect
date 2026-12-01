@@ -342,6 +342,53 @@ async def test_another_members_reply_to_a_member_request_is_context(
         await agent.stop()
 
 
+async def test_another_members_reply_in_a_free_group_triggers_the_local_agent(
+    tmp_path: Path,
+) -> None:
+    """SR-37 in a `free` group: every member is triggered (SPEC 9.3), so
+    another member's reply to a request on a member's path is addressed to
+    this instance. The facade still takes only the member's answer, and the
+    stray reply isn't lost: it triggers the local agent, as any message
+    addressed to it does."""
+    agent = AgentServer(HelloWorldExecutor(), "hello")
+    await agent.start()
+    adapter = A2AAdapter(A2AOptions(facade_port=0, data_dir=tmp_path, local_agent_url=agent.url))
+    group = Group()
+    await adapter.on_outbound(group)
+    assert adapter.facade is not None
+    card = AgentCard(name="x")
+    card.supported_interfaces.add(
+        url=adapter.facade.url(GID, PEER), protocol_binding="JSONRPC", protocol_version="1.0"
+    )
+    http = httpx.AsyncClient(headers={"Authorization": f"Bearer {adapter.facade_token}"})
+    member = ClientFactory(ClientConfig(httpx_client=http)).create(card)
+    running = asyncio.ensure_future(collect(member.send_message(user("just you"))))
+    try:
+        await group.wait_for(1)
+        body = convert.to_json(convert.agent_text("not you", GID))
+        stray = reply("sent-1", "a2a.message", body, "ac:v0:other")
+        assert stray.addressed_to_me
+        await answer(adapter, stray)
+        await group.wait_for(2)  # the local agent answered the stray reply
+        executor = agent.executor
+        assert isinstance(executor, HelloWorldExecutor)
+        (triggered,) = executor.received
+        assert triggered.message is not None
+        assert "not you" in convert.to_json(triggered.message)["parts"][-1]["text"]
+        body = convert.to_json(convert.agent_text("me", GID))
+        await answer(adapter, reply("sent-1", "a2a.message", body, n=1))
+        (event,) = await asyncio.wait_for(running, 5)
+        assert event.message.parts[0].text == "me"
+        assert event.message.metadata["sender"] == PEER
+    finally:
+        running.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await running
+        await http.aclose()
+        await adapter.aclose()
+        await agent.stop()
+
+
 async def test_a_task_is_bound_to_the_instance_that_answered(
     setup: Any, rng: random.Random
 ) -> None:

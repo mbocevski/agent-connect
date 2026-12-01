@@ -351,8 +351,10 @@ and rate limits apply to them.
   names one member (the member path, or one identity in `metadata.to`)
   takes that member's answers only, in every floor mode, and any other
   request those of the members it triggered. Every member reads the request; an
-  answer from anyone else is context and never stands in for the member
-  asked, nor binds the task.
+  answer from anyone else never stands in for the member asked, nor binds the
+  task. It reaches the local agent like any other message: as context, or as
+  a trigger when it is addressed to this instance, as every message is in a
+  `free` group.
 - A reply `Message` ends the request in message mode.
 - Status and artifact events from the first instance that answers make up
   the facade's task. Events from other members, and from the other
