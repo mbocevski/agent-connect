@@ -72,6 +72,7 @@ from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLockedError, KeystoreError
 from agentconnect.relay import unb64
+from agentconnect.store import SchemaTooNewError
 
 # Pretty tracebacks with locals would print envelopes, plaintext and secrets.
 app = typer.Typer(
@@ -239,7 +240,8 @@ def daemon_run(
     relay is connected; the rest stay in the encrypted outbox for the next
     start. It refuses to start, with one line on stderr and exit 2, when
     another runtime holds the data directory (stop it, or use another
-    directory) or the separate-OS-user mode's checks fail.
+    directory), a newer version has migrated its database (run that
+    version), or the separate-OS-user mode's checks fail.
     """
     with guard(False):
         cfg = load(config, need_relay=True)
@@ -254,6 +256,9 @@ def daemon_run(
         except DataDirLockedError as e:
             # Another runtime holds the data directory: a refusal, not a crash.
             raise CliError("data_dir_locked", f"refusing to start: {e}", EXIT_USAGE) from None
+        except SchemaTooNewError as e:
+            # A newer version migrated the data directory (a downgrade since).
+            raise CliError("schema_too_new", f"refusing to start: {e}", EXIT_USAGE) from None
 
 
 @app.command("mcp")

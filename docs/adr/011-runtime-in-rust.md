@@ -236,7 +236,10 @@ contract.
   opens `daemon.sqlite3` and the core's `SqliteStore` opens `mls.sqlite3`,
   under the keystore's `db_key`. The Python store records its schema
   version as `PRAGMA user_version` (`testdata/store-schema.json`), and the
-  runtime refuses a file at any other version rather than migrating it.
+  runtime refuses a file at any other version rather than migrating it. The
+  Python store refuses a file at a newer version than its own, before it
+  writes anything, so a downgraded daemon doesn't run on a schema it
+  doesn't know.
   `testdata/data-dir/` is a data directory the Python runtime made, which
   the Rust tests open.
 - **Phase 2: the engine, by path.** Receive and the processing journal;

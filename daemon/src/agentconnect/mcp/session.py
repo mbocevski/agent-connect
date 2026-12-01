@@ -46,6 +46,7 @@ from agentconnect.mcp.backend import (
     ToolError,
 )
 from agentconnect.runtime import Clock, Config, DataDirLockedError, Keystore, Options
+from agentconnect.store import SchemaTooNewError
 
 LOG = log.get("agentconnect.mcp")
 
@@ -135,6 +136,9 @@ class Session:
                 )
             except DataDirLockedError as e:
                 holder = e.holder  # another session won the lock meanwhile
+            except SchemaTooNewError as e:
+                # A newer version migrated the database (a downgrade since).
+                raise ToolError("schema_too_new", str(e), 409) from None
         return AttachBackend(self.config, holder, self._transport)
 
     def _connected(self) -> Backend | None:
