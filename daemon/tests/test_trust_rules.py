@@ -350,7 +350,7 @@ async def test_an_unregistered_kind_is_refused(tmp_path: Path, rng: random.Rando
     rt = _runtime(tmp_path, rng)
     daemon = _daemon(rt)
     daemon.isolated()
-    body = {"action": "create", "name": "r1", "kind": "owner_domain", "fields": {}}
+    body = {"action": "create", "name": "r1", "kind": "open", "fields": {}}
     assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (400, "unknown_kind")
     await rt.stop(flush=0)
 

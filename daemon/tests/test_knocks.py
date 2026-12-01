@@ -3622,3 +3622,15 @@ async def test_a_revocation_counts_after_the_knock_row_is_purged(world: World) -
     await owner.knocks.step()
     assert live(owner, gid, bob.identity)["ending"] == "owner_domain_revoked"
     assert len(owner.events("owner_domain_revoked")) == 1
+
+
+async def test_a_pinned_identity_is_approved_before_any_domain_fetch(world: World) -> None:
+    """`pinned` comes before `owner_domain` (KIND_ORDER): a pinned knocker
+    claiming an allowed domain is approved at once, and nothing is fetched."""
+    owner = domain_owner(world)
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity})
+    row = await rule_knock(world, owner, bob, owner_domain=DOMAIN)
+    assert (row["status"], row["rule"], row["anchor"]) == ("approving", "pinned", "pinned")
+    await owner.knocks.step()
+    assert owner.owners.asked == []
