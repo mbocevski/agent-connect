@@ -164,8 +164,8 @@ def make(out: Path) -> dict[str, Any]:
         db = ac.Database(str(daemon_db), fixture_db_key())
         db.execute_script("VACUUM;")
         db.close()
-        shutil.rmtree(out, ignore_errors=True)
-        out.mkdir(parents=True)
+        # The databases are replaced; anything else there (its README) stays.
+        out.mkdir(parents=True, exist_ok=True)
         for name in KEPT:
             shutil.copyfile(data / name, out / name)
     return expected | {
