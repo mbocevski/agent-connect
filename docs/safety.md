@@ -750,8 +750,9 @@ preview whose hash the commit must name, raises `rule_changed` for the human and
 writes an audit row (`kind` `trust_rule`, `decision` `rule_changed`, `reason` the
 action and the rule's hash before and after, `-` for none). Only the human's own
 rule changes trim these rows, not the knocks that share their audit group. Limits have ceilings no setting goes past, and rules together may approve
-at most 80 new connections a day, so the relay's group budget leaves room for the
-human's own approvals.
+at most 80 new connections in any 24 hours, whichever rules approved them, so the
+relay's group budget leaves room for the human's own approvals. Disabling,
+removing or making a rule again doesn't give back what the day already used.
 
 ### How a rule decides
 
@@ -795,7 +796,8 @@ human; a knock whose only match was an `open` rule at its cap is dropped, so a
 flood can't fill the human's queue. A rule passed over because it already has a
 live connection with that identity counts as a match too. The human hears
 `rule_cap_reached` once per rule and cap per window, with `rule`, `cap`
-(`new_per_hour`, `new_per_day`, `open_at_once` or `relay_quota`) and
+(`new_per_hour`, `new_per_day`, `open_at_once`, `daily_ceiling` for the 80
+a day across rules, or `relay_quota`) and
 `dropped`: the requests that met this cap since the last notice, whether they
 then waited for the human, were dropped, or were approved by a later rule. A relay that refuses a rule's group with
 `quota_exceeded` holds every rule at a cap (`relay_quota`) for an hour, so the

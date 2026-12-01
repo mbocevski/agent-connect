@@ -19,7 +19,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from agentconnect.runtime.trust import KIND_ORDER, KINDS, Anchor, Request, rule_hash
+from agentconnect.runtime.trust import (
+    DAILY_CONNECTIONS_CEILING,
+    KIND_ORDER,
+    KINDS,
+    Anchor,
+    Request,
+    rule_hash,
+)
 
 if TYPE_CHECKING:
     from agentconnect.store import Store
@@ -49,6 +56,7 @@ CAP_WINDOWS = {
     "new_per_day": DAY,
     "open_at_once": HOUR,
     "relay_quota": RELAY_QUOTA_SECS,
+    "daily_ceiling": DAY,
 }
 
 
@@ -80,6 +88,10 @@ def _cap_reached(store: Store, rule: dict[str, Any], now: int) -> str | None:
     held = store.kv_get(RELAY_QUOTA_KEY)
     if held is not None and now < int(held):
         return "relay_quota"
+    # Every rule's approvals in the day, removed rules' included: no rule
+    # disabled, removed or made anew gets the ceiling back (Decision 7).
+    if store.all_rule_uses_since(now - DAY) >= DAILY_CONNECTIONS_CEILING:
+        return "daily_ceiling"
     for cap in ("new_per_hour", "new_per_day"):
         if store.rule_uses_since(name, now - CAP_WINDOWS[cap]) >= int(caps[cap]):
             return cap

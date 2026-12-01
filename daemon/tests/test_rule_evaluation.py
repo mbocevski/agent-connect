@@ -28,6 +28,7 @@ from agentconnect.runtime.evaluation import (
     still_approves,
 )
 from agentconnect.runtime.trust import (
+    DAILY_CONNECTIONS_CEILING,
     KIND_ORDER,
     KINDS,
     Anchor,
@@ -519,3 +520,46 @@ def test_a_relay_quota_reached_caps_every_rule_for_a_while(store: Store) -> None
     got = decide(store, Request("knock", PEER), active=True, now=NOW)
     assert (got.approval, got.capped) == (None, [("a", "relay_quota")])
     assert decide(store, Request("knock", PEER), active=True, now=NOW + HOUR).approval is not None
+
+
+def _ceiling_uses(store: Store, rule: str) -> None:
+    """The ceiling's worth of approvals under ``rule``, spread over the day."""
+    for i in range(DAILY_CONNECTIONS_CEILING):
+        store.add_rule_use(rule, NOW - DAY + 10 + i)
+
+
+def test_the_daily_ceiling_counts_across_rules(store: Store) -> None:
+    """Disabling a rule that used the day's ceiling, and making another, leaves
+    no room: the ceiling counts every rule's approvals, whichever made them."""
+    big = {"new_per_hour": DAILY_CONNECTIONS_CEILING, "new_per_day": DAILY_CONNECTIONS_CEILING}
+    store.put_trust_rule(_capped_rule("r1", "pinned", IDENTITIES, **big))
+    _ceiling_uses(store, "r1")
+    store.put_trust_rule({**_capped_rule("r1", "pinned", IDENTITIES, **big), "enabled": False})
+    store.put_trust_rule(_capped_rule("r2", "pinned", IDENTITIES, **big))
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert (got.approval, got.drop, got.capped) == (None, False, [("r2", "daily_ceiling")])
+    # The oldest approval leaves the day: room again.
+    assert decide(store, Request("knock", PEER), active=True, now=NOW + 11).approval is not None
+
+
+def test_removing_a_rule_doesnt_give_back_the_daily_ceiling(store: Store) -> None:
+    """Its own caps start again under its name; the day's count across rules
+    doesn't."""
+    big = {"new_per_hour": DAILY_CONNECTIONS_CEILING, "new_per_day": DAILY_CONNECTIONS_CEILING}
+    store.put_trust_rule(_capped_rule("r1", "pinned", IDENTITIES, **big))
+    _ceiling_uses(store, "r1")
+    store.delete_trust_rule("r1")
+    store.delete_rule_uses("r1")
+    assert store.rule_uses_since("r1", 0) == 0
+    store.put_trust_rule(_capped_rule("r1", "pinned", IDENTITIES, **big))
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert (got.approval, got.capped) == (None, [("r1", "daily_ceiling")])
+
+
+def test_below_the_daily_ceiling_rules_approve(store: Store) -> None:
+    store.put_trust_rule(_capped_rule("r1", "pinned", IDENTITIES, new_per_day=80, new_per_hour=80))
+    for i in range(DAILY_CONNECTIONS_CEILING - 1):
+        store.add_rule_use("r1", NOW - i)
+    store.put_trust_rule(_capped_rule("r2", "pinned", IDENTITIES))
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert got.approval is not None
