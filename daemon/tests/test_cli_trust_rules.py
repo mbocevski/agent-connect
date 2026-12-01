@@ -175,7 +175,7 @@ def test_adding_an_open_door_shows_the_probing_warning_and_opens_this_daemons_li
         },
         "POST /v0/trust/rules": OPEN_RULE,
     }
-    result = run("add", "open", "door", "--new-per-hour", "2", input="y\n")
+    result = run("add", "open", "door", "--new-per-hour", "2", "--purpose", "help", input="y\n")
     assert result.exit_code == 0, result.output
     assert PROBING in result.output
     body = daemon.changed()[0][1]

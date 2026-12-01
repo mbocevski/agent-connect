@@ -20,7 +20,16 @@ from agentconnect.identity import Seeded
 from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import ApiError, Options, Runtime
-from agentconnect.runtime.trust import KINDS, OPEN, OPEN_DOOR_SENTENCE, PROBING_WARNING
+from agentconnect.runtime.evaluation import still_approves
+from agentconnect.runtime.trust import (
+    KINDS,
+    OPEN,
+    OPEN_DOOR_SENTENCE,
+    PROBING_WARNING,
+    Anchor,
+    Request,
+    rule_hash,
+)
 
 NOW = 1_800_000_000
 DIR = "directory.example.org"
@@ -231,3 +240,40 @@ async def test_withdraw_leaves_another_listing_and_needs_an_open_rule(
     with pytest.raises(ApiError) as e:
         await rt._engine.rules.disable("pinned", withdraw=True)
     assert e.value.code == "bad_request"
+
+
+def test_an_open_rule_holds_for_a_knock_on_its_listing_only() -> None:
+    fields = dict(LISTING)
+    knock = Request("knock", "ac:v0:x", directory=DIR, name="helper")
+    assert OPEN.match is not None
+    assert OPEN.match(fields, knock) is Anchor.HOLDS
+    join = Request("join", "ac:v0:x", directory=DIR, name="helper", pinned_only=True)
+    assert OPEN.match(fields, join) is Anchor.NOT_COVERED
+    other = Request("knock", "ac:v0:x", directory=DIR, name="other")
+    assert OPEN.match(fields, other) is Anchor.NOT_COVERED
+
+
+async def test_an_open_rule_changes_narrowly_and_stays_restricted(rt: Runtime) -> None:
+    await _open_rule(rt)
+    caps = {"new_per_hour": 2, "new_per_day": 10, "open_at_once": 4, "lifetime_secs": 3600}
+    lower = rt._engine.rules.preview({"action": "change", "name": "door", "caps": caps})
+    assert lower["widens"] is False
+    status, code, _ = _refused(rt, {"action": "change", "name": "door", "profile": "standard"})
+    assert (status, code) == (400, "open_is_restricted")
+
+
+async def test_a_restricted_rule_stops_approving_without_its_tier(rt: Runtime) -> None:
+    """A decided approval is read again before it is carried out: without a
+    restricted tier any more, or for a join, it no longer stands."""
+    await _open_rule(rt)
+    store = rt._engine.store
+    rule = store.trust_rule("door")
+    assert rule is not None
+    digest = str(rule_hash(rule))
+    knock = Request("knock", "ac:v0:x", directory=DIR, name="helper")
+    assert still_approves(store, knock, "door", digest, active=True, restricted=True)
+    assert not still_approves(store, knock, "door", digest, active=True, restricted=False)
+
+
+async def test_with_no_listing_there_is_nothing_to_withdraw(rt: Runtime) -> None:
+    assert rt._engine.listings.withdrawable() is None
