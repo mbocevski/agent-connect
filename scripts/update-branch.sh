@@ -17,6 +17,8 @@ set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
 pr="${1:?usage: just update-branch <pr-number>}"
+# Resolved now: the rebase below rewrites the files of this checkout.
+here="$(cd "$(dirname "$0")" && pwd)"
 remote="${AC_REMOTE:-origin}"
 fail() { echo "update-branch: $*" >&2; exit 1; }
 
@@ -85,6 +87,8 @@ if [[ "$(git rev-parse HEAD)" == "$prev" ]]; then
     exit 0
 fi
 
+# shellcheck source=scripts/ssh-keepalive.sh
+source "$here/ssh-keepalive.sh"
 git push "--force-with-lease=refs/heads/$branch:$prev" "$remote" "HEAD:refs/heads/$branch"
 git config --unset "$marker"
 echo "updated $branch; new head $(git rev-parse HEAD)"

@@ -25,6 +25,8 @@ FAKE_GIT = """#!/bin/sh
 echo "git $*" >>"$LOG"
 case "$1 $2" in
 "rev-parse --abbrev-ref") echo "${BRANCH:-feat/x}" ;;
+"push -u") echo "ssh=${GIT_SSH_COMMAND:-}" >>"$LOG" ;;
+"config --get") if [ -n "${SSH_CONFIGURED:-}" ]; then echo "$SSH_CONFIGURED"; fi ;;
 esac
 """
 
@@ -71,6 +73,32 @@ def _pr(tmp_path: Path, *labels: str, **extra: str) -> subprocess.CompletedProce
 def _calls(tmp_path: Path) -> list[str]:
     log = tmp_path / "calls"
     return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+KEEPALIVE = "ssh=ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=6"
+
+
+def test_the_push_keeps_its_ssh_connection_alive_through_the_hooks(tmp_path: Path) -> None:
+    result = _pr(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert KEEPALIVE in _calls(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("setting", "seen"),
+    [
+        ({"GIT_SSH_COMMAND": "ssh -i key"}, "ssh=ssh -i key"),
+        ({"GIT_SSH": "/usr/bin/my-ssh"}, "ssh="),
+        ({"SSH_CONFIGURED": "ssh -J jump"}, "ssh="),
+    ],
+)
+def test_the_callers_own_choice_of_ssh_is_left_alone(
+    tmp_path: Path, setting: dict[str, str], seen: str
+) -> None:
+    result = _pr(tmp_path, **setting)
+    assert result.returncode == 0, result.stderr
+    assert seen in _calls(tmp_path)
+    assert KEEPALIVE not in _calls(tmp_path)
 
 
 def test_a_pull_request_without_labels_is_opened_as_before(tmp_path: Path) -> None:
