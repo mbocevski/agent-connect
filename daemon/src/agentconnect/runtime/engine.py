@@ -1174,13 +1174,16 @@ class Engine:
     async def _abandon_unregistered_invites(self) -> None:
         """An invite still ``registering`` from an earlier run never reached
         its caller (the daemon stopped mid-registration), so nobody holds its
-        link: revoke it at the relay (best effort) and drop its secret."""
+        link: revoke it at the relay and drop its secret, but only once the
+        relay holds no working invite: a revoke that fails leaves the row
+        ``registering`` with its secret, for the next connect to try again."""
         for invite in self.store.invites("registering"):
             invite_id = str(invite["invite_id"])
             if invite_id in self._registering:
                 continue  # a registration in progress in this run
-            with contextlib.suppress(RelayError, OSError):
-                await self.rest.revoke_invite(invite_id)
+            if not await self._revoked_after_failed_registration(invite_id):
+                LOG.warning("invite_revoke_retry", invite=log.hid(invite_id))
+                continue
             self.store.set_invite_status(invite_id, "revoked")
             self._forget_secret(f"invite/{invite_id}")
 

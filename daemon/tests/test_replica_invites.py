@@ -311,3 +311,36 @@ async def test_a_registration_whose_revoke_cant_reach_the_relay_waits_for_the_sw
         await owner.engine.create_invite(owner.gid)
     (row,) = owner.engine.store.invites("registering")
     assert owner.engine.keystore.get(f"invite/{row['invite_id']}") is not None
+
+
+async def test_the_sweep_keeps_retrying_a_revoke_until_the_relay_takes_it(owner: Owner) -> None:
+    """An invite left registering is revoked at the relay before its row and
+    secret go: a revoke that fails keeps both, and a later connect's sweep
+    tries again."""
+
+    async def refused(_meta: dict[str, Any]) -> dict[str, Any]:
+        raise RelayError("unavailable", "down")
+
+    answers: list[Exception | None] = [OSError("refused"), RelayError("unavailable"), None]
+    revoked: list[str] = []
+
+    async def revoke(invite_id: str) -> None:
+        answer = answers.pop(0)
+        if answer is not None:
+            raise answer
+        revoked.append(invite_id)
+
+    owner.monkeypatch.setattr(owner.engine.rest, "create_invite", refused)
+    owner.monkeypatch.setattr(owner.engine.rest, "revoke_invite", revoke)
+    with pytest.raises(DaemonError, match="unavailable"):
+        await owner.engine.create_invite(owner.gid)
+    (row,) = owner.engine.store.invites("registering")
+    invite_id = str(row["invite_id"])
+    await owner.engine._abandon_unregistered_invites()  # the relay still fails it
+    assert [r["invite_id"] for r in owner.engine.store.invites("registering")] == [invite_id]
+    assert owner.engine.keystore.get(f"invite/{invite_id}") is not None
+    await owner.engine._abandon_unregistered_invites()  # it answers now
+    assert revoked == [invite_id]
+    assert owner.engine.store.invites("registering") == []
+    assert (owner.engine.store.invite(invite_id) or {})["status"] == "revoked"
+    assert owner.engine.keystore.get(f"invite/{invite_id}") is None
