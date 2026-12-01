@@ -2945,6 +2945,19 @@ async def test_a_pinned_identitys_knock_is_approved_by_the_pinned_rule(
     assert owner.knocks.approvals() == []
 
 
+async def test_the_daily_ceiling_holds_the_pinned_rule_too(world: World) -> None:
+    """The ceiling counts every rule's approvals in the day: past it, a
+    pinned identity's knock waits for the human too."""
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity})
+    for _ in range(DAILY_CONNECTIONS_CEILING):
+        owner.engine.store.add_rule_use("another", owner.engine.now())
+    row = await rule_knock(world, owner, bob)
+    assert (row["status"], row["rule"]) == ("pending", None)
+    assert cap_events(owner) == [{"rule": "pinned", "cap": "daily_ceiling", "dropped": 1}]
+
+
 async def test_an_unpinned_identitys_knock_waits_for_the_human(world: World) -> None:
     owner = world.node("owner")
     await real_pin(owner, {"identity": world.knocker_client().identity})
