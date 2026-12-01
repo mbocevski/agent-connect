@@ -714,19 +714,23 @@ class Cluster:
         the local agent or a webhook unreachable) is retried after a
         backoff on the shared clock; with the clock frozen, one transient
         failure would hang the wait until ``within``. So after each
-        :data:`QUIET` seconds without progress, the earliest sleep due
-        within :data:`RETRY_HORIZON` runs; no longer timer is moved past."""
+        :data:`QUIET` seconds without progress, the earliest sleep due runs,
+        as long as the whole wait has moved the clock at most
+        :data:`RETRY_HORIZON` seconds: a retry that keeps failing can't carry
+        the clock past a longer timer."""
         loop = asyncio.get_running_loop()
 
         async def run() -> None:
             quiet_since = loop.time()
+            moved = 0.0
             while not predicate():
                 await asyncio.sleep(0.005)
                 if loop.time() - quiet_since < QUIET:
                     continue
                 quiet_since = loop.time()
                 wake = self.clock.next_wake()
-                if wake is not None and wake <= RETRY_HORIZON:
+                if wake is not None and moved + wake <= RETRY_HORIZON:
+                    moved += wake
                     await self.advance(wake)
 
         await asyncio.wait_for(run(), within)
