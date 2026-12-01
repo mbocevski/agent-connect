@@ -3653,3 +3653,66 @@ async def test_pinning_moves_a_domain_connection_and_the_domain_no_longer_govern
     world.clock.advance(6 * 3600)
     await owner.knocks.step()
     assert live(owner, gid, bob.identity)["ending"] is None
+
+
+# -- a knock connection outlives its knock row (purged a week after the decision) ---
+
+
+async def test_a_revoke_after_the_knock_row_is_purged_removes_the_knocks_instance(
+    world: World,
+) -> None:
+    """The connection keeps the knock's mailbox itself: past the knock row's
+    week, a revoke still removes exactly the instance the knock added."""
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity})
+    row = await rule_knock(world, owner, bob)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    instances = [
+        {
+            "instance_id": "a" * 16,
+            "mailbox_id": str(row["mailbox_id"]),
+            "leaf_index": 1,
+            "joined_epoch": 1,
+        },
+        {"instance_id": "c" * 16, "mailbox_id": "other", "leaf_index": 2, "joined_epoch": 2},
+    ]
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.identity: ("member", instances)}
+    )
+    for _ in range(8 * 4):  # eight days of timer passes
+        world.clock.advance(6 * 3600)
+        await owner.knocks.step()
+    assert owner.engine.store.knock_request(str(row["request_id"])) is None
+    await owner.engine.rules.revoke(gid, bob.identity)
+    assert owner.events("auto_connection_end_failed") == []
+    intents = [r.payload["intent"] for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert {
+        "type": "remove_instances",
+        "identity": bob.identity,
+        "instances": ["a" * 16],
+    } in intents
+
+
+async def test_a_pin_moves_a_knock_connection_older_than_its_knock_row(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live connection whose knock row is purged was carried out: pinning
+    its identity still moves it to the pinned rule."""
+    monkeypatch.setitem(KINDS, "open", FAKE_KINDS[2])
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity})
+    await owner.engine.rules.disable("pinned")
+    put_rule(owner, "door", "open")
+    row = await rule_knock(world, owner, bob)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    request_id = str(owner.engine.store.auto_connections(gid)[bob.identity]["request_id"])
+    for _ in range(8 * 4):
+        world.clock.advance(6 * 3600)
+        await owner.knocks.step()
+    assert owner.engine.store.knock_request(request_id) is None
+    rules_on(owner)
+    enable = {"action": "enable", "name": "pinned"}
+    preview = owner.engine.rules.preview(enable)
+    assert [m["identity"] for m in preview["moves"]] == [bob.identity]

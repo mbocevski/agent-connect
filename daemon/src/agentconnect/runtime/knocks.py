@@ -688,6 +688,7 @@ class KnockService:
                             "owner_domain": row["owner_domain"]
                             if row["anchor"] == "owner_domain"
                             else None,
+                            "mailbox_id": row["mailbox_id"],
                         }
                     )
                     events = engine.rules.approved(group_id, "knock", request_id)
