@@ -1,0 +1,101 @@
+# The runtime contract
+
+What any AgentConnect runtime must pass: the Python runtime today, and the
+Rust runtime that [ADR-011](../docs/adr/011-runtime-in-rust.md) ports it to.
+This is ADR-011's phase 0. The port changes no behaviour, so these tests
+stay as they are and every runtime runs them.
+
+## What is in it
+
+- **The harness scenarios** (`harness/tests`). Each runs once per host:
+  - `daemon`: the Python runtime as `agentconnectd` runs it;
+  - `embedded`: the Python runtime under the SDK's embedded host;
+  - `rust`: the Rust runtime.
+
+- **The contract tests in `daemon/tests`**, the `[contract]` table of
+  [`daemon/tests/contract.toml`](../daemon/tests/contract.toml). Each takes
+  the `runtime_api` fixture and reads the runtime from it (`Runtime`,
+  `AgentApi` and the rest of the `agentconnect.runtime` package's surface),
+  never from the Python runtime's modules. The fixture runs each one on the
+  `python` and the `rust` runtime.
+
+- **The wire vectors** in `testdata/`, which the core already checks from
+  Rust and from Python (`just contract`).
+
+- **Data-directory compatibility**
+  (`harness/tests/test_data_dir_compat.py`). The Python runtime makes a
+  data directory (an identity, a group, messages both ways), and the runtime
+  under test opens it and carries on:
+  - the same identity and instance;
+  - the same group at the same epoch;
+  - nothing delivered again;
+  - messages both ways.
+
+  ADR-011's "no data migration" depends on it.
+
+## How `daemon/tests` is split
+
+`scripts/classify_tests.py` classifies every test by what it reaches: its
+body, its fixtures, and the module's helpers they use. The result is
+committed as `daemon/tests/contract.toml`.
+
+- **`python_internal`:** it uses or patches a name from a runtime submodule
+  (`agentconnect.runtime.<x>`, which ADR-005 keeps from the hosts) or from
+  one of the runtime's leaf modules, which ADR-011 ports with the engine:
+  `store`, `relay`, `limits`, `policy`, `backoff`, `identity`, `tasks`,
+  `schemas` and `directory_client`. A test that builds a runtime and reads
+  a private attribute counts too, except the core's `_*_for_testing`
+  hooks. Its line in the list gives the first such thing found.
+- **`contract`:** none of that, and it builds or inspects a runtime through
+  the public surface.
+- **`host`:** neither. It tests Python code that stays Python
+  (configuration, the CLI, the adapters, sockets) without a runtime.
+
+The `classify-tests` hook (pre-commit, so `just lint` and CI too) and
+`scripts/tests/test_classify_tests.py` fail when the committed list is out
+of date, so each new test gets classified (`python
+scripts/classify_tests.py --write`). The test also fails when a contract
+test doesn't take `runtime_api`.
+
+`Seeded`, from the `identity` leaf module, counts as public: the public
+`Options` takes it for deterministic keys and ids, and a Rust runtime takes
+its seed the same way.
+
+A Python-internal test isn't converted ahead of the port. When ADR-011's
+phase 2 ports a path, the tests of that path's engine code become harness
+scenarios or contract tests that pass on `rust`, or they go with the Python
+code they test.
+
+## The `rust` host
+
+There is no Rust runtime yet. On `rust`, creating a node (or asking
+`runtime_api` for the runtime) raises `RustRuntimeMissingError`, and the
+harness plugin marks every `rust` item as expected to fail with exactly
+that error (`xfail`, strict). The run stays green, and it reports how many
+items are still to port. Any other failure on `rust`, or a pass, fails the
+run. So when a path is ported, the scenarios that now pass have to be
+taken off the expected-to-fail list, and the gap closes in the run's
+counts.
+
+## What the Rust runtime must hold to
+
+Spike A ([the Python boundary](../docs/spikes/rust-python-boundary.md))
+went ahead on these conditions. They are requirements on the `rust` host,
+and phase 1 builds the first three into the runtime's types:
+
+1. **One batching dispatcher thread** carries every crossing between the
+   `tokio` runtime and Python, taking the GIL once per batch. No `tokio`
+   worker takes the GIL per hand-over or per completion.
+2. **No call into Python while the store lock is held.** The lock order is
+   the GIL before the store lock, everywhere, and the store-lock API can't
+   be held across a call into Python.
+3. **The end of a connection and each hand-over run on the Python loop
+   thread.** The end (dropping pending rows, `withdraw` from every adapter)
+   is one loop callback. A hand-over starts with a check on the loop thread,
+   then starts the handler eagerly.
+4. **`aclose()` waits for the handlers it cancelled to stop**, not only for
+   its own workers.
+
+The `rust` host also runs the #212 scenarios and pi-connect's scenario
+unchanged, with `faulthandler` on: a deadlock across the boundary stops
+every Python thread, so only a C-level watchdog can report it.

@@ -3,8 +3,10 @@
 * ``relay``: the real relay binary on a random port (one per session);
 * ``directory``: the real directory binary, listing that relay (one per module);
 * ``cluster``: runtimes with recording adapters on a shared FakeClock,
-  once per host (``daemon``, ``embedded``); ``@pytest.mark.hosts(...)``
-  keeps a scenario to some;
+  once per host (``daemon``, ``embedded``, ``rust``: harness/CONTRACT.md);
+  ``@pytest.mark.hosts(...)`` keeps a scenario to some;
+* ``runtime_api``: the public surface of the runtime under test, once per
+  runtime (``python``, ``rust``), for daemon/tests' contract tests;
 * ``sockdir``: a short temp directory for API sockets;
 * ``group``: ``await group(n, mode)`` -> ``(nodes, group_id)``;
 * ``invite``: ``await invite(inviter, joiner, group_id)``;
@@ -16,16 +18,18 @@
 
 from __future__ import annotations
 
+import importlib
 import random
 import shutil
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 import pytest_asyncio
 
-from agentconnect_harness.cluster import HOSTS, Cluster, Node
+from agentconnect_harness.cluster import HOSTS, Cluster, Node, RustRuntimeMissingError
 from agentconnect_harness.directory import DirectoryProcess, run_directory
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, run_relay
@@ -44,9 +48,27 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if "harness" in item.path.parts and item.get_closest_marker("timeout") is None:
             item.add_marker(pytest.mark.timeout(HARNESS_TIMEOUT_SECS))
         (kept if _runs_on_its_host(item) else deselected).append(item)
+        if _host_of(item) == "rust":
+            # ADR-011 phase 0: expected to fail until the path is ported, and
+            # only for the missing runtime: another failure, or a pass, shows.
+            item.add_marker(
+                pytest.mark.xfail(
+                    raises=RustRuntimeMissingError,
+                    strict=True,
+                    reason="ADR-011: the Rust runtime isn't built yet",
+                )
+            )
     if deselected:
         config.hook.pytest_deselected(items=deselected)
         items[:] = kept
+
+
+def _host_of(item: pytest.Item) -> str | None:
+    callspec = getattr(item, "callspec", None)
+    if callspec is None:
+        return None
+    host = callspec.params.get("cluster", callspec.params.get("runtime_api"))
+    return None if host is None else str(host)
 
 
 def _runs_on_its_host(item: pytest.Item) -> bool:
@@ -81,12 +103,29 @@ def directory(relay: RelayProcess, session_seed: int) -> Iterator[DirectoryProce
 async def cluster(
     request: pytest.FixtureRequest, relay: RelayProcess, tmp_path: Path, rng: random.Random
 ) -> AsyncIterator[Cluster]:
-    """Runs each scenario once per host: ``daemon`` and ``embedded``."""
+    """Runs each scenario once per host: ``daemon``, ``embedded`` and
+    ``rust`` (expected to fail until ADR-011 ports the runtime)."""
     c = Cluster(relay, tmp_path, rng, host=str(request.param))
     try:
         yield c
     finally:
         await c.close()
+
+
+#: The runtimes a contract test in daemon/tests runs on (harness/CONTRACT.md).
+RUNTIMES = ("python", "rust")
+
+
+@pytest.fixture(params=RUNTIMES)
+def runtime_api(request: pytest.FixtureRequest) -> ModuleType:
+    """The public surface of the runtime under test (``agentconnect.runtime``
+    for the Python runtime), for a contract test in daemon/tests: it reads
+    ``Runtime``, ``AgentApi`` and the rest from here, never from the Python
+    runtime's modules. ``rust`` is expected to fail until ADR-011 ports the
+    runtime."""
+    if request.param == "rust":
+        raise RustRuntimeMissingError
+    return importlib.import_module("agentconnect.runtime")
 
 
 @pytest.fixture

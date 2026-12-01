@@ -5,6 +5,12 @@
   under "Questions for the team". Two questions are decided by the owner:
   browser members and the owner role (7), and native apps (8, out of scope
   here, ADR-012).
+- **Progress:** spikes A and B came back go. Phase 0 is done: the `rust`
+  host in the harness (every scenario expected to fail on it), the split of
+  `daemon/tests` (`scripts/classify_tests.py`, `daemon/tests/contract.toml`),
+  the data-directory compatibility scenario, and spike A's conditions as
+  requirements on the Rust runtime, all in
+  [harness/CONTRACT.md](../../harness/CONTRACT.md).
 - **Date:** 2026-11-30
 - **Deciders:** Marko Bocevski
 

@@ -134,6 +134,12 @@ repos:
         entry: uv run --no-project python scripts/check_cargo_patch.py check
         files: (Cargo\.(toml|lock)|check_cargo_patch\.py)$
         pass_filenames: false
+      - id: classify-tests
+        name: daemon/tests classified for the runtime contract (harness/CONTRACT.md)
+        language: system
+        entry: uv run --no-project python scripts/classify_tests.py
+        files: ^(daemon/tests/.*\.(py|toml)|scripts/classify_tests\.py)$
+        pass_filenames: false
       - id: ty
         name: ty check
         language: system

@@ -359,15 +359,22 @@ scenarios are in `harness/tests/`.
 - **Recording adapter.** `agentconnect.adapter.RecordingAdapter` records
   every delivery (with its untrusted framing) and every event, and can
   return `retry` on demand.
-- **Both hosts, one suite.** Every node is a `Runtime` (ADR-005), and the
-  `cluster` fixture runs each scenario twice: on the `daemon` host (what
-  `agentconnectd` runs) and on the `embedded` host (what
+- **Every host, one suite.** Every node is a `Runtime` (ADR-005), and the
+  `cluster` fixture runs each scenario on each host: the `daemon` host (what
+  `agentconnectd` runs), the `embedded` host (what
   `AgentConnect.embedded` runs: the SDK's embedded host with its in-process
-  callback adapter, stored deduplication and dispatch to handlers). On the
+  callback adapter, stored deduplication and dispatch to handlers), and the
+  `rust` host (the Rust runtime of ADR-011, which doesn't exist yet: every
+  scenario is expected to fail there with `RustRuntimeMissingError`, strictly,
+  as [harness/CONTRACT.md](harness/CONTRACT.md) explains). On the
   embedded host the node's recording adapter sits in front of the callback
   adapter, so a scenario's assertions hold on both, and `node.handled`
   records what reached user code; `node.sdk` is the SDK client. A scenario
   that is about one host itself carries `@pytest.mark.hosts("daemon")`.
+  The contract tests in `daemon/tests` take the `runtime_api` fixture, the
+  runtime under test's public surface, on the `python` and `rust` runtimes;
+  `scripts/classify_tests.py` keeps `daemon/tests/contract.toml`, the list
+  of which tests are contract.
 - **Waits.** `node.wait(predicate)` wakes on a change pulse from any node of
   the cluster, since predicates often read another node's state, and it
   clears the pulses before checking, so no change is missed. Once the

@@ -27,6 +27,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -43,7 +44,7 @@ from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.mcp.tools import TOOLS
 from agentconnect.relay import b64, unb64
-from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
+from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.api import ROUTE_SPECS, ApiServer
 from agentconnect.runtime.engine import HUMAN_EVENTS
 from agentconnect.runtime.errors import error_reply
@@ -278,10 +279,10 @@ def _ways_to_a_rule(obj: object) -> list[str]:
     return [n for n in names if RULE_WORDS.search(n.rsplit(".", 1)[1]) and n not in RULE_WORD_DATA]
 
 
-def test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule() -> None:
-    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
+def test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule(runtime_api: ModuleType) -> None:
+    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
     assert not [n for n in names if RULE_WORDS.search(n)]
-    assert not _ways_to_a_rule(AgentApi)
+    assert not _ways_to_a_rule(runtime_api.AgentApi)
     assert not [t.name for t in TOOLS if RULE_WORDS.search(t.name)]
     public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
     sdk = (agentconnect_sdk.AgentConnect, agentconnect_sdk.Group, embedded, embedded.EmbeddedHost)
