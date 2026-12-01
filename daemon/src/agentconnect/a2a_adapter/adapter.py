@@ -249,7 +249,9 @@ class A2AAdapter:
 
     def _task(self, task_id: str) -> TaskRef | None:
         """One of the local agent's tasks, in memory or, after a restart,
-        in the daemon's database."""
+        in the daemon's database. None for an id with a NUL (``_task_key``)."""
+        if "\0" in task_id:
+            return None
         ref = self._tasks.get(task_id)
         if ref is None and self._store is not None:
             row = self._store.a2a_task(self._task_key(task_id))
@@ -266,10 +268,15 @@ class A2AAdapter:
 
     def _task_key(self, task_id: str) -> str:
         """The task map's key: the restricted agent's apart, so a task id it
-        picks can't replace or find the main agent's task of that id."""
+        picks can't replace or find the main agent's task of that id. The
+        prefix is in-band, so a task id with a NUL is never kept or found:
+        otherwise the main agent could name the restricted agent's key."""
         return f"restricted\0{task_id}" if self.restricted else task_id
 
     def _keep_task(self, task_id: str, ref: TaskRef) -> None:
+        if "\0" in task_id:
+            LOG.warning("a2a_task_id_refused", group=log.hid(ref.group_id))
+            return
         self._tasks[task_id] = ref
         self._tasks.move_to_end(task_id)
         while len(self._tasks) > MAX_TASKS:

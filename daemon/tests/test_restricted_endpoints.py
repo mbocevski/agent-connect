@@ -324,6 +324,16 @@ def test_the_restricted_a2a_agents_tasks_are_apart(tmp_path: Path, rng: random.R
         assert main._task("t1") == TaskRef("own", "ac:v0:a", "i", "m1")
         assert tier._task("t1") == TaskRef("tier", "ac:v0:b", "i", "m2")
         assert tier._task("t2") is None
+        # The namespace is in-band: a task id with a NUL is refused by both,
+        # so the main agent can't name the restricted agent's key.
+        forged = "restricted\0t1"
+        main._keep_task(forged, TaskRef("own", "ac:v0:a", "i", "m3"))
+        tier._keep_task("x\0y", TaskRef("tier", "ac:v0:b", "i", "m4"))
+        main._tasks.clear()
+        tier._tasks.clear()
+        assert tier._task("t1") == TaskRef("tier", "ac:v0:b", "i", "m2")
+        assert main._task(forged) is None
+        assert tier._task("x\0y") is None
     finally:
         store.close()
 
