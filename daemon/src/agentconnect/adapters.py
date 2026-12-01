@@ -56,6 +56,9 @@ def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
             )
         elif name == "sse":
             adapters.append(SseAdapter(clock, config.sse_retention))
+            if config.isolation_restricted_users:
+                # The restricted tier's stream, from a feed of its own.
+                adapters.append(SseAdapter(clock, config.sse_retention, restricted=True))
         elif name == "mcp":
             adapters.append(DeliveryQueue(clock))
     if config.webhook_restricted_socket is not None:
@@ -72,6 +75,14 @@ def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
                 ),
                 timeout=config.webhook_timeout,
                 restricted=True,
+            )
+        )
+    if config.a2a_restricted_socket is not None:
+        from agentconnect.a2a_adapter import A2AAdapter, A2AOptions  # noqa: PLC0415
+
+        adapters.append(
+            A2AAdapter(
+                A2AOptions.restricted_from_config(config), name="restricted-a2a", restricted=True
             )
         )
     if config.a2a_enabled:

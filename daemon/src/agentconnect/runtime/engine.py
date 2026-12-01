@@ -1292,6 +1292,7 @@ class Engine:
             addressee: list[str] | None = None,
             instance: str | None = None,
         ) -> SendReceipt:
+            adapter = self.adapters.get(name)
             receipt = await self.adapter_send(
                 group_id,
                 body,
@@ -1300,6 +1301,7 @@ class Engine:
                 reply_to,
                 addressee=addressee,
                 instance=instance,
+                restricted=bool(getattr(adapter, "restricted", False)),
             )
             self.store.record_sent_via(group_id, str(receipt), name, self.now())
             return receipt
@@ -6044,15 +6046,22 @@ class Engine:
         *,
         addressee: list[str] | None = None,
         instance: str | None = None,
+        restricted: bool = False,
     ) -> SendReceipt:
         """What adapters get through ``on_outbound``: agent-originated only.
-        A group the agent can't see yet (``hidden_from_agent``) is not found.
+        A group the agent can't see yet (``hidden_from_agent``) is not found;
+        for a restricted endpoint's send (``restricted``), any group but the
+        tier's (ADR-007 Decision 6).
         ``reply_to`` names the ``msg_id``s of the deliveries this answers;
         ``addressee`` names who is triggered (SPEC 9.3) and ``instance``
         which of their instances (SPEC 9.4). The answer is the
         ``msg_id``, a :class:`SendReceipt` whose ``held`` says the group's
         ``require_approval`` holds the message for the human."""
-        if self.hidden_from_agent(group_id):
+        if not (
+            self.visible_to_restricted(group_id)
+            if restricted
+            else not self.hidden_from_agent(group_id)
+        ):
             raise DaemonError("not_found", "no such active group")
         msg_id, status = self.queue_message(
             group_id,

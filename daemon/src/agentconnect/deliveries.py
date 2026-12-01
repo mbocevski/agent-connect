@@ -135,6 +135,10 @@ class DeliveryQueue:
     """Implements :class:`agentconnect.adapter.Adapter`; the agent pulls with
     :meth:`take` and confirms with :meth:`ack`."""
 
+    # The main agent's MCP sessions pull from it: never a restricted tier's
+    # endpoint (ADR-007 Decision 6).
+    restricted = False
+
     def __init__(self, clock: Clock, *, name: str = ADAPTER_NAME) -> None:
         self.name = name
         self._clock = clock

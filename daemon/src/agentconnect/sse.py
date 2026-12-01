@@ -107,13 +107,20 @@ class SseAdapter:
     """Implements :class:`agentconnect.adapter.Adapter` for stream consumers."""
 
     name = "sse"
+    # The restricted tier's stream (ADR-007 Decision 6): its groups only,
+    # from a feed of its own.
+    restricted = False
 
     def __init__(
         self,
         clock: Clock | None = None,
         retention: int = RETENTION_SECS,
         feed: Feed | None = None,
+        *,
+        restricted: bool = False,
     ) -> None:
+        if restricted:
+            self.name, self.restricted = "restricted-sse", True
         self._clock: Clock = clock or SystemClock()
         self._retention = retention
         self._feed = feed
@@ -122,7 +129,15 @@ class SseAdapter:
         self._changed = asyncio.Event()
 
     def bind_store(self, feed: Feed) -> None:
-        """Called by the daemon at start with its store."""
+        """Called by the daemon at start with its store. The restricted
+        stream takes the store's restricted feed, and refuses a store
+        without one rather than share the main agent's."""
+        if self.restricted:
+            view = getattr(feed, "feed_view", None)
+            if view is None:
+                msg = "the restricted SSE adapter needs a store with a restricted feed"
+                raise RuntimeError(msg)
+            feed = view("restricted")
         self._feed = feed
 
     @property

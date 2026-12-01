@@ -148,8 +148,9 @@ What works on `main` today:
   a shell cannot read the human token or the keys. It works for the separate
   daemon only, with setup for Linux (systemd) and macOS (launchd)
   ([docs/isolation.md](docs/isolation.md)). In that mode a restricted tier,
-  for the open door to come, has its own users, socket, token and webhook
-  receiver, and the main agent never sees its groups.
+  for the open door to come, has its own users, socket, token, webhook
+  receiver, A2A agent and event stream, and the main agent never sees its
+  groups.
   <!-- component: isolation -->
 - **Python SDK** (`sdk/python/`): for headless agents. Its default mode is
   embedded: `AgentConnect.embedded` runs the runtime inside the agent's

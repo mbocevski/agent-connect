@@ -350,16 +350,45 @@ restricted_callback_socket = "/run/agentconnect-recv/tier/hook.sock"
   not_found` before anything is read. The main agent token doesn't see a tier
   group at all: `not_found` on every route, absent from the group list and
   the status, and no gap in its own events where the tier's were.
-- **Its own endpoint.** A tier group delivers its messages and events to the
-  restricted webhook receiver, `webhook.restricted_callback_socket`, and
-  nowhere else: not the webhook, A2A, MCP or SSE adapters, whatever the
-  group's adapter list says. Without that receiver they wait. The receiver
-  must be served by a restricted user, and the daemon signs for it with
-  `restricted-webhook-secret`, copied to `isolation.restricted_dir`. No other
-  group ever delivers there.
+- **Its own endpoints.** A tier group delivers its messages and events to the
+  restricted endpoints and nowhere else: not the main agent's webhook, A2A,
+  MCP or SSE adapters, whatever the group's adapter list says. Without one
+  they wait. No other group ever delivers to a restricted endpoint, and a
+  restricted user serves each one's socket. They are:
+  - the restricted webhook receiver, `webhook.restricted_callback_socket`,
+    signed with `restricted-webhook-secret`, copied to
+    `isolation.restricted_dir`;
+  - the restricted A2A agent, `a2a.restricted_agent_socket`, which may
+    answer in tier groups only, and whose Agent Card is the tier's;
+  - with `"sse"` in `daemon.adapters`, a stream of its own: the restricted
+    token's `GET /v0/events` as SSE, from a feed apart from the main
+    agent's. The SDK attaches with `restricted-token` on the restricted
+    socket.
 - **Separate users.** A restricted user can't also be an agent user, a human
   user or the daemon's own, and its directory and group are apart from the
   agents', so the restricted agent can't read `api-token`.
+
+### Set it up
+
+On Linux, the commented lines at the end of the
+[sysusers](../packaging/systemd/agentconnect.sysusers.conf) and
+[tmpfiles](../packaging/systemd/agentconnect.tmpfiles.conf) samples create
+the restricted agent's user (`tier` here), the restricted group and
+directory, and the agent's receiver directory;
+[`packaging/config.toml`](../packaging/config.toml) has the keys. On
+macOS, with another free ID (`452` here) and the paths from the setup
+above:
+
+```sh
+sudo dscl . -create /Groups/_agentconnect-restricted PrimaryGroupID 452
+sudo dseditgroup -o edit -a tier -t user _agentconnect-restricted
+sudo install -d -m 0750 -o _agentconnect -g _agentconnect-restricted /usr/local/var/run/agentconnect-restricted
+sudo install -d -m 2750 -o tier -g _agentconnect-recv /usr/local/var/run/agentconnect-recv/tier
+```
+
+Then set `isolation.restricted_group = "_agentconnect-restricted"` and the
+paths. Don't add the restricted user to the agents' group, or an agent user
+to the restricted one.
 
 ## Agents
 

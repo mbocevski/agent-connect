@@ -301,3 +301,38 @@ async def test_nothing_is_purged_from_an_empty_or_fresh_feed(store: Store) -> No
     assert store.feed_purge(100) == 0
     assert store.feed_purge(101) == 1
     assert store.feed_purged() == 1
+
+
+async def test_the_restricted_feed_is_its_own(store: Store, fake_clock: FakeClock) -> None:
+    """The restricted tier's feed: its own ids, items, purge and withdrawals,
+    so neither audience's stream shows the other's items or their number."""
+    tier = store.feed_view("restricted")
+    for n in range(3):
+        assert store.feed_add(f"a{n}", "g", {"event": "e", "n": n}, 1) == n + 1
+    assert tier.feed_add("t0", "t", {"event": "e", "sender": {"identity": "x"}}, 1) == 1
+    assert tier.feed_add("a0", "t", {"event": "e"}, 1) == 2  # keys apart too
+    assert [r[0] for r in tier.feed_since(0)] == [1, 2]
+    assert {r[1] for r in tier.feed_since(0)} == {"t"}
+    assert {r[1] for r in store.feed_since(0)} == {"g"}
+    assert (store.feed_last(), tier.feed_last()) == (3, 2)
+    assert [s for s, _ in tier.feed_withdraw("t", "x")] == [1]
+    assert tier.feed_purge(2) == 1
+    assert (store.feed_purged(), tier.feed_purged()) == (0, 2)
+    assert len(store.feed_since(0)) == 3
+    with pytest.raises(KeyError):
+        store.feed_view("nobody")
+
+
+async def test_a_restricted_hub_reads_the_restricted_feed(
+    store: Store, fake_clock: FakeClock
+) -> None:
+    hub = SseAdapter(fake_clock, restricted=True)
+    assert hub.name == "restricted-sse"
+    hub.bind_store(store)
+    now = int(fake_clock.now().timestamp())
+    store.feed_view("restricted").feed_add("t0", "t", {"event": "e"}, now)
+    store.feed_add("a0", "g", {"event": "e"}, now)
+    sub = hub.subscribe(None, "0")
+    assert [sub.queue.get_nowait().group_id for _ in range(sub.queue.qsize())] == ["t"]
+    with pytest.raises(RuntimeError, match="restricted"):
+        SseAdapter(fake_clock, restricted=True).bind_store(object())  # ty: ignore[invalid-argument-type]

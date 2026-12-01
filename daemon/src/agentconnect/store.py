@@ -351,6 +351,13 @@ CREATE TABLE IF NOT EXISTS feed (
     payload TEXT NOT NULL,
     at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS feed_restricted (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    group_id TEXT,
+    payload TEXT NOT NULL,
+    at INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS hops (
     group_id TEXT NOT NULL,
     msg_id TEXT NOT NULL,
@@ -917,6 +924,45 @@ _QUEUE_ROWS = (
     "AND (? = 0 OR addressed = 1) "
     "AND (? IS NULL OR seq < ?) "
 )
+
+
+# Each audience's SSE feed: its table, and the key that keeps the highest
+# ``seq`` removed from it.
+_FEEDS = {
+    "agent": ("feed", "feed_purged"),
+    "restricted": ("feed_restricted", "feed_purged_restricted"),
+}
+
+
+class AudienceFeed:
+    """One audience's SSE feed over a :class:`Store` (``sse.Feed``)."""
+
+    def __init__(self, store: Store, audience: str) -> None:
+        self._store, self._audience = store, audience
+
+    def feed_add(
+        self, key: str, group_id: str | None, payload: dict[str, Any], now: int
+    ) -> int | None:
+        return self._store.feed_add(key, group_id, payload, now, audience=self._audience)
+
+    def feed_purge(self, before: int) -> int:
+        return self._store.feed_purge(before, audience=self._audience)
+
+    def feed_purged(self) -> int:
+        return self._store.feed_purged(audience=self._audience)
+
+    def feed_since(
+        self, after: int, group_id: str | None = None, limit: int = 10_000
+    ) -> list[tuple[int, str | None, dict[str, Any]]]:
+        return self._store.feed_since(after, group_id, limit, audience=self._audience)
+
+    def feed_last(self) -> int:
+        return self._store.feed_last(audience=self._audience)
+
+    def feed_withdraw(
+        self, group_id: str, identity: str, instances: Collection[str] | None = None
+    ) -> list[tuple[int, dict[str, Any]]]:
+        return self._store.feed_withdraw(group_id, identity, instances, audience=self._audience)
 
 
 class Store:
@@ -3770,61 +3816,83 @@ class Store:
         return row is not None and bool(row[0])
 
     # -- SSE feed -----------------------------------------------------------
+    # One feed per audience, each a table of its own (ADR-007 Decision 6):
+    # the main agent's and the restricted tier's, so no query can mix them
+    # and neither's ids count the other's items. The table comes from this
+    # fixed map, never from input.
 
-    def feed_add(
+    def feed_view(self, audience: str) -> AudienceFeed:
+        """The feed of ``audience`` (``agent`` or ``restricted``); any other
+        is a ``KeyError``."""
+        _FEEDS[audience]  # refuse an unknown audience now
+        return AudienceFeed(self, audience)
+
+    def feed_add(  # noqa: PLR0913
         self,
         key: str,
         group_id: str | None,
         payload: dict[str, Any],
         now: int,
         keep: int = 10_000,
+        *,
+        audience: str = "agent",
     ) -> int | None:
         """Append to the SSE feed; its ``seq`` is the SSE event id. ``None``
         if ``key`` (a ``msg_id`` or ``event_id``) is already there. Only the
         newest ``keep`` items are retained; ``now`` stamps the row for
         :meth:`feed_purge`."""
+        table, _ = _FEEDS[audience]
         cur = self._db.execute(
-            "INSERT OR IGNORE INTO feed (key, group_id, payload, at) VALUES (?, ?, ?, ?)",
+            f"INSERT OR IGNORE INTO {table} (key, group_id, payload, at) VALUES (?, ?, ?, ?)",  # noqa: S608 - a fixed table
             (key, group_id, json.dumps(payload, sort_keys=True), now),
         )
         if cur.rowcount != 1:
             return None
         seq = int(cur.lastrowid or 0)
-        self._feed_drop_through(seq - keep)
+        self._feed_drop_through(seq - keep, audience)
         return seq
 
-    def _feed_drop_through(self, seq: int) -> None:
+    def _feed_drop_through(self, seq: int, audience: str) -> None:
         """Delete feed rows up to ``seq`` and remember it: a consumer resuming
         from before that point has missed items (:meth:`feed_purged`)."""
-        row = self._one("SELECT MAX(seq) FROM feed WHERE seq <= ?", seq)
+        table, purged = _FEEDS[audience]
+        row = self._one(f"SELECT MAX(seq) FROM {table} WHERE seq <= ?", seq)  # noqa: S608
         if row is None or row[0] is None:
             return
         gone = int(row[0])
-        self._db.execute("DELETE FROM feed WHERE seq <= ?", (gone,))
-        if gone > self.feed_purged():
-            self.kv_set("feed_purged", str(gone))
+        self._db.execute(f"DELETE FROM {table} WHERE seq <= ?", (gone,))  # noqa: S608
+        if gone > self.feed_purged(audience=audience):
+            self.kv_set(purged, str(gone))
 
-    def feed_purge(self, before: int) -> int:
+    def feed_purge(self, before: int, *, audience: str = "agent") -> int:
         """Delete every feed item stamped before ``before`` (Unix seconds).
         Returns how many went."""
-        row = self._one("SELECT MAX(seq), COUNT(*) FROM feed WHERE at < ?", before)
+        table, _ = _FEEDS[audience]
+        row = self._one(f"SELECT MAX(seq), COUNT(*) FROM {table} WHERE at < ?", before)  # noqa: S608
         if row is None or row[0] is None:
             return 0
-        self._feed_drop_through(int(row[0]))
+        self._feed_drop_through(int(row[0]), audience)
         return int(row[1])
 
-    def feed_purged(self) -> int:
+    def feed_purged(self, *, audience: str = "agent") -> int:
         """The highest ``seq`` ever removed from the feed (0: none)."""
-        return int(self.kv_get("feed_purged") or "0")
+        _, purged = _FEEDS[audience]
+        return int(self.kv_get(purged) or "0")
 
     def feed_withdraw(
-        self, group_id: str, identity: str, instances: Collection[str] | None = None
+        self,
+        group_id: str,
+        identity: str,
+        instances: Collection[str] | None = None,
+        *,
+        audience: str = "agent",
     ) -> list[tuple[int, dict[str, Any]]]:
         """Delete the feed's messages in ``group_id`` from ``identity`` (only
         from its ``instances``, when given), so a resuming consumer won't get
         them; the items deleted."""
+        table, _ = _FEEDS[audience]
         rows = self._all(
-            "SELECT seq, payload FROM feed WHERE group_id = ? "  # noqa: S608 (constant parts)
+            f"SELECT seq, payload FROM {table} WHERE group_id = ? "  # noqa: S608 (constant parts)
             "AND json_extract(payload, '$.sender.identity') = ? "
             + _FROM_INSTANCES
             + "ORDER BY seq",
@@ -3833,14 +3901,20 @@ class Store:
             *_instances_args(instances),
         )
         for row in rows:
-            self._db.execute("DELETE FROM feed WHERE seq = ?", (int(row[0]),))
+            self._db.execute(f"DELETE FROM {table} WHERE seq = ?", (int(row[0]),))  # noqa: S608
         return [(int(r[0]), json.loads(r[1])) for r in rows]
 
     def feed_since(
-        self, after: int, group_id: str | None = None, limit: int = 10_000
+        self,
+        after: int,
+        group_id: str | None = None,
+        limit: int = 10_000,
+        *,
+        audience: str = "agent",
     ) -> list[tuple[int, str | None, dict[str, Any]]]:
+        table, _ = _FEEDS[audience]
         rows = self._all(
-            "SELECT seq, group_id, payload FROM feed WHERE seq > ? "
+            f"SELECT seq, group_id, payload FROM {table} WHERE seq > ? "  # noqa: S608
             "AND (? IS NULL OR group_id = ?) ORDER BY seq LIMIT ?",
             after,
             group_id,
@@ -3849,8 +3923,9 @@ class Store:
         )
         return [(int(r[0]), r[1], json.loads(r[2])) for r in rows]
 
-    def feed_last(self) -> int:
-        row = self._one("SELECT seq FROM sqlite_sequence WHERE name = 'feed'")
+    def feed_last(self, *, audience: str = "agent") -> int:
+        table, _ = _FEEDS[audience]
+        row = self._one("SELECT seq FROM sqlite_sequence WHERE name = ?", table)
         return 0 if row is None else int(row[0])
 
     # -- in-process adapters (agentconnect.callback) --------------------------

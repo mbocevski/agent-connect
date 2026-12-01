@@ -193,6 +193,7 @@ class Config:
     sdk_handler_timeout: int = 120
     a2a_local_agent_url: str | None = None
     a2a_local_agent_socket: Path | None = None
+    a2a_restricted_socket: Path | None = None
     a2a_local_agent_token_file: Path | None = None
     a2a_card_keys_file: Path | None = None
     a2a_facade_port: int = 0
@@ -587,6 +588,16 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "checked by its server's user before a byte is sent, and `local_agent_url` "
         "(`http://`: the socket carries plain HTTP) gives the `Host` and paths; the "
         "card's URLs aren't compared with it. Required in the separate-OS-user mode.",
+    ),
+    ConfigKey(
+        "a2a.restricted_agent_socket",
+        "a2a_restricted_socket",
+        "none",
+        "The restricted tier's A2A agent, on a Unix socket served by a user in "
+        "`isolation.restricted_users` (ADR-007 Decision 6): a tier group delivers here and "
+        "to the restricted webhook only, and this agent may answer in tier groups only. "
+        "It has no facade, and none of the main agent's settings above apply to it. Only "
+        "in the separate-OS-user mode, with restricted users set.",
     ),
     ConfigKey(
         "a2a.local_agent_token_file",
@@ -984,6 +995,7 @@ def _a2a(data: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "a2a_local_agent_url": url,
         "a2a_local_agent_socket": uds,
+        "a2a_restricted_socket": _path(table, "restricted_agent_socket"),
         "a2a_local_agent_token_file": _path(table, "local_agent_token_file"),
         "a2a_card_keys_file": _path(table, "card_keys_file"),
         "a2a_facade_port": port,
@@ -1437,6 +1449,12 @@ def load_config(
         check_callback_url(values["webhook_url"], values["webhook_allow_remote"])
     _resolve_relay(values)
     cfg = Config(**values)
+    if cfg.a2a_restricted_socket is not None and not cfg.isolation_restricted_users:
+        msg = (
+            "a2a.restricted_agent_socket needs isolation.restricted_users: the tier's "
+            "agent must be served by one of its own users"
+        )
+        raise ConfigError(msg)
     if cfg.webhook_restricted_socket is not None and not cfg.isolation_restricted_users:
         msg = (
             "webhook.restricted_callback_socket needs isolation.restricted_users: the tier's "

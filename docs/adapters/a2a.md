@@ -101,6 +101,7 @@ and both user IDs. An a2a-sdk agent on Starlette serves a socket with
 |---|---|---|
 | `local_agent_url` | none | Base URL of the local A2A agent: `http://` or `https://` on a loopback host (`127.0.0.0/8`, `::1` or `localhost`), with no credentials. Without it, only the facade runs. |
 | `local_agent_socket` | none | A Unix socket the local agent listens on. Every request goes there, and `local_agent_url` gives the `Host` and paths. Required in the separate-OS-user mode. |
+| `restricted_agent_socket` | none | The restricted tier's A2A agent, on this Unix socket, served by one of `isolation.restricted_users` ([isolation.md](../isolation.md#the-restricted-tier)). A tier group delivers here and to the restricted webhook only, and this agent answers in tier groups only. It has no facade, and the other keys here, but `card_keys_file`, `context_messages`, `frame_text` and `reply_timeout`, are the main agent's. |
 | `local_agent_token_file` | none | A file holding a bearer token the adapter sends to the local agent. |
 | `card_keys_file` | none | A JWKS file with the public keys you trust to sign Agent Cards. |
 | `facade_port` | `0` | The facade's port on `127.0.0.1`. `0` turns the facade off. |

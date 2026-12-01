@@ -36,8 +36,10 @@ from agentconnect.runtime.api import (
     ROUTE_SPECS,
     ApiServer,
     Connection,
+    SseStream,
 )
 from agentconnect.runtime.engine import DaemonError
+from agentconnect.sse import SseAdapter
 from agentconnect.tokens import (
     API_TOKEN_FILE,
     HUMAN_TOKEN_FILE,
@@ -60,7 +62,9 @@ class FakeTransport:
 class Tier:
     """A runtime whose gate admits ``uid`` as the connecting peer."""
 
-    def __init__(self, tmp_path: Path, rng: random.Random) -> None:
+    def __init__(
+        self, tmp_path: Path, rng: random.Random, adapters: list[Any] | None = None
+    ) -> None:
         self.tier_uid = rng.randrange(20_000, 60_000)
         self.agent_uid = self.tier_uid + 1
         self.peer = {"uid": self.tier_uid}
@@ -72,6 +76,7 @@ class Tier:
         )
         self.rt = Runtime(
             config,
+            adapters=adapters or [],
             clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
             keystore=FileKeystore(tmp_path / "data" / "keys"),
             options=Options(testing=Seeded(rng.getrandbits(63))),
@@ -424,3 +429,32 @@ async def test_the_restricted_token_has_its_own_request_cap(tier: Tier) -> None:
     tier.server._restricted_requests = 0
     tier.server._agent_requests = MAX_AGENT_REQUESTS
     assert "groups" in await tier.call("restricted", "GET", "/v0/groups", restricted=True)
+
+
+async def test_each_token_streams_its_own_feed(tmp_path: Path, rng: random.Random) -> None:
+    """The SSE stream: the restricted token gets the restricted feed, for
+    the tier's groups only, and the agent token the main one."""
+    main, tier_hub = SseAdapter(), SseAdapter(restricted=True)
+    t = Tier(tmp_path, rng, adapters=[main, tier_hub])
+    try:
+        for hub in (main, tier_hub):
+            hub.bind_store(t.rt._engine.store)  # the daemon does it at start
+        own = t.rt._engine.create_group("own", "")
+        gid = t.tier_group()
+        stream = {"accept": "text/event-stream"}
+        got = await t.call("restricted", "GET", "/v0/events", restricted=True, extra=stream)
+        assert isinstance(got, SseStream)
+        assert got.hub is tier_hub
+        got = await t.call("agent", "GET", "/v0/events", extra=stream)
+        assert isinstance(got, SseStream)
+        assert got.hub is main
+        q = "/v0/events?group="
+        assert await t.refused("restricted", "GET", q + own, restricted=True, extra=stream) == (
+            404,
+            "not_found",
+        )
+        assert await t.refused("agent", "GET", q + gid, extra=stream) == (404, "not_found")
+        got = await t.call("restricted", "GET", q + gid, restricted=True, extra=stream)
+        assert isinstance(got, SseStream)
+    finally:
+        await t.rt.stop(flush=0)

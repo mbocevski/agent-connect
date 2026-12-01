@@ -270,7 +270,8 @@ token, without an `owner_domain`; the SDK has no method for it yet.
 - **Attach:** the SDK reads `api-token` only. **Never give an agent the
   human token.** A restricted tier's agent, in the separate-OS-user mode, uses
   `restricted-token` on its own socket instead, sees only the tier's groups,
-  and reads their events by a sequence of its own
+  and reads their events by a sequence of its own; its `stream()` reads the
+  tier's own feed
   ([isolation.md](isolation.md#the-restricted-tier)).
 
 **This is not a sandbox.** The split holds against a model that can only
