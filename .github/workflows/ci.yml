@@ -123,8 +123,11 @@ jobs:
       # For ty, which needs the packages, the native module among them.
       - if: steps.scope.outputs.code == 'true'
         run: uv sync --all-packages
-      # Hook environments (lychee is built from source, Vale with Go).
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Hook environments (lychee is built from source, Vale with Go). Only runs
+      # on main save them: a pull request's copy is about 375 MB of the
+      # repository's shared cache that no other pull request can read.
+      - id: prek-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/prek
           key: prek-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
@@ -132,6 +135,11 @@ jobs:
       - env:
           SKIP: ${{ steps.scope.outputs.code == 'false' && 'ruff-check,ruff-format,cargo-fmt,cargo-clippy,cargo-doc,cargo-shear,cargo-patch,ty' || '' }}
         run: prek run --all-files --show-diff-on-failure
+      - if: github.ref == 'refs/heads/main' && steps.prek-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/prek
+          key: prek-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
 
   rust:
     needs: changes
