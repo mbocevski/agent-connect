@@ -3716,3 +3716,32 @@ async def test_a_pin_moves_a_knock_connection_older_than_its_knock_row(
     enable = {"action": "enable", "name": "pinned"}
     preview = owner.engine.rules.preview(enable)
     assert [m["identity"] for m in preview["moves"]] == [bob.identity]
+
+
+async def test_a_connection_made_before_its_mailbox_was_kept_uses_its_knock_row(
+    world: World,
+) -> None:
+    """A row from before the column has no mailbox: while its knock row is
+    kept, a revoke still finds the knock's instance there."""
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity})
+    row = await rule_knock(world, owner, bob)
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    owner.engine.store._db.execute("UPDATE auto_connections SET mailbox_id = NULL")
+    leaf = {
+        "instance_id": "a" * 16,
+        "mailbox_id": str(row["mailbox_id"]),
+        "leaf_index": 1,
+        "joined_epoch": 1,
+    }
+    owner.engine.store.set_members(
+        gid, {owner.engine.me: ("owner", []), bob.identity: ("member", [leaf])}
+    )
+    await owner.engine.rules.revoke(gid, bob.identity)
+    intents = [r.payload["intent"] for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert {
+        "type": "remove_instances",
+        "identity": bob.identity,
+        "instances": ["a" * 16],
+    } in intents
