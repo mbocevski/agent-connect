@@ -337,6 +337,12 @@ A sole member deletes its state at once (`status` is `left`). The daemon
 also leaves on its own a group a standing rule made for a knock, once the
 rule's end removed everyone else and nothing else is in it or on its way
 ([safety.md](safety.md#oversight)): its agent gets the same `left`.
+Either way, the daemon releases the group at the relay
+(`group.delete`, SPEC [§8.3](../SPEC.md#83-delivery-service-rules)), which
+deletes it at once instead of after its idle period. It's sent from the
+outbox with the leave, so it goes out after a restart too; the relay
+refuses it while anyone else is a member there, and the group then stays
+until it is idle.
 
 When the owner asks everyone to leave (`control.close`), the human gets a
 `close_requested` event and decides (SPEC [§7.3](../SPEC.md#73-control-messages)).

@@ -4610,6 +4610,16 @@ class Engine:
     ) -> dict[str, Any]:
         return await self.link.request(frame, msg_id, on_sent=on_sent)
 
+    def _release_refused(self, row: OutboxRow, group_id: str, code: str) -> str:
+        """The relay refused a ``group.delete`` (SPEC §8.3). Not now
+        (``internal``): again after a backoff. Already gone
+        (``unknown_group``), or this mailbox isn't in it there
+        (``not_member``): nothing is left to release. Others still in it
+        (``bad_request``): the relay keeps it until it is idle."""
+        if code in RETRYABLE_RELAY_ERRORS:
+            self._refused_for_now(row.seq, group_id, code)
+        return "done" if code in ("unknown_group", "not_member") else "failed"
+
     async def _run_frame(self, row: OutboxRow) -> str:
         frame, msg_id = row.payload["frame"], row.payload["msg_id"]
         if frame.get("t") == "knock":
@@ -4637,6 +4647,8 @@ class Engine:
             if isinstance(env, dict) and isinstance(env.get("group_id"), str):
                 # A group-bound send queued as a frame (a leave proposal).
                 await self.on_group_refused(env["group_id"], e.code)
+            if frame.get("t") == "group.delete":
+                return self._release_refused(row, str(frame.get("group_id")), e.code)
             if frame.get("t") == "join":
                 invite_id = str(frame.get("invite_id"))
                 self.store.finish_join(invite_id, "failed")

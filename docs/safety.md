@@ -980,8 +980,8 @@ Everything here is the human token's. The agent hears of a connection only from
   in the same step: its state for the group goes, and the agent hears
   `left`, with nothing about a rule. Your record stays: the connection is
   listed as `ended` in `approvals list` (and its audit rows and transcript)
-  until their retention ends. The relay forgets the group once it has been
-  idle for its idle period (SPEC §8.3), as it does any group nobody uses.
+  until their retention ends. The daemon releases the group at the relay,
+  which deletes it at once (`group.delete`, SPEC §8.3).
   The group stays if anything else is in it or on its way at that moment:
   another instance of your identity, an invite (one still being registered
   too) or a join request you made since, a commit still queued, or a

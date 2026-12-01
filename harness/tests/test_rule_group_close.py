@@ -23,7 +23,7 @@ from agentconnect.isolation import PeerGate
 from agentconnect.relay import unb64
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.runtime.trust import KINDS
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, released
 from agentconnect_harness.directory import DirectoryProcess
 
 from .test_knocks import joined, publish, unique_name
@@ -108,9 +108,12 @@ async def test_revoking_the_only_peer_of_a_group_a_rule_made_closes_it(
     await _end(owner, gid, how)
     await owner.wait(lambda: _status(owner, gid) == "left")
     await k.wait(lambda: _status(k, gid) == "removed")
-    # The owner's state for the group is gone, as after any leave.
+    # The owner's state for the group is gone, as after any leave, and the
+    # relay released it at once (SPEC §8.3).
     with pytest.raises(ac.AgentConnectError):
         owner.daemon.client.members(unb64(gid))
+    await owner.idle()
+    assert await released(k, gid)
     # The agent hears the group closed the way any closed group does.
     (left,) = owner.adapter.of_type("left")
     assert left.group_id == gid
@@ -213,9 +216,9 @@ async def test_a_crash_while_closing_closes_it_once_after_the_restart(
     point: str,
 ) -> None:
     monkeypatch.setitem(KINDS, PINNED.name, PINNED)
-    owner, _k, gid = await _knocked_by_rule(cluster, directory, rng)
+    owner, k, gid = await _knocked_by_rule(cluster, directory, rng)
     # The removal's own commit is the next one the owner confirms; the close
-    # is in its transaction.
+    # and its release at the relay are in its transaction.
     owner.daemon.failpoints.arm(point, "crash")
     await owner.daemon.rules.revoke(gid)
     await owner.wait(lambda: point in owner.daemon.failpoints.fired)
@@ -226,6 +229,8 @@ async def test_a_crash_while_closing_closes_it_once_after_the_restart(
         owner.daemon.client.members(unb64(gid))
     lefts = [e for e in owner.daemon.store.events(limit=1000) if e["type"] == "left"]
     assert len(lefts) == 1
+    await owner.idle()
+    assert await released(k, gid)
 
 
 async def _slow_registration(owner: Node, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:

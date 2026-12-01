@@ -46,10 +46,10 @@ from agentconnect.clock import Clock, FakeClock
 from agentconnect.config import Config
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
-from agentconnect.relay import b64, unb64
+from agentconnect.relay import RelayError, b64, unb64
 from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import ApiServer
-from agentconnect.runtime.engine import Engine, Options
+from agentconnect.runtime.engine import Engine, Options, new_msg_id
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
@@ -453,6 +453,21 @@ def api_token(server: ApiServer, scope: str) -> str:
 
 def recorder(host: str, card: dict[str, Any] | None = None) -> RecordingAdapter:
     return EmbeddedTap(card=card) if host == "embedded" else RecordingAdapter(card=card)
+
+
+async def released(node: Node, group_id: str) -> bool:
+    """Whether the relay holds no group ``group_id`` any more: ``node``
+    registers the id afresh, which the relay refuses (``bad_request``)
+    while the group exists (SPEC §8.3)."""
+    msg_id = new_msg_id()
+    frame = {"t": "group.create", "group_id": group_id, "epoch": 0, "msg_id": msg_id}
+    try:
+        await node.daemon.link.request(frame, msg_id)
+    except RelayError as e:
+        if e.code != "bad_request":
+            raise
+        return False
+    return True
 
 
 def status(node: Node, group_id: str) -> str | None:
