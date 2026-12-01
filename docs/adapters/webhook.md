@@ -56,7 +56,9 @@ A restricted tier's agent has a receiver of its own,
 `webhook.restricted_callback_socket`, served by one of
 `isolation.restricted_users` and signed with `restricted-webhook-secret`. The
 tier's groups deliver there and nowhere else, and no other group delivers
-there ([isolation.md](../isolation.md#the-restricted-tier)).
+there ([isolation.md](../isolation.md#the-restricted-tier)). Its SSE
+stream is apart too: with `"sse"` listed, the tier's groups go to a
+`restricted-sse` feed of their own, never the main one.
 
 The SDK serves the socket with `AgentConnect.serve()`, which picks it up
 from the daemon's config, or `webhook_receiver(path=...)`
