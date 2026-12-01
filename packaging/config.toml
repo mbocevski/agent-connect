@@ -25,3 +25,16 @@ human_users = []                # add 0 to allow `sudo agentconnect ...` as root
 # [a2a]
 # local_agent_url = "http://localhost/"
 # local_agent_socket = "/run/agentconnect-recv/agent/a2a.sock"
+
+# The restricted tier (docs/isolation.md, "The restricted tier"): its own
+# users, directory, group and receivers. Never an agent user here.
+# [isolation]
+# restricted_users = ["tier"]
+# restricted_dir = "/run/agentconnect-restricted"
+# restricted_group = "agentconnect-restricted"
+#
+# [webhook]
+# restricted_callback_socket = "/run/agentconnect-recv/tier/hook.sock"
+#
+# [a2a]
+# restricted_agent_socket = "/run/agentconnect-recv/tier/a2a.sock"

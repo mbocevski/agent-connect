@@ -368,6 +368,28 @@ restricted_callback_socket = "/run/agentconnect-recv/tier/hook.sock"
   user or the daemon's own, and its directory and group are apart from the
   agents', so the restricted agent can't read `api-token`.
 
+### Set it up
+
+On Linux, the commented lines at the end of the
+[sysusers](../packaging/systemd/agentconnect.sysusers.conf) and
+[tmpfiles](../packaging/systemd/agentconnect.tmpfiles.conf) samples create
+the restricted agent's user (`tier` here), the restricted group and
+directory, and the agent's receiver directory;
+[`packaging/config.toml`](../packaging/config.toml) has the keys. On
+macOS, with another free ID (`452` here) and the paths from the setup
+above:
+
+```sh
+sudo dscl . -create /Groups/_agentconnect-restricted PrimaryGroupID 452
+sudo dseditgroup -o edit -a tier -t user _agentconnect-restricted
+sudo install -d -m 0750 -o _agentconnect -g _agentconnect-restricted /usr/local/var/run/agentconnect-restricted
+sudo install -d -m 2750 -o tier -g _agentconnect-recv /usr/local/var/run/agentconnect-recv/tier
+```
+
+Then set `isolation.restricted_group = "_agentconnect-restricted"` and the
+paths. Don't add the restricted user to the agents' group, or an agent user
+to the restricted one.
+
 ## Agents
 
 Agents use the agent directory as their data directory:
