@@ -7,11 +7,11 @@ say what the train did to each PR, and that it did nothing to the later ones.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -809,15 +809,14 @@ def test_every_tracked_rust_file_counts_as_a_rust_change() -> None:
         text=True,
     ).stdout.split()
     assert listed
+    # In this process, once per file: a process for each took over ten seconds on macOS.
+    spec = importlib.util.spec_from_file_location("changes_of_the_train", CHANGES)
+    assert spec is not None
+    assert spec.loader is not None
+    classifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(classifier)
     for path in listed:
-        done = subprocess.run(
-            [sys.executable, "-I", str(CHANGES), "classify"],
-            input=path,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        assert "rust=true" in done.stdout.splitlines(), path
+        assert classifier.classify([path])["rust"] == "true", path
 
 
 def test_a_failing_classifier_means_it_waits_for_codeql(train: Train) -> None:
