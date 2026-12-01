@@ -415,6 +415,8 @@ def test_raising_a_restricted_limit_widens_a_rule() -> None:
     # Unset is the default: setting it higher widens, lower doesn't.
     assert widens(rule({}), rule({"sender_per_minute": 5}), PINNED)
     assert not widens(rule({}), rule({"sender_per_minute": 3}), PINNED)
+    # A stored set that isn't valid counts as the defaults.
+    assert not widens(rule({"sender_per_minute": 10_000}), rule({}), PINNED)
 
 
 async def test_every_tier_group_gets_the_profiles_lifetime_whatever_made_it(
