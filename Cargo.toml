@@ -86,7 +86,9 @@ zeroize = { version = "1.9.1", features = ["derive"] }
 # TEMPORARY, added 2026-10-18 for RUSTSEC-2026-0329, RUSTSEC-2026-0330 and
 # RUSTSEC-2026-0331. openmls_libcrux_crypto 0.4.0, the latest crates.io
 # release, pins the affected libcrux-kem 0.0.9 and libcrux-hmac-drbg 0.0.1;
-# upstream openmls main depends on the fixed releases.
+# upstream openmls main depends on the fixed releases. The revision moved on
+# 2026-12-01 for RUSTSEC-2026-0625 (libcrux-ecdsa 0.0.9), which 0.4.0 and the
+# earlier revision require exactly.
 #
 # The patch is mixed on purpose: only the provider side (openmls_traits,
 # openmls_libcrux_crypto, openmls_memory_storage, openmls_rust_crypto)
@@ -95,9 +97,11 @@ zeroize = { version = "1.9.1", features = ["derive"] }
 # openmls_sqlite_storage as an optional dependency on rusqlite 0.40, whose
 # libsqlite3-sys 0.38 conflicts (one `links = "sqlite3"` per build) with
 # sqlx 0.9, which allows < 0.38. The patched openmls_traits differs from
-# 0.6.0 only behind features we don't enable (`async`,
-# `targeted-messages-draft`, `virtual-clients-draft`); turning one on fails
-# to compile rather than changing behaviour.
+# 0.6.0 behind features we don't enable (`async`, `targeted-messages-draft`,
+# `virtual-clients-draft`; turning one on fails to compile rather than
+# changing behaviour) and, behind the PQ feature we do enable, in new hybrid
+# P-curve KEMs and ciphersuites and in how the algorithm tables are written.
+# The v0 suite, 0x004F, maps to the same algorithms as in 0.6.0.
 #
 # Every workspace in the tree (the fuzz ones too) carries this exact table.
 # `deny.toml` allows only this git source and requires a `rev`;
@@ -112,12 +116,12 @@ zeroize = { version = "1.9.1", features = ["derive"] }
 # step fails when one appears. A sqlx release that allows libsqlite3-sys
 # 0.38 is only needed to patch the whole family to an upstream commit.
 [patch.crates-io]
-openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
-openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
+openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
 # Not built (an optional dependency of openmls and the provider), but its
 # 0.6.0 release would keep hpke-rs 0.7 and libcrux-kem 0.0.9 in Cargo.lock.
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
-openmls_traits = { git = "https://github.com/openmls/openmls", rev = "be2368a21ec5e0380abd568821addc57b79013ea" }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
+openmls_traits = { git = "https://github.com/openmls/openmls", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
