@@ -623,6 +623,9 @@ class RuleService:
         domain = connection["owner_domain"]
         if domain is not None and connection["anchor"] == OWNER_DOMAIN.anchor:
             return f"owner domain {domain}"
+        introducer = connection["introducer"]
+        if introducer is not None and connection["anchor"] == INTRODUCTION_ANCHOR:
+            return f"introduced by {_fingerprint(str(introducer))}"
         return self.detail(str(connection["rule"]), str(connection["identity"]))
 
     def connection_ended(self, group_id: str, identity: str, reason: str) -> EventList:
@@ -857,12 +860,25 @@ class RuleService:
             }
         with engine.store.tx():
             self._end_now(connection, "revoked", all_instances=all_instances)
+            # ADR-007 Decision 5: its pending introductions here are void.
+            engine.introductions.void_from(group_id, chosen)
         return {
             "group_id": group_id,
             "identity": chosen,
             "status": "ending",
             "rules_still_matching": [m["rule"] for m in self._still_matching(connection)],
+            "introduced": self.introduced_by(chosen),
         }
+
+    def introduced_by(self, introducer: str) -> EntryList:
+        """The live connections ``introducer``'s introductions made: they stay
+        when it is revoked (ADR-007 Decision 5), and the human may end them
+        with `trust revoke --introduced-by`."""
+        return [
+            {"group_id": c["group_id"], "identity": c["identity"], "rule": c["rule"]}
+            for c in self._engine.store.open_auto_connections()
+            if c["introducer"] == introducer and c["ending"] is None
+        ]
 
     def automatic(self) -> EntryList:
         """The connections rules made, live or ended within the audit

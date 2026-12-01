@@ -404,6 +404,8 @@ class GroupService:
         events = []
         for identity in identities:
             events += self._engine.rules.connection_ended(group_id, identity, "left")
+            # Its pending introductions here are void (ADR-007 Decision 5).
+            self._engine.introductions.void_from(group_id, identity)
         self._engine._notify_soon(events)
 
     def trust_state(self, group_id: str) -> dict[str, Any]:

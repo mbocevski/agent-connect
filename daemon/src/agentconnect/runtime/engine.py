@@ -244,6 +244,9 @@ HUMAN_EVENTS = (
             # (ADR-007 Decision 3): which domains the human trusts.
             "owner_domain_revoked",
             "owner_domain_check_failed",
+            # Who vouched for whom (ADR-007 Decision 5): the rule set's shape.
+            "introduction_received",
+            "introduction_used",
         }
     )
     | KNOCK_OWNER_EVENTS
@@ -672,6 +675,17 @@ def _ceremony_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     return inner
 
 
+def _introduction_inner(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The inner message of a received ``control.introduction``, within the
+    SPEC 7.2 bounds (one outside them is malformed and dropped like any
+    other message)."""
+    plaintext = event.get("plaintext")
+    inner = parse_inner(plaintext) if isinstance(plaintext, bytes | str) else None
+    if inner is None or inner.get("kind") != "control.introduction":
+        return None
+    return inner if inner_problem(inner) is None else None
+
+
 def _floor_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     """A received application event's inner message if it is a
     ``control.floor`` within the SPEC 7.2 bounds (one outside them is
@@ -928,6 +942,12 @@ class Engine:
 
         self.rules = RuleService(self)
         self.rules_inert_told = False
+        # Introductions, both sides (ADR-007 Decision 5).
+        from agentconnect.runtime.introductions import (  # noqa: PLC0415 - import cycle
+            IntroductionService,
+        )
+
+        self.introductions = IntroductionService(self)
         # SAS runs: the commit-then-reveal exchange behind the short code (SPEC 11).
         self.sas = SasService(self)
         # The inviter's JoinRequest replay ledger (SPEC 6.2, "Replays").
@@ -2489,6 +2509,23 @@ class Engine:
             return
         await self._ack(msg_id)
 
+    def _daemon_only(self, group: GroupRow, event: dict[str, Any]) -> bool:
+        """Handle a message the daemon keeps to itself, never delivered to
+        an adapter, not even as context, and triggering nobody: an
+        introduction (ADR-007 Decision 5) or a SAS ceremony message (SPEC
+        11.5, outside the safety policy's rates, SPEC 11.3). False for any
+        other message."""
+        introduction = _introduction_inner(event)
+        ceremony = None if introduction is not None else _ceremony_inner(event)
+        if introduction is None and ceremony is None:
+            return False
+        if not event.get("replayed"):
+            if introduction is not None:
+                self.introductions.on_message(group, event, introduction)
+            elif ceremony is not None:
+                self.sas.on_message(group, event, ceremony)
+        return True
+
     async def _effects(  # noqa: PLR0912
         self, group: GroupRow, env: dict[str, Any], event: dict[str, Any], *, from_relay: bool
     ) -> str:
@@ -2504,12 +2541,7 @@ class Engine:
                 await self.emit(group_id, "relay_misbehaviour", reason="epoch_mismatch")
                 return "dropped"
             self.store.bump_messages(group_id)
-            ceremony = _ceremony_inner(event)
-            if ceremony is not None:
-                # SPEC 11.5: handled here and never delivered, not even as
-                # context; outside the safety policy's rates (SPEC 11.3).
-                if not event.get("replayed"):
-                    self.sas.on_message(group, event, ceremony)
+            if self._daemon_only(group, event):
                 self.store.record_inbox(sender, msg_id, group_id, "done", now)
                 return "done"
             replayed = bool(event.get("replayed"))
@@ -3415,6 +3447,10 @@ class Engine:
                 invite_id=str(invite["invite_id"]),
                 group_id=group_id,
                 pinned_only=bool(invite["pinned_only"]),
+                or_introduced=bool(invite["or_introduced"]),
+                introductions=self.introductions.candidates(
+                    verified.identity, self.now(), since=self.now()
+                ),
             ),
             active=self.rules.active,
             now=self.now(),
@@ -3453,9 +3489,18 @@ class Engine:
         if approval is None:
             return False
         group_id = str(invite["group_id"])
+        kept: dict[str, Any] = {}
+        if approval.anchor == "introduction":
+            used = self.introductions.pick(
+                approval.rule,
+                self.introductions.candidates(verified.identity, self.now(), since=self.now()),
+            )
+            if used is not None:
+                kept = self.introductions.use(used, request_id)
         try:
             self.store.add_auto_connection(
                 {
+                    **kept,
                     "group_id": group_id,
                     "identity": verified.identity,
                     "rule": approval.rule,
@@ -5073,11 +5118,15 @@ class Engine:
         from agentconnect.runtime.trust import Request  # noqa: PLC0415 - import cycle
 
         invite = self.store.invite(str(approval["invite_id"]))
+        auto = self.store.auto_connections(str(approval["group_id"])).get(str(approval["identity"]))
+        intro_id = None if auto is None else auto["intro_id"]
         return Request(
             "join",
             str(approval["identity"]),
             invite_id=str(approval["invite_id"]),
             pinned_only=invite is not None and bool(invite["pinned_only"]),
+            or_introduced=invite is not None and bool(invite["or_introduced"]),
+            introductions=self.introductions.used_by(intro_id),
         )
 
     def _join_withdrawn(self, group_id: str, approval: dict[str, Any]) -> bool:

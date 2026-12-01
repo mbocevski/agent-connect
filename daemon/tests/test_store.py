@@ -129,6 +129,7 @@ def test_invites_approvals_joins_events_kv(tmp_path: Path, opened: Opener) -> No
         "instance": None,
         "pinned_only": False,
         "no_fallback": False,
+        "or_introduced": False,
     }
     s.add_invite("i2", "g1", 100, 1, 2, replica=True)
     assert [(i["invite_id"], i["replica"]) for i in s.invites("open")] == [

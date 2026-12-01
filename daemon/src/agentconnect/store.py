@@ -211,8 +211,26 @@ CREATE TABLE IF NOT EXISTS invites (
     replica INTEGER NOT NULL DEFAULT 0,
     instance TEXT,
     pinned_only INTEGER NOT NULL DEFAULT 0,
-    no_fallback INTEGER NOT NULL DEFAULT 0
+    no_fallback INTEGER NOT NULL DEFAULT 0,
+    or_introduced INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS introductions (
+    intro_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    introducer TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    introduced TEXT NOT NULL,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    object BLOB NOT NULL,
+    sig_key BLOB NOT NULL,
+    received_at INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    request_id TEXT
+);
+CREATE INDEX IF NOT EXISTS introductions_introduced ON introductions (introduced, status);
+CREATE INDEX IF NOT EXISTS introductions_introducer ON introductions (introducer, status);
 CREATE TABLE IF NOT EXISTS approvals (
     request_id TEXT PRIMARY KEY,
     invite_id TEXT NOT NULL,
@@ -257,6 +275,9 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     instances TEXT,
     owner_domain TEXT,
     mailbox_id TEXT,
+    introducer TEXT,
+    intro_id TEXT,
+    intro_group TEXT,
     PRIMARY KEY (group_id, identity)
 );
 CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
@@ -570,7 +591,8 @@ CREATE TABLE IF NOT EXISTS knock_requests (
     anchor TEXT,
     rule_hash TEXT,
     owner_domain TEXT,
-    owner_check TEXT
+    owner_check TEXT,
+    intro_id TEXT
 );
 CREATE INDEX IF NOT EXISTS knock_requests_status ON knock_requests (status, lapses_at);
 CREATE TABLE IF NOT EXISTS owner_domain_fetches (
@@ -743,6 +765,7 @@ KNOCK_REQUEST_COLUMNS = (
     "rule_hash",
     "owner_domain",
     "owner_check",
+    "intro_id",
 )
 # Without `secret`: only knock_secret() reads it.
 KNOCK_COLUMNS = (
@@ -937,6 +960,7 @@ class Store:
             ("instance", "TEXT"),
             ("pinned_only", "INTEGER NOT NULL DEFAULT 0"),
             ("no_fallback", "INTEGER NOT NULL DEFAULT 0"),
+            ("or_introduced", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if column not in invite_columns:
                 self._db.execute(f"ALTER TABLE invites ADD COLUMN {column} {decl}")
@@ -1156,7 +1180,7 @@ class Store:
     def _migrate_knock_requests(self) -> None:
         """The rule that approved a knock, and its anchor (ADR-007)."""
         columns = {r[0] for r in self._all("SELECT name FROM pragma_table_info('knock_requests')")}
-        for column in ("rule", "anchor", "rule_hash", "owner_domain", "owner_check"):
+        for column in ("rule", "anchor", "rule_hash", "owner_domain", "owner_check", "intro_id"):
             if column not in columns:
                 self._db.execute(f"ALTER TABLE knock_requests ADD COLUMN {column} TEXT")
         auto = {r[0] for r in self._all("SELECT name FROM pragma_table_info('auto_connections')")}
@@ -1178,6 +1202,11 @@ class Store:
             # The mailbox of the instance a knock added: the knock's row is
             # gone after a week, the connection may last longer.
             ("mailbox_id", "TEXT"),
+            # Who introduced the peer, and in which group (ADR-007 Decision 5):
+            # kept with the connection, as the introduction's row goes.
+            ("introducer", "TEXT"),
+            ("intro_id", "TEXT"),
+            ("intro_group", "TEXT"),
         ):
             if column not in auto:
                 self._db.execute(f"ALTER TABLE auto_connections ADD COLUMN {column} {decl}")
@@ -2246,6 +2275,12 @@ class Store:
             (*key, *values),
         )
 
+    def set_knock_intro(self, request_id: str, intro_id: str) -> None:
+        """The introduction a rule's decision on this knock used."""
+        self._db.execute(
+            "UPDATE knock_requests SET intro_id = ? WHERE request_id = ?", (intro_id, request_id)
+        )
+
     def knock_to_human(self, request_id: str) -> bool:
         """A knock a standing rule decided waits for the human instead."""
         cur = self._db.execute(
@@ -2417,13 +2452,16 @@ class Store:
         instance: str | None = None,
         pinned_only: bool = False,
         no_fallback: bool = False,
+        or_introduced: bool = False,
     ) -> None:
         """``pinned_only``: only the `pinned` rule approves a join on it, and
         ``no_fallback`` drops a request it doesn't approve (ADR-007
-        Decision 4). Only here: the link and the relay don't know."""
+        Decision 4); ``or_introduced``: the `introductions` rule may too
+        (Decision 5). Only here: the link and the relay don't know."""
         self._db.execute(
             "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status, "
-            "replica, instance, pinned_only, no_fallback) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "replica, instance, pinned_only, no_fallback, or_introduced) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 invite_id,
                 group_id,
@@ -2435,6 +2473,7 @@ class Store:
                 instance,
                 int(pinned_only),
                 int(no_fallback),
+                int(or_introduced),
             ),
         )
 
@@ -2444,7 +2483,7 @@ class Store:
     def invite(self, invite_id: str) -> dict[str, Any] | None:
         row = self._one(
             "SELECT invite_id, group_id, expires_at, max_uses, status, replica, instance, "
-            "pinned_only, no_fallback "
+            "pinned_only, no_fallback, or_introduced "
             "FROM invites WHERE invite_id = ?",
             invite_id,
         )
@@ -2453,7 +2492,7 @@ class Store:
     def invites(self, status: str) -> list[dict[str, Any]]:
         rows = self._all(
             "SELECT invite_id, group_id, expires_at, max_uses, status, replica, instance, "
-            "pinned_only, no_fallback "
+            "pinned_only, no_fallback, or_introduced "
             "FROM invites WHERE status = ? ORDER BY created_at",
             status,
         )
@@ -2467,7 +2506,107 @@ class Store:
         out["instance"] = row[6]
         out["pinned_only"] = bool(row[7])
         out["no_fallback"] = bool(row[8])
+        out["or_introduced"] = bool(row[9])
         return out
+
+    _INTRO_COLUMNS = (
+        "intro_id",
+        "group_id",
+        "introducer",
+        "instance_id",
+        "introduced",
+        "issued_at",
+        "expires_at",
+        "origin",
+        "object",
+        "sig_key",
+        "received_at",
+        "status",
+        "request_id",
+    )
+
+    def _intro_rows(self, where: str, *args: Any) -> list[dict[str, Any]]:
+        rows = self._all(
+            f"SELECT {', '.join(self._INTRO_COLUMNS)} FROM introductions WHERE {where} "  # noqa: S608
+            "ORDER BY received_at, intro_id",
+            *args,
+        )
+        return [dict(zip(self._INTRO_COLUMNS, r, strict=True)) for r in rows]
+
+    def add_introduction(self, row: dict[str, Any]) -> None:
+        """A checked introduction (ADR-007 Decision 5), ``unused``. Its row is
+        also the ledger entry for its ``intro_id``."""
+        self._db.execute(
+            f"INSERT INTO introductions ({', '.join(self._INTRO_COLUMNS)}) "  # noqa: S608
+            f"VALUES ({', '.join('?' for _ in self._INTRO_COLUMNS)})",
+            [row.get(c) for c in self._INTRO_COLUMNS],
+        )
+
+    def introduction(self, intro_id: str) -> dict[str, Any] | None:
+        rows = self._intro_rows("intro_id = ?", intro_id)
+        return rows[0] if rows else None
+
+    def introductions_count(self) -> int:
+        row = self._one("SELECT COUNT(*) FROM introductions")
+        return 0 if row is None else int(row[0])
+
+    def unused_introductions(self, *, introduced: str, now: int) -> list[dict[str, Any]]:
+        """The unused, unexpired introductions of ``introduced``."""
+        return self._intro_rows(
+            "introduced = ? AND status = 'unused' AND expires_at > ?", introduced, now
+        )
+
+    def unused_from(self, introducer: str, now: int) -> int:
+        """How many unused, unexpired introductions ``introducer`` has waiting."""
+        row = self._one(
+            "SELECT COUNT(*) FROM introductions "
+            "WHERE introducer = ? AND status = 'unused' AND expires_at > ?",
+            introducer,
+            now,
+        )
+        return 0 if row is None else int(row[0])
+
+    def set_introduction_status(
+        self, intro_id: str, status: str, request_id: str | None = None, *, expect: str = "unused"
+    ) -> bool:
+        """Move an introduction from ``expect`` to ``status`` (``used``, with
+        the request that used it, or ``void``). False if it had moved on."""
+        cur = self._db.execute(
+            "UPDATE introductions SET status = ?, request_id = COALESCE(?, request_id) "
+            "WHERE intro_id = ? AND status = ?",
+            (status, request_id, intro_id, expect),
+        )
+        return cur.rowcount == 1
+
+    def void_introductions(
+        self,
+        *,
+        group_id: str | None = None,
+        introducer: str | None = None,
+        introduced: str | None = None,
+    ) -> int:
+        """Void the unused introductions that match every given field."""
+        clauses, args = ["status = 'unused'"], []
+        for column, value in (
+            ("group_id", group_id),
+            ("introducer", introducer),
+            ("introduced", introduced),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                args.append(value)
+        cur = self._db.execute(
+            f"UPDATE introductions SET status = 'void' WHERE {' AND '.join(clauses)}",  # noqa: S608
+            args,
+        )
+        return cur.rowcount
+
+    def purge_introductions(self, expired_before: int) -> int:
+        """Forget introductions that expired before ``expired_before``:
+        the ledger keeps each until ``expires_at + 300``."""
+        return self._db.execute(
+            "DELETE FROM introductions WHERE expires_at < ?", (expired_before,)
+        ).rowcount
 
     def set_invite_status(self, invite_id: str, status: str) -> None:
         self._db.execute("UPDATE invites SET status = ? WHERE invite_id = ?", (status, invite_id))
@@ -2545,6 +2684,9 @@ class Store:
         "instances",
         "owner_domain",
         "mailbox_id",
+        "introducer",
+        "intro_id",
+        "intro_group",
     )
 
     def add_auto_connection(self, row: dict[str, Any]) -> None:

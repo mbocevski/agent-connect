@@ -50,7 +50,7 @@ from agentconnect.runtime.trust import (
     KindSpec,
     Request,
 )
-from agentconnect.store import MAX_LISTINGS_SEEN
+from agentconnect.store import MAX_LISTINGS_SEEN, GroupRow
 from agentconnect_harness.fake_directory import FakeDirectory
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
@@ -3745,3 +3745,288 @@ async def test_a_connection_made_before_its_mailbox_was_kept_uses_its_knock_row(
         "identity": bob.identity,
         "instances": ["a" * 16],
     } in intents
+
+
+# -- introductions (ADR-007 Decision 5) -----------------------------------------------
+
+
+class Peer:
+    """An introducer B outside any runtime: its client and instance."""
+
+    def __init__(self, world: World) -> None:
+        identity = ac.Identity._generate_for_testing(world.rng.getrandbits(63))
+        instance = identity._create_instance_for_testing(world.rng.getrandbits(63), world.now)
+        self.client = ac.Client._for_testing(
+            None, instance.to_secret_bytes(), world.rng.getrandbits(63)
+        )
+        self.client._set_time_for_testing(world.now)
+        self.identity = self.client.identity
+        self.key = instance.public_key
+        self.instance = instance.instance_id_hex
+
+
+def pair(world: World, owner: Node, b: Peer, *, verified: bool = True) -> str:
+    """A group of two in ``owner``'s store: the owner and ``b``."""
+    gid = b64(world.rng.randbytes(16))
+    store = owner.engine.store
+    store.add_group(GroupRow(gid, "pair", "", {}, "none", "active", False, None, 0, 0, 0, 0))
+    store.set_members(gid, {owner.engine.me: ("owner", []), b.identity: ("member", [])})
+    store.set_verified(gid, b.identity, verified)
+    return gid
+
+
+def introduce(  # noqa: PLR0913
+    world: World,
+    owner: Node,
+    gid: str,
+    b: Peer,
+    introduced: str,
+    *,
+    origin: str = "human",
+    lifetime: int = 600,
+    issued_at: int | None = None,
+    data: bytes | None = None,
+    key: bytes | None = None,
+) -> None:
+    """B's introduction of ``introduced``, as ``owner``'s daemon receives it."""
+    if data is None:
+        data = b.client.create_introduction(
+            unb64(gid),
+            owner.engine.me,
+            introduced,
+            issued_at=world.now if issued_at is None else issued_at,
+            lifetime_secs=lifetime,
+            origin=origin,
+        )
+    inner = {
+        "v": 0,
+        "kind": "control.introduction",
+        "sender": b.identity,
+        "instance_id": b.instance,
+        "origin": origin,
+        "to": [owner.engine.me],
+        "body": {"introduction": json.loads(data)},
+    }
+    event = {
+        "sender": {
+            "identity": b.identity,
+            "instance_id_hex": b.instance,
+            "signature_key": b.key if key is None else key,
+        }
+    }
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    owner.engine.introductions.on_message(group, event, inner)
+
+
+def intro_owner(world: World, b: Peer, **fields: Any) -> Node:
+    owner = world.node("owner", knock_opened_per_door_per_minute=50)
+    rules_on(owner)
+    rule: dict[str, Any] = {"from": [b.identity], **_INTRO_FIELDS, **fields}
+    put_rule(owner, "intros", "introductions", **rule)
+    return owner
+
+
+_INTRO_FIELDS: dict[str, Any] = {"require_verified": True, "accept_agent": False}
+
+
+def intro_drops(owner: Node) -> list[str]:
+    return [
+        str(r["reason"])
+        for r in owner.engine.store.audit(limit=10_000)
+        if r["kind"] == "control.introduction"
+    ]
+
+
+async def test_an_introduced_identity_is_approved_when_it_knocks(world: World) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c.identity)
+    (received,) = owner.events("introduction_received")
+    assert (received["introducer"], received["introduced"]) == (b.identity, c.identity)
+    row = await rule_knock(world, owner, c)
+    assert (row["status"], row["rule"], row["anchor"]) == ("approving", "intros", "introduction")
+    (used,) = owner.events("introduction_used")
+    assert used["introducer"] == b.identity
+    added = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    connection = owner.engine.store.auto_connections(added)[c.identity]
+    assert (connection["introducer"], connection["intro_group"]) == (b.identity, gid)
+    (shown,) = owner.engine.rules.automatic()
+    assert shown["detail"] == f"introduced by {fingerprint(b.identity)}"
+    # Used once: another knock of C's waits for the human.
+    world.clock.advance(601)
+    again = await rule_knock(world, owner, c)
+    assert again["status"] == "pending"
+
+
+async def test_an_introduction_from_a_peer_no_rule_lists_is_ignored(world: World) -> None:
+    b, other, c = Peer(world), Peer(world), world.knocker_client()
+    owner = intro_owner(world, other)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c.identity)
+    assert intro_drops(owner) == ["introduction:no_rule"]
+    assert owner.events("introduction_received") == []
+    assert (await rule_knock(world, owner, c))["status"] == "pending"
+
+
+async def test_an_unverified_introducer_is_ignored_unless_the_rule_allows_it(
+    world: World,
+) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b, verified=False)
+    introduce(world, owner, gid, b, c.identity)
+    assert intro_drops(owner) == ["introduction:no_rule"]
+    rule = owner.engine.store.trust_rule("intros")
+    assert rule is not None
+    owner.engine.store.put_trust_rule(
+        {**rule, "fields": {**rule["fields"], "require_verified": False}}
+    )
+    introduce(world, owner, gid, b, c.identity)
+    assert (await rule_knock(world, owner, c))["anchor"] == "introduction"
+
+
+async def test_an_introduction_an_agent_asked_for_is_ignored(world: World) -> None:
+    """accept_agent can't be set yet (no restricted profile): fail closed."""
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c.identity, origin="agent")
+    assert intro_drops(owner) == ["introduction:no_rule"]
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("expired", "introduction:expired"),
+        ("ahead", "introduction:stale_timestamp"),
+        ("forged", "introduction:signature"),
+        ("no_key", "introduction:malformed"),
+        ("crowd", "introduction:group"),
+    ],
+)
+async def test_a_bad_introduction_is_dropped_silently(world: World, case: str, reason: str) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    if case == "expired":
+        introduce(world, owner, gid, b, c.identity, issued_at=world.now - 700)
+    elif case == "ahead":
+        introduce(world, owner, gid, b, c.identity, issued_at=world.now + 301)
+    elif case == "forged":
+        introduce(world, owner, gid, b, c.identity, key=Peer(world).key)
+    elif case == "no_key":
+        introduce(world, owner, gid, b, c.identity, key=b"")
+    else:
+        members = {owner.engine.me: ("owner", []), b.identity: ("member", [])}
+        members[world.knocker_client().identity] = ("member", [])
+        owner.engine.store.set_members(gid, members)
+        introduce(world, owner, gid, b, c.identity)
+    assert intro_drops(owner) == [reason]
+    assert owner.events("introduction_received") == []
+
+
+async def test_a_replayed_introduction_is_dropped(world: World) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    data = b.client.create_introduction(
+        unb64(gid),
+        owner.engine.me,
+        c.identity,
+        issued_at=world.now,
+        lifetime_secs=600,
+        origin="human",
+    )
+    introduce(world, owner, gid, b, c.identity, data=data)
+    introduce(world, owner, gid, b, c.identity, data=data)
+    assert intro_drops(owner) == ["introduction:replay"]
+
+
+async def test_a_knock_older_than_the_introduction_doesnt_match(world: World) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    door = world.door()
+    sealed, _ = c.create_knock(door.id, door.public_key, "C", ts=world.now - 301)
+    world.clock.advance(1)
+    introduce(world, owner, gid, b, c.identity)
+    await owner.deliver(owner.add_door(door), sealed)
+    (row,) = owner.engine.store.knock_requests()
+    assert (row["status"], row["rule"]) == ("pending", None)
+
+
+async def test_one_unused_introduction_per_identity_and_eight_per_introducer(
+    world: World,
+) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c.identity)
+    introduce(world, owner, gid, b, c.identity)
+    unused = owner.engine.store.unused_introductions(introduced=c.identity, now=world.now)
+    assert len(unused) == 1  # the newer replaced the older
+    for _ in range(7):
+        introduce(world, owner, gid, b, world.knocker_client().identity)
+    assert owner.engine.store.unused_from(b.identity, world.now) == 8
+    introduce(world, owner, gid, b, world.knocker_client().identity)
+    assert intro_drops(owner) == ["introduction:too_many"]
+    introduce(world, owner, gid, b, c.identity)  # a replacement still fits
+    assert owner.engine.store.unused_from(b.identity, world.now) == 8
+
+
+async def test_an_introducer_who_leaves_voids_its_introductions(world: World) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c.identity)
+    owner.engine.store.set_members(gid, {owner.engine.me: ("owner", [])})
+    owner.engine.groups.member_gone(gid, {b.identity})
+    assert owner.engine.store.unused_introductions(introduced=c.identity, now=world.now) == []
+    assert (await rule_knock(world, owner, c))["status"] == "pending"
+
+
+async def test_an_introduced_peer_cant_introduce_until_it_is_pinned(world: World) -> None:
+    """One hop: a connection an introduction made isn't an introducer,
+    verified or not, until a pin moves it to another anchor."""
+    b, c_peer = Peer(world), Peer(world)
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c_peer.identity)
+    rule = owner.engine.store.trust_rule("intros")
+    assert rule is not None
+    owner.engine.store.put_trust_rule(
+        {**rule, "fields": {**rule["fields"], "from": [b.identity, c_peer.identity]}}
+    )
+    # C's connection, in its own group of two with the owner, by introduction.
+    cg = pair(world, owner, c_peer)
+    owner.engine.store.add_auto_connection(
+        {
+            "group_id": cg,
+            "identity": c_peer.identity,
+            "rule": "intros",
+            "anchor": "introduction",
+            "via": "knock",
+            "request_id": "r-c",
+            "rule_hash": "h",
+            "approved_at": world.now,
+        }
+    )
+    d = world.knocker_client()
+    introduce(world, owner, cg, c_peer, d.identity)
+    assert intro_drops(owner)[-1] == "introduction:one_hop"
+    owner.engine.store.move_auto_connection(
+        cg, c_peer.identity, rule="pinned", anchor="pinned", rule_hash="h2", expires_at=None
+    )
+    introduce(world, owner, cg, c_peer, d.identity)
+    assert [e["introducer"] for e in owner.events("introduction_received")][-1] == c_peer.identity
+
+
+async def test_the_agent_cant_send_a_raw_introduction(world: World) -> None:
+    b = Peer(world)
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    with pytest.raises((DaemonError, ApiError)) as e:
+        owner.engine.send_message(gid, {"introduction": {}}, kind="control.introduction")
+    assert "kind" in str(e.value)
