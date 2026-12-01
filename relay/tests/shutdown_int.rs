@@ -6,6 +6,10 @@
 //! the next start applied the crash replay floor (as PID 1 in a container
 //! the signal was ignored instead). Integration tier (`just test-int`): real
 //! processes, real time.
+//!
+//! The databases are on tmpfs where there is one. The test is about signals,
+//! not durability, and hundreds of starts on fresh databases otherwise wait
+//! mostly for the disk: on a slow one they pass nextest's time limit.
 
 mod common;
 
@@ -22,7 +26,9 @@ const RUNS: usize = 300;
 /// Start a relay on a fresh database, signal it the moment it listens and
 /// check how it stopped.
 fn stop_right_after_listening(signal: &str) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
     let db = dir.path().join("relay.db");
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentconnect-relay"))
         .env("AC_RELAY_ADDR", "127.0.0.1:0")
