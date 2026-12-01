@@ -28,7 +28,14 @@ from agentconnect.isolation import PeerCred, PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.agent import AgentApi
-from agentconnect.runtime.api import RESTRICTED_SOCKET, ROUTE_SPECS, ApiServer, Connection
+from agentconnect.runtime.api import (
+    MAX_AGENT_REQUESTS,
+    MAX_RESTRICTED_REQUESTS,
+    RESTRICTED_SOCKET,
+    ROUTE_SPECS,
+    ApiServer,
+    Connection,
+)
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.tokens import (
     API_TOKEN_FILE,
@@ -367,3 +374,18 @@ async def test_the_restricted_token_reads_the_tiers_events_by_its_own_sequence(
         409,
         "no_sse_adapter",
     )
+
+
+async def test_the_restricted_token_has_its_own_request_cap(tier: Tier) -> None:
+    """The tier's requests in progress count against a cap of their own,
+    not the main agent's."""
+    tier.tier_group()
+    tier.server._restricted_requests = MAX_RESTRICTED_REQUESTS
+    assert await tier.refused("restricted", "GET", "/v0/groups", restricted=True) == (
+        503,
+        "busy",
+    )
+    assert "groups" in await tier.call("agent", "GET", "/v0/groups")
+    tier.server._restricted_requests = 0
+    tier.server._agent_requests = MAX_AGENT_REQUESTS
+    assert "groups" in await tier.call("restricted", "GET", "/v0/groups", restricted=True)

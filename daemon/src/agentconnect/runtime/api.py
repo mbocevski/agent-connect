@@ -98,6 +98,9 @@ EVICT_AFTER = 0.5
 # only the human's UIDs may use it), so only they can use up its 16.
 MAX_AGENT_REQUESTS = 48
 MAX_HUMAN_REQUESTS = 16
+# The restricted tier's token has its own: a stranger's agent can't use up
+# the main agent's requests, nor the main agent the tier's.
+MAX_RESTRICTED_REQUESTS = 16
 # Event streams (GET /v0/events as SSE) per peer UID in the
 # separate-OS-user mode: one agent user can't hold every agent request.
 MAX_STREAMS_PER_PEER = 16
@@ -223,6 +226,7 @@ class Connection:
 
     agent: bool = False
     human: bool = False
+    tier: bool = False  # counts as a restricted-token request
     # Came in on the restricted tier's socket: only its token is taken there.
     restricted: bool = False
 
@@ -1641,6 +1645,7 @@ class ApiServer:
         self._polls: dict[str, int] = {}  # long polls waiting, per token scope
         self._agent_requests = 0  # agent-token requests in progress
         self._human_requests = 0  # human-token requests in progress
+        self._restricted_requests = 0  # restricted-token requests in progress
         self._pending: list[Pending] = []  # still sending, oldest first
         self._idle = asyncio.Event()
         self._idle.set()
@@ -2247,7 +2252,12 @@ class ApiServer:
                 if route.human:
                     raise ApiError(403, "human_only", "this operation needs the human token")
                 raise ApiError(404, "not_found", "no such endpoint")
-            if scope == "agent" and conn is not None:
+            if scope == "restricted" and conn is not None:
+                if self._restricted_requests >= MAX_RESTRICTED_REQUESTS:
+                    raise ApiError(503, "busy", "too many restricted requests")
+                self._restricted_requests += 1
+                conn.tier = True
+            elif scope == "agent" and conn is not None:
                 if self._agent_requests >= MAX_AGENT_REQUESTS:
                     raise ApiError(503, "busy", "too many agent requests")
                 self._agent_requests += 1
@@ -2334,6 +2344,8 @@ class ApiServer:
                 self._agent_requests -= 1
             if conn.human:
                 self._human_requests -= 1
+            if conn.tier:
+                self._restricted_requests -= 1
             self._unpend(pending)
             self._connections -= 1
             if self._connections == 0:
