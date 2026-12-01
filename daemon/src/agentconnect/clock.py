@@ -112,6 +112,14 @@ class FakeClock:
         with self._lock:
             return len([s for s in self._sleepers if id(s[2]) not in self._deadlines])
 
+    def next_wake(self) -> float | None:
+        """Seconds until the earliest waiting :meth:`sleep` is due, not
+        counting deadlines, or ``None`` when none is waiting: a test can
+        let a retry run without moving time past anything else."""
+        with self._lock:
+            due = [s[0] for s in self._sleepers if id(s[2]) not in self._deadlines]
+            return None if not due else max((min(due) - self._now).total_seconds(), 0.0)
+
     async def sleep(self, seconds: float, *, deadline: bool = False) -> None:
         await self._sleep(lambda now: now + timedelta(seconds=max(seconds, 0)), deadline)
 

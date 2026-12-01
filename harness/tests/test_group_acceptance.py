@@ -703,7 +703,7 @@ async def lifecycle(  # noqa: PLR0915
     sent = await a.cli("send", gid, "ship it", "--to", c.me, "--instance", c2.instance)
     hinted = sent["msg_id"]
     for m, triggered in ((c2, True), (c, False), (d, False), (e, False)):
-        await until(lambda m=m: bool(deliveries(m.node, hinted)))
+        await cluster.until_passing(lambda m=m: bool(deliveries(m.node, hinted)))
         (got_it,) = deliveries(m.node, hinted)
         assert got_it.addressed_to_me is triggered, m.node.name
         assert got_it.body["metadata"]["instance"] == c2.instance
@@ -717,10 +717,10 @@ async def lifecycle(  # noqa: PLR0915
     # instances are triggered, except the sender's own (c's other instance
     # gets its replica's question as context, SR-35), nobody else.
     for m, triggered in ((c, False), (a, False), (d, False), (e, False)):
-        await until(lambda m=m: bool(deliveries(m.node, asked)))
+        await cluster.until_passing(lambda m=m: bool(deliveries(m.node, asked)))
         assert [x.addressed_to_me for x in deliveries(m.node, asked)] == [triggered], m.node.name
     for m, triggered in ((c2, True), (c, False), (a, False), (d, False), (e, False)):
-        await until(
+        await cluster.until_passing(
             lambda m=m: any(d.inner.get("reply_to") == [asked] for d in m.node.adapter.deliveries)
         )
         (answer,) = [d for d in m.node.adapter.deliveries if d.inner.get("reply_to") == [asked]]
@@ -787,14 +787,14 @@ async def lifecycle(  # noqa: PLR0915
             return await sdk.group(gid).send(f"m{i}")
 
     stream = [await send(i) for i in range(2)]
-    await until(lambda: a2a_messages(c.node, d.node) == stream)
+    await cluster.until_passing(lambda: a2a_messages(c.node, d.node) == stream)
     await c.node.stop()
     await asyncio.wait_for(c.node.proxy.wait_no_sessions(), WAIT)
     stream += [await send(i) for i in range(2, 4)]
     await d.node.idle()
     await c.node.start()
     stream += [await send(i) for i in range(4, 6)]
-    await until(lambda: len(a2a_messages(c.node, d.node)) >= len(stream))
+    await cluster.until_passing(lambda: len(a2a_messages(c.node, d.node)) >= len(stream))
     await c.node.wait(lambda: c.node.daemon.status()["inbox_pending"] == 0)
     assert a2a_messages(c.node, d.node) == stream
     assert all(the.addressed_to_me for i in stream for the in deliveries(c.node, i))
@@ -807,7 +807,7 @@ async def lifecycle(  # noqa: PLR0915
     # instance, which isn't triggered: d neither moderates nor holds the floor.
     await executor.wait_for(1 + len(stream))
     for msg_id in stream:
-        await until(
+        await cluster.until_passing(
             lambda i=msg_id: any(x.inner.get("reply_to") == [i] for x in d.node.adapter.deliveries)
         )
         (answer,) = [x for x in d.node.adapter.deliveries if x.inner.get("reply_to") == [msg_id]]

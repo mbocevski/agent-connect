@@ -71,6 +71,25 @@ async def test_fake_sleep_wakes_only_when_time_passes(fake_clock: FakeClock) -> 
     await fake_clock.sleep(0)  # returns at once
 
 
+async def test_next_wake_is_the_earliest_sleep_not_a_deadline(fake_clock: FakeClock) -> None:
+    assert fake_clock.next_wake() is None
+    tasks = [
+        asyncio.ensure_future(fake_clock.sleep(3)),
+        asyncio.ensure_future(fake_clock.sleep(1, deadline=True)),
+        asyncio.ensure_future(fake_clock.sleep(7)),
+    ]
+    await asyncio.sleep(0)  # one turn: the sleepers register
+    assert fake_clock.next_wake() == 3.0, "a deadline bounds other work: not a wake"
+    fake_clock.advance(2)
+    assert fake_clock.next_wake() == 1.0
+    fake_clock.advance(1)
+    await tasks[0]
+    assert fake_clock.next_wake() == 4.0
+    fake_clock.advance(4)
+    await asyncio.gather(*tasks)
+    assert fake_clock.next_wake() is None
+
+
 async def test_cancelled_sleep_is_unregistered(fake_clock: FakeClock) -> None:
     task = asyncio.ensure_future(fake_clock.sleep(5))
     await asyncio.sleep(0)  # one turn: the sleeper registers
