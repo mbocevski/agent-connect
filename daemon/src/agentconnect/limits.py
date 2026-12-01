@@ -25,6 +25,7 @@ window, separately for what is received (inbound) and what is queued
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -44,6 +45,10 @@ MAX_KEYS = 50_000  # rate windows tracked at most (least recently used go first)
 SWEEP_FLOOR = 256  # sweep emptied windows once more than this many are tracked
 MAX_TASK_ID = 256  # longer taskIds get no task budget
 U32_MAX = 2**32 - 1  # SPEC 7.2: `hop` is a u32
+# SPEC 7.2: every integer fits 64 bits, signed or not, so every runtime holds
+# it exactly (the Rust runtime has no wider integer).
+INT_MIN = -(2**63)
+INT_MAX = 2**64 - 1
 MAX_DEPTH = 64  # SPEC 7.2: nesting of the inner message, itself the first level
 # What wraps an inner message (a relay frame, an adapter payload, an API
 # reply) nests a few levels more: JSON read from them is bounded at this.
@@ -151,16 +156,25 @@ _SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def unsound(value: Any, limit: int = MAX_DEPTH) -> bool:
-    """Whether ``value`` nests past ``limit`` levels (:func:`too_deep`) or
-    holds a string, or an object key, with a lone surrogate (SPEC 7.2).
-    JSON's ``\\ud800`` escape decodes to one; no UTF-8 encoder takes it, so
-    one would fail the first store, log or adapter that writes it out.
-    Iterative, like :func:`too_deep`."""
+    """Whether ``value`` nests past ``limit`` levels (:func:`too_deep`),
+    holds a string, or an object key, with a lone surrogate, or a number no
+    runtime holds exactly: NaN, an infinity, or an integer outside 64 bits
+    (SPEC 7.2). JSON's ``\\ud800`` escape decodes to a lone surrogate; no
+    UTF-8 encoder takes it, so one would fail the first store, log or
+    adapter that writes it out. Iterative, like :func:`too_deep`."""
     stack: list[tuple[Any, int]] = [(value, 1)]
     while stack:
         node, depth = stack.pop()
         if isinstance(node, str):
             if _SURROGATE.search(node):
+                return True
+            continue
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                return True
+            continue
+        if isinstance(node, int) and not isinstance(node, bool):
+            if not INT_MIN <= node <= INT_MAX:
                 return True
             continue
         if isinstance(node, dict):
@@ -200,16 +214,51 @@ def json_too_deep(text: str, limit: int = MAX_DEPTH) -> bool:
     return max(accumulate(map(_STEP.__getitem__, brackets))) > limit
 
 
+def _no_constant(name: str) -> Any:
+    msg = f"{name} isn't JSON"
+    raise ValueError(msg)
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        msg = "number out of range"
+        raise ValueError(msg)
+    return value
+
+
+def _int64(text: str) -> int:
+    # A 64-bit integer has at most 20 digits: anything longer is refused
+    # before it is converted. `-0` too: the Rust runtime's parser reads it as
+    # the float -0.0, so both refuse it (no encoder writes it).
+    if (
+        text == "-0"
+        or len(text.lstrip("-")) > 20  # noqa: PLR2004
+        or not INT_MIN <= (value := int(text)) <= INT_MAX
+    ):
+        msg = "integer out of range"
+        raise ValueError(msg)
+    return value
+
+
 def loads(text: str | bytes, limit: int = MAX_DEPTH) -> Any:
-    """``json.loads`` for text a peer or the relay controls: UTF-8 only, and
-    nested at most ``limit`` levels, checked before the parser runs
-    (:func:`json_too_deep`). Raises ``ValueError``."""
+    """``json.loads`` for text a peer or the relay controls: UTF-8 only,
+    nested at most ``limit`` levels (checked before the parser runs,
+    :func:`json_too_deep`), and only what every runtime holds exactly: no
+    NaN or Infinity (they aren't JSON), no float past the largest double,
+    no integer outside 64 bits and no lone surrogate (SPEC 7.2). Raises
+    ``ValueError``."""
     if isinstance(text, bytes | bytearray):
         text = bytes(text).decode("utf-8")
     if json_too_deep(text, limit):
         msg = "JSON nested too deep"
         raise ValueError(msg)
-    return json.loads(text)
+    value = json.loads(text, parse_constant=_no_constant, parse_float=_finite, parse_int=_int64)
+    # The depth is checked, so this finds only a lone surrogate.
+    if unsound(value, limit):
+        msg = "lone surrogate"
+        raise ValueError(msg)
+    return value
 
 
 def parse_inner(plaintext: bytes | str) -> dict[str, Any] | None:

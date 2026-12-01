@@ -382,6 +382,59 @@ fn deep_json_is_refused_before_the_parser_runs() {
 }
 
 #[test]
+fn loads_refuses_what_isnt_exact_json() {
+    for text in [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e400",
+        "-1e400",
+        "18446744073709551616",
+        "-9223372036854775809",
+        r#"{"n": 123456789012345678901234567890}"#,
+        r#"[1, [2, {"x": -100000000000000000000}]]"#,
+        r#""\ud800""#,
+        r#""\udc00""#,
+        r#"{"\ud800": 1}"#,
+        "-0",
+        r#"{"hop": -0}"#,
+    ] {
+        assert!(loads(text.as_bytes(), MAX_DEPTH).is_err(), "{text}");
+        let inner = format!(r#"{{"kind": "a2a.message", "x": {text}}}"#);
+        assert!(parse_inner(inner.as_bytes()).is_none(), "{text}");
+    }
+    assert!(matches!(
+        loads(b"[18446744073709551616]", MAX_DEPTH),
+        Err(LoadError::IntOutOfRange)
+    ));
+}
+
+#[test]
+fn loads_keeps_the_edges_it_can_hold() {
+    for (text, want) in [
+        ("18446744073709551615", json!(u64::MAX)),
+        ("-9223372036854775808", json!(i64::MIN)),
+        ("1e-400", json!(0.0)),
+        ("-0.0", json!(-0.0)),
+        ("1e20", json!(1e20)),
+        (
+            "12345678901234567890.5",
+            json!(12_345_678_901_234_567_890.5_f64),
+        ),
+        (r#""\ud83d\ude00""#, json!("\u{1f600}")),
+        (
+            r#"{"s": "123456789012345678901234567890", "\"k": -1}"#,
+            json!({"s": "123456789012345678901234567890", "\"k": -1}),
+        ),
+    ] {
+        assert_eq!(loads(text.as_bytes(), MAX_DEPTH).unwrap(), want, "{text}");
+    }
+    assert!(!int_out_of_range(
+        br#""no \" 99999999999999999999999 here""#
+    ));
+}
+
+#[test]
 fn inner_bounds() {
     let long = "x".repeat(MAX_RECIPIENT_LEN);
     let longer = "x".repeat(MAX_RECIPIENT_LEN + 1);

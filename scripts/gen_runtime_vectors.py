@@ -30,6 +30,8 @@ from agentconnect.limits import (
     content_problem,
     inner_problem,
     json_too_deep,
+    loads,
+    parse_inner,
     part_kind,
     valid_hop,
 )
@@ -57,6 +59,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "testdata" / "runtime-leaves.json"
 POLICY_OUT = ROOT / "testdata" / "runtime-policy.json"
 SCHEMAS_OUT = ROOT / "testdata" / "runtime-schemas.json"
+JSON_OUT = ROOT / "testdata" / "runtime-json.json"
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 ALPHABET = ['"', "\\", "[", "]", "{", "}", ",", ":", "a", " ", "\n", "é", "\U0001f600"]
@@ -1069,12 +1072,123 @@ def schemas_vectors() -> dict[str, Any]:
     }
 
 
+# Texts at JSON's edges, where the runtimes' parsers differ unless loads
+# refuses: NaN and the infinities, floats that overflow or underflow,
+# integers at and past 64 bits, -0, lone and paired surrogates.
+JSON_EDGES = [
+    "NaN",
+    "Infinity",
+    "-Infinity",
+    "nan",
+    "inf",
+    "1e400",
+    "-1e400",
+    "1e-400",
+    "-0.0",
+    "0.0",
+    "1.7976931348623157e308",
+    "1.7976931348623159e308",
+    "5e-324",
+    "2.5e-324",
+    str(2**64 - 1),
+    str(2**64),
+    str(-(2**63)),
+    str(-(2**63) - 1),
+    str(2**63),
+    "0",
+    "-0",
+    "00",
+    "-",
+    "1.",
+    ".5",
+    "1e",
+    "123456789012345678901234567890",
+    "-123456789012345678901234567890",
+    '"\\ud800"',
+    '"\\udbff"',
+    '"\\udc00"',
+    '"\\udfff"',
+    '"\\ud83d\\ude00"',
+    '"\\ude00\\ud83d"',
+    '"\\ud83d"',
+    '"a\\ud800b"',
+    '"\\u0000"',
+    '"\\u00e9"',
+    '"18446744073709551616"',
+    '"\\""',
+    "true",
+    "null",
+    "[]",
+    "{}",
+]
+
+
+def _json_atom(rng: random.Random) -> str:
+    return (
+        rng.choice(JSON_EDGES)
+        if rng.random() < 0.5
+        else rng.choice(['"x"', "1", "-2", "3.5", "true"])
+    )
+
+
+def _json_doc(rng: random.Random, depth: int = 0) -> str:
+    if depth > 3 or rng.random() < 0.3:
+        return _json_atom(rng)
+    if rng.random() < 0.5:
+        return "[" + ", ".join(_json_doc(rng, depth + 1) for _ in range(rng.randint(0, 3))) + "]"
+    # Key names (escapes as JSON writes them), numbered so none repeats.
+    names = ["k", "\\ud800", "n", "\\ud83d\\ude00", "-0"]
+    return (
+        "{"
+        + ", ".join(
+            f'"{rng.choice(names)}{i}": {_json_doc(rng, depth + 1)}'
+            for i in range(rng.randint(0, 3))
+        )
+        + "}"
+    )
+
+
+def _json_case(text: str) -> dict[str, Any]:
+    case: dict[str, Any] = {"text": text}
+    try:
+        case["value"] = loads(text)
+    except ValueError:
+        case["refused"] = True
+    if text.startswith("{"):
+        case["inner"] = parse_inner(text) is not None
+    return case
+
+
+def json_vectors() -> dict[str, Any]:
+    """``agentconnect.limits.loads`` at JSON's edges, for
+    ``testdata/runtime-json.json``."""
+    rng = random.Random(SEED + 3)  # noqa: S311 - test vectors, not secrets
+    texts = (
+        list(JSON_EDGES)
+        + ["[" + e + "]" for e in JSON_EDGES]
+        + ['{"x": ' + e + "}" for e in JSON_EDGES]
+    )
+    texts += [_json_doc(rng) for _ in range(300)]
+    return {
+        "description": (
+            "What the Python runtime's loads (agentconnect.limits) makes of JSON at its edges: "
+            "NaN and the infinities, floats that overflow, integers at and past 64 bits, -0, lone "
+            "and paired surrogates, each alone, in an array and in an object, and in random "
+            "documents. refused is true where loads refuses; otherwise value is what it parsed. "
+            "inner is parse_inner's answer for an object. The Rust runtime must answer the same "
+            "(ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "loads": [_json_case(t) for t in texts],
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
         OUT: render(),
         POLICY_OUT: render(policy_vectors()),
         SCHEMAS_OUT: render(schemas_vectors()),
+        JSON_OUT: render(json_vectors()),
     }
 
 
