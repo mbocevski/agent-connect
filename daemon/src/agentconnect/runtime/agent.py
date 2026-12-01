@@ -46,13 +46,22 @@ def a2a_text(group_id: str, text: str, human: bool) -> dict[str, Any]:
 class AgentApi:
     """The agent-scope operation set over one engine."""
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, *, restricted: bool = False) -> None:
         self._engine = engine
+        # The restricted tier's agent (ADR-007 Decision 6): it sees the tier's
+        # groups and nothing else; the main agent never sees those.
+        self._restricted = restricted
+
+    def _shown(self, group_id: str) -> bool:
+        if self._restricted:
+            return self._engine.visible_to_restricted(group_id)
+        return not self._engine.hidden_from_agent(group_id)
 
     def _visible(self, group_id: str) -> str:
         """An approved knock's group is the agent's once the knocker is in
-        (docs/discovery.md): until then it doesn't exist for the agent."""
-        if self._engine.hidden_from_agent(group_id):
+        (docs/discovery.md): until then it doesn't exist for the agent. A
+        tier group exists for the restricted agent alone."""
+        if not self._shown(group_id):
             raise DaemonError("not_found", "no such active group")
         return group_id
 
@@ -66,7 +75,7 @@ class AgentApi:
 
     async def list_groups(self) -> dict[str, Any]:
         groups = self._engine.list_groups()
-        return {"groups": [g for g in groups if not self._engine.hidden_from_agent(g["group_id"])]}
+        return {"groups": [g for g in groups if self._shown(g["group_id"])]}
 
     async def create_group(
         self, name: str, purpose: str = "", *, require_verified: bool = False

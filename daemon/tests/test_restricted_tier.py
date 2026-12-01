@@ -1,0 +1,187 @@
+"""The restricted tier's walls (ADR-007 Decision 6): a third token for a
+restricted agent, its own socket, and tier groups that exist for that token
+alone. A tier group is invisible to the main agent token, and the restricted
+token reaches nothing else."""
+
+from __future__ import annotations
+
+import os
+import random
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agentconnect.clock import FakeClock
+from agentconnect.config import Config
+from agentconnect.identity import Seeded
+from agentconnect.isolation import PeerCred, PeerGate
+from agentconnect.keystore import FileKeystore
+from agentconnect.runtime import ApiError, Options, Runtime
+from agentconnect.runtime.api import ROUTE_SPECS, ApiServer, Connection
+from agentconnect.runtime.engine import DaemonError
+from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE
+
+NOW = 1_800_000_000
+EUID = os.geteuid()
+GID = os.getgid()
+
+
+class FakeTransport:
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        return object() if name == "socket" else default
+
+
+class Tier:
+    """A runtime whose gate admits ``uid`` as the connecting peer."""
+
+    def __init__(self, tmp_path: Path, rng: random.Random) -> None:
+        self.tier_uid = rng.randrange(20_000, 60_000)
+        self.agent_uid = self.tier_uid + 1
+        self.peer = {"uid": self.tier_uid}
+        config = Config(
+            relay_url="ws://127.0.0.1:1",
+            relay_host="127.0.0.1:1",
+            data_dir=tmp_path / "data",
+            keystore="file",
+        )
+        self.rt = Runtime(
+            config,
+            clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
+            keystore=FileKeystore(tmp_path / "data" / "keys"),
+            options=Options(testing=Seeded(rng.getrandbits(63))),
+            serve_api=False,
+        )
+        self.gate = PeerGate(
+            enabled=True,
+            runtime_uid=EUID,
+            agent_uids=[self.agent_uid],
+            restricted_uids=[self.tier_uid],
+            gid=GID,
+            credentials=lambda _s: PeerCred(self.peer["uid"], GID, 1),
+        )
+        self.server = ApiServer(self.rt._engine, self.gate)
+        data = config.data_dir
+        self.tokens = {
+            scope: (data / name).read_text(encoding="ascii").strip()
+            for scope, name in (
+                ("agent", API_TOKEN_FILE),
+                ("human", HUMAN_TOKEN_FILE),
+                ("restricted", RESTRICTED_TOKEN_FILE),
+            )
+        }
+
+    async def call(
+        self, scope: str, method: str, path: str, body: bytes = b"", *, restricted: bool = False
+    ) -> Any:
+        """A request with the token of ``scope``, from that scope's user, on
+        the restricted socket or the main one; the gate admits it first."""
+        uid = {"restricted": self.tier_uid, "human": EUID}.get(scope, self.agent_uid)
+        self.peer["uid"] = uid
+        if not self.gate.admit(FakeTransport(), restricted=restricted):
+            raise ApiError(403, "peer_refused", "user refused")
+        headers = {"authorization": f"Bearer {self.tokens[scope]}"}
+        _status, out = await self.server.handle(
+            method, path, headers, body, Connection(restricted=restricted)
+        )
+        return out
+
+    async def refused(self, scope: str, method: str, path: str, **kw: Any) -> tuple[int, str]:
+        with pytest.raises((ApiError, DaemonError)) as e:
+            await self.call(scope, method, path, **kw)
+        err = e.value
+        status = err.status if isinstance(err, ApiError) else 0
+        return status, str(err.code)
+
+    def tier_group(self, name: str = "tier") -> str:
+        gid = self.rt._engine.create_group(name, "")
+        self.rt._engine.store.update_group(gid, tier=True)
+        return gid
+
+
+@pytest.fixture
+async def tier(tmp_path: Path, rng: random.Random) -> AsyncIterator[Tier]:
+    t = Tier(tmp_path, rng)
+    yield t
+    await t.rt.stop(flush=0)
+
+
+def test_the_restricted_token_is_created_private(tier: Tier) -> None:
+    path = tier.rt._engine.config.data_dir / RESTRICTED_TOKEN_FILE
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert len({tier.tokens["agent"], tier.tokens["human"], tier.tokens["restricted"]}) == 3
+
+
+async def test_each_token_answers_only_on_its_own_socket(tier: Tier) -> None:
+    gid = tier.tier_group()
+    path = f"/v0/groups/{gid}"
+    # The restricted token on the main socket, the others on the restricted one.
+    assert await tier.refused("restricted", "GET", path) == (403, "peer_refused")
+    for token in ("agent", "human"):
+        assert await tier.refused(token, "GET", path, restricted=True) == (403, "peer_refused")
+    assert (await tier.call("restricted", "GET", path, restricted=True))["group_id"] == gid
+
+
+async def test_the_restricted_token_reaches_only_its_allowlist(tier: Tier) -> None:
+    """Every route: one the tier may call answers; any other is refused
+    before its handler runs. A new route fails here until it's classified."""
+    allowed = {f"{s.method} {s.path}" for s in ROUTE_SPECS if s.restricted}
+    assert allowed == {
+        "GET /v0/groups",
+        "GET /v0/groups/{gid}",
+        "POST /v0/groups/{gid}/messages",
+        "POST /v0/groups/{gid}/leave",
+    }
+    gid = tier.tier_group()
+    for spec in ROUTE_SPECS:
+        if spec.restricted:
+            continue
+        path = spec.path
+        for name in ("gid", "rid", "invite_id", "identity", "name", "run", "msg_id", "task_id"):
+            path = path.replace("{" + name + "}", gid if name == "gid" else "x")
+        status, code = await tier.refused("restricted", spec.method, path, restricted=True)
+        assert (status, code) in ((403, "human_only"), (404, "not_found")), (spec.path, code)
+
+
+async def test_a_tier_group_is_invisible_to_the_main_agent(tier: Tier) -> None:
+    gid, own = tier.tier_group(), tier.rt._engine.create_group("own", "")
+    listed = await tier.call("agent", "GET", "/v0/groups")
+    assert [g["group_id"] for g in listed["groups"]] == [own]
+    assert (await tier.refused("agent", "GET", f"/v0/groups/{gid}"))[1] == "not_found"
+    body = b'{"text": "hello"}'
+    _status, code = await tier.refused("agent", "POST", f"/v0/groups/{gid}/messages", body=body)
+    assert code == "not_found"
+    status = await tier.call("agent", "GET", "/v0/status")
+    assert gid not in str(status)
+
+
+async def test_the_restricted_token_sees_only_tier_groups(tier: Tier) -> None:
+    gid, own = tier.tier_group(), tier.rt._engine.create_group("own", "")
+    listed = await tier.call("restricted", "GET", "/v0/groups", restricted=True)
+    assert [g["group_id"] for g in listed["groups"]] == [gid]
+    _status, code = await tier.refused("restricted", "GET", f"/v0/groups/{own}", restricted=True)
+    assert code == "not_found"
+    sent = await tier.call(
+        "restricted", "POST", f"/v0/groups/{gid}/messages", b'{"text": "hi"}', restricted=True
+    )
+    assert sent["status"] in ("queued", "held")
+    _status, code = await tier.refused(
+        "restricted", "POST", f"/v0/groups/{own}/leave", restricted=True
+    )
+    assert code == "not_found"
+
+
+async def test_outside_the_mode_the_restricted_token_is_refused(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    t = Tier(tmp_path, rng)
+    try:
+        t.server.gate = PeerGate()
+        headers = {"authorization": f"Bearer {t.tokens['restricted']}"}
+        with pytest.raises(ApiError) as e:
+            await t.server.handle("GET", "/v0/groups", headers, b"", Connection(restricted=False))
+        assert (e.value.status, e.value.code) == (403, "peer_refused")
+    finally:
+        await t.rt.stop(flush=0)
