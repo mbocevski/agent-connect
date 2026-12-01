@@ -318,14 +318,20 @@ jobs:
           # Fork and Dependabot PR tokens cannot write security events.
           upload: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
 
-  # Integration tier (`just test-int`): Postgres in docker compose, then the
-  # demos and the malicious relay double on the demo image (built here, never
-  # pushed). Not part of ci-ok until it has a track record.
+  # Integration tier (`just test-int`), as two jobs side by side: `stores` runs
+  # the ignored relay and directory tests, with Postgres in docker compose;
+  # `demos` builds the demo image (never pushed) and runs the demos and the
+  # malicious relay double on it. Not part of ci-ok until it has a track record.
   integration:
     needs: changes
     if: needs.changes.outputs.run_integration == 'true'
+    name: integration (${{ matrix.half }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [stores, demos]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -334,11 +340,13 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # The halves build different things: one cache each.
+          key: ${{ matrix.half }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: just,cargo-nextest
-      - run: just test-int
+      - run: just test-int-${{ matrix.half }}
 
   # Single required check for merge gating (.github/required-checks.txt).
   # Passes when every job succeeded or was skipped by `changes` (or, for the
