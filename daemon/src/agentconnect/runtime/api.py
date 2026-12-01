@@ -2604,17 +2604,21 @@ class ApiServer:
             self._renewal = None
         for stream in list(self._streams):
             stream.stop()
-        if self._server is not None:
-            self._server.close()
-            close_clients = getattr(self._server, "close_clients", None)  # Python 3.13+
+        # Both servers stop accepting, and drop what they accepted but haven't
+        # served, before waiting for the handlers: they share one count, so a
+        # server still accepting could keep that wait going.
+        servers = [s for s in (self._server, self._restricted_server) if s is not None]
+        for server in servers:
+            server.close()
+            close_clients = getattr(server, "close_clients", None)  # Python 3.13+
             if close_clients is not None:
                 close_clients()  # connections accepted but not yet served
+        if servers:
             await self._idle.wait()  # every connection handler has closed its transport
-            await self._server.wait_closed()
-            self._server = None
+        for server in servers:
+            await server.wait_closed()
+        self._server = None
         if self._restricted_server is not None:
-            self._restricted_server.close()
-            await self._restricted_server.wait_closed()
             self._restricted_server = None
             if self.gate.restricted_dir is not None:
                 (self.gate.restricted_dir / RESTRICTED_SOCKET).unlink(missing_ok=True)
