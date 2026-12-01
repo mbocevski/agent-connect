@@ -74,7 +74,7 @@ from agentconnect.adapter import (
     Sender,
 )
 from agentconnect.clock import Clock, unix_seconds
-from agentconnect.isolation import facade_uids, receiver_uids, resolve_gid
+from agentconnect.isolation import facade_uids, receiver_uids, resolve_gid, restricted_receiver_uids
 from agentconnect.sockets import PeerMismatchError, receiver_async_transport
 from agentconnect.tasks import cancel_and_wait
 
@@ -110,6 +110,11 @@ def _failure(e: BaseException) -> dict[str, Any]:
         "cause": None if cause is None else type(cause).__name__,
         "status": cause.response.status_code if isinstance(cause, httpx.HTTPStatusError) else None,
     }
+
+
+#: The restricted agent's base URL: its socket carries plain HTTP, so this
+#: gives only the Host header and the paths.
+RESTRICTED_URL = "http://localhost"
 
 
 @dataclass(frozen=True)
@@ -156,6 +161,21 @@ class A2AOptions:
             data_dir=config.data_dir,
         )
 
+    @staticmethod
+    def restricted_from_config(config: Config) -> A2AOptions:
+        """The restricted tier's agent: on its socket, served by a restricted
+        user, with no facade, token or other setting of the main agent's.
+        The socket carries plain HTTP; the URL gives only Host and paths."""
+        return A2AOptions(
+            local_agent_url=RESTRICTED_URL,
+            local_agent_socket=config.a2a_restricted_socket,
+            receiver_uids=restricted_receiver_uids(config),
+            card_keys=cards.load_jwks(config.a2a_card_keys_file),
+            context_messages=config.a2a_context_messages,
+            frame_text=config.a2a_frame_text,
+            reply_timeout=float(config.a2a_reply_timeout),
+        )
+
 
 @dataclass(frozen=True)
 class TaskRef:
@@ -184,8 +204,12 @@ def message_id(d: Delivery) -> str:
 class A2AAdapter:
     """See the module docstring."""
 
-    def __init__(self, options: A2AOptions, name: str = "a2a") -> None:
+    # The restricted tier's agent (ADR-007 Decision 6): its groups only.
+    restricted = False
+
+    def __init__(self, options: A2AOptions, name: str = "a2a", *, restricted: bool = False) -> None:
         self.name = name
+        self.restricted = restricted
         self.options = options
         self._seen_store: Seen | None = None
         self._send: OutboundSend | None = None
@@ -228,7 +252,7 @@ class A2AAdapter:
         in the daemon's database."""
         ref = self._tasks.get(task_id)
         if ref is None and self._store is not None:
-            row = self._store.a2a_task(task_id)
+            row = self._store.a2a_task(self._task_key(task_id))
             ref = None if row is None else TaskRef(*row)
         return ref
 
@@ -240,6 +264,11 @@ class A2AAdapter:
             d.group_id, request, d.sender.identity, d.sender.instance_id
         )
 
+    def _task_key(self, task_id: str) -> str:
+        """The task map's key: the restricted agent's apart, so a task id it
+        picks can't replace or find the main agent's task of that id."""
+        return f"restricted\0{task_id}" if self.restricted else task_id
+
     def _keep_task(self, task_id: str, ref: TaskRef) -> None:
         self._tasks[task_id] = ref
         self._tasks.move_to_end(task_id)
@@ -247,7 +276,7 @@ class A2AAdapter:
             self._tasks.popitem(last=False)
         if self._store is not None and self._clock is not None:
             self._store.a2a_task_put(
-                task_id,
+                self._task_key(task_id),
                 group_id=ref.group_id,
                 requester=ref.requester,
                 instance=ref.instance,

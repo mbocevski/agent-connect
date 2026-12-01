@@ -77,6 +77,14 @@ def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
                 restricted=True,
             )
         )
+    if config.a2a_restricted_socket is not None:
+        from agentconnect.a2a_adapter import A2AAdapter, A2AOptions  # noqa: PLC0415
+
+        adapters.append(
+            A2AAdapter(
+                A2AOptions.restricted_from_config(config), name="restricted-a2a", restricted=True
+            )
+        )
     if config.a2a_enabled:
         from agentconnect.a2a_adapter import A2AAdapter, A2AOptions  # noqa: PLC0415
 

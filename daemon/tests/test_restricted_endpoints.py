@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from agentconnect.a2a_adapter import A2AAdapter, A2AOptions
+from agentconnect.a2a_adapter.adapter import TaskRef
 from agentconnect.adapter import RecordingAdapter
 from agentconnect.adapters import build_adapters
 from agentconnect.clock import FakeClock
@@ -23,6 +25,7 @@ from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Options, Runtime
 from agentconnect.runtime.agent import AgentApi
 from agentconnect.runtime.engine import RESTRICTED_ENDPOINTS, DaemonError
+from agentconnect.store import Store
 from agentconnect.webhook import RESTRICTED_SECRET_FILE, WebhookAdapter
 
 NOW = 1_800_000_000
@@ -255,3 +258,91 @@ def test_the_restricted_stream_comes_with_sse_and_the_tiers_users(tmp_path: Path
         ("sse", False),
         ("restricted-sse", True),
     ]
+
+
+def test_the_restricted_a2a_agent_needs_the_tiers_users(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text('[a2a]\nrestricted_agent_socket = "/run/tier/a2a.sock"\n')
+    with pytest.raises(ConfigError, match="restricted_agent_socket"):
+        load_config(path, environ={}, data_dir=tmp_path / "d", relay_url="ws://127.0.0.1:1")
+
+
+def test_a_restricted_a2a_agent_is_its_own_adapter(tmp_path: Path) -> None:
+    """On its socket, served by a restricted user; no facade and none of the
+    main agent's settings."""
+    cfg = _config(
+        tmp_path,
+        a2a_restricted_socket=tmp_path / "a2a.sock",
+        a2a_local_agent_url="http://127.0.0.1:9",
+        a2a_facade_port=1,
+    )
+    built = [a for a in build_adapters(cfg, FakeClock()) if getattr(a, "restricted", False)]
+    assert [a.name for a in built] == ["restricted-a2a"]
+    tier = built[0]
+    assert isinstance(tier, A2AAdapter)
+    assert tier.options.local_agent_socket == tmp_path / "a2a.sock"
+    assert tier.options.receiver_uids == restricted_receiver_uids(cfg)
+    assert tier.options.facade_port is None
+    assert tier.options.facade_socket is None
+    assert tier.options.local_agent_token is None
+    assert tier.capabilities().answers
+
+
+async def test_each_adapter_sends_only_in_its_audiences_groups(
+    runtime: tuple[Runtime, Restricted],
+) -> None:
+    rt, tier = runtime
+    engine = rt._engine
+    own = engine.create_group("own", "")
+    gid = engine.create_group("tier", "")
+    engine.store.update_group(gid, tier=True)
+    ordinary = next(n for n in engine.adapters if n != tier.name)
+    body = {"parts": [{"text": "hi"}]}
+    as_tier, as_main = engine._outbound_for(tier.name), engine._outbound_for(ordinary)
+    for send, group in ((as_tier, own), (as_main, gid)):
+        with pytest.raises(DaemonError) as e:
+            await send(group, body)
+        assert e.value.code == "not_found"
+    assert await as_tier(gid, body)
+    assert await as_main(own, body)
+
+
+def test_the_restricted_a2a_agents_tasks_are_apart(tmp_path: Path, rng: random.Random) -> None:
+    """A task id the restricted agent picks can't replace the main agent's
+    task of that id, nor find it."""
+    store = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
+    try:
+        main = A2AAdapter(A2AOptions())
+        tier = A2AAdapter(A2AOptions(), name="restricted-a2a", restricted=True)
+        for a in (main, tier):
+            a.bind_store(store)
+            a.bind_clock(FakeClock())
+        main._keep_task("t1", TaskRef("own", "ac:v0:a", "i", "m1"))
+        tier._keep_task("t1", TaskRef("tier", "ac:v0:b", "i", "m2"))
+        main._tasks.clear()
+        tier._tasks.clear()
+        assert main._task("t1") == TaskRef("own", "ac:v0:a", "i", "m1")
+        assert tier._task("t1") == TaskRef("tier", "ac:v0:b", "i", "m2")
+        assert tier._task("t2") is None
+    finally:
+        store.close()
+
+
+def test_every_adapter_the_daemon_builds_states_its_audience(tmp_path: Path) -> None:
+    """Each kind of adapter says whether it is a restricted endpoint: a new
+    kind fails here until it does. Exactly the three restricted ones are."""
+    cfg = _config(
+        tmp_path,
+        adapters=("webhook", "sse", "mcp", "a2a"),
+        webhook_socket=tmp_path / "hook.sock",
+        webhook_restricted_socket=tmp_path / "tier-hook.sock",
+        a2a_local_agent_url="http://127.0.0.1:9",
+        a2a_restricted_socket=tmp_path / "tier-a2a.sock",
+        isolation_restricted_users=("tier",),
+    )
+    built = build_adapters(cfg, FakeClock())
+    for adapter in built:
+        assert "restricted" in vars(type(adapter)), type(adapter).__name__
+    restricted = {a.name for a in built if getattr(a, "restricted", False)}
+    assert restricted == {"restricted-webhook", "restricted-sse", "restricted-a2a"}
+    assert {a.name for a in built} - restricted == {"webhook", "sse", "mcp", "a2a"}

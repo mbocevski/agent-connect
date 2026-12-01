@@ -350,13 +350,20 @@ restricted_callback_socket = "/run/agentconnect-recv/tier/hook.sock"
   not_found` before anything is read. The main agent token doesn't see a tier
   group at all: `not_found` on every route, absent from the group list and
   the status, and no gap in its own events where the tier's were.
-- **Its own endpoint.** A tier group delivers its messages and events to the
-  restricted webhook receiver, `webhook.restricted_callback_socket`, and
-  nowhere else: not the webhook, A2A, MCP or SSE adapters, whatever the
-  group's adapter list says. Without that receiver they wait. The receiver
-  must be served by a restricted user, and the daemon signs for it with
-  `restricted-webhook-secret`, copied to `isolation.restricted_dir`. No other
-  group ever delivers there.
+- **Its own endpoints.** A tier group delivers its messages and events to the
+  restricted endpoints and nowhere else: not the main agent's webhook, A2A,
+  MCP or SSE adapters, whatever the group's adapter list says. Without one
+  they wait. No other group ever delivers to a restricted endpoint, and a
+  restricted user serves each one's socket. They are:
+  - the restricted webhook receiver, `webhook.restricted_callback_socket`,
+    signed with `restricted-webhook-secret`, copied to
+    `isolation.restricted_dir`;
+  - the restricted A2A agent, `a2a.restricted_agent_socket`, which may
+    answer in tier groups only, and whose Agent Card is the tier's;
+  - with `"sse"` in `daemon.adapters`, a stream of its own: the restricted
+    token's `GET /v0/events` as SSE, from a feed apart from the main
+    agent's. The SDK attaches with `restricted-token` on the restricted
+    socket.
 - **Separate users.** A restricted user can't also be an agent user, a human
   user or the daemon's own, and its directory and group are apart from the
   agents', so the restricted agent can't read `api-token`.
