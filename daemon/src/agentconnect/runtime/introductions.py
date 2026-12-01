@@ -57,11 +57,9 @@ DAY = 86_400
 AGENT_ALLOWED_KEY = "introductions/agent_allowed"
 
 
-def introduction_inner(inner: Mapping[str, Any] | None) -> dict[str, Any] | None:
+def introduction_inner(inner: Mapping[str, Any]) -> dict[str, Any] | None:
     """The ``introduction`` object of a ``control.introduction`` inner
-    message, or ``None`` for any other message."""
-    if inner is None or inner.get("kind") != KIND:
-        return None
+    message, or ``None`` when its body has none."""
     body = inner.get("body")
     obj = body.get("introduction") if isinstance(body, dict) else None
     return obj if isinstance(obj, dict) else None
@@ -149,10 +147,8 @@ class IntroductionService:
                 sig_key=key,
                 now=self._engine.now(),
             )
-        except ac.AgentConnectError as e:
+        except ac.AgentConnectError as e:  # a key of the wrong length is malformed too
             return str(e.kind)
-        except ValueError:  # a sig_key of the wrong length: a record without one
-            return "signature"
         return intro, data, key
 
     def _refusal(self, group_id: str, intro: Mapping[str, Any]) -> str | None:

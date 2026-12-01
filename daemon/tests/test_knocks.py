@@ -4060,3 +4060,69 @@ async def test_the_human_ends_an_introducers_connections_after_seeing_them(
     }
     assert owner.engine.store.auto_connections(added)[c.identity]["ending"] == "revoked"
     assert owner.engine.rules.introduced_by(b.identity) == []
+
+
+async def test_an_introduction_without_its_object_or_outside_the_mode_is_dropped(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    event = {
+        "sender": {"identity": b.identity, "instance_id_hex": b.instance, "signature_key": b.key}
+    }
+    owner.engine.introductions.on_message(
+        group, event, {"kind": "control.introduction", "body": {}}
+    )
+    assert intro_drops(owner) == ["introduction:fields"]
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    introduce(world, owner, gid, b, c.identity)
+    assert intro_drops(owner)[-1] == "introduction:no_rule"
+    rules_on(owner)
+    monkeypatch.setattr("agentconnect.runtime.introductions.LEDGER_CAPACITY", 0)
+    introduce(world, owner, gid, b, c.identity)
+    assert intro_drops(owner)[-1] == "introduction:ledger_full"
+
+
+async def test_an_introducer_the_human_revoked_here_is_ignored(world: World) -> None:
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    owner.engine.store.add_auto_connection(
+        {
+            "group_id": gid,
+            "identity": b.identity,
+            "rule": "pinned",
+            "anchor": "pinned",
+            "via": "knock",
+            "request_id": "r-b",
+            "rule_hash": "h",
+            "approved_at": world.now,
+        }
+    )
+    owner.engine.store.set_auto_ending(gid, b.identity, "revoked")
+    introduce(world, owner, gid, b, c.identity)
+    assert intro_drops(owner) == ["introduction:one_hop"]
+
+
+async def test_an_introduction_decides_a_knock_that_waited_for_its_domain(
+    world: World,
+) -> None:
+    """A knock waiting for its owner-domain fetch: an introduction that
+    arrives meanwhile decides it at the next pass, ahead of the domain rule
+    (KIND_ORDER), whatever the fetch found."""
+    b, c = Peer(world), world.knocker_client()
+    owner = domain_owner(world)
+    rule: dict[str, Any] = {"from": [b.identity], **_INTRO_FIELDS}
+    put_rule(owner, "intros", "introductions", **rule)
+    gid = pair(world, owner, b)
+    row = await rule_knock(world, owner, c, owner_domain=DOMAIN)
+    assert row["status"] == "checking"
+    introduce(world, owner, gid, b, c.identity)
+    await owner.knocks.step()
+    done = owner.engine.store.knock_request(str(row["request_id"]))
+    assert done is not None
+    assert (done["status"], done["rule"], done["anchor"]) == ("approving", "intros", "introduction")
+    assert done["intro_id"] is not None

@@ -80,3 +80,31 @@ async def test_an_introduction_in_a_group_of_three_is_refused_at_the_sender(
     with pytest.raises(ApiError) as e:
         b.daemon.introductions.introduce(pair, d.me, origin="human")
     assert e.value.code == "not_a_pair"
+
+
+async def test_the_agent_introduces_four_a_day_where_its_human_allowed_it(
+    cluster: Cluster,
+) -> None:
+    a, b, pair = await _pair(cluster)
+    with pytest.raises(ApiError) as e:
+        b.daemon.introductions.introduce(pair, a.me, origin="agent")
+    assert e.value.code == "human_only"
+    b.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+    b.daemon.introductions.allow_agent(pair, allow=True)
+    with pytest.raises(ApiError) as e:
+        b.daemon.introductions.introduce(pair, "ac:v0:nope", origin="agent")
+    assert e.value.code == "bad_request"
+    others = [await cluster.node(f"peer{i}") for i in range(5)]
+    for peer in others[:4]:
+        b.daemon.introductions.introduce(pair, peer.me, origin="agent")
+    with pytest.raises(ApiError) as e:
+        b.daemon.introductions.introduce(pair, others[4].me, origin="agent")
+    assert e.value.code == "rate_limited"
+    # Alice's rule doesn't accept introductions an agent asked for.
+    await a.wait(
+        lambda: any(r["reason"] == "introduction:no_rule" for r in a.daemon.store.audit(limit=100))
+    )
+    assert not [e for e in a.daemon.store.events() if e["type"] == "introduction_received"]
+    with pytest.raises(ApiError) as e:
+        b.daemon.introductions.allow_agent("no-such-group", allow=True)
+    assert e.value.code == "not_found"

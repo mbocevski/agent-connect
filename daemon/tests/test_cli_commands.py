@@ -2155,3 +2155,48 @@ def test_trust_revoke_introduced_by_shows_then_ends_them(fake: Fake) -> None:
     assert (code, data["error"]["code"]) == (2, "bad_args")
     fake.routes["GET /v0/trust/connections"] = {"connections": [CONNECTION]}
     assert "No live connection" in fake.run("trust", "revoke", "--introduced-by", BOB).stdout
+
+
+def test_introduction_cli_edges(fake: Fake) -> None:
+    preview = {
+        "action": "create",
+        "name": "intros",
+        "before": None,
+        "after": INTRO_RULE,
+        "widens": True,
+        "hash": "h1",
+        "notes": [],
+    }
+    fake.routes |= {
+        "POST /v0/trust/rules/preview": preview,
+        "POST /v0/trust/rules": INTRO_RULE,
+        "POST /v0/trust/agent-introductions": lambda b: {
+            "group_id": b["group_id"],
+            "agent_may_introduce": b["allow"],
+        },
+        "POST /v0/trust/connections/revoke": {
+            "group_id": GID,
+            "identity": BOB,
+            "status": "ending",
+            "rules_still_matching": [],
+            "introduced": [{"group_id": "g2", "identity": CAROL, "rule": "intros"}],
+        },
+        "GET /v0/trust/connections": {"connections": []},
+    }
+    args = ("trust", "rule", "add", "introductions", "intros", "--from", BOB)
+    out = fake.run(*args, "--lifetime", "none", "--purpose", "Partners", "--yes")
+    assert out.exit_code == 0, out.output
+    sent = fake.posts("/v0/trust/rules/preview")[-1][1]
+    assert (sent["caps"]["lifetime_secs"], sent["purpose"]) == (None, "Partners")
+    assert "can't ask" in fake.run("trust", "allow-agent-introductions", GID[:6], "--off").stdout
+    code, data = fake.json("trust", "revoke")
+    assert (code, data["error"]["code"]) == (2, "bad_args")
+    out = fake.run("trust", "revoke", GID[:6], BOB, "--yes")
+    assert "--introduced-by" in out.stdout
+    code, data = fake.json("trust", "revoke", "--introduced-by", BOB, "--yes")
+    assert (code, data) == (0, {"introducer": BOB, "ending": []})
+    introduced = {**CONNECTION, "identity": CAROL, "introducer": BOB}
+    fake.routes["GET /v0/trust/connections"] = {"connections": [introduced]}
+    out = fake.run("trust", "revoke", "--introduced-by", BOB, input="n\n")
+    assert out.exit_code != 0
+    assert not fake.posts("/revoke-introduced")

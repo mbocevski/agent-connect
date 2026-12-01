@@ -1114,6 +1114,14 @@ async def test_a_rule_cant_list_an_introducer_only_one_hop_away(
         "fields": {"from": [peer]},
     }
     assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (409, "one_hop")
+    # A group it left, or one it isn't in, says nothing about it.
+    gone = _pair_of(daemon, rng, peer, None)
+    store = daemon.rt._engine.store
+    group = store.group(gone)
+    assert group is not None
+    store.update_group(gone, status="left")
+    _pair_of(daemon, rng, _identity(rng), None)
+    assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (409, "one_hop")
     # Another connection of its, the human's own, makes it a further decision.
     _pair_of(daemon, rng, peer, None)
     await daemon.apply(body)
@@ -1176,3 +1184,22 @@ async def test_an_introduction_goes_only_to_a_group_of_two(
     path = f"/v0/groups/{gid}/introductions"
     assert await daemon.refused("human", "POST", path, body) == (409, "not_a_pair")
     assert await daemon.refused("human", "POST", path, {"identity": 1}) == (400, "bad_request")
+
+
+async def test_introduction_routes_check_their_bodies(daemon: Daemon) -> None:
+    daemon.isolated()
+    bad = [
+        ("/v0/trust/agent-introductions", {"group_id": 1, "allow": True}),
+        ("/v0/trust/agent-introductions", {"group_id": "g", "allow": "yes"}),
+        ("/v0/trust/connections/revoke-introduced", {"introducer": "x"}),
+        ("/v0/trust/connections/revoke-introduced", {"introducer": "x", "expect": [1]}),
+    ]
+    for path, body in bad:
+        assert await daemon.refused("human", "POST", path, body) == (400, "bad_request"), body
+    out = await daemon.call(
+        "human",
+        "POST",
+        "/v0/trust/connections/revoke-introduced",
+        {"introducer": "x", "expect": []},
+    )
+    assert out == {"introducer": "x", "ending": []}
