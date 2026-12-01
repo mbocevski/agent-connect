@@ -25,7 +25,7 @@ from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.ownerfile import OwnerFetch, OwnerFileFetcher
 from agentconnect.relay import NotConnectedError, RelayError, b64, unb64
-from agentconnect.runtime import ApiError, Options, Runtime
+from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
 from agentconnect.runtime.engine import (
     HUMAN_EVENTS,
     DaemonError,
@@ -4202,3 +4202,108 @@ async def test_expired_introductions_dont_count_and_the_timer_purges_them(
     due = owner.knocks._next_due()
     assert due is not None
     assert due <= world.now + 3600 + 300
+
+
+# -- the open kind, as registered (ADR-007 Decision 6) ------------------------------------
+
+
+def open_door_on(node: Node, *, endpoint: bool = True) -> None:
+    """The separate-OS-user mode, with a restricted tier to connect into."""
+    node.engine.rules.gate = PeerGate(
+        enabled=True,
+        config_locked=True,
+        restricted_uids=[60_001] if endpoint else [],
+        restricted_dir=Path("/run/agentconnect-restricted") if endpoint else None,
+    )
+
+
+def put_open(node: Node, name: str = NAME, **caps: Any) -> None:
+    now = node.engine.now()
+    node.engine.store.put_trust_rule(
+        {
+            "name": "door",
+            "kind": "open",
+            "enabled": True,
+            "created_at": now,
+            "changed_at": now,
+            "caps": {
+                "new_per_hour": 4,
+                "new_per_day": 24,
+                "open_at_once": 16,
+                "lifetime_secs": 86_400,
+                **caps,
+            },
+            "profile": "restricted",
+            "purpose": None,
+            "fields": {"directory": DIR, "name": name},
+        }
+    )
+
+
+async def knock_rows(world: World, owner: Node, client: ac.Client) -> list[dict[str, Any]]:
+    """Knock on a new door; the requests it left (none when dropped)."""
+    door = world.door()
+    door_id = owner.add_door(door)
+    await owner.deliver(door_id, world.sealed(door, client))
+    return [r for r in owner.engine.store.knock_requests() if r["door_id"] == door_id]
+
+
+async def test_an_open_rule_connects_any_knocker_into_the_tier(world: World) -> None:
+    owner = world.node("owner")
+    open_door_on(owner)
+    put_open(owner)
+    bob = world.knocker_client()
+    row = await rule_knock(world, owner, bob)
+    assert (row["status"], row["rule"], row["anchor"]) == ("approving", "door", "open")
+    gid = str(row["group_id"])
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    assert (group.tier, group.hidden) == (True, True)
+    conn = owner.engine.store.auto_connections(gid)[bob.identity]
+    assert conn["expires_at"] == owner.engine.now() + 86_400
+    await after_add(owner, row, None, added=True, approved=gid)
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    assert (group.tier, group.hidden) == (True, False)
+    # The restricted agent's group, never the main agent's.
+    assert (await owner.rt.agent.list_groups())["groups"] == []
+    tier = await AgentApi(owner.engine, restricted=True).list_groups()
+    assert [g["group_id"] for g in tier["groups"]] == [gid]
+
+
+async def test_an_open_rule_connects_an_identity_once_a_day(world: World) -> None:
+    """The second knock in a day is dropped (only the open rule matched),
+    even with the first connection ended; a day later it is let in again."""
+    owner = world.node("owner")
+    open_door_on(owner)
+    put_open(owner)
+    bob = world.knocker_client()
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    owner.engine.store.end_auto_connection(gid, bob.identity, world.now)
+    assert await knock_rows(world, owner, bob) == []
+    assert {"rule": "door", "cap": "per_identity", "dropped": 1} in cap_events(owner)
+    world.clock.advance(86_401)
+    (again,) = await knock_rows(world, owner, bob)
+    assert (again["status"], again["rule"]) == ("approving", "door")
+    # What it remembers is a MAC of the identity, never the identity.
+    stored = owner.engine.store._all("SELECT rule, mac FROM open_identities")
+    assert stored
+    assert all(bob.identity not in str(r) for r in stored)
+
+
+async def test_without_a_restricted_endpoint_an_open_rule_approves_nothing(world: World) -> None:
+    owner = world.node("owner")
+    open_door_on(owner, endpoint=False)
+    put_open(owner)
+    row = await rule_knock(world, owner, world.knocker_client())
+    assert (row["status"], row["rule"]) == ("pending", None)
+
+
+async def test_an_open_rule_opens_its_own_listing_only(world: World) -> None:
+    owner = world.node("owner")
+    open_door_on(owner)
+    put_open(owner, name="another-listing")
+    row = await rule_knock(world, owner, world.knocker_client())
+    assert (row["status"], row["rule"]) == ("pending", None)

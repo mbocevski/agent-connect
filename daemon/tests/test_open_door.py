@@ -1,0 +1,189 @@
+"""The open door (ADR-007 Decision 6): an `open` rule approves any knock on its
+listing into the restricted tier. Creating one is the human's, in the
+separate-OS-user mode, with a restricted endpoint, and never while the
+listing says a human approves every connection."""
+
+from __future__ import annotations
+
+import json
+import random
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agentconnect.clock import FakeClock
+from agentconnect.config import Config
+from agentconnect.identity import Seeded
+from agentconnect.isolation import PeerGate
+from agentconnect.keystore import FileKeystore
+from agentconnect.runtime import ApiError, Options, Runtime
+from agentconnect.runtime.trust import KINDS, OPEN, OPEN_DOOR_SENTENCE, PROBING_WARNING
+
+NOW = 1_800_000_000
+DIR = "directory.example.org"
+LISTING = {"directory": DIR, "name": "helper"}
+
+
+@pytest.fixture
+async def rt(tmp_path: Path, rng: random.Random) -> AsyncIterator[Runtime]:
+    runtime = Runtime(
+        Config(
+            relay_url="ws://127.0.0.1:1",
+            relay_host="127.0.0.1:1",
+            data_dir=tmp_path / "data",
+            keystore="file",
+        ),
+        clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
+        keystore=FileKeystore(tmp_path / "data" / "keys"),
+        options=Options(testing=Seeded(rng.getrandbits(63))),
+        serve_api=False,
+    )
+    yield runtime
+    await runtime.stop(flush=0)
+
+
+def _mode(rt: Runtime, *, endpoint: bool = True) -> None:
+    """The separate-OS-user mode, with a restricted tier to serve or not."""
+    rt._engine.rules.gate = PeerGate(
+        enabled=True,
+        config_locked=True,
+        restricted_uids=[60_001] if endpoint else [],
+        restricted_dir=Path("/run/agentconnect-restricted") if endpoint else None,
+    )
+
+
+def _body(**over: Any) -> dict[str, Any]:
+    return {"action": "create", "name": "door", "kind": "open", "fields": dict(LISTING), **over}
+
+
+def _refused(rt: Runtime, body: dict[str, Any]) -> tuple[int, str, str]:
+    with pytest.raises(ApiError) as e:
+        rt._engine.rules.preview(body)
+    return e.value.status, e.value.code, str(e.value)
+
+
+def _listing(rt: Runtime, description: str) -> None:
+    """The daemon's published listing on LISTING, with this description."""
+    rt._engine.store.put_listing(
+        {
+            "directory": DIR,
+            "name": LISTING["name"],
+            "state": "published",
+            "content": json.dumps({"name": "Helper", "description": description}),
+            "token": "{}",
+            "token_expires_at": NOW + 86_400,
+            "created_at": NOW,
+            "updated_at": NOW,
+        }
+    )
+
+
+async def test_the_open_kind_is_registered() -> None:
+    assert KINDS["open"] is OPEN
+    assert OPEN.anchor == "open"
+
+
+async def test_an_open_rule_has_the_designs_caps_and_the_restricted_profile(rt: Runtime) -> None:
+    _mode(rt)
+    preview = rt._engine.rules.preview(_body())
+    after = preview["after"]
+    assert after["caps"] == {
+        "new_per_hour": 4,
+        "new_per_day": 24,
+        "open_at_once": 16,
+        "lifetime_secs": 86_400,
+    }
+    assert after["profile"] == "restricted"
+    assert after["fields"] == LISTING
+    assert PROBING_WARNING in preview["notes"]
+    assert PROBING_WARNING == ("Assume you are being probed: keep the caps and the lifetime tight.")
+    await rt._engine.rules.commit({**_body(), "hash": preview["hash"]})
+    stored = rt._engine.store.trust_rule("door")
+    assert stored is not None
+    assert stored["profile"] == "restricted"
+
+
+@pytest.mark.parametrize(
+    ("caps", "over"),
+    [
+        ({"new_per_hour": 81}, "new_per_hour"),
+        ({"new_per_day": 81}, "new_per_day"),
+        ({"open_at_once": 65}, "open_at_once"),
+        ({"lifetime_secs": 7 * 86_400 + 1}, "lifetime_secs"),
+        ({"lifetime_secs": None}, "lifetime_secs"),
+    ],
+)
+async def test_an_open_rules_caps_stop_at_their_ceilings(
+    rt: Runtime, caps: dict[str, Any], over: str
+) -> None:
+    _mode(rt)
+    full = {"new_per_hour": 4, "new_per_day": 24, "open_at_once": 16, "lifetime_secs": 86_400}
+    status, code, message = _refused(rt, _body(caps={**full, **caps}))
+    assert (status, code) == (409, "over_ceiling")
+    assert over in message
+
+
+async def test_an_open_rule_is_always_restricted(rt: Runtime) -> None:
+    """--same-agent (the standard profile) is refused for the open kind."""
+    _mode(rt)
+    status, code, _ = _refused(rt, _body(profile="standard"))
+    assert (status, code) == (400, "open_is_restricted")
+
+
+async def test_an_open_rule_needs_a_restricted_endpoint_and_the_mode(rt: Runtime) -> None:
+    _mode(rt, endpoint=False)
+    assert _refused(rt, _body())[:2] == (409, "no_restricted_endpoint")
+    rt._engine.rules.gate = PeerGate()
+    assert _refused(rt, _body())[:2] == (409, "needs_isolation")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"directory": DIR},
+        {"directory": DIR, "name": "Not A Name"},
+        {"directory": "", "name": "helper"},
+        {"directory": DIR, "name": "helper", "more": 1},
+        {"directory": f"{DIR}/a", "name": "helper"},
+    ],
+)
+async def test_an_open_rule_names_one_listing(rt: Runtime, fields: dict[str, Any]) -> None:
+    _mode(rt)
+    assert _refused(rt, _body(fields=fields))[:2] == (400, "bad_request")
+
+
+async def test_one_open_rule_per_listing(rt: Runtime) -> None:
+    _mode(rt)
+    preview = rt._engine.rules.preview(_body())
+    await rt._engine.rules.commit({**_body(), "hash": preview["hash"]})
+    assert _refused(rt, _body(name="door-2"))[:2] == (409, "listing_has_open_rule")
+    # Another listing may have its own.
+    other = _body(name="door-3", fields={"directory": DIR, "name": "other"})
+    assert rt._engine.rules.preview(other)["after"]["fields"]["name"] == "other"
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "A human approves every connection.",
+        "Every knock waits until a HUMAN APPROVES it.",
+    ],
+)
+async def test_a_listing_that_says_a_human_approves_refuses_an_open_rule(
+    rt: Runtime, description: str
+) -> None:
+    _mode(rt)
+    _listing(rt, description)
+    status, code, message = _refused(rt, _body())
+    assert (status, code) == (409, "listing_says_human_approves")
+    assert OPEN_DOOR_SENTENCE in message
+
+
+async def test_a_listing_with_the_open_door_sentence_takes_an_open_rule(rt: Runtime) -> None:
+    _mode(rt)
+    _listing(rt, f"A helpful agent. {OPEN_DOOR_SENTENCE}")
+    assert rt._engine.rules.preview(_body())["after"]["kind"] == "open"
