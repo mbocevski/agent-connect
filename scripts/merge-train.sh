@@ -16,6 +16,10 @@
 # that changes no Rust, `Analyze (rust)` isn't. A failed one still stops the
 # train.
 #
+# A job that never started (GitHub gave it no runner and cancelled it) says
+# nothing about the commits. The train re-runs it, up to three times per wait,
+# and goes on waiting: it still has to pass.
+#
 # usage: scripts/merge-train.sh <pr-number> [<pr-number>...]
 set -euo pipefail
 
@@ -36,6 +40,8 @@ poll_secs="${AC_TRAIN_POLL_SECS:-30}"
 remote="${AC_REMOTE:-origin}"
 # How many times one PR may be rebased because main moved during its wait.
 max_rounds=3
+# How many times one wait may re-run jobs that never got a runner.
+max_reruns=3
 
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
@@ -184,12 +190,59 @@ choose_unawaited() {
     fi
 }
 
+# Called when a check failed or was cancelled. Succeeds when the only reason is a
+# job that never started, cancelled with no runner and no step: it re-runs such a
+# run's unsuccessful jobs once the run has ended, or leaves it to a later poll.
+# Fails when anything that did run is at fault, so the train stops. What can't be
+# read is left to a later poll too; nothing here lets a check through. The
+# required check is the gate over other jobs, so its failure is judged by them.
+rerun_unstarted() {
+    local gate runs run info jobs verdict attempt
+    gate="$(jq -Rn '[inputs | select(length > 0 and (startswith("#") | not))]' <"$root/.github/required-checks.txt")" || return 1
+    # Every such check is a job of an Actions run, and any that failed is the gate.
+    runs="$(jq -r --argjson gate "$gate" '
+        [.[] | select(.bucket == "fail" or .bucket == "cancel")]
+        | if all(.[]; (.bucket == "cancel" or (.name as $n | $gate | index($n)))
+                      and ((.link // "") | test("/actions/runs/[0-9]+/job/[0-9]+")))
+          then [.[].link | capture("/actions/runs/(?<id>[0-9]+)/").id] | unique[]
+          else empty end' <<<"$1")" || return 1
+    [[ -n "$runs" ]] || return 1
+    for run in $runs; do
+        info="$(gh api "repos/{owner}/{repo}/actions/runs/$run" 2>/dev/null)" || continue
+        jobs="$(gh api "repos/{owner}/{repo}/actions/runs/$run/jobs?per_page=100" 2>/dev/null)" || continue
+        verdict="$(jq -r --argjson gate "$gate" '
+            def unstarted: .conclusion == "cancelled" and (.runner_name // "") == "" and (.steps // [] | length) == 0;
+            [.jobs[] | select(.conclusion | IN(null, "success", "skipped", "neutral") | not)]
+            | if length == 0 then "clear"
+              elif any(.[]; unstarted)
+                   and all(.[]; unstarted or (.conclusion == "failure" and (.name as $n | $gate | index($n) != null)))
+              then "unstarted"
+              else "ran" end' <<<"$jobs" 2>/dev/null)" || continue
+        [[ "$verdict" != "ran" ]] || return 1
+        # "clear": the check shown is from before a re-run.
+        [[ "$verdict" == "unstarted" ]] || continue
+        # GitHub re-runs jobs only once their run has ended.
+        [[ "$(jq -r .status <<<"$info")" == "completed" ]] || continue
+        attempt="$(jq -r .run_attempt <<<"$info")"
+        # Asked already: the new attempt isn't showing yet.
+        [[ "$rerun_asked " != *" $run:$attempt "* ]] || continue
+        ((reruns < max_reruns)) || stop "a job still got no runner after $max_reruns re-runs: $failed"
+        if ! gh run rerun "$run" --failed >"$log" 2>&1 </dev/null; then
+            show_log
+            stop "couldn't re-run run $run, which has a job that never got a runner: $failed"
+        fi
+        reruns=$((reruns + 1))
+        rerun_asked+=" $run:$attempt"
+        step checks "a job never got a runner; re-ran run $run ($reruns of $max_reruns)"
+    done
+}
+
 # Polls until every check has finished, every required one passed and nothing
 # failed. Right after a push GitHub may still show the old head, or only some
 # of the new one's checks, so green alone isn't enough.
 wait_for_checks() {
     local start="$SECONDS" checks failed pending required missing check bucket
-    local unawaited
+    local unawaited reruns=0 rerun_asked=""
     choose_unawaited
     while :; do
         if view; then
@@ -201,7 +254,9 @@ wait_for_checks() {
             checks="$(current_checks || true)"
             if [[ "$rebased" == 0 ]] && jq -e 'type == "array"' <<<"$checks" >/dev/null 2>&1; then
                 failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")"
-                [[ -z "$failed" ]] || stop "failed checks: $failed"
+                if [[ -n "$failed" ]]; then
+                    rerun_unstarted "$checks" || stop "failed checks: $failed"
+                fi
                 pending="$(jq -r --arg skip "$unawaited" \
                     '[.[] | select(.bucket == "pending" and (.name | test($skip) | not))] | length' <<<"$checks")"
                 missing=0
@@ -212,7 +267,7 @@ wait_for_checks() {
                     bucket="$(jq -r --arg n "$check" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
                     [[ "$bucket" == "pass" ]] || missing=1
                 done <"$root/.github/required-checks.txt"
-                if [[ "$pending" == 0 && "$missing" == 0 && "$required" == 1 ]]; then
+                if [[ -z "$failed" && "$pending" == 0 && "$missing" == 0 && "$required" == 1 ]]; then
                     return 0
                 fi
             fi
