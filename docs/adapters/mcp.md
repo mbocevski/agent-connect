@@ -234,6 +234,9 @@ messages wait at the relay until the next session starts.
 
 ## Delivery
 
+The delivery queue is the main agent's: a restricted tier's group never
+delivers to it ([isolation.md](../isolation.md#the-restricted-tier)).
+
 - **At least once.** A message stays in the runtime's encrypted database
   until the result that returned it was written to the client and the ack
   went through; then its key (`["msg", group, sender, msg_id]`) is recorded
