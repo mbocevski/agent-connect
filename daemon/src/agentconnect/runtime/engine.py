@@ -265,6 +265,9 @@ VERIFICATIONS_RESET = (
 # mailbox fills as it did before (SPEC 8.3: 64 MiB, 7 days).
 PENDING_MAX_BYTES = 64 << 20
 PENDING_MAX_AGE_SECS = 7 * 86_400
+# What a restricted tier's group waits for while no restricted endpoint runs
+# (adapter_unavailable names it): it never goes to another adapter.
+RESTRICTED_ENDPOINTS = "restricted endpoint"
 HELD_KEY = "delivery/unavailable"  # groups whose listed adapters don't run
 STALLED_KEY = "delivery/stalled"  # groups past their pending limits
 # A flood of join requests on one of the human's invites (SPEC 6.2
@@ -1241,7 +1244,11 @@ class Engine:
 
     def unavailable(self, group_id: str | None) -> list[str] | None:
         """The group's listed adapters when none of them runs (its messages
-        and events wait for them), else ``None``."""
+        and events wait for them), else ``None``. A restricted tier's group
+        waits for a restricted endpoint, whatever its list says."""
+        group = None if group_id is None else self.store.group(group_id)
+        if group is not None and group.tier:
+            return None if self.adapter_names(group_id) else [RESTRICTED_ENDPOINTS]
         names = self.listed_adapters(group_id)
         if names and not any(n in self.adapters for n in names):
             return names
@@ -1408,6 +1415,9 @@ class Engine:
                     raise DaemonError("bad_request", msg)
                 if names.count(name) > 1:
                     raise DaemonError("bad_request", f"{name} is listed more than once")
+                if getattr(self.adapters[name], "restricted", False):
+                    msg = f"{name} is a restricted tier's endpoint: only its groups deliver there"
+                    raise DaemonError("bad_request", msg)
         self.store.set_group_adapters(group.group_id, None if names is None else list(names))
         LOG.info("group_adapters_set", group=log.hid(group.group_id), pinned=names is not None)
         self._notify_soon(self._check_held(group.group_id))
@@ -1983,7 +1993,10 @@ class Engine:
         sequence; returns them, for the adapter to be told once it commits.
         Its held inbound deliveries go out from the inbox, in order."""
         self.store.update_group(group_id, hidden=False)
-        released = self.store.release_agent_events(group_id, HUMAN_EVENTS)
+        group = self.store.group(group_id)
+        released = self.store.release_agent_events(
+            group_id, HUMAN_EVENTS, restricted=group is not None and group.tier
+        )
         self._defer(self._delivery_wake.set)
         return [Event(e["type"], e["group_id"], e["data"], str(e["event_id"])) for e in released]
 

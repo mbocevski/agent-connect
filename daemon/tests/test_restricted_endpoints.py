@@ -22,7 +22,7 @@ from agentconnect.isolation import restricted_receiver_uids
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Options, Runtime
 from agentconnect.runtime.agent import AgentApi
-from agentconnect.runtime.engine import DaemonError
+from agentconnect.runtime.engine import RESTRICTED_ENDPOINTS, DaemonError
 from agentconnect.webhook import RESTRICTED_SECRET_FILE, WebhookAdapter
 
 NOW = 1_800_000_000
@@ -178,3 +178,68 @@ def test_the_restricted_receiver_is_served_by_the_tiers_users(tmp_path: Path) ->
     cfg = _config(tmp_path, isolation=True, isolation_restricted_users=(me,))
     assert restricted_receiver_uids(cfg) == frozenset({os.geteuid()})
     assert restricted_receiver_uids(_config(tmp_path)) == frozenset({os.geteuid()})
+
+
+async def test_a_tier_group_revealed_after_a_knock_releases_to_the_restricted_agent(
+    runtime: tuple[Runtime, Restricted],
+) -> None:
+    """A tier group starts hidden, as a knock's group does; once revealed, its
+    events so far join the restricted agent's sequence, never the main one's."""
+    rt, _tier = runtime
+    engine = rt._engine
+    gid = engine.create_group("tier", "")
+    engine.store.update_group(gid, tier=True, hidden=True)
+    await engine.emit(gid, "member_joined", cause="t/1", identity="ac:v0:x")
+    await engine.emit(gid, "knock_received", cause="t/k", knock_id="k")  # the human's
+    with engine.store.tx():
+        released = engine.reveal_to_agent(gid)
+    assert [e.type for e in released] == ["member_joined"]
+    await engine.emit(gid, "member_joined", cause="t/2", identity="ac:v0:y")
+    main = (await rt.agent.events(0, None))["events"]
+    assert gid not in {e["group_id"] for e in main}
+    tier_events = (await AgentApi(engine, restricted=True).events(0, None))["events"]
+    assert [(e["seq"], e["type"]) for e in tier_events] == [
+        (1, "member_joined"),
+        (2, "member_joined"),
+    ]
+
+
+async def test_a_tier_group_without_a_restricted_endpoint_holds_its_events(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """No restricted endpoint runs: the tier group's events wait for one,
+    and the human hears of it, rather than being settled as handed over."""
+    ordinary = RecordingAdapter()
+    rt = Runtime(
+        _config(tmp_path, default_adapter=ordinary.name),
+        adapters=[ordinary],
+        clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
+        keystore=FileKeystore(tmp_path / "data" / "keys"),
+        options=Options(testing=Seeded(rng.getrandbits(63))),
+        serve_api=False,
+    )
+    try:
+        engine = rt._engine
+        gid = engine.create_group("tier", "")
+        engine.store.update_group(gid, tier=True)
+        await engine.emit(gid, "member_joined", cause="t/1", identity="ac:v0:x")
+        assert engine.unavailable(gid) == [RESTRICTED_ENDPOINTS]
+        engine._start_event_workers({})
+        assert gid in engine.store.unnotified_groups()
+        assert not ordinary.events
+        held = [e.type for e in engine._check_held(gid)]
+        assert held == ["adapter_unavailable"]
+    finally:
+        await rt.stop(flush=0)
+
+
+async def test_an_ordinary_group_cant_pin_a_restricted_endpoint(
+    runtime: tuple[Runtime, Restricted],
+) -> None:
+    rt, tier = runtime
+    engine = rt._engine
+    own = engine.create_group("own", "")
+    with pytest.raises(DaemonError) as e:
+        engine.set_adapters(own, [tier.name])
+    assert e.value.code == "bad_request"
+    assert tier.name not in engine.adapter_names(own)

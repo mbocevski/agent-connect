@@ -3725,21 +3725,26 @@ class Store:
                 self._db.execute("UPDATE events SET agent_seq = ? WHERE seq = ?", (n, seq))
             self.kv_set("schema/agent_seq", "1")
 
-    def release_agent_events(self, group_id: str, hidden: frozenset[str]) -> list[dict[str, Any]]:
+    def release_agent_events(
+        self, group_id: str, hidden: frozenset[str], *, restricted: bool = False
+    ) -> list[dict[str, Any]]:
         """A group became the agent's to see: its events so far that the agent
         may see (every type but ``hidden``) get the next numbers of the
         agent's sequence, in order, and are to be told to the adapter again.
+        A restricted tier's group (``restricted``) releases them to the
+        restricted agent's sequence instead, never the main agent's.
         Returns them."""
+        column = "restricted_seq" if restricted else "agent_seq"
         rows = self._all(
-            "SELECT seq FROM events WHERE group_id = ? AND agent_seq IS NULL "
+            f"SELECT seq FROM events WHERE group_id = ? AND {column} IS NULL "  # noqa: S608 - one of two columns
             "AND type NOT IN (SELECT value FROM json_each(?)) ORDER BY seq",
             group_id,
             json.dumps(sorted(hidden)),
         )
         for (seq,) in rows:
             self._db.execute(
-                "UPDATE events SET notified = 0, agent_seq = "
-                "(SELECT COALESCE(MAX(agent_seq), 0) + 1 FROM events) WHERE seq = ?",
+                f"UPDATE events SET notified = 0, {column} = "  # noqa: S608 - one of two columns
+                f"(SELECT COALESCE(MAX({column}), 0) + 1 FROM events) WHERE seq = ?",
                 (seq,),
             )
             self._db.execute(

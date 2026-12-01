@@ -187,6 +187,14 @@ def test_data_dir_and_tokens_must_be_private(short_dir: Path, rng: random.Random
         with pytest.raises(IsolationError, match="mode 0600"):
             check_data_dir(data_dir, EUID)
     token.chmod(0o600)
+    # The restricted tier's token and webhook secret are checked too.
+    for name in ("restricted-token", "restricted-webhook-secret"):
+        other = data_dir / name
+        other.write_bytes(_secret(rng))
+        other.chmod(0o640)
+        with pytest.raises(IsolationError, match="mode 0600"):
+            check_data_dir(data_dir, EUID)
+        other.chmod(0o600)
 
     # A token that is a link (to anything) is refused, so is a linked data dir.
     token.unlink()

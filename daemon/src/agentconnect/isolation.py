@@ -54,7 +54,13 @@ from agentconnect.sockets import MAX_SOCKET_PATH, too_long
 LOG = log.get("agentconnect.isolation")
 
 # Files in the data directory that must stay private to the daemon's user.
-PRIVATE_FILES = ("api-token", "human-token", "webhook-secret")
+PRIVATE_FILES = (
+    "api-token",
+    "human-token",
+    "webhook-secret",
+    "restricted-token",
+    "restricted-webhook-secret",
+)
 # Agent-scope files copied into the agent directory. Never the human token.
 AGENT_FILES = ("api-token", "webhook-secret")
 # What the restricted tier's agent reads from its own directory: its token,
