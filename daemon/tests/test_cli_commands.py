@@ -1733,6 +1733,9 @@ def test_withdraw_ends_a_rules_approvals_in_flight(fake: Fake) -> None:
     sent = {"end_connections": True, "withdraw": True}
     assert fake.posts("/v0/trust/rules/r1/disable")[-1] == (True, sent)
     assert fake.json("trust", "rule", "disable", "r1", "--withdraw")[0] == 2  # --yes for JSON
+    sent_before = len(fake.posts("/v0/trust/rules/r1/disable"))
+    assert fake.run("trust", "rule", "disable", "r1", "--withdraw", input="n\n").exit_code == 3
+    assert len(fake.posts("/v0/trust/rules/r1/disable")) == sent_before
 
 
 def test_a_rule_change_shows_who_it_covers_before_and_after(fake: Fake) -> None:
