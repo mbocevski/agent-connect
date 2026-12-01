@@ -9,7 +9,6 @@ from pathlib import Path
 from agentconnect.store import Store
 
 ADDED = {
-    "approvals": ("possession_proven",),
     "knock_requests": ("rule", "anchor", "rule_hash"),
     "auto_connections": (
         "expires_at",
@@ -44,7 +43,6 @@ def test_an_older_database_gains_the_rule_columns_and_keeps_its_rows(
             "display_name": "peer",
             "mailbox_id": "m1",
             "received_at": 1,
-            "possession_proven": True,
         }
     )
     for table, added in ADDED.items():
@@ -59,8 +57,6 @@ def test_an_older_database_gains_the_rule_columns_and_keeps_its_rows(
         approval = store.approval("r1")
         assert approval is not None
         assert approval["identity"] == "ac:v0:peer"
-        # Nothing recorded a proof, so there was none: no rule may count on it.
-        assert not approval["possession_proven"]
         assert store.auto_connections("g1") == {}
         assert store.knock_requests() == []
     finally:

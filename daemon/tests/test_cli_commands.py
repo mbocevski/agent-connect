@@ -547,17 +547,14 @@ def test_requests_that_claim_one_identity_say_so(fake: Fake) -> None:
     assert [a["identity_requests"] for a in data["approvals"]] == [2, 2]
 
 
-def test_an_unsigned_request_says_possession_isnt_proven(fake: Fake) -> None:
-    proven = {**APPROVAL, "request_id": "r1", "possession_proven": True}
-    fake.routes["GET /v0/approvals"] = {"approvals": [proven]}
-    assert "possession not proven" not in fake.run("approvals").stdout
+def test_an_approval_has_no_possession_note(fake: Fake) -> None:
+    """SPEC 6.1: every request that reaches the human proved possession of its
+    KeyPackage (an unsigned one is dropped), so there is nothing to note."""
+    fake.routes["GET /v0/approvals"] = {"approvals": [{**APPROVAL, "request_id": "r1"}]}
+    assert "possession" not in fake.run("approvals").stdout
     code, data = fake.json("approvals", "list")
-    assert (code, data["approvals"][0]["possession_proven"]) == (0, True)
-    unproven = {**proven, "possession_proven": False}
-    fake.routes["GET /v0/approvals"] = {"approvals": [unproven]}
-    assert "possession not proven" in fake.run("approvals").stdout
-    code, data = fake.json("approvals", "list")
-    assert (code, data["approvals"][0]["possession_proven"]) == (0, False)
+    assert code == 0
+    assert "possession_proven" not in data["approvals"][0]
 
 
 def test_approve_uses_the_human_token_and_confirms(fake: Fake) -> None:

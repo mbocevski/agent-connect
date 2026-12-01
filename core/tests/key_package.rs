@@ -151,6 +151,14 @@ fn submit(kp: Vec<u8>, as_instance: &Instance) -> Result<(), Error> {
         sig: None,
     };
     req.mac = join_request_mac(&inv.secret().join_key(), &req.mac_input());
+    // A mandatory `sig` (SPEC §6.1). The KeyPackage checks come first, so a
+    // bad KeyPackage is refused before it is looked at.
+    let secret: serde_json::Value =
+        serde_json::from_slice(&as_instance.to_secret_bytes().unwrap()).unwrap();
+    let sk = ed25519_dalek::SigningKey::from_bytes(
+        &b64_decode_array(secret["sk"].as_str().unwrap(), "sk").unwrap(),
+    );
+    req.sig = Some(ed25519_dalek::Signer::sign(&sk, &req.signing_input()).to_bytes());
     inviter
         .client
         .verify_join_request(&req, &inv, &req.mailbox_id)

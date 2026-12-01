@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import agentconnect_core as ac
 from agentconnect.clock import FakeClock
@@ -103,7 +104,8 @@ class Joiner:
         identity = identity or ac.Identity._generate_for_testing(rng.getrandbits(63))
         instance = identity._create_instance_for_testing(rng.getrandbits(63), now)
         self.instance_id = instance.instance_id_hex
-        self.client = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
+        self._secret = instance.to_secret_bytes()
+        self.client = ac.Client._for_testing(None, self._secret, rng.getrandbits(63))
         self.client._set_time_for_testing(now)
 
     def request(self, url: str, name: str = "replica") -> bytes:
@@ -113,16 +115,39 @@ class Joiner:
     def mailbox(self) -> str:
         return self.client.mailbox_id
 
+    def sign(self, body: dict[str, Any]) -> dict[str, Any]:
+        """``body`` with a fresh ``sig`` (SPEC 6.1) by this instance's leaf
+        key: what only the KeyPackage's owner can make."""
 
-def rewrapped(seen_request: bytes, url: str, name: str = "replica") -> bytes:
-    """What a holder of ``url`` builds from a KeyPackage it saw elsewhere."""
+        def lp(field: bytes) -> bytes:
+            return len(field).to_bytes(4, "big") + field
+
+        data = (
+            b"agentconnect/v0/join-request-sig"
+            + b"agentconnect/v0/join-request"
+            + lp(unb64(body["invite_id"]))
+            + lp(unb64(body["key_package"]))
+            + lp(body["mailbox_id"].encode())
+            + lp(body["display_name"].encode())
+        )
+        key = Ed25519PrivateKey.from_private_bytes(unb64(json.loads(self._secret)["sk"]))
+        return {**body, "sig": b64(key.sign(data))}
+
+
+def rewrapped(
+    seen_request: bytes, url: str, signer: Joiner | None = None, name: str = "replica"
+) -> bytes:
+    """``url``'s request for a KeyPackage sent elsewhere first: a link holder
+    has no ``sig`` to give it (SPEC 6.1); the instance that owns the
+    KeyPackage (``signer``) does."""
     link = ac.parse_invite_url(url)
     seen = json.loads(seen_request)
-    # Without ``sig``: the holder has the link, not the KeyPackage's key (SPEC 6.1).
     seen.pop("sig", None)
     kp = unb64(seen["key_package"])
     mac = ac.join_request_mac(link.invite_id, link.secret_bytes(), kp, seen["mailbox_id"], name)
     forged = {**seen, "invite_id": link.invite_id_b64, "display_name": name, "mac": b64(mac)}
+    if signer is not None:
+        forged = signer.sign(forged)
     return json.dumps(forged, sort_keys=True, separators=(",", ":")).encode()
 
 
@@ -136,16 +161,15 @@ async def owner(
 
 
 async def stale_requests(owner: Owner, rng: random.Random, url: str, n: int) -> list[Joiner]:
-    """``n`` requests for ``url`` built from KeyPackages of the owner's own
-    identity that a link holder saw elsewhere (each sent to another invite),
-    delivered by a relay that names each KeyPackage's own mailbox as the
-    sender: from the holder's mailbox the sender check drops them first
-    (SPEC 6.2 step 3)."""
+    """``n`` requests for ``url`` from other instances of the owner's own
+    identity, each re-sending a KeyPackage it sent to another invite first.
+    Each signs its own (SPEC 6.1): a link holder's copy, with no ``sig``, is
+    dropped before any of this (test_an_unsigned_request_on_a_replica_invite_is_dropped)."""
     elsewhere = (await owner.invite(max_uses=n))["url"]
     stale = []
     for _ in range(n):
         old = Joiner(rng, owner.now, owner.identity())
-        await owner.deliver(rewrapped(old.request(elsewhere), url), old.mailbox)
+        await owner.deliver(rewrapped(old.request(elsewhere), url, old), old.mailbox)
         stale.append(old)
     return stale
 
@@ -344,3 +368,16 @@ async def test_the_sweep_keeps_retrying_a_revoke_until_the_relay_takes_it(owner:
     assert owner.engine.store.invites("registering") == []
     assert (owner.engine.store.invite(invite_id) or {})["status"] == "revoked"
     assert owner.engine.keystore.get(f"invite/{invite_id}") is None
+
+
+async def test_an_unsigned_request_on_a_replica_invite_is_dropped(
+    owner: Owner, rng: random.Random
+) -> None:
+    """SPEC 6.1: `sig` is mandatory on every invite, a replica's too."""
+    url = (await owner.invite(replica=True))["url"]
+    replica = Joiner(rng, owner.now, owner.identity())
+    body = json.loads(replica.request(url))
+    del body["sig"]
+    await owner.deliver(json.dumps(body).encode(), replica.mailbox)
+    assert owner.engine.join_approvals() == []
+    assert owner.audit()[-1:] == ["join_check:sig"]

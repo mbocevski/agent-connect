@@ -124,17 +124,19 @@ def test_join_request_signature_vectors() -> None:
         request = json.loads(case["request"])
         data = join_signing_input(request)
         try:
+            # SPEC 6.1: `sig` is mandatory; a request without one isn't valid.
             key.verify(unb64(request["sig"]), data)
             valid = True
-        except InvalidSignature:
+        except (InvalidSignature, KeyError):
             valid = False
         assert valid == case["valid"], case["name"]
     valid_case = next(c for c in sigs["cases"] if c["valid"])
     assert join_signing_input(json.loads(valid_case["request"])) == h(sigs["signing_input"])
-    assert "sig" not in json.loads(sigs["unsigned"])
+    unsigned = [c for c in sigs["cases"] if "sig" not in json.loads(c["request"])]
+    assert [c["valid"] for c in unsigned] == [False]
 
 
-def test_a_joiner_signs_and_a_stripped_request_proves_nothing(rng: random.Random) -> None:
+def test_a_joiner_signs_and_a_stripped_request_is_refused(rng: random.Random) -> None:
     """The binding's whole path, with real KeyPackages."""
 
     def client() -> ac.Client:
@@ -148,13 +150,11 @@ def test_a_joiner_signs_and_a_stripped_request_proves_nothing(rng: random.Random
     link = ac.parse_invite_url(invite.url)
     raw = joiner.create_join_request(link, "bob")
     request = json.loads(raw)
-    verified = inviter.verify_join_request(raw, invite, request["mailbox_id"])
-    assert verified.possession_proven is True
+    inviter.verify_join_request(raw, invite, request["mailbox_id"])
     stripped = {k: v for k, v in request.items() if k != "sig"}
-    verified = inviter.verify_join_request(
-        json.dumps(stripped).encode(), invite, request["mailbox_id"]
-    )
-    assert verified.possession_proven is False
+    with pytest.raises(ac.AgentConnectError) as e:
+        inviter.verify_join_request(json.dumps(stripped).encode(), invite, request["mailbox_id"])
+    assert getattr(e.value, "kind", None) == "authentication"
     flipped = bytearray(unb64(request["sig"]))
     flipped[0] ^= 1
     bad = {**request, "sig": b64(bytes(flipped))}

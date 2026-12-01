@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import agentconnect_core as ac
 from agentconnect.clock import FakeClock
@@ -137,10 +138,11 @@ def invite_id(url: str) -> str:
 
 
 class Joiner:
-    def __init__(self, rng: random.Random, now: int) -> None:
-        identity = ac.Identity._generate_for_testing(rng.getrandbits(63))
+    def __init__(self, rng: random.Random, now: int, identity: ac.Identity | None = None) -> None:
+        identity = identity or ac.Identity._generate_for_testing(rng.getrandbits(63))
         instance = identity._create_instance_for_testing(rng.getrandbits(63), now)
-        self.client = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
+        self._secret = instance.to_secret_bytes()
+        self.client = ac.Client._for_testing(None, self._secret, rng.getrandbits(63))
         self.client._set_time_for_testing(now)
 
     def request(self, url: str, name: str = "bob") -> bytes:
@@ -149,6 +151,24 @@ class Joiner:
     @property
     def mailbox(self) -> str:
         return self.client.mailbox_id
+
+    def sign(self, body: dict[str, Any]) -> dict[str, Any]:
+        """``body`` with a fresh ``sig`` (SPEC 6.1) by this joiner's leaf key:
+        what only the KeyPackage's owner can make."""
+
+        def lp(field: bytes) -> bytes:
+            return len(field).to_bytes(4, "big") + field
+
+        data = (
+            b"agentconnect/v0/join-request-sig"
+            + b"agentconnect/v0/join-request"
+            + lp(unb64(body["invite_id"]))
+            + lp(unb64(body["key_package"]))
+            + lp(body["mailbox_id"].encode())
+            + lp(body["display_name"].encode())
+        )
+        key = Ed25519PrivateKey.from_private_bytes(unb64(json.loads(self._secret)["sk"]))
+        return {**body, "sig": b64(key.sign(data))}
 
 
 @pytest.fixture
@@ -276,7 +296,7 @@ async def test_an_approval_an_older_daemon_stored_from_another_sender_is_refused
     human's approval nor a rebuilt Add accepts it, and it expires."""
     url, elsewhere = await owner.invite(), await owner.invite()
     victim, attacker = Joiner(rng, owner.now), Joiner(rng, owner.now)
-    forged = _forge(victim.request(elsewhere), url)
+    forged = _forge(victim.request(elsewhere), url, signer=victim)
     inv = owner.engine.store.invite(invite_id(url))
     assert inv is not None
     obj = owner.engine._invite_object(inv)
@@ -452,7 +472,7 @@ async def test_a_leaked_link_is_held_to_its_invites_quota(owner: Owner, rng: ran
     assert len(owner.engine.join_approvals()) == 3
 
 
-def _forge(seen_request: bytes, url: str, name: str = "bob") -> bytes:
+def _forge(seen_request: bytes, url: str, name: str = "bob", signer: Joiner | None = None) -> bytes:
     """A link holder wraps a KeyPackage it saw elsewhere (a JoinRequest the
     victim sent to the holder's own invite) in a JoinRequest for ``url``:
     it knows the join key, so it can compute the MAC."""
@@ -463,6 +483,10 @@ def _forge(seen_request: bytes, url: str, name: str = "bob") -> bytes:
     # Without ``sig``: it holds the link, not the KeyPackage's key (SPEC 6.1).
     seen.pop("sig", None)
     forged = {**seen, "invite_id": link.invite_id_b64, "display_name": name, "mac": b64(mac)}
+    if signer is not None:
+        # The KeyPackage's owner (or an older daemon's record of a request
+        # it stored before \`sig\` was checked) has a valid one.
+        forged = signer.sign(forged)
     return json.dumps(forged, sort_keys=True, separators=(",", ":")).encode()
 
 
@@ -472,32 +496,19 @@ async def test_a_stale_key_package_doesnt_crowd_out_the_victims_own_request(
     """Review 52 F2: a link holder sends one of the victim's KeyPackages in
     its name. From the holder's own mailbox the sender check drops it
     (SPEC 6.2 step 3); a relay that lies about the sender gets it past
-    that, and then the victim's own request still reaches the human, and
-    both say how many requests claim the identity, so the human chooses."""
+    that, and then the missing `sig` drops it (SPEC 6.1), before the replay
+    ledger, so the victim's own request still reaches the human, alone."""
     url, elsewhere = await owner.invite(max_uses=5), await owner.invite()
     victim, attacker = Joiner(rng, owner.now), Joiner(rng, owner.now)
     stale = victim.request(elsewhere)  # stands for one sent to the holder's own invite
     await owner.deliver(_forge(stale, url), attacker.mailbox)
     assert owner.engine.join_approvals() == []
-    forged_id = await owner.deliver(_forge(stale, url), victim.mailbox)
+    await owner.deliver(_forge(stale, url), victim.mailbox)
+    assert owner.engine.join_approvals() == []
+    assert owner.audit() == ["join_check:sig"]
     real_id = await owner.deliver(victim.request(url), victim.mailbox)
-    assert owner.audit() == []
-    waiting = {w["request_id"]: w for w in owner.engine.join_approvals()}
-    # The human can tell them apart: only the victim's own proves it.
-    assert waiting[forged_id]["possession_proven"] is False
-    assert waiting[real_id]["possession_proven"] is True
-    assert set(waiting) == {forged_id, real_id}
-    assert {w["identity_requests"] for w in waiting.values()} == {2}
-    events = [
-        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "pending_approval"
-    ]
-    assert [e["identity_requests"] for e in events] == [1, 2]
-    owner.engine.reject(forged_id)
     (left,) = owner.engine.join_approvals()
     assert (left["request_id"], left["identity_requests"]) == (real_id, 1)
-    # An exact copy of a waiting request is still dropped.
-    await owner.deliver(_forge(stale, url), victim.mailbox)
-    assert owner.audit() == ["join_replay"]
 
 
 async def test_one_identity_has_a_few_requests_waiting_per_invite(
@@ -671,7 +682,6 @@ async def test_the_same_key_package_under_a_new_name_and_mac_is_a_replay(
     owner.engine.reject(approval["request_id"])
     link = ac.parse_invite_url(url)
     body = json.loads(request)
-    del body["sig"]  # it holds the link, not the KeyPackage's key (SPEC 6.1)
     body["display_name"] = "bob, again"
     body["mac"] = b64(
         ac.join_request_mac(
@@ -682,10 +692,15 @@ async def test_the_same_key_package_under_a_new_name_and_mac_is_a_replay(
             body["display_name"],
         )
     )
-    renamed = json.dumps(body, separators=(",", ":"), sort_keys=True).encode()
+    # Only the KeyPackage's owner can sign it again under the new name; a
+    # link holder's unsigned copy is dropped before the ledger (SPEC 6.1).
+    unsigned_copy = json.dumps(body, separators=(",", ":"), sort_keys=True).encode()
+    await owner.deliver(unsigned_copy, bob.mailbox)
+    assert owner.audit() == ["join_check:sig"]
+    renamed = json.dumps(bob.sign(body), separators=(",", ":"), sort_keys=True).encode()
     assert renamed != request
     await owner.deliver(renamed, bob.mailbox)
-    assert owner.audit() == ["join_replay"]
+    assert owner.audit() == ["join_check:sig", "join_replay"]
     assert owner.engine.join_approvals() == []
 
 
@@ -841,21 +856,25 @@ async def test_an_approval_for_a_group_already_left_is_not_held_back(
 async def test_replayed_key_packages_that_fill_an_identitys_share_are_named(
     owner: Owner, rng: random.Random
 ) -> None:
-    """Review 52 N3: four requests built from the victim's stale KeyPackages
-    fill its share, and its own request is dropped. (A relay that lies
-    about the sender delivers them; from the link holder's own mailbox the
-    sender check drops them first, SPEC 6.2 step 3.) The human is told
-    which identity and why (not the generic "the link may have leaked"),
-    and the approvals view always has the current count, whatever each
-    request's event said when it arrived."""
+    r"""Review 52 N3: requests a link holder built from the victim's stale
+    KeyPackages, delivered by a relay that lies about the sender, can't fill
+    its share any more: without the victim's \`sig\` they are dropped first
+    (SPEC 6.1), so its own request waits. Its own fresh requests still fill
+    the share: the human is told which identity and why (not the generic
+    "the link may have leaked"), and the approvals view always has the
+    current count, whatever each request's event said when it arrived."""
     url, elsewhere = await owner.invite(max_uses=5), await owner.invite()
     victim = Joiner(rng, owner.now)
-    forged = [
+    for _ in range(MAX_PENDING_PER_IDENTITY):
         await owner.deliver(_forge(victim.request(elsewhere), url), victim.mailbox)
+    assert owner.audit() == ["join_check:sig"] * MAX_PENDING_PER_IDENTITY
+    assert owner.engine.join_approvals() == []
+    forged = [
+        await owner.deliver(_forge(victim.request(elsewhere), url, signer=victim), victim.mailbox)
         for _ in range(MAX_PENDING_PER_IDENTITY)
     ]
     real_id = await owner.deliver(victim.request(url), victim.mailbox)
-    assert owner.audit() == ["join_identity_full"]
+    assert owner.audit()[-1:] == ["join_identity_full"]
     (flood,) = [e["data"] for e in owner.flooded()]
     assert (flood["reason"], flood["identity"]) == ("join_identity_full", victim.client.identity)
     assert victim.client.identity in flood["warning"]
@@ -892,26 +911,25 @@ def bad_signature(request: bytes) -> bytes:
     return json.dumps({**body, "sig": b64(bytes(sig))}).encode()
 
 
-async def test_a_signed_request_shows_possession_proven(owner: Owner, rng: random.Random) -> None:
-    url = await owner.invite()
-    bob = Joiner(rng, owner.now)
-    await owner.deliver(bob.request(url), bob.mailbox)
-    (approval,) = owner.engine.join_approvals()
-    assert approval["possession_proven"] is True
-
-
-async def test_an_unsigned_request_waits_and_says_possession_isnt_proven(
-    owner: Owner, rng: random.Random
+@pytest.mark.parametrize("kind", ["plain", "pinned_only"])
+async def test_an_unsigned_request_is_dropped_with_an_audit_row_on_any_invite(
+    owner: Owner, rng: random.Random, kind: str
 ) -> None:
-    """SPEC 6.1: the sender holds the link, and may not be the identity shown."""
-    url = await owner.invite()
-    bob = Joiner(rng, owner.now)
-    await owner.deliver(unsigned(bob.request(url)), bob.mailbox)
-    (approval,) = owner.engine.join_approvals()
-    assert approval["possession_proven"] is False
-    await owner.restart()
-    (approval,) = owner.engine.join_approvals()
-    assert approval["possession_proven"] is False
+    """SPEC 6.1: `sig` is mandatory. Without it the sender holds the link
+    and may not be the identity shown, so the request never reaches a
+    human: it is dropped, silently and audited, as a bad `sig` is, and
+    takes nothing from the invite."""
+    if kind == "pinned_only":
+        await real_pin(owner, {"fingerprint": "0" * 32})
+    url = await owner.invite(pinned_only=kind == "pinned_only")
+    joiner = Joiner(rng, owner.now)
+    request = joiner.request(url)
+    await owner.deliver(unsigned(request), joiner.mailbox)
+    assert owner.engine.join_approvals() == []
+    assert owner.audit()[-1:] == ["join_check:sig"]
+    assert owner.ledger() == 0
+    events = [e["type"] for e in owner.engine.store.events(limit=100)]
+    assert "pending_approval" not in events
 
 
 async def test_a_bad_signature_is_dropped_with_an_audit_row(
@@ -931,15 +949,64 @@ async def test_a_bad_signature_is_dropped_with_an_audit_row(
     assert len(owner.engine.join_approvals()) == 1
 
 
+async def test_an_unsigned_approval_an_older_daemon_stored_fails_at_start(
+    owner: Owner, rng: random.Random
+) -> None:
+    """An older daemon let an unsigned request wait for the human. Now that
+    `sig` is mandatory (SPEC 6.1) it fails when the daemon starts, with the
+    audit row an unsigned request gets, rather than waiting in the approvals
+    list as if it could be approved. A signed one waits on."""
+    url = await owner.invite()
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    signed_id = await owner.deliver(carol.request(url), carol.mailbox)
+    inv = owner.engine.store.invite(invite_id(url))
+    assert inv is not None
+    old = b64(rng.randbytes(16))
+    owner.engine.store.add_approval(
+        {
+            "request_id": old,
+            "invite_id": inv["invite_id"],
+            "group_id": inv["group_id"],
+            "request": b64(unsigned(bob.request(url))),
+            "identity": bob.client.identity,
+            "display_name": "bob",
+            "mailbox_id": bob.mailbox,
+            "received_at": owner.now,
+        }
+    )
+    garbled = b64(rng.randbytes(16))
+    owner.engine.store.add_approval(
+        {
+            "request_id": garbled,
+            "invite_id": inv["invite_id"],
+            "group_id": inv["group_id"],
+            "request": b64(b"not a request"),
+            "identity": bob.client.identity,
+            "display_name": "bob",
+            "mailbox_id": bob.mailbox,
+            "received_at": owner.now,
+        }
+    )
+    assert len(owner.engine.join_approvals()) == 3
+    await owner.restart()
+    await owner.rt.start()
+    assert [a["request_id"] for a in owner.engine.join_approvals()] == [signed_id]
+    for rid in (old, garbled):
+        assert (owner.engine.store.approval(rid) or {})["status"] == "failed"
+    assert owner.audit()[-2:] == ["join_check:sig", "join_check:sig"]
+    await owner.restart()  # once: nothing left to fail
+    await owner.rt.start()
+    assert owner.audit().count("join_check:sig") == 2
+
+
 async def test_auto_approve_takes_only_a_signed_request(owner: Owner, rng: random.Random) -> None:
     await owner.restart(auto_approve=True)
     url = await owner.invite()
     bob, mallory = Joiner(rng, owner.now), Joiner(rng, owner.now)
     await owner.deliver(unsigned(mallory.request(url)), mallory.mailbox)
-    (waiting,) = owner.engine.join_approvals()
-    assert waiting["possession_proven"] is False
+    assert owner.engine.join_approvals() == []
     await owner.deliver(bob.request(url), bob.mailbox)
-    assert [a["request_id"] for a in owner.engine.join_approvals()] == [waiting["request_id"]]
+    assert owner.engine.join_approvals() == []
     assert [a["identity"] for a in owner.engine.store.approvals("approving")] == [
         bob.client.identity
     ]
@@ -1018,8 +1085,8 @@ async def test_a_rule_doesnt_approve_an_unsigned_join(owner: Owner, rng: random.
     bob = Joiner(rng, owner.now)
     pin(owner, bob.client.identity)
     await owner.deliver(unsigned(bob.request(url)), bob.mailbox)
-    (waiting,) = owner.engine.join_approvals()
-    assert waiting["possession_proven"] is False
+    assert owner.engine.join_approvals() == []
+    assert owner.audit()[-1] == "join_check:sig"
     assert owner.engine.store.approvals("approving") == []
     assert owner.engine.store.auto_connections(group_of(owner, url)) == {}
 
@@ -1653,12 +1720,9 @@ async def test_a_pinned_identitys_unsigned_request_isnt_approved(
     await owner.deliver(unsigned(bob.request(url)), bob.mailbox)
     assert owner.engine.store.approvals("approving") == []
     assert owner.engine.store.auto_connections(group_of(owner, url)) == {}
-    waiting = owner.engine.join_approvals()
-    if no_fallback:
-        assert waiting == []
-        assert owner.audit()[-1] == "join_not_pinned"
-    else:
-        assert [w["possession_proven"] for w in waiting] == [False]
+    # Dropped before any rule looks at it, with or without a fallback.
+    assert owner.engine.join_approvals() == []
+    assert owner.audit()[-1] == "join_check:sig"
 
 
 async def test_a_pinned_identitys_bad_sig_is_dropped(owner: Owner, rng: random.Random) -> None:

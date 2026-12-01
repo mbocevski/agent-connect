@@ -976,6 +976,7 @@ class Engine:
         self.adapters.close()
         self._recover()
         self._migrate_group_adapters()
+        self._fail_unsigned_approvals()
         self.store.settle_unseen_events()
         held = [g.group_id for g in self.store.groups() if g.status == "active"]
         self._notify_soon([e for group_id in held for e in self._check_held(group_id)])
@@ -3320,7 +3321,6 @@ class Engine:
                     "received_at": self.now(),
                     "kp_ref": kp_ref,
                     "instance_id": instance_hex(verified.instance_id),
-                    "possession_proven": verified.possession_proven,
                 }
             )
             await self.emit(
@@ -3333,11 +3333,9 @@ class Engine:
                 display_name=verified.display_name,
                 display_name_verified=False,
                 identity_requests=self._identity_requests(invite_id, verified.identity),
-                possession_proven=verified.possession_proven,
             )
             if not self._rule_approves(invite, verified, request_id, ruled, capped) and (
                 self.config.auto_approve
-                and verified.possession_proven
                 and not (invite["replica"] and invite["instance"] is None)
                 # Only the pinned rule decides on a --pinned-only invite.
                 and not invite["pinned_only"]
@@ -3346,8 +3344,7 @@ class Engine:
                 # rule (SPEC 6.6.4), never by this; nor a request on an
                 # unpinned replica invite, where
                 # every request claims this identity and only the instance
-                # tells them apart, nor one that doesn't prove it holds its
-                # KeyPackage (SPEC 6.1). In this transaction, so a failure once
+                # tells them apart. In this transaction, so a failure once
                 # it commits can't leave the approval pending until it lapses.
                 self._auto_approve(request_id, group_id)
             return "held"
@@ -3418,12 +3415,11 @@ class Engine:
     ) -> RuleDecision | None:
         """SPEC 6.2 step 4: what the standing rules decide for this join
         (ADR-007 Decision 1), in the request's transaction, or ``None`` where
-        no rule may decide. Only a request that proves it holds its
-        KeyPackage (SPEC 6.1), never on a replica invite (every request there
+        no rule may decide. Never on a replica invite (every request there
         claims this identity), and only with room in the group: a full
         group's request waits for the human. A `--pinned-only` invite says
         so in the request, for the `pinned` kind (Decision 4)."""
-        if not verified.possession_proven or invite["replica"]:
+        if invite["replica"]:
             return None
         from agentconnect.runtime.evaluation import decide  # noqa: PLC0415 - import cycle
         from agentconnect.runtime.groups import may_remove  # noqa: PLC0415 - import cycle
@@ -5608,6 +5604,34 @@ class Engine:
         (``kind: knock``), waiting for the human's decision."""
         return self.join_approvals() + self.knocks.approvals()
 
+    def _fail_unsigned_approvals(self) -> None:
+        """An older daemon let a request without a `sig` wait for the human.
+        `sig` is mandatory now (SPEC 6.1): such an approval fails, with the
+        audit row an unsigned request gets, rather than wait in the list as
+        if it could be approved (it would fail its check at approval)."""
+        for a in self.store.approvals():
+            raw = b""
+            try:
+                raw = unb64(str(a["request"]))
+                signed = "sig" in json.loads(raw)
+            except ValueError:
+                signed = False
+            if signed:
+                continue
+            with self.store.tx():
+                self.store.set_approval_status(str(a["request_id"]), "failed")
+                self.safety.audit(
+                    str(a["group_id"]),
+                    "in",
+                    sender=f"mailbox:{a['mailbox_id']}",
+                    msg_id=str(a["request_id"]),
+                    kind="join_request",
+                    size=len(raw),
+                    decision=Verdict.DROP,
+                    reason="join_check:sig",
+                )
+            LOG.info("join_approval_unsigned_failed", request=log.hid(str(a["request_id"])))
+
     def join_approvals(self) -> list[dict[str, Any]]:
         out = []
         for a in self.store.approvals():
@@ -5630,7 +5654,6 @@ class Engine:
                 }
                 | {
                     "kind": "join",
-                    "possession_proven": bool(a["possession_proven"]),
                     "display_name_verified": False,
                     "fingerprint": ac.fingerprint(ac_identity_key(a["identity"])),
                     # Requests that claim this identity on this invite, this

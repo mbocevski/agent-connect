@@ -119,15 +119,17 @@ impl JoinRequest {
         [SIG_LABEL, &mac_input_bytes(&self.mac_input())].concat()
     }
 
-    /// Strict Ed25519 verification of `sig` under `sig_key`. `Ok(false)` if
-    /// the request has no `sig`.
+    /// Strict Ed25519 verification of `sig` under `sig_key`. A `sig` is
+    /// mandatory (SPEC §6.1): without one the sender is known only to hold
+    /// the link.
     ///
     /// # Errors
     ///
-    /// [`Error::BadJoinSignature`] if it has one that doesn't verify.
-    pub fn verify_signature(&self, sig_key: &[u8; 32]) -> Result<bool> {
+    /// [`Error::BadJoinSignature`] if the request has no `sig`, or one that
+    /// doesn't verify.
+    pub fn verify_signature(&self, sig_key: &[u8; 32]) -> Result<()> {
         let Some(sig) = &self.sig else {
-            return Ok(false);
+            return Err(Error::BadJoinSignature);
         };
         let key = ed25519_dalek::VerifyingKey::from_bytes(sig_key)
             .map_err(|_| Error::BadJoinSignature)?;
@@ -135,8 +137,7 @@ impl JoinRequest {
             &self.signing_input(),
             &ed25519_dalek::Signature::from_bytes(sig),
         )
-        .map_err(|_| Error::BadJoinSignature)?;
-        Ok(true)
+        .map_err(|_| Error::BadJoinSignature)
     }
 
     /// Verifies the MAC in constant time.

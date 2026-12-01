@@ -519,13 +519,15 @@ fn a_request_from_another_mailbox_is_refused() {
             .unwrap_err(),
         Error::BadMac
     );
-    // A relay can name the KeyPackage's own mailbox as the sender: the same
-    // KeyPackage then verifies, and proves nothing about who sent it.
-    let verified = c
-        .client
-        .verify_join_request(&forged, &inv_c, &from_v.mailbox_id)
-        .unwrap();
-    assert!(!verified.possession_proven());
+    // A relay can name the KeyPackage's own mailbox as the sender: then the
+    // missing `sig` stops it (SPEC §6.1: it is mandatory), since the holder
+    // can't sign for a KeyPackage it doesn't own.
+    assert_eq!(
+        c.client
+            .verify_join_request(&forged, &inv_c, &from_v.mailbox_id)
+            .unwrap_err(),
+        Error::BadJoinSignature
+    );
 }
 
 #[test]
