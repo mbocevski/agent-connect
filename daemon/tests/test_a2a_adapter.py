@@ -33,6 +33,7 @@ from a2a.utils.signing import create_agent_card_signer
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt import PyJWK
 from jwt.utils import base64url_encode
+from starlette.responses import JSONResponse
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, cards, convert
 from agentconnect.a2a_adapter import adapter as adapter_module
@@ -203,6 +204,102 @@ async def test_an_unreachable_agent_is_retried(tmp_path: Path) -> None:
     assert adapter.capabilities().agent_card is None
     await adapter.aclose()
     assert sent.calls == []
+
+
+def _unreachable(err: str) -> dict[str, Any]:
+    (line,) = [json.loads(x) for x in err.splitlines() if '"a2a_local_unreachable"' in x]
+    return line
+
+
+async def test_an_unreachable_agent_is_logged_with_what_failed_underneath(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The log names the network error under the client's error, never the
+    agent's URL: the next transient failure says what it was."""
+    agent = AgentServer(HelloWorldExecutor(), "brief")
+    await agent.start()
+    adapter, _ = await started(A2AOptions(local_agent_url=agent.url, data_dir=tmp_path))
+    await agent.stop()
+    capsys.readouterr()
+    d = delivery("m1", text("still there?"))
+    assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.RETRY
+    await adapter.aclose()
+    err = capsys.readouterr().err
+    line = _unreachable(err)
+    assert (line["error"], line["cause"], line["status"]) == (
+        "A2AClientError",
+        "ConnectError",
+        None,
+    )
+    assert agent.url.split(":")[-1].rstrip("/") not in err, "no URL or port in the log"
+
+
+async def test_a_connection_the_agent_closed_while_idle_is_no_failure(tmp_path: Path) -> None:
+    """The card's request leaves a pooled keep-alive connection; the agent
+    closes it once it has been idle (uvicorn: 5 s). The next delivery,
+    landing just then, still reaches the agent at once: one transient
+    connection error isn't a retry later."""
+    executor = HelloWorldExecutor()
+    agent = AgentServer(executor, "idle")
+    await agent.start()
+    try:
+        adapter, _ = await started(A2AOptions(local_agent_url=agent.url, data_dir=tmp_path))
+        agent.expire_idle_connections()
+        d = delivery("m1", text("still there?"))
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+        assert len(executor.received) == 1
+        await adapter.aclose()
+    finally:
+        await agent.stop()
+
+
+async def test_an_agent_answering_with_an_http_error_is_logged_with_its_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent = AgentServer(HelloWorldExecutor(), "busy")
+    await agent.start()
+    try:
+        adapter, _ = await started(A2AOptions(local_agent_url=agent.url, data_dir=tmp_path))
+        agent._holder["app"] = JSONResponse({"error": "busy"}, status_code=503)
+        capsys.readouterr()
+        d = delivery("m1", text("anyone?"))
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.RETRY
+        await adapter.aclose()
+    finally:
+        await agent.stop()
+    line = _unreachable(capsys.readouterr().err)
+    assert (line["error"], line["cause"], line["status"]) == (
+        "A2AClientError",
+        "HTTPStatusError",
+        503,
+    )
+
+
+async def test_an_exception_in_the_agents_app_shows_on_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The harness agents run uvicorn with no logging config: their errors
+    go to stderr, next to the daemons' log lines, not nowhere."""
+    agent = AgentServer(HelloWorldExecutor(), "broken")
+    await agent.start()
+    try:
+        adapter, _ = await started(A2AOptions(local_agent_url=agent.url, data_dir=tmp_path))
+
+        async def broken(_scope: Any, _receive: Any, _send: Any) -> None:
+            msg = "the agent's bug"
+            raise RuntimeError(msg)
+
+        agent._holder["app"] = broken
+        capsys.readouterr()
+        d = delivery("m1", text("anyone?"))
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.RETRY
+        await adapter.aclose()
+    finally:
+        await agent.stop()
+    err = capsys.readouterr().err
+    assert "uvicorn.error ERROR" in err
+    assert "the agent's bug" in err
+    assert _unreachable(err)["status"] == 500
 
 
 async def test_refusal_is_acked_not_retried(

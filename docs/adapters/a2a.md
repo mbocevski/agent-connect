@@ -405,8 +405,13 @@ A delivery is acknowledged once the agent sent its first event. Until then:
 
 | Outcome | Result |
 |---|---|
+| The connection drops under the request (the agent closed an idle keep-alive connection as the request went out on it) | sent once more at once, on a new connection |
 | The agent is unreachable, times out or returns an HTTP error | retry (with the daemon's backoff) |
 | The agent returns an A2A error | acknowledged and dropped, so one bad message doesn't hold up the queue |
+
+A retry is logged as `a2a_local_unreachable` with the error's class, the
+network or HTTP error under it (`cause`) and the HTTP status if there was
+one, never the agent's URL or the message.
 
 Deliveries are in order within each group, and groups don't wait for each
 other: while the agent is unreachable, later deliveries in that group wait,

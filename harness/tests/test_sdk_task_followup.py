@@ -7,7 +7,7 @@ task."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -42,14 +42,6 @@ async def client(
         await attached.close()
 
 
-async def until(predicate: Callable[[], bool]) -> None:
-    async def loop() -> None:
-        while not predicate():  # noqa: ASYNC110 - nothing announces it
-            await asyncio.sleep(0.001)
-
-    await asyncio.wait_for(loop(), WAIT)
-
-
 @pytest.mark.parametrize("mode", MODES)
 async def test_a_reply_to_input_required_continues_the_a2a_task(
     cluster: Cluster, sockdir: Path, mode: str
@@ -77,7 +69,7 @@ async def test_a_reply_to_input_required_continues_the_a2a_task(
             assert not first.continued
             assert follow_up.continued
             assert (follow_up.task_id, follow_up.context_id) == (first.task_id, gid)
-            await until(lambda: TaskState.COMPLETED in states)
+            await cluster.until_passing(lambda: TaskState.COMPLETED in states)
             assert states.index(TaskState.INPUT_REQUIRED) < states.index(TaskState.COMPLETED)
     finally:
         await agent.stop()

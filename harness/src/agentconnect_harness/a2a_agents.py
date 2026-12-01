@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 import socket
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, override
@@ -50,7 +53,7 @@ from starlette.responses import JSONResponse
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions
 from agentconnect.a2a_adapter.serve import LoopbackServer
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node
 
 
 @dataclass
@@ -85,6 +88,9 @@ class _Recorder:
     received: list[Seen] = field(default_factory=list)
     canceled: list[str] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    # The cluster whose node delivers to this agent (a2a_node sets it): its
+    # waits then let a delivery's retry run (Cluster.until_passing).
+    cluster: Cluster | None = None
 
     def record(self, context: RequestContext) -> None:
         self.received.append(
@@ -97,23 +103,25 @@ class _Recorder:
         )
         self.changed.set()
 
-    async def wait_for(self, n: int, within: float = 8.0) -> list[Seen]:
-        async def loop() -> None:
-            while len(self.received) < n:
-                self.changed.clear()
-                await self.changed.wait()
-
-        await asyncio.wait_for(loop(), within)
+    async def wait_for(self, n: int, within: float = WAIT) -> list[Seen]:
+        await self._until(lambda: len(self.received) >= n, within)
         return self.received
 
-    async def wait_canceled(self, n: int, within: float = 8.0) -> list[str]:
+    async def wait_canceled(self, n: int, within: float = WAIT) -> list[str]:
+        await self._until(lambda: len(self.canceled) >= n, within)
+        return self.canceled
+
+    async def _until(self, done: Callable[[], bool], within: float) -> None:
+        if self.cluster is not None:
+            await self.cluster.until_passing(done, within)
+            return
+
         async def loop() -> None:
-            while len(self.canceled) < n:
+            while not done():
                 self.changed.clear()
                 await self.changed.wait()
 
         await asyncio.wait_for(loop(), within)
-        return self.canceled
 
 
 class HelloWorldExecutor(AgentExecutor, _Recorder):
@@ -216,6 +224,29 @@ class _UnixServer(LoopbackServer):
         return 0
 
 
+class _Stderr(logging.Handler):
+    """Writes to whatever ``sys.stderr`` is when a record comes, so pytest's
+    per-test capture keeps it with the daemons' log lines."""
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            sys.stderr.write(self.format(record) + "\n")
+        except Exception:
+            self.handleError(record)
+
+
+def _server_errors_to_stderr() -> None:
+    """uvicorn's error logger (an exception in an agent's app, a protocol
+    error on its connections) to stderr: the agents run uvicorn with no
+    logging config, so such an error would otherwise leave no trace."""
+    errors = logging.getLogger("uvicorn.error")
+    if not any(isinstance(h, _Stderr) for h in errors.handlers):
+        handler = _Stderr()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+        errors.addHandler(handler)
+
+
 class AgentServer:
     """An A2A agent on ``127.0.0.1``, or on a Unix socket at ``uds``
     (its card then names ``url``). ``card_url`` makes the card name
@@ -248,6 +279,7 @@ class AgentServer:
         self.card = AgentCard()
 
     async def start(self) -> str:
+        _server_errors_to_stderr()
         holder: dict[str, Any] = {}
 
         async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -288,6 +320,19 @@ class AgentServer:
         self._holder = holder
         return self.url
 
+    def expire_idle_connections(self) -> None:
+        """Close every idle keep-alive connection as uvicorn does once it
+        has been idle for ``timeout_keep_alive`` (5 s by default), with the
+        server still up: what a client's pooled connection meets when its
+        next request lands just then."""
+        if self._server is None or self._server._server is None:
+            return
+        for connection in list(self._server._server.server_state.connections):
+            # HTTP connections only: a WebSocket one has no keep-alive timer.
+            expire = getattr(connection, "timeout_keep_alive_handler", None)
+            if expire is not None:
+                expire()
+
     async def stop(self) -> None:
         if self._server is not None:
             await self._holder["handler"].aclose()
@@ -320,6 +365,8 @@ async def a2a_node(
         )
         return [A2AAdapter(options)]
 
+    if agent is not None and isinstance(agent.executor, _Recorder):
+        agent.executor.cluster = cluster
     return await cluster.node(name, default_adapter="a2a", make_adapters=make, **kw)
 
 

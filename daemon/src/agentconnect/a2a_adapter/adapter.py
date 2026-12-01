@@ -93,6 +93,25 @@ TASKS_PER_PEER = 64  # tasks kept per requesting instance in the database
 CARD_TIMEOUT = 5.0
 
 
+def _connection_dropped(e: BaseException) -> bool:
+    """Whether a call failed because its connection went away under it
+    (read, write or protocol error), not because the agent couldn't be
+    reached or answered with an error."""
+    return isinstance(e.__cause__, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError))
+
+
+def _failure(e: BaseException) -> dict[str, Any]:
+    """What a failed call to the local agent says about itself, for the
+    log: the error's class, the class of the network or HTTP error under it,
+    and the HTTP status if there was one. Never a URL or a body."""
+    cause = e.__cause__
+    return {
+        "error": type(e).__name__,
+        "cause": None if cause is None else type(cause).__name__,
+        "status": cause.response.status_code if isinstance(cause, httpx.HTTPStatusError) else None,
+    }
+
+
 @dataclass(frozen=True)
 class A2AOptions:
     """The adapter's configuration (``[a2a]`` in config.toml)."""
@@ -529,19 +548,20 @@ class A2AAdapter:
         request = SendMessageRequest(message=self._local_message(d))
         try:
             try:
-                stream = aiter(self._client.send_message(request))
-                first = await anext(stream, None)
-            except UnsupportedOperationError:
-                # The agent refused streaming: fall back to SendMessage.
-                stream = aiter(self._plain.send_message(request))
-                first = await anext(stream, None)
+                first, stream = await self._send_local(self._client, self._plain, request)
+            except A2AClientError as e:
+                if not _connection_dropped(e):
+                    raise
+                # The connection failed under the request: the agent closed
+                # a pooled keep-alive connection as the request went out on
+                # it (uvicorn closes one idle for 5 s). Send it once more,
+                # on a new connection, as a RETRY would later.
+                first, stream = await self._send_local(self._client, self._plain, request)
         except A2AClientError as e:
             refused = _refusal(e)
             if refused is not None:
                 LOG.warning("a2a_receiver_refused", reason=str(refused))
-            LOG.warning(
-                "a2a_local_unreachable", group=log.hid(group.group_id), error=type(e).__name__
-            )
+            LOG.warning("a2a_local_unreachable", group=log.hid(group.group_id), **_failure(e))
             return DeliveryResult.RETRY
         except A2AError as e:
             # A protocol error is the agent's answer, not a transient failure:
@@ -553,6 +573,19 @@ class A2AAdapter:
         if first is not None:
             self._spawn(self._forward(d, first, stream))
         return DeliveryResult.ACK
+
+    @staticmethod
+    async def _send_local(
+        client: Client, plain: Client, request: SendMessageRequest
+    ) -> tuple[StreamResponse | None, AsyncIterator[StreamResponse]]:
+        """Send to the local agent; its first response and the rest."""
+        try:
+            stream = aiter(client.send_message(request))
+            return await anext(stream, None), stream
+        except UnsupportedOperationError:
+            # The agent refused streaming: fall back to SendMessage.
+            stream = aiter(plain.send_message(request))
+            return await anext(stream, None), stream
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.get_running_loop().create_task(work)

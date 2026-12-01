@@ -60,6 +60,12 @@ from agentconnect_sdk import Event as SdkEvent
 from agentconnect_sdk.embedded import EmbeddedHost
 
 WAIT = 8.0  # real-time guard for every wait; nothing sleeps
+# How far a wait for a delivery lets the shared clock run to a retry the
+# runtimes sleep on: the first retries' backoffs (0.5 to 1, 1 to 2, 2 to 4 s), and
+# no longer timer (rate windows, holds, the floor, invites).
+RETRY_HORIZON = 5.0
+# Real time without progress before such a wait wakes that retry.
+QUIET = 0.25
 # Loop turns a wait gives the adapters' event workers once its predicate
 # holds: enough for every healthy adapter that does no I/O, bounded for one
 # that fails.
@@ -701,6 +707,33 @@ class Cluster:
         self.clock.advance(seconds)
         for _ in range(5):  # loop turns, not a poll: the woken timers run
             await asyncio.sleep(0)
+
+    async def until_passing(self, predicate: Callable[[], bool], within: float = WAIT) -> None:
+        """Wait for ``predicate`` on a delivery while runtime time passes
+        as it would. A delivery an adapter couldn't take now (``RETRY``:
+        the local agent or a webhook unreachable) is retried after a
+        backoff on the shared clock; with the clock frozen, one transient
+        failure would hang the wait until ``within``. So after each
+        :data:`QUIET` seconds without progress, the earliest sleep due runs,
+        as long as the whole wait has moved the clock at most
+        :data:`RETRY_HORIZON` seconds: a retry that keeps failing can't carry
+        the clock past a longer timer."""
+        loop = asyncio.get_running_loop()
+
+        async def run() -> None:
+            quiet_since = loop.time()
+            moved = 0.0
+            while not predicate():
+                await asyncio.sleep(0.005)
+                if loop.time() - quiet_since < QUIET:
+                    continue
+                quiet_since = loop.time()
+                wake = self.clock.next_wake()
+                if wake is not None and moved + wake <= RETRY_HORIZON:
+                    moved += wake
+                    await self.advance(wake)
+
+        await asyncio.wait_for(run(), within)
 
     async def close(self) -> None:
         loop = asyncio.get_running_loop()
