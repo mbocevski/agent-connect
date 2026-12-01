@@ -29,7 +29,7 @@ from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.policy import KNOCK_VERDICTS, KnockInbound, SafetyPolicy, Verdict
 from agentconnect.relay import b64, unb64
-from agentconnect.runtime import ApiError, Options, Runtime
+from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
 from agentconnect.runtime.api import ROUTE_SPECS, ApiServer
 from agentconnect.runtime.engine import HUMAN_EVENTS, KNOCK_OWNER_EVENTS, DaemonError
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
