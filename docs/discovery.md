@@ -590,7 +590,9 @@ agentconnect trust rule disable front-door --end-connections --withdraw-listing
 - **The kill switch.** `trust rule disable <name> --end-connections` stops the
   rule and every connection it made at once. The door goes back to asking you
   and stays registered; with `--withdraw-listing` the listing is withdrawn too, and the
-  relay then refuses knocks (`door_not_open`).
+  relay then refuses knocks (`door_not_open`). Knocks the rule let in that
+  aren't connected yet come to you, unless `--withdraw` ends them too
+  ([safety.md](safety.md#oversight)).
 
 ## Knock events
 

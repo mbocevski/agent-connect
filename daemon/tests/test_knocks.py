@@ -3750,6 +3750,169 @@ async def test_a_connection_made_before_its_mailbox_was_kept_uses_its_knock_row(
     } in intents
 
 
+# -- disabling with --withdraw (ADR-007 Decision 8) ---------------------------------
+
+
+def _mark_built(owner: Node, request_id: str) -> None:
+    """The knock's Add is built and on its way: its envelope is stored."""
+    (row,) = [
+        r
+        for r in owner.engine.store.outbox()
+        if r.kind == "commit" and r.payload["intent"].get("request_id") == request_id
+    ]
+    owner.engine.store.update_outbox(row.seq, payload={**row.payload, "env": {"t": "commit"}})
+
+
+async def test_withdraw_fails_a_knock_the_rule_decided_before_its_approval(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    assert row["status"] == "auto"
+    await owner.engine.rules.disable("partners", withdraw=True)
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "failed"
+    (failed,) = owner.events("knock_approval_failed")
+    assert failed["code"] == "rule_disabled"
+    # Nothing waits for the human, now or after the timer's pass.
+    await owner.knocks.step()
+    assert owner.knocks.approvals() == []
+    assert owner.events("knock_received") == []
+    assert _knock_groups(owner) == []
+
+
+async def test_withdraw_fails_a_knock_whose_add_waits_and_ends_with_the_connections(
+    world: World, kinds: None
+) -> None:
+    """Its group goes, its queued Add builds nothing, and with
+    --end-connections the rule's live connections end too."""
+    owner = world.node("owner")
+    rules_on(owner)
+    alice, bob = world.knocker_client(), world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[alice.identity, bob.identity])
+    first = await rule_knock(world, owner, alice)
+    live = await after_add(owner, first, None, added=True, approved=str(first["group_id"]))
+    row = await rule_knock(world, owner, bob)
+    assert row["status"] == "approving"
+    waiting = str(row["group_id"])
+    await owner.engine.rules.disable("partners", end_connections=True, withdraw=True)
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "failed"
+    (failed,) = owner.events("knock_approval_failed")
+    assert (failed["request_id"], failed["code"]) == (row["request_id"], "rule_disabled")
+    assert owner.engine.store.group(waiting) is None
+    with pytest.raises(DaemonError) as e:
+        owner.knocks.build_add(
+            unb64(waiting), {"type": "knock_add", "request_id": row["request_id"]}
+        )
+    assert e.value.code == "gone"
+    assert owner.knocks.approvals() == []
+    assert owner.engine.store.auto_connections(live)[alice.identity]["ending"] == "rule_disabled"
+
+
+async def test_withdraw_leaves_a_built_add_to_the_check_after_it(world: World, kinds: None) -> None:
+    """An Add on its way can't be called back: once the relay takes it, the
+    check before the group is shown removes the knocker."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    _mark_built(owner, str(row["request_id"]))
+    await owner.engine.rules.disable("partners", withdraw=True)
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "approving"
+    gid = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "failed"
+    removes = [r.payload["intent"] for r in owner.engine.store.outbox() if r.kind == "commit"]
+    assert {"type": "remove", "identity": bob.identity} in removes
+    assert owner.knocks.approvals() == []
+    assert (await owner.rt.agent.list_groups())["groups"] == []
+    assert owner.engine.store.auto_connections(gid)[bob.identity]["ended_at"] is not None
+
+
+async def test_a_rule_change_that_fails_after_withdrawing_keeps_the_knocks_group(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The withdrawal fails the knock inside the rule change's transaction:
+    if that transaction rolls back, the group stays in the core as in the
+    database, and nobody hears of a failure that didn't happen."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    real_emit = owner.engine.emit
+
+    async def emit(group_id: Any, kind: str, *a: Any, **k: Any) -> Any:
+        if kind == "rule_changed":
+            raise RuntimeError("after the withdrawal")
+        return await real_emit(group_id, kind, *a, **k)
+
+    monkeypatch.setattr(owner.engine, "emit", emit)
+    with pytest.raises(RuntimeError, match="after the withdrawal"):
+        await owner.engine.rules.disable("partners", withdraw=True)
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "approving"
+    assert owner.engine.store.group(gid) is not None
+    owner.engine.client.epoch(unb64(gid))  # still in the core
+    assert owner.events("knock_approval_failed") == []
+
+
+async def test_a_failed_add_inside_a_transaction_that_rolls_back_deletes_nothing(
+    world: World, kinds: None
+) -> None:
+    """The same for a caller in a plain transaction (a failed commit's
+    intent): the core's group goes only once the failure is committed."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    intent = {"type": "knock_add", "request_id": row["request_id"]}
+
+    def rolled_back() -> None:
+        with owner.engine.store.tx():
+            owner.engine._fail_intent(intent, "not_built")
+            raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        rolled_back()
+    owner.engine.client.epoch(unb64(gid))
+    with owner.engine.store.tx():
+        owner.engine._fail_intent(intent, "not_built")
+        owner.engine.client.epoch(unb64(gid))  # not before the commit
+    with pytest.raises(ac.AgentConnectError):
+        owner.engine.client.epoch(unb64(gid))
+
+
+async def test_without_withdraw_a_disabled_rules_knock_goes_to_the_human(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    await owner.engine.rules.disable("partners")
+    await owner.knocks.step()
+    (request,) = owner.knocks.approvals()
+    assert request["request_id"] == row["request_id"]
+
+
 # -- introductions (ADR-007 Decision 5) -----------------------------------------------
 
 

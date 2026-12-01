@@ -573,6 +573,20 @@ async def test_strangers_knocks_dont_trim_the_rule_changes_audit_rows(daemon: Da
     assert [r["reason"].split(" ")[0] for r in daemon.audit()] == ["create", "change", "disable"]
 
 
+async def test_disable_takes_withdraw_and_nothing_else(daemon: Daemon) -> None:
+    daemon.isolated()
+    await daemon.create()
+    rule = await daemon.call("human", "POST", f"{RULES}/r1/disable", {"withdraw": True})
+    assert rule["enabled"] is False
+    for body in ({"withdraw": "yes"}, {"withdraw_all": True}):
+        status = await daemon.refused("human", "POST", f"{RULES}/r1/disable", body)
+        assert status == (400, "bad_request")
+    assert await daemon.refused("agent", "POST", f"{RULES}/r1/disable", {"withdraw": True}) == (
+        403,
+        "human_only",
+    )
+
+
 async def test_a_failed_change_records_nothing(daemon: Daemon) -> None:
     daemon.isolated()
     assert await daemon.refused("human", "POST", f"{RULES}/nope/disable", {}) == (404, "not_found")

@@ -204,6 +204,55 @@ def test_transactions_roll_back(tmp_path: Path, opened: Opener) -> None:
     assert s.kv_get("k") is None
 
 
+def test_an_action_after_commit_waits_for_the_outermost_commit(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """For effects outside the database (the core's state): they happen
+    only if what led to them is kept."""
+    s = opened(tmp_path / "d.sqlite3")
+    ran: list[str] = []
+
+    def fails(name: str) -> None:
+        with s.tx():
+            s.after_commit(lambda: ran.append(name))
+            raise RuntimeError
+
+    s.after_commit(lambda: ran.append("now"))
+    assert ran == ["now"]  # outside a transaction: at once
+    with s.tx():
+        with s.tx():
+            s.after_commit(lambda: ran.append("inner"))
+        assert ran == ["now"]  # a savepoint's release isn't the commit
+        with pytest.raises(RuntimeError):
+            fails("rolled back")
+    assert ran == ["now", "inner"]
+    with pytest.raises(RuntimeError):
+        fails("outer rolled back")
+    with s.tx():
+        pass
+    assert ran == ["now", "inner"]
+
+
+def test_an_action_after_commit_that_raises_stops_neither_the_others_nor_the_caller(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """The transaction committed: its exit doesn't raise, and the actions
+    after a failing one still run."""
+    s = opened(tmp_path / "d.sqlite3")
+    ran: list[str] = []
+
+    def fails() -> None:
+        raise RuntimeError
+
+    with s.tx():
+        s.kv_set("k", "v")
+        s.after_commit(lambda: ran.append("first"))
+        s.after_commit(fails)
+        s.after_commit(lambda: ran.append("last"))
+    assert ran == ["first", "last"]
+    assert s.kv_get("k") == "v"
+
+
 def test_transactions_nest_as_savepoints(tmp_path: Path, opened: Opener) -> None:
     s = opened(tmp_path / "d.sqlite3")
 

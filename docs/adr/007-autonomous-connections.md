@@ -925,7 +925,7 @@ All of these use the human token.
 | `trust rule add introductions <name> --from ...` | An introductions rule (`--unverified-introducer`, `--accept-agent`) |
 | `trust rule add open <name>` | An open rule, always confirmed on a terminal (`--same-agent`) |
 | `trust rule show`, `trust rule change`, `trust rule enable`, `trust rule remove` | Read and change a rule. Removing a rule leaves its connections as `auto` with no rule, under their stored limits |
-| **`trust rule disable <name>`** | **Disable a rule.** `--end-connections` is the kill switch; `--withdraw-listing` also withdraws the listing |
+| **`trust rule disable <name>`** | **Disable a rule.** `--end-connections` is the kill switch; `--withdraw-listing` also withdraws the listing; `--withdraw` ends its approvals not carried out yet instead of handing them to the human (an Add already built is removed again once the relay takes it) |
 | `trust claim-domain <domain>`, and `--clear` | The owner domain this daemon's knocks claim (Decision 3) |
 | `trust connections` | Every live connection a rule made, its rule, its trust state, its age and what ends it |
 | **`trust revoke <group> [<identity>]`** | **Revoke one connection.** Delivery stops in that transaction, then the peer is removed, and the group's state goes if only this member is left |

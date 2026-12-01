@@ -1822,6 +1822,74 @@ async def test_an_unpin_outside_the_mode_moves_nothing(owner: Owner, rng: random
     assert connection["rule"] == "partners"
 
 
+def _add_row(owner: Owner, request_id: str) -> Any:
+    (row,) = [
+        r
+        for state in ("queued", "failed")
+        for r in owner.engine.store.outbox(state)
+        if r.kind == "commit" and r.payload["intent"] == {"type": "add", "request_id": request_id}
+    ]
+    return row
+
+
+async def test_withdraw_expires_a_join_whose_add_waits(owner: Owner, rng: random.Random) -> None:
+    """ADR-007 Decision 8: --withdraw ends what the rule approved and isn't
+    carried out yet, instead of handing it to the human: the approval
+    expires, the invite's use comes back, and the queued Add fails."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    await owner.engine.rules.disable("partners", withdraw=True)
+    stored = owner.engine.store.approval(approving["request_id"])
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert owner.engine.join_approvals() == []
+    assert owner.engine.store.uses_taken(invite_id(url)) == 0
+    assert _add_row(owner, approving["request_id"]).state == "failed"
+    with pytest.raises(DaemonError):
+        _build_add(owner, url, approving["request_id"])
+    row = owner.engine.store.auto_connections(group_of(owner, url))[bob.client.identity]
+    assert row["ended_at"] is not None
+    assert [m.identity for m in owner.engine.store.members(group_of(owner, url))] == [
+        owner.engine.me
+    ]
+
+
+async def test_withdraw_leaves_a_built_join_add_to_the_check_after_it(
+    owner: Owner, rng: random.Random
+) -> None:
+    """The Add on its way stays (failing it would put this state out of step
+    with the relay's), and once the relay takes it the joiner is removed."""
+    url = await owner.invite()
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    row = _add_row(owner, approving["request_id"])
+    owner.engine.store.update_outbox(row.seq, payload={**row.payload, "env": {"t": "commit"}})
+    await owner.engine.rules.disable("partners", withdraw=True)
+    assert _add_row(owner, approving["request_id"]).state == "queued"
+    stored = owner.engine.store.approval(approving["request_id"])
+    assert stored is not None
+    assert owner.engine._join_withdrawn(group_of(owner, url), stored)
+    assert owner.engine.join_approvals() == []
+
+
+async def test_withdraw_leaves_the_humans_own_approvals(owner: Owner, rng: random.Random) -> None:
+    url = await owner.invite()
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(carol.request(url), carol.mailbox)
+    (theirs,) = owner.engine.join_approvals()
+    owner.engine.approve(theirs["request_id"])
+    await owner.engine.rules.disable("partners", withdraw=True)
+    stored = owner.engine.store.approval(theirs["request_id"])
+    assert stored is not None
+    assert stored["status"] == "approving"
+
+
 # -- introductions (ADR-007 Decision 5) -------------------------------------------
 
 

@@ -1070,6 +1070,16 @@ Everything here is the human token's. The agent hears of a connection only from
   switch: the rule and every connection it made stop in one step, and the
   removals are retried until the relay takes them. Later requests wait for
   you, and your listing's door stays registered.
+- **Approvals still in flight.** Disabling a rule hands what it approved but
+  hasn't carried out yet to you: a knock or join whose Add hasn't gone out
+  waits for your decision at its next check. `trust rule disable <name>
+  --withdraw` ends them instead, in the same step and with a confirmation: a
+  knock the rule decided fails (`knock_approval_failed`, code
+  `rule_disabled`) and its new group goes, and a join's approval expires,
+  which gives the invite's use back, so nothing waits for you and nobody is
+  added. An Add already built may be on its way to the relay and can't be
+  called back: once the relay takes it, the knocker or joiner is removed
+  again. It combines with `--end-connections`.
 - **A group a rule made closes when nobody is left.** A knock a rule
   approved got a group of its own. When a revocation, the kill switch or a
   connection's lifetime removes its peer and that removal leaves this daemon

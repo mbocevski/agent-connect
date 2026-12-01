@@ -2964,6 +2964,14 @@ def trust_rule_disable(  # noqa: PLR0913, PLR0917 - one option per setting
             help="An open rule: also withdraw its listing, so the relay refuses knocks.",
         ),
     ] = False,
+    withdraw: Annotated[
+        bool,
+        typer.Option(
+            "--withdraw",
+            help="Also end the rule's approvals not carried out yet, instead of leaving "
+            "them to you.",
+        ),
+    ] = False,
     yes: YesOpt = False,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
@@ -2977,6 +2985,15 @@ def trust_rule_disable(  # noqa: PLR0913, PLR0917 - one option per setting
             body["end_connections"] = True
         if withdraw_listing:
             body["withdraw_listing"] = True
+        if withdraw:
+            _require_yes(as_json, yes, "withdraw a rule's approvals")
+            if not _confirm(
+                f"Disable {name} and withdraw its approvals still in flight?",
+                yes=yes,
+                as_json=as_json,
+            ):
+                raise CliError("declined", "nothing changed", EXIT_REFUSED)
+            body["withdraw"] = True
         path = f"/v0/trust/rules/{name}/disable"
         rule = connect(config, human=True).request("POST", path, body)
         if as_json:

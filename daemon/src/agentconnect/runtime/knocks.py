@@ -985,7 +985,7 @@ class KnockService:
         events, end = [], False
         with store.tx():
             if not store.decide_knock_request(
-                request_id, "failed", self._now(), expect=("pending", "approving")
+                request_id, "failed", self._now(), expect=("pending", "auto", "approving")
             ):
                 return
             self._audit(req, "drop", f"knock_approval_failed:{code}")
@@ -1009,10 +1009,18 @@ class KnockService:
                 {"request_id": request_id, "group_id": group_id, "code": code},
             )
             events = [] if event is None else [event]
-        if end and group is not None:
-            with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
-                engine.client.delete_group(unb64(group.group_id))
-        engine._notify_soon(events)
+        gone = group.group_id if end and group is not None else None
+
+        def committed() -> None:
+            # Only once the failure is kept: a caller's transaction (a rule
+            # change's, say) may still roll it back, and the core's delete
+            # can't be undone.
+            if gone is not None:
+                with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
+                    engine.client.delete_group(unb64(gone))
+            engine._notify_soon(events)
+
+        store.after_commit(committed)
         LOG.info("knock_approval_failed", code=code)
 
     # -- the knocker: inspecting a listing --------------------------------------

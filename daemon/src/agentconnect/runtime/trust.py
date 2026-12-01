@@ -1527,7 +1527,12 @@ class RuleService:
         return self._existing(plan.name)
 
     async def disable(
-        self, name: str, *, end_connections: bool = False, withdraw_listing: bool = False
+        self,
+        name: str,
+        *,
+        end_connections: bool = False,
+        withdraw_listing: bool = False,
+        withdraw: bool = False,
     ) -> dict[str, Any]:
         """Takes no preview: stopping a rule mustn't wait for anything.
         ``end_connections`` is the kill switch (ADR-007 Decision 8): in the
@@ -1536,16 +1541,42 @@ class RuleService:
         for the human; a listing's door stays registered, unless
         ``withdraw_listing`` (an open rule's only): then, once the rule is off, its
         listing is withdrawn too, and the relay answers knocks
-        ``door_not_open``."""
+        ``door_not_open``. Approvals of the rule's not carried out yet go to
+        the human at their next check, unless ``withdraw``: then they end in
+        the same transaction (:meth:`_withdraw_in_flight`)."""
         before = self._existing(name)
         if withdraw_listing and before["kind"] != OPEN.name:
             raise _bad("withdraw_listing takes an open rule: its listing is the one withdrawn")
         after = {**before, "enabled": False}
-        await self._record("disable", name, before, after, end_connections=end_connections)
+        await self._record(
+            "disable", name, before, after, end_connections=end_connections, withdraw=withdraw
+        )
         rule = self._existing(name)
         if withdraw_listing:
             rule["withdrawal"] = await self._withdraw(before["fields"])
         return rule
+
+    def _withdraw_in_flight(self, name: str) -> None:
+        """End the rule's approvals not carried out yet (ADR-007 Decision 8),
+        in the current transaction, rather than handing them to the human: a
+        knock it decided fails (``rule_disabled``) and its group goes, and a
+        join's approval expires, which gives the invite's use back and fails
+        the queued Add. An Add already built may be on its way and can't be
+        called back: the check once the relay takes it removes the knocker or
+        joiner."""
+        store = self._engine.store
+        for r in store.knock_requests("auto", "approving"):
+            request_id = str(r["request_id"])
+            if r["rule"] != name or store.knock_add_built(request_id):
+                continue
+            self._engine.knocks.add_failed(request_id, "rule_disabled")
+        for c in store.open_auto_connections():
+            if c["rule"] != name or c["via"] != "join":
+                continue
+            request_id = str(c["request_id"])
+            approval = store.approval(request_id)
+            if approval is not None and approval["status"] in ("pending", "approving"):
+                self.withdraw_join(str(c["group_id"]), str(c["identity"]), request_id)
 
     async def _withdraw(self, listing: Mapping[str, Any]) -> dict[str, Any] | None:
         """Withdraw this daemon's listing if it is the open rule's; ``None``
@@ -1572,6 +1603,7 @@ class RuleService:
         after: dict[str, Any] | None,
         *,
         end_connections: bool = False,
+        withdraw: bool = False,
         moves: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         engine = self._engine
@@ -1597,6 +1629,9 @@ class RuleService:
                     )
                     if move["reveals_group"] and after["profile"] != "restricted":
                         engine.store.update_group(str(move["group_id"]), tier=False)
+            if withdraw:
+                # First, so that what it ends isn't ended again below.
+                self._withdraw_in_flight(name)
             if end_connections:
                 for c in engine.store.open_auto_connections():
                     if c["rule"] == name:
