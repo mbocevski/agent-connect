@@ -2044,3 +2044,114 @@ def test_trust_connections_shows_the_detail_of_an_anchor(fake: Fake) -> None:
     fake.routes["GET /v0/trust/connections"] = {"connections": [shown]}
     first = fake.run("trust", "connections").stdout.splitlines()[0]
     assert first.split("  ")[3] == f"rule {CONNECTION['rule']} (owner domain example.com)"
+
+
+# -- introductions (ADR-007 Decision 5) -----------------------------------------------
+
+CAROL = "ac:v0:" + "C" * 43
+INTRO_RULE = {
+    **RULE,
+    "name": "intros",
+    "kind": "introductions",
+    "fields": {"from": [BOB], "require_verified": False, "accept_agent": False},
+}
+
+
+def test_trust_rule_add_introductions_previews_what_it_sends(fake: Fake) -> None:
+    preview = {
+        "action": "create",
+        "name": "intros",
+        "before": None,
+        "after": INTRO_RULE,
+        "widens": True,
+        "hash": "h1",
+        "notes": [],
+    }
+    fake.routes |= {
+        "POST /v0/trust/rules/preview": preview,
+        "POST /v0/trust/rules": INTRO_RULE,
+    }
+    args = ("trust", "rule", "add", "introductions", "intros", "--from", BOB)
+    out = fake.run(*args, "--unverified-introducer", "--new-per-day", "3", "--yes")
+    assert out.exit_code == 0, out.output
+    assert fake.posts("/v0/trust/rules/preview")[-1][1] == {
+        "action": "create",
+        "name": "intros",
+        "kind": "introductions",
+        "fields": {"from": [BOB], "require_verified": False, "accept_agent": False},
+        "caps": {"new_per_hour": 2, "new_per_day": 3, "open_at_once": 10, "lifetime_secs": 604800},
+    }
+    code, data = fake.json(*args, "--accept-agent", "--yes")
+    assert (code, conforms(data, SCHEMAS["trust rule add introductions"])) == (0, True)
+    assert fake.posts("/v0/trust/rules/preview")[-1][1]["fields"]["accept_agent"] is True
+    assert all(human for human, key, _ in fake.calls if "/trust/" in key)
+
+
+def test_introduce_signs_with_the_human_token(fake: Fake) -> None:
+    sent = {
+        "intro_id": "i1",
+        "group_id": GID,
+        "recipient": BOB,
+        "introduced": CAROL,
+        "expires_at": 4600,
+    }
+    fake.routes[f"POST /v0/groups/{GID}/introductions"] = sent
+    out = fake.run("introduce", GID[:6], CAROL)
+    assert out.exit_code == 0, out.output
+    assert BOB in out.stdout
+    assert fake.posts("/introductions")[-1] == (True, {"identity": CAROL})
+    code, data = fake.json("introduce", GID[:6], CAROL)
+    assert (code, conforms(data, SCHEMAS["introduce"])) == (0, True)
+
+
+def test_allow_agent_introductions_and_stop(fake: Fake) -> None:
+    fake.routes["POST /v0/trust/agent-introductions"] = lambda b: {
+        "group_id": b["group_id"],
+        "agent_may_introduce": b["allow"],
+    }
+    out = fake.run("trust", "allow-agent-introductions", GID[:6])
+    assert out.exit_code == 0, out.output
+    assert fake.posts("/v0/trust/agent-introductions")[-1] == (
+        True,
+        {"group_id": GID, "allow": True},
+    )
+    code, data = fake.json("trust", "allow-agent-introductions", GID[:6], "--off")
+    assert (code, conforms(data, SCHEMAS["trust allow-agent-introductions"])) == (0, True)
+    assert data["agent_may_introduce"] is False
+
+
+def test_invite_create_or_introduced_goes_with_pinned_only(fake: Fake) -> None:
+    fake.routes[f"POST /v0/groups/{GID}/invites"] = {
+        "url": "https://x#k",
+        "invite_id": "i",
+        "expires_at": 1,
+    }
+    code, out = fake.json("invite", "create", "--group", GID[:6], "--or-introduced")
+    assert (code, out["error"]["code"]) == (2, "bad_args")
+    code, _ = fake.json("invite", "create", "--group", GID[:6], "--pinned-only", "--or-introduced")
+    assert code == 0
+    assert fake.posts("/invites")[-1] == (
+        True,
+        {"ttl_secs": 86400, "max_uses": 1, "pinned_only": True, "or_introduced": True},
+    )
+
+
+def test_trust_revoke_introduced_by_shows_then_ends_them(fake: Fake) -> None:
+    introduced = {**CONNECTION, "identity": CAROL, "introducer": BOB, "anchor": "introduction"}
+    fake.routes |= {
+        "GET /v0/trust/connections": {"connections": [CONNECTION, introduced]},
+        "POST /v0/trust/connections/revoke-introduced": lambda b: {
+            "introducer": b["introducer"],
+            "ending": [{"group_id": g, "identity": CAROL} for g in b["expect"]],
+        },
+    }
+    out = fake.run("trust", "revoke", "--introduced-by", BOB, input="y\n")
+    assert out.exit_code == 0, out.output
+    assert "1 connection" in out.stdout
+    assert fake.posts("/revoke-introduced")[-1] == (True, {"introducer": BOB, "expect": [GID]})
+    code, data = fake.json("trust", "revoke", "--introduced-by", BOB, "--yes")
+    assert (code, conforms(data, SCHEMAS["trust revoke --introduced-by"])) == (0, True)
+    code, data = fake.json("trust", "revoke", GID[:6], "--introduced-by", BOB, "--yes")
+    assert (code, data["error"]["code"]) == (2, "bad_args")
+    fake.routes["GET /v0/trust/connections"] = {"connections": [CONNECTION]}
+    assert "No live connection" in fake.run("trust", "revoke", "--introduced-by", BOB).stdout

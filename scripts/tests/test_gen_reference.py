@@ -140,6 +140,7 @@ def test_real_cli_reference_lists_every_command() -> None:
         "remove",
         "audit",
         "transcript",
+        "introduce",
         "listing publish",
         "group policy",
         "group role",
@@ -148,6 +149,7 @@ def test_real_cli_reference_lists_every_command() -> None:
         "approvals approve",
         "approvals reject",
         "safety set",
+        "trust allow-agent-introductions",
         "trust claim-domain",
         "trust revoke",
         "trust connections",
@@ -161,6 +163,7 @@ def test_real_cli_reference_lists_every_command() -> None:
         "trust rule disable",
         "trust rule remove",
         "trust rule add owner-domain",
+        "trust rule add introductions",
     ]
 
 
