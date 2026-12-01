@@ -301,3 +301,4 @@ def test_the_listing_gate_matches_what_it_documents(text: str, says: bool) -> No
     # The stored listing is JSON: the check reads its strings, escaped or not.
     assert says_human_approves(json.dumps({"description": text})) is says
     assert says_human_approves(json.dumps({"skills": [{"description": text}]})) is says
+    assert says_human_approves(json.dumps({"version": 1, "streaming": True, "name": text})) is says
