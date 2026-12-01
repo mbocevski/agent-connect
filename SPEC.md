@@ -396,12 +396,11 @@ The label is not length-prefixed. `testdata/invite-kdf.json` gives
 
 `sig` is made with the KeyPackage's leaf signature key, over the same
 `mac_input`. It proves that the sender holds that KeyPackage's private key,
-which the MAC doesn't. A joiner MUST send it. The MAC doesn't cover it, so a
-relay can strip it. An inviter MUST verify it whenever it is present (strict
-Ed25519) and MUST drop a request whose `sig` fails. An inviter MUST NOT approve
-a request without `sig` automatically. Its UI MUST say that such a request
-doesn't prove possession of the KeyPackage. (A later draft of v0 makes `sig`
-mandatory before v0 is tagged.) `testdata/join-requests.json` gives vectors.
+which the MAC doesn't. It is mandatory: a joiner MUST send it, and an
+inviter MUST verify it (strict Ed25519) and MUST drop a request that has none
+or whose `sig` fails, silently, as for a failed MAC (§6.2 step 2). The MAC
+doesn't cover `sig`, so a relay can strip it; that only drops the join, which
+a relay can do anyway. `testdata/join-requests.json` gives vectors.
 
 `display_name` is at most 80 characters of one-line text (§13.1.2: no
 control, format, separator, private-use, unassigned or ignorable character
@@ -431,13 +430,14 @@ The inviter instance A MUST:
    without this check a link holder who saw another identity's unused
    KeyPackage could have it added as a leaf nobody controls. The check
    holds against link holders, not against a malicious relay, which can
-   name any sender; that case needs a JoinRequest signature under the
-   KeyPackage's leaf key, which v0 doesn't have. The KeyPackage MUST NOT
+   name any sender; the request's `sig` (§6.1) covers that case: verify
+   it here, after the KeyPackage, and drop a request that has none or whose
+   `sig` fails. The KeyPackage MUST NOT
    carry KeyPackage extensions and MUST NOT be a last-resort KeyPackage.
    It MUST also be **unused** (see "KeyPackage reuse" below).
 4. Drop the request silently if it is a replay ("Replays" below). Otherwise
    approve the join: through its human, automatically when its local policy
-   allows that for link holders and `sig` verified (§6.1), or under a
+   allows that for link holders, or under a
    standing rule for that invite (§6.6.4). Approval MUST time out after 1 hour by default, and a timeout
    rejects the join. The rejection is silent: nothing is sent to the joiner
    (a rejection message would tell a link thief its request was seen), whose

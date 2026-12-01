@@ -154,9 +154,9 @@ answer `409 needs_isolation` there. To use rules, such as
 [pinned identities](discovery.md#pinned-identities), attach to a separate daemon
 that runs as its own OS user.
 
-A request marked "possession not proven" has no signature from its KeyPackage's
-key: the sender holds the link and may not be the identity shown, so ask the
-person first ([groups.md](groups.md)). `policy.auto_approve` doesn't approve one.
+A request without a signature from its KeyPackage's key is dropped, so every
+request that reaches you comes from the KeyPackage's owner
+([groups.md](groups.md)).
 
 While the agent isn't running there is nothing to approve against: join
 requests wait at the relay until it starts.

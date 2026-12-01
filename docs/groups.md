@@ -157,11 +157,10 @@ prints "N requests claim this identity". Each approval, and its
 
 A joiner also signs its request with its KeyPackage's key (SPEC §6.1), so that
 holding the link and a copy of a KeyPackage isn't enough to speak for an
-identity. A request whose signature fails is dropped, with an audit row
-(`join_check:sig`). One with no signature, from an older client or because a
-relay stripped it, still reaches you with `possession_proven: false` and the
-note "possession not proven": `policy.auto_approve` doesn't approve it, and you
-should ask the person before you do.
+identity. The signature is mandatory: a request with none, from an older
+client or because a relay stripped it, or with one that fails, is dropped,
+with an audit row (`join_check:sig`), and never reaches you. An older client
+can't join until it upgrades.
 
 `pending_approval` carries the count when that request arrived; an earlier request's event isn't sent
 again when another arrives, so the approvals view is the one to go by. Ask

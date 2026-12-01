@@ -1553,7 +1553,7 @@ fn join_request_vectors() {
             .starts_with("invalid key package")
     );
     let mut v = header(
-        "SPEC 6.2 step 3: the inviter verifies a JoinRequest against the relay-authenticated sender of its envelope, which must be the request's mailbox_id (anyone with the link can MAC any KeyPackage). The check comes after the MAC (step 2) and before the KeyPackage is parsed, so `key_package` is placeholder bytes. Verify `request` (JoinRequest JSON) at `now` against the invite rebuilt from its parts (invite_id and secret in hex) with `sender`, and expect `error` and `kind`. `signatures` is SPEC 6.1's `sig`: Ed25519 under `sig_key` over `signing_input` (\"agentconnect/v0/join-request-sig\" then the MAC's input); check each case's `sig` over the input recomputed from its fields, and expect `valid`. `unsigned` has no `sig`, which proves nothing and isn't an error.",
+        "SPEC 6.2 step 3: the inviter verifies a JoinRequest against the relay-authenticated sender of its envelope, which must be the request's mailbox_id (anyone with the link can MAC any KeyPackage). The check comes after the MAC (step 2) and before the KeyPackage is parsed, so `key_package` is placeholder bytes. Verify `request` (JoinRequest JSON) at `now` against the invite rebuilt from its parts (invite_id and secret in hex) with `sender`, and expect `error` and `kind`. `signatures` is SPEC 6.1's `sig`: Ed25519 under `sig_key` over `signing_input` (\"agentconnect/v0/join-request-sig\" then the MAC's input); check each case's `sig` over the input recomputed from its fields, and expect `valid`. `sig` is mandatory: a case with none is not valid, and the inviter refuses it.",
         &seed,
     );
     v["now"] = json!(now);
@@ -1600,6 +1600,8 @@ fn join_request_vectors() {
             with_sig(&req, signer.sign(&renamed.signing_input())),
             false,
         ),
+        // SPEC 6.1: `sig` is mandatory, so a request without one is refused.
+        ("no sig", req.clone(), false),
     ];
     v["signatures"] = json!({
         "sig_key": hex(&signer.public_key()),
@@ -1615,7 +1617,6 @@ fn join_request_vectors() {
                 })
             })
             .collect::<Vec<_>>(),
-        "unsigned": s(&req.to_json().unwrap()),
     });
     check_or_write(name, &v);
 }

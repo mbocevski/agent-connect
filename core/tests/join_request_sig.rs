@@ -47,11 +47,11 @@ fn setup() -> Setup {
 }
 
 impl Setup {
-    fn verify(&self, request: &JoinRequest) -> Result<bool, Error> {
+    fn verify(&self, request: &JoinRequest) -> Result<(), Error> {
         self.inviter
             .client
             .verify_join_request(request, &self.invite, &request.mailbox_id)
-            .map(|v| v.possession_proven())
+            .map(|_| ())
     }
 
     /// What a link holder can do: the MAC is valid over anything.
@@ -61,10 +61,10 @@ impl Setup {
 }
 
 #[test]
-fn a_joiner_signs_and_the_inviter_sees_possession_proven() {
+fn a_joiner_signs_and_the_inviter_accepts_it() {
     let s = setup();
     assert!(s.request.sig.is_some());
-    assert!(s.verify(&s.request).unwrap());
+    s.verify(&s.request).unwrap();
 }
 
 #[test]
@@ -72,18 +72,23 @@ fn the_json_round_trip_keeps_the_signature() {
     let s = setup();
     let parsed = JoinRequest::from_json(&s.request.to_json().unwrap()).unwrap();
     assert_eq!(parsed.sig, s.request.sig);
-    assert!(s.verify(&parsed).unwrap());
+    s.verify(&parsed).unwrap();
 }
 
 #[test]
-fn a_request_without_a_signature_passes_but_proves_nothing() {
+fn a_request_without_a_signature_is_refused() {
+    // SPEC 6.1: `sig` is mandatory. Without it the sender is known only to
+    // hold the link, which anyone the link reached does.
     let s = setup();
     let mut stripped = s.request.clone();
     stripped.sig = None;
-    assert!(!s.verify(&stripped).unwrap());
+    let e = s.verify(&stripped).unwrap_err();
+    assert!(matches!(e, Error::BadJoinSignature), "{e}");
+    assert_eq!(e.kind(), ErrorKind::Authentication);
     let json = stripped.to_json().unwrap();
     assert!(!String::from_utf8(json.clone()).unwrap().contains("\"sig\""));
-    assert!(!s.verify(&JoinRequest::from_json(&json).unwrap()).unwrap());
+    let parsed = JoinRequest::from_json(&json).unwrap();
+    assert!(matches!(s.verify(&parsed), Err(Error::BadJoinSignature)));
 }
 
 #[test]
@@ -151,8 +156,8 @@ fn a_stolen_key_package_cant_be_signed_for() {
     forged.sig = None;
     s.remac(&mut forged);
     assert!(
-        !s.verify(&forged).unwrap(),
-        "without a signature it must never read as proven"
+        matches!(s.verify(&forged), Err(Error::BadJoinSignature)),
+        "without a signature it must never be accepted"
     );
     let sig = signing_key(s.mallory.client.instance()).sign(&forged.signing_input());
     forged.sig = Some(sig.to_bytes());

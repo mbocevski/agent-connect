@@ -251,18 +251,9 @@ pub struct VerifiedJoinRequest {
     key_package_ref: Vec<u8>,
     forget_after: u64,
     info: LeafInfo,
-    possession_proven: bool,
 }
 
 impl VerifiedJoinRequest {
-    /// Whether the request carried a `sig` that verified under the
-    /// KeyPackage's leaf key. Without it the sender is known only to hold the
-    /// link: it must not be approved automatically (SPEC §6.1).
-    #[must_use]
-    pub fn possession_proven(&self) -> bool {
-        self.possession_proven
-    }
-
     /// The `KeyPackageRef` (RFC 9420 §5.2) of the joiner's KeyPackage: the
     /// same request replayed under another `msg_id` has the same ref.
     #[must_use]
@@ -662,8 +653,8 @@ impl<S: Store> Client<S> {
     /// [`Error::InviteMismatch`], [`Error::InviteExpired`], [`Error::BadMac`],
     /// [`Error::CredentialMismatch`] (another sender, or a mailbox id that
     /// isn't the KeyPackage's), a KeyPackage validation error, or
-    /// [`Error::BadJoinSignature`] for a `sig` that doesn't verify. A request
-    /// with no `sig` passes, with `possession_proven` false.
+    /// [`Error::BadJoinSignature`] for a `sig` that is missing or doesn't
+    /// verify (SPEC §6.1: it is mandatory).
     pub fn verify_join_request(
         &self,
         request: &JoinRequest,
@@ -689,9 +680,8 @@ impl<S: Store> Client<S> {
             .as_slice()
             .try_into()
             .map_err(|_| Error::BadJoinSignature)?;
-        let possession_proven = request.verify_signature(&sig_key)?;
+        request.verify_signature(&sig_key)?;
         Ok(VerifiedJoinRequest {
-            possession_proven,
             invite_id: request.invite_id,
             display_name: request.display_name.clone(),
             mailbox_id: request.mailbox_id.clone(),

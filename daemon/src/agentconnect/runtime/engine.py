@@ -3320,7 +3320,6 @@ class Engine:
                     "received_at": self.now(),
                     "kp_ref": kp_ref,
                     "instance_id": instance_hex(verified.instance_id),
-                    "possession_proven": verified.possession_proven,
                 }
             )
             await self.emit(
@@ -3333,11 +3332,9 @@ class Engine:
                 display_name=verified.display_name,
                 display_name_verified=False,
                 identity_requests=self._identity_requests(invite_id, verified.identity),
-                possession_proven=verified.possession_proven,
             )
             if not self._rule_approves(invite, verified, request_id, ruled, capped) and (
                 self.config.auto_approve
-                and verified.possession_proven
                 and not (invite["replica"] and invite["instance"] is None)
                 # Only the pinned rule decides on a --pinned-only invite.
                 and not invite["pinned_only"]
@@ -3346,8 +3343,7 @@ class Engine:
                 # rule (SPEC 6.6.4), never by this; nor a request on an
                 # unpinned replica invite, where
                 # every request claims this identity and only the instance
-                # tells them apart, nor one that doesn't prove it holds its
-                # KeyPackage (SPEC 6.1). In this transaction, so a failure once
+                # tells them apart. In this transaction, so a failure once
                 # it commits can't leave the approval pending until it lapses.
                 self._auto_approve(request_id, group_id)
             return "held"
@@ -3418,12 +3414,11 @@ class Engine:
     ) -> RuleDecision | None:
         """SPEC 6.2 step 4: what the standing rules decide for this join
         (ADR-007 Decision 1), in the request's transaction, or ``None`` where
-        no rule may decide. Only a request that proves it holds its
-        KeyPackage (SPEC 6.1), never on a replica invite (every request there
+        no rule may decide. Never on a replica invite (every request there
         claims this identity), and only with room in the group: a full
         group's request waits for the human. A `--pinned-only` invite says
         so in the request, for the `pinned` kind (Decision 4)."""
-        if not verified.possession_proven or invite["replica"]:
+        if invite["replica"]:
             return None
         from agentconnect.runtime.evaluation import decide  # noqa: PLC0415 - import cycle
         from agentconnect.runtime.groups import may_remove  # noqa: PLC0415 - import cycle
@@ -5630,7 +5625,6 @@ class Engine:
                 }
                 | {
                     "kind": "join",
-                    "possession_proven": bool(a["possession_proven"]),
                     "display_name_verified": False,
                     "fingerprint": ac.fingerprint(ac_identity_key(a["identity"])),
                     # Requests that claim this identity on this invite, this
