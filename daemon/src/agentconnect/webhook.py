@@ -75,10 +75,18 @@ def sign(secret: str, timestamp: str, body: bytes) -> str:
     return f"{SIGNATURE_VERSION}={mac.hexdigest()}"
 
 
+#: The restricted tier's webhook adapter, and the secret that signs for it: a
+#: file of its own, so the main receiver's secret can't sign for the tier.
+RESTRICTED_NAME = "restricted-webhook"
+RESTRICTED_SECRET_FILE = "restricted-webhook-secret"  # noqa: S105 - a file name
+
+
 class WebhookAdapter:
     """Implements :class:`agentconnect.adapter.Adapter` over HTTP POST."""
 
     name = "webhook"
+    # The restricted tier's endpoint (ADR-007 Decision 6): its groups only.
+    restricted = False
 
     def __init__(  # noqa: PLR0913
         self,
@@ -89,7 +97,10 @@ class WebhookAdapter:
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 10.0,
         backoff: Backoff | None = None,
+        restricted: bool = False,
     ) -> None:
+        if restricted:
+            self.name, self.restricted = RESTRICTED_NAME, True
         self.url = url
         self._secret = secret
         self._clock = clock

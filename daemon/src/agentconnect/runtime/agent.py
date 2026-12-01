@@ -239,6 +239,10 @@ class AgentApi:
         sequence (no gap where an event it doesn't see was recorded), and
         ``after`` takes it."""
         store = self._engine.store
-        rows = store.agent_events(after, group_id=group_id)
-        _, purged = store.events_purged()
+        if self._restricted:
+            rows = store.restricted_events(after, group_id=group_id)
+            purged = store.restricted_purged()
+        else:
+            rows = store.agent_events(after, group_id=group_id)
+            _, purged = store.events_purged()
         return {"events": rows, "gap": after < purged, "oldest_available": purged + 1}

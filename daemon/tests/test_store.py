@@ -471,6 +471,27 @@ def test_events_are_kept_for_their_retention_and_bounded(tmp_path: Path, opened:
     assert [e["seq"] for e in s.agent_events()] == [6, 7]
 
 
+def test_the_restricted_tiers_events_have_their_own_sequence_and_purge(
+    tmp_path: Path, opened: Opener
+) -> None:
+    s = opened(tmp_path / "d.sqlite3")
+    for n in range(4):
+        s.add_event("t1", "member_joined", {}, 10 + n, f"t-{n}", agent=False, restricted=True)
+        s.add_event("g1", "member_joined", {}, 10 + n, f"a-{n}")
+    assert [e["seq"] for e in s.restricted_events()] == [1, 2, 3, 4]
+    assert [e["seq"] for e in s.agent_events()] == [1, 2, 3, 4]
+    assert s.agent_visible("t-0")
+    assert set(s.unnotified_groups()) == {"t1", "g1"}
+    for n in range(4):
+        s.mark_notified(f"t-{n}")
+    # Handed over and old: gone, but the tier's newest number stays, so its
+    # sequence never runs backwards; the highest one gone is kept.
+    s.events_purge(before=100, keep=100)
+    assert [e["event_id"] for e in s.restricted_events()] == ["t-3"]
+    assert s.restricted_purged() == 3
+    assert s.restricted_events(after=3)[0]["seq"] == 4
+
+
 def test_human_only_events_stay_until_read_and_gaps_are_marked(
     tmp_path: Path, opened: Opener
 ) -> None:

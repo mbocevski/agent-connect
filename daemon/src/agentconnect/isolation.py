@@ -54,9 +54,18 @@ from agentconnect.sockets import MAX_SOCKET_PATH, too_long
 LOG = log.get("agentconnect.isolation")
 
 # Files in the data directory that must stay private to the daemon's user.
-PRIVATE_FILES = ("api-token", "human-token", "webhook-secret")
+PRIVATE_FILES = (
+    "api-token",
+    "human-token",
+    "webhook-secret",
+    "restricted-token",
+    "restricted-webhook-secret",
+)
 # Agent-scope files copied into the agent directory. Never the human token.
 AGENT_FILES = ("api-token", "webhook-secret")
+# What the restricted tier's agent reads from its own directory: its token,
+# and the secret its webhook receiver checks signatures with.
+RESTRICTED_FILES = ("restricted-token", "restricted-webhook-secret")
 SOCKET_MODE = 0o660
 AGENT_FILE_MODE = 0o640
 AGENT_DIR_MODE = 0o750
@@ -269,6 +278,14 @@ def receiver_uids(cfg: Config) -> frozenset[int]:
     if not cfg.isolation:
         return frozenset({os.geteuid()})
     return frozenset(resolve_uid(u) for u in cfg.isolation_agent_users)
+
+
+def restricted_receiver_uids(cfg: Config) -> frozenset[int]:
+    """Who may serve the restricted tier's receivers: the daemon's own user
+    outside the mode (tests), and in it only the restricted users."""
+    if not cfg.isolation:
+        return frozenset({os.geteuid()})
+    return frozenset(resolve_uid(u) for u in cfg.isolation_restricted_users)
 
 
 def facade_uids(cfg: Config) -> frozenset[int]:
@@ -516,15 +533,19 @@ class PeerGate:
 
     def publish_restricted(self, socket_path: Path) -> None:
         """Open the restricted socket to the restricted group, and copy the
-        restricted token (and nothing else) into the restricted directory."""
+        restricted agent's files (and nothing else) into the restricted
+        directory."""
         if self.restricted_dir is None or self.data_dir is None:
             return
         os.chown(socket_path, -1, self.restricted_gid)
         socket_path.chmod(SOCKET_MODE)
-        name = "restricted-token"
-        _write_shared(
-            self.restricted_dir / name, (self.data_dir / name).read_bytes(), self.restricted_gid
-        )
+        for name in RESTRICTED_FILES:
+            with contextlib.suppress(FileNotFoundError):
+                _write_shared(
+                    self.restricted_dir / name,
+                    (self.data_dir / name).read_bytes(),
+                    self.restricted_gid,
+                )
         LOG.info("restricted_dir_published")
 
     def human_allowed(self) -> bool:

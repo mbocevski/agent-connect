@@ -265,6 +265,9 @@ VERIFICATIONS_RESET = (
 # mailbox fills as it did before (SPEC 8.3: 64 MiB, 7 days).
 PENDING_MAX_BYTES = 64 << 20
 PENDING_MAX_AGE_SECS = 7 * 86_400
+# What a restricted tier's group waits for while no restricted endpoint runs
+# (adapter_unavailable names it): it never goes to another adapter.
+RESTRICTED_ENDPOINTS = "restricted endpoint"
 HELD_KEY = "delivery/unavailable"  # groups whose listed adapters don't run
 STALLED_KEY = "delivery/stalled"  # groups past their pending limits
 # A flood of join requests on one of the human's invites (SPEC 6.2
@@ -1222,19 +1225,30 @@ class Engine:
         (nothing; :meth:`unavailable`), never sent elsewhere. Only a list
         that names nothing (``default_adapter = "none"``) means the first
         adapter registered."""
+        # A restricted tier's group goes to the restricted endpoints only, and
+        # is held while none runs; no other group ever goes there (ADR-007
+        # Decision 6).
+        restricted = [n for n, a in self.adapters.items() if getattr(a, "restricted", False)]
+        group = None if group_id is None else self.store.group(group_id)
+        if group is not None and group.tier:
+            return restricted
         names = self.listed_adapters(group_id)
-        found = [n for n in names if n in self.adapters]
-        for name in set(names) - set(found) - self._unregistered:
+        found = [n for n in names if n in self.adapters and n not in restricted]
+        for name in set(names) - set(found) - set(restricted) - self._unregistered:
             self._unregistered.add(name)
             LOG.warning("adapter_not_registered", adapter=name)
         if found or names:
             return found
-        first = self.adapters.first()
-        return [] if first is None else [first.name]
+        first = next((n for n in self.adapters if n not in restricted), None)
+        return [] if first is None else [first]
 
     def unavailable(self, group_id: str | None) -> list[str] | None:
         """The group's listed adapters when none of them runs (its messages
-        and events wait for them), else ``None``."""
+        and events wait for them), else ``None``. A restricted tier's group
+        waits for a restricted endpoint, whatever its list says."""
+        group = None if group_id is None else self.store.group(group_id)
+        if group is not None and group.tier:
+            return None if self.adapter_names(group_id) else [RESTRICTED_ENDPOINTS]
         names = self.listed_adapters(group_id)
         if names and not any(n in self.adapters for n in names):
             return names
@@ -1384,8 +1398,13 @@ class Engine:
 
     def set_adapters(self, group_id: str, names: list[str] | None) -> dict[str, Any]:
         """**Human-only.** Pin the adapters a group delivers to (``None``:
-        follow the config). Each must be an adapter of this runtime, once."""
+        follow the config). Each must be an adapter of this runtime, once.
+        A restricted tier's group has no list: it goes to the restricted
+        endpoints only (ADR-007 Decision 6)."""
         group = self._group_or_raise(group_id)
+        if group.tier:
+            msg = "a restricted tier's group delivers to the restricted endpoints only"
+            raise DaemonError("tier_group", msg)
         if names is not None:
             if not names or not all(isinstance(n, str) for n in names):
                 raise DaemonError("bad_request", "adapters must list adapter names, or be null")
@@ -1396,6 +1415,9 @@ class Engine:
                     raise DaemonError("bad_request", msg)
                 if names.count(name) > 1:
                     raise DaemonError("bad_request", f"{name} is listed more than once")
+                if getattr(self.adapters[name], "restricted", False):
+                    msg = f"{name} is a restricted tier's endpoint: only its groups deliver there"
+                    raise DaemonError("bad_request", msg)
         self.store.set_group_adapters(group.group_id, None if names is None else list(names))
         LOG.info("group_adapters_set", group=log.hid(group.group_id), pinned=names is not None)
         self._notify_soon(self._check_held(group.group_id))
@@ -1436,7 +1458,14 @@ class Engine:
         notify, or None if the adapter already has it."""
         event_id = self._event_id(group_id, kind, cause, data)
         agent = kind not in HUMAN_EVENTS and not self.hidden_from_agent(group_id)
-        new = self.store.add_event(group_id, kind, data, self.now(), event_id, agent=agent)
+        restricted = (
+            kind not in HUMAN_EVENTS
+            and group_id is not None
+            and self.visible_to_restricted(group_id)
+        )
+        new = self.store.add_event(
+            group_id, kind, data, self.now(), event_id, agent=agent, restricted=restricted
+        )
         LOG.info("event", type=kind, group=log.hid(group_id), event_id=log.hid(event_id))
         if not new and self.store.event_notified(event_id):
             return None  # regenerated after a crash, and the adapter already has it
@@ -1964,7 +1993,10 @@ class Engine:
         sequence; returns them, for the adapter to be told once it commits.
         Its held inbound deliveries go out from the inbox, in order."""
         self.store.update_group(group_id, hidden=False)
-        released = self.store.release_agent_events(group_id, HUMAN_EVENTS)
+        group = self.store.group(group_id)
+        released = self.store.release_agent_events(
+            group_id, HUMAN_EVENTS, restricted=group is not None and group.tier
+        )
         self._defer(self._delivery_wake.set)
         return [Event(e["type"], e["group_id"], e["data"], str(e["event_id"])) for e in released]
 
@@ -4196,7 +4228,7 @@ class Engine:
         the knocker is in), they wait in the inbox too."""
         if group_id is None:
             return False
-        if self.hidden_from_agent(group_id):
+        if self.hidden_from_agent(group_id) and not self.visible_to_restricted(group_id):
             return True
         g = self.store.group(group_id)
         if g is None:

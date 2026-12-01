@@ -332,6 +332,9 @@ main agent. This version builds the walls; nothing creates a tier group yet.
 restricted_users = ["tier"]                        # never an agent or human user
 restricted_dir = "/run/agentconnect-restricted"    # apart from agent_dir
 restricted_group = "agentconnect-restricted"       # never the agents' group
+
+[webhook]
+restricted_callback_socket = "/run/agentconnect-recv/tier/hook.sock"
 ```
 
 - **Its own socket and token.** In this mode the daemon also listens on
@@ -342,10 +345,18 @@ restricted_group = "agentconnect-restricted"       # never the agents' group
   agent token nor the human token. Outside this mode the restricted token works
   nowhere.
 - **Its own groups only.** The restricted token may list the tier's groups,
-  view one, send in one and leave one. Every other route answers `403
-  human_only` or `404 not_found` before anything is read. The main agent token
-  doesn't see a tier group at all: `not_found` on every route, and absent from
-  the group list and the status.
+  view one, send in one and leave one, and read the tier's events as JSON, by
+  a sequence of their own. Every other route answers `403 human_only` or `404
+  not_found` before anything is read. The main agent token doesn't see a tier
+  group at all: `not_found` on every route, absent from the group list and
+  the status, and no gap in its own events where the tier's were.
+- **Its own endpoint.** A tier group delivers its messages and events to the
+  restricted webhook receiver, `webhook.restricted_callback_socket`, and
+  nowhere else: not the webhook, A2A, MCP or SSE adapters, whatever the
+  group's adapter list says. Without that receiver they wait. The receiver
+  must be served by a restricted user, and the daemon signs for it with
+  `restricted-webhook-secret`, copied to `isolation.restricted_dir`. No other
+  group ever delivers there.
 - **Separate users.** A restricted user can't also be an agent user, a human
   user or the daemon's own, and its directory and group are apart from the
   agents', so the restricted agent can't read `api-token`.

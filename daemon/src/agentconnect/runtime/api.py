@@ -98,6 +98,9 @@ EVICT_AFTER = 0.5
 # only the human's UIDs may use it), so only they can use up its 16.
 MAX_AGENT_REQUESTS = 48
 MAX_HUMAN_REQUESTS = 16
+# The restricted tier's token has its own: a stranger's agent can't use up
+# the main agent's requests, nor the main agent the tier's.
+MAX_RESTRICTED_REQUESTS = 16
 # Event streams (GET /v0/events as SSE) per peer UID in the
 # separate-OS-user mode: one agent user can't hold every agent request.
 MAX_STREAMS_PER_PEER = 16
@@ -223,6 +226,7 @@ class Connection:
 
     agent: bool = False
     human: bool = False
+    tier: bool = False  # counts as a restricted-token request
     # Came in on the restricted tier's socket: only its token is taken there.
     restricted: bool = False
 
@@ -1296,7 +1300,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "and 100000 at most; the human's own (those the agent token doesn't see) only once "
         "the human token read them without `group`. `oldest_available` is the lowest "
         "`seq` retention may have left, and `gap` says that events after `after` are "
-        "gone.",
+        "gone. The restricted token reads the restricted tier's events as JSON, by that "
+        "agent's own sequence; it has no stream (`409 no_sse_adapter`).",
         query="`after`: only events with a greater `seq` (default 0). `group`: only "
         "that group (`404 not_found` on a stream for an unknown group).",
         response={
@@ -1313,6 +1318,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "gap": "bool",
             "oldest_available": "int",
         },
+        restricted=True,
     ),
     RouteSpec(
         "GET",
@@ -1639,6 +1645,7 @@ class ApiServer:
         self._polls: dict[str, int] = {}  # long polls waiting, per token scope
         self._agent_requests = 0  # agent-token requests in progress
         self._human_requests = 0  # human-token requests in progress
+        self._restricted_requests = 0  # restricted-token requests in progress
         self._pending: list[Pending] = []  # still sending, oldest first
         self._idle = asyncio.Event()
         self._idle.set()
@@ -2108,7 +2115,7 @@ class ApiServer:
         if "text/event-stream" not in p.get(ACCEPT, ""):
             after = int(p.get("after", "0") or 0)
             if p.get(SCOPE) != "human":
-                return await self.agent.events(after, group)
+                return await self._agent(p).events(after, group)
             store = self.daemon.store
             rows = store.events(after, group_id=group)
             if group is None and rows:
@@ -2117,7 +2124,9 @@ class ApiServer:
             purged, _ = store.events_purged()
             return {"events": rows, "gap": after < purged, "oldest_available": purged + 1}
         hub = self.daemon.adapters.get("sse")
-        if not isinstance(hub, SseAdapter):
+        # The feed holds the main agent's messages and events: never the
+        # restricted tier's to read.
+        if p.get(SCOPE) == "restricted" or not isinstance(hub, SseAdapter):
             raise ApiError(409, "no_sse_adapter", 'add "sse" to daemon.adapters')
         if group is not None and (
             self.daemon.store.group(group) is None
@@ -2243,7 +2252,12 @@ class ApiServer:
                 if route.human:
                     raise ApiError(403, "human_only", "this operation needs the human token")
                 raise ApiError(404, "not_found", "no such endpoint")
-            if scope == "agent" and conn is not None:
+            if scope == "restricted" and conn is not None:
+                if self._restricted_requests >= MAX_RESTRICTED_REQUESTS:
+                    raise ApiError(503, "busy", "too many restricted requests")
+                self._restricted_requests += 1
+                conn.tier = True
+            elif scope == "agent" and conn is not None:
                 if self._agent_requests >= MAX_AGENT_REQUESTS:
                     raise ApiError(503, "busy", "too many agent requests")
                 self._agent_requests += 1
@@ -2330,6 +2344,8 @@ class ApiServer:
                 self._agent_requests -= 1
             if conn.human:
                 self._human_requests -= 1
+            if conn.tier:
+                self._restricted_requests -= 1
             self._unpend(pending)
             self._connections -= 1
             if self._connections == 0:
@@ -2588,17 +2604,21 @@ class ApiServer:
             self._renewal = None
         for stream in list(self._streams):
             stream.stop()
-        if self._server is not None:
-            self._server.close()
-            close_clients = getattr(self._server, "close_clients", None)  # Python 3.13+
+        # Both servers stop accepting, and drop what they accepted but haven't
+        # served, before waiting for the handlers: they share one count, so a
+        # server still accepting could keep that wait going.
+        servers = [s for s in (self._server, self._restricted_server) if s is not None]
+        for server in servers:
+            server.close()
+            close_clients = getattr(server, "close_clients", None)  # Python 3.13+
             if close_clients is not None:
                 close_clients()  # connections accepted but not yet served
+        if servers:
             await self._idle.wait()  # every connection handler has closed its transport
-            await self._server.wait_closed()
-            self._server = None
+        for server in servers:
+            await server.wait_closed()
+        self._server = None
         if self._restricted_server is not None:
-            self._restricted_server.close()
-            await self._restricted_server.wait_closed()
             self._restricted_server = None
             if self.gate.restricted_dir is not None:
                 (self.gate.restricted_dir / RESTRICTED_SOCKET).unlink(missing_ok=True)

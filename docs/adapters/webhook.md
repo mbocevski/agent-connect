@@ -52,6 +52,12 @@ logged with the path and both user IDs. `callback_url`, if set, still gives
 the path and `Host` of each request; without it they are `/` and
 `localhost`. The separate-OS-user mode requires `callback_socket`.
 
+A restricted tier's agent has a receiver of its own,
+`webhook.restricted_callback_socket`, served by one of
+`isolation.restricted_users` and signed with `restricted-webhook-secret`. The
+tier's groups deliver there and nowhere else, and no other group delivers
+there ([isolation.md](../isolation.md#the-restricted-tier)).
+
 The SDK serves the socket with `AgentConnect.serve()`, which picks it up
 from the daemon's config, or `webhook_receiver(path=...)`
 ([sdk.md](../sdk.md)). Other frameworks can too: `uvicorn --uds`, gunicorn
