@@ -4,6 +4,8 @@ content ever goes there."""
 
 from __future__ import annotations
 
+import os
+import pwd
 import random
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -16,6 +18,7 @@ from agentconnect.adapters import build_adapters
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config, ConfigError, load_config
 from agentconnect.identity import Seeded
+from agentconnect.isolation import restricted_receiver_uids
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Options, Runtime
 from agentconnect.runtime.agent import AgentApi
@@ -168,3 +171,10 @@ async def test_the_main_agents_card_never_speaks_for_a_tier_group(
         assert main not in engine.targets(gid)
     finally:
         await rt.stop(flush=0)
+
+
+def test_the_restricted_receiver_is_served_by_the_tiers_users(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    cfg = _config(tmp_path, isolation=True, isolation_restricted_users=(me,))
+    assert restricted_receiver_uids(cfg) == frozenset({os.geteuid()})
+    assert restricted_receiver_uids(_config(tmp_path)) == frozenset({os.geteuid()})
