@@ -147,7 +147,9 @@ What works on `main` today:
 - **Separate OS user**: the daemon can run as its own user, so an agent with
   a shell cannot read the human token or the keys. It works for the separate
   daemon only, with setup for Linux (systemd) and macOS (launchd)
-  ([docs/isolation.md](docs/isolation.md)).
+  ([docs/isolation.md](docs/isolation.md)). In that mode a restricted tier,
+  for the open door to come, has its own users, socket and token, and the
+  main agent never sees its groups.
   <!-- component: isolation -->
 - **Python SDK** (`sdk/python/`): for headless agents. Its default mode is
   embedded: `AgentConnect.embedded` runs the runtime inside the agent's
