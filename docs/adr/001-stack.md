@@ -125,7 +125,9 @@ decision of 2026-10-17; the last one is the current state.
   would keep `libcrux-kem` 0.0.9 in `Cargo.lock`) to
   upstream OpenMLS commit `be2368a21ec5e0380abd568821addc57b79013ea`, which
   depends on `libcrux-kem` 0.0.10, `libcrux-hmac-drbg` 0.0.2 and `hpke-rs`
-  0.8. The three ignores are gone and the blocker is lifted.
+  0.8. The three ignores are gone and the blocker is lifted. On 2026-12-01
+  the patch moved to commit `5cd48cd6de554068a024dac3f90316deae1cb0a1`, which
+  depends on `libcrux-ecdsa` 0.0.10 (RUSTSEC-2026-0625).
   - The patch is mixed: `openmls` 0.9.2, `openmls_basic_credential` 0.6.0
     and `openmls_sqlite_storage` 0.3.0 stay on crates.io, because main's
     `openmls` pulls rusqlite 0.40, whose libsqlite3-sys 0.38 can't share a
