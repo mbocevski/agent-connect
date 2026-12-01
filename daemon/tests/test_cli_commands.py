@@ -1629,6 +1629,7 @@ CONNECTION = {
     "rule": "r1",
     "anchor": "pinned",
     "detail": None,
+    "introducer": None,
     "group_id": GID,
     "identity": BOB,
     "fingerprint": "fp-bob",

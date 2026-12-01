@@ -59,6 +59,7 @@ HUMAN = {
     "GET /v0/trust/connections",
     "POST /v0/trust/connections/revoke",
     "POST /v0/trust/agent-introductions",
+    "POST /v0/trust/connections/revoke-introduced",
 }
 # Either token. `POST /v0/groups` and `/policy` take the agent token only for
 # defaults and raising require_verified (test_api_shapes.py runs that). A floor

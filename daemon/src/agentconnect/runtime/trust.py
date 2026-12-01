@@ -878,6 +878,30 @@ class RuleService:
             "introduced": self.introduced_by(chosen),
         }
 
+    async def revoke_introduced(self, introducer: str, *, expect: Sequence[str]) -> dict[str, Any]:
+        """**Human-only.** End every live connection ``introducer``'s
+        introductions made (`trust revoke --introduced-by`), as a revoke ends
+        one, and void its pending introductions. ``expect`` is the groups the
+        human was shown (:meth:`introduced_by`): a list that changed since is
+        refused, so nothing ends that the human didn't see."""
+        engine = self._engine
+        live = [
+            c
+            for c in engine.store.open_auto_connections()
+            if c["introducer"] == introducer and c["ending"] is None
+        ]
+        if sorted(str(c["group_id"]) for c in live) != sorted(expect):
+            msg = "the connections this peer introduced changed: list them again"
+            raise ApiError(409, "stale_preview", msg)
+        with engine.store.tx():
+            for c in live:
+                self._end_now(c, "revoked")
+            engine.store.void_introductions(introducer=introducer)
+        return {
+            "introducer": introducer,
+            "ending": [{"group_id": c["group_id"], "identity": c["identity"]} for c in live],
+        }
+
     def introduced_by(self, introducer: str) -> EntryList:
         """The live connections ``introducer``'s introductions made: they stay
         when it is revoked (ADR-007 Decision 5), and the human may end them
@@ -914,6 +938,7 @@ class RuleService:
                 "rule": c["rule"],
                 "anchor": c["anchor"],
                 "detail": self._detail(c),
+                "introducer": c["introducer"],
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),

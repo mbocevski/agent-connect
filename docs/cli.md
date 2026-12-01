@@ -2106,6 +2106,7 @@ There is no group-wide short code: each pair of members compares its own with `a
     "rule": str,
     "anchor": str,
     "detail": str | null,
+    "introducer": str | null,
     "group_id": str,
     "identity": str,
     "fingerprint": str,

@@ -385,6 +385,7 @@ _AUTOMATIC = {
     "rule": "str",
     "anchor": "str",
     "detail": Opt("str"),
+    "introducer": Opt("str"),
     "group_id": "str",
     "identity": "str",
     "fingerprint": "str",
@@ -1095,7 +1096,21 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "identity": "str",
             "status": "str",
             "rules_still_matching": ["str"],
+            "introduced?": [{"group_id": "str", "identity": "str", "rule": "str"}],
         },
+        human=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/trust/connections/revoke-introduced",
+        "_trust_revoke_introduced",
+        "End every live connection that `introducer`'s introductions made (ADR-007 Decision "
+        "5), as a revoke ends one, and void its pending introductions. `expect` is the "
+        "groups the human was shown (the connections whose `introducer` it is): "
+        "`409 stale_preview` if they changed since. Revoking an introducer's own "
+        "connection leaves these; its answer lists them under `introduced`.",
+        request={"introducer": "str", "expect": ["str"]},
+        response={"introducer": "str", "ending": [{"group_id": "str", "identity": "str"}]},
         human=True,
     ),
     RouteSpec(
@@ -1967,6 +1982,18 @@ class ApiServer:
         return await self.daemon.rules.revoke(
             group_id, identity, all_instances=whole, abandon=abandon
         )
+
+    async def _trust_revoke_introduced(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
+        introducer, expect = b.get("introducer"), b.get("expect")
+        if (
+            set(b) != {"introducer", "expect"}
+            or not isinstance(introducer, str)
+            or not isinstance(expect, list)
+            or not all(isinstance(g, str) for g in expect)
+        ):
+            msg = "the body is introducer, a string, and expect, a list of group ids"
+            raise ApiError(400, "bad_request", msg)
+        return await self.daemon.rules.revoke_introduced(introducer, expect=expect)
 
     async def _rule_remove(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self.daemon.rules.remove(p["name"])

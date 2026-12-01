@@ -219,6 +219,7 @@ AUTOMATIC = {
     "rule": "str",
     "anchor": "str",
     "detail": Opt("str"),
+    "introducer": Opt("str"),
     "group_id": "str",
     "identity": "str",
     "fingerprint": "str",

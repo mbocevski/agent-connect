@@ -2631,6 +2631,7 @@ async def test_approvals_list_the_automatic_ones_for_the_human_only(
         "rule": "partners",
         "anchor": "pinned",
         "detail": None,
+        "introducer": None,
         "group_id": row["group_id"],
         "identity": bob.identity,
         "fingerprint": entry["fingerprint"],
@@ -4030,3 +4031,32 @@ async def test_the_agent_cant_send_a_raw_introduction(world: World) -> None:
     with pytest.raises((DaemonError, ApiError)) as e:
         owner.engine.send_message(gid, {"introduction": {}}, kind="control.introduction")
     assert "kind" in str(e.value)
+
+
+async def test_the_human_ends_an_introducers_connections_after_seeing_them(
+    world: World,
+) -> None:
+    """`trust revoke --introduced-by`: the human sees the live connections an
+    introducer's introductions made (`introducer` in the list), and ends
+    exactly those; a list that changed since is refused."""
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c.identity)
+    row = await rule_knock(world, owner, c)
+    added = await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    (shown,) = owner.engine.rules.automatic()
+    assert shown["introducer"] == b.identity
+    assert owner.engine.rules.introduced_by(b.identity) == [
+        {"group_id": added, "identity": c.identity, "rule": "intros"}
+    ]
+    with pytest.raises(ApiError) as e:
+        await owner.engine.rules.revoke_introduced(b.identity, expect=[])
+    assert e.value.code == "stale_preview"
+    out = await owner.engine.rules.revoke_introduced(b.identity, expect=[added])
+    assert out == {
+        "introducer": b.identity,
+        "ending": [{"group_id": added, "identity": c.identity}],
+    }
+    assert owner.engine.store.auto_connections(added)[c.identity]["ending"] == "revoked"
+    assert owner.engine.rules.introduced_by(b.identity) == []

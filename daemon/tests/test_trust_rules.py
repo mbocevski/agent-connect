@@ -187,6 +187,7 @@ def test_every_trust_route_needs_the_human_token() -> None:
         "GET /v0/trust/connections",
         "POST /v0/trust/connections/revoke",
         "POST /v0/trust/agent-introductions",
+        "POST /v0/trust/connections/revoke-introduced",
     }
     assert all(s.human for s in TRUST_ROUTES), [s.path for s in TRUST_ROUTES if not s.human]
 
