@@ -2829,3 +2829,207 @@ fn identity_export_vectors() {
     v["negatives"] = negatives.into();
     check_or_write(name, &v);
 }
+
+// ---- Introductions (ADR-007 Decision 5) ----
+
+/// `introductions.json`: a valid introduction from B to A about C, and one
+/// case for each way checks 2 to 6 fail. Each case carries the whole
+/// context the recipient checks against, and the error the check gives.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn introduction_vectors() {
+    use std::sync::Arc;
+
+    use crate::introduction::{Context, Introduction, Origin};
+    use crate::provider::MemoryStore;
+
+    let name = "introductions.json";
+    let (seed, rng) = vector_rng(name);
+    let clock = Arc::new(FakeClock::default());
+    let now = crate::clock::Clock::unix_millis(&*clock) / 1000;
+    let client = |rng: &Rng| {
+        let id = Identity::from_secret_bytes(&rng.array().unwrap());
+        let inst = id.create_instance(rng, &*clock).unwrap();
+        crate::Client::new(
+            MemoryStore::new(),
+            Rng::seeded(rng.array().unwrap()),
+            inst,
+            clock.clone(),
+        )
+        .unwrap()
+    };
+    let (b, a, c, other) = (client(&rng), client(&rng), client(&rng), client(&rng));
+    let group_id: [u8; 16] = rng.array().unwrap();
+    let other_group: [u8; 16] = rng.array().unwrap();
+    let (a_id, b_id, c_id) = (
+        a.instance().identity().to_owned(),
+        b.instance().identity().to_owned(),
+        c.instance().identity().to_owned(),
+    );
+    let b_key = b.instance().public_key();
+    let other_key = other.instance().public_key();
+    let valid = b
+        .create_introduction(&group_id, &a_id, &c_id, now, 3600, Origin::Human)
+        .unwrap();
+    let resigned = |f: &dyn Fn(&mut Introduction)| {
+        let mut x = valid.clone();
+        f(&mut x);
+        x.sig = b.instance().sign(&x.signing_input());
+        s(&x.to_json())
+    };
+    let tampered = |f: &dyn Fn(&mut Introduction)| {
+        let mut x = valid.clone();
+        f(&mut x);
+        s(&x.to_json())
+    };
+    let json = s(&valid.to_json());
+    let context = json!({
+        "group_id": b64(&group_id),
+        "sender": b_id,
+        "instance_id": valid.instance_id,
+        "origin": "human",
+        "me": a_id,
+        "sig_key": b64(&b_key),
+        "now": now,
+    });
+    let with = |patch: Value| {
+        let mut c = context.clone();
+        for (k, v) in patch.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        c
+    };
+    let cases: Vec<(&str, String, Value)> = vec![
+        // Check 2: the form and the group.
+        (
+            "not canonical",
+            json.replacen('{', "{ ", 1),
+            context.clone(),
+        ),
+        (
+            "an unknown field",
+            json.replacen("\"v\":0", "\"v\":0,\"x\":1", 1),
+            context.clone(),
+        ),
+        (
+            "a missing field",
+            json.replacen(",\"origin\":\"human\"", "", 1),
+            context.clone(),
+        ),
+        (
+            "another version",
+            json.replacen("\"v\":0", "\"v\":1", 1),
+            context.clone(),
+        ),
+        (
+            "an origin that isn't human or agent",
+            json.replacen("\"origin\":\"human\"", "\"origin\":\"system\"", 1),
+            context.clone(),
+        ),
+        (
+            "a lifetime over an hour",
+            resigned(&|x| x.expires_at = x.issued_at + 3601),
+            context.clone(),
+        ),
+        (
+            "another group",
+            json.clone(),
+            with(json!({"group_id": b64(&other_group)})),
+        ),
+        // Check 3: what MLS authenticated.
+        (
+            "introducer isn't the sender",
+            json.clone(),
+            with(json!({"sender": c_id})),
+        ),
+        (
+            "instance_id isn't the sending instance",
+            json.clone(),
+            with(json!({"instance_id": "0000000000000000"})),
+        ),
+        (
+            "origin isn't the inner message's",
+            json.clone(),
+            with(json!({"origin": "agent"})),
+        ),
+        // Check 4: the ends.
+        (
+            "recipient isn't this identity",
+            json.clone(),
+            with(json!({"me": c_id})),
+        ),
+        (
+            "introduced is the recipient",
+            resigned(&|x| x.introduced = x.recipient.clone()),
+            context.clone(),
+        ),
+        (
+            "introduced is the introducer",
+            resigned(&|x| x.introduced = x.introducer.clone()),
+            context.clone(),
+        ),
+        // Check 5: the signature.
+        (
+            "a field changed after signing",
+            tampered(&|x| x.introduced = other.instance().identity().to_owned()),
+            context.clone(),
+        ),
+        (
+            "signed by another key",
+            json.clone(),
+            with(json!({"sig_key": b64(&other_key)})),
+        ),
+        // Check 6: the time.
+        (
+            "issued more than 300 s ahead",
+            json.clone(),
+            with(json!({"now": now - 301})),
+        ),
+        (
+            "expired",
+            json.clone(),
+            with(json!({"now": valid.expires_at})),
+        ),
+    ];
+    let ctx = |c: &Value| -> (Vec<u8>, String, String, Origin, String, [u8; 32], u64) {
+        (
+            crate::encoding::b64_decode(c["group_id"].as_str().unwrap(), "x").unwrap(),
+            c["sender"].as_str().unwrap().to_owned(),
+            c["instance_id"].as_str().unwrap().to_owned(),
+            Origin::parse(c["origin"].as_str().unwrap()).unwrap(),
+            c["me"].as_str().unwrap().to_owned(),
+            crate::encoding::b64_decode_array(c["sig_key"].as_str().unwrap(), "x").unwrap(),
+            c["now"].as_u64().unwrap(),
+        )
+    };
+    let run = |text: &str, c: &Value| {
+        let (g, sender, inst, origin, me, key, now) = ctx(c);
+        Introduction::verify(
+            text.as_bytes(),
+            &Context {
+                group_id: &g,
+                sender: &sender,
+                instance_id: &inst,
+                origin,
+                me: &me,
+                sig_key: &key,
+                now,
+            },
+        )
+    };
+    let mut out = header(
+        "ADR-007 Decision 5 introductions: the `introduction` object of a `control.introduction` inner message, JCS with exactly v, intro_id, group_id, introducer, instance_id, recipient, introduced, issued_at, expires_at, origin and sig; sig = Ed25519(SK_B, 'agentconnect/v0/introduction' || JCS(without sig)) by the introducer's instance key. `valid` verifies against its `context` (the group, the inner message's sender, instance_id and origin, this identity, the sender leaf's signature_key and now). Each `invalid` case fails checks 2 to 6 in that order with `error` and `kind`.",
+        &seed,
+    );
+    run(&json, &context).unwrap();
+    out["valid"] = json!({"introduction": json, "context": context});
+    out["invalid"] = cases
+        .into_iter()
+        .map(|(name, text, c)| {
+            let e: Error = run(&text, &c).expect_err(name);
+            json!({"name": name, "introduction": text, "context": c, "error": e.to_string(), "kind": e.kind().as_str()})
+        })
+        .collect::<Vec<_>>()
+        .into();
+    check_or_write(name, &out);
+}

@@ -385,6 +385,7 @@ _AUTOMATIC = {
     "rule": "str",
     "anchor": "str",
     "detail": Opt("str"),
+    "introducer": Opt("str"),
     "group_id": "str",
     "identity": "str",
     "fingerprint": "str",
@@ -482,7 +483,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "only, and only in the separate-OS-user mode, else `409 needs_isolation`) lets the "
         "`pinned` standing rule approve its joins from pinned identities, and nothing else "
         "approve them automatically, `auto_approve` included; `no_fallback: true` with it "
-        "drops the other requests instead of showing them to the human. It needs an "
+        "drops the other requests instead of showing them to the human; `or_introduced: true` "
+        "with it lets the `introductions` rule approve them too, for an identity a listed "
+        "peer introduced. It needs an "
         "identity that may remove members (`403 forbidden`) and can't be a replica invite "
         "([discovery.md](discovery.md#pinned-identities)).",
         request={
@@ -493,6 +496,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "instance?": "str",
             "pinned_only?": "bool",
             "no_fallback?": "bool",
+            "or_introduced?": "bool",
         },
         response={"url": "str", "invite_id": "str", "expires_at": "int"},
     ),
@@ -1001,6 +1005,38 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         human=True,
     ),
     RouteSpec(
+        "POST",
+        "/v0/groups/{gid}/introductions",
+        "_introduce",
+        "Introduce `identity` to the other member of this group of exactly two identities "
+        "(ADR-007 Decision 5): the daemon signs a `control.introduction` valid for an hour, "
+        "which a rule of that member's may use to let `identity` in when it knocks or joins. "
+        "It names the identity and the recipient, not a door. The human token always; the "
+        "agent token only where the human allowed it (`/v0/trust/agent-introductions`), at "
+        "most 4 a day per group, else `403 human_only`. `409 not_a_pair` in any other "
+        "group: a third member would learn who is introduced.",
+        request={"identity": "str"},
+        response={
+            "intro_id": "str",
+            "group_id": "str",
+            "recipient": "str",
+            "introduced": "str",
+            "expires_at": "int",
+        },
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/trust/agent-introductions",
+        "_agent_introductions",
+        "Let the agent ask for introductions in this group (`allow: true`), or stop it. "
+        "Allowing it needs the separate-OS-user mode (`409 needs_isolation`). An introduction "
+        "the agent asked for says so (`origin: agent`), and the other side's rules ignore it "
+        "unless they accept introductions an agent asked for.",
+        request={"group_id": "str", "allow": "bool"},
+        response={"group_id": "str", "agent_may_introduce": "bool"},
+        human=True,
+    ),
+    RouteSpec(
         "GET",
         "/v0/trust/claim-domain",
         "_claimed_domain",
@@ -1060,7 +1096,21 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "identity": "str",
             "status": "str",
             "rules_still_matching": ["str"],
+            "introduced?": [{"group_id": "str", "identity": "str", "rule": "str"}],
         },
+        human=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/trust/connections/revoke-introduced",
+        "_trust_revoke_introduced",
+        "End every live connection that `introducer`'s introductions made (ADR-007 Decision "
+        "5), as a revoke ends one, and void its pending introductions. `expect` is the "
+        "groups the human was shown (the connections whose `introducer` it is): "
+        "`409 stale_preview` if they changed since. Revoking an introducer's own "
+        "connection leaves these; its answer lists them under `introduced`.",
+        request={"introducer": "str", "expect": ["str"]},
+        response={"introducer": "str", "ending": [{"group_id": "str", "identity": "str"}]},
         human=True,
     ),
     RouteSpec(
@@ -1701,10 +1751,12 @@ class ApiServer:
         if instance is not None and (not replica or not isinstance(instance, str)):
             raise ApiError(400, "bad_request", "instance is a replica invite's pin: a string")
         pinned_only, no_fallback = b.get("pinned_only", False), b.get("no_fallback", False)
-        if not isinstance(pinned_only, bool) or not isinstance(no_fallback, bool):
-            raise ApiError(400, "bad_request", "pinned_only and no_fallback are booleans")
+        or_introduced = b.get("or_introduced", False)
+        if not all(isinstance(v, bool) for v in (pinned_only, no_fallback, or_introduced)):
+            msg = "pinned_only, no_fallback and or_introduced are booleans"
+            raise ApiError(400, "bad_request", msg)
         ttl_secs, max_uses = _int(b, "ttl_secs", 86_400), _int(b, "max_uses", 1)
-        if pinned_only or no_fallback:
+        if pinned_only or no_fallback or or_introduced:
             if p.get(SCOPE) != "human":
                 raise ApiError(403, "human_only", "a --pinned-only invite needs the human token")
             return await self.daemon.create_invite(
@@ -1716,6 +1768,7 @@ class ApiServer:
                 instance=instance,
                 pinned_only=pinned_only,
                 no_fallback=no_fallback,
+                or_introduced=or_introduced,
             )
         if not replica:
             return await self.agent.create_invite(
@@ -1930,6 +1983,18 @@ class ApiServer:
             group_id, identity, all_instances=whole, abandon=abandon
         )
 
+    async def _trust_revoke_introduced(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
+        introducer, expect = b.get("introducer"), b.get("expect")
+        if (
+            set(b) != {"introducer", "expect"}
+            or not isinstance(introducer, str)
+            or not isinstance(expect, list)
+            or not all(isinstance(g, str) for g in expect)
+        ):
+            msg = "the body is introducer, a string, and expect, a list of group ids"
+            raise ApiError(400, "bad_request", msg)
+        return await self.daemon.rules.revoke_introduced(introducer, expect=expect)
+
     async def _rule_remove(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self.daemon.rules.remove(p["name"])
 
@@ -1984,6 +2049,21 @@ class ApiServer:
         if set(b) != {"domain"} or not (domain is None or isinstance(domain, str)):
             raise ApiError(400, "bad_request", "the body is domain, a string or null")
         return self.daemon.knocks.claim_domain(domain)
+
+    async def _introduce(self, p: dict[str, str], b: dict[str, Any]) -> Any:
+        identity = b.get("identity")
+        if set(b) != {"identity"} or not isinstance(identity, str):
+            raise ApiError(400, "bad_request", "the body is identity, a string")
+        origin = "human" if p.get(SCOPE) == "human" else "agent"
+        return self.daemon.introductions.introduce(p["gid"], identity, origin=origin)
+
+    async def _agent_introductions(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
+        group_id, allow = b.get("group_id"), b.get("allow")
+        if set(b) != {"group_id", "allow"} or not isinstance(group_id, str):
+            raise ApiError(400, "bad_request", "the body is group_id, a string, and allow")
+        if not isinstance(allow, bool):
+            raise ApiError(400, "bad_request", "allow is true or false")
+        return self.daemon.introductions.allow_agent(group_id, allow)
 
     async def _knocks(self, _p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self.agent.knocks()

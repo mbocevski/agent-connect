@@ -85,6 +85,21 @@ class Anchor(enum.Enum):
 
 
 @dataclass(frozen=True)
+class Introduced:
+    """An unused, unexpired introduction of a request's identity (ADR-007
+    Decision 5), with what holds of its introducer now: ``verified`` in the
+    introduction's group, and ``eligible``: still a member of that group of
+    two, under no revoke of the human's, and not itself connected by an
+    introduction or an open door."""
+
+    intro_id: str
+    introducer: str
+    origin: str  # "human" or "agent"
+    verified: bool
+    eligible: bool
+
+
+@dataclass(frozen=True)
 class Request:
     """A connection request, as the anchor checks see it: a knock on a
     listing's door, or a JoinRequest on an invite. Only verified facts."""
@@ -105,6 +120,11 @@ class Request:
     # found: a fetch result for the identity in this listing, or None before a fetch.
     owner_domain: str | None = None
     owner_check: str | None = None
+    # A join on an invite made with `--pinned-only --or-introduced`: only
+    # then may the `introductions` kind approve a join (Decision 5).
+    or_introduced: bool = False
+    # The unused introductions of this identity (Decision 5).
+    introductions: tuple[Introduced, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -295,7 +315,83 @@ OWNER_DOMAIN = KindSpec(
     match=_vouched,
 )
 
-KINDS: dict[str, KindSpec] = {PINNED.name: PINNED, OWNER_DOMAIN.name: OWNER_DOMAIN}
+#: At most this many introducers in an introductions rule (ADR-007 Decision 5).
+MAX_INTRODUCERS = 16
+INTRODUCTION_ANCHOR = "introduction"
+#: Connections made by these anchors can't introduce: one hop only.
+NOT_INTRODUCERS = frozenset({INTRODUCTION_ANCHOR, "open"})
+
+
+def _introducers(fields: dict[str, Any]) -> dict[str, Any]:
+    if set(fields) - {"from", "require_verified", "accept_agent"} or "from" not in fields:
+        raise ValueError("fields must be from, and optionally require_verified and accept_agent")
+    introducers = fields["from"]
+    if not isinstance(introducers, list) or not 0 < len(introducers) <= MAX_INTRODUCERS:
+        raise ValueError(f"from is a list of 1 to {MAX_INTRODUCERS} identities")
+    if not all(isinstance(i, str) and IDENTITY.fullmatch(i) for i in introducers):
+        raise ValueError("from lists exact identities (ac:v0:...)")
+    if len(set(introducers)) != len(introducers):
+        raise ValueError("from lists each identity once")
+    verified = fields.get("require_verified", True)
+    agent = fields.get("accept_agent", False)
+    if not isinstance(verified, bool):
+        raise ValueError("require_verified is true or false")
+    if not isinstance(agent, bool):
+        raise ValueError("accept_agent is true or false")
+    if agent:
+        # Decision 6: a rule that accepts introductions an agent asked for must
+        # use the restricted profile, which doesn't exist yet. Fail closed.
+        raise ApiError(
+            409,
+            "needs_restricted_profile",
+            "accept_agent needs the restricted profile, which this version doesn't have: "
+            "introductions an agent asked for can't connect anyone yet",
+        )
+    return {"from": list(introducers), "require_verified": verified, "accept_agent": agent}
+
+
+def _fewer_introducers(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Dropping introducers narrows, and so do requiring verification and
+    refusing introductions an agent asked for."""
+    fewer = set(new["from"]) <= set(old["from"])
+    stricter = (new["require_verified"] or not old["require_verified"]) and (
+        old["accept_agent"] or not new["accept_agent"]
+    )
+    return bool(fewer and stricter)
+
+
+def _introduced(fields: Mapping[str, Any], request: Request) -> Anchor:
+    """An unused introduction of the requester from a listed introducer
+    that still holds an eligible connection (Decision 5). A join only on an
+    invite made for it."""
+    if request.via == "join" and not request.or_introduced:
+        return Anchor.NOT_COVERED
+    for intro in request.introductions:
+        if (
+            intro.introducer in fields["from"]
+            and intro.eligible
+            and (intro.verified or not fields["require_verified"])
+            and (intro.origin == "human" or fields["accept_agent"])
+        ):
+            return Anchor.HOLDS
+    return Anchor.NOT_COVERED
+
+
+#: ADR-007 Decision 5: identities chosen peers introduce, one hop only.
+INTRODUCTIONS = KindSpec(
+    name="introductions",
+    default_caps=Caps(new_per_hour=2, new_per_day=5, open_at_once=10, lifetime_secs=7 * 86_400),
+    validate=_introducers,
+    narrows=_fewer_introducers,
+    anchor=INTRODUCTION_ANCHOR,
+    match=_introduced,
+)
+
+KINDS: dict[str, KindSpec] = {
+    PINNED.name: PINNED,
+    INTRODUCTIONS.name: INTRODUCTIONS,
+    OWNER_DOMAIN.name: OWNER_DOMAIN,
+}
 
 SINGLETON_KINDS = frozenset({PINNED.name})
 
@@ -527,6 +623,9 @@ class RuleService:
         domain = connection["owner_domain"]
         if domain is not None and connection["anchor"] == OWNER_DOMAIN.anchor:
             return f"owner domain {domain}"
+        introducer = connection["introducer"]
+        if introducer is not None and connection["anchor"] == INTRODUCTION_ANCHOR:
+            return f"introduced by {_fingerprint(str(introducer))}"
         return self.detail(str(connection["rule"]), str(connection["identity"]))
 
     def connection_ended(self, group_id: str, identity: str, reason: str) -> EventList:
@@ -594,6 +693,8 @@ class RuleService:
         is gone (the identity leaving altogether is :meth:`connection_ended`
         by ``member_gone``)."""
         engine = self._engine
+        # What the removed instances introduced is void (ADR-007 Decision 5).
+        engine.introductions.void_instances(group_id, list(leaves))
         members = {m.identity: m for m in engine.store.members(group_id)}
         autos = engine.store.auto_connections(group_id)
         events: EventList = []
@@ -688,6 +789,14 @@ class RuleService:
             invite_id=invite_id,
             pinned_only=pinned_only,
         )
+        now = engine.now()
+        # An unused introduction of the peer would connect it again too.
+        request = dataclasses.replace(
+            request,
+            introductions=engine.introductions.candidates(
+                str(connection["identity"]), now, since=now
+            ),
+        )
         domain = connection["owner_domain"]
         if domain is not None:
             # What the latest fetch says of it, as for a knock (SPEC 13.2.4).
@@ -761,12 +870,49 @@ class RuleService:
             }
         with engine.store.tx():
             self._end_now(connection, "revoked", all_instances=all_instances)
+            # ADR-007 Decision 5: its pending introductions here are void.
+            engine.introductions.void_from(group_id, chosen)
         return {
             "group_id": group_id,
             "identity": chosen,
             "status": "ending",
             "rules_still_matching": [m["rule"] for m in self._still_matching(connection)],
+            "introduced": self.introduced_by(chosen),
         }
+
+    async def revoke_introduced(self, introducer: str, *, expect: Sequence[str]) -> dict[str, Any]:
+        """**Human-only.** End every live connection ``introducer``'s
+        introductions made (`trust revoke --introduced-by`), as a revoke ends
+        one, and void its pending introductions. ``expect`` is the groups the
+        human was shown (:meth:`introduced_by`): a list that changed since is
+        refused, so nothing ends that the human didn't see."""
+        engine = self._engine
+        live = [
+            c
+            for c in engine.store.open_auto_connections()
+            if c["introducer"] == introducer and c["ending"] is None
+        ]
+        if sorted(str(c["group_id"]) for c in live) != sorted(expect):
+            msg = "the connections this peer introduced changed: list them again"
+            raise ApiError(409, "stale_preview", msg)
+        with engine.store.tx():
+            for c in live:
+                self._end_now(c, "revoked")
+            engine.store.void_introductions(introducer=introducer)
+        return {
+            "introducer": introducer,
+            "ending": [{"group_id": c["group_id"], "identity": c["identity"]} for c in live],
+        }
+
+    def introduced_by(self, introducer: str) -> EntryList:
+        """The live connections ``introducer``'s introductions made: they stay
+        when it is revoked (ADR-007 Decision 5), and the human may end them
+        with `trust revoke --introduced-by`."""
+        return [
+            {"group_id": c["group_id"], "identity": c["identity"], "rule": c["rule"]}
+            for c in self._engine.store.open_auto_connections()
+            if c["introducer"] == introducer and c["ending"] is None
+        ]
 
     def automatic(self) -> EntryList:
         """The connections rules made, live or ended within the audit
@@ -794,6 +940,7 @@ class RuleService:
                 "rule": c["rule"],
                 "anchor": c["anchor"],
                 "detail": self._detail(c),
+                "introducer": c["introducer"],
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
@@ -1019,6 +1166,8 @@ class RuleService:
             plan = self._plan_enable(name, body)
         else:
             raise _bad("action must be create, change or enable")
+        if plan.after["kind"] == INTRODUCTIONS.name and plan.action in ("create", "change"):
+            self._check_one_hop(plan.after["fields"]["from"])
         if plan.after["kind"] == PINNED.name and plan.after["enabled"] and plan.widening:
             # Moves belong to a change that widens (a pin, an enable), which
             # needs the separate-OS-user mode anyway: a move replaces a
@@ -1030,6 +1179,29 @@ class RuleService:
             self.require_active()
             self._check_daily_total(plan.after)
         return plan
+
+    def _check_one_hop(self, introducers: Sequence[str]) -> None:
+        """ADR-007 Decision 5: a rule can't list an identity whose only
+        connections were made by an introduction or an open door. Listing it
+        once a pin, or the human, connected it is a further human decision."""
+        store = self._engine.store
+        for identity in introducers:
+            anchors = []
+            for group in store.groups():
+                if group.status != "active":
+                    continue
+                if not any(m.identity == identity for m in store.members(group.group_id)):
+                    continue
+                auto = store.auto_connections(group.group_id).get(identity)
+                live = auto if auto is not None and auto["ended_at"] is None else None
+                anchors.append(None if live is None else str(live["anchor"]))
+            if anchors and all(a in NOT_INTRODUCERS for a in anchors):
+                raise ApiError(
+                    409,
+                    "one_hop",
+                    f"{_fingerprint(identity)} is connected only by an introduction or an open "
+                    "door, so it can't introduce: pin it first if you trust it",
+                )
 
     def _moves(self, pinned: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
         """Another rule's live connections whose identity ``pinned`` covers:

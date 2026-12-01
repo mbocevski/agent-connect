@@ -336,15 +336,20 @@ class KnockService:
         capped: list[tuple[str, str]],
         *,
         owner_domain: str | None = None,
-    ) -> tuple[Decision, str | None]:
+        ts: int,
+        request_id: str,
+    ) -> tuple[Decision, str | None, str | None]:
         """SPEC 6.6.3 step 8: the owner's standing rules, in the transaction
         with the ledger entry and the request (ADR-007 Decision 1), with no
         await between the decision and its use, so no concurrent knock passes
         the same cap. The caller tells the human of rules at a cap after the
         commit (``capped``); nothing tells the knocker. With what a fresh
         fetch of a claimed owner domain says, if one is fresh: only a domain
-        a rule allows is ever checked."""
+        a rule allows is ever checked. With the knocker's unused
+        introductions (ADR-007 Decision 5): one an `introductions` rule
+        matches is used here, and its id returned with the decision."""
         check = None
+        introductions = self._engine.introductions.candidates(identity, now, since=ts)
         if self.owner_domains.allowed(owner_domain):
             assert owner_domain is not None  # noqa: S101 - allowed() says so
             check = self.owner_domains.check(owner_domain, identity, directory, name, now)
@@ -357,15 +362,20 @@ class KnockService:
                 name=name,
                 owner_domain=owner_domain,
                 owner_check=check,
+                introductions=introductions,
             ),
             active=self._engine.rules.active,
             now=now,
         )
         capped.extend(ruled.capped)
+        intro_id = None
         if ruled.approval is not None:
             # Its caps count it from now, whatever becomes of it (Decision 7).
             self._store.add_rule_use(ruled.approval.rule, now)
-        return ruled, check
+            used = self._engine.introductions.pick(ruled.approval.rule, introductions)
+            if used is not None:
+                intro_id = str(self._engine.introductions.use(used, request_id)["intro_id"])
+        return ruled, check, intro_id
 
     async def _drop(
         self, env: dict[str, Any], sender: str, size: int, reason: str, *, failed: bool = False
@@ -434,12 +444,19 @@ class KnockService:
                 KnockInbound(identity, door_id, on_door, for_identity, self._max_pending)
             )
             held = decision.verdict is Verdict.HOLD_FOR_APPROVAL
-            ruled, check = (
+            ruled, check, intro_id = (
                 self._ruled(
-                    identity, directory, name, now, capped, owner_domain=verified.owner_domain
+                    identity,
+                    directory,
+                    name,
+                    now,
+                    capped,
+                    owner_domain=verified.owner_domain,
+                    ts=verified.ts,
+                    request_id=request_id,
                 )
                 if held
-                else (None, None)
+                else (None, None, None)
             )
             if ruled is None or ruled.drop:
                 # Only an open door matched, and it is full (ADR-007
@@ -468,6 +485,7 @@ class KnockService:
                     "rule_hash": None if approval is None else approval.hash,
                     "owner_domain": verified.owner_domain,
                     "owner_check": check,
+                    "intro_id": intro_id,
                 },
                 verified.to_secret_bytes(),
             )
@@ -689,6 +707,7 @@ class KnockService:
                             if row["anchor"] == "owner_domain"
                             else None,
                             "mailbox_id": row["mailbox_id"],
+                            **self._engine.introductions.kept(row["intro_id"]),
                         }
                     )
                     events = engine.rules.approved(group_id, "knock", request_id)
@@ -764,6 +783,7 @@ class KnockService:
             else self.owner_domains.standing(
                 str(domain), identity, str(row["directory"]), str(row["name"]), self._now()
             ),
+            introductions=self._engine.introductions.used_by(row["intro_id"]),
         )
 
     def _expired(self, req: dict[str, Any]) -> bool:
@@ -1642,6 +1662,10 @@ class KnockService:
     # -- timers -------------------------------------------------------------------
 
     def _purge(self) -> None:
+        self._engine.introductions.purge(self._now())
+        self._purge_knocks()
+
+    def _purge_knocks(self) -> None:
         """The ledger forgets knocks past ``forget_after``, and ended knocks
         and decided requests go after a week. Always at the clock's now:
         nothing is kept from a pass that ran while the clock was ahead, so a
@@ -1695,14 +1719,18 @@ class KnockService:
         request_id, now = str(row["request_id"]), self._now()
         events: list[Any] = []
         with self._store.tx():
-            ruled, check = self._ruled(
+            ruled, check, intro_id = self._ruled(
                 str(row["identity"]),
                 str(row["directory"]),
                 str(row["name"]),
                 now,
                 capped,
                 owner_domain=row["owner_domain"],
+                ts=int(row["ts"]),
+                request_id=request_id,
             )
+            if intro_id is not None:
+                self._store.set_knock_intro(request_id, intro_id)
             if ruled.pending:
                 return None
             approval = ruled.approval
@@ -1749,6 +1777,10 @@ class KnockService:
         checks = self.owner_domains.next_due()
         if checks is not None:
             times.append(int(checks))
+        # The introductions ledger's entries go at expires_at + 300.
+        purge = self._store.next_introduction_purge()
+        if purge is not None:
+            times.append(purge + 1)
         for r in self._store.knock_requests("approving"):
             times.append(int(r["ts"]) + GIVE_UP_SECS)
         for k in self._store.knocks("queued", "sent"):

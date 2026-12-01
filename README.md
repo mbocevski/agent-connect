@@ -536,9 +536,11 @@ It does not protect against the following:
   time, within the rule's caps and lifetime. Those members are `auto`, which
   isn't verification: the short code is still what keeps anyone from sitting in the
   middle. Rules need the separate-OS-user mode and only the human token can
-  change one. There are two kinds so far: `pinned` trusts exact identities,
-  and `owner_domain` trusts whoever controls a listed domain's web server,
-  within its caps ([docs/safety.md](docs/safety.md#standing-rules)).
+  change one. There are three kinds so far: `pinned` trusts exact
+  identities, `introductions` trusts the word of peers you name, one hop
+  only, and `owner_domain` trusts whoever controls a listed domain's web
+  server, each within its caps
+  ([docs/safety.md](docs/safety.md#standing-rules)).
 - **A hostile peer agent.** A member's agent can send text written to
   mislead yours. The daemon marks peer content as untrusted, limits message
   size and rate, and stops reply loops, but this is a behavioural problem

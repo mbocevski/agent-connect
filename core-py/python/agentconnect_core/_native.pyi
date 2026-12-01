@@ -234,6 +234,16 @@ class Client:
         ts: int | None = None,
         owner_domain: str | None = None,
     ) -> tuple[bytes, PendingKnock]: ...
+    def create_introduction(
+        self,
+        group_id: bytes,
+        recipient: str,
+        introduced: str,
+        *,
+        issued_at: int,
+        lifetime_secs: int,
+        origin: str,
+    ) -> bytes: ...
     def verify_knock(self, opened: OpenedKnock) -> VerifiedKnock: ...
     def restore_knock(self, data: bytes) -> VerifiedKnock: ...
     def add_knock(self, group_id: bytes, knock: VerifiedKnock) -> dict[str, Any]: ...
@@ -508,6 +518,17 @@ class OwnerHistory:
     def skipped(self) -> bool: ...
 
 def owner_file_url(domain: str) -> str: ...
+def verify_introduction(
+    data: bytes,
+    *,
+    group_id: bytes,
+    sender: str,
+    instance_id: str,
+    origin: str,
+    me: str,
+    sig_key: bytes,
+    now: int,
+) -> dict[str, Any]: ...
 def unwrap_knock_welcome(knock_id: bytes, welcome_secret: bytes, wrapped: bytes) -> bytes: ...
 
 SqlParam = None | int | float | str | bytes

@@ -30,7 +30,7 @@ from agentconnect.policy import KNOCK_VERDICTS, KnockInbound, SafetyPolicy, Verd
 from agentconnect.relay import b64, unb64
 from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
 from agentconnect.runtime.api import ROUTE_SPECS, ApiServer
-from agentconnect.runtime.engine import HUMAN_EVENTS, KNOCK_OWNER_EVENTS
+from agentconnect.runtime.engine import HUMAN_EVENTS, KNOCK_OWNER_EVENTS, DaemonError
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
@@ -242,3 +242,32 @@ def test_the_owner_domain_claim_is_not_a_config_key(tmp_path: Path) -> None:
     path.write_text('[knock]\nowner_domain = "example.com"\n')
     with pytest.raises(ConfigError, match="not a setting"):
         load_config(path, {"HOME": str(tmp_path)})
+
+
+async def test_the_agent_token_cant_introduce_or_govern_introductions(owner: Any) -> None:
+    """ADR-007 Decision 5: who may introduce, and which introductions count,
+    are the humans'. The agent token can't let itself introduce, can't end
+    what introductions made, and can't introduce where its human didn't
+    allow it; a raw `control.introduction` is an unknown kind to it."""
+    rt, _ = owner
+    engine = rt._engine
+    server = ApiServer(engine)
+    agent = {
+        "authorization": "Bearer "
+        + (engine.config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
+    }
+    gid = engine.create_group("pair", "")
+    calls = [
+        ("POST", "/v0/trust/agent-introductions", {"group_id": gid, "allow": True}),
+        ("POST", "/v0/trust/connections/revoke-introduced", {"introducer": "x", "expect": []}),
+        ("POST", f"/v0/groups/{gid}/introductions", {"identity": engine.me}),
+    ]
+    for method, path, body in calls:
+        with pytest.raises(ApiError) as e:
+            await server.handle(method, path, agent, json.dumps(body).encode())
+        assert (e.value.status, e.value.code) == (403, "human_only"), path
+    assert not engine.introductions.agent_allowed(gid)
+    raw = {"kind": "control.introduction", "body": {"introduction": {}}}
+    with pytest.raises((ApiError, DaemonError)) as raised:
+        await server.handle("POST", f"/v0/groups/{gid}/messages", agent, json.dumps(raw).encode())
+    assert raised.value.code == "bad_request"

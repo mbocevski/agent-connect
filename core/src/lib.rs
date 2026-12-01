@@ -19,6 +19,8 @@
 //!   [`SqliteStore`] and its [`DbKey`])
 //! - [`db`]: [`EncryptedDb`], the SQLCipher database for a daemon's own records
 //! - [`journal`]: the processing journal that makes processing crash-safe (ADR-004)
+//! - [`introduction`]: introductions a peer signs for its group of two
+//!   (ADR-007 Decision 5)
 //! - [`knock`]: doors, sealed knocks and the knock Welcome wrap (§6.6)
 //! - [`ledger`]: the owner's replay ledger for join requests and knocks
 //!   (§6.2, §6.6.3)
@@ -41,6 +43,7 @@ pub mod failpoint;
 pub mod group;
 pub mod healthcheck;
 pub mod identity;
+pub mod introduction;
 pub mod invite;
 pub mod join;
 pub mod journal;

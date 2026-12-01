@@ -315,10 +315,11 @@ mode keeps them and doesn't use them, and the human hears so once per start
 disable` and `trust rule remove`.
 
 The kinds of rule so far are `pinned`
-([discovery.md](discovery.md#pinned-identities)) and `owner_domain`
-([safety.md](safety.md#owner-domain-rules)): creating or widening either,
-`agentconnect trust pin` and `invite create --pinned-only` need this mode, and
-`trust unpin` works in any. The other anchors come later.
+([discovery.md](discovery.md#pinned-identities)), `introductions` and
+`owner_domain` ([safety.md](safety.md#introductions)): creating or widening
+one, `agentconnect trust pin`, `invite create --pinned-only` and `trust
+allow-agent-introductions` need this mode, and `trust unpin` works in any. The
+`open` anchor comes later.
 
 ## Agents
 

@@ -721,6 +721,26 @@ def group_adapters(
             typer.echo("The group delivers to " + ", ".join(out["delivers_to"]) + ".")
 
 
+def _check_invite_flags(  # noqa: PLR0913 - the flags that go together
+    group: str | None,
+    *,
+    replica: bool,
+    instance: str | None,
+    pinned_only: bool,
+    no_fallback: bool,
+    or_introduced: bool,
+) -> None:
+    if replica and group is None:
+        msg = "--replica needs --group: the group to add the replica to"
+        raise CliError("bad_args", msg, EXIT_USAGE)
+    if instance is not None and not replica:
+        raise CliError("bad_args", "--instance pins a replica invite: add --replica", EXIT_USAGE)
+    if no_fallback and not pinned_only:
+        raise CliError("bad_args", "--no-fallback goes with --pinned-only", EXIT_USAGE)
+    if or_introduced and not pinned_only:
+        raise CliError("bad_args", "--or-introduced goes with --pinned-only", EXIT_USAGE)
+
+
 @invite_app.command("create")
 def invite_create(  # noqa: PLR0913, PLR0917
     group: Annotated[
@@ -765,6 +785,15 @@ def invite_create(  # noqa: PLR0913, PLR0917
             "members. HUMAN ONLY: uses the human token.",
         ),
     ] = False,
+    or_introduced: Annotated[
+        bool,
+        typer.Option(
+            "--or-introduced",
+            help="With --pinned-only: an identity a peer you listed in an introductions rule "
+            "introduced is approved without asking you too (`trust rule add introductions`). "
+            "HUMAN ONLY: uses the human token.",
+        ),
+    ] = False,
     no_fallback: Annotated[
         bool,
         typer.Option(
@@ -784,15 +813,14 @@ def invite_create(  # noqa: PLR0913, PLR0917
             raise CliError(
                 "bad_args", "--purpose only applies when creating a new group", EXIT_USAGE
             )
-        if replica and group is None:
-            msg = "--replica needs --group: the group to add the replica to"
-            raise CliError("bad_args", msg, EXIT_USAGE)
-        if instance is not None and not replica:
-            raise CliError(
-                "bad_args", "--instance pins a replica invite: add --replica", EXIT_USAGE
-            )
-        if no_fallback and not pinned_only:
-            raise CliError("bad_args", "--no-fallback goes with --pinned-only", EXIT_USAGE)
+        _check_invite_flags(
+            group,
+            replica=replica,
+            instance=instance,
+            pinned_only=pinned_only,
+            no_fallback=no_fallback,
+            or_introduced=or_introduced,
+        )
         api = connect(config, human=replica or pinned_only)
         gid = (
             resolve_group(api, group) if group is not None else _new_group(api, purpose or "", None)
@@ -808,6 +836,8 @@ def invite_create(  # noqa: PLR0913, PLR0917
             body["pinned_only"] = True
         if no_fallback:
             body["no_fallback"] = True
+        if or_introduced:
+            body["or_introduced"] = True
         made = api.request("POST", f"/v0/groups/{gid}/invites", body)
         reminder = REPLICA_REMINDER if replica else SHARE_REMINDER
         if as_json:
@@ -2393,6 +2423,129 @@ def trust_rule_add_owner_domain(  # noqa: PLR0913, PLR0917 - one option per sett
             typer.echo(f"Created {name}.")
 
 
+@trust_rule_add_app.command(
+    "introductions",
+    help="Approve knocks, and joins on a --pinned-only --or-introduced invite, from an "
+    "identity a listed peer introduced to you in your group of two (ADR-007). One hop: an "
+    "introduced peer can't introduce. Needs the separate-OS-user mode. " + HUMAN_ONLY_HELP,
+)
+def trust_rule_add_introductions(  # noqa: PLR0913, PLR0917 - one option per setting
+    name: str,
+    introducer: Annotated[
+        list[str], typer.Option("--from", help="A peer who may introduce (repeat, up to 16).")
+    ],
+    unverified_introducer: Annotated[
+        bool,
+        typer.Option(
+            "--unverified-introducer",
+            help="Accept introductions from a listed peer you haven't verified.",
+        ),
+    ] = False,
+    accept_agent: Annotated[
+        bool,
+        typer.Option(
+            "--accept-agent",
+            help="Accept introductions the peer's agent asked for (needs the restricted profile).",
+        ),
+    ] = False,
+    new_per_hour: Annotated[int | None, typer.Option(help="New connections an hour.")] = None,
+    new_per_day: Annotated[int | None, typer.Option(help="New connections a day.")] = None,
+    open_at_once: Annotated[int | None, typer.Option(help="Connections open at once.")] = None,
+    lifetime: Annotated[
+        str | None, typer.Option(help="A connection's lifetime in seconds, or none.")
+    ] = None,
+    purpose: Annotated[str | None, typer.Option(help="One line: what the rule is for.")] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    from agentconnect.runtime.trust import INTRODUCTIONS  # noqa: PLC0415 - only here
+
+    with guard(as_json):
+        body: dict[str, Any] = {
+            "action": "create",
+            "name": name,
+            "kind": INTRODUCTIONS.name,
+            "fields": {
+                "from": list(introducer),
+                "require_verified": not unverified_introducer,
+                "accept_agent": accept_agent,
+            },
+        }
+        given = {"new_per_hour": new_per_hour, "new_per_day": new_per_day}
+        given["open_at_once"] = open_at_once
+        caps: dict[str, int | None] = {k: v for k, v in given.items() if v is not None}
+        life = _lifetime(lifetime)
+        if life != "keep":
+            caps["lifetime_secs"] = life
+        if caps:
+            defaults = INTRODUCTIONS.default_caps
+            body["caps"] = {
+                "new_per_hour": defaults.new_per_hour,
+                "new_per_day": defaults.new_per_day,
+                "open_at_once": defaults.open_at_once,
+                "lifetime_secs": defaults.lifetime_secs,
+                **caps,
+            }
+        if purpose is not None:
+            body["purpose"] = purpose
+        rule = _commit_rule(config, body, yes=yes, as_json=as_json)
+        if as_json:
+            emit_json(rule)
+        else:
+            typer.echo(f"Created {name}.")
+
+
+@trust_app.command(
+    "allow-agent-introductions",
+    help="Let your agent ask for introductions in this group of two (at most 4 a day), or "
+    "stop it with --off. Needs the separate-OS-user mode. " + HUMAN_ONLY_HELP,
+)
+def trust_allow_agent_introductions(
+    group: str,
+    off: Annotated[bool, typer.Option("--off", help="Stop the agent introducing here.")] = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        out = api.request(
+            "POST", "/v0/trust/agent-introductions", {"group_id": gid, "allow": not off}
+        )
+        if as_json:
+            emit_json(out)
+        elif out["agent_may_introduce"]:
+            typer.echo("Your agent may ask for introductions in this group, 4 a day at most.")
+        else:
+            typer.echo("Your agent can't ask for introductions in this group.")
+
+
+@app.command(
+    "introduce",
+    help="Introduce an identity to the other member of this group of two: their standing "
+    "rule may then let it in when it knocks or joins (ADR-007). Tell it where to knock "
+    "yourself. " + HUMAN_ONLY_HELP,
+)
+def introduce(
+    group: str,
+    identity: Annotated[str, typer.Argument(help="The identity you introduce (ac:v0:...).")],
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        out = api.request("POST", f"/v0/groups/{gid}/introductions", {"identity": identity})
+        if as_json:
+            emit_json(out)
+        else:
+            typer.echo(
+                f"Introduced {clean(out['introduced'])} to {clean(out['recipient'])}, "
+                f"valid until {_when(out['expires_at'])}."
+            )
+
+
 @trust_app.command(
     "claim-domain",
     help="Show, set or clear the owner domain this daemon's knocks claim. A door owner's "
@@ -2431,7 +2584,9 @@ def trust_claim_domain(
     f"It disables nothing: a rule that still matches may connect it again. {HUMAN_ONLY_HELP}",
 )
 def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
-    group: str,
+    group: Annotated[
+        str | None, typer.Argument(help="The group (not with --introduced-by).")
+    ] = None,
     member: Annotated[
         str | None, typer.Argument(help="The member, if the group has more than one.")
     ] = None,
@@ -2451,26 +2606,29 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
             "sends go out again.",
         ),
     ] = False,
+    introduced_by: Annotated[
+        str | None,
+        typer.Option(
+            "--introduced-by",
+            help="End every live connection this peer's introductions made, after showing "
+            "them (instead of a group and member).",
+        ),
+    ] = None,
     yes: YesOpt = False,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
+        if introduced_by is not None:
+            if group is not None or member is not None or all_instances or abandon:
+                msg = "--introduced-by takes no group, member, --all-instances or --abandon"
+                raise CliError("bad_args", msg, EXIT_USAGE)
+            _revoke_introduced(config, introduced_by, yes=yes, as_json=as_json)
+            return
+        if group is None:
+            raise CliError("bad_args", "name the group, or use --introduced-by", EXIT_USAGE)
         _require_yes(as_json, yes, "revoke a connection")
-        if abandon and all_instances:
-            raise CliError("bad_request", "--abandon or --all-instances, not both", EXIT_USAGE)
-        if abandon:
-            _say(
-                "The peer stays in the group as an ordinary member: no rule covers it, no "
-                "lifetime ends it, and your sends reach it again.",
-                as_json=as_json,
-            )
-        if all_instances:
-            _say(
-                "This removes the member as a whole: it also removes instances of it you "
-                "approved yourself.",
-                as_json=as_json,
-            )
+        _warn_revoke(all_instances=all_instances, abandon=abandon, as_json=as_json)
         if not _confirm("End this connection?", yes=yes, as_json=as_json):
             raise CliError("declined", "nothing changed", EXIT_REFUSED)
         body: dict[str, Any] = {"group_id": group}
@@ -2488,12 +2646,66 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
             typer.echo(f"No longer ending {out['identity']}: it stays in the group.")
             return
         typer.echo(f"Ending the connection with {out['identity']}: it is removed next.")
+        if out.get("introduced"):
+            count = len(out["introduced"])
+            typer.echo(
+                f"Its introductions made {count} live connection(s), which stay: "
+                f"`agentconnect trust revoke --introduced-by {out['identity']}` ends them."
+            )
         if out["rules_still_matching"]:
             names = ", ".join(clean(r) for r in out["rules_still_matching"])
             typer.echo(
                 f"A rule still matches ({names}): it may connect again. "
                 "To stop that, change or disable the rule."
             )
+
+
+def _warn_revoke(*, all_instances: bool, abandon: bool, as_json: bool) -> None:
+    if abandon and all_instances:
+        raise CliError("bad_request", "--abandon or --all-instances, not both", EXIT_USAGE)
+    if abandon:
+        _say(
+            "The peer stays in the group as an ordinary member: no rule covers it, no "
+            "lifetime ends it, and your sends reach it again.",
+            as_json=as_json,
+        )
+    if all_instances:
+        _say(
+            "This removes the member as a whole: it also removes instances of it you "
+            "approved yourself.",
+            as_json=as_json,
+        )
+
+
+def _revoke_introduced(config: Path | None, introducer: str, *, yes: bool, as_json: bool) -> None:
+    """Show the live connections ``introducer``'s introductions made, ask,
+    and end exactly those (ADR-007 Decision 5)."""
+    api = connect(config, human=True)
+    live = [
+        c
+        for c in api.request("GET", "/v0/trust/connections")["connections"]
+        if c.get("introducer") == introducer and c["state"] != "ending"
+    ]
+    if not live:
+        if as_json:
+            emit_json({"introducer": introducer, "ending": []})
+        else:
+            typer.echo("No live connection was made by that peer's introductions.")
+        return
+    _require_yes(as_json, yes, "end these connections")
+    noun = "connection" if len(live) == 1 else "connections"
+    _say(f"{len(live)} {noun} that peer introduced:", as_json=as_json)
+    for c in live:
+        name = clean(c["display_name"] or "?")
+        _say(f"  {name}  {c['fingerprint']}  group {c['group_id']}", as_json=as_json)
+    if not _confirm("End them?", yes=yes, as_json=as_json):
+        raise CliError("declined", "nothing changed", EXIT_REFUSED)
+    body = {"introducer": introducer, "expect": [c["group_id"] for c in live]}
+    out = api.request("POST", "/v0/trust/connections/revoke-introduced", body)
+    if as_json:
+        emit_json(out)
+    else:
+        typer.echo(f"Ending {len(out['ending'])}: each is removed next.")
 
 
 @trust_app.command(

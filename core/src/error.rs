@@ -140,6 +140,9 @@ pub enum Error {
     /// door key or sealed knock of the wrong shape.
     #[error("invalid knock: {0}")]
     InvalidKnock(&'static str),
+    /// A malformed or unacceptable introduction (ADR-007 Decision 5).
+    #[error("invalid introduction: {0}")]
+    InvalidIntroduction(&'static str),
     /// A Welcome that unwrapped under a knock's `welcome_key` but is not
     /// the group the knock asked for (SPEC §6.6.5): the wrong owner, name
     /// or members. Only the knock's two ends know the key, so raise
@@ -341,7 +344,8 @@ impl Error {
             | Self::InvalidToken(r)
             | Self::InvalidWithdrawal(r)
             | Self::InvalidOwnerFile(r)
-            | Self::InvalidKnock(r) => reason_kind(r),
+            | Self::InvalidKnock(r)
+            | Self::InvalidIntroduction(r) => reason_kind(r),
             Self::Malformed(_)
             | Self::InvalidInviteUrl(_)
             | Self::InvalidKeyPackage(_)
