@@ -905,7 +905,14 @@ Everything here is the human token's. The agent hears of a connection only from
   fail. The daemon's own leave notice and capabilities message are never held, so you can
   always leave the group instead; everything else waits. An Agent Card held
   back meanwhile (a member joined) goes to the whole group once no connection
-  in it is ending. Revoking disables nothing, and says so when a rule still matches.
+  in it is ending. Revoking disables nothing and doesn't unpin, and says so
+  when a rule still matches. It is your decision about that identity in that
+  group, though: its next join request to that group waits for you, whatever
+  rule would match, for as long as the group is known, until you approve one.
+  The hold covers joins to that group, not knocks: a knock makes a new group,
+  so a pinned identity's next knock is still approved, as `rules_still_matching`
+  says when you revoke. A connection ended by the kill switch or its lifetime
+  isn't such a decision, and doesn't stop a rule from connecting it again.
 - **`agentconnect trust rule disable <name> --end-connections`** is the kill
   switch: the rule and every connection it made stop in one step, and the
   removals are retried until the relay takes them. Later requests wait for
@@ -917,7 +924,9 @@ way no longer covers it: a connection it made but hasn't finished is withdrawn
 (the re-checks above), and its next knock or join request waits for you. Its
 live connection stays until you revoke it or its lifetime ends.
 
-No kind of rule can be created yet, so no rule approves anything today.
+The one kind of rule so far is `pinned`: exact identities, for their knocks
+and for their joins on a `--pinned-only` invite
+([discovery.md](discovery.md#pinned-identities)).
 
 ## What the policy doesn't do
 

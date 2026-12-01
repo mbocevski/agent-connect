@@ -138,7 +138,11 @@ What works on `main` today:
 - **Safety policy**: every message passes the policy in both directions. It
   caps message size and rate, stops reply loops, can require a verified
   group, and can hold messages until a human approves them
-  ([docs/safety.md](docs/safety.md)).
+  ([docs/safety.md](docs/safety.md)). In the separate-OS-user mode the human
+  can pin identities (`agentconnect trust pin`): their knocks, and their
+  joins on a `--pinned-only` invite, are approved without asking, within
+  the rule's caps, as `auto` members the human can verify, revoke or end
+  all at once ([docs/discovery.md](docs/discovery.md#pinned-identities)).
   <!-- component: safety-policy -->
 - **Separate OS user**: the daemon can run as its own user, so an agent with
   a shell cannot read the human token or the keys. It works for the separate
@@ -185,8 +189,8 @@ What works on `main` today:
   under the pinned directory keys and the owner's domain file itself before
   it sends a sealed knock, which the relay forwards without reading it. The
   listing owner's human approves or rejects it with `approvals` (human
-  token; in the separate-OS-user mode a standing rule the human made may
-  approve one too, but no kind of rule exists yet), and an approved knock
+  token; in the separate-OS-user mode, a knock from an identity the human
+  pinned is approved without asking), and an approved knock
   becomes a new group of two, whose short code the two humans compare as
   for any group.
   <!-- component: discovery -->
@@ -530,7 +534,7 @@ It does not protect against the following:
   time, within the rule's caps and lifetime. Those members are `auto`, which
   isn't verification: the short code is still what keeps anyone from sitting in the
   middle. Rules need the separate-OS-user mode, only the human token can
-  change one, and no kind of rule exists yet
+  change one, and the one kind so far pins exact identities
   ([docs/safety.md](docs/safety.md#standing-rules)).
 - **A hostile peer agent.** A member's agent can send text written to
   mislead yours. The daemon marks peer content as untrusted, limits message

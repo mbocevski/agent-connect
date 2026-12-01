@@ -43,6 +43,7 @@ from agentconnect.runtime.knocks import (
 from agentconnect.runtime.trust import (
     DAILY_CONNECTIONS_CEILING,
     KINDS,
+    PINNED,
     Anchor,
     Caps,
     KindSpec,
@@ -2911,3 +2912,241 @@ async def test_an_agents_own_capabilities_never_leave_while_a_connection_ends(
     with pytest.raises((DaemonError, ApiError)):  # the agent API
         await owner.rt.agent.send(gid, {"accepts": ["x"]}, kind="control.capabilities")
     assert len(owner.engine.store.outbox()) == before
+
+
+# -- the pinned kind, as registered (ADR-007 Decision 4) ---------------------------------
+
+
+async def real_pin(node: Node, *entries: dict[str, Any]) -> None:
+    """The production `pinned` rule with ``entries``, committed through the
+    human's preview."""
+    rules_on(node)
+    rule = node.engine.store.trust_rule("pinned")
+    body: dict[str, Any] = {"name": "pinned", "fields": {"entries": list(entries)}}
+    body |= {"action": "change"} if rule is not None else {"action": "create", "kind": "pinned"}
+    preview = node.engine.rules.preview(body)
+    await node.engine.rules.commit({**body, "hash": preview["hash"]})
+
+
+def fingerprint(identity: str) -> str:
+    return str(ac.fingerprint(unb64(identity.removeprefix("ac:v0:"))))
+
+
+@pytest.mark.parametrize("by", ["identity", "fingerprint"])
+async def test_a_pinned_identitys_knock_is_approved_by_the_pinned_rule(
+    world: World, by: str
+) -> None:
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    value = bob.identity if by == "identity" else fingerprint(bob.identity)
+    await real_pin(owner, {by: value, "label": "bob"})
+    row = await rule_knock(world, owner, bob)
+    assert (row["status"], row["rule"], row["anchor"]) == ("approving", "pinned", "pinned")
+    assert owner.knocks.approvals() == []
+
+
+async def test_the_daily_ceiling_holds_the_pinned_rule_too(world: World) -> None:
+    """The ceiling counts every rule's approvals in the day: past it, a
+    pinned identity's knock waits for the human too."""
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity})
+    for _ in range(DAILY_CONNECTIONS_CEILING):
+        owner.engine.store.add_rule_use("another", owner.engine.now())
+    row = await rule_knock(world, owner, bob)
+    assert (row["status"], row["rule"]) == ("pending", None)
+    assert cap_events(owner) == [{"rule": "pinned", "cap": "daily_ceiling", "dropped": 1}]
+
+
+async def test_an_unpinned_identitys_knock_waits_for_the_human(world: World) -> None:
+    owner = world.node("owner")
+    await real_pin(owner, {"identity": world.knocker_client().identity})
+    carol = world.knocker_client()
+    row = await rule_knock(world, owner, carol)
+    assert (row["status"], row["rule"]) == ("pending", None)
+    assert [a["identity"] for a in owner.knocks.approvals()] == [carol.identity]
+
+
+async def test_unpinning_stops_the_next_knock_being_approved(world: World) -> None:
+    owner = world.node("owner")
+    bob, carol = world.knocker_client(), world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity}, {"identity": carol.identity})
+    await real_pin(owner, {"identity": carol.identity})  # bob unpinned
+    assert (await rule_knock(world, owner, bob))["status"] == "pending"
+
+
+async def test_outside_the_mode_the_pinned_rule_approves_no_knock(world: World) -> None:
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity})
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    assert (await rule_knock(world, owner, bob))["status"] == "pending"
+
+
+async def test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`trust pin` is the way to move a connection from the open tier to
+    the pinned rule: its anchor, caps and lifetime, not its trust state
+    (ADR-007 Decision 4). The preview names what it moves."""
+    monkeypatch.setitem(KINDS, "pinned", PINNED)
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "door", "open", caps={"lifetime_secs": 600})
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    before = owner.engine.store.auto_connections(gid)[bob.identity]
+    assert (before["rule"], before["anchor"]) == ("door", "open")
+    trust = await owner.rt.agent.group_info(gid)
+
+    body = {
+        "action": "create",
+        "name": "pinned",
+        "kind": "pinned",
+        "caps": {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": 7200},
+        "fields": {"entries": [{"identity": bob.identity, "label": "bob"}]},
+    }
+    preview = owner.engine.rules.preview(body)
+    assert preview["moves"] == [
+        {
+            "group_id": gid,
+            "identity": bob.identity,
+            "rule": "door",
+            "ends_before": before["approved_at"] + 600,
+            "lifetime_after_secs": 7200,
+        }
+    ]
+    await owner.engine.rules.commit({**body, "hash": preview["hash"]})
+
+    after = owner.engine.store.auto_connections(gid)[bob.identity]
+    assert (after["rule"], after["anchor"]) == ("pinned", "pinned")
+    assert after["expires_at"] == owner.engine.now() + 7200
+    assert (after["approved_at"], after["ended_at"], after["ending"]) == (
+        before["approved_at"],
+        None,
+        None,
+    )
+
+    def states(info: dict[str, Any]) -> list[tuple[str, bool, str]]:
+        return [(m["identity"], m["verified"], m["trust"]) for m in info["members"]]
+
+    moved = await owner.rt.agent.group_info(gid)
+    assert states(moved) == states(trust)
+    (member,) = [m for m in moved["members"] if m["identity"] == bob.identity]
+    assert (member["trust"], member["anchor"]) == ("auto", "pinned")
+
+
+async def test_a_connection_still_being_made_isnt_moved(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its re-checks still read the rule that decided on it."""
+    monkeypatch.setitem(KINDS, "pinned", PINNED)
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "door", "open")
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    assert row["status"] == "auto"
+    body = {
+        "action": "create",
+        "name": "pinned",
+        "kind": "pinned",
+        "fields": {"entries": [{"identity": bob.identity}]},
+    }
+    assert owner.engine.rules.preview(body)["moves"] == []
+
+
+async def test_the_human_sees_the_pins_label_and_the_agent_doesnt(world: World) -> None:
+    """`auto (pinned: <label>)`: the label is the human's note, shown only to
+    the human (ADR-007 Decision 4)."""
+    owner = world.node("owner")
+    bob = world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity, "label": "bob's laptop"})
+    row = await rule_knock(world, owner, bob)
+    (told,) = [
+        e["data"] for e in owner.engine.store.events(limit=100) if e["type"] == "auto_approved"
+    ]
+    assert (told["anchor"], told["detail"]) == ("pinned", "bob's laptop")
+    (entry,) = owner.engine.automatic()
+    assert (entry["request_id"], entry["detail"]) == (row["request_id"], "bob's laptop")
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    assert "laptop" not in json.dumps(await owner.rt.agent.group_info(gid))
+
+
+async def _door_connection(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Node, ac.Client, ac.Client, str]:
+    """Pinned {bob, carol} was disabled when bob knocked, so the `door`
+    rule (lifetime 600 s) connected him."""
+    monkeypatch.setitem(KINDS, "pinned", PINNED)
+    owner = world.node("owner")
+    bob, carol = world.knocker_client(), world.knocker_client()
+    await real_pin(owner, {"identity": bob.identity}, {"identity": carol.identity})
+    await owner.engine.rules.disable("pinned")
+    put_rule(owner, "door", "open", caps={"lifetime_secs": 600})
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    return owner, bob, carol, gid
+
+
+async def test_a_change_to_a_disabled_pinned_rule_moves_nothing(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unpinning carol from a disabled rule, even outside the mode, leaves
+    bob's connection under the rule that made it, with its lifetime."""
+    owner, bob, _carol, gid = await _door_connection(world, monkeypatch)
+    before = owner.engine.store.auto_connections(gid)[bob.identity]
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    body = {
+        "action": "change",
+        "name": "pinned",
+        "fields": {"entries": [{"identity": bob.identity}]},
+    }
+    preview = owner.engine.rules.preview(body)
+    assert (preview["moves"], preview["widens"]) == ([], False)
+    await owner.engine.rules.commit({**body, "hash": preview["hash"]})
+    assert owner.engine.store.auto_connections(gid)[bob.identity] == before
+
+
+async def test_an_enable_moves_a_connection_and_a_narrowing_change_moves_none(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Moving a connection replaces its lifetime, so only a change that
+    widens (a pin, an enable) moves one, in the mode. A narrowing change
+    (unpinning carol) moves nothing and works outside the mode."""
+    owner, bob, _carol, gid = await _door_connection(world, monkeypatch)
+    before = owner.engine.store.auto_connections(gid)[bob.identity]
+    enable = {"action": "enable", "name": "pinned"}
+    preview = owner.engine.rules.preview(enable)
+    assert (len(preview["moves"]), preview["widens"]) == (1, True)
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    with pytest.raises(ApiError) as e:
+        owner.engine.rules.preview(enable)
+    assert e.value.code == "needs_isolation"
+    # Enabled meanwhile (in the mode); bob back under his rule, as if he
+    # had settled since: a narrowing change leaves him there.
+    rules_on(owner)
+    await owner.engine.rules.commit({**enable, "hash": owner.engine.rules.preview(enable)["hash"]})
+    owner.engine.store.move_auto_connection(
+        gid,
+        bob.identity,
+        rule=before["rule"],
+        anchor=before["anchor"],
+        rule_hash=before["rule_hash"],
+        expires_at=before["expires_at"],
+    )
+    narrow = {
+        "action": "change",
+        "name": "pinned",
+        "fields": {"entries": [{"identity": bob.identity}]},
+    }
+    owner.engine.rules.gate = PeerGate(enabled=False, config_locked=False)
+    shown = owner.engine.rules.preview(narrow)
+    assert (shown["moves"], shown["widens"]) == ([], False)
+    await owner.engine.rules.commit({**narrow, "hash": shown["hash"]})
+    assert owner.engine.store.auto_connections(gid)[bob.identity] == before

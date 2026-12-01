@@ -70,6 +70,7 @@ from agentconnect.cli_support import (
 from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import KeystoreError
+from agentconnect.relay import unb64
 
 # Pretty tracebacks with locals would print envelopes, plaintext and secrets.
 app = typer.Typer(
@@ -750,6 +751,25 @@ def invite_create(  # noqa: PLR0913, PLR0917
             "group's invite policy says. Needs --group. HUMAN ONLY: uses the human token.",
         ),
     ] = False,
+    pinned_only: Annotated[
+        bool,
+        typer.Option(
+            "--pinned-only",
+            help="Joins from identities you pinned (`trust pin`, with a valid signature) are "
+            "approved without asking you; anyone else waits for you, and policy.auto_approve "
+            "doesn't apply. Needs the separate-OS-user mode and an identity that may remove "
+            "members. HUMAN ONLY: uses the human token.",
+        ),
+    ] = False,
+    no_fallback: Annotated[
+        bool,
+        typer.Option(
+            "--no-fallback",
+            help="With --pinned-only: drop every other request instead of asking you, and a "
+            "pinned one that arrives while the pinned rule is at a cap too (you hear "
+            "rule_cap_reached). HUMAN ONLY: uses the human token.",
+        ),
+    ] = False,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
@@ -767,7 +787,9 @@ def invite_create(  # noqa: PLR0913, PLR0917
             raise CliError(
                 "bad_args", "--instance pins a replica invite: add --replica", EXIT_USAGE
             )
-        api = connect(config, human=replica)
+        if no_fallback and not pinned_only:
+            raise CliError("bad_args", "--no-fallback goes with --pinned-only", EXIT_USAGE)
+        api = connect(config, human=replica or pinned_only)
         gid = (
             resolve_group(api, group) if group is not None else _new_group(api, purpose or "", None)
         )
@@ -778,6 +800,10 @@ def invite_create(  # noqa: PLR0913, PLR0917
             body["replica"] = True
         if instance is not None:
             body["instance"] = instance
+        if pinned_only:
+            body["pinned_only"] = True
+        if no_fallback:
+            body["no_fallback"] = True
         made = api.request("POST", f"/v0/groups/{gid}/invites", body)
         reminder = REPLICA_REMINDER if replica else SHARE_REMINDER
         if as_json:
@@ -791,12 +817,14 @@ def invite_create(  # noqa: PLR0913, PLR0917
                     "require_verified": require_verified,
                     "replica": replica,
                     "instance": instance,
+                    "pinned_only": pinned_only,
+                    "no_fallback": no_fallback,
                     "reminder": reminder,
                 }
             )
             return
         uses = f"{max_uses} use" + ("" if max_uses == 1 else "s")
-        kind = "Replica invite" if replica else "Invite"
+        kind = "Replica invite" if replica else "Pinned-only invite" if pinned_only else "Invite"
         if instance is not None:
             kind += f" for instance {instance}"
         typer.echo(f"{kind} for group {gid}, {uses}, expires {_when(made['expires_at'])}:")
@@ -2191,6 +2219,14 @@ def _commit_rule(
     config: Path | None, body: dict[str, Any], *, yes: bool, as_json: bool
 ) -> dict[str, Any]:
     """Preview, confirm, then commit what the preview showed."""
+    return _commit_rule_moves(config, body, yes=yes, as_json=as_json)[0]
+
+
+def _commit_rule_moves(
+    config: Path | None, body: dict[str, Any], *, yes: bool, as_json: bool
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """:func:`_commit_rule`, and the connections the change moves to the
+    pinned rule, which the preview names (ADR-007 Decision 4)."""
     _require_yes(as_json, yes, f"{body['action']} a rule")
     api = connect(config, human=True)
     preview = api.request("POST", "/v0/trust/rules/preview", body)
@@ -2211,9 +2247,21 @@ def _commit_rule(
         )
     if preview["widens"]:
         _say("This lets in more than the rule does now.", as_json=as_json)
+    moves = list(preview.get("moves", []))
+    for m in moves:
+        before = "no lifetime" if m["ends_before"] is None else f"ends {_when(m['ends_before'])}"
+        life = m["lifetime_after_secs"]
+        after = "no lifetime" if life is None else f"a lifetime of {life} s from now"
+        _say(
+            f"  moves the connection with {m['identity']} in group {m['group_id']} from "
+            f"{clean(m['rule'])} to the pinned rule (its trust state stays): "
+            f"{before} -> {after}",
+            as_json=as_json,
+        )
     if not _confirm(f"{body['action'].capitalize()} {body['name']}?", yes=yes, as_json=as_json):
         raise CliError("declined", "nothing changed", EXIT_REFUSED)
-    return api.request("POST", "/v0/trust/rules", {**body, "hash": preview["hash"]})
+    rule = api.request("POST", "/v0/trust/rules", {**body, "hash": preview["hash"]})
+    return rule, moves
 
 
 def _lifetime(raw: str | None) -> int | Literal["keep"] | None:
@@ -2366,6 +2414,135 @@ def trust_connections(config: ConfigOpt = None, as_json: JsonOpt = False) -> Non
                 f"rule {clean(c['rule'])} ({c['anchor']})  since {_when(c['approved_at'])}, {ends}"
             )
             typer.echo(f"  group {c['group_id']}")
+
+
+PINNED_RULE = "pinned"
+
+
+def _pin_entry(value: str) -> dict[str, str]:
+    """An identity (`ac:v0:...`) or a fingerprint, as `agentconnect status` prints them."""
+    value = value.strip()
+    return {"identity": value} if value.startswith("ac:v0:") else {"fingerprint": value}
+
+
+def _pin_keys(pin: dict[str, Any]) -> set[str]:
+    """What a pin, or an identity or fingerprint named on the command line,
+    covers: a fingerprint, and an identity with its own fingerprint."""
+    if "fingerprint" in pin:
+        return {"fp:" + str(pin["fingerprint"]).replace(" ", "").lower()}
+    identity = str(pin["identity"])
+    keys = {"id:" + identity}
+    try:
+        fingerprint = agentconnect_core.fingerprint(unb64(identity.removeprefix("ac:v0:")))
+    except (ValueError, agentconnect_core.AgentConnectError):
+        return keys
+    return keys | {"fp:" + str(fingerprint).replace(" ", "")}
+
+
+def _same_pin(entry: dict[str, Any], key: dict[str, str]) -> bool:
+    """Whether ``entry`` pins what ``key`` names, as the rule matches it:
+    an identity is pinned by itself or by its fingerprint."""
+    return bool(_pin_keys(entry) & _pin_keys(key))
+
+
+def _pinned_rule(api: ApiClient) -> dict[str, Any] | None:
+    try:
+        return api.request("GET", f"/v0/trust/rules/{PINNED_RULE}")
+    except ApiClientError as e:
+        if e.code == "not_found":
+            return None
+        raise
+
+
+@trust_app.command(
+    "pin",
+    help="Pin an identity, or its fingerprint, from the `identity` or `fingerprint` line of "
+    "`agentconnect status` on the other machine: its knocks, and its joins on a "
+    "--pinned-only invite, are approved without asking you, within the pinned rule's caps "
+    "(ADR-007). Shows a preview first, with any connection another rule made that this "
+    "moves to the pinned rule. Needs the separate-OS-user mode. "
+    f"{HUMAN_ONLY_HELP}",
+)
+def trust_pin(
+    value: Annotated[str, typer.Argument(help="An identity (ac:v0:...) or a fingerprint.")],
+    label: Annotated[
+        str | None, typer.Option("--label", help="One line, shown only to you.")
+    ] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        key = _pin_entry(value)
+        rule = _pinned_rule(connect(config, human=True))
+        entries = [] if rule is None else list(rule["fields"]["entries"])
+        entries = [e for e in entries if not _same_pin(e, key)]
+        entries.append({**key, "label": label})
+        body: dict[str, Any] = {"name": PINNED_RULE, "fields": {"entries": entries}}
+        body |= {"action": "create", "kind": "pinned"} if rule is None else {"action": "change"}
+        out, moved = _commit_rule_moves(config, body, yes=yes, as_json=as_json)
+        if as_json:
+            emit_json({"rule": out, "moved": moved})
+            return
+        typer.echo(f"Pinned {clean(value)}.")
+
+
+@trust_app.command(
+    "unpin",
+    help="Unpin an identity or fingerprint: no new connection is approved for it, from now "
+    "on. Connections already made stay until you revoke them (`trust revoke`). Works in "
+    f"any mode. {HUMAN_ONLY_HELP}",
+)
+def trust_unpin(
+    value: Annotated[str, typer.Argument(help="The identity or fingerprint you pinned.")],
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        key = _pin_entry(value)
+        api = connect(config, human=True)
+        rule = _pinned_rule(api)
+        entries = [] if rule is None else list(rule["fields"]["entries"])
+        left = [e for e in entries if not _same_pin(e, key)]
+        if len(left) == len(entries):
+            raise CliError("not_found", "that identity isn't pinned", EXIT_FAILED)
+        if left:
+            body = {"action": "change", "name": PINNED_RULE, "fields": {"entries": left}}
+            out: dict[str, Any] | None = _commit_rule(config, body, yes=yes, as_json=as_json)
+        else:
+            # The last pin: the rule goes (a rule lists at least one pin).
+            _require_yes(as_json, yes, "unpin the last identity")
+            if not _confirm(
+                "Unpin the last identity, and remove the pinned rule?", yes=yes, as_json=as_json
+            ):
+                raise CliError("declined", "nothing changed", EXIT_REFUSED)
+            api.request("DELETE", f"/v0/trust/rules/{PINNED_RULE}")
+            out = None
+        if as_json:
+            emit_json({"rule": out})
+            return
+        typer.echo(f"Unpinned {clean(value)}.")
+
+
+@trust_app.command(
+    "list", help=f"List the pinned identities and fingerprints, with your labels. {HUMAN_ONLY_HELP}"
+)
+def trust_list(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+    with guard(as_json):
+        rule = _pinned_rule(connect(config, human=True))
+        pins = [] if rule is None else list(rule["fields"]["entries"])
+        if as_json:
+            emit_json({"pins": pins})
+            return
+        if not pins:
+            typer.echo("Nothing is pinned.")
+        for pin in pins:
+            who = pin.get("identity") or pin.get("fingerprint")
+            label = f"  {clean(pin['label'])}" if pin.get("label") else ""
+            typer.echo(f"{who}{label}")
+        if rule is not None and not rule["enabled"]:
+            typer.echo("The pinned rule is disabled: these approve nothing until it is enabled.")
 
 
 @trust_rule_app.command("enable", help=f"Enable a rule again. {HUMAN_ONLY_HELP}")

@@ -209,7 +209,9 @@ CREATE TABLE IF NOT EXISTS invites (
     created_at INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'open',
     replica INTEGER NOT NULL DEFAULT 0,
-    instance TEXT
+    instance TEXT,
+    pinned_only INTEGER NOT NULL DEFAULT 0,
+    no_fallback INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS approvals (
     request_id TEXT PRIMARY KEY,
@@ -904,10 +906,14 @@ class Store:
             )
         self._migrate_knock_requests()
         invite_columns = {r[0] for r in self._all("SELECT name FROM pragma_table_info('invites')")}
-        if "replica" not in invite_columns:
-            self._db.execute("ALTER TABLE invites ADD COLUMN replica INTEGER NOT NULL DEFAULT 0")
-        if "instance" not in invite_columns:
-            self._db.execute("ALTER TABLE invites ADD COLUMN instance TEXT")
+        for column, decl in (
+            ("replica", "INTEGER NOT NULL DEFAULT 0"),
+            ("instance", "TEXT"),
+            ("pinned_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("no_fallback", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if column not in invite_columns:
+                self._db.execute(f"ALTER TABLE invites ADD COLUMN {column} {decl}")
         approval_columns = {
             r[0] for r in self._all("SELECT name FROM pragma_table_info('approvals')")
         }
@@ -2280,11 +2286,27 @@ class Store:
         status: str = "open",
         replica: bool = False,
         instance: str | None = None,
+        pinned_only: bool = False,
+        no_fallback: bool = False,
     ) -> None:
+        """``pinned_only``: only the `pinned` rule approves a join on it, and
+        ``no_fallback`` drops a request it doesn't approve (ADR-007
+        Decision 4). Only here: the link and the relay don't know."""
         self._db.execute(
             "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status, "
-            "replica, instance) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (invite_id, group_id, expires_at, max_uses, now, status, int(replica), instance),
+            "replica, instance, pinned_only, no_fallback) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                invite_id,
+                group_id,
+                expires_at,
+                max_uses,
+                now,
+                status,
+                int(replica),
+                instance,
+                int(pinned_only),
+                int(no_fallback),
+            ),
         )
 
     def delete_invite(self, invite_id: str) -> None:
@@ -2292,7 +2314,8 @@ class Store:
 
     def invite(self, invite_id: str) -> dict[str, Any] | None:
         row = self._one(
-            "SELECT invite_id, group_id, expires_at, max_uses, status, replica, instance "
+            "SELECT invite_id, group_id, expires_at, max_uses, status, replica, instance, "
+            "pinned_only, no_fallback "
             "FROM invites WHERE invite_id = ?",
             invite_id,
         )
@@ -2300,7 +2323,8 @@ class Store:
 
     def invites(self, status: str) -> list[dict[str, Any]]:
         rows = self._all(
-            "SELECT invite_id, group_id, expires_at, max_uses, status, replica, instance "
+            "SELECT invite_id, group_id, expires_at, max_uses, status, replica, instance, "
+            "pinned_only, no_fallback "
             "FROM invites WHERE status = ? ORDER BY created_at",
             status,
         )
@@ -2312,6 +2336,8 @@ class Store:
         out = dict(zip(keys, row[:5], strict=True))
         out["replica"] = bool(row[5])
         out["instance"] = row[6]
+        out["pinned_only"] = bool(row[7])
+        out["no_fallback"] = bool(row[8])
         return out
 
     def set_invite_status(self, invite_id: str, status: str) -> None:
@@ -2435,6 +2461,24 @@ class Store:
         )
         return [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
 
+    def move_auto_connection(  # noqa: PLR0913
+        self,
+        group_id: str,
+        identity: str,
+        *,
+        rule: str,
+        anchor: str,
+        rule_hash: str,
+        expires_at: int | None,
+    ) -> None:
+        """Put a live connection under another rule (`trust pin`, ADR-007
+        Decision 4): its anchor, rule hash and lifetime change, nothing else."""
+        self._db.execute(
+            "UPDATE auto_connections SET rule = ?, anchor = ?, rule_hash = ?, expires_at = ? "
+            "WHERE group_id = ? AND identity = ? AND ended_at IS NULL",
+            (rule, anchor, rule_hash, expires_at, group_id, identity),
+        )
+
     def end_auto_connection(self, group_id: str, identity: str, at: int) -> bool:
         """End a live connection; False if it had ended (or there is none)."""
         cur = self._db.execute(
@@ -2509,10 +2553,22 @@ class Store:
         return [dict(zip(self._AUTO_COLUMNS, r, strict=True)) for r in rows]
 
     def purge_auto_connections(self, ended_before: int) -> None:
-        """Forget connections that ended before ``ended_before``."""
+        """Forget connections that ended before ``ended_before``, except one
+        the human revoked while its group is known: that is the human's
+        decision about the identity in that group, and keeps rules from
+        admitting it there again (one row per identity and group)."""
         self._db.execute(
-            "DELETE FROM auto_connections WHERE ended_at IS NOT NULL AND ended_at < ?",
+            "DELETE FROM auto_connections WHERE ended_at IS NOT NULL AND ended_at < ? "
+            "AND NOT (ending IS 'revoked' AND group_id IN (SELECT group_id FROM groups))",
             (ended_before,),
+        )
+
+    def forget_revoked(self, group_id: str, identity: str) -> None:
+        """The human let an identity they revoked from a group back in."""
+        self._db.execute(
+            "DELETE FROM auto_connections WHERE group_id = ? AND identity = ? "
+            "AND ended_at IS NOT NULL AND ending IS 'revoked'",
+            (group_id, identity),
         )
 
     def add_rule_use(self, rule: str, at: int) -> None:

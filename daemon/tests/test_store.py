@@ -127,6 +127,8 @@ def test_invites_approvals_joins_events_kv(tmp_path: Path, opened: Opener) -> No
         "status": "open",
         "replica": False,
         "instance": None,
+        "pinned_only": False,
+        "no_fallback": False,
     }
     s.add_invite("i2", "g1", 100, 1, 2, replica=True)
     assert [(i["invite_id"], i["replica"]) for i in s.invites("open")] == [
@@ -541,6 +543,32 @@ def test_a_wake_costs_the_same_however_much_is_pending(tmp_path: Path, opened: O
         cost[n] = best
     assert s.pending_load("g1")[0] > 0
     assert cost[16000] < 0.005, cost
+
+
+def test_the_purge_keeps_a_human_revoke_while_its_group_is_known(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """A revoke is the human's decision about an identity in a group: its
+    row outlives the audit retention, while the group is known, until the
+    human lets the identity back. Other ended connections go as before."""
+    store = opened(tmp_path / "d.sqlite3")
+    store.add_group(group("g"))
+    base = {"rule": "partners", "anchor": "pinned", "via": "join", "rule_hash": "h"}
+    for gid, who, ending in (
+        ("g", "ac:v0:bob", "revoked"),
+        ("g", "ac:v0:carol", "lifetime"),
+        ("gone", "ac:v0:bob", "revoked"),
+    ):
+        store.add_auto_connection(
+            {**base, "group_id": gid, "identity": who, "request_id": gid + who, "approved_at": 1}
+        )
+        store.set_auto_ending(gid, who, ending)
+        assert store.end_auto_connection(gid, who, 2)
+    store.purge_auto_connections(3)
+    assert list(store.auto_connections("g")) == ["ac:v0:bob"]
+    assert store.auto_connections("gone") == {}
+    store.forget_revoked("g", "ac:v0:bob")
+    assert store.auto_connections("g") == {}
 
 
 def test_a_rules_connection_never_replaces_one_that_hasnt_ended(

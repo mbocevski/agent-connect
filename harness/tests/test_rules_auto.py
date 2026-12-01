@@ -13,9 +13,11 @@ from typing import Any
 import httpx
 import pytest
 
+import agentconnect_core as ac
 from agentconnect.callback import CallbackAdapter
 from agentconnect.deliveries import LEASE_SECS, DeliveryQueue
 from agentconnect.isolation import PeerGate
+from agentconnect.relay import unb64
 from agentconnect.runtime.engine import DaemonError, TransientError
 from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
 from agentconnect.sockets import bind_path
@@ -1112,3 +1114,90 @@ async def test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_t
     assert "deliver:application" in kinds
     # The owner's agent channel: it is told, and its replies can show it.
     assert (rule_told, human_told) == (("auto", "pinned", 1), ("unverified", None, 0))
+
+
+# -- the pinned kind as registered, end to end (ADR-007 Decision 4) ----------------------
+
+
+async def _real_pin(node: Node, *entries: dict[str, Any]) -> None:
+    """The production `pinned` rule, committed through the human's preview."""
+    rules = node.daemon.rules
+    body: dict[str, Any] = {"name": "pinned", "fields": {"entries": list(entries)}}
+    exists = node.daemon.store.trust_rule("pinned") is not None
+    body |= {"action": "change"} if exists else {"action": "create", "kind": "pinned"}
+    preview = rules.preview(body)
+    await rules.commit({**body, "hash": preview["hash"]})
+
+
+def _fingerprint(identity: str) -> str:
+    return str(ac.fingerprint(unb64(identity.removeprefix("ac:v0:"))))
+
+
+async def _pinned_alice(cluster: Cluster) -> tuple[Node, Node, str]:
+    """Alice runs in the separate-OS-user mode; bob will join her group."""
+    a = await cluster.node("alice", auto_approve=False)
+    a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("Pinned", "Bob's machines")
+    await a.idle()
+    return a, b, gid
+
+
+async def _join(cluster: Cluster, b: Node, gid: str, url: str, epoch: int) -> None:
+    await b.daemon.accept_invite(url)
+    await b.wait(lambda: b.daemon.store.group(gid) is not None)
+    await cluster.settle(gid, epoch)
+
+
+@pytest.mark.parametrize("by", ["identity", "fingerprint"])
+async def test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human(
+    cluster: Cluster, by: str
+) -> None:
+    a, b, gid = await _pinned_alice(cluster)
+    value = b.me if by == "identity" else _fingerprint(b.me)
+    await _real_pin(a, {by: value, "label": "bob's laptop"})
+    url = (await a.daemon.create_invite(gid, pinned_only=True))["url"]
+    await _join(cluster, b, gid, url, 1)
+    assert a.daemon.join_approvals() == []
+    m = member(a, gid, b.me)
+    assert (m["verified"], m["trust"], m["anchor"]) == (False, "auto", "pinned")
+    (c,) = a.daemon.automatic()
+    assert (c["rule"], c["detail"], c["state"]) == ("pinned", "bob's laptop", "auto")
+
+
+async def test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human(
+    cluster: Cluster,
+) -> None:
+    a, b, gid = await _pinned_alice(cluster)
+    await _real_pin(a, {"identity": b.me})
+    url = (await a.daemon.create_invite(gid))["url"]
+    accepting = asyncio.ensure_future(b.daemon.accept_invite(url))
+    await a.wait(lambda: len(a.daemon.join_approvals()) == 1)
+    assert a.daemon.store.auto_connections(gid) == {}
+    accepting.cancel()
+
+
+async def _pinned_member(cluster: Cluster) -> tuple[Node, Node, str]:
+    a, b, gid = await _pinned_alice(cluster)
+    await _real_pin(a, {"identity": b.me})
+    url = (await a.daemon.create_invite(gid, pinned_only=True))["url"]
+    await _join(cluster, b, gid, url, 1)
+    return a, b, gid
+
+
+async def test_a_pinned_connection_is_revoked_like_any_other(cluster: Cluster) -> None:
+    a, b, gid = await _pinned_member(cluster)
+    out = await a.daemon.rules.revoke(gid)
+    assert (out["identity"], out["rules_still_matching"]) == (b.me, ["pinned"])
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    assert ended(a) == [{"rule": "pinned", "group_id": gid, "identity": b.me, "reason": "revoked"}]
+
+
+async def test_the_kill_switch_ends_the_pinned_rules_connections(cluster: Cluster) -> None:
+    a, b, gid = await _pinned_member(cluster)
+    rule = await a.daemon.rules.disable("pinned", end_connections=True)
+    assert rule["enabled"] is False
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    assert ended(a) == [
+        {"rule": "pinned", "group_id": gid, "identity": b.me, "reason": "rule_disabled"}
+    ]

@@ -709,17 +709,17 @@ there is a negative test (the attack fails).
 | | Owner caps, 1 h lapse, local drops | `policy.py` (`SafetyPolicy.knock`), `knocks.py` | `daemon/tests/test_knocks.py::test_one_pending_knock_per_identity_and_a_full_door`, `::test_an_approval_lapses_at_ts_plus_an_hour` | Covered |
 | Prompt injection through card text | Card text shown as data, never linked | `directory/src/mcp.rs`, `render.rs`, `knocks.py` (`_view`) | `directory/tests/render_props.rs::fenced_text_cannot_close_its_block`; `directory/tests/pages.rs::card_text_is_escaped_never_linked_and_fenced_in_markdown`; `directory/tests/mcp.rs::search_agents_returns_untrusted_results` | Covered (test gap 8); SR-20 fixed in #158 |
 | | One-line fields with caps | `core/src/listing/mod.rs` (`is_one_line_text`) | `core/src/listing/card.rs::line_breaking_and_disguising_characters_are_rejected` | Covered |
-| | Knock approval is human, or a standing rule the human made (SPEC §6.6.4) | `runtime/api.py`, `runtime/evaluation.py` (`decide`) | `daemon/tests/test_no_auto_approve.py::test_no_config_table_approves_knocks`, `::test_the_agent_token_cant_list_read_or_decide_knocks`; `daemon/tests/test_trust_rules.py::test_the_agent_token_cant_read_or_change_a_rule` | Covered; no kind of rule exists yet, see [Autonomous connections](#autonomous-connections) |
+| | Knock approval is human, or a standing rule the human made (SPEC §6.6.4) | `runtime/api.py`, `runtime/evaluation.py` (`decide`) | `daemon/tests/test_no_auto_approve.py::test_no_config_table_approves_knocks`, `::test_the_agent_token_cant_list_read_or_decide_knocks`; `daemon/tests/test_trust_rules.py::test_the_agent_token_cant_read_or_change_a_rule` | Covered; the one kind is `pinned`, see [Autonomous connections](#autonomous-connections) |
 | At-rest storage | SQLCipher MLS store and records database | `core/src/provider.rs` (`apply_key`), `core/src/db.rs` | `core/src/provider.rs::a_wrong_key_fails_cleanly`, `::an_unencrypted_file_is_refused`, `::the_database_file_holds_no_plaintext`; `harness/tests/test_storage_at_rest.py::test_the_data_directory_holds_no_plaintext` | Covered; SR-27 |
 | | Key in the keyring or a 0600 file | `daemon/.../identity.py`, `keystore.py` | `daemon/tests/test_keystore.py::test_file_keystore_is_private_and_round_trips`; `harness/tests/test_storage_at_rest.py::test_a_wrong_or_missing_key_fails_cleanly` | Covered |
 | | Plaintext dropped once delivered | `store.py` (`update_outbox`, `set_inbox_state`) | `daemon/tests/test_store.py::test_inbox_deduplicates_and_forgets_delivered_plaintext` | Outbox covered; inbox positive only (test gap 9) |
 | Queue overflow | Marker means "possibly out of sync", never proof | `engine.py` | `harness/tests/test_scenarios.py::test_queue_overflow_marks_out_of_sync`; `relay/tests/delivery.rs::overflow_marker_is_sent_once_per_episode_and_delivery_resumes_after_drain` | Covered |
 | Rule widening (ADR-007 Decision 9) | Human token only, reading included; no config table; preview and hash; ceilings; every change an event and an audit row | `runtime/trust.py` (`RuleService`), `runtime/api.py` (`ROUTE_SPECS`) | `daemon/tests/test_trust_rules.py::test_every_trust_route_needs_the_human_token`, `::test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule`, `::test_the_config_has_no_table_for_rules`, `::test_a_change_commits_only_what_the_preview_showed`, `::test_no_setting_goes_past_a_ceiling` | Covered; an agent run as the daemon's own user is the accepted residual |
 | A standing rule from one injection on a same-user install | Refused outside the separate-OS-user mode with a config file root owns; rules there are inert | `runtime/trust.py` (`RuleService.active`, `require_active`), `isolation.py` (`PeerGate`), `runtime/evaluation.py` (`decide`) | `daemon/tests/test_trust_rules.py::test_outside_the_mode_nothing_creates_or_widens`, `::test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on`; `daemon/tests/test_knocks.py::test_outside_the_mode_a_rule_approves_nothing` | Covered |
-| Verification used to widen access | SAS changes the trust state only; the connection stays under its rule | `runtime/trust.py`, `store.py` (`auto_connections`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows`; `daemon/tests/test_knocks.py::test_an_auto_member_verified_by_its_human_stays_under_its_rule` | Covered; `trust pin` not implemented |
+| Verification used to widen access | SAS changes the trust state only; the connection stays under its rule | `runtime/trust.py`, `store.py` (`auto_connections`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows`; `daemon/tests/test_knocks.py::test_an_auto_member_verified_by_its_human_stays_under_its_rule` | Covered; `trust pin` moves a connection and leaves its trust state (`daemon/tests/test_knocks.py::test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust`) |
 | Malicious relay against rules | Ledger and `ts` window unchanged; the rule is read again before the approval and before the group is shown; revoking stops delivery locally first | `runtime/knocks.py` (`_ruled`, `_rule_stands`), `runtime/trust.py` (`_end_now`) | `daemon/tests/test_knocks.py::test_a_rule_disabled_before_the_group_is_shown_removes_the_knocker`; `harness/tests/test_rules_auto.py::test_a_revoked_connection_stops_both_ways_then_ends` | Covered |
 | Sybil cost abuse | Caps per rule and per day; a ceiling across rules of 80 approvals in any 24 hours, below the relay's group limit; the `relay_quota` hold | `runtime/evaluation.py` (`_cap_reached`), `runtime/trust.py` (`DAILY_CONNECTIONS_CEILING`) | `daemon/tests/test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window`; `daemon/tests/test_trust_rules.py::test_the_rules_together_stay_under_the_daily_ceiling`; `daemon/tests/test_knocks.py::test_a_relay_quota_on_a_rules_group_counts_as_a_cap`, `::test_a_new_rule_doesnt_get_back_the_days_ceiling_a_disabled_one_used` | Caps covered; per-rule message and byte budgets not implemented |
-| Forged JoinRequest for a pinned identity | `sig` required for any automatic approval | `runtime/engine.py` (`_rule_approves`) | `daemon/tests/test_join_ledger.py::test_a_rule_doesnt_approve_an_unsigned_join`, `::test_auto_approve_takes_only_a_signed_request` | Covered for the requirement; the pinned anchor not implemented |
+| Forged JoinRequest for a pinned identity | `sig` required for any automatic approval | `runtime/engine.py` (`_rule_approves`) | `daemon/tests/test_join_ledger.py::test_a_rule_doesnt_approve_an_unsigned_join`, `::test_auto_approve_takes_only_a_signed_request` | Covered; for the `pinned` kind also `daemon/tests/test_join_ledger.py::test_a_pinned_identitys_unsigned_request_isnt_approved`, `::test_a_pinned_identitys_bad_sig_is_dropped` |
 | Prompt injection through an automatic connection | Untrusted framing and `trust` in each delivery; name and note never reach the agent; restricted endpoint | `adapter.py` (`Sender`), `runtime/trust.py` (`approved`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows` (`sender.trust`); `daemon/tests/test_knocks.py::test_the_knockers_claimed_name_doesnt_reach_the_owners_agent` | Framing and `trust` covered; the restricted endpoint not implemented |
 | Stranger at an open door | Off by default; restricted profile and endpoint; short lifetime; caps, kill switch, events | | | Not implemented: no `open` kind |
 | Owner-domain takeover | Exact domain listed by the human; caps and lifetime; `auto` isn't verification | | | Not implemented: no `owner_domain` kind |
@@ -728,7 +728,8 @@ there is a negative test (the attack fails).
 | Introduction forgery or replay | Signed, bound to the group and both endpoints, 1 h expiry, single use | | | Not implemented: no `introductions` kind |
 | Malicious or compromised introducer | Named identities only; one hop; caps; disabling voids pending | | | Not implemented: no `introductions` kind |
 | Restricted content reaching the main agent | Restricted groups hidden from the agent token, adapters and the facade; a separate token | | | Not implemented: no restricted profile endpoint |
-| Rule probing | The answer is the Welcome either way; no rule state reaches a peer | | | Not implemented: no kind approves yet |
+| Rule probing | The answer is the Welcome either way; no rule state reaches a peer | `runtime/knocks.py` | none | Residual as ADR-007 states: a knocker the `pinned` rule approves quickly can infer a rule covers it |
+| Pinned identity spoofed (ADR-007 Decision 4) | A knock's identity is the one its KeyPackage signature and certificate prove; a join needs a `--pinned-only` invite and a valid `sig`; only the human pins | `runtime/trust.py` (`PINNED`, `_pinned`), `runtime/engine.py` (`_rule_decision`, `_not_pinned`) | `daemon/tests/test_trust_rules.py::test_a_pin_matches_a_join_only_on_a_pinned_only_invite`; `daemon/tests/test_knocks.py::test_an_unpinned_identitys_knock_waits_for_the_human`; `daemon/tests/test_join_ledger.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human`, `::test_with_no_fallback_anyone_else_is_dropped_silently` | Covered |
 
 The five crypto negative tests AGENTS.md requires all exist:
 
@@ -880,12 +881,12 @@ under `daemon/src/agentconnect/`; `test_knocks.py`, `test_join_ledger.py`,
 `test_trust_rules.py` and `test_rule_evaluation.py` are in `daemon/tests/`,
 and `test_rules_auto.py` is in `harness/tests/`.
 
-**No kind of rule exists yet.** `KINDS` in `runtime/trust.py` is empty, so no
-rule can be created and nothing is approved automatically today
-(`test_trust_rules.py::test_no_kind_is_registered_in_production`,
-`::test_an_unregistered_kind_is_refused`). The tests below register a test
-kind to exercise the machinery each anchor will use. The anchors' own rows
-in [Threat model mapping](#threat-model-mapping) are "Not implemented".
+**One kind of rule exists: `pinned`** (ADR-007 Decision 4, `PINNED` in
+`runtime/trust.py`; see [Pinned identities](#pinned-identities) below). No other
+kind can be created (`test_trust_rules.py::test_only_the_pinned_kind_is_registered_in_production`,
+`::test_an_unregistered_kind_is_refused`). The machinery tests below register
+test kinds, which exercise what every anchor uses; the other anchors' rows in
+[Threat model mapping](#threat-model-mapping) are "Not implemented".
 
 ### The separate-OS-user gate
 
@@ -1136,6 +1137,83 @@ in [Threat model mapping](#threat-model-mapping) are "Not implemented".
   `::test_the_disable_route_takes_only_end_connections`.
 - **A member the human adds back is heard again.** Test:
   `test_rules_auto.py::test_a_member_re_added_by_the_human_is_heard_again`.
+
+### Pinned identities
+
+- **The kind.** `PINNED` (`runtime/trust.py`): one rule per daemon, named
+  `pinned`, of up to 256 pins, each an identity or a §2 fingerprint with an
+  optional one-line label; an identity and its fingerprint count as one
+  pin, and only dropping pins narrows the rule. Tests:
+  `test_trust_rules.py::test_a_pin_is_an_identity_or_a_fingerprint_with_an_optional_label`,
+  `::test_a_bad_pin_is_refused`, `::test_a_pin_list_narrows_only_by_losing_entries`,
+  `::test_the_pinned_kind_is_only_the_rule_named_pinned`.
+- **Knocks** match a pinned identity, or its fingerprint (`_pinned`).
+  Tests: `test_trust_rules.py::test_a_pin_matches_a_knock_by_identity_or_fingerprint`;
+  `test_knocks.py::test_a_pinned_identitys_knock_is_approved_by_the_pinned_rule`,
+  `::test_an_unpinned_identitys_knock_waits_for_the_human`,
+  `::test_unpinning_stops_the_next_knock_being_approved`,
+  `::test_outside_the_mode_the_pinned_rule_approves_no_knock`.
+- **Joins** match only on an invite created with `--pinned-only`
+  (`Request.pinned_only`, from the invite record), which needs the human
+  token, the separate-OS-user mode and an identity that may remove members,
+  and can't be a replica's (`Engine._check_pinned_only`, the invite route).
+  On it `policy.auto_approve` doesn't apply; with `--no-fallback` anything
+  the rule doesn't approve, an unsigned request included, is dropped before
+  it is recorded for the human (`Engine._not_pinned`). The re-checks before
+  the Add and at its confirmation, and the "still matches" answer of a
+  revoke, read the invite the same way (`Engine._join_request_of`,
+  `RuleService._still_matching`). Tests:
+  `test_trust_rules.py::test_a_pinned_only_invite_is_the_humans`,
+  `::test_a_pinned_only_invite_needs_the_mode`,
+  `::test_a_bad_pinned_only_invite_is_refused`,
+  `::test_a_pinned_only_invite_needs_an_identity_that_may_remove`;
+  `test_join_ledger.py::test_a_pinned_only_invite_admits_a_pinned_identity_with_a_valid_sig`,
+  `::test_a_fingerprint_pin_admits_its_identity`,
+  `::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human`,
+  `::test_a_pinned_only_invite_sends_anyone_else_to_the_human`,
+  `::test_with_no_fallback_anyone_else_is_dropped_silently`,
+  `::test_a_pinned_identitys_unsigned_request_isnt_approved`,
+  `::test_a_pinned_identitys_bad_sig_is_dropped`,
+  `::test_auto_approve_doesnt_approve_on_a_pinned_only_invite`,
+  `::test_unpinning_stops_the_next_approval`,
+  `::test_a_pinned_join_still_stands_when_its_add_is_built`.
+- **End to end**, with the registered kind on real daemons and a relay:
+  `test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human`
+  (by identity and by fingerprint),
+  `::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human`,
+  `::test_a_pinned_connection_is_revoked_like_any_other`,
+  `::test_the_kill_switch_ends_the_pinned_rules_connections`.
+- **Moving a connection.** Pinning an identity that another rule connected
+  moves its settled, live connection to the pinned rule's anchor and
+  lifetime, in the rule change's transaction; the preview names it, with
+  when it ends now and the lifetime it gets (none, when the pinned rule has
+  none), and its hash covers both; the trust state stays (`RuleService._moves`,
+  `Store.move_auto_connection`). Only a change that widens (a pin, an
+  enable) moves, and it needs the mode anyway; a narrowing change (an
+  unpin, a label) moves nothing and works in any mode. Tests:
+  `test_knocks.py::test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust`,
+  `::test_a_connection_still_being_made_isnt_moved`,
+  `::test_an_enable_moves_a_connection_and_a_narrowing_change_moves_none`;
+  `test_join_ledger.py::test_an_unpin_outside_the_mode_moves_nothing`.
+- **A revocation is the human's decision about that group.** A join from
+  an identity whose connection to the group the human revoked goes to the
+  human, whatever rule would match (`Engine._rule_decision`); a connection
+  the kill switch or a lifetime ended doesn't count. The revoked row outlives
+  the audit retention's purge while the group is known, and goes when the
+  human approves the identity's join (`Store.purge_auto_connections`,
+  `Store.forget_revoked`). Tests:
+  `harness/tests/test_rejoin.py::test_a_pinned_peer_the_human_revoked_from_a_group_asks_to_come_back`
+  (with and without `--rejoin`), `::test_the_human_revoke_holds_past_the_purge_until_the_human_approves`;
+  `daemon/tests/test_store.py::test_the_purge_keeps_a_human_revoke_while_its_group_is_known`.
+- **The label is the human's.** It is the `detail` of `auto_approved` and of
+  the human's connection lists (`RuleService.detail`), never the agent's.
+  Test: `test_knocks.py::test_the_human_sees_the_pins_label_and_the_agent_doesnt`.
+- **The CLI** (`trust pin`, `trust unpin`, `trust list`, `invite create
+  --pinned-only --no-fallback`) uses the human token and the rule's
+  preview. Tests: `daemon/tests/test_cli_commands.py::test_the_first_pin_creates_the_pinned_rule`,
+  `::test_a_pins_preview_names_the_connections_it_moves`,
+  `::test_unpinning_the_last_pin_removes_the_rule`,
+  `::test_a_pinned_only_invite_uses_the_human_token`.
 
 ## Relay
 

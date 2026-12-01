@@ -3,8 +3,9 @@ or changes one, nothing else can widen one, and outside the separate-OS-user mod
 nothing can create or widen one at all, because the agent can read the human
 token there, and a rule would turn one injection into a standing connection.
 
-No kind of rule is registered in production yet, so these tests register a fake
-one. Nothing here approves anything: evaluation comes later.
+The machinery is tested with a fake kind; the `pinned` kind's own fields
+are tested at the end. Nothing here approves anything: evaluation is tested
+in test_rule_evaluation.py, test_knocks.py and test_join_ledger.py.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+import agentconnect_core as ac
 import agentconnect_sdk
 from agentconnect import config as config_mod
 from agentconnect.clock import FakeClock
@@ -40,14 +42,21 @@ from agentconnect.identity import Seeded
 from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.mcp.tools import TOOLS
+from agentconnect.relay import b64, unb64
 from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
 from agentconnect.runtime.api import ROUTE_SPECS, ApiServer
 from agentconnect.runtime.engine import HUMAN_EVENTS
+from agentconnect.runtime.errors import error_reply
 from agentconnect.runtime.trust import (
     DAILY_CONNECTIONS_CEILING,
     KINDS,
+    MAX_PIN_LABEL_CHARS,
+    MAX_PINS,
+    PINNED,
+    Anchor,
     Caps,
     KindSpec,
+    Request,
     widens,
 )
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
@@ -329,16 +338,17 @@ def test_the_config_has_no_table_for_rules(tmp_path: Path, table: str) -> None:
         load_config(path, {"HOME": str(tmp_path)})
 
 
-def test_no_kind_is_registered_in_production() -> None:
-    """Until an anchor lands, a rule could only do nothing, silently."""
-    assert KINDS == {}
+def test_only_the_pinned_kind_is_registered_in_production() -> None:
+    """Each kind is registered with its anchor (ADR-007): a rule of a kind
+    nothing evaluates would do nothing, silently."""
+    assert set(KINDS) == {"pinned"}
 
 
 async def test_an_unregistered_kind_is_refused(tmp_path: Path, rng: random.Random) -> None:
     rt = _runtime(tmp_path, rng)
     daemon = _daemon(rt)
     daemon.isolated()
-    body = {"action": "create", "name": "r1", "kind": "pinned", "fields": {}}
+    body = {"action": "create", "name": "r1", "kind": "owner_domain", "fields": {}}
     assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (400, "unknown_kind")
     await rt.stop(flush=0)
 
@@ -811,3 +821,210 @@ def test_leaving_the_restricted_profile_widens() -> None:
     after = {**before, "profile": "restricted"}
     assert widens(before, after, FAKE) is False
     assert widens({**before, "profile": "standard"}, after, FAKE) is False
+
+
+# -- the pinned kind (ADR-007 Decision 4) ----------------------------------------
+
+
+def _identity(rng: random.Random) -> str:
+    return "ac:v0:" + b64(rng.randbytes(32))
+
+
+def _fingerprint(identity: str) -> str:
+    return str(ac.fingerprint(unb64(identity.removeprefix("ac:v0:"))))
+
+
+def test_a_pin_is_an_identity_or_a_fingerprint_with_an_optional_label(rng: random.Random) -> None:
+    a, b = _identity(rng), _identity(rng)
+    fp = _fingerprint(b)
+    entries = [{"identity": a, "label": "laptop"}, {"fingerprint": fp.replace(" ", "").upper()}]
+    assert PINNED.validate({"entries": entries}) == {
+        "entries": [{"identity": a, "label": "laptop"}, {"fingerprint": fp, "label": None}]
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_entries",
+        "not_a_list",
+        "both",
+        "neither",
+        "not_an_identity",
+        "short_identity",
+        "short_fingerprint",
+        "two_line_label",
+        "long_label",
+        "unknown_key",
+        "duplicate",
+        "duplicate_by_fingerprint",
+        "too_many",
+        "extra_field",
+    ],
+)
+def test_a_bad_pin_is_refused(rng: random.Random, case: str) -> None:
+    a = _identity(rng)
+    one = {"identity": a}
+    fields: dict[str, Any] = {
+        "no_entries": {},
+        "not_a_list": {"entries": a},
+        "both": {"entries": [{"identity": a, "fingerprint": _fingerprint(a)}]},
+        "neither": {"entries": [{"label": "x"}]},
+        "not_an_identity": {"entries": [{"identity": a.replace("ac:v0:", "ac:v1:")}]},
+        "short_identity": {"entries": [{"identity": a[:-4]}]},
+        "short_fingerprint": {"entries": [{"fingerprint": _fingerprint(a)[:-1]}]},
+        "two_line_label": {"entries": [{**one, "label": "a\nb"}]},
+        "long_label": {"entries": [{**one, "label": "x" * (MAX_PIN_LABEL_CHARS + 1)}]},
+        "unknown_key": {"entries": [{**one, "note": "x"}]},
+        "duplicate": {"entries": [one, {**one, "label": "again"}]},
+        "duplicate_by_fingerprint": {"entries": [one, {"fingerprint": _fingerprint(a)}]},
+        "too_many": {"entries": [{"identity": _identity(rng)} for _ in range(MAX_PINS + 1)]},
+        "extra_field": {"entries": [one], "more": 1},
+    }[case]
+    with pytest.raises(ValueError, match=r"pin|identity|fingerprint|label|entries"):
+        PINNED.validate(fields)
+
+
+def test_a_pin_list_narrows_only_by_losing_entries(rng: random.Random) -> None:
+    a, b = _identity(rng), _identity(rng)
+    both = PINNED.validate({"entries": [{"identity": a}, {"identity": b}]})
+    one = PINNED.validate({"entries": [{"identity": a, "label": "renamed"}]})
+    assert PINNED.narrows(both, one)
+    assert not PINNED.narrows(one, both)
+    by_fp = PINNED.validate({"entries": [{"fingerprint": _fingerprint(a)}]})
+    assert not PINNED.narrows(one, by_fp)  # another entry, even for the same key
+
+
+def test_a_pin_matches_a_knock_by_identity_or_fingerprint(rng: random.Random) -> None:
+    a, b, c = _identity(rng), _identity(rng), _identity(rng)
+    assert PINNED.match is not None
+    fields = PINNED.validate({"entries": [{"identity": a}, {"fingerprint": _fingerprint(b)}]})
+    assert PINNED.match(fields, Request("knock", a)) is Anchor.HOLDS
+    assert PINNED.match(fields, Request("knock", b)) is Anchor.HOLDS
+    assert PINNED.match(fields, Request("knock", c)) is Anchor.NOT_COVERED
+
+
+def test_a_pin_matches_a_join_only_on_a_pinned_only_invite(rng: random.Random) -> None:
+    a = _identity(rng)
+    assert PINNED.match is not None
+    fields = PINNED.validate({"entries": [{"identity": a}]})
+    ordinary = Request("join", a, invite_id="i")
+    assert PINNED.match(fields, ordinary) is Anchor.NOT_COVERED
+    pinned_only = Request("join", a, invite_id="i", pinned_only=True)
+    assert PINNED.match(fields, pinned_only) is Anchor.HOLDS
+
+
+def test_the_pinned_kinds_defaults() -> None:
+    assert PINNED.default_caps == Caps(10, 20, 50, None)
+    assert PINNED.anchor == "pinned"
+
+
+async def test_the_pinned_kind_is_only_the_rule_named_pinned(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """One per daemon, named `pinned` (ADR-007 Decision 4)."""
+    rt = _runtime(tmp_path, rng)
+    daemon = _daemon(rt)
+    daemon.isolated()
+    fields = {"entries": [{"identity": _identity(rng)}]}
+    body = {"action": "create", "name": "partners", "kind": "pinned", "fields": fields}
+    assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (400, "bad_request")
+    rule = await daemon.apply({**body, "name": "pinned"})
+    assert (rule["kind"], rule["caps"]["new_per_day"]) == ("pinned", 20)
+    await rt.stop(flush=0)
+
+
+# -- --pinned-only invites (ADR-007 Decision 4) -------------------------------------------
+
+
+async def _group(daemon: Daemon, monkeypatch: pytest.MonkeyPatch, **policy: Any) -> str:
+    async def registered(_meta: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    engine = daemon.rt._engine
+    monkeypatch.setattr(engine.rest, "create_invite", registered)
+    engine.client._set_time_for_testing(engine.now())
+    body: dict[str, Any] = {"name": "Pinned", "purpose": ""}
+    if policy:
+        body["policy"] = policy
+    out = await daemon.call("human", "POST", "/v0/groups", body)
+    return str(out["group_id"])
+
+
+def _invites(gid: str) -> str:
+    return f"/v0/groups/{gid}/invites"
+
+
+async def _answer(daemon: Daemon, body: dict[str, Any], gid: str) -> tuple[int, str]:
+    """The API's answer to a refused invite, as the HTTP layer maps it."""
+    try:
+        await daemon.call("human", "POST", _invites(gid), body)
+    except Exception as e:
+        reply = error_reply(e)
+        assert reply is not None
+        return reply[0], reply[1]
+    raise AssertionError("not refused")
+
+
+async def test_a_pinned_only_invite_is_the_humans(
+    daemon: Daemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon.isolated()
+    gid = await _group(daemon, monkeypatch)
+    for body in ({"pinned_only": True}, {"pinned_only": True, "no_fallback": True}):
+        assert await daemon.refused("agent", "POST", _invites(gid), body) == (403, "human_only")
+    out = await daemon.call("human", "POST", _invites(gid), {"pinned_only": True})
+    invite = daemon.rt._engine.store.invite(out["invite_id"])
+    assert invite is not None
+    assert (invite["pinned_only"], invite["no_fallback"]) == (True, False)
+
+
+async def test_a_pinned_only_invite_needs_the_mode(
+    daemon: Daemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gid = await _group(daemon, monkeypatch)
+    body = {"pinned_only": True}
+    assert await daemon.refused("human", "POST", _invites(gid), body) == (409, "needs_isolation")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"no_fallback": True},
+        {"pinned_only": True, "replica": True},
+        {"pinned_only": "yes"},
+    ],
+)
+async def test_a_bad_pinned_only_invite_is_refused(
+    daemon: Daemon, monkeypatch: pytest.MonkeyPatch, body: dict[str, Any]
+) -> None:
+    daemon.isolated()
+    gid = await _group(daemon, monkeypatch)
+    status, _code = await _answer(daemon, body, gid)
+    assert status == 400
+
+
+async def test_a_pinned_only_invite_needs_an_identity_that_may_remove(
+    daemon: Daemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pinned connection must be one this daemon can end."""
+    daemon.isolated()
+    gid = await _group(daemon, monkeypatch)
+    engine = daemon.rt._engine
+    group = engine.store.group(gid)
+    assert group is not None
+    monkeypatch.setattr("agentconnect.runtime.groups.may_remove", lambda _policy, _identity: False)
+    assert await _answer(daemon, {"pinned_only": True}, gid) == (403, "forbidden")
+
+
+def test_unpinning_by_identity_finds_a_pin_made_by_its_fingerprint(rng: random.Random) -> None:
+    """`trust unpin <identity>` takes out the fingerprint pin that approves
+    that identity, as the rule matches it, and the other way round."""
+    from agentconnect import cli  # noqa: PLC0415 - the command's own matching
+
+    bob = _identity(rng)
+    by_fp = PINNED.validate({"entries": [{"fingerprint": _fingerprint(bob)}]})["entries"][0]
+    assert cli._same_pin(by_fp, cli._pin_entry(bob))
+    by_id = PINNED.validate({"entries": [{"identity": bob}]})["entries"][0]
+    assert cli._same_pin(by_id, cli._pin_entry(_fingerprint(bob)))
+    assert not cli._same_pin(by_fp, cli._pin_entry(_identity(rng)))

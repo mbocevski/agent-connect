@@ -19,6 +19,7 @@ evaluates would do nothing, silently.
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import hashlib
 import json
@@ -94,6 +95,9 @@ class Request:
     # rule made goes to the human (connections are one per group and
     # identity).
     group_id: str | None = None
+    # A join on an invite the human made with `--pinned-only`: only then
+    # may the `pinned` kind approve a join (ADR-007 Decision 4).
+    pinned_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,13 +125,108 @@ EventList = list[Any]
 EntryList = list[dict[str, Any]]
 
 
-def _fingerprint(identity: str) -> str:
-    from agentconnect.runtime.engine import ac_identity_key  # noqa: PLC0415 - import cycle
+def ac_identity_key(identity: str) -> bytes:
+    from agentconnect.runtime.engine import ac_identity_key as key  # noqa: PLC0415 - import cycle
 
+    return key(identity)
+
+
+def _fingerprint(identity: str) -> str:
     return str(ac.fingerprint(ac_identity_key(identity)))
 
 
-KINDS: dict[str, KindSpec] = {}
+#: At most this many pins (ADR-007 Decision 4), and this long a label.
+MAX_PINS = 256
+MAX_PIN_LABEL_CHARS = 64
+IDENTITY = re.compile(r"ac:v0:[A-Za-z0-9_-]{43}")
+FINGERPRINT_HEX = re.compile(r"[0-9a-f]{32}")
+
+
+def _pin_key(entry: Mapping[str, Any]) -> tuple[str, str]:
+    """What a pin admits: an identity, or a fingerprint (its canonical form)."""
+    if "identity" in entry:
+        return "identity", str(entry["identity"])
+    return "fingerprint", str(entry["fingerprint"])
+
+
+def _pin(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) - {"identity", "fingerprint", "label"}:
+        raise ValueError("a pin has an identity or a fingerprint, and an optional label")
+    if ("identity" in raw) == ("fingerprint" in raw):
+        raise ValueError("a pin has exactly one of identity and fingerprint")
+    label = raw.get("label")
+    if label is not None and (
+        not isinstance(label, str) or len(label) > MAX_PIN_LABEL_CHARS or not _one_line(label)
+    ):
+        raise ValueError(f"a label is one line of at most {MAX_PIN_LABEL_CHARS} characters")
+    if "identity" in raw:
+        identity = raw["identity"]
+        # 43 base64url characters are the 32 bytes of an `IK` (SPEC 2).
+        if not isinstance(identity, str) or not IDENTITY.fullmatch(identity):
+            raise ValueError("an identity is ac:v0: and its key, as agentconnect status prints")
+        return {"identity": identity, "label": label}
+    fingerprint = raw["fingerprint"]
+    flat = fingerprint.replace(" ", "").lower() if isinstance(fingerprint, str) else ""
+    if not FINGERPRINT_HEX.fullmatch(flat):
+        raise ValueError("a fingerprint is 32 hex characters, as agentconnect status prints")
+    canonical = " ".join(flat[i : i + 4] for i in range(0, 32, 4))
+    return {"fingerprint": canonical, "label": label}
+
+
+def _pins(fields: dict[str, Any]) -> dict[str, Any]:
+    if set(fields) != {"entries"} or not isinstance(fields["entries"], list):
+        raise ValueError("fields must be exactly entries, a list of pins")
+    raw = fields["entries"]
+    if not 0 < len(raw) <= MAX_PINS:
+        raise ValueError(f"a pin list holds 1 to {MAX_PINS} pins")
+    entries = [_pin(e) for e in raw]
+    keys: set[tuple[str, str]] = set()
+    for entry in entries:
+        key = _pin_key(entry)
+        # An identity and its fingerprint are the same pin twice.
+        same = ("fingerprint", _fingerprint(key[1])) if key[0] == "identity" else None
+        if key in keys or same in keys:
+            raise ValueError("each identity is pinned once")
+        keys.add(key)
+        if same is not None:
+            keys.add(same)
+    return {"entries": entries}
+
+
+def _fewer_pins(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Only dropping pins narrows; a label is the human's note and admits nothing."""
+    return {_pin_key(e) for e in new["entries"]} <= {_pin_key(e) for e in old["entries"]}
+
+
+def _pinned(fields: Mapping[str, Any], request: Request) -> Anchor:
+    """A knock, or a join on a `--pinned-only` invite, from a pinned identity.
+    The identity is the one the request's `sig` and instance certificate
+    authenticated."""
+    if request.via == "join" and not request.pinned_only:
+        return Anchor.NOT_COVERED
+    keys = {_pin_key(e) for e in fields["entries"]}
+    if ("identity", request.identity) in keys:
+        return Anchor.HOLDS
+    if any(k[0] == "fingerprint" for k in keys) and (
+        ("fingerprint", _fingerprint(request.identity)) in keys
+    ):
+        return Anchor.HOLDS
+    return Anchor.NOT_COVERED
+
+
+#: ADR-007 Decision 4: exact identities, one rule per daemon named `pinned`.
+PINNED = KindSpec(
+    name="pinned",
+    default_caps=Caps(new_per_hour=10, new_per_day=20, open_at_once=50, lifetime_secs=None),
+    validate=_pins,
+    narrows=_fewer_pins,
+    anchor="pinned",
+    match=_pinned,
+)
+
+KINDS: dict[str, KindSpec] = {PINNED.name: PINNED}
+#: Kinds of which a daemon has one rule, under the kind's own name.
+SINGLETON_KINDS = frozenset({PINNED.name})
 #: The order rules are tried in, from the most specific anchor to the least
 #: (ADR-007 Decision 1). A kind not listed here goes last.
 KIND_ORDER = ("pinned", "introductions", "owner_domain", "open")
@@ -233,6 +332,9 @@ class _Plan:
     before: dict[str, Any] | None
     after: dict[str, Any]
     widening: bool
+    #: Connections other rules made that this change moves to the
+    #: `pinned` rule (ADR-007 Decision 4): group, identity and their rule.
+    moves: tuple[dict[str, Any], ...] = ()
 
     @property
     def hash(self) -> str:
@@ -241,6 +343,7 @@ class _Plan:
             "name": self.name,
             "before": None if self.before is None else _content(self.before),
             "after": _content(self.after),
+            "moves": list(self.moves),
         }
         return hashlib.sha256(_canonical(shown)).hexdigest()
 
@@ -324,7 +427,7 @@ class RuleService:
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
-                "detail": None,
+                "detail": self.detail(str(auto["rule"]), identity),
                 "expires_at": auto["expires_at"],
             },
         )
@@ -471,16 +574,20 @@ class RuleService:
         """The enabled rules whose anchor still holds for a connection's
         peer: they may connect it again, so the human is told."""
         engine = self._engine
-        invite_id = None
+        invite_id, pinned_only = None, False
         if connection["via"] == "join":
             approval = engine.store.approval(str(connection["request_id"]))
             invite_id = None if approval is None else str(approval["invite_id"])
+            invite = None if invite_id is None else engine.store.invite(invite_id)
+            # As the rules saw it: a join on a --pinned-only invite.
+            pinned_only = invite is not None and bool(invite["pinned_only"])
         request = Request(
             str(connection["via"]),
             str(connection["identity"]),
             directory=connection["directory"],
             name=connection["name"],
             invite_id=invite_id,
+            pinned_only=pinned_only,
         )
         out: EntryList = []
         for rule in engine.store.trust_rules():
@@ -573,7 +680,7 @@ class RuleService:
                 "source": c["via"],
                 "rule": c["rule"],
                 "anchor": c["anchor"],
-                "detail": None,
+                "detail": self.detail(str(c["rule"]), identity),
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
@@ -588,6 +695,20 @@ class RuleService:
                 entry["listing"] = {"directory": c["directory"], "name": c["name"]}
             out.append(entry)
         return out
+
+    def detail(self, rule: str, identity: str) -> str | None:
+        """What the human wrote about a connection's peer: the label of the
+        pin that covers it, for the `pinned` rule (`auto (pinned: <label>)`).
+        Shown to the human only."""
+        row = self._engine.store.trust_rule(rule) if rule == PINNED.name else None
+        if row is None:
+            return None
+        fingerprint = _fingerprint(identity)
+        for entry in row["fields"].get("entries", []):
+            if entry.get("identity") == identity or entry.get("fingerprint") == fingerprint:
+                label = entry.get("label")
+                return None if label is None else str(label)
+        return None
 
     def expiry(self, rule: str, now: int) -> int | None:
         """When a connection ``rule`` approves now ends under its lifetime."""
@@ -728,13 +849,54 @@ class RuleService:
             plan = self._plan_enable(name, body)
         else:
             raise _bad("action must be create, change or enable")
+        if plan.after["kind"] == PINNED.name and plan.after["enabled"] and plan.widening:
+            # Moves belong to a change that widens (a pin, an enable), which
+            # needs the separate-OS-user mode anyway: a move replaces a
+            # connection's lifetime with the pinned rule's, which may be
+            # none (ADR-007 Decision 4). A narrowing change (an unpin, a
+            # label) moves nothing and works in any mode.
+            plan = dataclasses.replace(plan, moves=self._moves(plan.after))
         if plan.widening:
             self.require_active()
             self._check_daily_total(plan.after)
         return plan
 
+    def _moves(self, pinned: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+        """Another rule's live connections whose identity ``pinned`` covers:
+        pinning is the way to move one to the pinned rule (ADR-007 Decision
+        4). Not one still being made, whose re-checks read the rule that
+        decided on it, nor one ending. Each says when it ends now, and the
+        pinned rule's lifetime it gets instead, so the human sees a lifetime
+        that grows or goes before confirming."""
+        moves = []
+        for c in self._engine.store.open_auto_connections():
+            if c["rule"] == PINNED.name or c["ending"] is not None or not self._settled(c):
+                continue
+            if _pinned(pinned["fields"], Request("knock", str(c["identity"]))) is Anchor.HOLDS:
+                moves.append(
+                    {
+                        "group_id": c["group_id"],
+                        "identity": c["identity"],
+                        "rule": c["rule"],
+                        "ends_before": self.ends_at(c),
+                        "lifetime_after_secs": pinned["caps"]["lifetime_secs"],
+                    }
+                )
+        return tuple(sorted(moves, key=lambda m: (m["group_id"], m["identity"])))
+
+    def _settled(self, connection: Mapping[str, Any]) -> bool:
+        """Whether the request that made a connection was carried out."""
+        store, request_id = self._engine.store, str(connection["request_id"])
+        if connection["via"] == "join":
+            approval = store.approval(request_id)
+            return approval is not None and bool(approval["status"] == "approved")
+        knock = store.knock_request(request_id)
+        return knock is not None and bool(knock["status"] == "approved")
+
     def _plan_create(self, name: str, body: Mapping[str, Any]) -> _Plan:
         spec = _spec(body.get("kind"))
+        if spec.name in SINGLETON_KINDS and name != spec.name:
+            raise _bad(f"a daemon has one {spec.name} rule, named {spec.name}")
         if self._engine.store.trust_rule(name) is not None:
             raise ApiError(409, "rule_exists", "a rule with this name exists")
         after = {
@@ -796,6 +958,7 @@ class RuleService:
             "before": plan.before,
             "after": plan.after,
             "widens": plan.widening,
+            "moves": list(plan.moves),
             "hash": plan.hash,
         }
 
@@ -806,7 +969,7 @@ class RuleService:
             raise _bad("hash is required: preview the change first")
         if shown != plan.hash:
             raise ApiError(409, "stale_preview", "the rule or the change differs: preview again")
-        await self._record(plan.action, plan.name, plan.before, plan.after)
+        await self._record(plan.action, plan.name, plan.before, plan.after, moves=plan.moves)
         return self._existing(plan.name)
 
     async def disable(self, name: str, *, end_connections: bool = False) -> dict[str, Any]:
@@ -825,7 +988,7 @@ class RuleService:
         await self._record("remove", name, before, None)
         return {"name": name, "status": "removed"}
 
-    async def _record(
+    async def _record(  # noqa: PLR0913 - keyword-only options
         self,
         action: str,
         name: str,
@@ -833,6 +996,7 @@ class RuleService:
         after: dict[str, Any] | None,
         *,
         end_connections: bool = False,
+        moves: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         engine = self._engine
 
@@ -844,6 +1008,17 @@ class RuleService:
             else:
                 created = now if before is None else before["created_at"]
                 engine.store.put_trust_rule({**after, "created_at": created, "changed_at": now})
+                for move in moves:
+                    # The pinned rule's anchor and lifetime, from now; its
+                    # trust state and its approval time stay as they are.
+                    engine.store.move_auto_connection(
+                        move["group_id"],
+                        move["identity"],
+                        rule=name,
+                        anchor=PINNED.anchor,
+                        rule_hash=str(rule_hash(after)),
+                        expires_at=self.expiry(name, now),
+                    )
             if end_connections:
                 for c in engine.store.open_auto_connections():
                     if c["rule"] == name:
