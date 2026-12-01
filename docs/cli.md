@@ -1213,7 +1213,7 @@ Uses the **human token**: a person makes this decision.
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `--end-connections` | flag | off | The kill switch: also end every connection the rule made, at once. |
-| `--withdraw` | flag | off | An open rule: also withdraw its listing, so the relay refuses knocks. |
+| `--withdraw-listing` | flag | off | An open rule: also withdraw its listing, so the relay refuses knocks. |
 | `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |

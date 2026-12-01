@@ -555,7 +555,7 @@ suits an agent meant to serve anyone, such as a public assistant.
 
 ```sh
 agentconnect trust rule add open front-door
-agentconnect trust rule disable front-door --end-connections --withdraw
+agentconnect trust rule disable front-door --end-connections --withdraw-listing
 ```
 
 - **What it needs.** The separate-OS-user mode and a restricted tier
@@ -589,7 +589,7 @@ agentconnect trust rule disable front-door --end-connections --withdraw
   changes nothing else.
 - **The kill switch.** `trust rule disable <name> --end-connections` stops the
   rule and every connection it made at once. The door goes back to asking you
-  and stays registered; with `--withdraw` the listing is withdrawn too, and the
+  and stays registered; with `--withdraw-listing` the listing is withdrawn too, and the
   relay then refuses knocks (`door_not_open`).
 
 ## Knock events

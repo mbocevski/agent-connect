@@ -1515,23 +1515,23 @@ class RuleService:
         return self._existing(plan.name)
 
     async def disable(
-        self, name: str, *, end_connections: bool = False, withdraw: bool = False
+        self, name: str, *, end_connections: bool = False, withdraw_listing: bool = False
     ) -> dict[str, Any]:
         """Takes no preview: stopping a rule mustn't wait for anything.
         ``end_connections`` is the kill switch (ADR-007 Decision 8): in the
         same transaction every live connection the rule made stops
         delivering both ways and its removal is queued. Later requests wait
         for the human; a listing's door stays registered, unless
-        ``withdraw`` (an open rule's only): then, once the rule is off, its
+        ``withdraw_listing`` (an open rule's only): then, once the rule is off, its
         listing is withdrawn too, and the relay answers knocks
         ``door_not_open``."""
         before = self._existing(name)
-        if withdraw and before["kind"] != OPEN.name:
-            raise _bad("withdraw takes an open rule: its listing is the one withdrawn")
+        if withdraw_listing and before["kind"] != OPEN.name:
+            raise _bad("withdraw_listing takes an open rule: its listing is the one withdrawn")
         after = {**before, "enabled": False}
         await self._record("disable", name, before, after, end_connections=end_connections)
         rule = self._existing(name)
-        if withdraw:
+        if withdraw_listing:
             rule["withdrawal"] = await self._withdraw(before["fields"])
         return rule
 

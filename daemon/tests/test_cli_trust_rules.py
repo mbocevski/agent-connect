@@ -213,6 +213,6 @@ def test_an_open_door_needs_a_listing(daemon: Daemon) -> None:
 
 def test_disabling_with_withdraw_says_so_to_the_daemon(daemon: Daemon) -> None:
     daemon.routes["POST /v0/trust/rules/door/disable"] = {**OPEN_RULE, "withdrawal": None}
-    result = run("disable", "door", "--withdraw")
+    result = run("disable", "door", "--withdraw-listing")
     assert result.exit_code == 0, result.output
-    assert daemon.calls == [("POST /v0/trust/rules/door/disable", {"withdraw": True})]
+    assert daemon.calls == [("POST /v0/trust/rules/door/disable", {"withdraw_listing": True})]

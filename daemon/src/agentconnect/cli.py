@@ -2956,10 +2956,10 @@ def trust_rule_disable(  # noqa: PLR0913, PLR0917 - one option per setting
             help="The kill switch: also end every connection the rule made, at once.",
         ),
     ] = False,
-    withdraw: Annotated[
+    withdraw_listing: Annotated[
         bool,
         typer.Option(
-            "--withdraw",
+            "--withdraw-listing",
             help="An open rule: also withdraw its listing, so the relay refuses knocks.",
         ),
     ] = False,
@@ -2974,8 +2974,8 @@ def trust_rule_disable(  # noqa: PLR0913, PLR0917 - one option per setting
             if not _confirm(f"Disable {name} and end its connections?", yes=yes, as_json=as_json):
                 raise CliError("declined", "nothing changed", EXIT_REFUSED)
             body["end_connections"] = True
-        if withdraw:
-            body["withdraw"] = True
+        if withdraw_listing:
+            body["withdraw_listing"] = True
         path = f"/v0/trust/rules/{name}/disable"
         rule = connect(config, human=True).request("POST", path, body)
         if as_json:
