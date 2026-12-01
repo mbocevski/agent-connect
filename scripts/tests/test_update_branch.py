@@ -268,3 +268,26 @@ def test_conflict_stops_with_instructions_then_resumes(repo: Env) -> None:
     assert done.returncode == 0, done.stderr
     assert repo.git("rev-parse", "origin/feat") == repo.git("rev-parse", "HEAD")
     assert set(_statuses(repo)) <= {"G", "U"}
+
+
+@needs_gpg
+@pytest.mark.parametrize(
+    ("own", "seen"),
+    [
+        (None, "ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=6"),
+        ("ssh -i key", "ssh -i key"),
+    ],
+)
+def test_the_push_keeps_its_ssh_connection_alive_unless_the_caller_chose_ssh(
+    repo: Env, tmp_path: Path, own: str | None, seen: str
+) -> None:
+    _advance_main(repo, "main1.txt")
+    hook = repo.work / ".git" / "hooks" / "pre-push"
+    record = tmp_path / "ssh"
+    hook.write_text(f'#!/bin/sh\nprintf "%s" "$GIT_SSH_COMMAND" >"{record}"\n', encoding="utf-8")
+    hook.chmod(0o755)
+    if own is not None:
+        repo.env["GIT_SSH_COMMAND"] = own
+    result = repo.run()
+    assert result.returncode == 0, result.stderr
+    assert record.read_text(encoding="utf-8") == seen

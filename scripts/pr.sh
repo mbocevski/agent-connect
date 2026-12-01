@@ -25,6 +25,8 @@ if [[ ${#labels[@]} -gt 0 ]]; then
     done
 fi
 
+# shellcheck source=scripts/ssh-keepalive.sh
+source "$(dirname "$0")/ssh-keepalive.sh"
 git push -u origin "$branch"
 
 label_args=() add_args=()
