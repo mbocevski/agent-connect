@@ -35,6 +35,7 @@ from agentconnect.runtime.engine import (
     _envelope_problem,
     ac_identity_key,
 )
+from agentconnect.runtime.introductions import INTRODUCTIONS_PER_MINUTE, LEDGER_PER_INTRODUCER
 from agentconnect.runtime.knocks import (
     GIVE_UP_SECS,
     LAPSE_SECS,
@@ -3771,7 +3772,8 @@ def pair(world: World, owner: Node, b: Peer, *, verified: bool = True) -> str:
     gid = b64(world.rng.randbytes(16))
     store = owner.engine.store
     store.add_group(GroupRow(gid, "pair", "", {}, "none", "active", False, None, 0, 0, 0, 0))
-    store.set_members(gid, {owner.engine.me: ("owner", []), b.identity: ("member", [])})
+    leaf = {"instance_id": b.instance, "mailbox_id": "m", "leaf_index": 1, "joined_epoch": 1}
+    store.set_members(gid, {owner.engine.me: ("owner", []), b.identity: ("member", [leaf])})
     store.set_verified(gid, b.identity, verified)
     return gid
 
@@ -4126,3 +4128,54 @@ async def test_an_introduction_decides_a_knock_that_waited_for_its_domain(
     assert done is not None
     assert (done["status"], done["rule"], done["anchor"]) == ("approving", "intros", "introduction")
     assert done["intro_id"] is not None
+
+
+async def test_one_introducer_cant_fill_the_ledger_for_the_others(world: World) -> None:
+    """Self-replacing introductions from b stop at b's own share of the
+    ledger; d's introduction is still kept, and b's drops are audited once."""
+    b, d = Peer(world), Peer(world)
+    c, e = world.knocker_client(), world.knocker_client()
+    owner = world.node("owner", knock_opened_per_door_per_minute=50)
+    rules_on(owner)
+    rule: dict[str, Any] = {"from": [b.identity, d.identity], **_INTRO_FIELDS}
+    put_rule(owner, "intros", "introductions", **rule)
+    gb, gd = pair(world, owner, b), pair(world, owner, d)
+    for _ in range(LEDGER_PER_INTRODUCER + 50):
+        world.clock.advance(60)  # under the per-sender rate
+        introduce(world, owner, gb, b, c.identity, lifetime=3600)
+    store = owner.engine.store
+    assert store.introductions_from(b.identity) <= LEDGER_PER_INTRODUCER
+    introduce(world, owner, gd, d, e.identity)
+    assert len(store.unused_introductions(introduced=e.identity, now=world.now)) == 1
+    assert intro_drops(owner).count("introduction:ledger_full") == 1
+
+
+async def test_a_flood_of_introductions_from_one_sender_is_rate_limited(world: World) -> None:
+    b = Peer(world)
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    for _ in range(INTRODUCTIONS_PER_MINUTE + 5):
+        introduce(world, owner, gid, b, world.knocker_client().identity)
+    assert intro_drops(owner).count("introduction:rate_limited") == 1
+    assert len(owner.events("introduction_received")) == min(INTRODUCTIONS_PER_MINUTE, 8)
+
+
+async def test_an_introduction_dies_with_the_instance_that_signed_it(world: World) -> None:
+    """B keeps another instance in the pair after the signing one is
+    removed: C's knock waits for the human, and the introduction is void."""
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    signer = {"instance_id": b.instance, "mailbox_id": "m1", "leaf_index": 1, "joined_epoch": 1}
+    other = {"instance_id": "f" * 16, "mailbox_id": "m2", "leaf_index": 2, "joined_epoch": 1}
+    store = owner.engine.store
+    store.set_members(
+        gid, {owner.engine.me: ("owner", []), b.identity: ("member", [signer, other])}
+    )
+    introduce(world, owner, gid, b, c.identity)
+    store.set_members(gid, {owner.engine.me: ("owner", []), b.identity: ("member", [other])})
+    row = await rule_knock(world, owner, c)
+    assert (row["status"], row["rule"]) == ("pending", None)
+    leaves = [{"identity": b.identity, "instance_id_hex": b.instance, "mailbox_id": "m1"}]
+    owner.engine.rules.instances_gone(gid, leaves)
+    assert store.unused_introductions(introduced=c.identity, now=world.now) == []

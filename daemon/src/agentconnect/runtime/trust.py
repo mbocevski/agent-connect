@@ -693,6 +693,8 @@ class RuleService:
         is gone (the identity leaving altogether is :meth:`connection_ended`
         by ``member_gone``)."""
         engine = self._engine
+        # What the removed instances introduced is void (ADR-007 Decision 5).
+        engine.introductions.void_instances(group_id, list(leaves))
         members = {m.identity: m for m in engine.store.members(group_id)}
         autos = engine.store.auto_connections(group_id)
         events: EventList = []

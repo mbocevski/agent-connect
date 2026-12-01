@@ -869,11 +869,13 @@ hour, 5 a day, 10 open at once and a 7-day lifetime.
   introduction or an open door. An introduction B's agent asked for is ignored:
   accepting one needs the restricted profile, which this version doesn't have,
   so `--accept-agent` is refused (`409 needs_restricted_profile`). Your daemon
-  keeps at most 8 waiting from B, one per introduced identity (a newer one
-  replaces the older), and you hear `introduction_received`.
+  takes at most 10 introductions a minute from one sender, keeps at most 8
+  waiting from B, one per introduced identity (a newer one replaces the older),
+  and at most 64 entries of B's in its ledger, so one introducer can't crowd
+  out the others; you hear `introduction_received`.
 - **Using one.** C's knock matches if it wasn't sent more than 5 minutes before
-  the introduction, and B is still in that group of two, still listed, and not
-  under a revoke of yours. The match uses the introduction (`introduction_used`);
+  the introduction, and B is still in that group of two, with the instance that
+  signed it, still listed, and not under a revoke of yours. The match uses the introduction (`introduction_used`);
   a failed Add doesn't give it back. C is `auto` with the anchor
   `introduction`, and your lists show `introduced by <fingerprint>`.
 - **One hop.** A peer connected by an introduction or an open door can't

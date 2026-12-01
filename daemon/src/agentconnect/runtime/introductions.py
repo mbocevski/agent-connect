@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections import deque
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -48,8 +49,17 @@ LEDGER_GRACE_SECS = 300
 KNOCK_SLACK_SECS = 300
 #: Unused introductions waiting per introducer.
 MAX_UNUSED_PER_INTRODUCER = 8
-#: Introductions kept at once: 16 introducers per rule, 16 rules, 8 each.
+#: Introductions kept at once, all introducers together.
 LEDGER_CAPACITY = 2048
+#: Rows one introducer may hold in the ledger, used and void ones included:
+#: its share, so that it can't fill the ledger for the others.
+LEDGER_PER_INTRODUCER = 64
+#: ``control.introduction`` messages taken from one sender a minute: they
+#: don't go through the safety policy's per-sender rates.
+INTRODUCTIONS_PER_MINUTE = 10
+#: Drops of these kinds are audited once per introducer in this window.
+QUIET_DROPS = frozenset({"rate_limited", "ledger_full"})
+AUDIT_WINDOW_SECS = 3600
 #: Introductions the agent may ask for, per group and day.
 AGENT_PER_DAY = 4
 DAY = 86_400
@@ -70,6 +80,11 @@ class IntroductionService:
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+        # Per sender: when its recent introductions arrived (in memory: a
+        # restart forgets it, which only resets a minute's window).
+        self._arrivals: dict[str, deque[int]] = {}
+        # When a quiet drop was last audited, per (introducer, reason).
+        self._audited: dict[tuple[str, str], int] = {}
 
     @property
     def _store(self) -> Store:
@@ -78,6 +93,13 @@ class IntroductionService:
     # -- the recipient ---------------------------------------------------------
 
     def _drop(self, group_id: str, sender: str, reason: str) -> None:
+        now = self._engine.now()
+        if reason in QUIET_DROPS:
+            # A flood mustn't write an audit row per message.
+            last = self._audited.get((sender, reason))
+            if last is not None and now - last < AUDIT_WINDOW_SECS:
+                return
+            self._audited[(sender, reason)] = now
         self._engine.safety.audit(
             group_id,
             "in",
@@ -119,8 +141,29 @@ class IntroductionService:
             auto["ending"] is None and auto["anchor"] not in NOT_INTRODUCERS
         )
 
+    def _signer_here(self, group_id: str, introducer: str, instance_id: str) -> bool:
+        """The instance that signed is still one of the introducer's in the
+        group: an introduction doesn't outlive the instance that made it."""
+        return any(
+            m.identity == introducer
+            and any(str(i.get("instance_id")) == instance_id for i in m.instances)
+            for m in self._store.members(group_id)
+        )
+
     def _verified(self, group_id: str, identity: str) -> bool:
         return any(m.identity == identity and m.verified for m in self._store.members(group_id))
+
+    def _take(self, sender: str) -> bool:
+        """Whether a sender is under :data:`INTRODUCTIONS_PER_MINUTE`; counts
+        this one if it is."""
+        now = self._engine.now()
+        times = self._arrivals.setdefault(sender, deque())
+        while times and times[0] <= now - 60:
+            times.popleft()
+        if len(times) >= INTRODUCTIONS_PER_MINUTE:
+            return False
+        times.append(now)
+        return True
 
     def _verify(
         self, group_id: str, event: dict[str, Any], inner: dict[str, Any]
@@ -162,7 +205,10 @@ class IntroductionService:
             return "one_hop"
         if store.introduction(b64(intro["intro_id"])) is not None:
             return "replay"
-        if store.introductions_count() >= LEDGER_CAPACITY:
+        if (
+            store.introductions_from(introducer) >= LEDGER_PER_INTRODUCER
+            or store.introductions_count() >= LEDGER_CAPACITY
+        ):
             return "ledger_full"
         # A newer introduction of the same identity replaces the older one,
         # so that one doesn't count against the limit.
@@ -183,6 +229,9 @@ class IntroductionService:
         first failure drops it silently, with an audit row."""
         engine, store = self._engine, self._store
         group_id, introducer = group.group_id, str(event["sender"]["identity"])
+        if not self._take(introducer):
+            self._drop(group_id, introducer, "rate_limited")
+            return
         checked = self._verify(group_id, event, inner)
         if isinstance(checked, str):
             self._drop(group_id, introducer, checked)
@@ -238,6 +287,7 @@ class IntroductionService:
             and group.status == "active"
             and self._two_of_us(group_id, introducer)
             and self._one_hop(group_id, introducer)
+            and self._signer_here(group_id, introducer, str(row["instance_id"]))
         )
         return Introduced(
             intro_id=str(row["intro_id"]),
@@ -303,6 +353,16 @@ class IntroductionService:
             "intro_id": row["intro_id"],
             "intro_group": row["group_id"],
         }
+
+    def void_instances(self, group_id: str, leaves: list[Mapping[str, Any]]) -> None:
+        """Instances removed from (or that left) the group: what each signed
+        and hasn't been used is void."""
+        for leaf in leaves:
+            self._store.void_introductions(
+                group_id=group_id,
+                introducer=str(leaf["identity"]),
+                instance_id=str(leaf["instance_id_hex"]),
+            )
 
     def void_from(self, group_id: str, introducer: str) -> int:
         """The introducer left, was removed or revoked here: its pending

@@ -1773,7 +1773,13 @@ def _introduced_by(owner: Owner, rng: random.Random, joiner: Joiner) -> str:
     store = owner.engine.store
     gid = b64(rng.randbytes(16))
     store.add_group(GroupRow(gid, "pair", "", {}, "none", "active", False, None, 0, 0, 0, 0))
-    store.set_members(gid, {owner.engine.me: ("owner", []), b.identity: ("member", [])})
+    leaf = {
+        "instance_id": instance.instance_id_hex,
+        "mailbox_id": "m",
+        "leaf_index": 1,
+        "joined_epoch": 1,
+    }
+    store.set_members(gid, {owner.engine.me: ("owner", []), b.identity: ("member", [leaf])})
     store.set_verified(gid, b.identity, True)
     caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
     store.put_trust_rule(

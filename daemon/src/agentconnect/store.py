@@ -2556,6 +2556,11 @@ class Store:
             "introduced = ? AND status = 'unused' AND expires_at > ?", introduced, now
         )
 
+    def introductions_from(self, introducer: str) -> int:
+        """Rows ``introducer`` holds in the ledger, whatever their status."""
+        row = self._one("SELECT COUNT(*) FROM introductions WHERE introducer = ?", introducer)
+        return 0 if row is None else int(row[0])
+
     def unused_from(self, introducer: str, now: int) -> int:
         """How many unused, unexpired introductions ``introducer`` has waiting."""
         row = self._one(
@@ -2584,6 +2589,7 @@ class Store:
         group_id: str | None = None,
         introducer: str | None = None,
         introduced: str | None = None,
+        instance_id: str | None = None,
     ) -> int:
         """Void the unused introductions that match every given field."""
         clauses, args = ["status = 'unused'"], []
@@ -2591,6 +2597,7 @@ class Store:
             ("group_id", group_id),
             ("introducer", introducer),
             ("introduced", introduced),
+            ("instance_id", instance_id),
         ):
             if value is not None:
                 clauses.append(f"{column} = ?")

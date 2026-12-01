@@ -1042,8 +1042,11 @@ through an open door, MUST NOT be accepted as an introducer.
 
 A receiver keeps at most one unused introduction per introducer and introduced
 identity: a newer one replaces the older. An introduction is void once the
-introducer is removed or leaves, once the recipient's human revokes the
-introducer's connection, and once no enabled rule lists the introducer.
+introducer is removed or leaves, once the instance that signed it is removed
+or leaves, once the recipient's human revokes the introducer's connection, and
+once no enabled rule lists the introducer. A receiver SHOULD limit how many
+introductions it takes from one sender a minute and how many ledger entries one
+introducer may hold, so that one introducer can't fill the ledger for others.
 
 A receiver MUST ignore a control message from a sender the table doesn't
 allow; in particular a `control.resume` whose `origin` isn't `"human"`.
