@@ -83,6 +83,9 @@ def run_directory(relay_host: str, seed: int) -> Generator[DirectoryProcess]:
             "AC_DIRECTORY_DB": "memory:",
             "AC_DIRECTORY_RELAYS": relay_host,
             "AC_DIRECTORY_TOKEN_KEYS": public,
+            # Every node publishes from 127.0.0.1, so a session's scenarios
+            # share one address; the production limit is 120 an hour.
+            "AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR": "100000",
             "RUST_LOG": "info",
             "NO_COLOR": "1",
         }
