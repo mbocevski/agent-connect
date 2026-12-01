@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -532,12 +533,54 @@ def test_a_documents_only_pr_still_needs_the_required_check(train: Train) -> Non
     assert train.recipes() == []
 
 
-@pytest.mark.parametrize(
-    "file", ["README.md", "docs/cli.md", "daemon/README.md", "feat.txt", ".github/x.yml"]
-)
-def test_a_pr_that_runs_any_job_waits_for_codeql(train: Train, file: str) -> None:
+NO_RUST = ["README.md", "docs/cli.md", "daemon/README.md", "daemon/x.py", "demo/x.yaml"]
+RUST_OR_UNKNOWN = [
+    "core/src/lib.rs",
+    "relay/README.md",
+    "Cargo.lock",
+    "testdata/x.json",
+    ".github/x.yml",
+    "scripts/x.py",
+    "feat.txt",
+    "runtime/src/lib.rs",
+]
+
+
+@pytest.mark.parametrize("file", NO_RUST)
+def test_a_pr_without_rust_doesnt_wait_for_the_rust_analysis(train: Train, file: str) -> None:
     with_classifier(train)
-    docs_pr(train, file, checks=[CODEQL_PENDING])
+    pending = [*GREEN, {"name": "Analyze (rust)", "bucket": "pending"}]
+    docs_pr(train, file, checks=[pending])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 0, result.stderr
+    assert "no Rust change: not waiting for pending Analyze (rust)" in result.stdout
+    assert train.recipes() == ["merge 1"]
+
+
+@pytest.mark.parametrize("name", ["Analyze (python)", "Analyze (actions)", "CodeQL", "lint"])
+def test_a_pr_without_rust_still_waits_for_every_other_check(train: Train, name: str) -> None:
+    with_classifier(train)
+    docs_pr(train, "daemon/x.py", checks=[[GREEN[0], {"name": name, "bucket": "pending"}]])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+def test_a_failed_rust_analysis_still_stops_a_pr_without_rust(train: Train) -> None:
+    with_classifier(train)
+    failed = [*GREEN, {"name": "Analyze (rust)", "bucket": "fail"}]
+    docs_pr(train, "daemon/x.py", checks=[failed])
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "failed checks: Analyze (rust)" in result.stderr
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize("file", RUST_OR_UNKNOWN)
+def test_a_pr_that_may_change_rust_waits_for_the_rust_analysis(train: Train, file: str) -> None:
+    with_classifier(train)
+    docs_pr(train, file, checks=[[*GREEN, {"name": "Analyze (rust)", "bucket": "pending"}]])
     result = train.run("1", timeout=0)
     assert result.returncode == 1
     assert "timed out" in result.stderr
@@ -549,6 +592,29 @@ def test_without_a_classifier_on_the_base_it_waits_for_codeql(train: Train) -> N
     result = train.run("1", timeout=0)
     assert result.returncode == 1
     assert train.recipes() == []
+
+
+def test_every_tracked_rust_file_counts_as_a_rust_change() -> None:
+    """The analysis skipped for `rust=false` must never be one with something to scan."""
+    repo = SCRIPT.parents[1]
+    listed = subprocess.run(
+        ["git", "ls-files", "*.rs", "*Cargo.toml", "*Cargo.lock"],
+        cwd=repo,
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert listed
+    for path in listed:
+        done = subprocess.run(
+            [sys.executable, "-I", str(CHANGES), "classify"],
+            input=path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "rust=true" in done.stdout.splitlines(), path
 
 
 def test_a_failing_classifier_means_it_waits_for_codeql(train: Train) -> None:
