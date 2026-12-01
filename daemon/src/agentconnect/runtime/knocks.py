@@ -1675,6 +1675,7 @@ class KnockService:
             replay.purge(store, "knock", self._ledger, now)
             # No window counts a use older than a day (ADR-007 Decision 7).
             store.purge_rule_uses(now - DAY)
+            store.tier_budget_purge(now // DAY)  # a restricted tier's, past days
             # An ended connection stays listed for the audit's retention.
             store.purge_auto_connections(now - self._engine.safety.audit_retention_days * DAY)
             store.purge_knock_requests(self._now() - RETENTION_SECS)

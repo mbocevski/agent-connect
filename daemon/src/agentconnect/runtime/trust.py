@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 import agentconnect_core as ac
 from agentconnect.isolation import PeerGate
 from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.tier import restricted_limits
 from agentconnect.store import auto_instances
 
 if TYPE_CHECKING:
@@ -482,6 +483,25 @@ def _purpose(raw: Any) -> str | None:
     if not isinstance(raw, str) or len(raw) > MAX_PURPOSE_CHARS or not _one_line(raw):
         raise _bad(f"purpose must be one line of at most {MAX_PURPOSE_CHARS} characters")
     return raw
+
+
+def _lifetime(rule: Mapping[str, Any] | None) -> int | None:
+    """A rule's connection lifetime: its caps', and for the restricted
+    profile no longer than the profile's (ADR-007 Decision 6), which a
+    connection always has."""
+    if rule is None:
+        return None
+    caps = rule["caps"]
+    lifetime = caps.get("lifetime_secs")
+    lifetime = None if lifetime is None else int(lifetime)
+    if rule.get("profile") != "restricted":
+        return lifetime
+    raw = caps.get("restricted")
+    try:
+        cap = restricted_limits(raw if isinstance(raw, dict) else None)["lifetime_secs"]
+    except ValueError:
+        cap = restricted_limits()["lifetime_secs"]
+    return cap if lifetime is None else min(lifetime, cap)
 
 
 def _profile(raw: Any) -> str:
@@ -972,9 +992,8 @@ class RuleService:
 
     def expiry(self, rule: str, now: int) -> int | None:
         """When a connection ``rule`` approves now ends under its lifetime."""
-        row = self._engine.store.trust_rule(rule)
-        lifetime = None if row is None else row["caps"]["lifetime_secs"]
-        return None if lifetime is None else now + int(lifetime)
+        lifetime = _lifetime(self._engine.store.trust_rule(rule))
+        return None if lifetime is None else now + lifetime
 
     def ends_at(self, connection: Mapping[str, Any]) -> int | None:
         """When a connection ends: its own lifetime from its approval, or the
@@ -982,10 +1001,9 @@ class RuleService:
         live connections; a raised one, or a rule removed, doesn't lengthen
         them (ADR-007 Decisions 1 and 7)."""
         ends = [] if connection["expires_at"] is None else [int(connection["expires_at"])]
-        row = self._engine.store.trust_rule(str(connection["rule"]))
-        lifetime = None if row is None else row["caps"]["lifetime_secs"]
+        lifetime = _lifetime(self._engine.store.trust_rule(str(connection["rule"])))
         if lifetime is not None:
-            ends.append(int(connection["approved_at"]) + int(lifetime))
+            ends.append(int(connection["approved_at"]) + lifetime)
         return min(ends) if ends else None
 
     async def recheck_owner_domains(self, fetched: Collection[str]) -> None:

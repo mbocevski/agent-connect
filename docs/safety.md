@@ -918,6 +918,39 @@ applies to new connections only. Any edit to a rule's caps or lifetime changes
 the rule's hash, so approvals under that rule that haven't been carried out yet
 go to the human.
 
+### The restricted profile
+
+A rule with the `restricted` profile connects a peer into the restricted
+tier ([isolation.md](isolation.md#the-restricted-tier)), whose group is held
+to these limits whatever its safety policy and group policy say. Each value is
+a default the human may change for the rule, up to its ceiling, and no setting
+goes past one; a stored value that isn't valid gives the defaults.
+
+| Limit | Default | Ceiling |
+|---|---|---|
+| Largest message (`max_message_bytes`) | 16 KiB | 64 KiB |
+| Messages per minute, per sender instance (`sender_per_minute`) | 4 | 30 |
+| Messages per connection per day (`connection_messages_per_day`) | 100 | 1000 |
+| Messages per rule per day (`rule_messages_per_day`) | 1000 | 10000 |
+| Bytes per rule per day (`rule_bytes_per_day`) | 16 MiB | 256 MiB |
+| Task updates per minute, per task (`task_per_minute`) | 20 | 300 |
+| Task updates per connection per day (`connection_task_updates_per_day`) | 200 | 2000 |
+| The endpoint's sends per connection per day (`endpoint_sends_per_day`) | 100 | 1000 |
+| `loop_guard.max_agent_turns` | 4 | 20 |
+| `max_members` | 2 | 2 |
+| Lifetime (`lifetime_secs`) | 24 h | 7 days |
+
+- `file` parts are refused, and every delivery carries the §10.1 notice and
+  `tier: "restricted"`, whatever the group's `allow_files` and
+  `frame_text` say.
+- The daily budgets are kept in the encrypted database, so a restart doesn't
+  reset them, and the reconnect drain doesn't pass them. A day is a UTC day.
+- A message past a budget is dropped. Nothing tells the sender, it isn't a
+  violation of its, and the human hears `tier_budget_exhausted` (`data`:
+  `rule`) once per rule and day.
+- A connection lasts no longer than the profile's lifetime, nor the rule's own
+  if that is shorter.
+
 ### `auto` members
 
 A member a rule connected is `auto` in that group. It is this daemon's record:

@@ -133,6 +133,7 @@ from agentconnect.runtime.sas import (
     SasError,
     SasService,
 )
+from agentconnect.runtime.tier import restricted_limits
 from agentconnect.schemas import normalize
 from agentconnect.store import (
     GROUP_ADAPTERS_KEY,
@@ -223,6 +224,8 @@ HUMAN_EVENTS = (
             "message_held",
             "held_expired",
             "repeated_violations",
+            # ADR-007 Decision 6: the restricted endpoint mustn't learn of it.
+            "tier_budget_exhausted",
             "message_failed",
             "invite_flooded",
             "join_ledger_full",
@@ -699,10 +702,13 @@ def _floor_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     return inner
 
 
-def _max_turns(policy: dict[str, Any]) -> int:
+def _max_turns(policy: dict[str, Any], tier: int | None = None) -> int:
+    """SPEC 10.3's limit: the group policy's, and for a restricted tier's
+    group no more than its profile's (``tier``)."""
     guard = policy.get("loop_guard")
     turns = guard.get("max_agent_turns") if isinstance(guard, dict) else None
-    return turns if isinstance(turns, int) and not isinstance(turns, bool) else 20
+    turns = turns if isinstance(turns, int) and not isinstance(turns, bool) else 20
+    return turns if tier is None else min(turns, tier)
 
 
 def addressed_to_me(  # noqa: PLR0913, PLR0917
@@ -902,6 +908,8 @@ class Engine:
             audit_group_rows=config.policy_audit_max_rows_per_group,
             audit_sender_rows=config.policy_audit_max_rows_per_sender,
         )
+        self.safety.tier_limits = self.tier_limits
+        self.safety.tier_budget = self._tier_budget
         # Pinned card-signing keys (SPEC 10.5), checked on every received card.
         self._card_keys = cards.load_jwks(config.a2a_card_keys_file)
         self._held_wake = asyncio.Event()
@@ -1983,6 +1991,76 @@ class Engine:
         group = self.store.group(group_id)
         return group is not None and (group.hidden or group.tier)
 
+    def tier_limits(self, group_id: str) -> dict[str, int] | None:
+        """A restricted tier's group's profile (ADR-007 Decision 6): the
+        values of the rule that connected its stranger, else the defaults,
+        which are also what a stored value that isn't valid gives. ``None``
+        for any other group."""
+        group = self.store.group(group_id)
+        if group is None or not group.tier:
+            return None
+        for conn in self.store.auto_connections(group_id).values():
+            rule = self.store.trust_rule(str(conn["rule"]))
+            caps = {} if rule is None else rule.get("caps")
+            raw = caps.get("restricted") if isinstance(caps, dict) else None
+            try:
+                return restricted_limits(raw if isinstance(raw, dict) else None)
+            except ValueError:
+                LOG.warning("tier_limits_invalid", group=log.hid(group_id))
+                break
+        return restricted_limits()
+
+    def _tier_rule(self, group_id: str) -> str:
+        """The rule a tier group's budgets count against: the one that
+        connected its stranger, else the group's own."""
+        for conn in self.store.auto_connections(group_id).values():
+            return f"rule/{conn['rule']}"
+        return f"group/{group_id}"
+
+    def _tier_budget(self, m: Inbound | Outbound) -> bool:
+        """Whether a restricted tier's group's daily budgets take ``m``
+        (ADR-007 Decision 6): a received message against its connection's and
+        its rule's, a task update against its connection's task updates, and
+        what this instance sends against the endpoint's sends. Used up: the
+        human hears ``tier_budget_exhausted`` once per rule and day."""
+        limits = self.tier_limits(m.group_id)
+        if limits is None:
+            return True
+        rule = self._tier_rule(m.group_id)
+        if isinstance(m, Outbound):
+            items = [
+                (f"sends/{m.group_id}", 1, limits["endpoint_sends_per_day"]),
+            ]
+        elif m.kind in TASK_UPDATE_KINDS:
+            items = [
+                (f"tasks/{m.group_id}/{m.sender}", 1, limits["connection_task_updates_per_day"]),
+                (f"{rule}/bytes", m.size, limits["rule_bytes_per_day"]),
+            ]
+        else:
+            items = [
+                (f"messages/{m.group_id}/{m.sender}", 1, limits["connection_messages_per_day"]),
+                (f"{rule}/messages", 1, limits["rule_messages_per_day"]),
+                (f"{rule}/bytes", m.size, limits["rule_bytes_per_day"]),
+            ]
+        day = self.now() // DAY_SECS
+        if self.store.tier_budget_take(items, day):
+            return True
+        told = f"tier/exhausted/{rule}"
+        if self.store.kv_get(told) != str(day):
+            self.store.kv_set(told, str(day))
+            name = rule.split("/", 1)[1] if rule.startswith("rule/") else None
+            event = self._record(
+                m.group_id, "tier_budget_exhausted", f"{told}/{day}", {"rule": name}
+            )
+            if event is not None:
+                self._notify_soon([event])
+        LOG.info("tier_budget_exhausted", group=log.hid(m.group_id))
+        return False
+
+    def _tier_turns(self, group_id: str) -> int | None:
+        limits = self.tier_limits(group_id)
+        return None if limits is None else limits["max_agent_turns"]
+
     def visible_to_restricted(self, group_id: str | None) -> bool:
         """Whether the restricted tier's agent may see this group: a tier
         group (ADR-007 Decision 6), and only once it is its."""
@@ -2433,7 +2511,7 @@ class Engine:
             if inner_problem(inner) is not None:
                 return
             hop = self._received_hop(group.group_id, inner)
-            if hop > _max_turns(group.policy):
+            if hop > _max_turns(group.policy, self._tier_turns(group.group_id)):
                 await self._loop_guard(group, msg_id, identity, hop)
         except Exception as e:
             LOG.warning("loop_guard_failed", group=log.hid(group.group_id), error=type(e).__name__)
@@ -2606,7 +2684,7 @@ class Engine:
             # SPEC 10.3 on the hop alone, before and whatever the policy
             # decided: a pause only for what passed would tell a peer which of
             # its probes passed (SPEC 10.2).
-            if hop is not None and hop > _max_turns(group.policy):
+            if hop is not None and hop > _max_turns(group.policy, self._tier_turns(group.group_id)):
                 await self._loop_guard(group, msg_id, identity, hop)
             floor = _floor_inner(event)
             if floor is not None:
@@ -2973,7 +3051,7 @@ class Engine:
                 len(event["plaintext"]),
                 policy.get("owner"),
                 hop,
-                _max_turns(policy),
+                _max_turns(policy, self._tier_turns(group.group_id)),
                 addressed,
                 replayed=replayed,
                 drain_exempt=lambda: self._drain_exempt(group.group_id, identity),
@@ -2999,7 +3077,7 @@ class Engine:
                 len(event["plaintext"]),
                 policy.get("owner"),
                 hop,
-                _max_turns(policy),
+                _max_turns(policy, self._tier_turns(group.group_id)),
                 addressed,
                 replayed=replayed,
                 drain_exempt=lambda: self._drain_exempt(group.group_id, identity),
@@ -3049,7 +3127,7 @@ class Engine:
         triggers = decision.verdict is Verdict.DELIVER or (
             decision.verdict is Verdict.HOLD_FOR_APPROVAL
             and addressed
-            and hop <= _max_turns(policy)
+            and hop <= _max_turns(policy, self._tier_turns(group.group_id))
         )
         if granting is not None and trigger and triggers:
             # SPEC 9.3: the state is used only when it triggers (now, or once
@@ -3226,7 +3304,7 @@ class Engine:
             msg_id=msg_id,
             sender=sender,
             hop=hop,
-            max_agent_turns=_max_turns(group.policy),
+            max_agent_turns=_max_turns(group.policy, self._tier_turns(group.group_id)),
         )
         try:
             self.send_message(
@@ -4344,6 +4422,10 @@ class Engine:
             display_name=stored.sender.display_name if known is None else known.display_name,
         )
         delivery = replace(stored, sender=sender, trust_state=self._trust_state(stored.group_id))
+        if self.tier_limits(stored.group_id) is not None:
+            # A restricted tier's group: said on every delivery, and always
+            # with the §10.1 notice (ADR-007 Decision 6).
+            delivery = replace(delivery, tier="restricted", frame_text=True)
         if delivery.addressed_to_me:
             mine = self._triggered_adapter(stored.group_id, delivery) == adapter
             delivery = replace(delivery, addressed_to_me=mine)

@@ -659,6 +659,12 @@ class SafetyPolicy:
         self._violations: OrderedDict[tuple[str, str], deque[int]] = OrderedDict()
         self._alerted: dict[tuple[str, str], float] = {}
         self._purged_at = -math.inf
+        # A restricted tier's group's profile (ADR-007 Decision 6), or None:
+        # the engine sets it. A tier group's settings are clamped to it.
+        self.tier_limits: Callable[[str], Mapping[str, int] | None] = lambda _g: None
+        # Whether a tier group's daily budgets take this message (ADR-007
+        # Decision 6); the engine sets it. Everything passes without one.
+        self.tier_budget: Callable[[Inbound | Outbound], bool] = lambda _m: True
 
     def _now(self) -> int:
         return unix_seconds(self.clock)
@@ -666,7 +672,13 @@ class SafetyPolicy:
     # -- settings -----------------------------------------------------------
 
     def settings(self, group_id: str) -> Settings:
-        return self.defaults.merged(self.store.safety_overrides(group_id))
+        settings = self.defaults.merged(self.store.safety_overrides(group_id))
+        limits = self.tier_limits(group_id)
+        if limits is None:
+            return settings
+        from agentconnect.runtime.tier import clamp_settings  # noqa: PLC0415 - no cycle at import
+
+        return clamp_settings(settings, limits)
 
     def overrides(self, group_id: str) -> dict[str, Any]:
         return self.store.safety_overrides(group_id)
@@ -717,6 +729,11 @@ class SafetyPolicy:
             # allows: dropping its progress here is no violation. It never
             # triggers, so a flood costs only a bounded audit share.
             return drop("context_rate_limited" if unrequested else "rate_limited")
+        # A restricted tier's daily budgets, which the reconnect drain doesn't
+        # pass (ADR-007 Decision 6). Used up: dropped, and nothing tells the
+        # sender; it is no violation of its.
+        if not m.replayed and not self.tier_budget(m):
+            return drop("tier_budget")
         return None
 
     def inbound(self, m: Inbound) -> Decision:  # noqa: PLR0911, PLR0912
@@ -811,6 +828,8 @@ class SafetyPolicy:
             direction="out",
         ):
             return drop("rate_limited")
+        if not m.internal and not human and not self.tier_budget(m):
+            return drop("tier_budget")  # the restricted endpoint's sends (ADR-007 Decision 6)
         if not m.internal and not human and settings.approve_outbound and m.kind in HOLDABLE_KINDS:
             decision = self._hold(
                 m.group_id,

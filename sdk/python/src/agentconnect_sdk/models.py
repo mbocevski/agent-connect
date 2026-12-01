@@ -138,6 +138,9 @@ class Message:
     untrusted: bool = True
     frame_text: bool = True
     notice: str = ""
+    #: ``restricted`` in a restricted tier's group: the sender is a stranger
+    #: an open door let in, under low limits (ADR-007 Decision 6).
+    tier: str | None = None
 
     @property
     def parts(self) -> list[dict[str, Any]]:
@@ -320,6 +323,7 @@ def parse_payload(payload: Any) -> Message | Event:
             addressee=_strings(d.get("addressee", []), "addressee"),
             frame_text=d.get("frame_text") is not False,
             notice=notice if isinstance(notice := d.get("notice"), str) else "",
+            tier=tier if isinstance(tier := d.get("tier"), str) else None,
         )
     group = d.get("group")
     return Event(

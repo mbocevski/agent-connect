@@ -618,6 +618,9 @@ class GroupService:
         members = self._client.members(gid)
         staying = len(members) - len(self._client.pending_leaves(gid))
         limit = int(self._policy(gid).get("max_members", MAX_INSTANCES))
+        tier = e.tier_limits(group_id)
+        if tier is not None:
+            limit = min(limit, tier["max_members"])  # ADR-007 Decision 6: no replicas
         # An Add that merged already counts in the members until its Welcome
         # went out and its approval is done: count it once.
         leaves = {str(m["mailbox_id"]) for m in members}
