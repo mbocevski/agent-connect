@@ -149,6 +149,15 @@ class BridgeExecutor(AgentExecutor):
         to = _to_list(meta.get("to")) if isinstance(meta, dict) else None
         return to or ["*"]
 
+    def _one(self, to: list[str], follow_up: bool) -> str | None:
+        """The one member a request names, on its path or as the only
+        identity in metadata.to: it alone is triggered (SPEC 9.3), and only
+        its replies answer the request. A follow-up goes to its task's
+        responder as before."""
+        if self._member is not None or follow_up:
+            return self._member
+        return to[0] if len(to) == 1 and to[0] != "*" else None
+
     @override
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:  # noqa: PLR0912
         msg = context.message
@@ -164,10 +173,12 @@ class BridgeExecutor(AgentExecutor):
         to = [bound.responder] if bound is not None else self._recipients(msg)
         # A follow-up goes to the instance running the task (SPEC 9.4).
         instance = None if bound is None else bound.instance
+        one = self._one(to, bound is not None)
+        addressee = [one] if one is not None and bound is None else None
         replies: asyncio.Queue[Delivery] = asyncio.Queue()
         try:
             msg_id = await self._facade.adapter.send_to_group(
-                self._group_id, body, to, instance=instance
+                self._group_id, body, to, instance=instance, addressee=addressee
             )
         except Exception as e:
             code = getattr(e, "code", type(e).__name__)
@@ -176,7 +187,7 @@ class BridgeExecutor(AgentExecutor):
                 event_queue, context, TaskState.TASK_STATE_FAILED, f"not sent: {code}"
             )
             return
-        self._facade.wait(msg_id, replies, self._member)
+        self._facade.wait(msg_id, replies, one)
         task_mode = context.current_task is not None
         try:
             if isinstance(msg_id, SendReceipt) and msg_id.held:
@@ -516,7 +527,7 @@ class Facade:
 
     def wait(self, msg_id: str, replies: asyncio.Queue[Delivery], member: str | None) -> None:
         """Route replies to the request ``msg_id`` to ``replies``; only
-        ``member``'s, for a request on a member's path."""
+        ``member``'s, for a request that names one member."""
         self.waiters[msg_id] = replies
         if member is not None:
             self.members[msg_id] = member

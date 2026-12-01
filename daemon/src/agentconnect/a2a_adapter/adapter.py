@@ -405,18 +405,24 @@ class A2AAdapter:
         entry = self._cards.get(group_id, {}).get(identity)
         return None if entry is None else entry[1]
 
-    async def send_to_group(
+    async def send_to_group(  # noqa: PLR0913 - keyword-only options
         self,
         group_id: str,
         body: dict[str, Any],
         to: list[str],
+        *,
         kind: str = "a2a.message",
         instance: str | None = None,
+        addressee: list[str] | None = None,
     ) -> str:
         if self._send is None:
             msg = "the adapter has not been started"
             raise RuntimeError(msg)
-        return await self._send(group_id, body, to=to, kind=kind, instance=instance)
+        if addressee is None:
+            return await self._send(group_id, body, to=to, kind=kind, instance=instance)
+        return await self._send(
+            group_id, body, to=to, kind=kind, instance=instance, addressee=addressee
+        )
 
     # -- inbound -------------------------------------------------------------
 

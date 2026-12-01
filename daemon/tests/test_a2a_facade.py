@@ -168,9 +168,9 @@ async def test_a_failed_send_fails_the_task(setup: Any) -> None:
 
 async def test_task_events_and_a_closing_message(setup: Any) -> None:
     adapter, group, client = setup
-    running = asyncio.ensure_future(collect(client.send_message(user("go", to="ac:v0:one"))))
+    running = asyncio.ensure_future(collect(client.send_message(user("go", to=PEER))))
     (sent,) = await group.wait_for(1)
-    assert sent["to"] == ["ac:v0:one"]  # metadata.to as a single identity
+    assert sent["to"] == [PEER]  # metadata.to as a single identity: its replies only
     await answer(
         adapter,
         reply("sent-1", "a2a.task_status", {"taskId": {"not": "a string"}}, n=1),
@@ -235,10 +235,68 @@ async def test_a_member_addressed_request_takes_only_that_members_reply(setup: A
     await http.aclose()
 
 
-async def test_another_members_reply_to_a_member_request_is_context(tmp_path: Path) -> None:
+async def test_a_group_request_to_one_member_takes_only_that_members_reply(setup: Any) -> None:
+    """A group-path request whose metadata.to names one member is that
+    member's, as on the member path: it is sent with that member as the
+    addressee, and another member's reply can't stand in for its."""
+    adapter, group, client = setup
+    running = asyncio.ensure_future(collect(client.send_message(user("only PEER", to=[PEER]))))
+    (sent,) = await group.wait_for(1)
+    assert (sent["to"], sent["addressee"]) == ([PEER], [PEER])
+    await answer(
+        adapter,
+        reply(
+            "sent-1",
+            "a2a.message",
+            convert.to_json(convert.agent_text("not you", GID)),
+            sender="ac:v0:other",
+        ),
+        reply("sent-1", "a2a.message", convert.to_json(convert.agent_text("me", GID)), n=1),
+    )
+    (event,) = await asyncio.wait_for(running, 5)
+    assert event.message.parts[0].text == "me"
+    assert event.message.metadata["sender"] == PEER
+
+
+async def test_a_member_path_request_names_its_member_as_the_addressee(setup: Any) -> None:
+    adapter, group, _client = setup
+    card = AgentCard(name="x")
+    card.supported_interfaces.add(
+        url=adapter.facade.url(GID, PEER), protocol_binding="JSONRPC", protocol_version="1.0"
+    )
+    http = httpx.AsyncClient(headers={"Authorization": f"Bearer {adapter.facade_token}"})
+    member = ClientFactory(ClientConfig(httpx_client=http)).create(card)
+    running = asyncio.ensure_future(collect(member.send_message(user("just you"))))
+    try:
+        (sent,) = await group.wait_for(1)
+        assert (sent["to"], sent["addressee"]) == ([PEER], [PEER])
+    finally:
+        running.cancel()
+        await http.aclose()
+
+
+async def test_a_request_to_several_members_names_no_addressee(setup: Any) -> None:
+    """Several identities in metadata.to keep the group's floor rules: any
+    of them may answer."""
+    _adapter, group, client = setup
+    other = "ac:v0:other"
+    running = asyncio.ensure_future(collect(client.send_message(user("you two", to=[PEER, other]))))
+    try:
+        (sent,) = await group.wait_for(1)
+        assert sent["to"] == [PEER, other]
+        assert sent.get("addressee") is None
+    finally:
+        running.cancel()
+
+
+@pytest.mark.parametrize("path", ["member", "group"])
+async def test_another_members_reply_to_a_member_request_is_context(
+    tmp_path: Path, path: str
+) -> None:
     """SR-37: the facade doesn't take another member's reply to a request
-    on a member's path, so the adapter handles it as any other message: the
-    local agent gets it as context, not nothing."""
+    that names one member, on its path or in metadata.to, so the adapter
+    handles it as any other message: the local agent gets it as context, not
+    nothing."""
     agent = AgentServer(HelloWorldExecutor(), "hello")
     await agent.start()
     options = A2AOptions(
@@ -250,11 +308,14 @@ async def test_another_members_reply_to_a_member_request_is_context(tmp_path: Pa
     assert adapter.facade is not None
     card = AgentCard(name="x")
     card.supported_interfaces.add(
-        url=adapter.facade.url(GID, PEER), protocol_binding="JSONRPC", protocol_version="1.0"
+        url=adapter.facade.url(GID, PEER if path == "member" else None),
+        protocol_binding="JSONRPC",
+        protocol_version="1.0",
     )
     http = httpx.AsyncClient(headers={"Authorization": f"Bearer {adapter.facade_token}"})
     member = ClientFactory(ClientConfig(httpx_client=http)).create(card)
-    running = asyncio.ensure_future(collect(member.send_message(user("just you"))))
+    request = user("just you") if path == "member" else user("just you", to=[PEER])
+    running = asyncio.ensure_future(collect(member.send_message(request)))
     try:
         await group.wait_for(1)
         other = "ac:v0:other"
