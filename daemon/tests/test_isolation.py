@@ -624,3 +624,71 @@ def test_peer_refused_is_explained_by_the_cli() -> None:
     err = map_api_error(ApiClientError(403, "peer_refused", "user refused"))
     assert err.exit_code == EXIT_REFUSED
     assert "isolation.md" in err.message
+
+
+# -- the restricted tier's users (ADR-007 Decision 6) --------------------------------
+
+
+def test_restricted_users_are_their_own(short_dir: Path, rng: random.Random) -> None:
+    """A restricted user can't also be an agent or a human user, nor the
+    daemon's own: the restricted agent mustn't reach the main agent's token."""
+    agent, human, tier = _uid(rng), _uid(rng), _uid(rng)
+    while len({agent, human, tier}) < 3:
+        human, tier = _uid(rng, agent), _uid(rng, agent)
+    cfg = _setup(short_dir, rng)
+    for clash, msg in ((agent, "agent user"), (human, "human user"), (EUID, "daemon's own")):
+        with pytest.raises(IsolationError, match=msg):
+            check_config(cfg, EUID, {agent}, {human}, {clash})
+    check_config(cfg, EUID, {agent}, {human}, {tier})
+    with pytest.raises(IsolationError, match="restricted_dir"):
+        check_config(
+            cfg.with_overrides(isolation_restricted_dir=cfg.isolation_agent_dir),
+            EUID,
+            {agent},
+            {human},
+            {tier},
+        )
+
+
+def test_restricted_users_need_the_mode(short_dir: Path) -> None:
+    path = short_dir / "c.toml"
+    path.write_text('[isolation]\nrestricted_users = ["tier"]\n')
+    with pytest.raises(ConfigError, match="restricted_users"):
+        load_config(path, environ={}, data_dir=short_dir / "d", relay_url="ws://127.0.0.1:1")
+
+
+def test_the_restricted_socket_admits_only_restricted_users(
+    short_dir: Path, rng: random.Random
+) -> None:
+    agent, tier = _uid(rng), _uid(rng)
+    while tier == agent:
+        tier = _uid(rng, agent)
+    cfg = _setup(
+        short_dir,
+        rng,
+        isolation_agent_users=(str(agent),),
+        isolation_restricted_users=(str(tier),),
+        isolation_restricted_dir=short_dir / "tier",
+        isolation_restricted_group=str(GID),
+    )
+    peer = {"uid": agent}
+    gate = PeerGate.from_config(cfg, credentials=lambda _s: PeerCred(peer["uid"], GID, 42))
+    sock = object()
+
+    def connect(uid: int, *, restricted: bool) -> tuple[bool, bool, bool]:
+        peer["uid"] = uid
+        return in_connection(
+            lambda: (
+                gate.admit(FakeTransport(sock), restricted=restricted),
+                gate.human_allowed(),
+                gate.restricted_allowed(),
+            )
+        )
+
+    assert connect(tier, restricted=True) == (True, False, True)
+    assert connect(tier, restricted=False)[0] is False
+    for uid in (agent, EUID):
+        assert connect(uid, restricted=True)[0] is False
+    assert connect(agent, restricted=False) == (True, False, False)
+    off = PeerGate.from_config(cfg.with_overrides(isolation=False))
+    assert in_connection(off.restricted_allowed) is False

@@ -280,8 +280,15 @@ def facade_uids(cfg: Config) -> frozenset[int]:
     return frozenset(uids)
 
 
-def check_config(cfg: Config, euid: int, agent_uids: set[int], human_uids: set[int]) -> None:
+def check_config(
+    cfg: Config,
+    euid: int,
+    agent_uids: set[int],
+    human_uids: set[int],
+    restricted_uids: set[int] | None = None,
+) -> None:
     """The parts of the setup that don't need the filesystem."""
+    _check_restricted(cfg, euid, agent_uids, human_uids, restricted_uids or set())
     if euid == 0:
         msg = "isolation: don't run the daemon as root; run it as its own user"
         raise IsolationError(msg)
@@ -365,6 +372,24 @@ class _Transport(Protocol):
 _PEER: ContextVar[PeerCred | None] = ContextVar("agentconnect_api_peer", default=None)
 
 
+def _check_restricted(
+    cfg: Config, euid: int, agent_uids: set[int], human_uids: set[int], restricted: set[int]
+) -> None:
+    """The restricted tier's users are their own (ADR-007 Decision 6): the
+    restricted agent mustn't reach the main agent's token or directory."""
+    if restricted & agent_uids:
+        raise IsolationError("isolation: a restricted user can't also be an agent user")
+    if restricted & human_uids:
+        raise IsolationError("isolation: a restricted user can't also be a human user")
+    if euid in restricted:
+        raise IsolationError("isolation: the daemon's own user can't be a restricted user")
+    if restricted:
+        a, r = cfg.isolation_agent_dir, cfg.isolation_restricted_dir
+        if a == r or a in r.parents or r in a.parents:
+            msg = "isolation: restricted_dir must be apart from agent_dir"
+            raise IsolationError(msg)
+
+
 class PeerGate:
     """The API server's peer-credential checks. Every check passes when the
     separate-OS-user mode is off (the socket is 0600 then)."""
@@ -376,6 +401,7 @@ class PeerGate:
         runtime_uid: int = -1,
         agent_uids: Iterable[int] = (),
         human_uids: Iterable[int] = (),
+        restricted_uids: Iterable[int] = (),
         gid: int = -1,
         data_dir: Path | None = None,
         agent_dir: Path | None = None,
@@ -392,6 +418,8 @@ class PeerGate:
         self.data_dir, self.agent_dir = data_dir, agent_dir
         self._human = frozenset({runtime_uid, *human_uids})
         self._allowed = self._human | frozenset(agent_uids)
+        # The tier's users: only on the restricted socket, never the other.
+        self._restricted = frozenset(restricted_uids)
         self._credentials = credentials
 
     @classmethod
@@ -409,8 +437,9 @@ class PeerGate:
         euid = os.geteuid() if euid is None else euid
         agent_uids = {resolve_uid(u) for u in cfg.isolation_agent_users}
         human_uids = {resolve_uid(u) for u in cfg.isolation_human_users}
+        restricted_uids = {resolve_uid(u) for u in cfg.isolation_restricted_users}
         gid = resolve_gid(cfg.isolation_group)
-        check_config(cfg, euid, agent_uids, human_uids)
+        check_config(cfg, euid, agent_uids, human_uids, restricted_uids)
         check_data_dir(cfg.data_dir, euid)
         check_agent_dir(cfg.isolation_agent_dir, euid, gid)
         return cls(
@@ -418,6 +447,7 @@ class PeerGate:
             runtime_uid=euid,
             agent_uids=agent_uids,
             human_uids=human_uids,
+            restricted_uids=restricted_uids,
             gid=gid,
             data_dir=cfg.data_dir,
             agent_dir=cfg.isolation_agent_dir,
@@ -425,10 +455,12 @@ class PeerGate:
             config_locked=cfg.config_root_owned,
         )
 
-    def admit(self, transport: _Transport) -> bool:
-        """Check the connection's peer. ``False``: refuse it unread."""
+    def admit(self, transport: _Transport, *, restricted: bool = False) -> bool:
+        """Check the connection's peer. ``False``: refuse it unread. The
+        restricted socket admits only the tier's users, and the other socket
+        never admits them."""
         if not self.enabled:
-            return True
+            return not restricted
         sock = transport.get_extra_info("socket")
         try:
             if sock is None:
@@ -437,8 +469,9 @@ class PeerGate:
         except OSError:
             LOG.warning("api_peer_unknown")
             return False
-        if cred.uid not in self._allowed:
-            LOG.warning("api_peer_refused", uid=cred.uid, pid=cred.pid)
+        allowed = self._restricted if restricted else self._allowed
+        if cred.uid not in allowed:
+            LOG.warning("api_peer_refused", uid=cred.uid, pid=cred.pid, restricted=restricted)
             return False
         _PEER.set(cred)
         return True
@@ -448,6 +481,12 @@ class PeerGate:
         unless the mode is on (every peer is the daemon's own user then)."""
         cred = _PEER.get() if self.enabled else None
         return None if cred is None else cred.uid
+
+    def restricted_allowed(self) -> bool:
+        """Whether the current connection's peer may use the restricted
+        token: one of the tier's users, and never outside the mode."""
+        cred = _PEER.get() if self.enabled else None
+        return cred is not None and cred.uid in self._restricted
 
     def human_allowed(self) -> bool:
         """Whether the current connection's peer may use the human token."""
