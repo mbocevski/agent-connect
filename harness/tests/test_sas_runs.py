@@ -309,6 +309,10 @@ async def test_two_warnings_stop_and_the_count_survives_a_restart(
     assert stopped.value.code == "sas_stopped"
     # (m still holds a's last commitment, which no cancel message withdraws:
     # let it expire, as a human would wait before trying again.)
+    # Wait until it has arrived: a hold that lands after the clock moved gets a fresh
+    # timestamp and, on a frozen clock, never expires.
+    last = run(a, run_id).commitment
+    await m_node.wait(lambda: any(h.commitment == last for h in m_node.daemon.sas._held.values()))
     await advance(RUN_TIMEOUT_SECS + 1)
     await m_node.wait(lambda: not m_node.daemon.sas._held)
     await a.restart()
