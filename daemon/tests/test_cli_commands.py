@@ -1849,6 +1849,7 @@ def test_a_pins_preview_names_the_connections_it_moves(fake: Fake) -> None:
             "rule": "door",
             "ends_before": 4600,
             "lifetime_after_secs": None,
+            "reveals_group": False,
         }
     ]
     fake.routes |= {

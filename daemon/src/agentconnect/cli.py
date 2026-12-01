@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import math
 import re
@@ -2253,9 +2254,17 @@ def _commit_rule(
     return _commit_rule_moves(config, body, yes=yes, as_json=as_json)[0]
 
 
+def _commit_rule_noted(
+    config: Path | None, body: dict[str, Any], *, yes: bool, as_json: bool
+) -> dict[str, Any]:
+    """:func:`_commit_rule`, with the preview's notes on the rule it returns."""
+    rule, _moves, notes = _commit_rule_moves(config, body, yes=yes, as_json=as_json)
+    return {**rule, "notes": notes}
+
+
 def _commit_rule_moves(
     config: Path | None, body: dict[str, Any], *, yes: bool, as_json: bool
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     """:func:`_commit_rule`, and the connections the change moves to the
     pinned rule, which the preview names (ADR-007 Decision 4)."""
     _require_yes(as_json, yes, f"{body['action']} a rule")
@@ -2291,10 +2300,16 @@ def _commit_rule_moves(
             f"{before} -> {after}",
             as_json=as_json,
         )
+        if m.get("reveals_group"):
+            _say(
+                "    and takes the group out of the restricted tier: your main agent sees it, "
+                "and its messages, from then on",
+                as_json=as_json,
+            )
     if not _confirm(f"{body['action'].capitalize()} {body['name']}?", yes=yes, as_json=as_json):
         raise CliError("declined", "nothing changed", EXIT_REFUSED)
     rule = api.request("POST", "/v0/trust/rules", {**body, "hash": preview["hash"]})
-    return rule, moves
+    return rule, moves, [str(n) for n in preview.get("notes", [])]
 
 
 def _lifetime(raw: str | None) -> int | Literal["keep"] | None:
@@ -2541,6 +2556,65 @@ def introduce(
                 f"Introduced {clean(out['introduced'])} to {clean(out['recipient'])}, "
                 f"valid until {_when(out['expires_at'])}."
             )
+
+
+@trust_rule_add_app.command(
+    "open",
+    help="Open a listing's door to any agent that knocks: each is connected without asking "
+    "you, into the restricted tier, under the restricted profile (ADR-007). Needs the "
+    "separate-OS-user mode and a restricted tier (isolation.restricted_users). Assume you are "
+    f"being probed: keep the caps and the lifetime tight. {HUMAN_ONLY_HELP}",
+)
+def trust_rule_add_open(  # noqa: PLR0913, PLR0917 - one option per setting
+    name: str,
+    listing: Annotated[
+        str | None,
+        typer.Option(
+            "--listing",
+            help="<directory host>/a/<name>; by default this daemon's listing.",
+        ),
+    ] = None,
+    new_per_hour: Annotated[int | None, typer.Option(help="New connections an hour.")] = None,
+    new_per_day: Annotated[int | None, typer.Option(help="New connections a day.")] = None,
+    open_at_once: Annotated[int | None, typer.Option(help="Connections open at once.")] = None,
+    lifetime: Annotated[
+        int | None, typer.Option(help="A connection's lifetime in seconds (at most 7 days).")
+    ] = None,
+    purpose: Annotated[str | None, typer.Option(help="One line: what the rule is for.")] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    from agentconnect.runtime.trust import OPEN  # noqa: PLC0415 - only here
+
+    with guard(as_json):
+        api = connect(config, human=True)
+        if listing is None:
+            current = api.request("GET", "/v0/listing")["listing"]
+            if current is None:
+                msg = "this daemon has no listing: name one with --listing"
+                raise CliError("no_listing", msg, EXIT_USAGE)
+            fields = {"directory": current["directory"], "name": current["name"]}
+        else:
+            host, sep, rest = listing.partition("/a/")
+            if not sep or not host or not rest:
+                raise CliError("bad_request", "--listing is <host>/a/<name>", EXIT_USAGE)
+            fields = {"directory": host, "name": rest}
+        body: dict[str, Any] = {"action": "create", "name": name, "kind": OPEN.name}
+        body["fields"] = fields
+        given = {"new_per_hour": new_per_hour, "new_per_day": new_per_day}
+        given |= {"open_at_once": open_at_once, "lifetime_secs": lifetime}
+        caps = {k: v for k, v in given.items() if v is not None}
+        if caps:
+            body["caps"] = {**dataclasses.asdict(OPEN.default_caps), **caps}
+        if purpose is not None:
+            body["purpose"] = purpose
+        # The probing warning is in the JSON too, for a script to log.
+        rule = _commit_rule_noted(config, body, yes=yes, as_json=as_json)
+        if as_json:
+            emit_json(rule)
+        else:
+            typer.echo(f"Created {name}.")
 
 
 @trust_app.command(
@@ -2793,7 +2867,7 @@ def trust_pin(
         entries.append({**key, "label": label})
         body: dict[str, Any] = {"name": PINNED_RULE, "fields": {"entries": entries}}
         body |= {"action": "create", "kind": "pinned"} if rule is None else {"action": "change"}
-        out, moved = _commit_rule_moves(config, body, yes=yes, as_json=as_json)
+        out, moved, _notes = _commit_rule_moves(config, body, yes=yes, as_json=as_json)
         if as_json:
             emit_json({"rule": out, "moved": moved})
             return
@@ -2873,13 +2947,20 @@ def trust_rule_enable(
 @trust_rule_app.command(
     "disable", help=f"Stop a rule at once. Works in any mode. {HUMAN_ONLY_HELP}"
 )
-def trust_rule_disable(
+def trust_rule_disable(  # noqa: PLR0913, PLR0917 - one option per setting
     name: str,
     end_connections: Annotated[
         bool,
         typer.Option(
             "--end-connections",
             help="The kill switch: also end every connection the rule made, at once.",
+        ),
+    ] = False,
+    withdraw: Annotated[
+        bool,
+        typer.Option(
+            "--withdraw",
+            help="An open rule: also withdraw its listing, so the relay refuses knocks.",
         ),
     ] = False,
     yes: YesOpt = False,
@@ -2893,6 +2974,8 @@ def trust_rule_disable(
             if not _confirm(f"Disable {name} and end its connections?", yes=yes, as_json=as_json):
                 raise CliError("declined", "nothing changed", EXIT_REFUSED)
             body["end_connections"] = True
+        if withdraw:
+            body["withdraw"] = True
         path = f"/v0/trust/rules/{name}/disable"
         rule = connect(config, human=True).request("POST", path, body)
         if as_json:

@@ -1380,6 +1380,7 @@ class RuleService:
             if c["rule"] == PINNED.name or c["ending"] is not None or not self._settled(c):
                 continue
             if _pinned(pinned["fields"], Request("knock", str(c["identity"]))) is Anchor.HOLDS:
+                group = self._engine.store.group(str(c["group_id"]))
                 moves.append(
                     {
                         "group_id": c["group_id"],
@@ -1387,6 +1388,10 @@ class RuleService:
                         "rule": c["rule"],
                         "ends_before": self.ends_at(c),
                         "lifetime_after_secs": pinned["caps"]["lifetime_secs"],
+                        # Pinning is the only way out of the restricted tier
+                        # (ADR-007 Decision 6): the group becomes the main
+                        # agent's, from now on.
+                        "reveals_group": group is not None and group.tier,
                     }
                 )
         return tuple(sorted(moves, key=lambda m: (m["group_id"], m["identity"])))
@@ -1484,16 +1489,38 @@ class RuleService:
         await self._record(plan.action, plan.name, plan.before, plan.after, moves=plan.moves)
         return self._existing(plan.name)
 
-    async def disable(self, name: str, *, end_connections: bool = False) -> dict[str, Any]:
+    async def disable(
+        self, name: str, *, end_connections: bool = False, withdraw: bool = False
+    ) -> dict[str, Any]:
         """Takes no preview: stopping a rule mustn't wait for anything.
         ``end_connections`` is the kill switch (ADR-007 Decision 8): in the
         same transaction every live connection the rule made stops
         delivering both ways and its removal is queued. Later requests wait
-        for the human; a listing's door stays registered."""
+        for the human; a listing's door stays registered, unless
+        ``withdraw`` (an open rule's only): then, once the rule is off, its
+        listing is withdrawn too, and the relay answers knocks
+        ``door_not_open``."""
         before = self._existing(name)
+        if withdraw and before["kind"] != OPEN.name:
+            raise _bad("withdraw takes an open rule: its listing is the one withdrawn")
         after = {**before, "enabled": False}
         await self._record("disable", name, before, after, end_connections=end_connections)
-        return self._existing(name)
+        rule = self._existing(name)
+        if withdraw:
+            rule["withdrawal"] = await self._withdraw(before["fields"])
+        return rule
+
+    async def _withdraw(self, listing: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Withdraw this daemon's listing if it is the open rule's; ``None``
+        when there is none to withdraw."""
+        manager = self._engine.listings
+        row = manager.withdrawable()
+        if row is None or (row["directory"], row["name"]) != (
+            listing["directory"],
+            listing["name"],
+        ):
+            return None
+        return await manager.withdraw(human=True)
 
     async def remove(self, name: str) -> dict[str, Any]:
         before = self._existing(name)
@@ -1531,6 +1558,8 @@ class RuleService:
                         rule_hash=str(rule_hash(after)),
                         expires_at=self.expiry(name, now),
                     )
+                    if move["reveals_group"]:
+                        engine.store.update_group(str(move["group_id"]), tier=False)
             if end_connections:
                 for c in engine.store.open_auto_connections():
                     if c["rule"] == name:

@@ -148,3 +148,71 @@ def test_disabling_and_ending_connections_says_so_to_the_daemon_once_agreed(
     result = run("disable", "r1", "--end-connections", input="y\n")
     assert result.exit_code == 0, result.output
     assert daemon.calls == [("POST /v0/trust/rules/r1/disable", {"end_connections": True})]
+
+
+OPEN_RULE = {
+    **RULE,
+    "name": "door",
+    "kind": "open",
+    "profile": "restricted",
+    "fields": {"directory": "directory.example.org", "name": "helper"},
+}
+PROBING = "Assume you are being probed: keep the caps and the lifetime tight."
+
+
+def test_adding_an_open_door_shows_the_probing_warning_and_opens_this_daemons_listing(
+    daemon: Daemon,
+) -> None:
+    daemon.routes |= {
+        "GET /v0/listing": {"listing": {"directory": "directory.example.org", "name": "helper"}},
+        "POST /v0/trust/rules/preview": {
+            **PREVIEW,
+            "action": "create",
+            "before": None,
+            "after": OPEN_RULE,
+            "widens": True,
+            "notes": [PROBING],
+        },
+        "POST /v0/trust/rules": OPEN_RULE,
+    }
+    result = run("add", "open", "door", "--new-per-hour", "2", input="y\n")
+    assert result.exit_code == 0, result.output
+    assert PROBING in result.output
+    body = daemon.changed()[0][1]
+    assert body["kind"] == "open"
+    assert body["fields"] == OPEN_RULE["fields"]
+    assert body["caps"] == {
+        "new_per_hour": 2,
+        "new_per_day": 24,
+        "open_at_once": 16,
+        "lifetime_secs": 86_400,
+    }
+    # Scripted: --yes and --json work, and the JSON carries the notes too.
+    daemon.calls.clear()
+    result = run("add", "open", "door", "--listing", "d.example.org/a/x", "--yes", "--json")
+    assert result.exit_code == 0, result.output
+    assert daemon.changed()[0][1]["fields"] == {"directory": "d.example.org", "name": "x"}
+    assert json.loads(result.stdout)["notes"] == [PROBING]
+
+
+@pytest.mark.parametrize("listing", ["nothing-here", "/a/x", "host/a/"])
+def test_a_bad_listing_is_refused_before_the_daemon_hears_of_it(
+    daemon: Daemon, listing: str
+) -> None:
+    result = run("add", "open", "door", "--listing", listing, "--yes")
+    assert result.exit_code == 2
+    assert daemon.calls == []
+
+
+def test_an_open_door_needs_a_listing(daemon: Daemon) -> None:
+    daemon.routes["GET /v0/listing"] = {"listing": None}
+    result = run("add", "open", "door", "--yes")
+    assert result.exit_code == 2
+    assert "no listing" in result.output
+
+
+def test_disabling_with_withdraw_says_so_to_the_daemon(daemon: Daemon) -> None:
+    daemon.routes["POST /v0/trust/rules/door/disable"] = {**OPEN_RULE, "withdrawal": None}
+    result = run("disable", "door", "--withdraw")
+    assert result.exit_code == 0, result.output
+    assert daemon.calls == [("POST /v0/trust/rules/door/disable", {"withdraw": True})]

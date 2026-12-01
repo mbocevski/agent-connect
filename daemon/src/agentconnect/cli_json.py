@@ -193,6 +193,7 @@ MOVE: dict[str, Any] = {
     "rule": "str",
     "ends_before": Opt("int"),
     "lifetime_after_secs": Opt("int"),
+    "reveals_group": "bool",
 }
 RULE: dict[str, Any] = {
     "name": "str",
@@ -428,10 +429,11 @@ SCHEMAS: dict[str, Any] = {
     "trust rule list": {"rules": [RULE]},
     "trust rule show": RULE,
     "trust rule enable": RULE,
-    "trust rule disable": RULE,
+    "trust rule disable": {**RULE, "withdrawal?": Opt("object")},
     "trust rule remove": {"name": "str", "status": "str"},
     "trust rule change": RULE,
     "trust rule add owner-domain": RULE,
+    "trust rule add open": {**RULE, "notes": ["str"]},
     "trust claim-domain": CLAIM,
     "trust rule add introductions": RULE,
     "trust allow-agent-introductions": {"group_id": "str", "agent_may_introduce": "bool"},

@@ -187,3 +187,47 @@ async def test_a_listing_with_the_open_door_sentence_takes_an_open_rule(rt: Runt
     _mode(rt)
     _listing(rt, f"A helpful agent. {OPEN_DOOR_SENTENCE}")
     assert rt._engine.rules.preview(_body())["after"]["kind"] == "open"
+
+
+async def _open_rule(rt: Runtime) -> None:
+    _mode(rt)
+    preview = rt._engine.rules.preview(_body())
+    await rt._engine.rules.commit({**_body(), "hash": preview["hash"]})
+
+
+async def test_disabling_with_withdraw_takes_the_listing_back_too(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _open_rule(rt)
+    manager = rt._engine.listings
+    calls: list[dict[str, Any]] = []
+
+    async def withdraw(**kw: Any) -> dict[str, Any]:
+        calls.append(kw)
+        return {"state": "withdrawn"}
+
+    monkeypatch.setattr(manager, "withdraw", withdraw)
+    monkeypatch.setattr(manager, "withdrawable", lambda: {**LISTING})
+    rule = await rt._engine.rules.disable("door", end_connections=True, withdraw=True)
+    assert rule["enabled"] is False
+    assert rule["withdrawal"] == {"state": "withdrawn"}
+    assert calls == [{"human": True}]
+
+
+async def test_withdraw_leaves_another_listing_and_needs_an_open_rule(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _open_rule(rt)
+    manager = rt._engine.listings
+    monkeypatch.setattr(manager, "withdrawable", lambda: {"directory": DIR, "name": "other"})
+    rule = await rt._engine.rules.disable("door", withdraw=True)
+    assert rule["withdrawal"] is None
+    monkeypatch.setattr(manager, "withdrawable", lambda: None)
+    assert (await rt._engine.rules.disable("door", withdraw=True))["withdrawal"] is None
+    pinned = {"action": "create", "name": "pinned", "kind": "pinned"}
+    pinned["fields"] = {"entries": [{"fingerprint": "0" * 32}]}
+    preview = rt._engine.rules.preview(pinned)
+    await rt._engine.rules.commit({**pinned, "hash": preview["hash"]})
+    with pytest.raises(ApiError) as e:
+        await rt._engine.rules.disable("pinned", withdraw=True)
+    assert e.value.code == "bad_request"

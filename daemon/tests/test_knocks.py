@@ -3019,6 +3019,7 @@ async def test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust(
             "rule": "door",
             "ends_before": before["approved_at"] + 600,
             "lifetime_after_secs": 7200,
+            "reveals_group": False,
         }
     ]
     await owner.engine.rules.commit({**body, "hash": preview["hash"]})
@@ -4307,3 +4308,35 @@ async def test_an_open_rule_opens_its_own_listing_only(world: World) -> None:
     put_open(owner, name="another-listing")
     row = await rule_knock(world, owner, world.knocker_client())
     assert (row["status"], row["rule"]) == ("pending", None)
+
+
+async def test_pinning_a_tier_peer_is_the_way_out_and_reveals_its_group(world: World) -> None:
+    """A pin moves the stranger's connection to the pinned rule and makes its
+    group the main agent's from then on; the preview says so first. A SAS
+    run doesn't: its anchor, profile and lifetime stay."""
+    owner = world.node("owner")
+    open_door_on(owner)
+    put_open(owner)
+    bob = world.knocker_client()
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    before = owner.engine.store.auto_connections(gid)[bob.identity]
+    owner.engine.store.set_verified(gid, bob.identity, True)
+    after_sas = owner.engine.store.auto_connections(gid)[bob.identity]
+    assert (after_sas["anchor"], after_sas["expires_at"]) == ("open", before["expires_at"])
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    assert group.tier
+    body = {"action": "create", "name": "pinned", "kind": "pinned"}
+    body["fields"] = {"entries": [{"identity": bob.identity}]}
+    preview = owner.engine.rules.preview(body)
+    (move,) = preview["moves"]
+    assert (move["group_id"], move["reveals_group"]) == (gid, True)
+    await owner.engine.rules.commit({**body, "hash": preview["hash"]})
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    assert not group.tier
+    moved = owner.engine.store.auto_connections(gid)[bob.identity]
+    assert (moved["rule"], moved["anchor"]) == ("pinned", "pinned")
+    assert [g["group_id"] for g in (await owner.rt.agent.list_groups())["groups"]] == [gid]
