@@ -4,6 +4,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Coverage gates (see TESTING.md)
 cov_core := "90"
+cov_runtime := "90"
 cov_relay := "80"
 cov_directory := "80"
 cov_python := "85"
@@ -74,6 +75,7 @@ test-py: build-relay-dev
 # Regenerate the core test vectors in testdata/ (review the diff before committing)
 vectors:
     AC_REGENERATE_VECTORS=1 cargo test -p agentconnect-core --lib --locked vectors
+    uv run --all-packages --frozen python scripts/gen_runtime_vectors.py
 
 # Contract data: every testdata/ file is in MANIFEST.json and used by its suites
 contract:
@@ -184,18 +186,19 @@ cov: cov-rust cov-py
 
 # Coverage gates plus the ratchet against coverage-baseline.json
 cov-rust: _cov-rust-run
-    uv run --no-project python scripts/cov_ratchet.py check core=target/cov/core.json relay=target/cov/relay.json directory=target/cov/directory.json
+    uv run --no-project python scripts/cov_ratchet.py check core=target/cov/core.json runtime=target/cov/runtime.json relay=target/cov/relay.json directory=target/cov/directory.json
 
 cov-py: _cov-py-run
     uv run --no-project python scripts/cov_ratchet.py check python=target/cov/python.json
 
 # Rewrite coverage-baseline.json from a fresh run. Commit it in the PR that raises coverage.
 cov-baseline: _cov-rust-run _cov-py-run
-    uv run --no-project python scripts/cov_ratchet.py update core=target/cov/core.json relay=target/cov/relay.json directory=target/cov/directory.json python=target/cov/python.json
+    uv run --no-project python scripts/cov_ratchet.py update core=target/cov/core.json runtime=target/cov/runtime.json relay=target/cov/relay.json directory=target/cov/directory.json python=target/cov/python.json
 
 _cov-rust-run:
     mkdir -p target/cov
     cargo llvm-cov nextest -p agentconnect-core --locked --fail-under-lines {{ cov_core }} --json --summary-only --output-path target/cov/core.json
+    cargo llvm-cov nextest -p agentconnect-runtime --locked --fail-under-lines {{ cov_runtime }} --json --summary-only --output-path target/cov/runtime.json
     cargo llvm-cov nextest -p agentconnect-relay --locked --fail-under-lines {{ cov_relay }} --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path target/cov/relay.json
     cargo llvm-cov nextest -p agentconnect-directory --locked --fail-under-lines {{ cov_directory }} --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path target/cov/directory.json
 

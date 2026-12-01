@@ -126,6 +126,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentconnect-runtime"
+version = "0.1.0-alpha.5.dev.0"
+dependencies = [
+ "agentconnect-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -136,8 +136,9 @@ Python. Don't use `pip install` or global venvs.
 ## Commits, changelog, PRs
 
 - [Conventional Commits](https://www.conventionalcommits.org/):
-  `<type>(<scope>): <subject>`. Scopes: `spec`, `core`, `relay`, `directory`, `daemon`,
-  `a2a`, `mcp`, `sdk`, `web`, `policy`, `group`, `ci`, `docs`, `deps`.
+  `<type>(<scope>): <subject>`. Scopes: `spec`, `core`, `runtime`, `relay`,
+  `directory`, `daemon`, `a2a`, `mcp`, `sdk`, `web`, `policy`, `group`, `ci`,
+  `docs`, `deps`.
 - Add every user-visible change as a fragment file,
   `changelog.d/<slug>.<section>.md`, with one bullet in it, where `<section>`
   is `added`, `changed`, `deprecated`, `removed`, `fixed` or `security`

@@ -282,6 +282,7 @@ Tests keep the sources honest:
 | Component | Gate (`just cov`) | Metric |
 |---|---|---|
 | `core` | >= 90% | lines (`cargo llvm-cov`) |
+| `runtime` | >= 90% | lines (`cargo llvm-cov`) |
 | `relay` | >= 80% | lines (`cargo llvm-cov`, `main.rs` excluded) |
 | `directory` | >= 80% | lines (`cargo llvm-cov`; `main.rs` excluded, and `postgres.rs`, which `just test-int` covers) |
 | Python | >= 85% | lines + branches (`coverage.py`, `branch = true`) |

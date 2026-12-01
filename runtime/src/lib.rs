@@ -1,0 +1,49 @@
+//! The AgentConnect runtime in Rust (ADR-011): what `agentconnect/runtime/`
+//! does in Python today, written once for every host.
+//!
+//! The runtime owns the state machines and their order of operations. It
+//! makes no OS calls of its own and listens on no socket: everything it
+//! needs from its host comes through the [`platform`] traits, each with a
+//! test implementation and, where it is thin, a native one.
+//!
+//! Ported so far (ADR-011, phase 1), each with the Python module's tests:
+//!
+//! - [`backoff`]: exponential backoff with jitter (`agentconnect.backoff`)
+//! - [`limits`]: the SPEC §10.2 endpoint limits and the §7.2 kind, part and
+//!   depth checks (`agentconnect.limits`)
+//!
+//! "The same behaviour" is checked, not only asserted: the Python modules
+//! write their answers for seeded random and edge inputs to
+//! `testdata/runtime-leaves.json` (`scripts/gen_runtime_vectors.py`), and
+//! `tests/leaf_vectors.rs` checks that this crate answers the same.
+//!
+//! # Design rules from spike A
+//!
+//! Spike A (`docs/spikes/rust-python-boundary.md`) found that a Rust runtime
+//! driving Python adapters keeps every guarantee the Python runtime gives
+//! only under three rules, which the single-threaded Python runtime never
+//! needed. They are rules on this crate's types, not on review:
+//!
+//! 1. **One batching dispatcher crosses into Python.** Every call from the
+//!    runtime into Python, and every result a Python handler hands back,
+//!    goes through one dispatcher thread that takes the GIL once per batch.
+//!    No `tokio` worker takes the GIL per hand-over or per completion.
+//! 2. **No call into Python while the store lock is held.** The lock order
+//!    is the GIL before the store lock, everywhere. [`platform::Storage`]
+//!    makes this a type: a transaction is a synchronous closure, so it
+//!    can't await, and so can't wait on the dispatcher, while it holds the
+//!    store.
+//! 3. **Steps atomic with adapter code run on the Python loop thread.** The
+//!    end of a connection (dropping pending rows, `withdraw` from every
+//!    adapter) is one loop callback, and each hand-over starts with a check
+//!    on the loop thread, then starts the handler eagerly.
+//!
+//! And `aclose()` waits for the handlers it cancelled to stop, not only
+//! for its own workers. The harness's `rust` host runs the #212 scenarios
+//! and pi-connect's unchanged, with `faulthandler` on (harness/CONTRACT.md).
+
+#![warn(clippy::pedantic, missing_docs)]
+
+pub mod backoff;
+pub mod limits;
+pub mod platform;

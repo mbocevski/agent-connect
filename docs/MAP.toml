@@ -351,3 +351,11 @@ name = "harness"
 paths = ["harness/**"]
 doc = "TESTING.md"
 readme = false
+
+# The Rust runtime of ADR-011: not wired to any host yet, so not in the
+# README's Status section.
+[[component]]
+name = "rust-runtime"
+paths = ["runtime/**"]
+doc = "docs/adr/011-runtime-in-rust.md"
+readme = false

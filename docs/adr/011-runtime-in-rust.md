@@ -218,6 +218,9 @@ contract.
 - **Phase 1: seams and leaves.** The platform traits, the storage over the
   existing databases (same schema), the relay client, and the leaf modules:
   limits, the safety policy, backoff, identity, config types.
+  Started in `runtime/`: the platform traits, each with a test
+  implementation, and backoff and limits ported with their tests. The
+  crate docs state spike A's conditions as design rules.
 - **Phase 2: the engine, by path.** Receive and the processing journal;
   send and the outbox; groups (create, invite, join, commit, leave,
   remove); the SAS run; floor control; knocks and listings; **trust and

@@ -1,0 +1,24 @@
+[package]
+name = "agentconnect-runtime"
+description = "The AgentConnect runtime, host-agnostic (ADR-011): its platform seams and the modules ported from the Python runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentconnect-core.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

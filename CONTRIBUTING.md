@@ -21,8 +21,8 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
 1. Branch from `main`: `git switch -c feat/<topic>`.
 2. Commit using [Conventional Commits](https://www.conventionalcommits.org/).
    The `commit-msg` hook checks the type and scope. Scopes: `spec`, `core`,
-   `relay`, `directory`, `daemon`, `a2a`, `mcp`, `sdk`, `web`, `policy`,
-   `group`, `ci`, `docs`, `deps`.
+   `runtime`, `relay`, `directory`, `daemon`, `a2a`, `mcp`, `sdk`, `web`,
+   `policy`, `group`, `ci`, `docs`, `deps`.
 3. Add a changelog fragment for a user-facing change:
    `changelog.d/<slug>.<section>.md` with one bullet (format and sections in
    [`changelog.d/README.md`](changelog.d/README.md)). Don't edit
