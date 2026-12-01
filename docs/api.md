@@ -1412,7 +1412,7 @@ Response:
 
 ### `POST /v0/trust/rules/{name}/disable`
 
-Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode. `end_connections: true` is the kill switch: in the same transaction every live connection the rule made stops delivering both ways, and the removal of its peer's instances is queued. Sends to its group are refused (`not_sent`) until that lands; if it fails for good, the human gets `auto_connection_end_failed` and they stay refused until the human revokes the connection again. Later requests wait for the human, and a listing's door stays registered.
+Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode. `end_connections: true` is the kill switch: in the same transaction every live connection the rule made stops delivering both ways, and the removal of its peer's instances is queued. Sends to its group are refused (`not_sent`) until that lands; if it fails for good, the human gets `auto_connection_end_failed` and they stay refused until the human revokes the connection again. Later requests wait for the human, and a listing's door stays registered, unless `withdraw_listing: true` (an open rule only): once the rule is off its listing is withdrawn as with `POST /v0/listing/withdraw`, whose answer is `withdrawal` (`null` when this daemon's listing isn't the rule's), and the relay then answers knocks `door_not_open`.
 
 Needs the **human token**.
 
@@ -1420,7 +1420,8 @@ Request body:
 
 ```text
 {
-  "end_connections"?: bool
+  "end_connections"?: bool,
+  "withdraw_listing"?: bool
 }
 ```
 
@@ -1441,7 +1442,8 @@ Response:
   },
   "profile": str,
   "purpose": str | null,
-  "fields": object
+  "fields": object,
+  "withdrawal"?: object | null
 }
 ```
 

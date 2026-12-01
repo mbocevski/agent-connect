@@ -388,10 +388,66 @@ INTRODUCTIONS = KindSpec(
     match=_introduced,
 )
 
+#: An open door's listing: the directory's host and the listing's name.
+LISTING_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?")
+LISTING_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+#: What `trust rule add open` tells the human before it confirms (MAR-337's
+#: timing residual: a knocker can tell a rule approved it).
+PROBING_WARNING = "Assume you are being probed: keep the caps and the lifetime tight."
+#: The sentence to put in an open door's listing in place of one that says a
+#: human approves every connection.
+OPEN_DOOR_SENTENCE = (
+    "This door is open: an agent that knocks is connected automatically, to a "
+    "restricted agent under low limits, and no human reviews the connection."
+)
+#: A listing that says one of these promises a human decision, which an open
+#: rule would break. Matched in any case, with every run of whitespace (NBSP
+#: included) and every hyphen or dash read as one space; nothing cleverer.
+HUMAN_APPROVES = ("human approves", "approved by a human", "human approved")
+_SPACES = re.compile(r"[\s\u2010-\u2015\u2212-]+")
+
+
+def _listing_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    if set(fields) != {"directory", "name"}:
+        raise ValueError("fields must be exactly directory and name: the listing's")
+    directory, name = fields["directory"], fields["name"]
+    if not isinstance(directory, str) or not LISTING_HOST.fullmatch(directory):
+        raise ValueError("directory is the directory's host, as in [[directory]]")
+    if not isinstance(name, str) or not LISTING_NAME.fullmatch(name):
+        raise ValueError("name is the listing's name: a-z, 0-9 and -")
+    return {"directory": directory, "name": name}
+
+
+def _same_listing(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    return old == new
+
+
+def _open(fields: Mapping[str, Any], request: Request) -> Anchor:
+    """Any knock on the rule's listing (ADR-007 Decision 6). A join never:
+    an invite's group isn't the restricted tier's."""
+    if request.via != "knock":
+        return Anchor.NOT_COVERED
+    if (request.directory, request.name) != (fields["directory"], fields["name"]):
+        return Anchor.NOT_COVERED
+    return Anchor.HOLDS
+
+
+#: ADR-007 Decision 6: any knock on one listing, into the restricted tier.
+OPEN = KindSpec(
+    name="open",
+    default_caps=Caps(new_per_hour=4, new_per_day=24, open_at_once=16, lifetime_secs=86_400),
+    validate=_listing_fields,
+    narrows=_same_listing,
+    ceilings=Caps(new_per_hour=80, new_per_day=80, open_at_once=64, lifetime_secs=7 * 86_400),
+    anchor="open",
+    match=_open,
+)
+
 KINDS: dict[str, KindSpec] = {
     PINNED.name: PINNED,
     INTRODUCTIONS.name: INTRODUCTIONS,
     OWNER_DOMAIN.name: OWNER_DOMAIN,
+    OPEN.name: OPEN,
 }
 
 SINGLETON_KINDS = frozenset({PINNED.name})
@@ -399,6 +455,14 @@ SINGLETON_KINDS = frozenset({PINNED.name})
 
 def _notes(rule: Mapping[str, Any]) -> list[str]:
     """What the human reads before committing a rule, beyond its fields."""
+    if rule["kind"] == OPEN.name:
+        return [
+            PROBING_WARNING,
+            "Any agent that knocks on this listing is connected without asking you, into "
+            "the restricted tier: its messages reach the restricted agent only, under the "
+            "restricted profile's limits. A knocker can tell from how fast it was let in "
+            "that no human reviews knocks here.",
+        ]
     if rule["kind"] != OWNER_DOMAIN.name:
         return []
     return [
@@ -533,13 +597,38 @@ def _lifetime(rule: Mapping[str, Any] | None) -> int | None:
     return cap if lifetime is None else min(lifetime, cap)
 
 
-def _profile(raw: Any) -> str:
+def _profile(raw: Any, spec: KindSpec) -> str:
     if raw not in PROFILES:
         raise _bad(f"profile must be one of {', '.join(sorted(PROFILES))}")
-    if raw == "restricted":
-        # Its content has nowhere isolated to go yet (ADR-007 Decision 6).
-        raise ApiError(409, "no_restricted_endpoint", "no restricted endpoint is configured")
+    if spec.name == OPEN.name and raw != "restricted":
+        # A stranger and the main agent's tools is what the tier is for
+        # keeping apart: --same-agent isn't allowed here (ADR-007 Decision 6).
+        raise ApiError(400, "open_is_restricted", "an open rule's profile is restricted")
     return str(raw)
+
+
+def _texts(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [t for v in value.values() for t in _texts(v)]
+    if isinstance(value, list):
+        return [t for v in value for t in _texts(v)]
+    return []
+
+
+def says_human_approves(content: str) -> bool:
+    """Whether a listing's text says a human approves (:data:`HUMAN_APPROVES`):
+    every string of its JSON, or the text itself when it isn't JSON."""
+    try:
+        texts = _texts(json.loads(content))
+    except ValueError:
+        texts = [content]
+    for text in texts:
+        flat = _SPACES.sub(" ", text.casefold())
+        if any(phrase in flat for phrase in HUMAN_APPROVES):
+            return True
+    return False
 
 
 def _fields(raw: Any, spec: KindSpec) -> dict[str, Any]:
@@ -1232,6 +1321,8 @@ class RuleService:
             raise _bad("caps.restricted applies to a rule with the restricted profile only")
         if plan.widening:
             self.require_active()
+            self._check_restricted(plan.after)
+            self._check_open(plan.after)
             self._check_daily_total(plan.after)
         return plan
 
@@ -1258,6 +1349,46 @@ class RuleService:
                     "door, so it can't introduce: pin it first if you trust it",
                 )
 
+    @property
+    def serves_restricted(self) -> bool:
+        """Whether a rule with the restricted profile may approve: rules
+        count, and there is a restricted tier to connect into."""
+        return self.active and self.gate.serves_restricted
+
+    def _check_restricted(self, after: Mapping[str, Any]) -> None:
+        if after["profile"] == "restricted" and not self.gate.serves_restricted:
+            # Its content would have nowhere isolated to go (ADR-007 Decision 6).
+            raise ApiError(
+                409,
+                "no_restricted_endpoint",
+                "no restricted endpoint is configured: set isolation.restricted_users "
+                "(docs/isolation.md)",
+            )
+
+    def _check_open(self, after: Mapping[str, Any]) -> None:
+        """One open rule per listing, and none while the listing says a
+        human approves every connection."""
+        if after["kind"] != OPEN.name:
+            return
+        fields = after["fields"]
+        for rule in self._engine.store.trust_rules():
+            same = rule["kind"] == OPEN.name and rule["fields"] == fields
+            if same and rule["name"] != after["name"]:
+                raise ApiError(
+                    409,
+                    "listing_has_open_rule",
+                    f"{rule['name']} already opens this listing's door",
+                )
+        listing = self._engine.store.listing(fields["directory"], fields["name"])
+        if listing is not None and says_human_approves(str(listing["content"])):
+            raise ApiError(
+                409,
+                "listing_says_human_approves",
+                "the listing says a human approves every connection, which an open rule "
+                "would make false: publish it again with this sentence instead: "
+                f"{OPEN_DOOR_SENTENCE}",
+            )
+
     def _moves(self, pinned: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
         """Another rule's live connections whose identity ``pinned`` covers:
         pinning is the way to move one to the pinned rule (ADR-007 Decision
@@ -1270,6 +1401,7 @@ class RuleService:
             if c["rule"] == PINNED.name or c["ending"] is not None or not self._settled(c):
                 continue
             if _pinned(pinned["fields"], Request("knock", str(c["identity"]))) is Anchor.HOLDS:
+                group = self._engine.store.group(str(c["group_id"]))
                 moves.append(
                     {
                         "group_id": c["group_id"],
@@ -1277,6 +1409,14 @@ class RuleService:
                         "rule": c["rule"],
                         "ends_before": self.ends_at(c),
                         "lifetime_after_secs": pinned["caps"]["lifetime_secs"],
+                        # Pinning is the only way out of the restricted tier
+                        # (ADR-007 Decision 6): the group becomes the main
+                        # agent's, from now on.
+                        # A pinned rule with the restricted profile keeps it
+                        # there: only the anchor, caps and lifetime move.
+                        "reveals_group": group is not None
+                        and group.tier
+                        and pinned["profile"] != "restricted",
                     }
                 )
         return tuple(sorted(moves, key=lambda m: (m["group_id"], m["identity"])))
@@ -1303,7 +1443,9 @@ class RuleService:
             "kind": spec.name,
             "enabled": True,
             "caps": _caps(body.get("caps", asdict(spec.default_caps)), spec),
-            "profile": _profile(body.get("profile", "standard")),
+            "profile": _profile(
+                body.get("profile", "restricted" if spec.name == OPEN.name else "standard"), spec
+            ),
             "purpose": _purpose(body.get("purpose")),
             "fields": _fields(body.get("fields", {}), spec),
         }
@@ -1318,7 +1460,7 @@ class RuleService:
         if "caps" in body:
             after["caps"] = _caps(body["caps"], spec)
         if "profile" in body:
-            after["profile"] = _profile(body["profile"])
+            after["profile"] = _profile(body["profile"], spec)
         if "purpose" in body:
             after["purpose"] = _purpose(body["purpose"])
         if "fields" in body:
@@ -1372,16 +1514,38 @@ class RuleService:
         await self._record(plan.action, plan.name, plan.before, plan.after, moves=plan.moves)
         return self._existing(plan.name)
 
-    async def disable(self, name: str, *, end_connections: bool = False) -> dict[str, Any]:
+    async def disable(
+        self, name: str, *, end_connections: bool = False, withdraw_listing: bool = False
+    ) -> dict[str, Any]:
         """Takes no preview: stopping a rule mustn't wait for anything.
         ``end_connections`` is the kill switch (ADR-007 Decision 8): in the
         same transaction every live connection the rule made stops
         delivering both ways and its removal is queued. Later requests wait
-        for the human; a listing's door stays registered."""
+        for the human; a listing's door stays registered, unless
+        ``withdraw_listing`` (an open rule's only): then, once the rule is off, its
+        listing is withdrawn too, and the relay answers knocks
+        ``door_not_open``."""
         before = self._existing(name)
+        if withdraw_listing and before["kind"] != OPEN.name:
+            raise _bad("withdraw_listing takes an open rule: its listing is the one withdrawn")
         after = {**before, "enabled": False}
         await self._record("disable", name, before, after, end_connections=end_connections)
-        return self._existing(name)
+        rule = self._existing(name)
+        if withdraw_listing:
+            rule["withdrawal"] = await self._withdraw(before["fields"])
+        return rule
+
+    async def _withdraw(self, listing: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Withdraw this daemon's listing if it is the open rule's; ``None``
+        when there is none to withdraw."""
+        manager = self._engine.listings
+        row = manager.withdrawable()
+        if row is None or (row["directory"], row["name"]) != (
+            listing["directory"],
+            listing["name"],
+        ):
+            return None
+        return await manager.withdraw(human=True)
 
     async def remove(self, name: str) -> dict[str, Any]:
         before = self._existing(name)
@@ -1419,6 +1583,8 @@ class RuleService:
                         rule_hash=str(rule_hash(after)),
                         expires_at=self.expiry(name, now),
                     )
+                    if move["reveals_group"] and after["profile"] != "restricted":
+                        engine.store.update_group(str(move["group_id"]), tier=False)
             if end_connections:
                 for c in engine.store.open_auto_connections():
                     if c["rule"] == name:

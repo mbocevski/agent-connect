@@ -346,14 +346,14 @@ def test_the_config_has_no_table_for_rules(tmp_path: Path, table: str) -> None:
 def test_only_built_anchors_are_registered_in_production() -> None:
     """Each kind is registered with its anchor (ADR-007): a rule of a kind
     nothing evaluates would do nothing, silently."""
-    assert set(KINDS) == {"pinned", "introductions", "owner_domain"}
+    assert set(KINDS) == {"pinned", "introductions", "owner_domain", "open"}
 
 
 async def test_an_unregistered_kind_is_refused(tmp_path: Path, rng: random.Random) -> None:
     rt = _runtime(tmp_path, rng)
     daemon = _daemon(rt)
     daemon.isolated()
-    body = {"action": "create", "name": "r1", "kind": "open", "fields": {}}
+    body = {"action": "create", "name": "r1", "kind": "nobody", "fields": {}}
     assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (400, "unknown_kind")
     await rt.stop(flush=0)
 

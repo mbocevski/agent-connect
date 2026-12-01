@@ -26,6 +26,7 @@ from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine
 from agentconnect.runtime.listing import ListingManager
+from agentconnect.runtime.trust import OPEN_DOOR_SENTENCE
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.fake_directory import DOWN, FakeDirectory, FakeDoors
@@ -188,6 +189,34 @@ async def test_preview_warns_about_groups_and_an_expiring_token(world: World) ->
     world.engine.create_group("Ops", "deploys")
     shown = await world.mgr.preview(world.body(lifetime=10 * DAY))
     assert [w["code"] for w in shown["warnings"]] == ["identity_in_groups", "token_expires_soon"]
+
+
+async def test_preview_warns_of_a_human_approves_listing_while_a_rule_could_approve(
+    world: World,
+) -> None:
+    """A standing rule makes "a human approves every connection" false
+    (ADR-007 Decision 6): the preview says so, and offers the open-door
+    sentence. Without an enabled rule it is true, and nothing is said."""
+    card = {**CARD, "description": "A Human Approves every connection."}
+    shown = await world.mgr.preview(world.body(card=card))
+    assert shown["warnings"] == []
+    now = world.now
+    world.engine.store.put_trust_rule(
+        {
+            "name": "pinned",
+            "kind": "pinned",
+            "enabled": True,
+            "created_at": now,
+            "changed_at": now,
+            "caps": {"new_per_hour": 1, "new_per_day": 1, "open_at_once": 1, "lifetime_secs": None},
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"entries": []},
+        }
+    )
+    (warning,) = (await world.mgr.preview(world.body(card=card)))["warnings"]
+    assert warning["code"] == "listing_says_human_approves"
+    assert OPEN_DOOR_SENTENCE in warning["message"]
 
 
 def _foreign_token(world: World) -> dict[str, Any]:

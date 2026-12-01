@@ -1849,6 +1849,7 @@ def test_a_pins_preview_names_the_connections_it_moves(fake: Fake) -> None:
             "rule": "door",
             "ends_before": 4600,
             "lifetime_after_secs": None,
+            "reveals_group": True,
         }
     ]
     fake.routes |= {
@@ -1861,6 +1862,7 @@ def test_a_pins_preview_names_the_connections_it_moves(fake: Fake) -> None:
     assert "moves the connection" in result.output
     assert f"group {GID} from door" in result.output
     assert "-> no lifetime" in result.output  # a lifetime that goes is named
+    assert "out of the restricted tier" in result.output  # and a group revealed
     assert not fake.posts("/v0/trust/rules")
     code, out = fake.json("trust", "pin", BOB, "--yes")
     assert (code, out["moved"]) == (0, moves)

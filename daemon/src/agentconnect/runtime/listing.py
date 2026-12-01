@@ -65,6 +65,7 @@ from agentconnect.ownerfile import Fetcher, OwnerFileFetcher
 from agentconnect.relay import RelayError, b64
 from agentconnect.runtime.engine import Engine, canonical
 from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.trust import OPEN_DOOR_SENTENCE, says_human_approves
 from agentconnect.store import Store
 
 LOG = log.get("agentconnect.listing")
@@ -319,6 +320,18 @@ class ListingManager:
                     f"This identity is a member of {groups} group(s). A listed identity is "
                     "public: anyone can tell that a member with it, in any group, is the "
                     "listed agent. A dedicated identity for listing is safer.",
+                )
+            )
+        if says_human_approves(draft.content.decode()) and any(
+            r["enabled"] for r in self._store.trust_rules()
+        ):
+            # A rule can approve a knock without a human (ADR-007 Decision 6).
+            warnings.append(
+                _warning(
+                    "listing_says_human_approves",
+                    "The listing says a human approves every connection, but a standing rule "
+                    "can approve knocks without asking you. Say what the rules let in instead; "
+                    f"for an open door: {OPEN_DOOR_SENTENCE}",
                 )
             )
         if int(draft.token_info["expires_at"]) - self._now() < TOKEN_WARNING_SECS:
@@ -921,6 +934,10 @@ class ListingManager:
         await self._commit(lambda: self._store.update_listing(host, name, **fields), events)
 
     # -- withdraw (either token; forcing it is the human's) ------------------------
+
+    def withdrawable(self) -> dict[str, Any] | None:
+        """The listing a withdrawal would take back, if any."""
+        return self._withdrawable()
 
     def _withdrawable(self) -> dict[str, Any] | None:
         for row in self._store.listings():

@@ -77,7 +77,7 @@ from agentconnect.runtime.engine import (
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.evaluation import DAY, Decision, decide, still_approves
 from agentconnect.runtime.owner_domains import OwnerDomainChecks
-from agentconnect.runtime.trust import Request
+from agentconnect.runtime.trust import OPEN, Request
 from agentconnect.store import GroupRow, Store
 
 LOG = log.get("agentconnect.knocks")
@@ -366,6 +366,7 @@ class KnockService:
             ),
             active=self._engine.rules.active,
             now=now,
+            restricted=self._engine.rules.serves_restricted,
         )
         capped.extend(ruled.capped)
         intro_id = None
@@ -375,6 +376,8 @@ class KnockService:
             used = self._engine.introductions.pick(ruled.approval.rule, introductions)
             if used is not None:
                 intro_id = str(self._engine.introductions.use(used, request_id)["intro_id"])
+            if ruled.approval.anchor == OPEN.anchor:
+                self._store.add_open_identity(ruled.approval.rule, identity, now)
         return ruled, check, intro_id
 
     async def _drop(
@@ -649,6 +652,10 @@ class KnockService:
                         0,
                         # The agent's once the knocker is in (after_add).
                         hidden=True,
+                        # A rule with the restricted profile connects into the
+                        # restricted tier: never the main agent's (ADR-007
+                        # Decision 6).
+                        tier=auto and self._restricted_rule(str(row["rule"])),
                         origin={
                             "kind": "knock",
                             "directory": row["directory"],
@@ -729,6 +736,12 @@ class KnockService:
         self.wake()
         return {"status": "approving", "group_id": group_id}
 
+    def _restricted_rule(self, name: str) -> bool:
+        rule = self._store.trust_rule(name)
+        # A rule gone since it decided: still_approves stops the approval;
+        # meanwhile the group is the tier's, never the main agent's.
+        return rule is None or str(rule["profile"]) == "restricted"
+
     def _approve_soon(self, request_id: str) -> None:
         """Carry out a rule's decision now; if that fails, the timer does."""
         try:
@@ -765,6 +778,7 @@ class KnockService:
             str(row["rule"]),
             str(row["rule_hash"]),
             active=self._engine.rules.active,
+            restricted=self._engine.rules.serves_restricted,
         )
 
     def request_of(self, row: Mapping[str, Any]) -> Request:
@@ -1676,6 +1690,7 @@ class KnockService:
             # No window counts a use older than a day (ADR-007 Decision 7).
             store.purge_rule_uses(now - DAY)
             store.tier_budget_purge(now // DAY)  # a restricted tier's, past days
+            store.purge_open_identities(now - DAY)
             # An ended connection stays listed for the audit's retention.
             store.purge_auto_connections(now - self._engine.safety.audit_retention_days * DAY)
             store.purge_knock_requests(self._now() - RETENTION_SECS)

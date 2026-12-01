@@ -791,7 +791,7 @@ part needs no network. It then commits the removals and retries them until the
 relay takes them, and each group's local state is deleted after that. Reached in
 this order, a relay that is down or hostile can delay the commits and can't
 delay the effect on the agent. Later knocks on that door wait for the human.
-`--withdraw` also withdraws the listing, and from then on the relay answers
+`--withdraw-listing` also withdraws the listing, and from then on the relay answers
 `door_not_open`.
 
 The command works for every kind of rule. Keeping one command for all of them
@@ -925,7 +925,7 @@ All of these use the human token.
 | `trust rule add introductions <name> --from ...` | An introductions rule (`--unverified-introducer`, `--accept-agent`) |
 | `trust rule add open <name>` | An open rule, always confirmed on a terminal (`--same-agent`) |
 | `trust rule show`, `trust rule change`, `trust rule enable`, `trust rule remove` | Read and change a rule. Removing a rule leaves its connections as `auto` with no rule, under their stored limits |
-| **`trust rule disable <name>`** | **Disable a rule.** `--end-connections` is the kill switch; `--withdraw` also withdraws the listing |
+| **`trust rule disable <name>`** | **Disable a rule.** `--end-connections` is the kill switch; `--withdraw-listing` also withdraws the listing |
 | `trust claim-domain <domain>`, and `--clear` | The owner domain this daemon's knocks claim (Decision 3) |
 | `trust connections` | Every live connection a rule made, its rule, its trust state, its age and what ends it |
 | **`trust revoke <group> [<identity>]`** | **Revoke one connection.** Delivery stops in that transaction, then the peer is removed, and the group's state goes if only this member is left |
@@ -1303,7 +1303,7 @@ Each anchor ships on its own, in this order, smallest and lowest risk first:
 4. **At a cap.** A knock that matched a non-`open` anchor falls back to the
    human queue, and a knock that matched only `open` is dropped (Decision 7).
 5. **The kill switch.** By default the door reverts to human approval and stays
-   registered, and `--withdraw` also closes it at the relay (Decision 6).
+   registered, and `--withdraw-listing` also closes it at the relay (Decision 6).
 6. **Introducers.** `require_verified` is on by default, and a rule can turn it
    off (Decision 5).
 7. **Rules need the separate-OS-user mode** (Decision 1). In same-user mode the

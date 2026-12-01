@@ -57,6 +57,8 @@ CAP_WINDOWS = {
     "open_at_once": HOUR,
     "relay_quota": RELAY_QUOTA_SECS,
     "daily_ceiling": DAY,
+    # An open rule's one new connection per identity a day (Decision 7).
+    "per_identity": DAY,
 }
 
 
@@ -103,12 +105,17 @@ def _cap_reached(store: Store, rule: dict[str, Any], now: int) -> str | None:
     return None
 
 
-def decide(store: Store, request: Request, *, active: bool, now: int) -> Decision:
+def decide(
+    store: Store, request: Request, *, active: bool, now: int, restricted: bool = False
+) -> Decision:
     """What the rules decide for ``request`` at ``now``.
 
     ``active`` is whether rules count in this runtime (the separate-OS-user
     mode with a config file root owns): without it nothing is evaluated. A
-    rule at a cap is passed over, and the next one tried.
+    rule at a cap is passed over, and the next one tried. A rule with the
+    restricted profile counts only with a restricted tier to connect into
+    (``restricted``), and for a knock only: an invite's group isn't the tier's.
+    An open rule connects one identity once a day at most.
     """
     if not active:
         return Decision()
@@ -124,6 +131,8 @@ def decide(store: Store, request: Request, *, active: bool, now: int) -> Decisio
     )
     for rule in sorted(store.trust_rules(), key=_order):
         if not rule["enabled"]:
+            continue
+        if rule["profile"] == "restricted" and (not restricted or request.via != "knock"):
             continue
         spec = KINDS.get(str(rule["kind"]))
         if spec is None or spec.match is None:
@@ -141,6 +150,12 @@ def decide(store: Store, request: Request, *, active: bool, now: int) -> Decisio
         if connected or store.live_auto_connection(str(rule["name"]), request.identity):
             continue
         cap = _cap_reached(store, rule, now)
+        if (
+            cap is None
+            and rule["kind"] == "open"
+            and store.open_identity_seen(str(rule["name"]), request.identity, now - DAY)
+        ):
+            cap = "per_identity"  # one new connection per identity a day (Decision 7)
         if cap is not None:
             capped.append((str(rule["name"]), cap))
             continue
@@ -157,7 +172,15 @@ def evaluate(store: Store, request: Request, *, active: bool, now: int) -> Appro
     return decide(store, request, active=active, now=now).approval
 
 
-def still_approves(store: Store, request: Request, rule: str, digest: str, *, active: bool) -> bool:
+def still_approves(  # noqa: PLR0913
+    store: Store,
+    request: Request,
+    rule: str,
+    digest: str,
+    *,
+    active: bool,
+    restricted: bool = False,
+) -> bool:
     """Whether the rule behind an automatic approval still approves
     ``request``: read again before the approval is carried out and before
     the group is shown to the agent (Decision 1). The rule must be the one
@@ -166,6 +189,8 @@ def still_approves(store: Store, request: Request, rule: str, digest: str, *, ac
     approval. And its anchor must still hold for the request."""
     row = store.trust_rule(rule) if active else None
     if row is None or not row["enabled"] or rule_hash(row) != digest:
+        return False
+    if row["profile"] == "restricted" and (not restricted or request.via != "knock"):
         return False
     spec = KINDS.get(str(row["kind"]))
     if spec is None or spec.match is None:

@@ -20,7 +20,10 @@ JoinRequest drops its body. ``secure_delete`` overwrites what is removed.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import secrets
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -281,6 +284,12 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     PRIMARY KEY (group_id, identity)
 );
 CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
+CREATE TABLE IF NOT EXISTS open_identities (
+    rule TEXT NOT NULL,
+    mac TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS open_identities_rule ON open_identities (rule, mac, at);
 CREATE TABLE IF NOT EXISTS tier_budgets (
     key TEXT PRIMARY KEY,
     day INTEGER NOT NULL,
@@ -968,6 +977,10 @@ class AudienceFeed:
         self, group_id: str, identity: str, instances: Collection[str] | None = None
     ) -> list[tuple[int, dict[str, Any]]]:
         return self._store.feed_withdraw(group_id, identity, instances, audience=self._audience)
+
+
+#: kv: the key an open rule's memory of identities is kept under (hex).
+_OPEN_MAC_KEY = "open/identity_mac_key"
 
 
 class Store:
@@ -2920,6 +2933,37 @@ class Store:
             "AND ended_at IS NOT NULL AND ending IS 'revoked'",
             (group_id, identity),
         )
+
+    def _identity_mac(self, identity: str) -> str:
+        """HMAC-SHA256 of ``identity`` under a key of this database's own,
+        so the open door's day-long memory isn't a list of strangers."""
+        raw = self.kv_get(_OPEN_MAC_KEY)
+        if raw is None:
+            raw = secrets.token_hex(32)
+            self.kv_set(_OPEN_MAC_KEY, raw)
+        return hmac.new(bytes.fromhex(raw), identity.encode(), hashlib.sha256).hexdigest()
+
+    def add_open_identity(self, rule: str, identity: str, at: int) -> None:
+        """An open rule connected ``identity`` at ``at``."""
+        self._db.execute(
+            "INSERT INTO open_identities (rule, mac, at) VALUES (?, ?, ?)",
+            (rule, self._identity_mac(identity), at),
+        )
+
+    def open_identity_seen(self, rule: str, identity: str, since: int) -> bool:
+        """Whether the open rule connected ``identity`` since ``since``."""
+        row = self._one(
+            "SELECT 1 FROM open_identities WHERE rule = ? AND mac = ? AND at >= ?",
+            rule,
+            self._identity_mac(identity),
+            since,
+        )
+        return row is not None
+
+    def purge_open_identities(self, before: int) -> None:
+        """Forget what the open rules connected before ``before`` (24 h)."""
+        with self.tx():
+            self._db.execute("DELETE FROM open_identities WHERE at < ?", (before,))
 
     def tier_budget_take(self, items: list[tuple[str, int, int]], day: int) -> bool:
         """Take ``amount`` from each of ``items`` (``key, amount, limit``) on

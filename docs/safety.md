@@ -902,7 +902,8 @@ flood can't fill the human's queue. A rule passed over because it already has a
 live connection with that identity counts as a match too. The human hears
 `rule_cap_reached` once per rule and cap per window, with `rule`, `cap`
 (`new_per_hour`, `new_per_day`, `open_at_once`, `daily_ceiling` for the 80
-a day across rules, or `relay_quota`) and
+a day across rules, `relay_quota`, or `per_identity` for an open rule's one
+connection per identity a day) and
 `dropped`: the requests that met this cap since the last notice, whether they
 then waited for the human, were dropped, or were approved by a later rule. A relay that refuses a rule's group with
 `quota_exceeded` holds every rule at a cap (`relay_quota`) for an hour, so the

@@ -164,6 +164,7 @@ def test_real_cli_reference_lists_every_command() -> None:
         "trust rule remove",
         "trust rule add owner-domain",
         "trust rule add introductions",
+        "trust rule add open",
     ]
 
 

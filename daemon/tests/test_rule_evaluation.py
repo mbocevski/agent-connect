@@ -206,6 +206,7 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
         live: set[tuple[str, str]] = set()
         uses: dict[str, int] = {}
         connections: list[tuple[str, str, str]] = []  # group, identity, rule
+        ended: set[str] = set()
         for step in steps:
             if step[0] == "put":
                 _, name, kind, enabled, ids = step
@@ -215,9 +216,12 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
                 rules.pop(step[1], None)
                 store.delete_trust_rule(step[1])
             elif step[0] == "end" and connections:
-                gid, identity, rule = connections[step[1] % len(connections)]
+                gid, identity, _rule_name = connections[step[1] % len(connections)]
                 store.end_auto_connection(gid, identity, 1)
-                live.discard((rule, identity))
+                ended.add(gid)
+                # Live: the connections not ended. Ending one twice must
+                # not end a later connection of the same rule and identity.
+                live = {(r, i) for g, i, r in connections if g not in ended}
             elif step[0] == "request":
                 _, identity, active = step
                 decision = decide(store, Request("knock", identity), active=active, now=NOW)
