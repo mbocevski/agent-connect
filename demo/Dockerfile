@@ -17,6 +17,10 @@ ENV RUSTUP_TOOLCHAIN=1.100.0 \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=automatic
+# The demo image is never shipped: build it without link-time optimisation and
+# in more code generation units, which is quicker.
+ENV CARGO_PROFILE_RELEASE_LTO=off \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -1,0 +1,18 @@
+name: test-build-profile
+description: >-
+  Cheaper Cargo profiles for jobs whose builds are only tested, never shipped:
+  the native module (a release build, because maturin makes one) without
+  link-time optimisation and in more code generation units, and the debug
+  builds with line tables as their only debug information. Not for the release,
+  the reproducibility check, the images, or the Rust coverage job. Call it
+  before the Rust cache is restored: these settings are part of its key.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        {
+          echo "CARGO_PROFILE_RELEASE_LTO=off"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
+          echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only"
+        } >> "$GITHUB_ENV"
