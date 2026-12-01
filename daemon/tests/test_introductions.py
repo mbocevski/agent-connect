@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.trust import (
     INTRODUCTIONS,
     KINDS,
@@ -69,11 +68,10 @@ def test_at_most_sixteen_introducers(rng: random.Random) -> None:
     assert len(INTRODUCTIONS.validate({"from": many[:-1]})["from"]) == MAX_INTRODUCERS
 
 
-def test_accept_agent_is_refused_until_the_restricted_profile_exists(rng: random.Random) -> None:
-    """Fail closed: an introduction an agent asked for never matches."""
-    with pytest.raises(ApiError) as e:
-        INTRODUCTIONS.validate({"from": [_identity(rng)], "accept_agent": True})
-    assert (e.value.status, e.value.code) == (409, "needs_restricted_profile")
+def test_accept_agent_is_a_field_the_rule_keeps(rng: random.Random) -> None:
+    """The profile it needs is the rule's, checked with the rule (trust.py)."""
+    fields = INTRODUCTIONS.validate({"from": [_identity(rng)], "accept_agent": True})
+    assert fields["accept_agent"] is True
 
 
 def test_narrowing_drops_introducers_or_requires_verification(rng: random.Random) -> None:

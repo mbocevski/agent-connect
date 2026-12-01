@@ -1825,12 +1825,22 @@ async def test_an_unpin_outside_the_mode_moves_nothing(owner: Owner, rng: random
 # -- introductions (ADR-007 Decision 5) -------------------------------------------
 
 
-def _introduced_by(owner: Owner, rng: random.Random, joiner: Joiner) -> str:
+def _introduced_by(
+    owner: Owner, rng: random.Random, joiner: Joiner, *, origin: str = "human"
+) -> str:
     """A peer B, in a group of two with the owner, introduces ``joiner``
-    under an `introductions` rule that lists B. Returns B's identity."""
+    under an `introductions` rule that lists B. Returns B's identity. An
+    introduction B's agent asked for (``origin``) comes under a rule that
+    accepts agents, with the restricted profile, and a restricted tier."""
     from agentconnect.store import GroupRow  # noqa: PLC0415
 
-    owner.engine.rules.gate = PeerGate(enabled=True, config_locked=True)
+    agent = origin == "agent"
+    owner.engine.rules.gate = PeerGate(
+        enabled=True,
+        config_locked=True,
+        restricted_uids=[60_001] if agent else [],
+        restricted_dir=Path("/run/agentconnect-restricted") if agent else None,
+    )
     identity = ac.Identity._generate_for_testing(rng.getrandbits(63))
     instance = identity._create_instance_for_testing(rng.getrandbits(63), owner.now)
     b = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
@@ -1854,9 +1864,9 @@ def _introduced_by(owner: Owner, rng: random.Random, joiner: Joiner) -> str:
             "created_at": owner.now,
             "changed_at": owner.now,
             "caps": caps,
-            "profile": "standard",
+            "profile": "restricted" if agent else "standard",
             "purpose": None,
-            "fields": {"from": [b.identity], "require_verified": True, "accept_agent": False},
+            "fields": {"from": [b.identity], "require_verified": True, "accept_agent": agent},
         }
     )
     data = b.create_introduction(
@@ -1865,11 +1875,11 @@ def _introduced_by(owner: Owner, rng: random.Random, joiner: Joiner) -> str:
         joiner.client.identity,
         issued_at=owner.now,
         lifetime_secs=600,
-        origin="human",
+        origin=origin,
     )
     inner = {
         "kind": "control.introduction",
-        "origin": "human",
+        "origin": origin,
         "body": {"introduction": json.loads(data)},
     }
     event = {
@@ -1898,6 +1908,21 @@ async def test_an_introduced_joiner_is_approved_on_an_or_introduced_invite(
     assert (connection["anchor"], connection["introducer"]) == ("introduction", introducer)
     assert approving["identity"] == bob.client.identity
     assert not owner.engine._join_withdrawn(gid, approving)
+
+
+async def test_a_joiner_an_agent_introduced_waits_for_the_human(
+    owner: Owner, rng: random.Random
+) -> None:
+    """The rule that accepts agents has the restricted profile, and an
+    invite's group isn't the restricted tier's: the join is the human's."""
+    bob = Joiner(rng, owner.now)
+    _introduced_by(owner, rng, bob, origin="agent")
+    (waiting,) = owner.engine.introductions.candidates(bob.client.identity, owner.now, owner.now)
+    assert waiting.origin == "agent"
+    url = await owner.invite(pinned_only=True, or_introduced=True)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert owner.engine.store.approvals("approving") == []
+    assert [w["identity"] for w in owner.engine.join_approvals()] == [bob.client.identity]
 
 
 async def test_an_introduced_joiner_waits_on_an_ordinary_pinned_only_invite(

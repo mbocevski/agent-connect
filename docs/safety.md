@@ -866,9 +866,8 @@ hour, 5 a day, 10 open at once and a 7-day lifetime.
   canonical form, signed by B's sending instance, for you, and not expired;
   an enabled rule lists B, verified unless the rule says
   `--unverified-introducer`; and B's own connection wasn't made by an
-  introduction or an open door. An introduction B's agent asked for is ignored:
-  accepting one needs the restricted profile, which this version doesn't have,
-  so `--accept-agent` is refused (`409 needs_restricted_profile`). Your daemon
+  introduction or an open door. An introduction B's agent asked for is ignored
+  unless the rule says `--accept-agent` (see below). Your daemon
   takes at most 10 introductions a minute from one sender, keeps at most 8
   waiting from B, one per introduced identity (a newer one replaces the older),
   and at most 64 entries of B's in its ledger, so one introducer can't crowd
@@ -878,6 +877,15 @@ hour, 5 a day, 10 open at once and a 7-day lifetime.
   signed it, still listed, and not under a revoke of yours. The match uses the introduction (`introduction_used`);
   a failed Add doesn't give it back. C is `auto` with the anchor
   `introduction`, and your lists show `introduced by <fingerprint>`.
+- **An introduction B's agent asked for.** Both humans opt in: B's with
+  `trust allow-agent-introductions`, yours with `--accept-agent`. Even then
+  the connection is restricted. A rule that accepts agents has the
+  [restricted profile](#the-restricted-profile) (its default; asking for
+  another is refused with `409 needs_restricted_profile`), so it needs a
+  restricted tier (`409 no_restricted_endpoint` without one). It approves knocks
+  only, into the tier and never to your main agent, and a join on an
+  `--or-introduced` invite waits for you. Its other introductions, B's human's
+  own included, connect into the tier as well.
 - **One hop.** A peer connected by an introduction or an open door can't
   introduce, verified or not, and a rule can't list an identity whose only
   connections are of those kinds (`409 one_hop`). `trust pin` moves such a
