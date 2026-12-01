@@ -230,6 +230,14 @@ contract.
   and shared vectors (`testdata/runtime-leaves.json`,
   `testdata/runtime-policy.json`) that the Python modules write and both
   runtimes check. The crate docs state spike A's conditions as design rules.
+  The native storage: `Storage` is a SQL seam (the daemon database is a
+  relational schema, and the browser keeps the same one), `SqlCipherStorage`
+  opens `daemon.sqlite3` and the core's `SqliteStore` opens `mls.sqlite3`,
+  under the keystore's `db_key`. The Python store records its schema
+  version as `PRAGMA user_version` (`testdata/store-schema.json`), and the
+  runtime refuses a file at any other version rather than migrating it.
+  `testdata/data-dir/` is a data directory the Python runtime made, which
+  the Rust tests open.
 - **Phase 2: the engine, by path.** Receive and the processing journal;
   send and the outbox; groups (create, invite, join, commit, leave,
   remove); the SAS run; floor control; knocks and listings; **trust and

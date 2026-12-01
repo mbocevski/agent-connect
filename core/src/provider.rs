@@ -971,7 +971,16 @@ fn sweep_orphan_epoch_keys(conn: &Connection) -> Result<()> {
     .map_err(storage)
 }
 
-pub(crate) fn open_keyed(path: &Path, key: &DbKey, flags: OpenFlags) -> Result<Connection> {
+/// Opens the SQLCipher file at `path` with `flags` and keys it with `key`,
+/// before any other statement runs. The connection's schema is the
+/// caller's: the runtime opens the daemon database this way (ADR-011).
+///
+/// # Errors
+///
+/// - [`Error::StorageKey`] if `key` doesn't decrypt the file.
+/// - [`Error::Internal`] if this SQLite isn't SQLCipher.
+/// - [`Error::Storage`] if the file can't be opened.
+pub fn open_keyed(path: &Path, key: &DbKey, flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags).map_err(storage)?;
     apply_key(&conn, key)?;
     Ok(conn)

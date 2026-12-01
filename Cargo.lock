@@ -131,8 +131,11 @@ version = "0.1.0-alpha.5.dev.0"
 dependencies = [
  "agentconnect-core",
  "proptest",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "thiserror",
  "tokio",
  "zeroize",

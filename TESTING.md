@@ -211,6 +211,23 @@ implement yet. The tests check that a
 pending case doesn't pass yet, so the change that implements the rule must
 drop the mark.
 
+### Daemon database schema
+
+The Rust runtime opens a data directory the Python runtime made, and refuses
+a daemon database at any schema version but its own (ADR-011). So **every
+change to the daemon database's schema** (a table, a column, an index, a
+migration in `daemon/src/agentconnect/store.py`) also:
+
+1. raises `SCHEMA_VERSION` in `store.py` by one;
+2. runs `uv run --all-packages python scripts/gen_data_dir_fixture.py`,
+   which records the new version's schema hash in
+   `testdata/store-schema.json` and remakes `testdata/data-dir/`;
+3. raises `DAEMON_SCHEMA_VERSION` in `runtime/src/data_dir.rs` to match.
+
+`daemon/tests/test_store_schema.py` fails a schema change that keeps the
+version, with a message naming these steps, and the Rust tests fail until the
+runtime's version matches.
+
 ## README quickstart
 
 The README's quickstart is a test. A shell block is runnable when the line

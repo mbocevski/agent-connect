@@ -248,9 +248,14 @@ docs = ["SPEC.md", "directory/README.md"]
 name = "wire-formats"
 code = ["testdata/*.json"]
 # The manifest lists files; it isn't a wire format. Nor are the runtime's
-# vectors: what the Python and Rust runtimes answer (ADR-011), not what goes
-# on the wire.
-exclude = ["testdata/MANIFEST.json", "testdata/runtime-*.json"]
+# vectors and its data directory: what the Python and Rust runtimes answer
+# and keep on disk (ADR-011), not what goes on the wire.
+exclude = [
+    "testdata/MANIFEST.json",
+    "testdata/runtime-*.json",
+    "testdata/data-dir.json",
+    "testdata/store-schema.json",
+]
 docs = ["SPEC.md"]
 
 [[component]]
