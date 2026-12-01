@@ -1071,6 +1071,11 @@ class Store:
                 self.kv_set(SAS_RESET_NOTICE, str(cur.rowcount))
             self.kv_set(*SAS_RUN_MARKER)
 
+    @property
+    def in_transaction(self) -> bool:
+        """Whether a transaction is open: a write now commits only with it."""
+        return self._depth > 0
+
     @contextmanager
     def tx(self) -> Generator[_Connection]:
         """One transaction; nested calls are savepoints inside it. Rolled

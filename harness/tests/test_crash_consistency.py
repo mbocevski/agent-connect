@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from agentconnect.failpoints import FailpointError, SimulatedCrash
+from agentconnect.relay import RelayError
 from agentconnect.runtime import engine as engine_mod
 from agentconnect_harness.cluster import WAIT, Cluster, Node, status
 from agentconnect_harness.proxy import RelayProxy
@@ -394,13 +395,59 @@ async def test_an_invite_whose_registration_crashed_is_revoked(
     assert meta.get("status") == "revoked"
 
 
+def _registered(node: Node) -> list[str]:
+    """Record the ids of the invites node registers at the relay."""
+    ids: list[str] = []
+    create = node.daemon.rest.create_invite
+
+    async def spy(meta: dict[str, Any]) -> dict[str, Any]:
+        ids.append(str(meta["invite_id"]))
+        return await create(meta)
+
+    node.daemon.rest.create_invite = spy
+    return ids
+
+
 async def test_a_failed_registration_leaves_nothing(group: GroupFixture) -> None:
-    (a, _b), gid = await group(2)
+    """Locally or at the relay: a registration that fails after the relay
+    took it is revoked there, so no link works."""
+    (a, b), gid = await group(2)
+    registered = _registered(a)
     a.daemon.failpoints.arm("invite.after_register", "raise")
     with pytest.raises(FailpointError):
         await a.daemon.create_invite(gid)
     assert a.daemon.store.invites("registering") == []
     assert a.daemon.store.invites("open") == []
+    (invite_id,) = registered
+    assert a.daemon.keystore.get(f"invite/{invite_id}") is None
+    meta = await b.daemon.rest.invite_meta(invite_id)
+    assert meta.get("status") == "revoked"
+
+
+async def test_a_failed_registration_the_relay_cant_revoke_is_revoked_later(
+    group: GroupFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The revoke fails too: the invite stays "registering" with its
+    secret, so the next connect revokes it and drops the secret."""
+    (a, b), gid = await group(2)
+    registered = _registered(a)
+    a.daemon.failpoints.arm("invite.after_register", "raise")
+
+    async def unreachable(_invite_id: str) -> None:
+        raise RelayError("unavailable", "the relay didn't answer")
+
+    monkeypatch.setattr(a.daemon.rest, "revoke_invite", unreachable)
+    with pytest.raises(FailpointError):
+        await a.daemon.create_invite(gid)
+    (invite_id,) = registered
+    (row,) = a.daemon.store.invites("registering")
+    assert row["invite_id"] == invite_id
+    monkeypatch.undo()
+    await a.restart()
+    await until(lambda: (a.daemon.store.invite(invite_id) or {}).get("status") == "revoked")
+    assert a.daemon.keystore.get(f"invite/{invite_id}") is None
+    meta = await b.daemon.rest.invite_meta(invite_id)
+    assert meta.get("status") == "revoked"
 
 
 # -- roles and the policy (docs/groups.md) ---------------------------------------------------
