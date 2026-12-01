@@ -27,6 +27,7 @@ from agentconnect.identity import Seeded
 from agentconnect.isolation import PeerCred, PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import ApiError, Options, Runtime
+from agentconnect.runtime.agent import AgentApi
 from agentconnect.runtime.api import RESTRICTED_SOCKET, ROUTE_SPECS, ApiServer, Connection
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE
@@ -302,3 +303,26 @@ async def test_a_tier_groups_events_leave_no_trace_for_the_main_agent(
         assert tier_gid in {e["group_id"] for e in engine.store.events()}
     finally:
         await rt.stop(flush=0)
+
+
+async def test_the_main_agents_status_counts_no_held_send_of_a_tier_group(tier: Tier) -> None:
+    engine = tier.rt._engine
+    own = engine.create_group("own", "")
+    gid = tier.tier_group()
+    for n, g in enumerate((own, gid, gid)):
+        engine.store.add_held(
+            {
+                "hold_id": f"h{n}",
+                "group_id": g,
+                "direction": "out",
+                "sender": engine.me,
+                "msg_id": f"m{n}",
+                "kind": "a2a.message",
+                "size": 1,
+                "payload": {"inner": {}},
+                "created_at": NOW,
+                "expires_at": NOW + 3600,
+            }
+        )
+    assert (await tier.rt.agent.status())["held_messages"] == 1
+    assert (await AgentApi(engine, restricted=True).status())["held_messages"] == 2

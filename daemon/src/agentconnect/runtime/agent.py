@@ -70,7 +70,10 @@ class AgentApi:
         a peer) what is held of the peers' messages; ``held_messages``
         counts its own held sends only."""
         info = self._engine.status(human=False)
-        info["held_messages"] = len(self._engine.held_messages(direction="out"))
+        held = self._engine.held_messages(direction="out")
+        # Of the groups this agent sees only: a tier group's held sends are
+        # not the main agent's to count, nor the main agent's the tier's.
+        info["held_messages"] = sum(1 for h in held if self._shown(str(h["group_id"])))
         return info
 
     async def list_groups(self) -> dict[str, Any]:
