@@ -41,6 +41,7 @@ from agentconnect.isolation import (
     resolve_gid,
     resolve_uid,
 )
+from agentconnect.keystore import DataDirLock
 
 EUID = os.geteuid()
 GID = os.getgid()
@@ -596,6 +597,27 @@ def test_daemon_run_refuses_an_unsafe_setup(tmp_path: Path) -> None:
     assert result.exit_code == EXIT_USAGE
     assert "refusing to start" in result.output
     assert not (tmp_path / "data").exists()  # refused before anything was created
+
+
+def test_daemon_run_refuses_a_held_data_directory_without_a_traceback(tmp_path: Path) -> None:
+    """Another runtime holds the data directory: one line naming it and what
+    to do, on stderr, and the exit code of a refused start."""
+    data = tmp_path / "data"
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'[relay]\nurl = "ws://127.0.0.1:1"\n[daemon]\ndata_dir = "{data}"\n',
+        encoding="utf-8",
+    )
+    lock = DataDirLock(data)
+    try:
+        result = CliRunner().invoke(app, ["daemon", "run", "--config", str(path)])
+    finally:
+        lock.release()
+    assert result.exit_code == EXIT_USAGE
+    assert "refusing to start" in result.output
+    assert "another agentconnect runtime" in result.output
+    assert "Traceback" not in result.output
+    assert "DataDirLockedError" not in result.output
 
 
 def test_peer_refused_is_explained_by_the_cli() -> None:
