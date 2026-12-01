@@ -24,7 +24,7 @@ import hashlib
 import hmac
 import json
 import secrets
-from collections.abc import Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1007,6 +1007,7 @@ class Store:
         self._db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
         self._db.executescript(SCHEMA)
         self._depth = 0
+        self._after_commit: list[Callable[[], None]] = []
         # Columns added after the first schema (development files).
         columns = {r[0] for r in self._all("SELECT name FROM pragma_table_info('events')")}
         for column, decl in (
@@ -1147,17 +1148,29 @@ class Store:
         """Whether a transaction is open: a write now commits only with it."""
         return self._depth > 0
 
+    def after_commit(self, action: Callable[[], None]) -> None:
+        """Run ``action`` once the outermost transaction commits, or now
+        outside one; never if what it belongs to rolls back. For effects
+        outside this database (the core's state), which a rollback can't undo."""
+        if self._depth == 0:
+            action()
+        else:
+            self._after_commit.append(action)
+
     @contextmanager
     def tx(self) -> Generator[_Connection]:
         """One transaction; nested calls are savepoints inside it. Rolled
-        back on any exception, a simulated crash included."""
+        back on any exception, a simulated crash included, and so are the
+        actions it left for after the commit (:meth:`after_commit`)."""
         depth = self._depth
+        pending = len(self._after_commit)
         self._db.execute("BEGIN IMMEDIATE" if depth == 0 else f"SAVEPOINT sp{depth}")
         self._depth += 1
         try:
             yield self._db
         except BaseException:
             self._depth = depth
+            del self._after_commit[pending:]
             if depth == 0:
                 self._db.execute("ROLLBACK")
             else:
@@ -1166,6 +1179,10 @@ class Store:
             raise
         self._depth = depth
         self._db.execute("COMMIT" if depth == 0 else f"RELEASE sp{depth}")
+        if depth == 0:
+            actions, self._after_commit = self._after_commit, []
+            for action in actions:
+                action()
 
     def _one(self, sql: str, *args: Any) -> tuple[Any, ...] | None:
         return self._db.execute(sql, args).fetchone()

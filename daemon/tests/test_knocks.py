@@ -3840,6 +3840,64 @@ async def test_withdraw_leaves_a_built_add_to_the_check_after_it(world: World, k
     assert owner.engine.store.auto_connections(gid)[bob.identity]["ended_at"] is not None
 
 
+async def test_a_rule_change_that_fails_after_withdrawing_keeps_the_knocks_group(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The withdrawal fails the knock inside the rule change's transaction:
+    if that transaction rolls back, the group stays in the core as in the
+    database, and nobody hears of a failure that didn't happen."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    real_emit = owner.engine.emit
+
+    async def emit(group_id: Any, kind: str, *a: Any, **k: Any) -> Any:
+        if kind == "rule_changed":
+            raise RuntimeError("after the withdrawal")
+        return await real_emit(group_id, kind, *a, **k)
+
+    monkeypatch.setattr(owner.engine, "emit", emit)
+    with pytest.raises(RuntimeError, match="after the withdrawal"):
+        await owner.engine.rules.disable("partners", withdraw=True)
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "approving"
+    assert owner.engine.store.group(gid) is not None
+    owner.engine.client.epoch(unb64(gid))  # still in the core
+    assert owner.events("knock_approval_failed") == []
+
+
+async def test_a_failed_add_inside_a_transaction_that_rolls_back_deletes_nothing(
+    world: World, kinds: None
+) -> None:
+    """The same for a caller in a plain transaction (a failed commit's
+    intent): the core's group goes only once the failure is committed."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    intent = {"type": "knock_add", "request_id": row["request_id"]}
+
+    def rolled_back() -> None:
+        with owner.engine.store.tx():
+            owner.engine._fail_intent(intent, "not_built")
+            raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        rolled_back()
+    owner.engine.client.epoch(unb64(gid))
+    with owner.engine.store.tx():
+        owner.engine._fail_intent(intent, "not_built")
+        owner.engine.client.epoch(unb64(gid))  # not before the commit
+    with pytest.raises(ac.AgentConnectError):
+        owner.engine.client.epoch(unb64(gid))
+
+
 async def test_without_withdraw_a_disabled_rules_knock_goes_to_the_human(
     world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
