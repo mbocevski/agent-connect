@@ -250,8 +250,8 @@ joins or knocks, see the knocks its listing received, mark a member
 verified, report a short-code mismatch, remove a member, change a member's
 role, hand ownership over, change the group policy beyond turning
 `require_verified` on, change the safety policy, relax verification,
-publish a listing, claim an owner domain on its knocks, or send
-`control.resume`.
+publish a listing, claim an owner domain on its knocks, introduce a peer
+where its human didn't allow that, or send `control.resume`.
 There is no SDK method for any of these, in either mode, and the runtime's
 agent-facing API has none either. Over the local API they need the human
 token, and the agent token is refused with `403 human_only`
