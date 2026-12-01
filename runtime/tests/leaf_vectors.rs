@@ -12,7 +12,7 @@ use agentconnect_runtime::limits::{
     DrainBudget, Limits, RateLimiter, content_problem, inner_problem, json_too_deep, part_kind,
     part_size, valid_hop,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 fn vectors() -> Value {
     let path = concat!(
@@ -108,12 +108,6 @@ fn limits_of(overrides: &Value) -> Limits {
     limits
 }
 
-/// The content kinds' schema takes any body (`agentconnect.schemas`), and
-/// the vectors use no other known kind.
-fn content_schema(_kind: &str, _body: &Map<String, Value>) -> bool {
-    true
-}
-
 #[test]
 fn inner_and_content_problems() {
     let v = vectors();
@@ -127,7 +121,7 @@ fn inner_and_content_problems() {
             "{case}"
         );
         assert_eq!(
-            content_problem(inner, size, &limits, &content_schema),
+            content_problem(inner, size, &limits),
             case["content_problem"].as_str(),
             "{case}"
         );

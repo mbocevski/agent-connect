@@ -22,10 +22,6 @@ fn obj(v: Value) -> Map<String, Value> {
     }
 }
 
-fn any_schema(_kind: &str, _body: &Map<String, Value>) -> bool {
-    true
-}
-
 fn message() -> Map<String, Value> {
     obj(json!({"kind": "a2a.message", "origin": "agent", "body": {"parts": [{"text": "hi"}]}}))
 }
@@ -96,7 +92,6 @@ impl Daemon {
         Policy {
             settings: &self.settings,
             limiter: &mut self.limiter,
-            schema_ok: &any_schema,
         }
         .inbound(m, &mut hold)
     }
@@ -106,7 +101,6 @@ impl Daemon {
         Policy {
             settings: &self.settings,
             limiter: &mut self.limiter,
-            schema_ok: &any_schema,
         }
         .outbound(m, &mut hold)
     }
@@ -238,7 +232,6 @@ fn a_changed_card_is_held_only_while_approval_is_on() {
     let refused = Policy {
         settings: &d.settings,
         limiter: &mut d.limiter,
-        schema_ok: &any_schema,
     }
     .inbound(&card, &mut full);
     assert_eq!(refused, Decision::drop("hold_overflow"));
@@ -257,7 +250,6 @@ fn a_full_hold_queue_drops_a_task_update_without_a_violation() {
     let mut policy = Policy {
         settings: &d.settings,
         limiter: &mut d.limiter,
-        schema_ok: &any_schema,
     };
     assert_eq!(
         policy.inbound(&unrequested, &mut full),
@@ -761,7 +753,6 @@ fn the_policy_shows_its_settings_in_debug() {
     let p = Policy {
         settings: &d.settings,
         limiter: &mut d.limiter,
-        schema_ok: &any_schema,
     };
     assert!(format!("{p:?}").starts_with("Policy"));
 }
@@ -779,7 +770,6 @@ fn a_held_queue_that_declines_lets_the_rest_of_the_policy_decide() {
     let mut policy = Policy {
         settings: &d.settings,
         limiter: &mut d.limiter,
-        schema_ok: &any_schema,
     };
     assert_eq!(
         policy.inbound(&card, &mut decline),

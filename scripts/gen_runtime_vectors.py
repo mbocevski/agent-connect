@@ -13,6 +13,7 @@ usage: gen_runtime_vectors.py [--check]
 
 from __future__ import annotations
 
+import itertools
 import json
 import random
 import sys
@@ -47,6 +48,7 @@ from agentconnect.policy import (
     task_of,
     task_state,
 )
+from agentconnect.schemas import INTERFACE_FIELDS, normalize
 
 if TYPE_CHECKING:
     from agentconnect.store import Store
@@ -54,6 +56,7 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "testdata" / "runtime-leaves.json"
 POLICY_OUT = ROOT / "testdata" / "runtime-policy.json"
+SCHEMAS_OUT = ROOT / "testdata" / "runtime-schemas.json"
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 ALPHABET = ['"', "\\", "[", "]", "{", "}", ",", ":", "a", " ", "\n", "é", "\U0001f600"]
@@ -659,9 +662,420 @@ def _compact(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+_INSTANCE = "0123456789abcdef"
+_WHO = "ac:v0:someone"
+# Valid bodies of every kind with a schema; the cases are these, changed.
+SCHEMA_TEMPLATES: list[tuple[str, dict[str, Any]]] = [
+    ("control.leave", {}),
+    ("control.resume", {}),
+    ("control.close", {"reason": "done"}),
+    ("control.pause", {"reason": "human"}),
+    ("control.floor", {"holder": _WHO, "counter": 1}),
+    (
+        "control.floor",
+        {
+            "holder": None,
+            "counter": 0,
+            "copy": {"epoch": 3, "sender": "", "instance": "", "join": 3, "seq": 1},
+        },
+    ),
+    (
+        "control.floor",
+        {
+            "holder": _WHO,
+            "counter": 2,
+            "copy": {"epoch": 3, "sender": _WHO, "instance": _INSTANCE, "join": 3, "seq": 1},
+        },
+    ),
+    ("control.capabilities", {"adapters": ["a2a", "webhook"], "accepts": ["text", "data"]}),
+    ("a2a.task_cancel", {"id": "t1", "tenant": "t", "metadata": {"instance": _INSTANCE}}),
+    (
+        "a2a.agent_card",
+        {
+            "name": "Bob",
+            "description": "Line one.\nLine two.",
+            "version": "1",
+            "documentationUrl": "https://example.org/doc",
+            "iconUrl": "https://example.org/i.png",
+            "skills": [
+                {
+                    "id": "s",
+                    "name": "S",
+                    "description": "d",
+                    "tags": ["t"],
+                    "examples": ["e"],
+                    "inputModes": ["text/plain"],
+                    "outputModes": ["text/plain"],
+                    "securityRequirements": [{"schemes": {"oauth": {"list": ["r"]}}}],
+                }
+            ],
+            "capabilities": {
+                "streaming": True,
+                "pushNotifications": False,
+                "extendedAgentCard": False,
+                "extensions": [
+                    {"uri": "urn:x", "description": "d", "required": False, "params": {"a": 1}}
+                ],
+            },
+            "provider": {"organization": "O", "url": "https://example.org"},
+            "supportedInterfaces": [
+                {
+                    "url": "https://example.org/a2a",
+                    "protocolBinding": "JSONRPC",
+                    "protocolVersion": "1.0",
+                    "tenant": "t",
+                }
+            ],
+            "signatures": [{"protected": "p", "signature": "s", "header": {"kid": "k1"}}],
+            "securitySchemes": {"oauth": {"type": "oauth2"}},
+            "securityRequirements": [{"oauth": []}],
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["text/plain"],
+        },
+    ),
+]
+
+
+def _schema_values(rng: random.Random) -> Any:  # noqa: PLR0911, PLR0912 - one per value kind
+    """A value near a schema's edges: lengths around each cap (in ASCII,
+    two-byte and astral characters), control and space characters, numbers
+    around the counter bounds, and every JSON type."""
+    cap = rng.choice([1, 16, 32, 64, 80, 128, 200, 256, 500, 512])
+    length = cap + rng.choice([-1, 0, 1])
+    pick = rng.randrange(14)
+    if pick == 0:
+        return rng.choice(["x", "é", "😀"]) * max(length, 0)
+    if pick == 1:
+        return rng.choice(["", " ", " \t", "\x1c", "\u3000", "\x1c x", "a\x07b\x85c", "\x00"])
+    if pick == 2:
+        return rng.choice(
+            [
+                _WHO,
+                "ac:v0:" + "x" * 250,
+                "ac:v1:x",
+                _INSTANCE,
+                _INSTANCE.upper(),
+                _INSTANCE[:-1],
+                _INSTANCE + "0",
+                _INSTANCE + "\n",
+            ]
+        )
+    if pick == 3:
+        return rng.choice([0, 1, -1, 2**32 - 1, 2**32, 2**32 + 1, 2**63 - 1, 2**63, 2**64 - 1])
+    if pick == 4:
+        return rng.choice([1.0, 0.5, -0.0, 1e16, 1e-5])
+    if pick == 5:
+        return rng.choice([True, False, None])
+    if pick == 6:
+        return [rng.choice(["a", "text", "x" * 65, 1]) for _ in range(rng.randint(0, 20))]
+    if pick == 7:
+        return {"k": rng.choice(["é" * 675, "é" * 676, "😀" * 337, "😀" * 338, "x" * 4088])}
+    if pick == 8:
+        return {"parts": [{"text": "x"}]}
+    if pick == 9:
+        nested: Any = rng.choice([1, {"parts": []}])
+        for _ in range(rng.choice([28, 30, 31, 32, 33])):
+            nested = [nested]
+        return nested
+    if pick == 10:
+        return [{"id": f"s{i}"} for i in range(rng.choice([1, 8, 16, 17]))]
+    if pick == 11:
+        return {"type": "x", "free": "y" * rng.choice([10, 4071, 4072])}
+    if pick == 12:
+        return []
+    return {}
+
+
+def _paths(value: Any, prefix: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    out: list[tuple[Any, ...]] = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            out.append((*prefix, k))
+            out.extend(_paths(v, (*prefix, k)))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            out.append((*prefix, i))
+            out.extend(_paths(v, (*prefix, i)))
+    return out
+
+
+def _mutate(rng: random.Random, body: dict[str, Any]) -> None:
+    containers = [()] + [p for p in _paths(body) if isinstance(_at(body, p), dict)]
+    paths = _paths(body)
+    op = rng.randrange(5)
+    if op == 0 and paths:
+        path = rng.choice(paths)
+        parent = _at(body, path[:-1])
+        parent[path[-1]] = _schema_values(rng)
+    elif op == 1 and paths:
+        path = rng.choice(paths)
+        parent = _at(body, path[:-1])
+        if isinstance(parent, dict):
+            del parent[path[-1]]
+        else:
+            parent.pop(path[-1])
+    elif op == 2:
+        target = _at(body, rng.choice(containers))
+        key = rng.choice(
+            [
+                "future",
+                "parts",
+                "text",
+                "data",
+                "file",
+                "raw",
+                "metadata",
+                "id",
+                "name",
+                "copy",
+                "reason",
+                "holder",
+                "counter",
+                "tenant",
+            ]
+        )
+        target[key] = _schema_values(rng)
+    elif op == 3:
+        lists = [p for p in paths if isinstance(_at(body, p), list) and _at(body, p)]
+        if lists:
+            items = _at(body, rng.choice(lists))
+            items.extend([items[0]] * rng.choice([1, 3, 7, 15, 16]))
+    else:
+        target = _at(body, rng.choice(containers))
+        target[rng.choice(["x", "future"])] = rng.choice(["free text " * 30, 1])
+
+
+def _at(value: Any, path: tuple[Any, ...]) -> Any:
+    for key in path:
+        value = value[key]
+    return value
+
+
+def schema_cases(rng: random.Random) -> list[dict[str, Any]]:
+    """``normalize`` for each kind's valid body and for bodies changed one
+    to three times from it."""
+    cases = [_schema_case(k, b) for k, b in SCHEMA_TEMPLATES]
+    for _ in range(250):
+        kind, template = rng.choice(SCHEMA_TEMPLATES)
+        body = json.loads(json.dumps(template))
+        for _ in range(rng.randint(1, 3)):
+            _mutate(rng, body)
+        cases.append(_schema_case(kind, body))
+    return cases
+
+
+def _schema_case(kind: str, body: dict[str, Any]) -> dict[str, Any]:
+    """The body's normal form, and what ``content_problem`` says of a
+    message with it (no size limit)."""
+    inner = {"kind": kind, "body": body}
+    return {
+        "kind": kind,
+        "body": body,
+        "normalized": normalize(kind, body),
+        "content_problem": content_problem(inner, 0, Limits(max_message_bytes=2**31)),
+    }
+
+
+def _put(body: dict[str, Any], path: tuple[Any, ...], value: Any) -> dict[str, Any]:
+    """``body`` with ``value`` at ``path``, building the dicts and
+    one-element lists on the way."""
+    body = json.loads(json.dumps(body))
+    at: Any = body
+    for key, nxt in itertools.pairwise(path):
+        if isinstance(at, dict) and key not in at:
+            at[key] = [] if isinstance(nxt, int) else {}
+        if isinstance(at, list) and len(at) <= key:
+            at.append([] if isinstance(nxt, int) else {})
+        at = at[key]
+    if isinstance(at, list):
+        at[path[-1] : path[-1] + 1] = [value]
+    else:
+        at[path[-1]] = value
+    return body
+
+
+def _sized(target: int, wrap: Any) -> list[Any]:
+    """Values ``wrap(filler)`` whose Python canonical JSON is ``target`` and
+    ``target + 1`` bytes."""
+    out = []
+    for want in (target, target + 1):
+        n = want - len(json.dumps(wrap(""), sort_keys=True, separators=(",", ":")))
+        out.append(wrap("x" * n))
+    return out
+
+
+_CARD = {"name": "Bob"}
+# Each capped string field: its kind, a minimal body around it, its path and
+# its cap in characters.
+_CAPPED: list[tuple[str, dict[str, Any], tuple[Any, ...], int]] = [
+    ("control.close", {}, ("reason",), 200),
+    ("control.pause", {}, ("reason",), 64),
+    ("control.capabilities", {"accepts": []}, ("adapters", 0), 64),
+    ("control.capabilities", {"adapters": []}, ("accepts", 0), 64),
+    ("a2a.task_cancel", {}, ("id",), 256),
+    ("a2a.task_cancel", {"id": "t"}, ("tenant",), 256),
+    ("a2a.agent_card", {}, ("name",), 80),
+    *[
+        ("a2a.agent_card", _CARD, path, cap)
+        for path, cap in [
+            (("description",), 500),
+            (("version",), 32),
+            (("documentationUrl",), 512),
+            (("iconUrl",), 512),
+            (("skills", 0, "id"), 80),
+            (("defaultInputModes", 0), 128),
+            (("defaultOutputModes", 0), 128),
+            (("capabilities", "extensions", 0, "uri"), 512),
+            (("provider", "organization"), 512),
+            (("provider", "url"), 512),
+            *[(("supportedInterfaces", 0, f), 512) for f in sorted(INTERFACE_FIELDS)],
+        ]
+    ],
+    *[
+        ("a2a.agent_card", {"name": "Bob", "skills": [{"id": "s"}]}, ("skills", 0, *path), cap)
+        for path, cap in [
+            (("name",), 80),
+            (("description",), 500),
+            (("tags", 0), 32),
+            (("examples", 0), 200),
+            (("inputModes", 0), 128),
+            (("outputModes", 0), 128),
+        ]
+    ],
+    (
+        "a2a.agent_card",
+        {"name": "Bob", "capabilities": {"extensions": [{"uri": "u"}]}},
+        ("capabilities", "extensions", 0, "description"),
+        500,
+    ),
+]
+# Each capped list: kind, body, path, how many it may hold, and one item.
+_LISTS: list[tuple[str, dict[str, Any], tuple[Any, ...], int, Any]] = [
+    ("control.capabilities", {"accepts": []}, ("adapters",), 16, "a"),
+    ("a2a.agent_card", _CARD, ("skills",), 16, {"id": "s"}),
+    ("a2a.agent_card", _CARD, ("defaultInputModes",), 8, "m"),
+    ("a2a.agent_card", _CARD, ("supportedInterfaces",), 8, {}),
+    ("a2a.agent_card", _CARD, ("signatures",), 4, {}),
+    ("a2a.agent_card", _CARD, ("capabilities", "extensions"), 8, {"uri": "u"}),
+    ("a2a.agent_card", {"name": "Bob", "skills": [{"id": "s"}]}, ("skills", 0, "tags"), 8, "t"),
+    ("a2a.agent_card", {"name": "Bob", "skills": [{"id": "s"}]}, ("skills", 0, "examples"), 4, "e"),
+]
+# Each field capped in bytes of canonical JSON: kind, body, path, cap.
+_BYTES: list[tuple[str, dict[str, Any], tuple[Any, ...], int]] = [
+    ("a2a.task_cancel", {"id": "t"}, ("metadata",), 4096),
+    ("a2a.agent_card", _CARD, ("securitySchemes",), 4096),
+    ("a2a.agent_card", _CARD, ("securityRequirements",), 4096),
+    (
+        "a2a.agent_card",
+        {"name": "Bob", "skills": [{"id": "s"}]},
+        ("skills", 0, "securityRequirements"),
+        4096,
+    ),
+    (
+        "a2a.agent_card",
+        {"name": "Bob", "capabilities": {"extensions": [{"uri": "u"}]}},
+        ("capabilities", "extensions", 0, "params"),
+        4096,
+    ),
+]
+
+
+def schema_edges() -> list[dict[str, Any]]:
+    """Every cap at its edge (strings in ASCII, two-byte and astral
+    characters; lists; canonical JSON bytes), the counters' bounds, the
+    instance id's shape and the card name's whitespace."""
+    cases = []
+    for kind, body, path, cap in _CAPPED:
+        # Counted in characters: a two-byte or astral string at the cap
+        # fits, as an ASCII one does, and one past it doesn't.
+        for value in ("x" * cap, "x" * (cap + 1), "é" * cap, "😀" * cap):
+            cases.append(_schema_case(kind, _put(body, path, value)))
+        cases.append(_schema_case(kind, _put(body, path, "")))
+        cases.append(_schema_case(kind, _put(body, path, 7)))
+    for kind, body, path, most, item in _LISTS:
+        for n in (most, most + 1):
+            cases.append(_schema_case(kind, _put(body, path, [item] * n)))
+    for kind, body, path, cap in _BYTES:
+        for value in _sized(cap, lambda f: {"k": f}) + _sized(cap, lambda f: {"k": "é" + f}):
+            cases.append(_schema_case(kind, _put(body, path, value)))
+    for value in _sized(4096, lambda f: {"header": {"k": f}}):
+        cases.append(_schema_case("a2a.agent_card", _put(_CARD, ("signatures", 0), value)))
+    for name in (
+        " ",
+        "\t\n",
+        "\x1c",
+        "\x1d\x1e\x1f",
+        "\x85",
+        "\xa0",
+        "\u3000",
+        "\u2028",
+        "\u200b",
+        "\x1c a",
+        "\x00",
+        "\x7f",
+    ):
+        cases.append(_schema_case("a2a.agent_card", {"name": name}))
+    identity = "ac:v0:"
+    for holder in (
+        identity,
+        identity + "x" * 250,
+        identity + "x" * 251,
+        identity + "😀" * 250,
+        identity + "😀" * 251,
+        "ac:v1:x",
+        "AC:v0:x",
+        None,
+        7,
+    ):
+        cases.append(_schema_case("control.floor", {"holder": holder, "counter": 1}))
+    for counter in (0, 2**32, 2**32 + 1, 2**63 - 1, 2**63, 2**64 - 1, -1, 1.0, True, "1"):
+        cases.append(_schema_case("control.floor", {"holder": None, "counter": counter}))
+        copy = {"epoch": 1, "sender": _WHO, "instance": _INSTANCE, "join": 1, "seq": 1}
+        for key in ("epoch", "join", "seq"):
+            body = {"holder": None, "counter": 1, "copy": copy | {key: counter}}
+            cases.append(_schema_case("control.floor", body))
+    for instance in (
+        _INSTANCE,
+        _INSTANCE.upper(),
+        _INSTANCE[:-1],
+        _INSTANCE + "0",
+        "",
+        _INSTANCE[:-1] + "g",
+        "\uff10" + _INSTANCE[1:],
+        None,
+    ):
+        copy = {"epoch": 1, "sender": _WHO, "instance": instance, "join": 1, "seq": 1}
+        cases.append(_schema_case("control.floor", {"holder": None, "counter": 1, "copy": copy}))
+        drop = copy | {"sender": ""}
+        cases.append(_schema_case("control.floor", {"holder": None, "counter": 0, "copy": drop}))
+    return cases
+
+
+def schemas_vectors() -> dict[str, Any]:
+    """``agentconnect.schemas``' answers, for ``testdata/runtime-schemas.json``."""
+    rng = random.Random(SEED + 2)  # noqa: S311 - test vectors, not secrets
+    return {
+        "description": (
+            "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the "
+            "bodies of the kinds that carry no content: each kind's valid body, and bodies "
+            "changed from it (fields set to values around their caps and types, removed, "
+            "added, content members and nested parts). normalized is null for a malformed "
+            "body, and content_problem is what limits.content_problem says of a message with it. "
+            "The Rust runtime must answer the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "edges": schema_edges(),
+        "normalize": schema_cases(rng),
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {OUT: render(), POLICY_OUT: render(policy_vectors())}
+    return {
+        OUT: render(),
+        POLICY_OUT: render(policy_vectors()),
+        SCHEMAS_OUT: render(schemas_vectors()),
+    }
 
 
 def main(argv: list[str]) -> int:

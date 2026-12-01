@@ -775,9 +775,6 @@ pub struct HoldRequest<'a> {
 /// refuse it (`drop`, `hold_overflow`), or decline (`None`: deliver it).
 pub type Hold<'h> = dyn FnMut(&HoldRequest<'_>) -> Option<Decision> + 'h;
 
-/// A body's schema check (`agentconnect.schemas`).
-pub type SchemaOk<'s> = dyn Fn(&str, &Map<String, Value>) -> bool + 's;
-
 /// The policy's decisions for one group, on its settings and the daemon's
 /// rate windows.
 pub struct Policy<'a> {
@@ -785,8 +782,6 @@ pub struct Policy<'a> {
     pub settings: &'a Settings,
     /// The rate windows.
     pub limiter: &'a mut RateLimiter,
-    /// The schema check.
-    pub schema_ok: &'a SchemaOk<'a>,
 }
 
 impl std::fmt::Debug for Policy<'_> {
@@ -803,7 +798,7 @@ impl Policy<'_> {
     /// replays and the reconnect drain). A drop, or `None`.
     pub fn admit(&mut self, m: &Inbound) -> Option<Decision> {
         let limits = self.settings.limits(Some(&m.sender));
-        if let Some(problem) = content_problem(&m.inner, m.size, &limits, self.schema_ok) {
+        if let Some(problem) = content_problem(&m.inner, m.size, &limits) {
             return Some(Decision::drop(problem));
         }
         let unrequested = TASK_UPDATE_KINDS.contains(&m.kind()) && !m.requested;
@@ -909,7 +904,7 @@ impl Policy<'_> {
     pub fn outbound(&mut self, m: &Outbound, hold: &mut Hold<'_>) -> Decision {
         let settings = self.settings;
         let limits = settings.limits(Some(&m.sender));
-        if let Some(problem) = content_problem(&m.inner, m.size, &limits, self.schema_ok) {
+        if let Some(problem) = content_problem(&m.inner, m.size, &limits) {
             return Decision::drop(problem);
         }
         let kind = m.kind();

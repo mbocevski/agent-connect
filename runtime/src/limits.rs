@@ -490,22 +490,26 @@ fn python_float(f: f64) -> String {
 /// the same byte in both runtimes.
 #[must_use]
 pub fn part_size(part: &Value) -> usize {
+    canonical_len(part)
+}
+
+/// The bytes of Python's canonical JSON of `value` (see [`part_size`]).
+pub(crate) fn canonical_len(value: &Value) -> usize {
     let mut out = String::new();
-    python_canonical(part, &mut out);
+    python_canonical(value, &mut out);
     out.len()
 }
 
 /// Why `inner` (`size` bytes of canonical JSON) breaks SPEC §10.2/§7.2
 /// under `limits`: `unknown_kind`, `too_large`, `malformed` (past the
 /// bounds of [`inner_problem`], a body that isn't an object, or one
-/// `schema_ok` refuses: a control, card or cancel outside its strict
-/// schema), `part_kind` or `file_too_large`.
+/// [`crate::schemas::schema_ok`] refuses: a control, card or cancel outside
+/// its strict schema), `part_kind` or `file_too_large`.
 #[must_use]
 pub fn content_problem(
     inner: &Map<String, Value>,
     size: usize,
     limits: &Limits,
-    schema_ok: &dyn Fn(&str, &Map<String, Value>) -> bool,
 ) -> Option<&'static str> {
     let Some(kind) = inner
         .get("kind")
@@ -523,7 +527,7 @@ pub fn content_problem(
     let Some(body) = inner.get("body").and_then(Value::as_object) else {
         return Some("malformed");
     };
-    if !schema_ok(kind, body) {
+    if !crate::schemas::schema_ok(kind, body) {
         return Some("malformed");
     }
     for part in parts_of(kind, body) {
