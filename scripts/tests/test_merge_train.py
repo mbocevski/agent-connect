@@ -113,6 +113,36 @@ elif args[:2] == ["pr", "checks"]:
     n = args[2]
     log(f"gh pr checks {n}")
     print(json.dumps(take(state[n], "checks")))
+elif args[:2] == ["run", "rerun"]:
+    run = args[2]
+    log("gh " + " ".join(args))
+    for pr in state.values():
+        found = pr.get("actions", {}).get(run)
+        if found:
+            if found.get("rerun_fails"):
+                print("run cannot be rerun", file=sys.stderr)
+                sys.exit(1)
+            if found.get("registers", True) and found["attempt"] < len(found["attempts"]):
+                found["attempt"] += 1
+            save()
+            sys.exit(0)
+    sys.exit(1)
+elif args[0] == "api" and "/actions/runs/" in args[1]:
+    run = args[1].split("/actions/runs/", 1)[1].split("/")[0]
+    log(f"gh api run {run}")
+    for pr in state.values():
+        found = pr.get("actions", {}).get(run)
+        if found:
+            if found.get("unreadable"):
+                print("HTTP 502", file=sys.stderr)
+                sys.exit(1)
+            if args[1].endswith("/jobs?per_page=100"):
+                print(json.dumps({"jobs": found["attempts"][found["attempt"] - 1]}))
+            else:
+                status = take(found, "status")
+                print(json.dumps({"status": status, "run_attempt": found["attempt"]}))
+            sys.exit(0)
+    sys.exit(1)
 elif args[:2] == ["run", "list"]:
     sha = args[args.index("--commit") + 1]
     log(f"gh run list {sha[:7]}")
@@ -372,7 +402,19 @@ def test_a_pass_in_a_superseded_run_doesnt_count(train: Train) -> None:
 
 
 def test_a_cancel_in_the_newest_run_stops_the_train(train: Train) -> None:
-    train.prs(p1={"runs": [[run_of(2), run_of(1)]], "checks": [[check_of("ci-ok", "cancel", 2)]]})
+    cancelled = {
+        "name": "ci-ok",
+        "conclusion": "cancelled",
+        "runner_name": "GitHub 1",
+        "steps": [{"name": "step"}],
+    }
+    train.prs(
+        p1={
+            "runs": [[run_of(2), run_of(1)]],
+            "checks": [[check_of("ci-ok", "cancel", 2)]],
+            "actions": {"2": {"attempt": 1, "attempts": [[cancelled]], "status": ["completed"]}},
+        }
+    )
     result = train.run("1")
     assert result.returncode == 1
     assert "failed checks: ci-ok" in result.stderr
@@ -411,6 +453,167 @@ def test_a_check_from_outside_the_known_runs_still_counts(train: Train) -> None:
     result = train.run("1")
     assert result.returncode == 1
     assert "failed checks: scan" in result.stderr
+
+
+def job(
+    name: str, conclusion: str | None, runner: str = "GitHub 1", steps: int = 3
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "conclusion": conclusion,
+        "runner_name": runner,
+        "steps": [{"name": "step"}] * steps,
+    }
+
+
+def unstarted(name: str) -> dict[str, Any]:
+    return job(name, "cancelled", runner="", steps=0)
+
+
+def actions(*attempts: list[dict[str, Any]], **overrides: Any) -> dict[str, Any]:
+    """Run 7: the jobs of each of its attempts."""
+    run = {"attempt": 1, "attempts": list(attempts), "status": ["completed"], **overrides}
+    return {"7": run}
+
+
+MAC = "platforms / test (macos-arm64)"
+LOST = [check_of("ci-ok", "pass", 7), check_of(MAC, "cancel", 7)]
+FOUND = [check_of("ci-ok", "pass", 7), check_of(MAC, "pass", 7)]
+PASSED = [job("ci-ok", "success"), job(MAC, "success")]
+NEVER = [job("ci-ok", "success"), unstarted(MAC)]
+
+
+def reruns(train: Train) -> list[str]:
+    return [c for c in train.calls() if c.startswith("gh run rerun")]
+
+
+def test_a_job_that_never_got_a_runner_is_run_again_and_has_to_pass(train: Train) -> None:
+    train.prs(p1={"checks": [LOST, FOUND], "actions": actions(NEVER, PASSED)})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert reruns(train) == ["gh run rerun 7 --failed"]
+    assert "never got a runner; re-ran run 7 (1 of 3)" in result.stdout
+    assert train.recipes() == ["merge 1"]
+
+
+def test_the_job_run_again_can_still_stop_the_train(train: Train) -> None:
+    failed = [check_of("ci-ok", "pass", 7), check_of(MAC, "fail", 7)]
+    ran = [job("ci-ok", "success"), job(MAC, "failure")]
+    train.prs(p1={"checks": [LOST, failed], "actions": actions(NEVER, ran)})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert f"failed checks: {MAC}" in result.stderr
+    assert len(reruns(train)) == 1
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize(
+    "cancelled",
+    [
+        job(MAC, "cancelled"),
+        job(MAC, "cancelled", runner="", steps=1),
+        job(MAC, "cancelled", runner="GitHub 1", steps=0),
+        job(MAC, "timed_out", runner="", steps=0),
+    ],
+    ids=["ran", "steps-without-a-runner-name", "runner-without-steps", "timed-out"],
+)
+def test_a_real_cancellation_stops_the_train(train: Train, cancelled: dict[str, Any]) -> None:
+    jobs = [job("ci-ok", "success"), cancelled]
+    train.prs(p1={"checks": [LOST], "actions": actions(jobs, PASSED)})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert f"failed checks: {MAC}" in result.stderr
+    assert reruns(train) == []
+    assert train.recipes() == []
+
+
+def test_a_required_job_that_never_started_takes_the_gates_failure_with_it(train: Train) -> None:
+    lost = [check_of("ci-ok", "fail", 7), check_of("python (3.14)", "cancel", 7)]
+    first = [job("ci-ok", "failure"), unstarted("python (3.14)")]
+    second = [job("ci-ok", "success"), job("python (3.14)", "success")]
+    train.prs(
+        p1={"checks": [lost, [check_of("ci-ok", "pass", 7)]], "actions": actions(first, second)}
+    )
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert reruns(train) == ["gh run rerun 7 --failed"]
+
+
+@pytest.mark.parametrize(
+    ("checks", "jobs"),
+    [
+        (
+            [check_of("lint", "fail", 7), check_of(MAC, "cancel", 7)],
+            [job("lint", "failure"), unstarted(MAC)],
+        ),
+        # The check list can be behind the run: a failed job in it still counts.
+        (LOST, [job("lint", "failure"), unstarted(MAC)]),
+        ([check_of("ci-ok", "fail", 7)], [job("ci-ok", "failure")]),
+    ],
+    ids=["another-failed-check", "another-failed-job", "the-gate-alone"],
+)
+def test_a_failure_of_something_that_ran_stops_the_train_without_a_rerun(
+    train: Train, checks: list[dict[str, str]], jobs: list[dict[str, Any]]
+) -> None:
+    train.prs(p1={"checks": [checks], "actions": actions(jobs, PASSED)})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "failed checks:" in result.stderr
+    assert reruns(train) == []
+
+
+def test_it_stops_after_three_reruns(train: Train) -> None:
+    train.prs(p1={"checks": [LOST], "actions": actions(NEVER, NEVER, NEVER, NEVER)}, p2={})
+    result = train.run("1", "2")
+    assert result.returncode == 1
+    assert "stopped at #1" in result.stderr
+    assert "got no runner after 3 re-runs" in result.stderr
+    assert len(reruns(train)) == 3
+    assert train.recipes() == []
+
+
+def test_it_reruns_only_once_the_run_has_ended(train: Train) -> None:
+    running = actions(NEVER, PASSED, status=["in_progress", "in_progress", "completed"])
+    train.prs(p1={"checks": [LOST, LOST, LOST, FOUND], "actions": running})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert len(reruns(train)) == 1
+    calls = train.calls()
+    assert calls[: calls.index("gh run rerun 7 --failed")].count("sleep") == 2
+
+
+def test_one_rerun_is_asked_for_while_the_new_attempt_isnt_showing(train: Train) -> None:
+    slow = actions(NEVER, PASSED, registers=False)
+    train.prs(p1={"checks": [LOST, LOST, LOST, FOUND], "actions": slow})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert len(reruns(train)) == 1
+
+
+def test_a_check_left_over_from_before_the_rerun_is_waited_out(train: Train) -> None:
+    again = actions(NEVER, PASSED)
+    train.prs(p1={"checks": [LOST, LOST, FOUND], "actions": again})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert len(reruns(train)) == 1
+
+
+def test_a_refused_rerun_stops_the_train(train: Train) -> None:
+    train.prs(p1={"checks": [LOST], "actions": actions(NEVER, rerun_fails=True)})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "couldn't re-run run 7" in result.stderr
+    assert "run cannot be rerun" in result.stderr
+    assert train.recipes() == []
+
+
+def test_a_run_that_cant_be_read_is_waited_for_and_never_merged(train: Train) -> None:
+    train.prs(p1={"checks": [LOST], "actions": actions(NEVER, unreadable=True)})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert reruns(train) == []
+    assert train.recipes() == []
 
 
 def test_if_the_runs_cant_be_listed_it_waits_and_doesnt_merge(train: Train) -> None:

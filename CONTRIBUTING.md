@@ -54,6 +54,13 @@ that has the PR's branch, or in a temporary one under `target/` when none does,
 so run it where your signing key is unlocked, and expect the `pre-push` hook's
 test run for each PR it rebases.
 
+A job that never started, cancelled with no runner and no step because GitHub
+had none to give it, doesn't stop the train at once: it re-runs that run's
+unsuccessful jobs (`gh run rerun --failed`), up to three times per wait, and
+goes on waiting. The job still has to pass. A cancelled job that had a runner or
+ran a step, or a failure of anything but the required check that waits for such
+a job, stops the train as before.
+
 ## Merge gating
 
 Gates are enforced both locally (hooks and `just merge`) and server-side by
