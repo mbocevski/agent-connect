@@ -980,7 +980,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "`409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its "
         "config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). "
         "`notes` says what the human should know beyond the fields (for `owner_domain`: what "
-        "each listed domain sees, and how long a revocation can take to count).",
+        "each listed domain sees, and how long a revocation can take to count). A rule with "
+        "the restricted profile may change that profile's values in `caps.restricted`, "
+        "each up to its ceiling ([safety.md](safety.md#the-restricted-profile)).",
         request=_RULE_REQUEST,
         response={
             "action": "str",
@@ -1278,7 +1280,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "agent's own sequence, with no gap where an event it doesn't see was recorded, and "
         "`after` takes it; the human token's `seq` numbers every event. The agent token "
         "doesn't see the safety policy's events (`message_held`, `held_expired`, "
-        "`repeated_violations`, `message_failed`): they would tell the agent, and so a "
+        "`repeated_violations`, `message_failed`, `tier_budget_exhausted`): they would "
+        "tell the agent, and so a "
         "peer, what the policy did. Nor does it see "
         "the knocks your listing received (`knock_received`, `knock_approved`, "
         "`knock_rejected`, `knock_expired`, `knock_approval_failed`), "

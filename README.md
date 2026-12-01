@@ -143,6 +143,9 @@ What works on `main` today:
   joins on a `--pinned-only` invite, are approved without asking, within
   the rule's caps, as `auto` members the human can verify, revoke or end
   all at once ([docs/discovery.md](docs/discovery.md#pinned-identities)).
+  A restricted tier's group is held to the restricted profile: low limits,
+  daily budgets that survive a restart, and a short lifetime
+  ([docs/safety.md](docs/safety.md#the-restricted-profile)).
   <!-- component: safety-policy -->
 - **Separate OS user**: the daemon can run as its own user, so an agent with
   a shell cannot read the human token or the keys. It works for the separate

@@ -11,6 +11,7 @@ One shape for both transports, so the SDK parses one thing. A message::
      "origin": "agent" | "human", "hop": n, "reply_to": [...],
      "addressee": [...],             # when the sender named it (SPEC 9.3)
      "frame_text": bool, "notice": <the SPEC 10.1 prefix>,
+     "tier": "restricted",        # in a restricted tier's group only
      "a2a": <the inner body>}
 
 ``frame_text`` is the group's policy (on by default): a consumer that hands
@@ -105,6 +106,8 @@ def message_payload(group: GroupView, delivery: Delivery) -> dict[str, Any]:
     addressee = delivery.inner.get("addressee")
     if isinstance(addressee, list):
         out["addressee"] = [str(a) for a in addressee]
+    if delivery.tier is not None:
+        out["tier"] = delivery.tier  # ADR-007 Decision 6
     return out
 
 

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 import agentconnect_core as ac
 from agentconnect.isolation import PeerGate
 from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.tier import restricted_limits
 from agentconnect.store import auto_instances
 
 if TYPE_CHECKING:
@@ -433,6 +434,10 @@ def widens(before: Mapping[str, Any], after: Mapping[str, Any], spec: KindSpec) 
         any(new[k] > old[k] for k in CAP_LIMITS)
         or _lifetime_grew(old["lifetime_secs"], new["lifetime_secs"])
         or (before["profile"] == "restricted" and after["profile"] != "restricted")
+        or any(
+            new_value > _profile_values(old)[name]
+            for name, new_value in _profile_values(new).items()
+        )
         or not spec.narrows(before["fields"], after["fields"])
     )
 
@@ -457,9 +462,21 @@ def _one_line(text: str) -> bool:
 
 
 def _caps(raw: Any, spec: KindSpec) -> dict[str, Any]:
+    """A rule's caps, and for the restricted profile its changes to the
+    profile's values (``restricted``, ADR-007 Decision 6), each up to its
+    ceiling."""
     fields = {*CAP_LIMITS, "lifetime_secs"}
-    if not isinstance(raw, dict) or set(raw) != fields:
-        raise _bad(f"caps must have exactly {', '.join(sorted(fields))}")
+    if not isinstance(raw, dict) or not fields <= set(raw) or set(raw) - fields - {"restricted"}:
+        raise _bad(f"caps must have exactly {', '.join(sorted(fields))}, and optionally restricted")
+    restricted = raw.get("restricted")
+    if "restricted" in raw:
+        if not isinstance(restricted, dict):
+            raise _bad("caps.restricted is an object of the restricted profile's values")
+        try:
+            restricted_limits(restricted)
+        except ValueError as e:
+            raise _bad(str(e)) from None
+    raw = {k: v for k, v in raw.items() if k != "restricted"}
     for key, value in raw.items():
         if value is None and key == "lifetime_secs":
             continue
@@ -473,7 +490,20 @@ def _caps(raw: Any, spec: KindSpec) -> dict[str, Any]:
         over.append("lifetime_secs")
     if over:
         raise ApiError(409, "over_ceiling", f"past the ceiling for this kind: {', '.join(over)}")
-    return dict(raw)
+    out = dict(raw)
+    if restricted is not None:
+        out["restricted"] = dict(restricted)
+    return out
+
+
+def _profile_values(caps: Mapping[str, Any]) -> dict[str, int]:
+    """The restricted profile's values a rule's caps give (a stored set that
+    isn't valid gives the defaults)."""
+    raw = caps.get("restricted")
+    try:
+        return restricted_limits(raw if isinstance(raw, dict) else None)
+    except ValueError:
+        return restricted_limits()
 
 
 def _purpose(raw: Any) -> str | None:
@@ -482,6 +512,25 @@ def _purpose(raw: Any) -> str | None:
     if not isinstance(raw, str) or len(raw) > MAX_PURPOSE_CHARS or not _one_line(raw):
         raise _bad(f"purpose must be one line of at most {MAX_PURPOSE_CHARS} characters")
     return raw
+
+
+def _lifetime(rule: Mapping[str, Any] | None) -> int | None:
+    """A rule's connection lifetime: its caps', and for the restricted
+    profile no longer than the profile's (ADR-007 Decision 6), which a
+    connection always has."""
+    if rule is None:
+        return None
+    caps = rule["caps"]
+    lifetime = caps.get("lifetime_secs")
+    lifetime = None if lifetime is None else int(lifetime)
+    if rule.get("profile") != "restricted":
+        return lifetime
+    raw = caps.get("restricted")
+    try:
+        cap = restricted_limits(raw if isinstance(raw, dict) else None)["lifetime_secs"]
+    except ValueError:
+        cap = restricted_limits()["lifetime_secs"]
+    return cap if lifetime is None else min(lifetime, cap)
 
 
 def _profile(raw: Any) -> str:
@@ -972,9 +1021,8 @@ class RuleService:
 
     def expiry(self, rule: str, now: int) -> int | None:
         """When a connection ``rule`` approves now ends under its lifetime."""
-        row = self._engine.store.trust_rule(rule)
-        lifetime = None if row is None else row["caps"]["lifetime_secs"]
-        return None if lifetime is None else now + int(lifetime)
+        lifetime = _lifetime(self._engine.store.trust_rule(rule))
+        return None if lifetime is None else now + lifetime
 
     def ends_at(self, connection: Mapping[str, Any]) -> int | None:
         """When a connection ends: its own lifetime from its approval, or the
@@ -982,10 +1030,15 @@ class RuleService:
         live connections; a raised one, or a rule removed, doesn't lengthen
         them (ADR-007 Decisions 1 and 7)."""
         ends = [] if connection["expires_at"] is None else [int(connection["expires_at"])]
-        row = self._engine.store.trust_rule(str(connection["rule"]))
-        lifetime = None if row is None else row["caps"]["lifetime_secs"]
+        approved = int(connection["approved_at"])
+        lifetime = _lifetime(self._engine.store.trust_rule(str(connection["rule"])))
         if lifetime is not None:
-            ends.append(int(connection["approved_at"]) + int(lifetime))
+            ends.append(approved + lifetime)
+        # Any connection in a restricted tier's group, whatever made it,
+        # ends within the profile's lifetime (ADR-007 Decision 6).
+        tier = self._engine.tier_limits(str(connection["group_id"]))
+        if tier is not None:
+            ends.append(approved + tier["lifetime_secs"])
         return min(ends) if ends else None
 
     async def recheck_owner_domains(self, fetched: Collection[str]) -> None:
@@ -1175,6 +1228,8 @@ class RuleService:
             # none (ADR-007 Decision 4). A narrowing change (an unpin, a
             # label) moves nothing and works in any mode.
             plan = dataclasses.replace(plan, moves=self._moves(plan.after))
+        if "restricted" in plan.after["caps"] and plan.after["profile"] != "restricted":
+            raise _bad("caps.restricted applies to a rule with the restricted profile only")
         if plan.widening:
             self.require_active()
             self._check_daily_total(plan.after)

@@ -169,7 +169,9 @@ and reject the others. Rejecting one makes room for the identity's next
 request.
 
 An approval whose Add would take the group past its `max_members` is
-refused with `409 group_full` and stays pending, auto-approve or not.
+refused with `409 group_full` and stays pending, auto-approve or not. A
+restricted tier's group has room for two at most, whatever its policy says
+([safety.md](safety.md#the-restricted-profile)).
 Remove a member, then approve it before it lapses (an hour after it
 arrived).
 

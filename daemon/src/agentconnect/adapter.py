@@ -112,6 +112,8 @@ class Delivery:
     inner: dict[str, Any]
     untrusted: bool = True
     frame_text: bool = True
+    #: ``restricted`` in a restricted tier's group (ADR-007 Decision 6).
+    tier: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -142,6 +144,7 @@ class Delivery:
             inner=dict(d["inner"]),
             untrusted=bool(d.get("untrusted", True)),
             frame_text=bool(d.get("frame_text", True)),
+            tier=None if d.get("tier") is None else str(d["tier"]),
         )
 
     def framed_text(self) -> str:

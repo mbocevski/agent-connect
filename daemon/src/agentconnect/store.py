@@ -281,6 +281,11 @@ CREATE TABLE IF NOT EXISTS auto_connections (
     PRIMARY KEY (group_id, identity)
 );
 CREATE INDEX IF NOT EXISTS auto_connections_rule ON auto_connections (rule, identity);
+CREATE TABLE IF NOT EXISTS tier_budgets (
+    key TEXT PRIMARY KEY,
+    day INTEGER NOT NULL,
+    used INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rule_uses (
     rule TEXT NOT NULL,
     at INTEGER NOT NULL
@@ -2915,6 +2920,32 @@ class Store:
             "AND ended_at IS NOT NULL AND ending IS 'revoked'",
             (group_id, identity),
         )
+
+    def tier_budget_take(self, items: list[tuple[str, int, int]], day: int) -> bool:
+        """Take ``amount`` from each of ``items`` (``key, amount, limit``) on
+        ``day`` (days since the epoch, UTC): all of them, or, when one would go
+        past its limit, none. A budget last used on another day starts again.
+        Kept here, so a restart doesn't reset one (ADR-007 Decision 6)."""
+        with self.tx():
+            used: dict[str, int] = {}
+            for key, amount, limit in items:
+                row = self._one("SELECT day, used FROM tier_budgets WHERE key = ?", key)
+                now = 0 if row is None or int(row[0]) != day else int(row[1])
+                if now + amount > limit:
+                    return False
+                used[key] = now + amount
+            for key, value in used.items():
+                self._db.execute(
+                    "INSERT INTO tier_budgets (key, day, used) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET day = excluded.day, used = excluded.used",
+                    (key, day, value),
+                )
+            return True
+
+    def tier_budget_purge(self, before_day: int) -> None:
+        """Forget the budgets last used before ``before_day``."""
+        with self.tx():
+            self._db.execute("DELETE FROM tier_budgets WHERE day < ?", (before_day,))
 
     def add_rule_use(self, rule: str, at: int) -> None:
         """A rule approved a connection at ``at`` (its caps count it, whatever

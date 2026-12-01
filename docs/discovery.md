@@ -578,7 +578,9 @@ decided. Ended knocks and decided approvals are deleted a week later. A
 connection a standing rule made from a knock keeps what it needs on its own
 record (the listing, the owner domain that vouched, and the mailbox of the
 instance the knock added), so revoking or ending it works for as long as it
-lasts.
+lasts. A restricted tier's daily budgets
+([safety.md](safety.md#the-restricted-profile)) are kept there too, and
+forgotten once their day is over.
 
 Every step is recorded before the next one starts, so a crash anywhere
 resumes from the database without a second approval, Welcome or group: a
