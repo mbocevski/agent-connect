@@ -5374,6 +5374,13 @@ class Engine:
         try:
             await self.rest.create_invite(meta)
             self.failpoints.hit("invite.after_register")
+            current = self.store.group(group_id)
+            if current is None or current.status != "active":
+                # The group went while the relay registered the invite (the
+                # human left it, say): no working URL for a group left.
+                with contextlib.suppress(RelayError):
+                    await self.rest.revoke_invite(invite_id)
+                raise DaemonError("not_found", "no such active group")
             self.store.set_invite_status(invite_id, "open")
         except Exception as e:
             # Never leave a secret for an invite we don't track. (A crash or

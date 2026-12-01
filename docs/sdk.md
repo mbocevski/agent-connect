@@ -191,7 +191,10 @@ invites carry on, and the human gets an `invite_flooded` event (human token
 only) that suggests revoking the invite: whoever holds the link can send
 any number of requests. Creating an invite fails with `409
 too_many_invites` when the open invites' shares and uses would exceed the
-whole ledger (65536 entries); revoke the invites you no longer need.
+whole ledger (65536 entries); revoke the invites you no longer need. If the
+group is left while the relay registers the invite (its last member left
+it, say), the invite is revoked at the relay again and creating it fails
+with `404 not_found`: no link comes back for a group that's gone.
 
 A request with a wrong invite MAC, or sent from a mailbox other than the one
 it names, is dropped and counts against its invite: at 16 within 10 minutes

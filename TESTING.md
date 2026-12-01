@@ -420,11 +420,13 @@ scenarios are in `harness/tests/`.
     some members only and split the group in two views).
   - `directory`: the real directory binary (`agentconnect-directory`, built
     like the relay; `AC_DIRECTORY_BIN` points at a prebuilt one) on the
-    in-memory store, one per session, listing the harness relay and pinning
+    in-memory store, one per test module (it allows 120 writes an hour per
+    address, and every node publishes from 127.0.0.1, so one shared by a
+    whole worker ran out), listing the harness relay and pinning
     one operator key derived from the run seed. `directory.config` is the
     `[[directory]]` a node pins (`cluster.node(directories=...)`) and
     `directory.token(name, identity, now)` issues a listing token. The
-    directory is shared, so each scenario lists names of its own. Like the
+    directory is shared within a module, so each scenario lists names of its own. Like the
     relay it uses the system clock: a scenario moves daemon time by less
     than the 300 s a signed request may be off, and a short door lifetime
     (`options={"door_lifetime_secs": 240}`) covers renewal. Knock scenarios
