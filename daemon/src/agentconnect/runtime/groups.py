@@ -66,7 +66,7 @@ from typing import Any
 import agentconnect_core as ac
 from agentconnect import log
 from agentconnect.backoff import Backoff
-from agentconnect.relay import RelayError, b64, unb64
+from agentconnect.relay import RelayError, b64, group_delete_frame, unb64
 from agentconnect.runtime.engine import (
     TRANSFER_TIMEOUT_SECS,
     UNCHANGED,
@@ -796,6 +796,7 @@ class GroupService:
             # As a sole member's own leave, in this commit's transaction: no
             # rule in what the agent hears.
             await self.gone(group_id, "left", cause=f"alone/{group_id}", confirmed=True)
+            self.release(group_id)
             return
         if self.leaving(group_id):
             await self._propose_again(group_id)
@@ -859,6 +860,17 @@ class GroupService:
                 self._client.delete_group(gid)
 
         e._defer(forget)
+
+    def release(self, group_id: str) -> None:
+        """Queue ``group.delete`` (SPEC §8.3): this instance was the
+        group's sole member and has closed it, so the relay deletes it now,
+        not at its idle sweep. In the outbox, with the caller's transaction:
+        it goes out after a restart too. The relay refuses it while anyone
+        else is a member there (``bad_request``)."""
+        msg_id = new_msg_id()
+        self._engine._enqueue(
+            "frame", None, {"frame": group_delete_frame(group_id, msg_id), "msg_id": msg_id}
+        )
 
     async def rejoined(self, group_id: str, meta: dict[str, Any]) -> dict[str, Any]:
         """This instance joined again a group it had a row for: it was removed
@@ -969,8 +981,9 @@ class GroupService:
         e._group_or_raise(group_id)
         gid = unb64(group_id)
         if len(self._client.members(gid)) == 1:
-            # Sole member: delete, recorded with its event in one transaction.
-            await self._gone_atomically("leave", group_id, "left", confirmed=True)
+            # Sole member: delete, recorded with its event and the relay's
+            # release in one transaction.
+            await self._gone_atomically("leave", group_id, "left", release=True, confirmed=True)
             return "left"
         if self.owner_must_transfer(gid):
             raise DaemonError("forbidden", "transfer ownership before leaving (SPEC 9.2)")
@@ -987,15 +1000,25 @@ class GroupService:
         return "leaving"
 
     async def _gone_atomically(
-        self, path: str, group_id: str, kind: str, *, cause: str | None = None, **data: Any
+        self,
+        path: str,
+        group_id: str,
+        kind: str,
+        *,
+        cause: str | None = None,
+        release: bool = False,
+        **data: Any,
     ) -> None:
         """:meth:`gone` in one daemon transaction (failpoints ``<path>.in_tx``
         and ``<path>.after_tx``): a crash leaves either the group and its leave
         as they were, or the group gone and its event recorded, which the
-        adapter is told of after a restart."""
+        adapter is told of after a restart. ``release``: this instance was
+        the group's sole member, so the relay may delete it (:meth:`release`)."""
 
         async def body() -> str:
             await self.gone(group_id, kind, cause=cause, **data)
+            if release:
+                self.release(group_id)
             return kind
 
         await self._engine._apply(path, body)
