@@ -4340,3 +4340,29 @@ async def test_pinning_a_tier_peer_is_the_way_out_and_reveals_its_group(world: W
     moved = owner.engine.store.auto_connections(gid)[bob.identity]
     assert (moved["rule"], moved["anchor"]) == ("pinned", "pinned")
     assert [g["group_id"] for g in (await owner.rt.agent.list_groups())["groups"]] == [gid]
+
+
+async def test_a_restricted_pin_moves_the_connection_but_keeps_its_group_in_the_tier(
+    world: World,
+) -> None:
+    """A pinned rule with the restricted profile takes the anchor, caps and
+    lifetime, and the group stays the restricted agent's."""
+    owner = world.node("owner")
+    open_door_on(owner)
+    put_open(owner)
+    bob = world.knocker_client()
+    row = await rule_knock(world, owner, bob)
+    gid = str(row["group_id"])
+    await after_add(owner, row, None, added=True, approved=gid)
+    body = {"action": "create", "name": "pinned", "kind": "pinned", "profile": "restricted"}
+    body["fields"] = {"entries": [{"identity": bob.identity}]}
+    preview = owner.engine.rules.preview(body)
+    (move,) = preview["moves"]
+    assert move["reveals_group"] is False
+    await owner.engine.rules.commit({**body, "hash": preview["hash"]})
+    group = owner.engine.store.group(gid)
+    assert group is not None
+    assert group.tier
+    moved = owner.engine.store.auto_connections(gid)[bob.identity]
+    assert (moved["rule"], moved["anchor"]) == ("pinned", "pinned")
+    assert (await owner.rt.agent.list_groups())["groups"] == []

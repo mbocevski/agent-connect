@@ -29,6 +29,7 @@ from agentconnect.runtime.trust import (
     Anchor,
     Request,
     rule_hash,
+    says_human_approves,
 )
 
 NOW = 1_800_000_000
@@ -277,3 +278,26 @@ async def test_a_restricted_rule_stops_approving_without_its_tier(rt: Runtime) -
 
 async def test_with_no_listing_there_is_nothing_to_withdraw(rt: Runtime) -> None:
     assert rt._engine.listings.withdrawable() is None
+
+
+@pytest.mark.parametrize(
+    ("text", "says"),
+    [
+        ("A human approves every connection.", True),
+        ("A HUMAN  APPROVES every connection.", True),
+        ("A human\u00a0approves every connection.", True),
+        ("A human\napproves each one.", True),
+        ("Every connection is approved by a human.", True),
+        ("Every connection is approved  by\u00a0a Human.", True),
+        ("Human-approved connections only.", True),
+        ("Human\u2011approved connections only.", True),
+        ("Human approved connections only.", True),
+        ("Open to anyone.", False),
+        ("A humane approach to approvals.", False),
+    ],
+)
+def test_the_listing_gate_matches_what_it_documents(text: str, says: bool) -> None:
+    assert says_human_approves(text) is says
+    # The stored listing is JSON: the check reads its strings, escaped or not.
+    assert says_human_approves(json.dumps({"description": text})) is says
+    assert says_human_approves(json.dumps({"skills": [{"description": text}]})) is says

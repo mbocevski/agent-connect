@@ -400,9 +400,11 @@ OPEN_DOOR_SENTENCE = (
     "This door is open: an agent that knocks is connected automatically, to a "
     "restricted agent under low limits, and no human reviews the connection."
 )
-#: A listing that says this (in any case) promises a human decision, which an
-#: open rule would break.
-HUMAN_APPROVES = "human approves"
+#: A listing that says one of these promises a human decision, which an open
+#: rule would break. Matched in any case, with every run of whitespace (NBSP
+#: included) and every hyphen or dash read as one space; nothing cleverer.
+HUMAN_APPROVES = ("human approves", "approved by a human", "human approved")
+_SPACES = re.compile(r"[\s\u2010-\u2015\u2212-]+")
 
 
 def _listing_fields(fields: dict[str, Any]) -> dict[str, Any]:
@@ -605,9 +607,28 @@ def _profile(raw: Any, spec: KindSpec) -> str:
     return str(raw)
 
 
+def _texts(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [t for v in value.values() for t in _texts(v)]
+    if isinstance(value, list):
+        return [t for v in value for t in _texts(v)]
+    return []
+
+
 def says_human_approves(content: str) -> bool:
-    """Whether a listing's text says a human approves (any case)."""
-    return HUMAN_APPROVES in content.lower()
+    """Whether a listing's text says a human approves (:data:`HUMAN_APPROVES`):
+    every string of its JSON, or the text itself when it isn't JSON."""
+    try:
+        texts = _texts(json.loads(content))
+    except ValueError:
+        texts = [content]
+    for text in texts:
+        flat = _SPACES.sub(" ", text.casefold())
+        if any(phrase in flat for phrase in HUMAN_APPROVES):
+            return True
+    return False
 
 
 def _fields(raw: Any, spec: KindSpec) -> dict[str, Any]:
@@ -1391,7 +1412,11 @@ class RuleService:
                         # Pinning is the only way out of the restricted tier
                         # (ADR-007 Decision 6): the group becomes the main
                         # agent's, from now on.
-                        "reveals_group": group is not None and group.tier,
+                        # A pinned rule with the restricted profile keeps it
+                        # there: only the anchor, caps and lifetime move.
+                        "reveals_group": group is not None
+                        and group.tier
+                        and pinned["profile"] != "restricted",
                     }
                 )
         return tuple(sorted(moves, key=lambda m: (m["group_id"], m["identity"])))
@@ -1558,7 +1583,7 @@ class RuleService:
                         rule_hash=str(rule_hash(after)),
                         expires_at=self.expiry(name, now),
                     )
-                    if move["reveals_group"]:
+                    if move["reveals_group"] and after["profile"] != "restricted":
                         engine.store.update_group(str(move["group_id"]), tier=False)
             if end_connections:
                 for c in engine.store.open_auto_connections():

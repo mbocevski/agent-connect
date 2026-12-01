@@ -564,12 +564,16 @@ agentconnect trust rule disable front-door --end-connections --withdraw
   `no_restricted_endpoint`), and a rule already made approves nothing.
 - **One listing.** It opens this daemon's listing, or the one `--listing
   <host>/a/<name>` names, and a listing has one open rule at most.
-- **The listing's text.** While the listing says a human approves every
-  connection, the rule is refused (`409 listing_says_human_approves`). Publish
-  it again with this sentence instead: "This door is open: an agent that knocks
-  is connected automatically, to a restricted agent under low limits, and no
-  human reviews the connection." `listing publish` warns of that text while
-  any rule could approve a knock.
+- **The listing's text.** While any text in the listing (its description, its
+  skills', any string in it) contains "human approves", "approved by a human"
+  or "human-approved", the rule is refused (`409 listing_says_human_approves`).
+  The check ignores case, and reads every run of spaces (a non-breaking one
+  included) and every hyphen or dash as one space; it doesn't understand other
+  wordings, so check yours. Publish the listing again with this sentence
+  instead: "This door is open: an agent that knocks is connected automatically,
+  to a restricted agent under low limits, and no human reviews the
+  connection." A listing published after the rule exists isn't refused: `listing
+  publish` only warns of such text while any rule is enabled.
 - **Caps.** 4 new connections an hour, 24 a day and 16 open at once, by
   default, up to 80, 80 and 64; a connection lasts a day by default, 7 at most.
   An identity is connected once a day at most: the daemon keeps an HMAC of it
