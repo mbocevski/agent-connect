@@ -204,6 +204,8 @@ again. What the directory answers is untrusted: only the codes in
 [directory/README.md](../directory/README.md#publish-and-withdraw) come
 through (any other is `directory`), its owner state is one of SPEC
 §13.2.4's (or `unknown`), and its `detail` is cleaned before you see it.
+An answer the daemon won't parse (`NaN`, an integer outside 64 bits, a
+lone surrogate, as for any peer JSON) counts as one that can't be read.
 
 ## Withdrawing
 

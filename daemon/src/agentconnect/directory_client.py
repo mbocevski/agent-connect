@@ -15,7 +15,6 @@ verifies listings through the core and treats the directory's own fields
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import unicodedata
 from collections.abc import Callable
@@ -26,6 +25,7 @@ import httpx
 
 import agentconnect_core as ac
 from agentconnect.config import DirectoryConfig
+from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads
 from agentconnect.ownerfile import (
     REQUEST_HEADERS,
     Resolver,
@@ -233,7 +233,7 @@ class DirectoryClient:
 
 def _json_object(body: bytes) -> dict[str, Any] | None:
     try:
-        data = json.loads(body)
+        data = loads(body, MAX_PAYLOAD_DEPTH)
     except ValueError:
         return None
     return data if isinstance(data, dict) else None

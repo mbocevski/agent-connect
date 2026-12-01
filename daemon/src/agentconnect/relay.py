@@ -395,7 +395,7 @@ class RelayRest:
             ms=round((time.monotonic() - started) * 1000),
         )
         try:
-            data = resp.json() if resp.content else {}
+            data = loads(resp.content, MAX_PAYLOAD_DEPTH) if resp.content else {}
         except ValueError:
             data = None
         if not isinstance(data, dict):
