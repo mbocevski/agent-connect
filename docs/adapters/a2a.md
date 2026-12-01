@@ -332,7 +332,11 @@ exactly one other member and has that member's card.
 On the group path, `metadata.to` (one identity or a list) picks the
 recipients. Without it the message goes to `["*"]`, which in a `mention`
 group triggers nobody (SPEC §9.3); address a member in groups of three or
-more. On a member path, messages go to that member only. `metadata.instance`
+more. On a member path, messages go to that member only. A request that names
+one member, on its path or as the only identity in `metadata.to`, is sent with
+that member as its `addressee` (SPEC §9.3): it alone is triggered, and the
+other members' agents get it as context. Several identities in `metadata.to`
+follow the group's floor rules. `metadata.instance`
 (an instance id from the group view) picks one instance of the recipients;
 a malformed one fails the task with `not sent: bad_request`
 ([groups.md](../groups.md#addressing-one-instance)).
@@ -343,11 +347,10 @@ and rate limits apply to them.
 ### Tasks
 
 - Only a member the request asked answers it (SPEC
-  [§9.3](../../SPEC.md#93-floor-control-and-triggering)): the facade for
-  one member takes that member's answers only, in every floor mode (in a
-  `free` group everyone is triggered, but only that member's answer
-  counts), and the group facade those
-  of the members its request triggered. Every member reads the request; an
+  [§9.3](../../SPEC.md#93-floor-control-and-triggering)): a request that
+  names one member (the member path, or one identity in `metadata.to`)
+  takes that member's answers only, in every floor mode, and any other
+  request those of the members it triggered. Every member reads the request; an
   answer from anyone else is context and never stands in for the member
   asked, nor binds the task.
 - A reply `Message` ends the request in message mode.
