@@ -561,8 +561,10 @@ class RuleService:
             approval = store.approval(str(connection["request_id"]))
             instance = None if approval is None else approval.get("instance_id")
             return None if not instance else (lambda i: str(i["instance_id"]) == str(instance))
-        knock = store.knock_request(str(connection["request_id"]))
-        mailbox = None if knock is None else knock.get("mailbox_id")
+        mailbox = connection["mailbox_id"]
+        if mailbox is None:  # a connection made before the column: its knock row
+            knock = store.knock_request(str(connection["request_id"]))
+            mailbox = None if knock is None else knock.get("mailbox_id")
         return None if not mailbox else (lambda i: str(i.get("mailbox_id")) == str(mailbox))
 
     def _instances(self, connection: Mapping[str, Any]) -> tuple[str, ...]:
@@ -1059,7 +1061,9 @@ class RuleService:
             approval = store.approval(request_id)
             return approval is not None and bool(approval["status"] == "approved")
         knock = store.knock_request(request_id)
-        return knock is not None and bool(knock["status"] == "approved")
+        # A decided knock's row goes after a week; a connection still live
+        # then was carried out (a failed one ends with its approval).
+        return knock is None or bool(knock["status"] == "approved")
 
     def _plan_create(self, name: str, body: Mapping[str, Any]) -> _Plan:
         spec = _spec(body.get("kind"))

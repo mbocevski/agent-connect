@@ -555,7 +555,11 @@ owner, the verified knock while its approval waits, and the ledger. Each
 secret goes as soon as it isn't needed: the knocker's at the join, a failure
 or the lapse, the owner's once the Welcome is sent, or at a rejection, a
 lapse or a failure. The knocker's name and note go when the approval is
-decided. Ended knocks and decided approvals are deleted a week later.
+decided. Ended knocks and decided approvals are deleted a week later. A
+connection a standing rule made from a knock keeps what it needs on its own
+record (the listing, the owner domain that vouched, and the mailbox of the
+instance the knock added), so revoking or ending it works for as long as it
+lasts.
 
 Every step is recorded before the next one starts, so a crash anywhere
 resumes from the database without a second approval, Welcome or group: a
