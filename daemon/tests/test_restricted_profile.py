@@ -356,6 +356,7 @@ def test_budgets_are_kept_in_the_store_across_a_restart(tmp_path: Path, rng: ran
         (30 * 86_400, None, 86_400),  # the profile's is shorter
         (3600, None, 3600),  # the rule's is shorter
         (30 * 86_400, 7 * 86_400, 7 * 86_400),  # never past the ceiling
+        (None, 10**9, 86_400),  # a stored value that isn't valid: the default
     ],
 )
 async def test_a_restricted_connection_lasts_no_longer_than_its_profile(
