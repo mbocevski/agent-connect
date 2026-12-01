@@ -3094,9 +3094,14 @@ class Engine:
         """``hop`` and ``reply_to`` for an agent message (:meth:`_reply_hop`),
         and the ``reply_to`` its task update answers (SPEC 9.3): none when it
         replies only to the last trigger (the fallback), which may be a
-        bystander's message, not a request this instance's task answers."""
+        bystander's message, not a request this instance's task answers. Nor
+        does such a task update carry the fallback in its ``reply_to``: the
+        bystander's daemon would take it for the answer to its request. Its
+        hop still counts the trigger (SR-33)."""
         named = reply_to or self._task_request(group_id, kind, body, addressee)
         hop, refs = self._reply_hop(group_id, named)
+        if (named is None or named == []) and kind in TASK_UPDATE_KINDS:
+            refs = []
         return hop, refs, refs if bool(named) else []
 
     def _record_task_links(

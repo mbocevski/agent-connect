@@ -806,6 +806,32 @@ async def test_a_bystander_who_triggered_last_doesnt_become_the_requester(
     assert await triggers(b, a, real)
 
 
+async def test_a_fallback_reply_doesnt_bind_a_bystanders_request_to_the_task(
+    group: GroupFixture,
+) -> None:
+    """A task update sent with neither ``reply_to`` nor ``addressee`` names no
+    request: the last trigger (a bystander's message here) still sets its
+    hop, but the bystander's daemon doesn't take the update as the answer to
+    its request, and its agent isn't triggered by it."""
+    (a, b, c), gid = await group(3)
+    request = a.daemon.send_message(gid, {"parts": [{"text": "do it"}]}, to=[b.me])
+    assert await handled(b, a, request) == "done"
+    chatter = c.daemon.send_message(gid, {"parts": [{"text": "hello b"}]}, to=[b.me])
+    assert await handled(b, c, chatter) == "done"
+    body = {"taskId": "job", "contextId": gid, "status": {"state": IR}}
+    started = b.daemon.send_message(gid, body, kind="a2a.task_status")
+    assert await handled(c, b, started) == "done"
+    seen = delivered(c.adapter, started)
+    assert seen.inner.get("reply_to") in (None, [])
+    assert not seen.addressed_to_me
+    bound = c.daemon.store._all(
+        "SELECT task_id FROM request_tasks WHERE group_id = ? AND msg_id = ?", gid, chatter
+    )
+    assert bound == []
+    # The hop still counts the trigger it replies to.
+    assert seen.hop == delivered(b.adapter, chatter).hop + 1
+
+
 async def test_a_long_tasks_requester_can_still_cancel_it(
     group: GroupFixture, advance: Advance
 ) -> None:

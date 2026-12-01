@@ -1901,7 +1901,12 @@ only as often as that member sends it requests. Whatever the mode, `to` and
 the progress of other members' tasks as context, and so do the requester's
 other instances. A member running a task names the request it answers in
 `reply_to` on every update of the task (§7.2); the reference daemon fills
-it in when its agent leaves it out.
+it in when its agent leaves it out. A task update whose sender doesn't know
+the request it answers (its agent named neither `reply_to` nor `addressee`,
+and none of the task's earlier updates named one) carries no `reply_to`: the
+last message that triggered the sender may be another member's, which would
+take the update for the answer to its own request. Its `hop` still follows
+§10.3.
 
 Messages that don't trigger a member are still delivered to its adapter as
 context (`addressed_to_me: false`), or batched by the adapter (§10.6).
@@ -2069,7 +2074,9 @@ reference daemon raises `send_failed`).
   most 2^32 − 1 (§7.2), and
   names those messages' `msg_id`s in `reply_to` (§7.2). When the agent
   doesn't say what it replies to, it replies to the last message that
-  triggered its instance in the group (a fresh agent message has hop 1).
+  triggered its instance in the group (a fresh agent message has hop 1),
+  and names it in `reply_to`, except on a task update that names no request
+  (§9.3), which has no `reply_to`.
   Either way the `hop` MUST be at least one more than the `hop` of the last
   message that triggered its instance since the last `control.resume`:
   naming an older message, such as a human's at hop 0, doesn't lower it.
