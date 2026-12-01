@@ -1024,6 +1024,37 @@ impl Client {
         Ok((PyBytes::new(py, &sealed), discovery::PendingKnock(knock)))
     }
 
+    /// An introduction of `introduced` to `recipient` in the group of two
+    /// `group_id` (ADR-007 Decision 5), signed by this instance, valid from
+    /// `issued_at` for `lifetime_secs` (1 to 3600). `origin` is `"human"`
+    /// or `"agent"`. Returns the canonical JCS object.
+    #[pyo3(signature = (group_id, recipient, introduced, *, issued_at, lifetime_secs, origin))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_introduction<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: &[u8],
+        recipient: &str,
+        introduced: &str,
+        issued_at: u64,
+        lifetime_secs: u64,
+        origin: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let gid: [u8; 16] = array(group_id, "group id")?;
+        let origin = core::introduction::Origin::parse(origin).map_err(err)?;
+        let intro = py.detach(|| {
+            with_client!(self, |c, _g| c.create_introduction(
+                &gid,
+                recipient,
+                introduced,
+                issued_at,
+                lifetime_secs,
+                origin
+            ))
+        })?;
+        Ok(PyBytes::new(py, &intro.to_json()))
+    }
+
     /// Rebuilds a knock this owner verified earlier from
     /// `VerifiedKnock.to_secret_bytes()`: the KeyPackage (still unused) and
     /// signature checks run again, the door and time checks don't.
@@ -1995,6 +2026,55 @@ fn canonical_relay_host(host: &str) -> PyResult<String> {
     guarded(|| core::identity::canonical_relay_host(host).map_err(err))
 }
 
+/// Parses an introduction and runs checks 2 to 6 of ADR-007 Decision 5
+/// against what the recipient knows: its group, the inner message's
+/// `sender`, `instance_id` and `origin`, this identity `me`, the sender
+/// leaf's `sig_key` and `now`. Returns the introduction's fields.
+#[pyfunction]
+#[pyo3(signature = (data, *, group_id, sender, instance_id, origin, me, sig_key, now))]
+#[allow(clippy::too_many_arguments)]
+fn verify_introduction<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    group_id: &[u8],
+    sender: &str,
+    instance_id: &str,
+    origin: &str,
+    me: &str,
+    sig_key: &[u8],
+    now: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    use core::introduction::{Context, Introduction, Origin};
+    let key: [u8; 32] = array(sig_key, "sig_key")?;
+    let origin = Origin::parse(origin).map_err(err)?;
+    let intro = guarded(|| {
+        Introduction::verify(
+            data,
+            &Context {
+                group_id,
+                sender,
+                instance_id,
+                origin,
+                me,
+                sig_key: &key,
+                now,
+            },
+        )
+        .map_err(err)
+    })?;
+    let d = PyDict::new(py);
+    d.set_item("intro_id", PyBytes::new(py, &intro.intro_id))?;
+    d.set_item("group_id", PyBytes::new(py, &intro.group_id))?;
+    d.set_item("introducer", intro.introducer)?;
+    d.set_item("instance_id", intro.instance_id)?;
+    d.set_item("recipient", intro.recipient)?;
+    d.set_item("introduced", intro.introduced)?;
+    d.set_item("issued_at", intro.issued_at)?;
+    d.set_item("expires_at", intro.expires_at)?;
+    d.set_item("origin", intro.origin.as_str())?;
+    Ok(d)
+}
+
 /// Return True if `v` is a protocol version this build can speak.
 #[pyfunction]
 fn supports_protocol(v: u32) -> bool {
@@ -2029,6 +2109,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     discovery::register(m)?;
     for f in [
         wrap_pyfunction!(supports_protocol, m)?,
+        wrap_pyfunction!(verify_introduction, m)?,
         wrap_pyfunction!(parse_invite_url, m)?,
         wrap_pyfunction!(join_request_mac, m)?,
         wrap_pyfunction!(unwrap_welcome, m)?,

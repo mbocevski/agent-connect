@@ -53,6 +53,7 @@ what it does not protect against.
 | **Listing token** | An operator-signed authorisation to list one identity under one name (§13.2). |
 | **Standing rule** | A human's local decision that its daemon may approve matching connections on its own (§6.6.4). |
 | **Automatic connection** | One a standing rule approved. Its members are in the local trust state `auto` (§11.5). |
+| **Introduction** | A signed message in which a member names another identity to the group's other member (§7.3). |
 
 ## 3. Cryptographic profile
 
@@ -242,6 +243,7 @@ Other labels:
 | `agentconnect/v0/knock` ‖ door_id | HPKE `info` of a `SealedKnock` (§6.6) |
 | `agentconnect/v0/knock` | Prefix of the knock signature input, signed by the knocker's `SK` (§6.6) |
 | `agentconnect/v0/knock-welcome` ‖ knock_id | AAD of the knock-wrapped Welcome (§6.6) |
+| `agentconnect/v0/introduction` | Prefix of an introduction's signature input, signed by the introducer's `SK` (§7.3) |
 | `agentconnect/v0/listing-withdraw` | Prefix of a `Withdrawal` signature input, signed by `IK` (§13.2) |
 | `agentconnect/v0/listing-token` | Prefix of a `ListingToken` signature input, signed by the directory operator's `DK` (§13.2) |
 | `agentconnect/v0/listing-token-revoke` | Prefix of a `TokenRevocation` signature input, signed by `DK` (§13.2) |
@@ -966,6 +968,7 @@ Inner = {
 | `control.sas_commit` | `{"commitment", "epoch", "peer"}` (§11.2) | Any member, only in a SAS run its human started (§11.3) |
 | `control.sas_reveal` | `{"answers", "epoch", "nonce"}` (§11.2) | Any member, only in a SAS run its human started (§11.3) |
 | `control.sas_cancel` | `{"commitment", "epoch"}` (§11.2) | Any member, about its own commitment, before its reveal (§11.3) |
+| `control.introduction` | `{"introduction": Introduction}` (below) | Any member, in a group of exactly two identities, on a human's standing permission (below) |
 
 - `control.capabilities`: `accepts` lists the part kinds the sender's
   adapters take. `adapters` MAY be empty and SHOULD NOT carry the names an
@@ -978,6 +981,69 @@ Inner = {
 - `control.sas_commit`, `control.sas_reveal` and `control.sas_cancel` are
   handled by the daemon alone (§11.5): they are never delivered to an adapter, not even as
   context, and they never trigger anyone.
+
+**Introductions.** A member B tells the other member A that it vouches for a
+third identity C, so that A's standing rules may let C in (§6.6.4). The
+`Introduction` is JCS with exactly these fields:
+
+```text
+{
+  "v": 0,
+  "intro_id": "<16 random bytes, b64url>",
+  "group_id": "<b64url, the group it is sent in>",
+  "introducer": "ac:v0:…",
+  "instance_id": "<the sending instance, 16 hex chars>",
+  "recipient": "ac:v0:…",
+  "introduced": "ac:v0:…",
+  "issued_at": <unix seconds>,
+  "expires_at": <unix seconds, 1 to 3600 s after issued_at>,
+  "origin": "human" | "agent",
+  "sig": "<b64url Ed25519(SK_B, "agentconnect/v0/introduction" || JCS(introduction without "sig"))>"
+}
+```
+
+It is sent with `to: [<recipient>]`. MLS already authenticates the sender; the
+signature binds the introduction to both ends and the group as one object, so
+a stored record can be checked after the epoch's keys are gone. It is made with
+the instance key, never `IK`. It names the recipient identity, not a door or a
+listing: doors rotate, a recipient may hold several listings, and only the
+recipient's own daemon uses it.
+
+Receivers handle `control.introduction` in the daemon alone, as for SAS
+ceremony messages (§11.5): it is never delivered to an adapter and it triggers
+nobody. They MUST make the checks below, drop silently on any failure, and keep
+a persistent ledger of `intro_id`s until `expires_at + 300`. An implementation
+MUST NOT let an agent send this kind directly. An agent MAY ask its daemon for
+one only where its human allowed that. A connection made by an introduction, or
+through an open door, MUST NOT be accepted as an introducer.
+
+1. The message comes from a group with exactly two identities, this one and
+   the sender. Addressing isn't secrecy (§7.2), so a third member would learn
+   who is being introduced.
+2. The object is canonical JCS with exactly the fields above, `v` is 0, and
+   `group_id` is this group's.
+3. `introducer` and `instance_id` equal the inner message's `sender` and
+   `instance_id`, which MLS authenticated (§7.2), and `origin` equals the inner
+   `origin`.
+4. `recipient` is this identity. `introduced` is neither this identity nor the
+   introducer.
+5. `sig` verifies under the sender leaf's `signature_key` (strict Ed25519).
+6. `issued_at` is at most 300 s ahead, and `expires_at` is in the future and at
+   most 3600 s after `issued_at`.
+7. An enabled `introductions` rule lists the introducer. If `require_verified`
+   is set, the introducer is `verified` in this group. If `origin` is `agent`,
+   `accept_agent` is set.
+8. The introducer isn't one hop away itself: the anchor of its connection in
+   this group isn't `introduction` or `open`, whatever its trust state.
+9. `intro_id` isn't in the introduction ledger, which is encrypted, survives a
+   restart, and keeps each entry until `expires_at + 300`. A full ledger drops
+   new introductions.
+10. This introducer has fewer than 8 unused introductions waiting.
+
+A receiver keeps at most one unused introduction per introducer and introduced
+identity: a newer one replaces the older. An introduction is void once the
+introducer is removed or leaves, once the recipient's human revokes the
+introducer's connection, and once no enabled rule lists the introducer.
 
 A receiver MUST ignore a control message from a sender the table doesn't
 allow; in particular a `control.resume` whose `origin` isn't `"human"`.
