@@ -2,6 +2,6 @@
   "description": "The daemon database's schema version (PRAGMA user_version, agentconnect.store.SCHEMA_VERSION) and, for each version, the SHA-256 of the schema a new file gets (sqlite_master as JSON, by type and name). The Rust runtime opens only the current version (ADR-011). Written by scripts/gen_data_dir_fixture.py.",
   "version": 1,
   "versions": {
-    "1": "2ebd13f67997bb60348ab813b627333f11c3de6396c86ddcc366e70a02f8cd8f"
+    "1": "fa9bf715d942860cae1aeb8c008181b1cf7911782f171bc596fb9dae6fd82cf8"
   }
 }
