@@ -39,3 +39,12 @@ class DataDirLockedError(AgentConnectError):
 
     def __init__(self, message: str) -> None:
         super().__init__("locked", message)
+
+
+class SchemaTooNewError(AgentConnectError):
+    """A newer AgentConnect version migrated the embedded agent's data
+    directory (a downgrade since): this version doesn't know its schema and
+    leaves it as it is. Run the newer version."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("schema_too_new", message)
