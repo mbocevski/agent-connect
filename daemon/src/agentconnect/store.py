@@ -2546,9 +2546,15 @@ class Store:
         rows = self._intro_rows("intro_id = ?", intro_id)
         return rows[0] if rows else None
 
-    def introductions_count(self) -> int:
-        row = self._one("SELECT COUNT(*) FROM introductions")
+    def introductions_count(self, now: int) -> int:
+        """Ledger entries still kept at ``now`` (until ``expires_at + 300``)."""
+        row = self._one("SELECT COUNT(*) FROM introductions WHERE expires_at + 300 > ?", now)
         return 0 if row is None else int(row[0])
+
+    def next_introduction_purge(self) -> int | None:
+        """When the next ledger entry may go: its ``expires_at + 300``."""
+        row = self._one("SELECT MIN(expires_at) + 300 FROM introductions")
+        return None if row is None or row[0] is None else int(row[0])
 
     def unused_introductions(self, *, introduced: str, now: int) -> list[dict[str, Any]]:
         """The unused, unexpired introductions of ``introduced``."""
@@ -2556,9 +2562,14 @@ class Store:
             "introduced = ? AND status = 'unused' AND expires_at > ?", introduced, now
         )
 
-    def introductions_from(self, introducer: str) -> int:
-        """Rows ``introducer`` holds in the ledger, whatever their status."""
-        row = self._one("SELECT COUNT(*) FROM introductions WHERE introducer = ?", introducer)
+    def introductions_from(self, introducer: str, now: int) -> int:
+        """Ledger entries ``introducer`` holds at ``now``, whatever their
+        status: those not yet past ``expires_at + 300``."""
+        row = self._one(
+            "SELECT COUNT(*) FROM introductions WHERE introducer = ? AND expires_at + 300 > ?",
+            introducer,
+            now,
+        )
         return 0 if row is None else int(row[0])
 
     def unused_from(self, introducer: str, now: int) -> int:

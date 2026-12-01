@@ -1777,6 +1777,10 @@ class KnockService:
         checks = self.owner_domains.next_due()
         if checks is not None:
             times.append(int(checks))
+        # The introductions ledger's entries go at expires_at + 300.
+        purge = self._store.next_introduction_purge()
+        if purge is not None:
+            times.append(purge + 1)
         for r in self._store.knock_requests("approving"):
             times.append(int(r["ts"]) + GIVE_UP_SECS)
         for k in self._store.knocks("queued", "sent"):

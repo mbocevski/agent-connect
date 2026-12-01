@@ -206,8 +206,8 @@ class IntroductionService:
         if store.introduction(b64(intro["intro_id"])) is not None:
             return "replay"
         if (
-            store.introductions_from(introducer) >= LEDGER_PER_INTRODUCER
-            or store.introductions_count() >= LEDGER_CAPACITY
+            store.introductions_from(introducer, now) >= LEDGER_PER_INTRODUCER
+            or store.introductions_count(now) >= LEDGER_CAPACITY
         ):
             return "ledger_full"
         # A newer introduction of the same identity replaces the older one,

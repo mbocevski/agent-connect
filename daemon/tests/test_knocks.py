@@ -4144,7 +4144,7 @@ async def test_one_introducer_cant_fill_the_ledger_for_the_others(world: World) 
         world.clock.advance(60)  # under the per-sender rate
         introduce(world, owner, gb, b, c.identity, lifetime=3600)
     store = owner.engine.store
-    assert store.introductions_from(b.identity) <= LEDGER_PER_INTRODUCER
+    assert store.introductions_from(b.identity, world.now) <= LEDGER_PER_INTRODUCER
     introduce(world, owner, gd, d, e.identity)
     assert len(store.unused_introductions(introduced=e.identity, now=world.now)) == 1
     assert intro_drops(owner).count("introduction:ledger_full") == 1
@@ -4179,3 +4179,26 @@ async def test_an_introduction_dies_with_the_instance_that_signed_it(world: Worl
     leaves = [{"identity": b.identity, "instance_id_hex": b.instance, "mailbox_id": "m1"}]
     owner.engine.rules.instances_gone(gid, leaves)
     assert store.unused_introductions(introduced=c.identity, now=world.now) == []
+
+
+async def test_expired_introductions_dont_count_and_the_timer_purges_them(
+    world: World,
+) -> None:
+    """A normal introducer over days on a quiet daemon: rows past their
+    expiry (+300 s) count against nothing, and the knock timer wakes to
+    purge them."""
+    b = Peer(world)
+    owner = intro_owner(world, b)
+    gid = pair(world, owner, b)
+    store = owner.engine.store
+    for _day in range(LEDGER_PER_INTRODUCER // 8):
+        for _ in range(8):
+            introduce(world, owner, gid, b, world.knocker_client().identity, lifetime=3600)
+        world.clock.advance(86_400)
+    c = world.knocker_client()
+    introduce(world, owner, gid, b, c.identity, lifetime=3600)
+    assert len(store.unused_introductions(introduced=c.identity, now=world.now)) == 1
+    assert store.introductions_from(b.identity, world.now) == 1
+    due = owner.knocks._next_due()
+    assert due is not None
+    assert due <= world.now + 3600 + 300
