@@ -663,6 +663,9 @@ def test_the_restricted_socket_admits_only_restricted_users(
     agent, tier = _uid(rng), _uid(rng)
     while tier == agent:
         tier = _uid(rng, agent)
+    others = [g for g in os.getgroups() if g != GID]
+    if not others:
+        pytest.skip("needs a second group of this user for the restricted directory")
     cfg = _setup(
         short_dir,
         rng,
@@ -671,6 +674,9 @@ def test_the_restricted_socket_admits_only_restricted_users(
         isolation_restricted_dir=short_dir / "tier",
         isolation_restricted_group=str(GID),
     )
+    with pytest.raises(IsolationError, match="agents' group"):
+        PeerGate.from_config(cfg)
+    cfg = cfg.with_overrides(isolation_restricted_group=str(others[0]))
     peer = {"uid": agent}
     gate = PeerGate.from_config(cfg, credentials=lambda _s: PeerCred(peer["uid"], GID, 42))
     sock = object()

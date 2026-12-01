@@ -405,6 +405,8 @@ class PeerGate:
         gid: int = -1,
         data_dir: Path | None = None,
         agent_dir: Path | None = None,
+        restricted_dir: Path | None = None,
+        restricted_gid: int = -1,
         credentials: CredentialProvider = peer_credentials,
         config_locked: bool = False,
     ) -> None:
@@ -416,6 +418,7 @@ class PeerGate:
         self.runtime_uid = runtime_uid
         self.gid = gid
         self.data_dir, self.agent_dir = data_dir, agent_dir
+        self.restricted_dir, self.restricted_gid = restricted_dir, restricted_gid
         self._human = frozenset({runtime_uid, *human_uids})
         self._allowed = self._human | frozenset(agent_uids)
         # The tier's users: only on the restricted socket, never the other.
@@ -442,6 +445,14 @@ class PeerGate:
         check_config(cfg, euid, agent_uids, human_uids, restricted_uids)
         check_data_dir(cfg.data_dir, euid)
         check_agent_dir(cfg.isolation_agent_dir, euid, gid)
+        restricted_gid = -1
+        if restricted_uids:
+            # Its own directory and group: no agent user can read what is there.
+            restricted_gid = resolve_gid(cfg.isolation_restricted_group)
+            if restricted_gid == gid:
+                msg = "isolation: restricted_group must not be the agents' group"
+                raise IsolationError(msg)
+            check_agent_dir(cfg.isolation_restricted_dir, euid, restricted_gid)
         return cls(
             enabled=True,
             runtime_uid=euid,
@@ -451,6 +462,8 @@ class PeerGate:
             gid=gid,
             data_dir=cfg.data_dir,
             agent_dir=cfg.isolation_agent_dir,
+            restricted_dir=cfg.isolation_restricted_dir if restricted_uids else None,
+            restricted_gid=restricted_gid,
             credentials=credentials,
             config_locked=cfg.config_root_owned,
         )
@@ -487,6 +500,25 @@ class PeerGate:
         token: one of the tier's users, and never outside the mode."""
         cred = _PEER.get() if self.enabled else None
         return cred is not None and cred.uid in self._restricted
+
+    @property
+    def serves_restricted(self) -> bool:
+        """Whether there is a restricted tier to serve: the mode is on and
+        its users and directory are set."""
+        return self.enabled and bool(self._restricted) and self.restricted_dir is not None
+
+    def publish_restricted(self, socket_path: Path) -> None:
+        """Open the restricted socket to the restricted group, and copy the
+        restricted token (and nothing else) into the restricted directory."""
+        if self.restricted_dir is None or self.data_dir is None:
+            return
+        os.chown(socket_path, -1, self.restricted_gid)
+        socket_path.chmod(SOCKET_MODE)
+        name = "restricted-token"
+        _write_shared(
+            self.restricted_dir / name, (self.data_dir / name).read_bytes(), self.restricted_gid
+        )
+        LOG.info("restricted_dir_published")
 
     def human_allowed(self) -> bool:
         """Whether the current connection's peer may use the human token."""

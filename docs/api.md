@@ -341,7 +341,7 @@ Response:
 
 List groups.
 
-Accepts the api token or the human token.
+Accepts the api token or the human token, and the restricted token on the restricted socket for the tier's groups.
 
 Response:
 
@@ -386,7 +386,7 @@ Response:
 
 One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `instances_since_verified` are those that joined after you verified the member (`null`: unknown, the member was verified before the daemon recorded the epoch, so verify it again). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)).
 
-Accepts the api token or the human token.
+Accepts the api token or the human token, and the restricted token on the restricted socket for the tier's groups.
 
 Response:
 
@@ -661,7 +661,7 @@ Response:
 
 Send a message. Give `text` (sent as an A2A v1.0 `Message` with a `messageId`, `contextId`, `role` and one text part), or a full `body` object. `to` defaults to `["*"]` (everyone) and `kind` to `a2a.message`. `reply_to` lists the `msg_id`s answered (SPEC 10.3). `addressee` names exactly who is triggered (SPEC 9.3); task replies go to `["*"]` with the requester as `addressee`. For a task status or artifact update, `reply_to` names the request the task answers (the message that started it, or the follow-up being answered): only then does the requester take it as its task, triggered when the task asks for input or auth or ends, its progress as context (SPEC 9.3). Left out, the runtime names the request this task's first update named, else the last message from the `addressee` that triggered this instance. With no `addressee` either, it replies to the last message that triggered this instance, for the hop count only: it names no `reply_to`, so no member takes the update as answering its request, this instance doesn't make that message's sender the task's requester (who alone can cancel it, SPEC 7.2), and it has the send rates. `instance` (an instance id, 16 lowercase hex) narrows that to one instance (SPEC 9.4), such as the replica that asked: it becomes `body.metadata.instance`, replacing any there, and goes on `a2a.message`, `a2a.task_status`, `a2a.task_artifact` and `a2a.task_cancel` only (`400 bad_request` otherwise, and for a malformed id, also one in `body.metadata.instance`). An id that isn't in the group is sent anyway and triggers nobody; every instance still receives the message ([groups.md](groups.md#addressing-one-instance)). The agent token sends as the agent and the human token as the human; kinds reserved to humans (such as `control.resume`) need the human token (SPEC 7.3). `status` is `queued`, or `held` when the group's `require_approval` holds the agent's message for the human (see [safety.md](safety.md#approvals)).
 
-Accepts the api token or the human token.
+Accepts the api token or the human token, and the restricted token on the restricted socket for the tier's groups.
 
 Request body:
 
@@ -690,7 +690,7 @@ Response:
 
 Leave a group: the daemon sends `control.leave` and a leave proposal, and another member commits it. `status` is `leaving`, or `left` for a sole member. The owner's last instance must hand over ownership first (`403 forbidden`). After the owner's `control.close` (a `close_requested` event) the human decides: until it stays or leaves, the agent token gets `409 human_decides`.
 
-Accepts the api token or the human token.
+Accepts the api token or the human token, and the restricted token on the restricted socket for the tier's groups.
 
 Response:
 

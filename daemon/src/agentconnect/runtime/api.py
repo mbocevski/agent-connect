@@ -102,6 +102,8 @@ MAX_HUMAN_REQUESTS = 16
 # separate-OS-user mode: one agent user can't hold every agent request.
 MAX_STREAMS_PER_PEER = 16
 SCOPE = "_scope"  # handler parameter carrying the request's token scope
+#: The restricted tier's socket, in isolation.restricted_dir (ADR-007 Decision 6).
+RESTRICTED_SOCKET = "agentconnect.sock"
 ACCEPT = "_accept"  # ... the Accept header
 LAST_EVENT_ID = "_last_event_id"  # ... the Last-Event-ID header
 
@@ -1630,6 +1632,7 @@ class ApiServer:
             "restricted": TokenDigest.of_file(data_dir / RESTRICTED_TOKEN_FILE),
         }
         self._server: asyncio.Server | None = None
+        self._restricted_server: asyncio.Server | None = None
         self._connections = 0
         self._streams: set[SseStream] = set()
         self._stopping = asyncio.Event()  # long polls answer at once
@@ -2281,14 +2284,30 @@ class ApiServer:
         finally:
             writer.close()  # also when the handler is cancelled mid-request
 
-    async def _serve_one(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if not self.gate.admit(writer):
+    async def _serve_restricted(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """A connection on the restricted tier's socket: its users only, its
+        token only (ADR-007 Decision 6)."""
+        try:
+            await self._serve_one(reader, writer, restricted=True)
+        finally:
+            writer.close()
+
+    async def _serve_one(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        restricted: bool = False,
+    ) -> None:
+        if not self.gate.admit(writer, restricted=restricted):
             await self._reply(writer, 403, {"code": "peer_refused", "message": "user refused"})
             return
         pending = self._admit(writer)
         self._connections += 1
         self._idle.clear()
-        conn = Connection()
+        conn = Connection(restricted=restricted)
         try:
             if self._tls is not None and not await self._handshake(writer, self._tls):
                 return
@@ -2529,6 +2548,21 @@ class ApiServer:
             path.chmod(0o600)
             self.gate.publish(path)  # isolation: 0660 for the agent group
             self.address = path
+            if self.gate.serves_restricted and self.gate.restricted_dir is not None:
+                tier = self.gate.restricted_dir / RESTRICTED_SOCKET
+                with contextlib.suppress(FileNotFoundError):
+                    if not stat.S_ISSOCK(tier.lstat().st_mode):
+                        msg = f"{tier} exists and is not a socket; refusing to replace it"
+                        raise FileExistsError(msg)
+                    tier.unlink()
+                old = os.umask(0o077)
+                try:
+                    self._restricted_server = await asyncio.start_unix_server(
+                        self._serve_restricted, tier, limit=MAX_HEADER
+                    )
+                finally:
+                    os.umask(old)
+                self.gate.publish_restricted(tier)  # 0660 for the restricted group
         LOG.info("api_listening", transport="tcp" if cfg.api_tcp_port else "unix")
 
     async def _renew(self, due: float) -> None:
@@ -2562,5 +2596,11 @@ class ApiServer:
             await self._idle.wait()  # every connection handler has closed its transport
             await self._server.wait_closed()
             self._server = None
+        if self._restricted_server is not None:
+            self._restricted_server.close()
+            await self._restricted_server.wait_closed()
+            self._restricted_server = None
+            if self.gate.restricted_dir is not None:
+                (self.gate.restricted_dir / RESTRICTED_SOCKET).unlink(missing_ok=True)
         if isinstance(self.address, Path):
             self.address.unlink(missing_ok=True)

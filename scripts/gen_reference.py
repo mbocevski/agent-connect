@@ -289,9 +289,15 @@ def render_api_routes() -> str:
     ]
     for s in specs:
         parts += [f"### `{s.method} {s.path}`", s.summary]
-        parts.append(
-            "Needs the **human token**." if s.human else "Accepts the api token or the human token."
-        )
+        if s.human:
+            parts.append("Needs the **human token**.")
+        elif s.restricted:
+            parts.append(
+                "Accepts the api token or the human token, and the restricted token on the "
+                "restricted socket for the tier's groups."
+            )
+        else:
+            parts.append("Accepts the api token or the human token.")
         if s.query:
             parts.append(f"Query: {s.query}")
         if s.request is not None:
