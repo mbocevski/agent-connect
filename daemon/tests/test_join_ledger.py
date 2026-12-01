@@ -949,6 +949,56 @@ async def test_a_bad_signature_is_dropped_with_an_audit_row(
     assert len(owner.engine.join_approvals()) == 1
 
 
+async def test_an_unsigned_approval_an_older_daemon_stored_fails_at_start(
+    owner: Owner, rng: random.Random
+) -> None:
+    """An older daemon let an unsigned request wait for the human. Now that
+    `sig` is mandatory (SPEC 6.1) it fails when the daemon starts, with the
+    audit row an unsigned request gets, rather than waiting in the approvals
+    list as if it could be approved. A signed one waits on."""
+    url = await owner.invite()
+    bob, carol = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    signed_id = await owner.deliver(carol.request(url), carol.mailbox)
+    inv = owner.engine.store.invite(invite_id(url))
+    assert inv is not None
+    old = b64(rng.randbytes(16))
+    owner.engine.store.add_approval(
+        {
+            "request_id": old,
+            "invite_id": inv["invite_id"],
+            "group_id": inv["group_id"],
+            "request": b64(unsigned(bob.request(url))),
+            "identity": bob.client.identity,
+            "display_name": "bob",
+            "mailbox_id": bob.mailbox,
+            "received_at": owner.now,
+        }
+    )
+    garbled = b64(rng.randbytes(16))
+    owner.engine.store.add_approval(
+        {
+            "request_id": garbled,
+            "invite_id": inv["invite_id"],
+            "group_id": inv["group_id"],
+            "request": b64(b"not a request"),
+            "identity": bob.client.identity,
+            "display_name": "bob",
+            "mailbox_id": bob.mailbox,
+            "received_at": owner.now,
+        }
+    )
+    assert len(owner.engine.join_approvals()) == 3
+    await owner.restart()
+    await owner.rt.start()
+    assert [a["request_id"] for a in owner.engine.join_approvals()] == [signed_id]
+    for rid in (old, garbled):
+        assert (owner.engine.store.approval(rid) or {})["status"] == "failed"
+    assert owner.audit()[-2:] == ["join_check:sig", "join_check:sig"]
+    await owner.restart()  # once: nothing left to fail
+    await owner.rt.start()
+    assert owner.audit().count("join_check:sig") == 2
+
+
 async def test_auto_approve_takes_only_a_signed_request(owner: Owner, rng: random.Random) -> None:
     await owner.restart(auto_approve=True)
     url = await owner.invite()

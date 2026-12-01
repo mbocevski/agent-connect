@@ -475,6 +475,12 @@ JoinRequest = { ...the fields of §6.1...,
   mandatory before v0 is tagged, and an unsigned request is then dropped like a
   bad one.
 
+> **Superseded:** the JoinRequest `sig` is now mandatory (SPEC §6.1). An
+> unsigned request is dropped like one whose `sig` fails, with the same audit
+> row (`join_check:sig`), so it never reaches a human, and the "possession not
+> proven" note and `possession_proven` are gone. An approval an earlier daemon
+> stored for an unsigned request fails when the daemon starts.
+
 **Rejected:**
 
 - *Binding a `--pinned-only` invite's use to one identity in the link.* It needs
