@@ -116,7 +116,9 @@ separate-OS-user mode, a standing rule you made can approve a request too
 group, which counts as not verified. When the instance the rule brought in
 leaves, or its connection is revoked or ends with its rule or lifetime, your
 human hears `auto_connection_ended` with the reason; another instance of that
-member your human approved stays, an ordinary member. Each
+member your human approved stays, an ordinary member. A member that leaves or
+is removed also voids the introductions it made in that group and you haven't
+used yet ([safety.md](safety.md#introductions)). Each
 approval takes one of the invite's uses before its Add is queued, so the
 uses can't be exceeded.
 
