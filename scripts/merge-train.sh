@@ -11,9 +11,10 @@
 # one under target/ when none does, since update-branch signs locally. A rebase
 # that stops on a conflict is aborted, so the branch stays as it was.
 #
-# One wait is shorter: for a PR that changes only documents, pending CodeQL
-# checks aren't waited for, since none of the languages it scans can have
-# changed. A failed one still stops the train.
+# Two waits are shorter, both for pending CodeQL checks that scan nothing the
+# PR changes: for a PR that changes only documents, none are waited for; for one
+# that changes no Rust, `Analyze (rust)` isn't. A failed one still stops the
+# train.
 #
 # usage: scripts/merge-train.sh <pr-number> [<pr-number>...]
 set -euo pipefail
@@ -152,11 +153,11 @@ current_checks() {
         ))' <<<"$listed" 2>/dev/null
 }
 
-# Succeeds when the commits about to be merged change only documents: the base
-# branch's copy of scripts/changes.py, never the PR's own, finds no job that
-# needs to run. Anything that can't be established counts as not.
-docs_only() {
-    local paths flags script
+# Prints how scripts/changes.py classifies the commits about to be merged: the
+# base branch's copy of it, never the PR's own. Fails when that can't be
+# established.
+classify_change() {
+    local paths script
     git fetch --quiet "$remote" "+refs/heads/$base:refs/remotes/$remote/$base" >/dev/null 2>&1 || return 1
     if ! git cat-file -e "$expected^{commit}" 2>/dev/null; then
         git fetch --quiet "$remote" "refs/heads/$branch" >/dev/null 2>&1 || return 1
@@ -165,9 +166,22 @@ docs_only() {
     paths="$(git diff --no-renames --name-only "refs/remotes/$remote/$base...$expected" 2>/dev/null)" || return 1
     [[ -n "$paths" ]] || return 1
     script="$(git show "refs/remotes/$remote/$base:scripts/changes.py" 2>/dev/null)" || return 1
-    flags="$(python3 -I -c "$script" classify <<<"$paths" 2>/dev/null)" || return 1
-    grep -q '^run_[a-z]*=false$' <<<"$flags" || return 1
-    ! grep -q '^run_[a-z]*=true$' <<<"$flags"
+    python3 -I -c "$script" classify <<<"$paths" 2>/dev/null
+}
+
+# Sets unawaited to the pattern of the check names whose pending state doesn't
+# hold the merge, and says so. Anything not established waits for every check.
+choose_unawaited() {
+    local flags
+    unawaited='^$'
+    flags="$(classify_change)" || return 0
+    if grep -q '^run_[a-z]*=false$' <<<"$flags" && ! grep -q '^run_[a-z]*=true$' <<<"$flags"; then
+        unawaited='^(CodeQL|Analyze \([a-z-]+\))$'
+        step checks "documents only: not waiting for pending CodeQL"
+    elif grep -qx 'rust=false' <<<"$flags"; then
+        unawaited='^Analyze \(rust\)$'
+        step checks "no Rust change: not waiting for pending Analyze (rust)"
+    fi
 }
 
 # Polls until every check has finished, every required one passed and nothing
@@ -175,11 +189,8 @@ docs_only() {
 # of the new one's checks, so green alone isn't enough.
 wait_for_checks() {
     local start="$SECONDS" checks failed pending required missing check bucket
-    local unawaited='^$'
-    if docs_only; then
-        unawaited='^(CodeQL|Analyze \([a-z-]+\))$'
-        step checks "documents only: not waiting for pending CodeQL"
-    fi
+    local unawaited
+    choose_unawaited
     while :; do
         if view; then
             if [[ "$head" == "$expected" ]]; then
