@@ -2,8 +2,10 @@
 
 A restricted tier's group is held to these limits, whatever its safety
 policy and group policy say: each value is a default the human may change
-for a rule, up to its ceiling, and no setting goes past a ceiling. A stored
-value that isn't valid gives the defaults (they are the low ones).
+for a rule with the restricted profile, in its caps' ``restricted``, up to
+its ceiling, and no setting goes past a ceiling. A stored value that isn't
+valid gives the defaults (they are the low ones). The lifetime holds for
+every connection in a tier group, whatever rule made it.
 """
 
 from __future__ import annotations

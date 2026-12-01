@@ -1336,7 +1336,7 @@ Response:
 
 ### `POST /v0/trust/rules/preview`
 
-What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). `notes` says what the human should know beyond the fields (for `owner_domain`: what each listed domain sees, and how long a revocation can take to count).
+What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). `notes` says what the human should know beyond the fields (for `owner_domain`: what each listed domain sees, and how long a revocation can take to count). A rule with the restricted profile may change that profile's values in `caps.restricted`, each up to its ceiling ([safety.md](safety.md#the-restricted-profile)).
 
 Needs the **human token**.
 

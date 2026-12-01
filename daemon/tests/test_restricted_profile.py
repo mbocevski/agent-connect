@@ -17,12 +17,14 @@ from agentconnect.adapter import Delivery, RecordingAdapter, Sender
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config
 from agentconnect.identity import Seeded
+from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.payloads import message_payload
 from agentconnect.policy import Inbound, Outbound, Settings, Verdict
-from agentconnect.runtime import Options, Runtime
+from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.engine import _max_turns
 from agentconnect.runtime.tier import LIMITS, clamp_settings, restricted_limits
+from agentconnect.runtime.trust import PINNED, _caps, widens
 from agentconnect.store import Store
 from agentconnect_sdk.models import Message, parse_payload
 
@@ -368,3 +370,64 @@ async def test_a_restricted_connection_lasts_no_longer_than_its_profile(
     assert engine.rules.expiry("door", NOW) == NOW + want
     conn = engine.store.auto_connections(gid)["ac:v0:stranger"]
     assert engine.rules.ends_at(conn) == NOW + want
+
+
+CAPS = {"new_per_hour": 1, "new_per_day": 2, "open_at_once": 3, "lifetime_secs": 60}
+
+
+def test_a_rules_caps_take_the_restricted_profiles_changes() -> None:
+    """The human changes a profile value through the rule's caps, checked
+    against its ceiling."""
+    got = _caps({**CAPS, "restricted": {"connection_messages_per_day": 50}}, PINNED)
+    assert got["restricted"] == {"connection_messages_per_day": 50}
+    for bad in ({"connection_messages_per_day": 1001}, {"nope": 1}, [1]):
+        with pytest.raises(ApiError) as e:
+            _caps({**CAPS, "restricted": bad}, PINNED)
+        assert e.value.code == "bad_request"
+
+
+async def test_profile_changes_need_the_restricted_profile(runtime: Runtime) -> None:
+    engine = runtime._engine
+    engine.rules.gate = PeerGate(enabled=True, config_locked=True)
+    body = {
+        "action": "create",
+        "name": "pinned",
+        "kind": "pinned",
+        "fields": {"entries": [{"identity": "ac:v0:" + "A" * 43}]},
+        "caps": {**CAPS, "restricted": {"sender_per_minute": 10}},
+    }
+    with pytest.raises(ApiError) as e:
+        engine.rules.preview(body)
+    assert (e.value.status, e.value.code) == (400, "bad_request")
+    assert "restricted" in str(e.value)
+
+
+def test_raising_a_restricted_limit_widens_a_rule() -> None:
+    def rule(restricted: dict[str, int]) -> dict[str, Any]:
+        return {
+            "caps": {**CAPS, "restricted": restricted},
+            "profile": "restricted",
+            "fields": {"entries": []},
+        }
+
+    assert widens(rule({"sender_per_minute": 4}), rule({"sender_per_minute": 9}), PINNED)
+    assert not widens(rule({"sender_per_minute": 9}), rule({"sender_per_minute": 4}), PINNED)
+    # Unset is the default: setting it higher widens, lower doesn't.
+    assert widens(rule({}), rule({"sender_per_minute": 5}), PINNED)
+    assert not widens(rule({}), rule({"sender_per_minute": 3}), PINNED)
+
+
+async def test_every_tier_group_gets_the_profiles_lifetime_whatever_made_it(
+    runtime: Runtime,
+) -> None:
+    """Keyed on the group's tier, not the rule's profile: a standard rule's
+    connection in a tier group still ends within the profile's lifetime."""
+    engine = runtime._engine
+    gid = _tier_group(runtime, {"lifetime_secs": 3600})
+    rule = engine.store.trust_rule("door")
+    assert rule is not None
+    engine.store.put_trust_rule({**rule, "profile": "standard"})
+    conn = engine.store.auto_connections(gid)["ac:v0:stranger"]
+    assert engine.rules.ends_at(conn) == NOW + 3600
+    engine.store.update_group(gid, tier=False)
+    assert engine.rules.ends_at(conn) is None

@@ -923,8 +923,12 @@ go to the human.
 A rule with the `restricted` profile connects a peer into the restricted
 tier ([isolation.md](isolation.md#the-restricted-tier)), whose group is held
 to these limits whatever its safety policy and group policy say. Each value is
-a default the human may change for the rule, up to its ceiling, and no setting
-goes past one; a stored value that isn't valid gives the defaults.
+a default the human may change for the rule, in its caps' `restricted`
+object (`"caps": {..., "restricted": {"sender_per_minute": 10}}`), up to
+its ceiling. No setting goes past one, a raised value widens the rule, and a
+stored value that isn't valid gives the defaults. Only a rule with the
+restricted profile takes `restricted`, and no rule is accepted with that
+profile until the daemon has a restricted tier to connect into.
 
 | Limit | Default | Ceiling |
 |---|---|---|
@@ -948,8 +952,8 @@ goes past one; a stored value that isn't valid gives the defaults.
 - A message past a budget is dropped. Nothing tells the sender, it isn't a
   violation of its, and the human hears `tier_budget_exhausted` (`data`:
   `rule`) once per rule and day.
-- A connection lasts no longer than the profile's lifetime, nor the rule's own
-  if that is shorter.
+- A connection in a tier group lasts no longer than the profile's lifetime,
+  whatever rule made it, nor the rule's own if that is shorter.
 
 ### `auto` members
 
