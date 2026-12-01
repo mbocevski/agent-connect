@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from agentconnect.adapter import RecordingAdapter
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config
 from agentconnect.identity import Seeded
@@ -259,3 +260,45 @@ async def test_a_file_in_the_restricted_sockets_place_is_not_replaced(
         await t.server.stop()
         await t.rt.stop(flush=0)
         shutil.rmtree(tier_dir, ignore_errors=True)
+
+
+async def test_a_tier_groups_events_leave_no_trace_for_the_main_agent(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """The agent's events and what its adapters (the SSE feed among them) are
+    told: nothing of a tier group, and the agent's sequence stays contiguous,
+    so it can't count the events it doesn't see."""
+    recording = RecordingAdapter()
+    config = Config(
+        relay_url="ws://127.0.0.1:1",
+        relay_host="127.0.0.1:1",
+        data_dir=tmp_path / "data",
+        keystore="file",
+        default_adapter=recording.name,
+    )
+    rt = Runtime(
+        config,
+        adapters=[recording],
+        clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
+        keystore=FileKeystore(tmp_path / "data" / "keys"),
+        options=Options(testing=Seeded(rng.getrandbits(63))),
+        serve_api=False,
+    )
+    try:
+        engine = rt._engine
+        own = engine.create_group("own", "")
+        tier_gid = engine.create_group("tier", "")
+        engine.store.update_group(tier_gid, tier=True)
+        for i in range(6):
+            gid = tier_gid if i % 2 else own
+            await engine.emit(gid, "member_joined", cause=f"test/{i}", identity=f"ac:v0:{i}")
+        seen = (await rt.agent.events(0, None))["events"]
+        assert seen
+        assert tier_gid not in {e["group_id"] for e in seen}
+        seqs = [int(e["seq"]) for e in seen]
+        assert seqs == list(range(seqs[0], seqs[0] + len(seqs)))
+        assert tier_gid not in {e.group_id for e in recording.events}
+        # The human sees everything.
+        assert tier_gid in {e["group_id"] for e in engine.store.events()}
+    finally:
+        await rt.stop(flush=0)
