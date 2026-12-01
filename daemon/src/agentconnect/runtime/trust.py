@@ -787,6 +787,14 @@ class RuleService:
             invite_id=invite_id,
             pinned_only=pinned_only,
         )
+        now = engine.now()
+        # An unused introduction of the peer would connect it again too.
+        request = dataclasses.replace(
+            request,
+            introductions=engine.introductions.candidates(
+                str(connection["identity"]), now, since=now
+            ),
+        )
         domain = connection["owner_domain"]
         if domain is not None:
             # What the latest fetch says of it, as for a knock (SPEC 13.2.4).
@@ -1131,6 +1139,8 @@ class RuleService:
             plan = self._plan_enable(name, body)
         else:
             raise _bad("action must be create, change or enable")
+        if plan.after["kind"] == INTRODUCTIONS.name and plan.action in ("create", "change"):
+            self._check_one_hop(plan.after["fields"]["from"])
         if plan.after["kind"] == PINNED.name and plan.after["enabled"] and plan.widening:
             # Moves belong to a change that widens (a pin, an enable), which
             # needs the separate-OS-user mode anyway: a move replaces a
@@ -1142,6 +1152,29 @@ class RuleService:
             self.require_active()
             self._check_daily_total(plan.after)
         return plan
+
+    def _check_one_hop(self, introducers: Sequence[str]) -> None:
+        """ADR-007 Decision 5: a rule can't list an identity whose only
+        connections were made by an introduction or an open door. Listing it
+        once a pin, or the human, connected it is a further human decision."""
+        store = self._engine.store
+        for identity in introducers:
+            anchors = []
+            for group in store.groups():
+                if group.status != "active":
+                    continue
+                if not any(m.identity == identity for m in store.members(group.group_id)):
+                    continue
+                auto = store.auto_connections(group.group_id).get(identity)
+                live = auto if auto is not None and auto["ended_at"] is None else None
+                anchors.append(None if live is None else str(live["anchor"]))
+            if anchors and all(a in NOT_INTRODUCERS for a in anchors):
+                raise ApiError(
+                    409,
+                    "one_hop",
+                    f"{_fingerprint(identity)} is connected only by an introduction or an open "
+                    "door, so it can't introduce: pin it first if you trust it",
+                )
 
     def _moves(self, pinned: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
         """Another rule's live connections whose identity ``pinned`` covers:

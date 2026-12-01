@@ -89,6 +89,7 @@ class Owner:
         *,
         pinned_only: bool = False,
         no_fallback: bool = False,
+        or_introduced: bool = False,
     ) -> str:
         async def registered(_meta: dict[str, Any]) -> dict[str, Any]:
             return {}
@@ -102,6 +103,7 @@ class Owner:
             max_uses=max_uses,
             pinned_only=pinned_only,
             no_fallback=no_fallback,
+            or_introduced=or_introduced,
         )
         return str(out["url"])
 
@@ -1754,3 +1756,93 @@ async def test_an_unpin_outside_the_mode_moves_nothing(owner: Owner, rng: random
     await owner.engine.rules.commit({**unpin, "hash": preview["hash"]})
     (connection,) = owner.engine.store.auto_connections(group_of(owner, url)).values()
     assert connection["rule"] == "partners"
+
+
+# -- introductions (ADR-007 Decision 5) -------------------------------------------
+
+
+def _introduced_by(owner: Owner, rng: random.Random, joiner: Joiner) -> str:
+    """A peer B, in a group of two with the owner, introduces ``joiner``
+    under an `introductions` rule that lists B. Returns B's identity."""
+    from agentconnect.store import GroupRow  # noqa: PLC0415
+
+    owner.engine.rules.gate = PeerGate(enabled=True, config_locked=True)
+    identity = ac.Identity._generate_for_testing(rng.getrandbits(63))
+    instance = identity._create_instance_for_testing(rng.getrandbits(63), owner.now)
+    b = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
+    store = owner.engine.store
+    gid = b64(rng.randbytes(16))
+    store.add_group(GroupRow(gid, "pair", "", {}, "none", "active", False, None, 0, 0, 0, 0))
+    store.set_members(gid, {owner.engine.me: ("owner", []), b.identity: ("member", [])})
+    store.set_verified(gid, b.identity, True)
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    store.put_trust_rule(
+        {
+            "name": "intros",
+            "kind": "introductions",
+            "enabled": True,
+            "created_at": owner.now,
+            "changed_at": owner.now,
+            "caps": caps,
+            "profile": "standard",
+            "purpose": None,
+            "fields": {"from": [b.identity], "require_verified": True, "accept_agent": False},
+        }
+    )
+    data = b.create_introduction(
+        unb64(gid),
+        owner.engine.me,
+        joiner.client.identity,
+        issued_at=owner.now,
+        lifetime_secs=600,
+        origin="human",
+    )
+    inner = {
+        "kind": "control.introduction",
+        "origin": "human",
+        "body": {"introduction": json.loads(data)},
+    }
+    event = {
+        "sender": {
+            "identity": b.identity,
+            "instance_id_hex": instance.instance_id_hex,
+            "signature_key": instance.public_key,
+        }
+    }
+    group = store.group(gid)
+    assert group is not None
+    owner.engine.introductions.on_message(group, event, inner)
+    return b.identity
+
+
+async def test_an_introduced_joiner_is_approved_on_an_or_introduced_invite(
+    owner: Owner, rng: random.Random
+) -> None:
+    bob = Joiner(rng, owner.now)
+    introducer = _introduced_by(owner, rng, bob)
+    url = await owner.invite(pinned_only=True, or_introduced=True)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    gid = group_of(owner, url)
+    connection = owner.engine.store.auto_connections(gid)[bob.client.identity]
+    assert (connection["anchor"], connection["introducer"]) == ("introduction", introducer)
+    assert approving["identity"] == bob.client.identity
+    assert not owner.engine._join_withdrawn(gid, approving)
+
+
+async def test_an_introduced_joiner_waits_on_an_ordinary_pinned_only_invite(
+    owner: Owner, rng: random.Random
+) -> None:
+    bob = Joiner(rng, owner.now)
+    _introduced_by(owner, rng, bob)
+    url = await owner.invite(pinned_only=True)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert owner.engine.store.approvals("approving") == []
+    assert [w["identity"] for w in owner.engine.join_approvals()] == [bob.client.identity]
+
+
+async def test_or_introduced_goes_with_pinned_only(owner: Owner) -> None:
+    owner.engine.rules.gate = PeerGate(enabled=True, config_locked=True)
+    with pytest.raises(DaemonError) as e:
+        await owner.invite(or_introduced=True)
+    assert e.value.code == "bad_request"

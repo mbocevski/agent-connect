@@ -5320,7 +5320,13 @@ class Engine:
         return group_id
 
     def _check_pinned_only(
-        self, group: GroupRow, *, replica: bool, pinned_only: bool, no_fallback: bool
+        self,
+        group: GroupRow,
+        *,
+        replica: bool,
+        pinned_only: bool,
+        no_fallback: bool,
+        or_introduced: bool = False,
     ) -> None:
         """A `--pinned-only` invite (ADR-007 Decision 4): never a replica's,
         only in the separate-OS-user mode, and only where this identity may
@@ -5329,6 +5335,8 @@ class Engine:
 
         if no_fallback and not pinned_only:
             raise DaemonError("bad_request", "--no-fallback goes with --pinned-only")
+        if or_introduced and not pinned_only:
+            raise DaemonError("bad_request", "--or-introduced goes with --pinned-only")
         if not pinned_only:
             return
         if replica:
@@ -5352,12 +5360,14 @@ class Engine:
         instance: str | None = None,
         pinned_only: bool = False,
         no_fallback: bool = False,
+        or_introduced: bool = False,
     ) -> dict[str, Any]:
         """Create and register an invite. ``pinned_only`` (**human-only**, the
         API checks the token) lets the `pinned` rule approve its joins, and
         nothing else approve them automatically; with ``no_fallback`` a
         request the rule doesn't approve is dropped, not shown to the human
-        (ADR-007 Decision 4). Only in the separate-OS-user mode, never for a
+        (ADR-007 Decision 4); ``or_introduced`` lets the `introductions` rule
+        approve them too (Decision 5). Only in the separate-OS-user mode, never for a
         replica, and only where this identity may remove members: caps and
         revocation end connections by removing. ``replica`` (**human-only**, the
         API checks the token) makes it an invite for another instance of
@@ -5378,7 +5388,11 @@ class Engine:
                 raise DaemonError("bad_request", msg)
         group = self._group_or_raise(group_id)
         self._check_pinned_only(
-            group, replica=replica, pinned_only=pinned_only, no_fallback=no_fallback
+            group,
+            replica=replica,
+            pinned_only=pinned_only,
+            no_fallback=no_fallback,
+            or_introduced=or_introduced,
         )
         if group.out_of_sync:
             # Its commits can't land, so no one could join through it.
@@ -5432,6 +5446,7 @@ class Engine:
             instance=instance,
             pinned_only=pinned_only,
             no_fallback=no_fallback,
+            or_introduced=or_introduced,
         )
         # The secret stays local; only public metadata goes to the relay.
         self.keystore.put(f"invite/{invite_id}", invite.secret_bytes())

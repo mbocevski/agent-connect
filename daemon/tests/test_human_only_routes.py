@@ -58,12 +58,14 @@ HUMAN = {
     "POST /v0/trust/claim-domain",
     "GET /v0/trust/connections",
     "POST /v0/trust/connections/revoke",
+    "POST /v0/trust/agent-introductions",
 }
 # Either token. `POST /v0/groups` and `/policy` take the agent token only for
 # defaults and raising require_verified (test_api_shapes.py runs that). A floor
 # grant is the effective moderator's or the owner's (SPEC 9.3), agent or human;
 # the floor mode and the moderator are policy, so the human's.
 EITHER = {
+    "POST /v0/groups/{gid}/introductions",
     "GET /v0/status",
     "GET /v0/groups",
     "POST /v0/groups",

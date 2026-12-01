@@ -186,6 +186,7 @@ def test_every_trust_route_needs_the_human_token() -> None:
         "POST /v0/trust/claim-domain",
         "GET /v0/trust/connections",
         "POST /v0/trust/connections/revoke",
+        "POST /v0/trust/agent-introductions",
     }
     assert all(s.human for s in TRUST_ROUTES), [s.path for s in TRUST_ROUTES if not s.human]
 
@@ -1068,3 +1069,109 @@ async def test_the_claim_is_set_and_cleared_with_the_human_token(daemon: Daemon)
     for bad in ({"domain": 1}, {}, {"domain": None, "more": 1}, {"domain": "Example.com"}):
         assert await daemon.refused("human", "POST", path, bad) == (400, "bad_request")
     assert await daemon.call("human", "POST", path, {"domain": None}) == {"owner_domain": None}
+
+
+# -- introductions: one hop (ADR-007 Decision 5) ----------------------------------
+
+
+def _pair_of(daemon: Daemon, rng: random.Random, peer: str, anchor: str | None) -> str:
+    """A group of two with ``peer``, connected by a rule with ``anchor``
+    (or by the human, with None)."""
+    from agentconnect.store import GroupRow  # noqa: PLC0415
+
+    store = daemon.rt._engine.store
+    gid = b64(rng.randbytes(16))
+    store.add_group(GroupRow(gid, "pair", "", {}, "none", "active", False, None, 0, 0, 0, 0))
+    store.set_members(gid, {daemon.rt._engine.me: ("owner", []), peer: ("member", [])})
+    if anchor is not None:
+        store.add_auto_connection(
+            {
+                "group_id": gid,
+                "identity": peer,
+                "rule": "r0",
+                "anchor": anchor,
+                "via": "knock",
+                "request_id": gid,
+                "rule_hash": "h",
+                "approved_at": NOW,
+            }
+        )
+    return gid
+
+
+@pytest.mark.parametrize("anchor", ["introduction", "open"])
+async def test_a_rule_cant_list_an_introducer_only_one_hop_away(
+    daemon: Daemon, rng: random.Random, anchor: str
+) -> None:
+    daemon.isolated()
+    peer = _identity(rng)
+    _pair_of(daemon, rng, peer, anchor)
+    body = {
+        "action": "create",
+        "name": "intros",
+        "kind": "introductions",
+        "fields": {"from": [peer]},
+    }
+    assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (409, "one_hop")
+    # Another connection of its, the human's own, makes it a further decision.
+    _pair_of(daemon, rng, peer, None)
+    await daemon.apply(body)
+    assert daemon.rule("intros")["fields"]["from"] == [peer]
+
+
+async def test_accept_agent_is_refused_through_the_route(
+    daemon: Daemon, rng: random.Random
+) -> None:
+    daemon.isolated()
+    body = {
+        "action": "create",
+        "name": "intros",
+        "kind": "introductions",
+        "fields": {"from": [_identity(rng)], "accept_agent": True},
+    }
+    status = await daemon.refused("human", "POST", f"{RULES}/preview", body)
+    assert status == (409, "needs_restricted_profile")
+
+
+# -- introducing (the introducer's side) --------------------------------------------
+
+
+async def test_the_agent_token_cant_introduce_unless_its_human_allowed_it(
+    daemon: Daemon, rng: random.Random
+) -> None:
+    gid = _pair_of(daemon, rng, _identity(rng), None)
+    path = f"/v0/groups/{gid}/introductions"
+    body = {"identity": _identity(rng)}
+    assert await daemon.refused("agent", "POST", path, body) == (403, "human_only")
+    allow = {"group_id": gid, "allow": True}
+    # Allowing it is the human's, and needs the separate-OS-user mode.
+    assert await daemon.refused("agent", "POST", "/v0/trust/agent-introductions", allow) == (
+        403,
+        "human_only",
+    )
+    assert await daemon.refused("human", "POST", "/v0/trust/agent-introductions", allow) == (
+        409,
+        "needs_isolation",
+    )
+    daemon.isolated()
+    out = await daemon.call("human", "POST", "/v0/trust/agent-introductions", allow)
+    assert out == {"group_id": gid, "agent_may_introduce": True}
+    assert daemon.rt._engine.introductions.agent_allowed(gid)
+    off = {"group_id": gid, "allow": False}
+    await daemon.call("human", "POST", "/v0/trust/agent-introductions", off)
+    assert not daemon.rt._engine.introductions.agent_allowed(gid)
+
+
+async def test_an_introduction_goes_only_to_a_group_of_two(
+    daemon: Daemon, rng: random.Random
+) -> None:
+    """In a bigger group a third member would learn who is introduced."""
+    gid = _pair_of(daemon, rng, _identity(rng), None)
+    store = daemon.rt._engine.store
+    members = {daemon.rt._engine.me: ("owner", [])}
+    members |= {_identity(rng): ("member", []) for _ in range(2)}
+    store.set_members(gid, members)
+    body = {"identity": _identity(rng)}
+    path = f"/v0/groups/{gid}/introductions"
+    assert await daemon.refused("human", "POST", path, body) == (409, "not_a_pair")
+    assert await daemon.refused("human", "POST", path, {"identity": 1}) == (400, "bad_request")

@@ -129,6 +129,7 @@ exclude = [
     "daemon/src/agentconnect/runtime/listing.py",
     "daemon/src/agentconnect/runtime/knocks.py",
     "daemon/src/agentconnect/runtime/owner_domains.py",
+    "daemon/src/agentconnect/runtime/introductions.py",
     "daemon/src/agentconnect/runtime/groups.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
@@ -143,6 +144,7 @@ code = [
     "daemon/src/agentconnect/runtime/listing.py",
     "daemon/src/agentconnect/runtime/knocks.py",
     "daemon/src/agentconnect/runtime/owner_domains.py",
+    "daemon/src/agentconnect/runtime/introductions.py",
     "daemon/src/agentconnect/directory_client.py",
     "daemon/src/agentconnect/ownerfile.py",
 ]
@@ -194,6 +196,7 @@ code = [
     "core/src/export.rs",
     "core/src/group.rs",
     "core/src/identity.rs",
+    "core/src/introduction.rs",
     "core/src/invite.rs",
     "core/src/join.rs",
     "core/src/ledger.rs",
@@ -273,6 +276,7 @@ paths = [
     "daemon/src/agentconnect/runtime/listing.py",
     "daemon/src/agentconnect/runtime/knocks.py",
     "daemon/src/agentconnect/runtime/owner_domains.py",
+    "daemon/src/agentconnect/runtime/introductions.py",
     "daemon/src/agentconnect/directory_client.py",
     "daemon/src/agentconnect/ownerfile.py",
 ]
