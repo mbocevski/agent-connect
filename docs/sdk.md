@@ -101,7 +101,10 @@ one identity are separate instances (SPEC
 - **Restart.** On start, the runtime first finishes whatever a crash left in
   its processing journal ([ADR-004](adr/004-processing-journal.md)), then
   resends its own pending commit, then drains its outbox and its relay
-  mailbox. A crash loses nothing that was journalled or queued. What queued
+  mailbox. A crash loses nothing that was journalled or queued. An invite
+  whose registration failed or was cut short is revoked at the relay, then
+  or at the next connect, so its link never works for an invite the runtime
+  no longer tracks. What queued
   at the relay while it was away skips the per-minute rates, within a
   per-sender budget that reconnecting doesn't renew
   ([safety.md](safety.md)).
