@@ -69,7 +69,7 @@ from agentconnect.cli_support import (
 )
 from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
-from agentconnect.keystore import KeystoreError
+from agentconnect.keystore import DataDirLockedError, KeystoreError
 from agentconnect.relay import unb64
 
 # Pretty tracebacks with locals would print envelopes, plaintext and secrets.
@@ -236,7 +236,9 @@ def daemon_run(
     the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On
     SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the
     relay is connected; the rest stay in the encrypted outbox for the next
-    start.
+    start. It refuses to start, with one line on stderr and exit 2, when
+    another runtime holds the data directory (stop it, or use another
+    directory) or the separate-OS-user mode's checks fail.
     """
     with guard(False):
         cfg = load(config, need_relay=True)
@@ -248,6 +250,9 @@ def daemon_run(
             asyncio.run(daemon_host.serve(cfg))
         except IsolationError as e:
             raise CliError("isolation", f"refusing to start: {e}", EXIT_USAGE) from None
+        except DataDirLockedError as e:
+            # Another runtime holds the data directory: a refusal, not a crash.
+            raise CliError("data_dir_locked", f"refusing to start: {e}", EXIT_USAGE) from None
 
 
 @app.command("mcp")
