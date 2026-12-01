@@ -2457,7 +2457,8 @@ def trust_rule_add_introductions(  # noqa: PLR0913, PLR0917 - one option per set
         bool,
         typer.Option(
             "--accept-agent",
-            help="Accept introductions the peer's agent asked for (needs the restricted profile).",
+            help="Accept introductions the peer's agent asked for: the rule then has the "
+            "restricted profile, so they connect only into the restricted tier.",
         ),
     ] = False,
     new_per_hour: Annotated[int | None, typer.Option(help="New connections an hour.")] = None,

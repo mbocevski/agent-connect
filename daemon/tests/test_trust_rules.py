@@ -1129,9 +1129,22 @@ async def test_a_rule_cant_list_an_introducer_only_one_hop_away(
     assert daemon.rule("intros")["fields"]["from"] == [peer]
 
 
-async def test_accept_agent_is_refused_through_the_route(
+def _with_tier(daemon: Daemon) -> None:
+    """The mode, with a restricted tier to connect into."""
+    daemon.rt._engine.rules.gate = PeerGate(
+        enabled=True,
+        config_locked=True,
+        restricted_uids=[60_001],
+        restricted_dir=Path("/run/agentconnect-restricted"),
+    )
+
+
+async def test_accept_agent_takes_the_restricted_profile_and_its_endpoint(
     daemon: Daemon, rng: random.Random
 ) -> None:
+    """ADR-007 Decision 6: an agent's word connects only into the restricted
+    tier, so the rule has the restricted profile (its default here), and
+    there must be a tier to connect into."""
     daemon.isolated()
     body = {
         "action": "create",
@@ -1139,8 +1152,52 @@ async def test_accept_agent_is_refused_through_the_route(
         "kind": "introductions",
         "fields": {"from": [_identity(rng)], "accept_agent": True},
     }
-    status = await daemon.refused("human", "POST", f"{RULES}/preview", body)
-    assert status == (409, "needs_restricted_profile")
+    assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (
+        409,
+        "no_restricted_endpoint",
+    )
+    _with_tier(daemon)
+    standard = {**body, "profile": "standard"}
+    assert await daemon.refused("human", "POST", f"{RULES}/preview", standard) == (
+        409,
+        "needs_restricted_profile",
+    )
+    await daemon.apply(body)
+    rule = daemon.rule("intros")
+    assert (rule["profile"], rule["fields"]["accept_agent"]) == ("restricted", True)
+    # Nor can a change take the profile away while the rule accepts agents.
+    change = {"action": "change", "name": "intros", "profile": "standard"}
+    assert await daemon.refused("human", "POST", f"{RULES}/preview", change) == (
+        409,
+        "needs_restricted_profile",
+    )
+
+
+async def test_a_standard_rule_cant_start_accepting_agents(
+    daemon: Daemon, rng: random.Random
+) -> None:
+    _with_tier(daemon)
+    peer = _identity(rng)
+    body = {
+        "action": "create",
+        "name": "intros",
+        "kind": "introductions",
+        "fields": {"from": [peer]},
+    }
+    await daemon.apply(body)
+    assert daemon.rule("intros")["profile"] == "standard"
+    change = {
+        "action": "change",
+        "name": "intros",
+        "fields": {"from": [peer], "accept_agent": True},
+    }
+    with pytest.raises(ApiError) as e:
+        await daemon.call("human", "POST", f"{RULES}/preview", change)
+    assert e.value.code == "needs_restricted_profile"
+    assert "restricted tier" in str(e.value)
+    assert "doesn't have" not in str(e.value)
+    await daemon.apply({**change, "profile": "restricted"})
+    assert daemon.rule("intros")["profile"] == "restricted"
 
 
 # -- introducing (the introducer's side) --------------------------------------------

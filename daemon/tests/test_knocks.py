@@ -3892,12 +3892,61 @@ async def test_an_unverified_introducer_is_ignored_unless_the_rule_allows_it(
 
 
 async def test_an_introduction_an_agent_asked_for_is_ignored(world: World) -> None:
-    """accept_agent can't be set yet (no restricted profile): fail closed."""
+    """Unless the rule says accept_agent: by default an agent's word
+    connects nobody."""
     b, c = Peer(world), world.knocker_client()
     owner = intro_owner(world, b)
     gid = pair(world, owner, b)
     introduce(world, owner, gid, b, c.identity, origin="agent")
     assert intro_drops(owner) == ["introduction:no_rule"]
+
+
+def accepting_agents(owner: Node) -> None:
+    """The owner's introductions rule accepts agents, as the route makes it:
+    with the restricted profile."""
+    rule = owner.engine.store.trust_rule("intros")
+    assert rule is not None
+    fields = {**rule["fields"], "accept_agent": True}
+    owner.engine.store.put_trust_rule({**rule, "fields": fields, "profile": "restricted"})
+
+
+async def test_an_agents_introduction_lets_a_knock_into_the_tier(world: World) -> None:
+    """ADR-007 Decisions 5 and 6: both humans opted in, and still the
+    connection is the restricted agent's, never the main agent's."""
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    open_door_on(owner)
+    accepting_agents(owner)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c.identity, origin="agent")
+    (received,) = owner.events("introduction_received")
+    assert received["introduced"] == c.identity
+    row = await rule_knock(world, owner, c)
+    assert (row["status"], row["rule"], row["anchor"]) == ("approving", "intros", "introduction")
+    added = str(row["group_id"])
+    group = owner.engine.store.group(added)
+    assert group is not None
+    assert group.tier
+    await after_add(owner, row, None, added=True, approved=added)
+    main = (await owner.rt.agent.list_groups())["groups"]
+    assert added not in {g["group_id"] for g in main}
+    tier = await AgentApi(owner.engine, restricted=True).list_groups()
+    assert [g["group_id"] for g in tier["groups"]] == [added]
+
+
+async def test_without_a_restricted_endpoint_an_agents_introduction_waits(
+    world: World,
+) -> None:
+    """A rule that accepts agents and has nowhere isolated to connect into
+    approves nothing: the knock is the human's."""
+    b, c = Peer(world), world.knocker_client()
+    owner = intro_owner(world, b)
+    open_door_on(owner, endpoint=False)
+    accepting_agents(owner)
+    gid = pair(world, owner, b)
+    introduce(world, owner, gid, b, c.identity, origin="agent")
+    row = await rule_knock(world, owner, c)
+    assert (row["status"], row["rule"]) == ("pending", None)
 
 
 @pytest.mark.parametrize(

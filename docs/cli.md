@@ -1284,7 +1284,7 @@ Uses the **human token**: a person makes this decision.
 |---|---|---|---|
 | `--from` | text, repeatable | required | A peer who may introduce (repeat, up to 16). |
 | `--unverified-introducer` | flag | off | Accept introductions from a listed peer you haven't verified. |
-| `--accept-agent` | flag | off | Accept introductions the peer's agent asked for (needs the restricted profile). |
+| `--accept-agent` | flag | off | Accept introductions the peer's agent asked for: the rule then has the restricted profile, so they connect only into the restricted tier. |
 | `--new-per-hour` | integer | none | New connections an hour. |
 | `--new-per-day` | integer | none | New connections a day. |
 | `--open-at-once` | integer | none | Connections open at once. |

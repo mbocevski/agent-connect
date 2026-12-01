@@ -339,15 +339,8 @@ def _introducers(fields: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("require_verified is true or false")
     if not isinstance(agent, bool):
         raise ValueError("accept_agent is true or false")
-    if agent:
-        # Decision 6: a rule that accepts introductions an agent asked for must
-        # use the restricted profile, which doesn't exist yet. Fail closed.
-        raise ApiError(
-            409,
-            "needs_restricted_profile",
-            "accept_agent needs the restricted profile, which this version doesn't have: "
-            "introductions an agent asked for can't connect anyone yet",
-        )
+    # accept_agent needs the restricted profile, which is the rule's: checked
+    # with the rule (_check_accept_agent).
     return {"from": list(introducers), "require_verified": verified, "accept_agent": agent}
 
 
@@ -605,6 +598,23 @@ def _profile(raw: Any, spec: KindSpec) -> str:
         # keeping apart: --same-agent isn't allowed here (ADR-007 Decision 6).
         raise ApiError(400, "open_is_restricted", "an open rule's profile is restricted")
     return str(raw)
+
+
+def _accepts_agents(rule: Mapping[str, Any]) -> bool:
+    return bool(rule["kind"] == INTRODUCTIONS.name and rule["fields"].get("accept_agent"))
+
+
+def _check_accept_agent(rule: Mapping[str, Any]) -> None:
+    """ADR-007 Decisions 5 and 6: an introduction an agent asked for
+    connects only into the restricted tier, so a rule that accepts one has
+    the restricted profile."""
+    if _accepts_agents(rule) and rule["profile"] != "restricted":
+        raise ApiError(
+            409,
+            "needs_restricted_profile",
+            "accept_agent needs the restricted profile: an introduction an agent asked for "
+            "connects only into the restricted tier",
+        )
 
 
 def _texts(value: Any) -> list[str]:
@@ -1319,6 +1329,7 @@ class RuleService:
             plan = dataclasses.replace(plan, moves=self._moves(plan.after))
         if "restricted" in plan.after["caps"] and plan.after["profile"] != "restricted":
             raise _bad("caps.restricted applies to a rule with the restricted profile only")
+        _check_accept_agent(plan.after)
         if plan.widening:
             self.require_active()
             self._check_restricted(plan.after)
@@ -1443,12 +1454,13 @@ class RuleService:
             "kind": spec.name,
             "enabled": True,
             "caps": _caps(body.get("caps", asdict(spec.default_caps)), spec),
-            "profile": _profile(
-                body.get("profile", "restricted" if spec.name == OPEN.name else "standard"), spec
-            ),
             "purpose": _purpose(body.get("purpose")),
             "fields": _fields(body.get("fields", {}), spec),
         }
+        restricted = spec.name == OPEN.name or _accepts_agents(after)
+        after["profile"] = _profile(
+            body.get("profile", "restricted" if restricted else "standard"), spec
+        )
         return _Plan("create", name, None, after, widening=True)
 
     def _plan_change(self, name: str, body: Mapping[str, Any]) -> _Plan:
