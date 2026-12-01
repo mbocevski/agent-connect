@@ -204,6 +204,9 @@ class Config:
     isolation_group: str = "agentconnect"
     isolation_agent_users: tuple[str, ...] = ()
     isolation_human_users: tuple[str, ...] = ()
+    isolation_restricted_users: tuple[str, ...] = ()
+    isolation_restricted_dir: Path = Path("/run/agentconnect-restricted")
+    isolation_restricted_group: str = "agentconnect-restricted"
     directories: tuple[DirectoryConfig, ...] = ()
     listing_card_file: Path | None = None
     listing_token_file: Path | None = None
@@ -666,6 +669,31 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "is still required. A user can't be in both lists.",
     ),
     ConfigKey(
+        "isolation.restricted_users",
+        "isolation_restricted_users",
+        "`[]`",
+        "Users (names or UIDs) that run a restricted agent, the endpoint of an open "
+        "door's tier (ADR-007 Decision 6). They connect only to the socket in "
+        "`isolation.restricted_dir`, only with `restricted-token`, and see only the "
+        "tier's groups. None of them may be an agent user, a human user or the "
+        "daemon's own. Only in the separate-OS-user mode.",
+    ),
+    ConfigKey(
+        "isolation.restricted_dir",
+        "isolation_restricted_dir",
+        "`/run/agentconnect-restricted`",
+        "The restricted agents' data directory: their socket and `restricted-token`, "
+        "group-readable by `isolation.restricted_group`. Owned by the daemon's user, "
+        "apart from `isolation.agent_dir`.",
+    ),
+    ConfigKey(
+        "isolation.restricted_group",
+        "isolation_restricted_group",
+        "`agentconnect-restricted`",
+        "The group that owns the restricted socket and directory. Only restricted "
+        "users join it, never agent users.",
+    ),
+    ConfigKey(
         "directory.host",
         "directories",
         "required",
@@ -970,12 +998,29 @@ def _isolation(data: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(group, str | int) or isinstance(group, bool) or group == "":
         msg = "isolation.group must be a group name or GID"
         raise ConfigError(msg)
+    restricted_group = table.get("restricted_group", "agentconnect-restricted")
+    if (
+        not isinstance(restricted_group, str | int)
+        or isinstance(restricted_group, bool)
+        or restricted_group == ""
+    ):
+        msg = "isolation.restricted_group must be a group name or GID"
+        raise ConfigError(msg)
+    enabled = _typed(table, "enabled", bool, False)
+    restricted = _users(table, "restricted_users")
+    if restricted and not enabled:
+        msg = "isolation.restricted_users needs isolation.enabled: the tier needs its own users"
+        raise ConfigError(msg)
     return {
-        "isolation": _typed(table, "enabled", bool, False),
+        "isolation": enabled,
         "isolation_agent_dir": _path(table, "agent_dir") or Path("/run/agentconnect"),
         "isolation_group": str(group),
         "isolation_agent_users": _users(table, "agent_users"),
         "isolation_human_users": _users(table, "human_users"),
+        "isolation_restricted_users": restricted,
+        "isolation_restricted_dir": _path(table, "restricted_dir")
+        or Path("/run/agentconnect-restricted"),
+        "isolation_restricted_group": str(restricted_group),
     }
 
 

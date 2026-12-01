@@ -67,7 +67,7 @@ from agentconnect.shapes import Opt
 from agentconnect.sockets import bind_path, prepare_bind_dir
 from agentconnect.sse import SseAdapter, Subscription
 from agentconnect.tasks import cancel_and_wait
-from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, TokenDigest
+from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE, TokenDigest
 
 LOG = log.get("agentconnect.api")
 
@@ -102,6 +102,8 @@ MAX_HUMAN_REQUESTS = 16
 # separate-OS-user mode: one agent user can't hold every agent request.
 MAX_STREAMS_PER_PEER = 16
 SCOPE = "_scope"  # handler parameter carrying the request's token scope
+#: The restricted tier's socket, in isolation.restricted_dir (ADR-007 Decision 6).
+RESTRICTED_SOCKET = "agentconnect.sock"
 ACCEPT = "_accept"  # ... the Accept header
 LAST_EVENT_ID = "_last_event_id"  # ... the Last-Event-ID header
 
@@ -221,6 +223,8 @@ class Connection:
 
     agent: bool = False
     human: bool = False
+    # Came in on the restricted tier's socket: only its token is taken there.
+    restricted: bool = False
 
 
 @dataclass(eq=False)
@@ -238,7 +242,15 @@ Handler = Callable[[dict[str, str], dict[str, Any]], Awaitable[Any]]
 
 
 class Route:
-    def __init__(self, method: str, pattern: str, handler: Handler, human: bool = False) -> None:
+    def __init__(
+        self,
+        method: str,
+        pattern: str,
+        handler: Handler,
+        human: bool = False,
+        restricted: bool = False,
+    ) -> None:
+        self.restricted = restricted
         self.method = method
         self.regex = re.compile(
             "^" + re.sub(r"{(\w+)}", r"(?P<\1>[A-Za-z0-9_:.-]+)", pattern) + "$"
@@ -262,6 +274,9 @@ class RouteSpec:
     response: Any = None  # shape of the JSON answer
     query: str = ""  # query parameters, described in words
     human: bool = False  # True: the human token only
+    # The restricted tier's agent may call it too, for its groups (ADR-007
+    # Decision 6). Its token reaches no other route.
+    restricted: bool = False
 
 
 _GROUP_INFO: dict[str, Any] = {
@@ -439,6 +454,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
                 }
             ]
         },
+        restricted=True,
     ),
     RouteSpec(
         "POST",
@@ -467,6 +483,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "while this instance leaves the group; `blocked` says the leave waits for an "
         "ownership transfer ([groups.md](groups.md#leaving)).",
         response=_GROUP_INFO,
+        restricted=True,
     ),
     RouteSpec(
         "POST",
@@ -638,6 +655,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "instance?": "str",
         },
         response={"msg_id": "str", "status": "str"},
+        restricted=True,
     ),
     RouteSpec(
         "POST",
@@ -649,6 +667,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "`control.close` (a `close_requested` event) the human decides: until it stays or "
         "leaves, the agent token gets `409 human_decides`.",
         response={"status": "str"},
+        restricted=True,
     ),
     RouteSpec(
         "POST",
@@ -1602,6 +1621,7 @@ class ApiServer:
         self._tls: ssl.SSLContext | None = None
         self._renewal: asyncio.Task[None] | None = None
         self.agent = agent or AgentApi(daemon)
+        self.restricted_agent = AgentApi(daemon, restricted=True)
         # Peer-credential checks; a no-op unless isolation.enabled.
         self.gate = gate if gate is not None else PeerGate.from_config(daemon.config)
         data_dir = daemon.config.data_dir
@@ -1609,8 +1629,10 @@ class ApiServer:
         self._tokens = {
             "agent": TokenDigest.of_file(data_dir / API_TOKEN_FILE),
             "human": TokenDigest.of_file(data_dir / HUMAN_TOKEN_FILE),
+            "restricted": TokenDigest.of_file(data_dir / RESTRICTED_TOKEN_FILE),
         }
         self._server: asyncio.Server | None = None
+        self._restricted_server: asyncio.Server | None = None
         self._connections = 0
         self._streams: set[SseStream] = set()
         self._stopping = asyncio.Event()  # long polls answer at once
@@ -1623,7 +1645,13 @@ class ApiServer:
         self._port: int | None = None
         self.address: str | Path | None = None
         self.routes = [
-            Route(spec.method, spec.path, getattr(self, spec.handler), human=spec.human)
+            Route(
+                spec.method,
+                spec.path,
+                getattr(self, spec.handler),
+                human=spec.human,
+                restricted=spec.restricted,
+            )
             for spec in ROUTE_SPECS
         ]
 
@@ -1638,15 +1666,20 @@ class ApiServer:
             return await self.agent.status()
         return self.daemon.status()
 
+    def _agent(self, p: dict[str, str]) -> AgentApi:
+        """The agent-scope API for this request's token: the restricted
+        tier's agent sees its groups only (ADR-007 Decision 6)."""
+        return self.restricted_agent if p.get(SCOPE) == "restricted" else self.agent
+
     async def _list_groups(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         if p.get(SCOPE) == "human":
             return {"groups": self.daemon.list_groups()}
-        return await self.agent.list_groups()
+        return await self._agent(p).list_groups()
 
     async def _group_info(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         if p.get(SCOPE) == "human":
             return self.daemon.group_info(p["gid"])
-        return await self.agent.group_info(p["gid"])
+        return await self._agent(p).group_info(p["gid"])
 
     async def _list_approvals(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         if p.get(SCOPE) != "human":
@@ -1863,7 +1896,7 @@ class ApiServer:
         if not human:
             # SPEC 7.2/10.3: the agent token always sends as the agent, and
             # can't send the controls SPEC 7.3 reserves to humans.
-            return await self.agent.send(
+            return await self._agent(p).send(
                 p["gid"],
                 body,
                 to=to,
@@ -1885,7 +1918,7 @@ class ApiServer:
         return {"msg_id": msg_id, "status": status}
 
     async def _leave(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
-        return await self.agent.leave(p["gid"], human=p.get(SCOPE) == "human")
+        return await self._agent(p).leave(p["gid"], human=p.get(SCOPE) == "human")
 
     async def _stay(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         self.daemon.stay(p["gid"])
@@ -2150,16 +2183,23 @@ class ApiServer:
 
     # -- HTTP --------------------------------------------------------------
 
-    def _authorize(self, headers: dict[str, str], human: bool) -> str:
-        """Check the bearer token; returns the scope (``agent`` or ``human``)."""
+    def _authorize(self, headers: dict[str, str], human: bool, *, restricted: bool = False) -> str:
+        """Check the bearer token; returns the scope (``agent``, ``human`` or
+        ``restricted``). The restricted socket takes only the restricted
+        token, from the tier's users, and the main socket never takes it."""
         bearer_header = headers.get("authorization", "")
         scheme, _, token = bearer_header.partition(" ")
         if scheme.lower() != "bearer" or not token:
             raise ApiError(401, "auth_failed", "missing bearer token")
         is_human = self._tokens["human"].matches(token)
         is_agent = self._tokens["agent"].matches(token)
-        if not (is_human or is_agent):
+        is_restricted = self._tokens["restricted"].matches(token)
+        if not (is_human or is_agent or is_restricted):
             raise ApiError(401, "auth_failed", "invalid token")
+        if restricted != is_restricted or (is_restricted and not self.gate.restricted_allowed()):
+            raise ApiError(403, "peer_refused", "this token isn't accepted here")
+        if is_restricted:
+            return "restricted"
         if is_human and not self.gate.human_allowed():
             raise ApiError(403, "peer_refused", "the human token is not accepted from this user")
         if human and not is_human:
@@ -2195,7 +2235,14 @@ class ApiServer:
             allowed = True
             if route.method != method:
                 continue
-            scope = self._authorize(headers, route.human)
+            scope = self._authorize(
+                headers, route.human, restricted=conn is not None and conn.restricted
+            )
+            if scope == "restricted" and not route.restricted:
+                # The tier's agent reaches its groups and nothing else.
+                if route.human:
+                    raise ApiError(403, "human_only", "this operation needs the human token")
+                raise ApiError(404, "not_found", "no such endpoint")
             if scope == "agent" and conn is not None:
                 if self._agent_requests >= MAX_AGENT_REQUESTS:
                     raise ApiError(503, "busy", "too many agent requests")
@@ -2237,14 +2284,30 @@ class ApiServer:
         finally:
             writer.close()  # also when the handler is cancelled mid-request
 
-    async def _serve_one(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if not self.gate.admit(writer):
+    async def _serve_restricted(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """A connection on the restricted tier's socket: its users only, its
+        token only (ADR-007 Decision 6)."""
+        try:
+            await self._serve_one(reader, writer, restricted=True)
+        finally:
+            writer.close()
+
+    async def _serve_one(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        restricted: bool = False,
+    ) -> None:
+        if not self.gate.admit(writer, restricted=restricted):
             await self._reply(writer, 403, {"code": "peer_refused", "message": "user refused"})
             return
         pending = self._admit(writer)
         self._connections += 1
         self._idle.clear()
-        conn = Connection()
+        conn = Connection(restricted=restricted)
         try:
             if self._tls is not None and not await self._handshake(writer, self._tls):
                 return
@@ -2485,6 +2548,21 @@ class ApiServer:
             path.chmod(0o600)
             self.gate.publish(path)  # isolation: 0660 for the agent group
             self.address = path
+            if self.gate.serves_restricted and self.gate.restricted_dir is not None:
+                tier = self.gate.restricted_dir / RESTRICTED_SOCKET
+                with contextlib.suppress(FileNotFoundError):
+                    if not stat.S_ISSOCK(tier.lstat().st_mode):
+                        msg = f"{tier} exists and is not a socket; refusing to replace it"
+                        raise FileExistsError(msg)
+                    tier.unlink()
+                old = os.umask(0o077)
+                try:
+                    self._restricted_server = await asyncio.start_unix_server(
+                        self._serve_restricted, tier, limit=MAX_HEADER
+                    )
+                finally:
+                    os.umask(old)
+                self.gate.publish_restricted(tier)  # 0660 for the restricted group
         LOG.info("api_listening", transport="tcp" if cfg.api_tcp_port else "unix")
 
     async def _renew(self, due: float) -> None:
@@ -2518,5 +2596,11 @@ class ApiServer:
             await self._idle.wait()  # every connection handler has closed its transport
             await self._server.wait_closed()
             self._server = None
+        if self._restricted_server is not None:
+            self._restricted_server.close()
+            await self._restricted_server.wait_closed()
+            self._restricted_server = None
+            if self.gate.restricted_dir is not None:
+                (self.gate.restricted_dir / RESTRICTED_SOCKET).unlink(missing_ok=True)
         if isinstance(self.address, Path):
             self.address.unlink(missing_ok=True)

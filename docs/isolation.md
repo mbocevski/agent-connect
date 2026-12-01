@@ -321,6 +321,35 @@ one, `agentconnect trust pin`, `invite create --pinned-only` and `trust
 allow-agent-introductions` need this mode, and `trust unpin` works in any. The
 `open` anchor comes later.
 
+## The restricted tier
+
+An open door (ADR-007 Decision 6) will connect strangers into a restricted
+tier, whose content goes to a restricted agent of its own and never to your
+main agent. This version builds the walls; nothing creates a tier group yet.
+
+```toml
+[isolation]
+restricted_users = ["tier"]                        # never an agent or human user
+restricted_dir = "/run/agentconnect-restricted"    # apart from agent_dir
+restricted_group = "agentconnect-restricted"       # never the agents' group
+```
+
+- **Its own socket and token.** In this mode the daemon also listens on
+  `agentconnect.sock` in `isolation.restricted_dir`, open to
+  `isolation.restricted_group`, next to a copy of `restricted-token`. It takes
+  only that token there, and only from a user in `isolation.restricted_users`.
+  The main socket never takes it, and the restricted socket takes neither the
+  agent token nor the human token. Outside this mode the restricted token works
+  nowhere.
+- **Its own groups only.** The restricted token may list the tier's groups,
+  view one, send in one and leave one. Every other route answers `403
+  human_only` or `404 not_found` before anything is read. The main agent token
+  doesn't see a tier group at all: `not_found` on every route, and absent from
+  the group list and the status.
+- **Separate users.** A restricted user can't also be an agent user, a human
+  user or the daemon's own, and its directory and group are apart from the
+  agents', so the restricted agent can't read `api-token`.
+
 ## Agents
 
 Agents use the agent directory as their data directory:

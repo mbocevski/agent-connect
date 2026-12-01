@@ -183,7 +183,8 @@ CREATE TABLE IF NOT EXISTS groups (
     msgs_since_commit INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0,
     origin TEXT,
-    adapters TEXT
+    adapters TEXT,
+    tier INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS members (
     group_id TEXT NOT NULL,
@@ -706,6 +707,7 @@ GROUP_COLUMNS = (
     "hidden",
     "origin",
     "adapters",
+    "tier",
 )
 
 
@@ -835,6 +837,9 @@ class GroupRow:
     # The adapters the human pinned it to; None: the config's (daemon.adapters).
     # (``adapter``, the one adapter a group was bound to before, is no longer read.)
     adapters: list[str] | None = None
+    # A restricted tier's group (ADR-007 Decision 6): for the restricted
+    # token alone, never the main agent's, for its whole life.
+    tier: bool = False
 
 
 @dataclass
@@ -1021,6 +1026,7 @@ class Store:
             ("hidden", "INTEGER NOT NULL DEFAULT 0"),
             ("origin", "TEXT"),
             ("adapters", "TEXT"),
+            ("tier", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if column not in group_columns:
                 self._db.execute(f"ALTER TABLE groups ADD COLUMN {column} {decl}")
@@ -1125,6 +1131,7 @@ class Store:
         values[12] = int(row.hidden)
         values[13] = None if row.origin is None else json.dumps(row.origin)
         values[14] = None if row.adapters is None else json.dumps(row.adapters)
+        values[15] = int(row.tier)
         self._db.execute(
             f"INSERT OR REPLACE INTO groups ({', '.join(GROUP_COLUMNS)}) "  # noqa: S608
             f"VALUES ({', '.join('?' * len(GROUP_COLUMNS))})",
@@ -1137,6 +1144,7 @@ class Store:
         d["policy"] = json.loads(d["policy"])
         d["out_of_sync"] = bool(d["out_of_sync"])
         d["hidden"] = bool(d["hidden"])
+        d["tier"] = bool(d["tier"])
         d["origin"] = None if d["origin"] is None else json.loads(d["origin"])
         d["adapters"] = None if d["adapters"] is None else json.loads(d["adapters"])
         return GroupRow(**d)

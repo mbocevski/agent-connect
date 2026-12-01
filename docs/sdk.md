@@ -268,7 +268,9 @@ token, without an `owner_domain`; the SDK has no method for it yet.
   value it read isn't wiped from memory, and the file stays readable by your
   user; see below.)
 - **Attach:** the SDK reads `api-token` only. **Never give an agent the
-  human token.**
+  human token.** A restricted tier's agent, in the separate-OS-user mode, uses
+  `restricted-token` on its own socket instead, and sees only the tier's groups
+  ([isolation.md](isolation.md#the-restricted-tier)).
 
 **This is not a sandbox.** The split holds against a model that can only
 call your agent's tools. It doesn't hold against code running as the same

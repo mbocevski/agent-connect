@@ -1950,7 +1950,13 @@ class Engine:
         if group_id is None:
             return False
         group = self.store.group(group_id)
-        return group is not None and group.hidden
+        return group is not None and (group.hidden or group.tier)
+
+    def visible_to_restricted(self, group_id: str | None) -> bool:
+        """Whether the restricted tier's agent may see this group: a tier
+        group (ADR-007 Decision 6), and only once it is its."""
+        group = None if group_id is None else self.store.group(group_id)
+        return group is not None and group.tier and not group.hidden
 
     def reveal_to_agent(self, group_id: str) -> list[Event]:
         """Inside a transaction: the group is the agent's from now on. Its
@@ -6229,7 +6235,7 @@ class Engine:
         pending = self.approvals() if human else self.join_approvals()
         outbox, inbox = self.store.outbox(), self.store.pending_deliveries()
         if not human:
-            hidden = {g.group_id for g in groups if g.hidden}
+            hidden = {g.group_id for g in groups if g.hidden or g.tier}
             groups = [g for g in groups if g.group_id not in hidden]
             pending = [a for a in pending if a.get("group_id") not in hidden]
             outbox = [r for r in outbox if r.group_id not in hidden]

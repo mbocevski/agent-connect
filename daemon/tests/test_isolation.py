@@ -624,3 +624,130 @@ def test_peer_refused_is_explained_by_the_cli() -> None:
     err = map_api_error(ApiClientError(403, "peer_refused", "user refused"))
     assert err.exit_code == EXIT_REFUSED
     assert "isolation.md" in err.message
+
+
+# -- the restricted tier's users (ADR-007 Decision 6) --------------------------------
+
+
+def test_restricted_users_are_their_own(short_dir: Path, rng: random.Random) -> None:
+    """A restricted user can't also be an agent or a human user, nor the
+    daemon's own: the restricted agent mustn't reach the main agent's token."""
+    agent, human, tier = _uid(rng), _uid(rng), _uid(rng)
+    while len({agent, human, tier}) < 3:
+        human, tier = _uid(rng, agent), _uid(rng, agent)
+    cfg = _setup(short_dir, rng)
+    for clash, msg in ((agent, "agent user"), (human, "human user"), (EUID, "daemon's own")):
+        with pytest.raises(IsolationError, match=msg):
+            check_config(cfg, EUID, {agent}, {human}, {clash})
+    check_config(cfg, EUID, {agent}, {human}, {tier})
+    with pytest.raises(IsolationError, match="restricted_dir"):
+        check_config(
+            cfg.with_overrides(isolation_restricted_dir=cfg.isolation_agent_dir),
+            EUID,
+            {agent},
+            {human},
+            {tier},
+        )
+
+
+def test_restricted_dir_is_apart_from_agent_dir_however_it_is_spelled(
+    short_dir: Path, rng: random.Random
+) -> None:
+    """Not by its spelling: a ``..`` or a symlink into the agent directory
+    is refused, and so is a symlinked restricted directory."""
+    agent, human, tier = _uid(rng), _uid(rng), _uid(rng)
+    while len({agent, human, tier}) < 3:
+        human, tier = _uid(rng, agent), _uid(rng, agent)
+    cfg = _setup(short_dir, rng)
+    a = cfg.isolation_agent_dir
+    (short_dir / "x").mkdir()
+    link = short_dir / "tier-link"
+    link.symlink_to(a)
+    elsewhere = short_dir / "elsewhere"
+    elsewhere.mkdir()
+    other_link = short_dir / "other-link"
+    other_link.symlink_to(elsewhere)
+    for r in (
+        short_dir / "x" / ".." / a.name / "tier",
+        short_dir / "x" / ".." / a.name,
+        link,
+        link / "tier",
+        other_link,
+    ):
+        with pytest.raises(IsolationError, match="restricted_dir"):
+            check_config(
+                cfg.with_overrides(isolation_restricted_dir=r), EUID, {agent}, {human}, {tier}
+            )
+    check_config(
+        cfg.with_overrides(isolation_restricted_dir=elsewhere / "tier"),
+        EUID,
+        {agent},
+        {human},
+        {tier},
+    )
+
+
+def test_restricted_users_need_the_mode(short_dir: Path) -> None:
+    path = short_dir / "c.toml"
+    path.write_text('[isolation]\nrestricted_users = ["tier"]\n')
+    with pytest.raises(ConfigError, match="restricted_users"):
+        load_config(path, environ={}, data_dir=short_dir / "d", relay_url="ws://127.0.0.1:1")
+
+
+def test_the_restricted_socket_admits_only_restricted_users(
+    short_dir: Path, rng: random.Random
+) -> None:
+    agent, tier = _uid(rng), _uid(rng)
+    while tier == agent:
+        tier = _uid(rng, agent)
+    others = [g for g in os.getgroups() if g != GID]
+    if not others:
+        # The only test of the gate's tier setup: CI must run it, not skip it.
+        why = "needs a second group of this user for the restricted directory"
+        if os.environ.get("CI", "") != "":
+            pytest.fail(why)
+        pytest.skip(why)
+    cfg = _setup(
+        short_dir,
+        rng,
+        isolation_agent_users=(str(agent),),
+        isolation_restricted_users=(str(tier),),
+        isolation_restricted_dir=short_dir / "tier",
+        isolation_restricted_group=str(GID),
+    )
+    with pytest.raises(IsolationError, match="agents' group"):
+        PeerGate.from_config(cfg)
+    cfg = cfg.with_overrides(isolation_restricted_group=str(others[0]))
+    peer = {"uid": agent}
+    gate = PeerGate.from_config(cfg, credentials=lambda _s: PeerCred(peer["uid"], GID, 42))
+    sock = object()
+
+    def connect(uid: int, *, restricted: bool) -> tuple[bool, bool, bool]:
+        peer["uid"] = uid
+        return in_connection(
+            lambda: (
+                gate.admit(FakeTransport(sock), restricted=restricted),
+                gate.human_allowed(),
+                gate.restricted_allowed(),
+            )
+        )
+
+    assert connect(tier, restricted=True) == (True, False, True)
+    assert connect(tier, restricted=False)[0] is False
+    for uid in (agent, EUID):
+        assert connect(uid, restricted=True)[0] is False
+    assert connect(agent, restricted=False) == (True, False, False)
+    off = PeerGate.from_config(cfg.with_overrides(isolation=False))
+    assert in_connection(off.restricted_allowed) is False
+
+
+@pytest.mark.parametrize("group", ['""', "true"])
+def test_a_bad_restricted_group_is_refused(short_dir: Path, group: str) -> None:
+    path = short_dir / "c.toml"
+    path.write_text(f"[isolation]\nrestricted_group = {group}\n")
+    with pytest.raises(ConfigError, match="restricted_group"):
+        load_config(path, environ={}, data_dir=short_dir / "d", relay_url="ws://127.0.0.1:1")
+
+
+def test_publishing_the_restricted_socket_needs_its_directory(short_dir: Path) -> None:
+    PeerGate(enabled=True).publish_restricted(short_dir / "nothing")  # nothing to do

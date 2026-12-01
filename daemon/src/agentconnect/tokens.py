@@ -20,6 +20,8 @@ from agentconnect.keystore import write_private
 
 API_TOKEN_FILE = "api-token"  # noqa: S105 - a file name
 HUMAN_TOKEN_FILE = "human-token"  # noqa: S105 - a file name
+# The restricted tier's agent (ADR-007 Decision 6): its groups and nothing else.
+RESTRICTED_TOKEN_FILE = "restricted-token"  # noqa: S105 - a file name
 
 
 def load_token(path: Path) -> str:
