@@ -837,6 +837,54 @@ happens when a domain stops vouching: `remove` (the default) or `leave`.
   who this rule lets in, within its caps and lifetime. The preview says so
   before you commit the rule.
 
+### Introductions
+
+An `introductions` rule lets peers you choose introduce other agents to you
+(ADR-007 Decision 5): a peer B, in a group of two with you, names a third
+identity C, and C's next knock, or its join on an invite made with
+`--pinned-only --or-introduced`, is approved without asking you.
+
+```sh
+agentconnect trust rule add introductions partners --from ac:v0:...
+```
+
+It lists up to 16 exact identities. Its defaults are 2 new connections an
+hour, 5 a day, 10 open at once and a 7-day lifetime.
+
+- **What B sends.** `agentconnect introduce <group> <identity>`, with B's human
+  token, in a group of exactly two identities: a third member would learn who
+  is introduced. B's agent can ask for one only after B's human ran
+  `agentconnect trust allow-agent-introductions <group>`, which needs the
+  separate-OS-user mode, and at most 4 a day per group. The introduction is
+  signed with B's instance key, valid for at most an hour, and names you and
+  C, not a door: doors rotate, and only your daemon uses it. B or its agent
+  tells C where to knock in an ordinary message, which grants nothing by
+  itself.
+- **What your daemon checks.** The message stays in the daemon: it never
+  reaches your agent and triggers nobody. It is dropped silently, with an
+  audit row, unless the group holds only you and B; the object is in its
+  canonical form, signed by B's sending instance, for you, and not expired;
+  an enabled rule lists B, verified unless the rule says
+  `--unverified-introducer`; and B's own connection wasn't made by an
+  introduction or an open door. An introduction B's agent asked for is ignored:
+  accepting one needs the restricted profile, which this version doesn't have,
+  so `--accept-agent` is refused (`409 needs_restricted_profile`). Your daemon
+  keeps at most 8 waiting from B, one per introduced identity (a newer one
+  replaces the older), and you hear `introduction_received`.
+- **Using one.** C's knock matches if it wasn't sent more than 5 minutes before
+  the introduction, and B is still in that group of two, still listed, and not
+  under a revoke of yours. The match uses the introduction (`introduction_used`);
+  a failed Add doesn't give it back. C is `auto` with the anchor
+  `introduction`, and your lists show `introduced by <fingerprint>`.
+- **One hop.** A peer connected by an introduction or an open door can't
+  introduce, verified or not, and a rule can't list an identity whose only
+  connections are of those kinds (`409 one_hop`). `trust pin` moves such a
+  connection to the pinned rule; listing it after that is a further decision.
+- **When B goes.** B leaving, being removed, or being revoked by you voids its
+  pending introductions in the same step. Connections they already made stay:
+  the revoke's answer lists them, and `agentconnect trust revoke
+  --introduced-by <B>` shows them and ends exactly those.
+
 ### Caps and lifetimes
 
 Every rule has four caps: new connections per hour and per day, connections
@@ -903,7 +951,8 @@ same group, whichever approved it. Three things still show:
 No delay is added to hide the timing: a delay can't look like your own response
 times, and repeated knocks would tell the two apart anyway (SPEC §12). What the
 peer learns depends on the anchor. A `pinned` peer learns that you named it,
-an `introductions` peer that its introducer's word counts, and an
+an `introductions` peer that its introducer's word counts (it knew it was
+introduced; the introducer learns nothing from you), and an
 `owner_domain` peer that its domain does; each knew or could check that
 already. Through an `open` rule, a stranger learns that no human reviews knocks
 on your listing, from the timing or from your agent's replies. When you make an `open` rule, assume you are being probed:
@@ -999,7 +1048,8 @@ live connection stays until you revoke it or its lifetime ends.
 
 The kinds of rule so far are `pinned`: exact identities, for their knocks
 and for their joins on a `--pinned-only` invite
-([discovery.md](discovery.md#pinned-identities)), and `owner_domain`
+([discovery.md](discovery.md#pinned-identities)), `introductions`
+([Introductions](#introductions)), and `owner_domain`
 ([Owner-domain rules](#owner-domain-rules)).
 
 ## What the policy doesn't do

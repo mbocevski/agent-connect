@@ -71,7 +71,9 @@ too; its keys can only shorten a limit or narrow roles
 
 Standing rules aren't configuration: `[trust]` and `[rules]` stop the start, and
 so does `knock.owner_domain`: the owner domain a knock claims is the human's
-(`agentconnect trust claim-domain`, [discovery.md](discovery.md#knocking)). A rule
+(`agentconnect trust claim-domain`, [discovery.md](discovery.md#knocking)). So is
+whether your agent may ask for introductions: `agentconnect trust
+allow-agent-introductions <group>` ([safety.md](safety.md#introductions)). A rule
 is changed only with the human token ([isolation.md](isolation.md#standing-rules)).
 Pins (`agentconnect trust pin`) are a rule too, so they need the separate-OS-user
 mode ([discovery.md](discovery.md#pinned-identities)).
