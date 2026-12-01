@@ -289,10 +289,14 @@ async def test_a_request_to_several_members_names_no_addressee(setup: Any) -> No
         running.cancel()
 
 
-async def test_another_members_reply_to_a_member_request_is_context(tmp_path: Path) -> None:
+@pytest.mark.parametrize("path", ["member", "group"])
+async def test_another_members_reply_to_a_member_request_is_context(
+    tmp_path: Path, path: str
+) -> None:
     """SR-37: the facade doesn't take another member's reply to a request
-    on a member's path, so the adapter handles it as any other message: the
-    local agent gets it as context, not nothing."""
+    that names one member, on its path or in metadata.to, so the adapter
+    handles it as any other message: the local agent gets it as context, not
+    nothing."""
     agent = AgentServer(HelloWorldExecutor(), "hello")
     await agent.start()
     options = A2AOptions(
@@ -304,11 +308,14 @@ async def test_another_members_reply_to_a_member_request_is_context(tmp_path: Pa
     assert adapter.facade is not None
     card = AgentCard(name="x")
     card.supported_interfaces.add(
-        url=adapter.facade.url(GID, PEER), protocol_binding="JSONRPC", protocol_version="1.0"
+        url=adapter.facade.url(GID, PEER if path == "member" else None),
+        protocol_binding="JSONRPC",
+        protocol_version="1.0",
     )
     http = httpx.AsyncClient(headers={"Authorization": f"Bearer {adapter.facade_token}"})
     member = ClientFactory(ClientConfig(httpx_client=http)).create(card)
-    running = asyncio.ensure_future(collect(member.send_message(user("just you"))))
+    request = user("just you") if path == "member" else user("just you", to=[PEER])
+    running = asyncio.ensure_future(collect(member.send_message(request)))
     try:
         await group.wait_for(1)
         other = "ac:v0:other"
