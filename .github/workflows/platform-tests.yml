@@ -43,7 +43,27 @@ jobs:
         with:
           tool: just,cargo-nextest
       - run: uv sync --all-packages
+      # macOS has no /dev/shm, so scripts/ram-tmp.sh leaves the tests' files on
+      # disk, where waiting for each database commit is most of the run. A RAM
+      # disk stands in. Ownership has to be enabled on it: the tests check who
+      # owns files and directories. The runner is thrown away after the job.
+      - name: Temporary files in RAM (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sectors=$((3 * 1024 * 1024 * 2)) # 3 GiB in 512-byte sectors, used as written
+          device="$(hdiutil attach -nomount "ram://$sectors" | awk '{ print $1 }')"
+          diskutil erasevolume HFS+ ac-tests "$device"
+          sudo diskutil enableOwnership /Volumes/ac-tests
+          sudo mkdir -m 700 /Volumes/ac-tests/tmp
+          sudo chown "$(id -u):$(id -g)" /Volumes/ac-tests/tmp
+          sudo chmod 755 /Volumes/ac-tests
+          sudo chown root:wheel /Volumes/ac-tests
+          echo "TMPDIR=/Volumes/ac-tests/tmp" >> "$GITHUB_ENV"
+          ls -ld /Volumes /Volumes/ac-tests /Volumes/ac-tests/tmp
       - run: just test
+      - name: Space used on the RAM disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: df -h /Volumes/ac-tests
       # No Homebrew or system crypto: record what the binaries link against.
       - name: Linkage (macOS)
         if: runner.os == 'macOS'
