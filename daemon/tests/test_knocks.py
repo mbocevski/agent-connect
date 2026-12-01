@@ -3634,3 +3634,22 @@ async def test_a_pinned_identity_is_approved_before_any_domain_fetch(world: Worl
     assert (row["status"], row["rule"], row["anchor"]) == ("approving", "pinned", "pinned")
     await owner.knocks.step()
     assert owner.owners.asked == []
+
+
+async def test_pinning_moves_a_domain_connection_and_the_domain_no_longer_governs_it(
+    world: World,
+) -> None:
+    """After a pin moves it, the connection is the pinned rule's: the human
+    sees the pin's label, not the domain, and a later revocation by the
+    domain doesn't end it."""
+    owner = domain_owner(world)
+    bob, gid = await domain_connected(world, owner)
+    await real_pin(owner, {"identity": bob.identity, "label": "bob's laptop"})
+    after = live(owner, gid, bob.identity)
+    assert (after["rule"], after["anchor"], after["owner_domain"]) == ("pinned", "pinned", None)
+    (shown,) = [c for c in owner.engine.rules.automatic() if c["group_id"] == gid]
+    assert (shown["anchor"], shown["detail"]) == ("pinned", "bob's laptop")
+    vouches(owner, bob.identity, revoked=(bob.identity,))
+    world.clock.advance(6 * 3600)
+    await owner.knocks.step()
+    assert live(owner, gid, bob.identity)["ending"] is None

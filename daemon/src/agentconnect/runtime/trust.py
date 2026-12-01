@@ -525,7 +525,7 @@ class RuleService:
         Decision 2): the owner domain whose file vouched, kept on the
         connection, or the label of the pin that covers the peer."""
         domain = connection["owner_domain"]
-        if domain is not None:
+        if domain is not None and connection["anchor"] == OWNER_DOMAIN.anchor:
             return f"owner domain {domain}"
         return self.detail(str(connection["rule"]), str(connection["identity"]))
 

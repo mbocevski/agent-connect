@@ -2598,9 +2598,11 @@ class Store:
         expires_at: int | None,
     ) -> None:
         """Put a live connection under another rule (`trust pin`, ADR-007
-        Decision 4): its anchor, rule hash and lifetime change, nothing else."""
+        Decision 4): its anchor, rule hash and lifetime change, and a domain
+        that vouched for it no longer governs it. Nothing else changes."""
         self._db.execute(
-            "UPDATE auto_connections SET rule = ?, anchor = ?, rule_hash = ?, expires_at = ? "
+            "UPDATE auto_connections SET rule = ?, anchor = ?, rule_hash = ?, expires_at = ?, "
+            "owner_domain = NULL "
             "WHERE group_id = ? AND identity = ? AND ended_at IS NULL",
             (rule, anchor, rule_hash, expires_at, group_id, identity),
         )
