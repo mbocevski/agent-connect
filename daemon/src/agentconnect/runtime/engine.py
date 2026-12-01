@@ -1174,13 +1174,16 @@ class Engine:
     async def _abandon_unregistered_invites(self) -> None:
         """An invite still ``registering`` from an earlier run never reached
         its caller (the daemon stopped mid-registration), so nobody holds its
-        link: revoke it at the relay (best effort) and drop its secret."""
+        link: revoke it at the relay and drop its secret, but only once the
+        relay holds no working invite: a revoke that fails leaves the row
+        ``registering`` with its secret, for the next connect to try again."""
         for invite in self.store.invites("registering"):
             invite_id = str(invite["invite_id"])
             if invite_id in self._registering:
                 continue  # a registration in progress in this run
-            with contextlib.suppress(RelayError, OSError):
-                await self.rest.revoke_invite(invite_id)
+            if not await self._revoked_after_failed_registration(invite_id):
+                LOG.warning("invite_revoke_retry", invite=log.hid(invite_id))
+                continue
             self.store.set_invite_status(invite_id, "revoked")
             self._forget_secret(f"invite/{invite_id}")
 
@@ -5376,16 +5379,7 @@ class Engine:
         ``instance`` pins it to the one instance id that `identity import`
         printed: a request from any other instance is dropped too, and only
         a pinned replica invite is ever approved automatically."""
-        if instance is not None:
-            if not replica:
-                raise DaemonError(
-                    "bad_request", "an instance pin needs a replica invite (--replica)"
-                )
-            if not INSTANCE_ID.fullmatch(instance):
-                raise DaemonError("bad_request", "instance must be 16 lowercase hex characters")
-            if instance == self.instance.instance_id_hex:
-                msg = "that is this instance: pin the replica's, which `identity import` printed"
-                raise DaemonError("bad_request", msg)
+        self._check_instance_pin(instance, replica=replica)
         group = self._group_or_raise(group_id)
         self._check_pinned_only(
             group,
@@ -5432,6 +5426,11 @@ class Engine:
             "protocol": 0,
         }
         invite_id = invite.invite_id_b64
+        if self.store.in_transaction:
+            # Its row would commit only with that transaction: a rollback
+            # would take it and leave a working invite at the relay.
+            msg = "an invite is registered outside any open transaction"
+            raise RuntimeError(msg)
         # Recorded before the relay hears of it (ADR-004): after a crash
         # mid-registration the row says so, and the next connect revokes
         # the invite and drops its secret instead of orphaning them.
@@ -5463,10 +5462,15 @@ class Engine:
                 raise DaemonError("not_found", "no such active group")
             self.store.set_invite_status(invite_id, "open")
         except Exception as e:
-            # Never leave a secret for an invite we don't track. (A crash or
-            # a cancellation leaves the row "registering" for the sweep.)
-            self.store.delete_invite(invite_id)
-            self._forget_secret(f"invite/{invite_id}")
+            # The relay may hold the invite (it took it, or a failure hides
+            # whether it did): revoke it there, so no link works for an
+            # invite we don't track, then drop the row and the secret. If
+            # the revoke fails, the row stays "registering" with its secret,
+            # and the next connect revokes it (_abandon_unregistered_invites),
+            # as after a crash or a cancellation.
+            if await self._revoked_after_failed_registration(invite_id):
+                self.store.delete_invite(invite_id)
+                self._forget_secret(f"invite/{invite_id}")
             if isinstance(e, RelayError):
                 raise DaemonError("relay", f"invite registration failed: {e.code}") from None
             raise
@@ -5477,6 +5481,28 @@ class Engine:
             "invite_id": invite.invite_id_b64,
             "expires_at": invite.expires_at,
         }
+
+    def _check_instance_pin(self, instance: str | None, *, replica: bool) -> None:
+        if instance is None:
+            return
+        if not replica:
+            raise DaemonError("bad_request", "an instance pin needs a replica invite (--replica)")
+        if not INSTANCE_ID.fullmatch(instance):
+            raise DaemonError("bad_request", "instance must be 16 lowercase hex characters")
+        if instance == self.instance.instance_id_hex:
+            msg = "that is this instance: pin the replica's, which `identity import` printed"
+            raise DaemonError("bad_request", msg)
+
+    async def _revoked_after_failed_registration(self, invite_id: str) -> bool:
+        """Whether the relay holds no working invite ``invite_id`` now: it
+        revoked it, or never had it."""
+        try:
+            await self.rest.revoke_invite(invite_id)
+        except RelayError as e:
+            return e.code == "invite_not_open"  # it never took this invite
+        except OSError:
+            return False
+        return True
 
     async def revoke_invite(self, invite_id: str) -> None:
         if self.store.invite(invite_id) is None:
