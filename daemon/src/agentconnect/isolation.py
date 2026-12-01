@@ -384,7 +384,14 @@ def _check_restricted(
     if euid in restricted:
         raise IsolationError("isolation: the daemon's own user can't be a restricted user")
     if restricted:
-        a, r = cfg.isolation_agent_dir, cfg.isolation_restricted_dir
+        r = cfg.isolation_restricted_dir
+        if r.is_symlink():
+            msg = f"isolation: restricted_dir must be a directory, not a link ({r})"
+            raise IsolationError(msg)
+        # By where they are, not how they are spelled: ``..`` and symlinks
+        # resolve (as far as the paths exist; the rest is created later, and
+        # never as a link: check_agent_dir).
+        a, r = cfg.isolation_agent_dir.resolve(), r.resolve()
         if a == r or a in r.parents or r in a.parents:
             msg = "isolation: restricted_dir must be apart from agent_dir"
             raise IsolationError(msg)

@@ -650,6 +650,43 @@ def test_restricted_users_are_their_own(short_dir: Path, rng: random.Random) -> 
         )
 
 
+def test_restricted_dir_is_apart_from_agent_dir_however_it_is_spelled(
+    short_dir: Path, rng: random.Random
+) -> None:
+    """Not by its spelling: a ``..`` or a symlink into the agent directory
+    is refused, and so is a symlinked restricted directory."""
+    agent, human, tier = _uid(rng), _uid(rng), _uid(rng)
+    while len({agent, human, tier}) < 3:
+        human, tier = _uid(rng, agent), _uid(rng, agent)
+    cfg = _setup(short_dir, rng)
+    a = cfg.isolation_agent_dir
+    (short_dir / "x").mkdir()
+    link = short_dir / "tier-link"
+    link.symlink_to(a)
+    elsewhere = short_dir / "elsewhere"
+    elsewhere.mkdir()
+    other_link = short_dir / "other-link"
+    other_link.symlink_to(elsewhere)
+    for r in (
+        short_dir / "x" / ".." / a.name / "tier",
+        short_dir / "x" / ".." / a.name,
+        link,
+        link / "tier",
+        other_link,
+    ):
+        with pytest.raises(IsolationError, match="restricted_dir"):
+            check_config(
+                cfg.with_overrides(isolation_restricted_dir=r), EUID, {agent}, {human}, {tier}
+            )
+    check_config(
+        cfg.with_overrides(isolation_restricted_dir=elsewhere / "tier"),
+        EUID,
+        {agent},
+        {human},
+        {tier},
+    )
+
+
 def test_restricted_users_need_the_mode(short_dir: Path) -> None:
     path = short_dir / "c.toml"
     path.write_text('[isolation]\nrestricted_users = ["tier"]\n')
@@ -665,7 +702,11 @@ def test_the_restricted_socket_admits_only_restricted_users(
         tier = _uid(rng, agent)
     others = [g for g in os.getgroups() if g != GID]
     if not others:
-        pytest.skip("needs a second group of this user for the restricted directory")
+        # The only test of the gate's tier setup: CI must run it, not skip it.
+        why = "needs a second group of this user for the restricted directory"
+        if os.environ.get("CI", "") != "":
+            pytest.fail(why)
+        pytest.skip(why)
     cfg = _setup(
         short_dir,
         rng,
