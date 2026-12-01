@@ -56,6 +56,9 @@ def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
             )
         elif name == "sse":
             adapters.append(SseAdapter(clock, config.sse_retention))
+            if config.isolation_restricted_users:
+                # The restricted tier's stream, from a feed of its own.
+                adapters.append(SseAdapter(clock, config.sse_retention, restricted=True))
         elif name == "mcp":
             adapters.append(DeliveryQueue(clock))
     if config.webhook_restricted_socket is not None:

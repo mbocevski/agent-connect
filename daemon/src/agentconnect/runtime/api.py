@@ -1301,7 +1301,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "the human token read them without `group`. `oldest_available` is the lowest "
         "`seq` retention may have left, and `gap` says that events after `after` are "
         "gone. The restricted token reads the restricted tier's events as JSON, by that "
-        "agent's own sequence; it has no stream (`409 no_sse_adapter`).",
+        "agent's own sequence, and streams them, with the tier's messages, from a feed of "
+        'their own (with `"sse"` listed and `isolation.restricted_users` set).',
         query="`after`: only events with a greater `seq` (default 0). `group`: only "
         "that group (`404 not_found` on a stream for an unknown group).",
         response={
@@ -2123,14 +2124,16 @@ class ApiServer:
                 store.events_read(int(rows[-1]["seq"]))
             purged, _ = store.events_purged()
             return {"events": rows, "gap": after < purged, "oldest_available": purged + 1}
-        hub = self.daemon.adapters.get("sse")
-        # The feed holds the main agent's messages and events: never the
-        # restricted tier's to read.
-        if p.get(SCOPE) == "restricted" or not isinstance(hub, SseAdapter):
+        # Each audience streams its own feed: the restricted tier's token the
+        # restricted stream, never the main agent's (ADR-007 Decision 6).
+        restricted = p.get(SCOPE) == "restricted"
+        hub = self.daemon.adapters.get("restricted-sse" if restricted else "sse")
+        if not isinstance(hub, SseAdapter) or hub.restricted != restricted:
             raise ApiError(409, "no_sse_adapter", 'add "sse" to daemon.adapters')
         if group is not None and (
             self.daemon.store.group(group) is None
-            or (p.get(SCOPE) != "human" and self.daemon.hidden_from_agent(group))
+            or (restricted and not self.daemon.visible_to_restricted(group))
+            or (p.get(SCOPE) == "agent" and self.daemon.hidden_from_agent(group))
         ):
             # A group hidden from the agent doesn't exist for it (SR-32).
             raise ApiError(404, "not_found", "no such group")

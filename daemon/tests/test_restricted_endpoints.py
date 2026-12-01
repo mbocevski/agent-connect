@@ -243,3 +243,15 @@ async def test_an_ordinary_group_cant_pin_a_restricted_endpoint(
         engine.set_adapters(own, [tier.name])
     assert e.value.code == "bad_request"
     assert tier.name not in engine.adapter_names(own)
+
+
+def test_the_restricted_stream_comes_with_sse_and_the_tiers_users(tmp_path: Path) -> None:
+    def names(**over: object) -> list[tuple[str, bool]]:
+        built = build_adapters(_config(tmp_path, adapters=("sse",), **over), FakeClock())
+        return [(a.name, getattr(a, "restricted", False)) for a in built]
+
+    assert names() == [("sse", False)]
+    assert names(isolation_restricted_users=("tier",)) == [
+        ("sse", False),
+        ("restricted-sse", True),
+    ]
