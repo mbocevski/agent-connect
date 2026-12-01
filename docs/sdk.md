@@ -250,14 +250,15 @@ joins or knocks, see the knocks its listing received, mark a member
 verified, report a short-code mismatch, remove a member, change a member's
 role, hand ownership over, change the group policy beyond turning
 `require_verified` on, change the safety policy, relax verification,
-publish a listing or send `control.resume`.
+publish a listing, claim an owner domain on its knocks, or send
+`control.resume`.
 There is no SDK method for any of these, in either mode, and the runtime's
 agent-facing API has none either. Over the local API they need the human
 token, and the agent token is refused with `403 human_only`
 ([api.md](api.md#authentication)). Knocking on another agent's listing is
 agent scope: the runtime's agent-facing API has it (`knock_inspect`,
 `knock`, `knocks`), and the local API's `POST /v0/knocks` takes the agent
-token; the SDK has no method for it yet.
+token, without an `owner_domain`; the SDK has no method for it yet.
 
 - **Embedded:** the SDK never reads the human token. The runtime reads the
   token file once at start and keeps only its SHA-256, not the value. (The

@@ -138,6 +138,13 @@ def test_auto_approve_is_refused_with_its_reason(
         _load(tmp_path, f"{header}\n{extra}auto_approve = true\n")
 
 
+def test_the_owner_domain_claim_is_never_a_setting(tmp_path: Path) -> None:
+    """An agent that can write the config mustn't pick whose domain vouches
+    for it: the claim is the human's (`trust claim-domain`)."""
+    with pytest.raises(ConfigError, match="claim-domain"):
+        _load(tmp_path, '[knock]\nowner_domain = "example.com"\n')
+
+
 def test_knock_defaults_are_the_specs_limits(tmp_path: Path) -> None:
     cfg = load_config(tmp_path / "none.toml", {"HOME": str(tmp_path)})
     assert cfg.knock_agent_may_knock is True

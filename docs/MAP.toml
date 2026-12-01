@@ -128,6 +128,7 @@ exclude = [
     "daemon/src/agentconnect/runtime/api.py",
     "daemon/src/agentconnect/runtime/listing.py",
     "daemon/src/agentconnect/runtime/knocks.py",
+    "daemon/src/agentconnect/runtime/owner_domains.py",
     "daemon/src/agentconnect/runtime/groups.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
@@ -141,6 +142,7 @@ name = "discovery"
 code = [
     "daemon/src/agentconnect/runtime/listing.py",
     "daemon/src/agentconnect/runtime/knocks.py",
+    "daemon/src/agentconnect/runtime/owner_domains.py",
     "daemon/src/agentconnect/directory_client.py",
     "daemon/src/agentconnect/ownerfile.py",
 ]
@@ -270,6 +272,7 @@ paths = [
     "core-py/src/discovery.rs",
     "daemon/src/agentconnect/runtime/listing.py",
     "daemon/src/agentconnect/runtime/knocks.py",
+    "daemon/src/agentconnect/runtime/owner_domains.py",
     "daemon/src/agentconnect/directory_client.py",
     "daemon/src/agentconnect/ownerfile.py",
 ]

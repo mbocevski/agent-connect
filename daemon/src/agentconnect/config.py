@@ -1160,6 +1160,14 @@ _KNOCK_LIMITS: dict[str, tuple[int, int, int]] = {
 def _knock(data: Mapping[str, Any]) -> dict[str, Any]:
     """``[knock]``. There is no key that approves a knock (SPEC 6.6.4)."""
     table = _section(data, "knock")
+    if "owner_domain" in table:
+        # Whatever can write the config (the agent, outside the separate-OS-user
+        # mode) mustn't choose whose domain vouches for it (ADR-007 Decision 3).
+        msg = (
+            "knock.owner_domain is not a setting: the human claims an owner domain "
+            "with `agentconnect trust claim-domain <domain>`"
+        )
+        raise ConfigError(msg)
     _closed(table, "knock", frozenset({"agent_may_knock", "domain_check", *_KNOCK_LIMITS}))
     out: dict[str, Any] = {
         "knock_agent_may_knock": _typed(table, "agent_may_knock", bool, True),

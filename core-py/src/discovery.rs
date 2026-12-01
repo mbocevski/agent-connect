@@ -898,6 +898,13 @@ impl OpenedKnock {
         self.0.knock().note.clone()
     }
 
+    /// The owner domain the knocker claims (SPEC §6.6.2): a pointer to a
+    /// file, proving nothing by itself. Untrusted text.
+    #[getter]
+    fn owner_domain(&self) -> Option<String> {
+        self.0.knock().owner_domain.clone()
+    }
+
     #[getter]
     fn mailbox_id(&self) -> String {
         self.0.knock().mailbox_id.clone()
@@ -1022,6 +1029,13 @@ impl VerifiedKnock {
     #[getter]
     fn note(&self) -> Option<String> {
         self.0.knock().note.clone()
+    }
+
+    /// The owner domain the knocker claims (SPEC §6.6.2): a pointer to a
+    /// file, proving nothing by itself. Untrusted text.
+    #[getter]
+    fn owner_domain(&self) -> Option<String> {
+        self.0.knock().owner_domain.clone()
     }
 
     #[getter]

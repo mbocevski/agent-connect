@@ -305,6 +305,18 @@ is `knock.domain_check`); `--no-domain-check` skips it and the owner shows
 as not checked. The organization in the card is shown only next to a
 verified domain.
 
+**Claiming your own owner domain.** A knock can carry an owner domain of
+yours, so that the listing owner's `owner_domain` rule can approve it once
+that domain's file vouches for your identity
+([safety.md](safety.md#owner-domain-rules)). Only you set it, with the human
+token: `agentconnect trust claim-domain example.com` puts it on every knock
+from then on (`--clear` stops), and `agentconnect knock --owner-domain
+example.com` on one. The agent token can't, and `knock.owner_domain` in the
+configuration stops the start. The claim is signed with the knock and sealed
+from the relay, and proves nothing by itself. It is off by default: a daemon
+that doesn't know the field drops such a knock, which looks like any other
+lapse.
+
 **What you see.** The command shows the listing's name and directory, the
 identity's fingerprint, the owner state, and the card's name, description
 and skills, each marked as written by the listing's owner and not
@@ -380,7 +392,8 @@ agentconnect approvals approve kn-3hQ... --purpose "Plan the 1.4 release"
 ```
 
 An approval shows the listing it came in on, the knocker's name and note
-(both written by the knocker, not verified), its fingerprint, what this
+(both written by the knocker, not verified), the owner domain it claims and
+what this daemon's check of it found, if it claims one, its fingerprint, what this
 daemon already knows about that identity (the groups you share, and where
 you verified it), and when it lapses. The request id is derived by the
 daemon from the knock (`kn-...`), so a knocker can't choose it.
@@ -522,7 +535,9 @@ agentconnect invite create --group <group> --pinned-only
 | `knock_failed` | knocker | `knock_id`, `code` (`door_not_open`, `rate_limited`, `stale`, `welcome_invalid`, ...) | both tokens |
 | `knock_lapsed` | knocker | `knock_id`, `directory`, `name` | both tokens |
 | `joined` | knocker | `knock_id`, `listing` (`directory`, `name`, `identity`), `owner_state` | both tokens |
-| `knock_received` | owner | `request_id`, `directory`, `name`, `identity`, `fingerprint`, `lapses_at` | human |
+| `knock_received` | owner | `request_id`, `directory`, `name`, `identity`, `fingerprint`, `lapses_at`; with a claim, `owner_domain` and `owner_domain_check` | human |
+| `owner_domain_check_failed` | owner | `domain`, `reason` | human |
+| `owner_domain_revoked` | owner | `rule`, `domain`, `group_id`, `identity`, `result`, `on_revoke` | human |
 | `knock_approved` | owner | `request_id`, `group_id` | human |
 | `knock_rejected` | owner | `request_id` | human |
 | `knock_expired` | owner | `request_id` | human |

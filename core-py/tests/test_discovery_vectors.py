@@ -396,3 +396,21 @@ def test_knock_credentials() -> None:
     o = door.open_knock(b64d(d["id"]), b64d(ru["sealed"]), ru["now"])
     assert o.key_package == opened.key_package
     assert o.knock_id != opened.knock_id
+
+
+def test_knock_owner_domain_claims() -> None:
+    """SPEC 6.6.2: the claim is in the knock, and the signature covers it."""
+    v = load("knocks.json")
+    d = v["door"]
+    door = ac.Door._derive_for_testing(b64d(d["id"]), bytes.fromhex(d["ikm"]), d["expires_at"])
+    key = b64d(v["valid"]["sig_key"])
+    c = v["claim"]
+    claimed = door.open_knock(b64d(d["id"]), b64d(c["sealed"]), c["now"])
+    assert claimed.owner_domain == c["owner_domain"] == json.loads(c["knock"])["owner_domain"]
+    assert ed25519_ok(key, claimed.signing_input, claimed.sig)
+    t = v["tampered_claim"]
+    moved = door.open_knock(b64d(d["id"]), b64d(t["sealed"]), t["now"])
+    assert moved.owner_domain == t["owner_domain"]
+    assert not ed25519_ok(key, moved.signing_input, moved.sig)
+    plain = door.open_knock(b64d(d["id"]), b64d(v["valid"]["sealed"]), v["valid"]["now"])
+    assert plain.owner_domain is None

@@ -182,6 +182,8 @@ def test_every_trust_route_needs_the_human_token() -> None:
         f"POST {RULES}",
         f"POST {RULES}/{{name}}/disable",
         f"DELETE {RULES}/{{name}}",
+        "GET /v0/trust/claim-domain",
+        "POST /v0/trust/claim-domain",
         "GET /v0/trust/connections",
         "POST /v0/trust/connections/revoke",
     }
@@ -338,17 +340,17 @@ def test_the_config_has_no_table_for_rules(tmp_path: Path, table: str) -> None:
         load_config(path, {"HOME": str(tmp_path)})
 
 
-def test_only_the_pinned_kind_is_registered_in_production() -> None:
+def test_only_built_anchors_are_registered_in_production() -> None:
     """Each kind is registered with its anchor (ADR-007): a rule of a kind
     nothing evaluates would do nothing, silently."""
-    assert set(KINDS) == {"pinned"}
+    assert set(KINDS) == {"pinned", "owner_domain"}
 
 
 async def test_an_unregistered_kind_is_refused(tmp_path: Path, rng: random.Random) -> None:
     rt = _runtime(tmp_path, rng)
     daemon = _daemon(rt)
     daemon.isolated()
-    body = {"action": "create", "name": "r1", "kind": "owner_domain", "fields": {}}
+    body = {"action": "create", "name": "r1", "kind": "open", "fields": {}}
     assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (400, "unknown_kind")
     await rt.stop(flush=0)
 
@@ -419,6 +421,33 @@ async def test_a_change_commits_only_what_the_preview_showed(daemon: Daemon) -> 
         409,
         "stale_preview",
     )
+
+
+async def test_an_owner_domain_preview_says_what_the_domain_sees_and_the_windows(
+    daemon: Daemon,
+) -> None:
+    """ADR-007 Decision 3: the human sees, before committing, that each
+    domain learns this daemon's address and rough knock rate, and how long
+    a revocation can take to count."""
+    daemon.isolated()
+    body = {
+        "action": "create",
+        "name": "partners",
+        "kind": "owner_domain",
+        "fields": {"domains": ["example.com"]},
+    }
+    preview = await daemon.call("human", "POST", f"{RULES}/preview", body)
+    assert preview["after"]["fields"] == {"domains": ["example.com"], "on_revoke": "remove"}
+    notes = " ".join(preview["notes"])
+    for words in ("IP address", "knock rate", "5 minutes", "6 hours", "7 days", "remove"):
+        assert words in notes
+    plain = await daemon.call(
+        "human",
+        "POST",
+        f"{RULES}/preview",
+        {**body, "name": "r2", "kind": "fake", "fields": {"entries": ["a"]}},
+    )
+    assert plain["notes"] == []
 
 
 @pytest.mark.parametrize(
@@ -1028,3 +1057,14 @@ def test_unpinning_by_identity_finds_a_pin_made_by_its_fingerprint(rng: random.R
     by_id = PINNED.validate({"entries": [{"identity": bob}]})["entries"][0]
     assert cli._same_pin(by_id, cli._pin_entry(_fingerprint(bob)))
     assert not cli._same_pin(by_fp, cli._pin_entry(_identity(rng)))
+
+
+async def test_the_claim_is_set_and_cleared_with_the_human_token(daemon: Daemon) -> None:
+    path = "/v0/trust/claim-domain"
+    assert await daemon.call("human", "GET", path) == {"owner_domain": None}
+    out = await daemon.call("human", "POST", path, {"domain": "example.com"})
+    assert out == {"owner_domain": "example.com"}
+    assert await daemon.call("human", "GET", path) == out
+    for bad in ({"domain": 1}, {}, {"domain": None, "more": 1}, {"domain": "Example.com"}):
+        assert await daemon.refused("human", "POST", path, bad) == (400, "bad_request")
+    assert await daemon.call("human", "POST", path, {"domain": None}) == {"owner_domain": None}

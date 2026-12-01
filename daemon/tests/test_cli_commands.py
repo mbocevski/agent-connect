@@ -1959,3 +1959,87 @@ def test_a_pin_stops_on_an_error_other_than_not_found(fake: Fake) -> None:
     fake.routes["GET /v0/trust/rules/pinned"] = ApiClientError(403, "human_only", "human token")
     assert fake.run("trust", "pin", BOB, "--yes").exit_code != 0
     assert not fake.posts("/v0/trust/rules/preview")
+
+
+OWNER_DOMAIN_RULE = {
+    **RULE,
+    "name": "partners",
+    "kind": "owner_domain",
+    "fields": {"domains": ["example.com", "example.org"], "on_revoke": "leave"},
+}
+
+
+def test_trust_rule_add_owner_domain_previews_with_its_notes(fake: Fake) -> None:
+    preview = {
+        "action": "create",
+        "name": "partners",
+        "before": None,
+        "after": OWNER_DOMAIN_RULE,
+        "widens": True,
+        "hash": "h1",
+        "notes": ["Each listed domain sees this daemon's IP address."],
+    }
+    fake.routes |= {
+        "POST /v0/trust/rules/preview": preview,
+        "POST /v0/trust/rules": OWNER_DOMAIN_RULE,
+    }
+    args = ("trust", "rule", "add", "owner-domain", "partners", "--domain", "example.com")
+    more = ("--domain", "example.org", "--on-revoke", "leave", "--new-per-day", "5")
+    out = fake.run(
+        *args,
+        *more,
+        "--lifetime",
+        "none",
+        "--profile",
+        "restricted",
+        "--purpose",
+        "Partners",
+        "--yes",
+    )
+    assert out.exit_code == 0, out.output
+    assert "IP address" in out.stdout
+    sent = fake.posts("/v0/trust/rules/preview")[-1][1]
+    assert sent == {
+        "action": "create",
+        "name": "partners",
+        "kind": "owner_domain",
+        "fields": {"domains": ["example.com", "example.org"], "on_revoke": "leave"},
+        "caps": {"new_per_hour": 5, "new_per_day": 5, "open_at_once": 20, "lifetime_secs": None},
+        "profile": "restricted",
+        "purpose": "Partners",
+    }
+    code, data = fake.json(*args, "--yes")
+    assert (code, conforms(data, SCHEMAS["trust rule add owner-domain"])) == (0, True)
+    plain = fake.posts("/v0/trust/rules/preview")[-1][1]
+    assert plain == {
+        "action": "create",
+        "name": "partners",
+        "kind": "owner_domain",
+        "fields": {"domains": ["example.com"], "on_revoke": "remove"},
+    }
+    assert all(human for human, key, _ in fake.calls if "/trust/" in key)
+
+
+def test_trust_claim_domain_sets_shows_and_clears_the_claim(fake: Fake) -> None:
+    fake.routes |= {
+        "GET /v0/trust/claim-domain": {"owner_domain": None},
+        "POST /v0/trust/claim-domain": lambda b: {"owner_domain": b["domain"]},
+    }
+    assert "No owner domain" in fake.run("trust", "claim-domain").stdout
+    out = fake.run("trust", "claim-domain", "example.com")
+    assert out.exit_code == 0, out.output
+    assert out.stdout.strip() == "Knocks claim example.com."
+    assert fake.posts("/v0/trust/claim-domain")[-1][1] == {"domain": "example.com"}
+    code, data = fake.json("trust", "claim-domain", "--clear")
+    assert (code, conforms(data, SCHEMAS["trust claim-domain"])) == (0, True)
+    assert fake.posts("/v0/trust/claim-domain")[-1][1] == {"domain": None}
+    code, data = fake.json("trust", "claim-domain", "example.com", "--clear")
+    assert (code, data["error"]["code"]) == (2, "bad_args")
+    assert all(human for human, key, _ in fake.calls if "/trust/" in key)
+
+
+def test_trust_connections_shows_the_detail_of_an_anchor(fake: Fake) -> None:
+    shown = {**CONNECTION, "anchor": "owner_domain", "detail": "owner domain example.com"}
+    fake.routes["GET /v0/trust/connections"] = {"connections": [shown]}
+    first = fake.run("trust", "connections").stdout.splitlines()[0]
+    assert first.split("  ")[3] == f"rule {CONNECTION['rule']} (owner domain example.com)"

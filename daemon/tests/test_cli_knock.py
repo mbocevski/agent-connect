@@ -396,3 +396,11 @@ def test_purpose_is_for_knocks_only(fake: Fake) -> None:
     fake.routes["GET /v0/approvals"] = {"approvals": [join], "messages": []}
     result = fake.run("approvals", "approve", "r1", "--purpose", "x", "--yes")
     assert result.exit_code == 2
+
+
+def test_owner_domain_names_a_claim_with_the_human_token(fake: Fake) -> None:
+    result = fake.run("knock", REF, "--owner-domain", "example.org", "--yes", "--wait", "0")
+    assert result.exit_code == 0, result.output
+    (sent,) = [b for _, k, b in fake.calls if k == "POST /v0/knocks"]
+    assert sent["owner_domain"] == "example.org"
+    assert all(human for human, k, _ in fake.calls if k.startswith("POST /v0/knocks"))

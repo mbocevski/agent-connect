@@ -49,6 +49,7 @@ from agentconnect import log
 from agentconnect.api_tls import ensure_certificate, server_context
 from agentconnect.cli_json import (
     APPROVAL,
+    CLAIM,
     HELD,
     KNOCK_INSPECT,
     KNOCK_SUMMARY,
@@ -950,7 +951,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "What a change to a rule would do (`action`: `create`, `change` or `enable`), and "
         "the `hash` that commits it. Changes nothing. A change that widens a rule answers "
         "`409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its "
-        "config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)).",
+        "config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). "
+        "`notes` says what the human should know beyond the fields (for `owner_domain`: what "
+        "each listed domain sees, and how long a revocation can take to count).",
         request=_RULE_REQUEST,
         response={
             "action": "str",
@@ -959,6 +962,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "after": "object",
             "widens": "bool",
             "hash": "str",
+            "notes": ["str"],
         },
         human=True,
     ),
@@ -994,6 +998,27 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "Remove a rule. Works outside the separate-OS-user mode. Its connections stay, "
         "`auto` with no rule, until their stored lifetime ends.",
         response={"name": "str", "status": "str"},
+        human=True,
+    ),
+    RouteSpec(
+        "GET",
+        "/v0/trust/claim-domain",
+        "_claimed_domain",
+        "The owner domain this daemon's knocks claim, or `null`.",
+        response=CLAIM,
+        human=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/trust/claim-domain",
+        "_claim_domain",
+        "Claim an owner domain on every knock from now on (`domain`; `null` stops). A door "
+        "owner's `owner_domain` rule trusts the claim only once that domain's "
+        "`/.well-known/agentconnect.json` vouches for this identity (SPEC 13.2.4). A daemon "
+        "that doesn't know the field drops such a knock, so it is off until set. The agent "
+        "can't set it, and the config can't either.",
+        request={"domain": Opt("str")},
+        response=CLAIM,
         human=True,
     ),
     RouteSpec(
@@ -1148,13 +1173,16 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "1 to 500 characters). The knock waits until `gives_up_at`: a `joined` event "
         "with its `knock_id` is the only answer, otherwise `knock_lapsed` (no answer, "
         "never why). Either token, unless `knock.agent_may_knock` is off (then "
-        "`403 human_only` for the agent token).",
+        "`403 human_only` for the agent token). The knock claims the owner domain set with "
+        "`/v0/trust/claim-domain`, if any; `owner_domain` names another for this knock, "
+        "with the human token only (`403 human_only` otherwise).",
         request={
             "listing": "str",
             "listing_sha256?": "str",
             "display_name?": "str",
             "note?": "str",
             "domain_check?": "bool",
+            "owner_domain?": "str",
         },
         response=KNOCK_SUMMARY,
     ),
@@ -1939,9 +1967,23 @@ class ApiServer:
             "note": _opt_str(b, "note"),
             "domain_check": _opt_bool(b, "domain_check"),
         }
+        claim = _opt_str(b, "owner_domain")
         if p.get(SCOPE) == "human":
-            return await self.daemon.knocks.knock(_str(b, "listing"), human=True, **args)
+            return await self.daemon.knocks.knock(
+                _str(b, "listing"), human=True, owner_domain=claim, **args
+            )
+        if claim is not None:
+            raise ApiError(403, "human_only", "only the human claims an owner domain")
         return await self.agent.knock(_str(b, "listing"), **args)
+
+    async def _claimed_domain(self, _p: dict[str, str], _b: dict[str, Any]) -> Any:
+        return self.daemon.knocks.claimed_domain()
+
+    async def _claim_domain(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
+        domain = b.get("domain")
+        if set(b) != {"domain"} or not (domain is None or isinstance(domain, str)):
+            raise ApiError(400, "bad_request", "the body is domain, a string or null")
+        return self.daemon.knocks.claim_domain(domain)
 
     async def _knocks(self, _p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self.agent.knocks()

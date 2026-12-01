@@ -25,7 +25,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -79,6 +79,9 @@ class Anchor(enum.Enum):
     #: The check couldn't prove the anchor (a fetch failed or didn't vouch):
     #: the request goes to the human and no later rule is tried.
     UNPROVEN = "unproven"
+    #: The check isn't done yet (a fetch is due): the request waits for it,
+    #: and no later rule is tried meanwhile.
+    PENDING = "pending"
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,10 @@ class Request:
     # A join on an invite the human made with `--pinned-only`: only then
     # may the `pinned` kind approve a join (ADR-007 Decision 4).
     pinned_only: bool = False
+    # A knock's signed owner_domain claim (SPEC 6.6.2), and what checking it
+    # found: a fetch result for the identity in this listing, or None before a fetch.
+    owner_domain: str | None = None
+    owner_check: str | None = None
 
 
 @dataclass(frozen=True)
@@ -224,9 +231,90 @@ PINNED = KindSpec(
     match=_pinned,
 )
 
-KINDS: dict[str, KindSpec] = {PINNED.name: PINNED}
 #: Kinds of which a daemon has one rule, under the kind's own name.
+
+
+#: At most this many domains in an owner-domain rule (ADR-007 Decision 3).
+MAX_OWNER_DOMAINS = 16
+ON_REVOKE = ("remove", "leave")
+
+
+def _is_owner_domain(domain: Any) -> bool:
+    """The §13.1.1 form: the core refuses to build a file URL otherwise."""
+    if not isinstance(domain, str):
+        return False
+    try:
+        ac.owner_file_url(domain)
+    except ac.AgentConnectError:
+        return False
+    return True
+
+
+def _domains(fields: dict[str, Any]) -> dict[str, Any]:
+    if set(fields) - {"domains", "on_revoke"} or "domains" not in fields:
+        raise ValueError("fields must be domains, and optionally on_revoke")
+    domains = fields["domains"]
+    if not isinstance(domains, list) or not 0 < len(domains) <= MAX_OWNER_DOMAINS:
+        raise ValueError(f"domains is a list of 1 to {MAX_OWNER_DOMAINS} owner domains")
+    if not all(_is_owner_domain(d) for d in domains):
+        raise ValueError(
+            "a domain is an exact owner domain: lower case, no wildcard or dot at the end"
+        )
+    if len(set(domains)) != len(domains):
+        raise ValueError("each domain is listed once")
+    on_revoke = fields.get("on_revoke", "remove")
+    if on_revoke not in ON_REVOKE:
+        raise ValueError("on_revoke is remove or leave")
+    return {"domains": list(domains), "on_revoke": on_revoke}
+
+
+def _fewer_domains(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Dropping domains narrows, and so does `remove` in place of `leave`."""
+    fewer = set(new["domains"]) <= set(old["domains"])
+    return fewer and new["on_revoke"] in (old["on_revoke"], "remove")
+
+
+def _vouched(fields: Mapping[str, Any], request: Request) -> Anchor:
+    """A knock whose signed claim names an allowed domain: held when the
+    domain's file vouches for the knocker (SPEC 13.2.4), pending before the
+    fetch, unproven when it doesn't vouch or the fetch failed."""
+    if request.via != "knock" or request.owner_domain not in fields["domains"]:
+        return Anchor.NOT_COVERED
+    if request.owner_check is None:
+        return Anchor.PENDING
+    return Anchor.HOLDS if request.owner_check == "vouches" else Anchor.UNPROVEN
+
+
+#: ADR-007 Decision 3: exact owner domains whose file vouches for the knocker.
+OWNER_DOMAIN = KindSpec(
+    name="owner_domain",
+    default_caps=Caps(new_per_hour=5, new_per_day=20, open_at_once=20, lifetime_secs=30 * 86_400),
+    validate=_domains,
+    narrows=_fewer_domains,
+    anchor="owner_domain",
+    match=_vouched,
+)
+
+KINDS: dict[str, KindSpec] = {PINNED.name: PINNED, OWNER_DOMAIN.name: OWNER_DOMAIN}
+
 SINGLETON_KINDS = frozenset({PINNED.name})
+
+
+def _notes(rule: Mapping[str, Any]) -> list[str]:
+    """What the human reads before committing a rule, beyond its fields."""
+    if rule["kind"] != OWNER_DOMAIN.name:
+        return []
+    return [
+        "Each listed domain's web server sees this daemon's IP address, and a rough knock "
+        "rate, from its fetches of /.well-known/agentconnect.json. Whoever controls it "
+        "decides who this rule lets in, within its caps.",
+        "A knock is approved on a fetch up to 5 minutes old, so a revocation can take that "
+        "long to stop new connections.",
+        "Live connections are checked again every 6 hours. A revocation found then, or 7 days "
+        f"without a fetch that vouches, applies on_revoke ({rule['fields']['on_revoke']}).",
+    ]
+
+
 #: The order rules are tried in, from the most specific anchor to the least
 #: (ADR-007 Decision 1). A kind not listed here goes last.
 KIND_ORDER = ("pinned", "introductions", "owner_domain", "open")
@@ -427,10 +515,19 @@ class RuleService:
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
-                "detail": self.detail(str(auto["rule"]), identity),
+                "detail": self._detail(auto),
                 "expires_at": auto["expires_at"],
             },
         )
+
+    def _detail(self, connection: Mapping[str, Any]) -> str | None:
+        """What the human reads next to the anchor (never the agent's to see:
+        Decision 2): the owner domain whose file vouched, kept on the
+        connection, or the label of the pin that covers the peer."""
+        domain = connection["owner_domain"]
+        if domain is not None and connection["anchor"] == OWNER_DOMAIN.anchor:
+            return f"owner domain {domain}"
+        return self.detail(str(connection["rule"]), str(connection["identity"]))
 
     def connection_ended(self, group_id: str, identity: str, reason: str) -> EventList:
         """End a live connection a rule made, and tell the human why
@@ -589,6 +686,20 @@ class RuleService:
             invite_id=invite_id,
             pinned_only=pinned_only,
         )
+        domain = connection["owner_domain"]
+        if domain is not None:
+            # What the latest fetch says of it, as for a knock (SPEC 13.2.4).
+            request = dataclasses.replace(
+                request,
+                owner_domain=str(domain),
+                owner_check=engine.knocks.owner_domains.standing(
+                    str(domain),
+                    str(connection["identity"]),
+                    str(connection["directory"]),
+                    str(connection["name"]),
+                    engine.now(),
+                ),
+            )
         out: EntryList = []
         for rule in engine.store.trust_rules():
             spec = KINDS.get(str(rule["kind"]))
@@ -680,7 +791,7 @@ class RuleService:
                 "source": c["via"],
                 "rule": c["rule"],
                 "anchor": c["anchor"],
-                "detail": self.detail(str(c["rule"]), identity),
+                "detail": self._detail(c),
                 "group_id": group_id,
                 "identity": identity,
                 "fingerprint": _fingerprint(identity),
@@ -727,6 +838,63 @@ class RuleService:
         if lifetime is not None:
             ends.append(int(connection["approved_at"]) + int(lifetime))
         return min(ends) if ends else None
+
+    async def recheck_owner_domains(self, fetched: Collection[str]) -> None:
+        """After the owner files of ``fetched`` were read again: each live
+        connection an owner-domain rule made on one of them whose identity
+        the file no longer vouches for (it is in ``revoked``, or the file
+        parses and doesn't list it, or no fetch vouched for 7 days) gets its
+        rule's ``on_revoke`` (ADR-007 Decision 3): ``remove`` ends it,
+        ``leave`` keeps it. The human hears ``owner_domain_revoked`` either
+        way, once."""
+        engine = self._engine
+        checks, now = engine.knocks.owner_domains, engine.now()
+        events: EventList = []
+        for c in engine.store.open_auto_connections():
+            rule = engine.store.trust_rule(str(c["rule"]))
+            domain = c["owner_domain"]
+            if rule is None or rule["kind"] != OWNER_DOMAIN.name or domain not in fetched:
+                continue
+            identity = str(c["identity"])
+            # This connection's own listing, kept with it: the file vouches per
+            # listing, and another listing's verdict says nothing here.
+            key = (str(domain), identity, str(c["directory"]), str(c["name"]))
+            with engine.store.tx():
+                checks.check(*key, now)
+                history = checks.history(key)
+                if not checks.revoked(key, now):
+                    if history.get("revoked_told_at") is not None:
+                        checks.mark_told(key, None)
+                    continue
+                remove = rule["fields"]["on_revoke"] == "remove"
+                if remove and c["ending"] is None:
+                    self._end_owner_domain(c)
+                if history.get("revoked_told_at") is not None:
+                    continue
+                checks.mark_told(key, now)
+                events += self._told(
+                    "owner_domain_revoked",
+                    f"owner_domain/{domain}/{identity}/{c['group_id']}/revoked/{now}",
+                    {
+                        "rule": rule["name"],
+                        "domain": domain,
+                        "group_id": c["group_id"],
+                        "identity": identity,
+                        "result": history.get("latest"),
+                        "on_revoke": rule["fields"]["on_revoke"],
+                    },
+                )
+        engine._notify_soon(events)
+
+    def _end_owner_domain(self, connection: Mapping[str, Any]) -> None:
+        """End a connection whose owner domain no longer vouches: remove the
+        peer if it is in the group, or withdraw an approval not carried out."""
+        engine = self._engine
+        group_id, identity = str(connection["group_id"]), str(connection["identity"])
+        if any(m.identity == identity for m in engine.store.members(group_id)):
+            self._end_now(connection, "owner_domain_revoked")
+        else:
+            engine.knocks.add_failed(str(connection["request_id"]), "owner_domain_revoked")
 
     def next_end(self) -> int | None:
         """When the next connection a rule made ends, if one does."""
@@ -960,6 +1128,7 @@ class RuleService:
             "widens": plan.widening,
             "moves": list(plan.moves),
             "hash": plan.hash,
+            "notes": _notes(plan.after),
         }
 
     async def commit(self, body: Mapping[str, Any]) -> dict[str, Any]:

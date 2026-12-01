@@ -998,8 +998,10 @@ impl Client {
     /// Builds a sealed, signed knock on a door (SPEC §6.6.2): returns the
     /// sealed bytes (the `knock` envelope's `ct`) and the pending knock to
     /// keep until it joins or lapses. `ts` is the caller's clock (Unix
-    /// seconds); without it, the client's.
-    #[pyo3(signature = (door_id, door_key, display_name, note=None, *, ts=None))]
+    /// seconds); without it, the client's. `owner_domain` is the claim of
+    /// SPEC §6.6.2, which only the knocker's human may set.
+    #[pyo3(signature = (door_id, door_key, display_name, note=None, *, ts=None, owner_domain=None))]
+    #[allow(clippy::too_many_arguments)]
     fn create_knock<'py>(
         &self,
         py: Python<'py>,
@@ -1008,12 +1010,15 @@ impl Client {
         display_name: &str,
         note: Option<&str>,
         ts: Option<u64>,
+        owner_domain: Option<&str>,
     ) -> PyResult<(Bound<'py, PyBytes>, discovery::PendingKnock)> {
         let id: [u8; 16] = array(door_id, "door id")?;
         let (sealed, knock) = py.detach(|| {
             with_client!(self, |c, _g| match ts {
-                Some(ts) => c.create_knock_at(&id, door_key, display_name, note, ts),
-                None => c.create_knock(&id, door_key, display_name, note),
+                Some(ts) => {
+                    c.create_knock_claiming_at(&id, door_key, display_name, note, owner_domain, ts)
+                }
+                None => c.create_knock_claiming(&id, door_key, display_name, note, owner_domain),
             })
         })?;
         Ok((PyBytes::new(py, &sealed), discovery::PendingKnock(knock)))

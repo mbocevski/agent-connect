@@ -326,6 +326,10 @@ pub struct Knock {
     pub key_package: Vec<u8>,
     /// The knocker's mailbox, where the Welcome goes.
     pub mailbox_id: String,
+    /// The owner domain the knocker claims for itself (SPEC §6.6.2), in
+    /// the §13.1.1 form: a pointer to a file the owner may read, proving
+    /// nothing by itself. Absent rather than empty. Untrusted text.
+    pub owner_domain: Option<String>,
     welcome_secret: Zeroizing<[u8; 32]>,
     /// Ed25519 by the KeyPackage's leaf key `SK`.
     pub sig: [u8; 64],
@@ -343,6 +347,8 @@ struct KnockIn<'a> {
     note: Option<String>,
     key_package: &'a str,
     mailbox_id: &'a str,
+    #[serde(default)]
+    owner_domain: Option<String>,
     welcome_secret: &'a str,
     sig: &'a str,
 }
@@ -364,6 +370,14 @@ fn check_display_name(name: &str) -> Result<()> {
 fn check_note(note: Option<&str>) -> Result<()> {
     match note {
         Some(n) if !is_one_line_text(n, MAX_NOTE_CHARS) => Err(bad("note")),
+        _ => Ok(()),
+    }
+}
+
+/// The §13.1.1 form, when present (SPEC §6.6.2).
+fn check_owner_domain(domain: Option<&str>) -> Result<()> {
+    match domain {
+        Some(d) if !crate::listing::is_owner_domain(d) => Err(bad("owner_domain")),
         _ => Ok(()),
     }
 }
@@ -395,6 +409,10 @@ impl Knock {
         if let Some(note) = &self.note {
             head.push_str(",\"note\":");
             head.push_str(&jcs_string(note));
+        }
+        if let Some(domain) = &self.owner_domain {
+            head.push_str(",\"owner_domain\":");
+            head.push_str(&jcs_string(domain));
         }
         if with_sig {
             head.push_str(",\"sig\":\"");
@@ -445,6 +463,7 @@ impl Knock {
         }
         check_display_name(&raw.display_name)?;
         check_note(raw.note.as_deref())?;
+        check_owner_domain(raw.owner_domain.as_deref())?;
         check_mailbox(raw.mailbox_id)?;
         if raw.ts > MAX_SAFE_INTEGER {
             return Err(bad("ts"));
@@ -460,6 +479,7 @@ impl Knock {
                 .filter(|k| !k.is_empty())
                 .ok_or(bad("key_package"))?,
             mailbox_id: raw.mailbox_id.to_owned(),
+            owner_domain: raw.owner_domain,
             welcome_secret: b64_decode_secret(raw.welcome_secret, "welcome_secret")
                 .map_err(|_| bad("welcome_secret"))?,
             sig: b64_decode_array(raw.sig, "sig").map_err(|_| bad("sig"))?,
@@ -663,7 +683,26 @@ impl<S: Store> Client<S> {
         note: Option<&str>,
     ) -> Result<(Vec<u8>, Knock)> {
         let ts = self.clock().unix_millis() / 1000;
-        self.create_knock_at(door_id, door_key, display_name, note, ts)
+        self.create_knock_claiming_at(door_id, door_key, display_name, note, None, ts)
+    }
+
+    /// [`Client::create_knock`] with an `owner_domain` claim (SPEC §6.6.2),
+    /// which only the knocker's human may set.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::create_knock_at`]; [`Error::InvalidKnock`] for a claim
+    /// that isn't in the §13.1.1 form.
+    pub fn create_knock_claiming(
+        &self,
+        door_id: &[u8; 16],
+        door_key: &[u8],
+        display_name: &str,
+        note: Option<&str>,
+        owner_domain: Option<&str>,
+    ) -> Result<(Vec<u8>, Knock)> {
+        let ts = self.clock().unix_millis() / 1000;
+        self.create_knock_claiming_at(door_id, door_key, display_name, note, owner_domain, ts)
     }
 
     /// Knocker side (SPEC §6.6.2): a fresh KeyPackage, a random `knock_id`
@@ -689,11 +728,29 @@ impl<S: Store> Client<S> {
         note: Option<&str>,
         ts: u64,
     ) -> Result<(Vec<u8>, Knock)> {
+        self.create_knock_claiming_at(door_id, door_key, display_name, note, None, ts)
+    }
+
+    /// [`Client::create_knock_at`] with an `owner_domain` claim, or none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::create_knock_claiming`].
+    pub fn create_knock_claiming_at(
+        &self,
+        door_id: &[u8; 16],
+        door_key: &[u8],
+        display_name: &str,
+        note: Option<&str>,
+        owner_domain: Option<&str>,
+        ts: u64,
+    ) -> Result<(Vec<u8>, Knock)> {
         if door_key.len() != DOOR_KEY_LEN {
             return Err(Error::HpkeKeyLength);
         }
         check_display_name(display_name)?;
         check_note(note)?;
+        check_owner_domain(owner_domain)?;
         if ts > MAX_SAFE_INTEGER {
             return Err(bad("ts"));
         }
@@ -709,6 +766,7 @@ impl<S: Store> Client<S> {
             note: note.map(str::to_owned),
             key_package: self.new_key_package()?,
             mailbox_id: self.instance().mailbox_id(),
+            owner_domain: owner_domain.map(str::to_owned),
             welcome_secret: Zeroizing::new(self.rng().array()?),
             sig: [0; 64],
         };
@@ -1054,6 +1112,96 @@ pub(crate) mod tests {
                 .err(),
             Some(bad("seal does not open"))
         );
+    }
+
+    #[test]
+    fn an_owner_domain_claim_is_signed_and_sealed() {
+        let s = setup("knock-claim");
+        let (sealed, sent) = s
+            .knocker
+            .create_knock_claiming(
+                s.door.id(),
+                s.door.public_key(),
+                "bob's agent",
+                None,
+                Some("example.com"),
+            )
+            .unwrap();
+        assert_eq!(sent.owner_domain.as_deref(), Some("example.com"));
+        let opened = s
+            .door
+            .open_knock(s.door.id(), &sealed, now(&s.clock))
+            .unwrap();
+        let v = s.owner.verify_knock(opened).unwrap();
+        assert_eq!(v.knock().owner_domain.as_deref(), Some("example.com"));
+        assert_eq!(v.identity(), s.knocker.instance().identity());
+        // The signature covers the claim: another domain doesn't verify.
+        let leaf = key_package_signature_key(&sent.key_package).unwrap();
+        let mut moved = sent.clone();
+        moved.owner_domain = Some("example.org".into());
+        assert_eq!(moved.verify_signature(&leaf).err(), Some(bad("signature")));
+        // In the JCS order, between note and sig.
+        let json = String::from_utf8(sent.to_json().to_vec()).unwrap();
+        assert!(
+            json.contains("\"mailbox_id\":")
+                && json.contains(",\"owner_domain\":\"example.com\",\"sig\":")
+        );
+    }
+
+    #[test]
+    fn no_claim_is_no_field() {
+        let s = setup("knock-no-claim");
+        let (_, k) = knock(&s);
+        assert_eq!(k.owner_domain, None);
+        let json = String::from_utf8(k.to_json().to_vec()).unwrap();
+        assert!(!json.contains("owner_domain"));
+    }
+
+    #[test]
+    fn an_owner_domain_claim_has_the_listing_form() {
+        let s = setup("knock-claim-form");
+        for bad_domain in [
+            "",
+            "Example.com",
+            "example.com.",
+            "localhost",
+            "10.0.0.1",
+            "a..b",
+        ] {
+            assert_eq!(
+                s.knocker
+                    .create_knock_claiming(
+                        s.door.id(),
+                        s.door.public_key(),
+                        "bob's agent",
+                        None,
+                        Some(bad_domain),
+                    )
+                    .err(),
+                Some(bad("owner_domain")),
+                "{bad_domain:?}"
+            );
+        }
+        let (_, k) = s
+            .knocker
+            .create_knock_claiming(
+                s.door.id(),
+                s.door.public_key(),
+                "bob's agent",
+                None,
+                Some("example.com"),
+            )
+            .unwrap();
+        let json = String::from_utf8(k.to_json().to_vec()).unwrap();
+        // An empty or upper-case claim is refused; a null one isn't an absent one.
+        for (to, err) in [
+            ("\"\"", bad("owner_domain")),
+            ("\"EXAMPLE.com\"", bad("owner_domain")),
+            ("null", bad("not canonical")),
+        ] {
+            let b = json.replace("\"example.com\"", to);
+            assert_eq!(Knock::from_json(b.as_bytes()).err(), Some(err), "{to}");
+        }
     }
 
     #[test]

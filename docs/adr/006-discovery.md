@@ -1190,7 +1190,8 @@ open or states differently. `SPEC.md` is the source of truth for each:
   one, and no agent-scope route, SDK call or tool approves a knock or
   changes a rule. A rule is changed only with the human token, and counts
   only in the separate-OS-user mode
-  ([isolation.md](../isolation.md#standing-rules)). The first kind is
+  ([isolation.md](../isolation.md#standing-rules)). Two kinds exist so far:
   `pinned`, exact identities the human pins
-  ([discovery.md](../discovery.md#pinned-identities)); every other knock
-  still needs its human.
+  ([discovery.md](../discovery.md#pinned-identities)), and `owner_domain`,
+  which approves a knock only once the domain it claims vouches for the
+  knocker; every other knock still needs its human.

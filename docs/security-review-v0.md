@@ -709,7 +709,7 @@ there is a negative test (the attack fails).
 | | Owner caps, 1 h lapse, local drops | `policy.py` (`SafetyPolicy.knock`), `knocks.py` | `daemon/tests/test_knocks.py::test_one_pending_knock_per_identity_and_a_full_door`, `::test_an_approval_lapses_at_ts_plus_an_hour` | Covered |
 | Prompt injection through card text | Card text shown as data, never linked | `directory/src/mcp.rs`, `render.rs`, `knocks.py` (`_view`) | `directory/tests/render_props.rs::fenced_text_cannot_close_its_block`; `directory/tests/pages.rs::card_text_is_escaped_never_linked_and_fenced_in_markdown`; `directory/tests/mcp.rs::search_agents_returns_untrusted_results` | Covered (test gap 8); SR-20 fixed in #158 |
 | | One-line fields with caps | `core/src/listing/mod.rs` (`is_one_line_text`) | `core/src/listing/card.rs::line_breaking_and_disguising_characters_are_rejected` | Covered |
-| | Knock approval is human, or a standing rule the human made (SPEC §6.6.4) | `runtime/api.py`, `runtime/evaluation.py` (`decide`) | `daemon/tests/test_no_auto_approve.py::test_no_config_table_approves_knocks`, `::test_the_agent_token_cant_list_read_or_decide_knocks`; `daemon/tests/test_trust_rules.py::test_the_agent_token_cant_read_or_change_a_rule` | Covered; the one kind is `pinned`, see [Autonomous connections](#autonomous-connections) |
+| | Knock approval is human, or a standing rule the human made (SPEC §6.6.4) | `runtime/api.py`, `runtime/evaluation.py` (`decide`) | `daemon/tests/test_no_auto_approve.py::test_no_config_table_approves_knocks`, `::test_the_agent_token_cant_list_read_or_decide_knocks`; `daemon/tests/test_trust_rules.py::test_the_agent_token_cant_read_or_change_a_rule`; `daemon/tests/test_no_auto_approve.py::test_the_agent_token_cant_touch_owner_domain_rules_or_the_claim` | Covered; the kinds are `pinned` and `owner_domain`, see [Autonomous connections](#autonomous-connections) |
 | At-rest storage | SQLCipher MLS store and records database | `core/src/provider.rs` (`apply_key`), `core/src/db.rs` | `core/src/provider.rs::a_wrong_key_fails_cleanly`, `::an_unencrypted_file_is_refused`, `::the_database_file_holds_no_plaintext`; `harness/tests/test_storage_at_rest.py::test_the_data_directory_holds_no_plaintext` | Covered; SR-27 |
 | | Key in the keyring or a 0600 file | `daemon/.../identity.py`, `keystore.py` | `daemon/tests/test_keystore.py::test_file_keystore_is_private_and_round_trips`; `harness/tests/test_storage_at_rest.py::test_a_wrong_or_missing_key_fails_cleanly` | Covered |
 | | Plaintext dropped once delivered | `store.py` (`update_outbox`, `set_inbox_state`) | `daemon/tests/test_store.py::test_inbox_deduplicates_and_forgets_delivered_plaintext` | Outbox covered; inbox positive only (test gap 9) |
@@ -722,13 +722,13 @@ there is a negative test (the attack fails).
 | Forged JoinRequest for a pinned identity | `sig` required for any automatic approval | `runtime/engine.py` (`_rule_approves`) | `daemon/tests/test_join_ledger.py::test_a_rule_doesnt_approve_an_unsigned_join`, `::test_auto_approve_takes_only_a_signed_request` | Covered; for the `pinned` kind also `daemon/tests/test_join_ledger.py::test_a_pinned_identitys_unsigned_request_isnt_approved`, `::test_a_pinned_identitys_bad_sig_is_dropped` |
 | Prompt injection through an automatic connection | Untrusted framing and `trust` in each delivery; name and note never reach the agent; restricted endpoint | `adapter.py` (`Sender`), `runtime/trust.py` (`approved`) | `harness/tests/test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows` (`sender.trust`); `daemon/tests/test_knocks.py::test_the_knockers_claimed_name_doesnt_reach_the_owners_agent` | Framing and `trust` covered; the restricted endpoint not implemented |
 | Stranger at an open door | Off by default; restricted profile and endpoint; short lifetime; caps, kill switch, events | | | Not implemented: no `open` kind |
-| Owner-domain takeover | Exact domain listed by the human; caps and lifetime; `auto` isn't verification | | | Not implemented: no `owner_domain` kind |
-| Revocation lag | Fresh fetch per approval, cached 300 s; re-check every 6 h; sticky negatives | | | Not implemented: no `owner_domain` kind |
-| Reflection through the domain check | Only domains on an enabled rule are fetched, once per 300 s | | | Not implemented: no `owner_domain` kind |
+| Owner-domain takeover | Exact domain listed by the human; caps and lifetime; `auto` isn't verification | `runtime/trust.py` (`OWNER_DOMAIN`, `_vouched`), `runtime/owner_domains.py` | `daemon/tests/test_owner_domain.py::test_a_bad_owner_domain_rule_is_refused`, `::test_the_owner_domain_kinds_defaults`; `daemon/tests/test_knocks.py::test_a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it` | Covered; whoever controls a listed domain's web server is who the rule trusts, within its caps (ADR-007 Decision 9) |
+| Revocation lag | Fresh fetch per approval, cached 300 s; re-check every 6 h; sticky negatives | `runtime/owner_domains.py` (`check`, `standing`, `revoked`), `runtime/trust.py` (`recheck_owner_domains`) | `daemon/tests/test_knocks.py::test_a_recheck_that_finds_a_revocation_removes_the_peer`, `::test_leave_keeps_the_connection_and_tells_the_human`, `::test_seven_days_without_a_vouching_fetch_counts_as_revoked`, `::test_a_revocation_seen_before_the_add_withdraws_the_approval`, `::test_a_file_narrowed_to_one_listing_revokes_only_the_other`, `::test_a_knock_on_another_listing_doesnt_mask_a_revocation`, `::test_a_revocation_counts_after_the_knock_row_is_purged` | Covered; the 300 s, 6 h and 7-day windows are the accepted lag, shown in the preview |
+| Reflection through the domain check | Only domains on an enabled rule are fetched, once per 300 s, four at once, through the knocker's guarded fetcher | `runtime/owner_domains.py` (`allowed`, `due`, `fetch_due`), `ownerfile.py` | `daemon/tests/test_knocks.py::test_a_domain_no_rule_allows_is_never_fetched`, `::test_a_disabled_owner_domain_rule_fetches_nothing`, `::test_a_flood_makes_one_fetch_per_domain_per_five_minutes`, `::test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_is_blocked` | Covered |
 | Introduction forgery or replay | Signed, bound to the group and both endpoints, 1 h expiry, single use | | | Not implemented: no `introductions` kind |
 | Malicious or compromised introducer | Named identities only; one hop; caps; disabling voids pending | | | Not implemented: no `introductions` kind |
 | Restricted content reaching the main agent | Restricted groups hidden from the agent token, adapters and the facade; a separate token | | | Not implemented: no restricted profile endpoint |
-| Rule probing | The answer is the Welcome either way; no rule state reaches a peer | `runtime/knocks.py` | none | Residual as ADR-007 states: a knocker the `pinned` rule approves quickly can infer a rule covers it |
+| Rule probing | The answer is the Welcome either way; no rule state reaches a peer | `runtime/knocks.py` (`_record`, `_settle`) | none: by reading, a knock that waits for its check, goes to the human or is approved sends nothing until a Welcome | Residual as ADR-007 states: a knocker the `pinned` rule approves quickly can infer a rule covers it |
 | Pinned identity spoofed (ADR-007 Decision 4) | A knock's identity is the one its KeyPackage signature and certificate prove; a join needs a `--pinned-only` invite and a valid `sig`; only the human pins | `runtime/trust.py` (`PINNED`, `_pinned`), `runtime/engine.py` (`_rule_decision`, `_not_pinned`) | `daemon/tests/test_trust_rules.py::test_a_pin_matches_a_join_only_on_a_pinned_only_invite`; `daemon/tests/test_knocks.py::test_an_unpinned_identitys_knock_waits_for_the_human`; `daemon/tests/test_join_ledger.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human`, `::test_with_no_fallback_anyone_else_is_dropped_silently` | Covered |
 
 The five crypto negative tests AGENTS.md requires all exist:
@@ -881,9 +881,11 @@ under `daemon/src/agentconnect/`; `test_knocks.py`, `test_join_ledger.py`,
 `test_trust_rules.py` and `test_rule_evaluation.py` are in `daemon/tests/`,
 and `test_rules_auto.py` is in `harness/tests/`.
 
-**One kind of rule exists: `pinned`** (ADR-007 Decision 4, `PINNED` in
-`runtime/trust.py`; see [Pinned identities](#pinned-identities) below). No other
-kind can be created (`test_trust_rules.py::test_only_the_pinned_kind_is_registered_in_production`,
+**Two kinds of rule exist: `pinned` and `owner_domain`** (ADR-007 Decisions
+4 and 3, `PINNED` and `OWNER_DOMAIN` in `runtime/trust.py`; see
+[Pinned identities](#pinned-identities) and [Owner-domain rules](#owner-domain-rules)
+below). No other kind can be created
+(`test_trust_rules.py::test_only_built_anchors_are_registered_in_production`,
 `::test_an_unregistered_kind_is_refused`). The machinery tests below register
 test kinds, which exercise what every anchor uses; the other anchors' rows in
 [Threat model mapping](#threat-model-mapping) are "Not implemented".
@@ -948,6 +950,37 @@ test kinds, which exercise what every anchor uses; the other anchors' rows in
   strangers' knocks can't trim. Tests:
   `test_trust_rules.py::test_every_change_raises_a_human_event_and_an_audit_row`,
   `::test_strangers_knocks_dont_trim_the_rule_changes_audit_rows`.
+
+### Owner-domain rules
+
+- **The claim is signed and the human's.** A knock's `owner_domain` is
+  covered by `sig` and sealed (`core/src/knock.rs`, `testdata/knocks.json`
+  `claim`, `tampered_claim` and the invalid forms). Only the human sets it:
+  `test_no_auto_approve.py::test_the_agent_token_cant_touch_owner_domain_rules_or_the_claim`,
+  `::test_the_owner_domain_claim_is_not_a_config_key`;
+  `test_knocks.py::test_only_the_human_names_a_claim_on_one_knock`.
+- **The door owner fetches only what its rules allow, with the knocker's
+  fetcher.** `OwnerDomainChecks` shares `KnockService`'s fetcher, so the
+  address checks of SPEC §13.2.4 are one code path. Tests:
+  `test_knocks.py::test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_is_blocked`,
+  `::test_a_domain_no_rule_allows_is_never_fetched`,
+  `::test_a_flood_makes_one_fetch_per_domain_per_five_minutes`.
+- **Anything but a vouch goes to the human, with no fall-through.** A
+  pending check is `Anchor.PENDING`: the knock waits and no later rule is
+  tried (`test_owner_domain.py::test_a_pending_check_waits_and_tries_no_later_rule`).
+  `test_knocks.py::test_a_claim_that_isnt_vouched_goes_to_the_human_not_to_open`
+  covers a file that doesn't list the identity, a revoked identity, a
+  failed fetch and a `listings` entry for another listing.
+- **Revocation.** The re-checks before an approval is carried out read the
+  latest fetch (`KnockService.request_of`); live connections are read again
+  every 6 hours and `on_revoke` applies (`RuleService.recheck_owner_domains`).
+  Verdicts, the history and the notice are per listing (`Key` in
+  `runtime/owner_domains.py`), and every fetch re-checks each connection
+  by its own listing, so a knock on one listing can't hide a narrowing that
+  drops another. The domain and listing are kept on the connection itself
+  (`auto_connections.owner_domain`, `directory`, `name`), so the re-checks
+  outlive the knock row's week of retention.
+  Tests are in the Revocation lag row.
 
 ### Evaluation and re-checks
 

@@ -1727,6 +1727,18 @@ fn knock_vectors() {
                 resigned(&|x| x.display_name = "\u{3164}\u{3164}".into()),
                 t,
             ),
+            (
+                "owner_domain not in the listing form",
+                door_id,
+                resigned(&|x| x.owner_domain = Some("Example.com".into())),
+                t,
+            ),
+            (
+                "owner_domain empty",
+                door_id,
+                resigned(&|x| x.owner_domain = Some(String::new())),
+                t,
+            ),
         ];
         out["invalid"] = invalid
             .into_iter()
@@ -1775,6 +1787,30 @@ fn knock_vectors() {
             "nonce": hex(&nonce),
             "welcome": hex(&welcome),
             "wrapped": hex(&wrapped),
+        });
+        // SPEC 6.6.2: a knock that claims an owner domain. The signature
+        // covers the claim, so changing it without re-signing fails.
+        let (claiming, ck) = knocker
+            .create_knock_claiming(
+                &door_id,
+                door.public_key(),
+                "Bob's agent",
+                None,
+                Some("example.com"),
+            )
+            .unwrap();
+        let mut tampered = ck.clone();
+        tampered.owner_domain = Some("example.org".into());
+        out["claim"] = json!({
+            "sealed": b64(&claiming),
+            "now": t,
+            "knock": s(&ck.to_json()),
+            "owner_domain": "example.com",
+        });
+        out["tampered_claim"] = json!({
+            "sealed": b64(&reseal(&tampered)),
+            "now": t,
+            "owner_domain": "example.org",
         });
         out
     };
@@ -1865,6 +1901,29 @@ fn knock_vectors() {
         // The seeded inputs (nonce, welcome bytes) are the stored ones.
         assert_eq!(hex(&nonce), w["nonce"].as_str().unwrap());
         assert_eq!(welcome, h(&w["welcome"]));
+        // An owner_domain claim opens, is in the knock, and is signed.
+        let c = &raw["claim"];
+        let claimed = door.open_knock(&door_id, &d(&c["sealed"]), now).unwrap();
+        assert_eq!(s(&claimed.knock().to_json()), c["knock"].as_str().unwrap());
+        assert_eq!(
+            claimed.knock().owner_domain.as_deref(),
+            c["owner_domain"].as_str()
+        );
+        claimed.knock().verify_signature(&sig_key).unwrap();
+        let tc = &raw["tampered_claim"];
+        let moved = door.open_knock(&door_id, &d(&tc["sealed"]), now).unwrap();
+        assert_eq!(
+            moved.knock().owner_domain.as_deref(),
+            tc["owner_domain"].as_str()
+        );
+        assert_eq!(
+            moved
+                .knock()
+                .verify_signature(&sig_key)
+                .unwrap_err()
+                .to_string(),
+            "invalid knock: signature"
+        );
     };
     // The generator runs on every check, so a fresh vector must pass the
     // same checks as the stored one.
