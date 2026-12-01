@@ -1391,8 +1391,13 @@ class Engine:
 
     def set_adapters(self, group_id: str, names: list[str] | None) -> dict[str, Any]:
         """**Human-only.** Pin the adapters a group delivers to (``None``:
-        follow the config). Each must be an adapter of this runtime, once."""
+        follow the config). Each must be an adapter of this runtime, once.
+        A restricted tier's group has no list: it goes to the restricted
+        endpoints only (ADR-007 Decision 6)."""
         group = self._group_or_raise(group_id)
+        if group.tier:
+            msg = "a restricted tier's group delivers to the restricted endpoints only"
+            raise DaemonError("tier_group", msg)
         if names is not None:
             if not names or not all(isinstance(n, str) for n in names):
                 raise DaemonError("bad_request", "adapters must list adapter names, or be null")

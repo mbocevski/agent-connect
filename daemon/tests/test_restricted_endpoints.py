@@ -19,6 +19,7 @@ from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Options, Runtime
 from agentconnect.runtime.agent import AgentApi
+from agentconnect.runtime.engine import DaemonError
 from agentconnect.webhook import RESTRICTED_SECRET_FILE, WebhookAdapter
 
 NOW = 1_800_000_000
@@ -125,5 +126,45 @@ async def test_without_a_restricted_endpoint_a_tier_group_is_held(
         # Held for a restricted endpoint, never handed to the first adapter.
         assert engine.adapter_names(tier_gid) == []
         assert engine.adapter_names(engine.create_group("own", "")) == [ordinary.name]
+    finally:
+        await rt.stop(flush=0)
+
+
+async def test_a_tier_groups_adapters_cant_be_pinned(runtime: tuple[Runtime, Restricted]) -> None:
+    rt, tier = runtime
+    engine = rt._engine
+    gid = engine.create_group("tier", "")
+    engine.store.update_group(gid, tier=True)
+    ordinary = next(n for n in engine.adapters if n != tier.name)
+    for names in ([ordinary], [tier.name], None):
+        with pytest.raises(DaemonError) as e:
+            engine.set_adapters(gid, names)
+        assert e.value.code == "tier_group"
+    assert engine.adapter_names(gid) == [tier.name]
+
+
+async def test_the_main_agents_card_never_speaks_for_a_tier_group(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A tier group's card and capabilities come from its restricted
+    endpoints: never the main agent's card."""
+    card = {"name": "main"}
+    main = RecordingAdapter(card=card)
+    rt = Runtime(
+        _config(tmp_path, default_adapter=main.name),
+        adapters=[Restricted(), main],
+        clock=FakeClock(datetime.fromtimestamp(NOW, UTC)),
+        keystore=FileKeystore(tmp_path / "data" / "keys"),
+        options=Options(testing=Seeded(rng.getrandbits(63))),
+        serve_api=False,
+    )
+    try:
+        engine = rt._engine
+        own = engine.create_group("own", "")
+        gid = engine.create_group("tier", "")
+        engine.store.update_group(gid, tier=True)
+        assert engine._own_card(own) == card
+        assert engine._own_card(gid) is None
+        assert main not in engine.targets(gid)
     finally:
         await rt.stop(flush=0)
