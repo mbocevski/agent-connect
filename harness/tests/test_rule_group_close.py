@@ -207,7 +207,9 @@ async def test_a_group_whose_removal_failed_stays_held(
     assert k.me in _members(owner, gid)
 
 
-@pytest.mark.parametrize("point", ["confirm.in_tx", "confirm.after_tx"])
+@pytest.mark.parametrize(
+    "point", ["confirm.in_tx", "confirm.after_tx", "receive.in_tx", "receive.after_tx"]
+)
 async def test_a_crash_while_closing_closes_it_once_after_the_restart(
     cluster: Cluster,
     directory: DirectoryProcess,
@@ -220,12 +222,13 @@ async def test_a_crash_while_closing_closes_it_once_after_the_restart(
     # The removal's own commit is the next one the owner confirms; the close
     # and its release at the relay are in its transaction. The relay writes the
     # fan-out copy of an own commit before the answer (SPEC 8.3), so the copy
-    # is dropped here: only the answer confirms it, and that is the path under
-    # test.
-    mailbox = owner.daemon.mailbox
-    owner.proxy.drop_deliveries(
-        lambda env: env.get("kind") == "commit" and env.get("sender") == mailbox
-    )
+    # confirms it (`receive.*`, the usual path). For `confirm.*` the copy is
+    # dropped: only the answer confirms it.
+    if point.startswith("confirm"):
+        mailbox = owner.daemon.mailbox
+        owner.proxy.drop_deliveries(
+            lambda env: env.get("kind") == "commit" and env.get("sender") == mailbox
+        )
     owner.daemon.failpoints.arm(point, "crash")
     await owner.daemon.rules.revoke(gid)
     await owner.wait(lambda: point in owner.daemon.failpoints.fired)
