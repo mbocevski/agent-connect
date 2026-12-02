@@ -14,6 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use agentconnect_core::net::parse_forwarded_node;
 use axum::body::Bytes;
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, Extension, MatchedPath, Path, Query, Request, State,
@@ -675,7 +676,8 @@ fn client_ip(req: &Request, config: &HttpConfig) -> (Option<IpAddr>, bool) {
     // skipping trusted proxies; the first untrusted hop is the client. At
     // most `trusted_hops` entries are believed: past them every entry is
     // the client's own say, so a client inside a trusted block (a shared CDN
-    // range) can't pick its key (SR-22). An entry that doesn't parse ends
+    // range) can't pick its key (SR-22). An entry is read as the relay reads
+    // one (`ip`, `ip:port`, `[v6]`, `[v6]:port`); one that doesn't parse ends
     // the walk at the last trusted hop.
     let hops: Vec<&str> = req
         .headers()
@@ -686,7 +688,7 @@ fn client_ip(req: &Request, config: &HttpConfig) -> (Option<IpAddr>, bool) {
         .collect();
     let mut key = peer;
     for hop in hops.iter().rev().take(config.trusted_hops.max(1)) {
-        let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+        let Some(ip) = parse_forwarded_node(hop) else {
             break;
         };
         key = Some(ip);

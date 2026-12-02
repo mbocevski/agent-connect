@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use agentconnect_core::net::parse_forwarded_node;
 use axum::http::{HeaderMap, HeaderName};
 
 use crate::store::Window;
@@ -178,7 +179,7 @@ impl ClientIp {
         } else {
             Some(entry.trim())
         };
-        match address.and_then(parse_node) {
+        match address.and_then(parse_forwarded_node) {
             Some(ip) => (Some(ip), None),
             None => (peer, Some(ClientIpWarning::Unreadable)),
         }
@@ -191,32 +192,6 @@ fn forwarded_for(element: &str) -> Option<&str> {
         let (k, v) = pair.trim().split_once('=')?;
         k.trim().eq_ignore_ascii_case("for").then(|| v.trim())
     })
-}
-
-/// An address as proxies write it: `192.0.2.1`, `192.0.2.1:443`,
-/// `2001:db8::1`, `[2001:db8::1]` or `[2001:db8::1]:443`, optionally in
-/// double quotes (RFC 7239).
-fn parse_node(s: &str) -> Option<IpAddr> {
-    let s = s.trim().trim_matches('"');
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    if let Some(rest) = s.strip_prefix('[') {
-        let (v6, tail) = rest.split_once(']')?;
-        if !(tail.is_empty() || tail.strip_prefix(':').is_some_and(is_port)) {
-            return None;
-        }
-        return v6.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6);
-    }
-    let (v4, port) = s.rsplit_once(':')?;
-    if !is_port(port) {
-        return None;
-    }
-    v4.parse::<std::net::Ipv4Addr>().ok().map(IpAddr::V4)
-}
-
-fn is_port(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The key an address is limited under: the address for IPv4 (and IPv4
