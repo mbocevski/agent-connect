@@ -66,7 +66,7 @@ traffic from identities other than its own.
 member when this instance was last fresh. An identity added since becomes
 countable only after this instance has been fresh again without it: once it
 has heard, in the Add's epoch or a later one, beacons from `k` countable
-identities other than the newcomer. The rule uses no clock and doesn't
+identities other than the newcomer and its own. The rule uses no clock and doesn't
 depend on who committed the Add, so it holds as well when this instance's
 own daemon committed it (an `auto_approve` join of the attacker's identity,
 its request carried by the colluding relay). A view that a relay forked
