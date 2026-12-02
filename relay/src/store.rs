@@ -570,6 +570,14 @@ pub trait Store: Send + Sync + 'static {
         now_ms: u64,
     ) -> impl Future<Output = StoreResult<Vec<StoredMessage>>> + Send;
 
+    /// The `seq` of the newest unexpired message for `mailbox`, 0 if there is
+    /// none: every message stored for it so far has a `seq` no higher.
+    fn newest_seq(
+        &self,
+        mailbox: &str,
+        now_ms: u64,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+
     /// Remove an acknowledged message from a mailbox.
     fn ack(&self, mailbox: &str, msg_id: &str) -> impl Future<Output = StoreResult<bool>> + Send;
 

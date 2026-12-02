@@ -88,6 +88,11 @@ impl Harness {
         .await
     }
 
+    /// A relay with these limits and WebSocket limits.
+    pub async fn with_limits_and_ws(limits: Limits, ws: WsLimits) -> Self {
+        Self::build(limits, roomy_quotas(), ws).await
+    }
+
     /// A relay with these quotas and WebSocket limits (and a high send rate).
     pub async fn with_quotas_and_ws(quotas: Quotas, ws: WsLimits) -> Self {
         Self::build(

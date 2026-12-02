@@ -261,6 +261,148 @@ async fn the_drain_sends_the_whole_queue_in_byte_capped_batches() {
     assert_eq!(metric(&h, "agentconnect_relay_drain_bytes_loaded"), 0);
 }
 
+/// SPEC section 8.3, "Order on the connection": an answer waits for the
+/// messages stored before its request was handled, and for no others. B reads
+/// slowly (its drain is blocked on a small buffer) while A keeps storing
+/// messages for it; B's request is answered after the queue it found, not
+/// after the stream, which never ends while A keeps sending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_waits_for_the_queue_at_its_request_not_for_the_stream() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const QUEUED: usize = 40;
+    const UNSET: usize = usize::MAX;
+    let limits = WsLimits {
+        drain_batch_bytes: 250_000,
+        send_timeout: Duration::from_secs(30),
+        ..test_ws_limits()
+    };
+    // Queues big enough that A's stream is never turned into a marker.
+    let h = Harness::with_limits_and_ws(
+        agentconnect_relay::Limits {
+            sends_per_sec: 100_000,
+            queue_max_bytes: 1 << 30,
+            non_member_queue_max_bytes: 1 << 30,
+            ..agentconnect_relay::Limits::default()
+        },
+        limits,
+    )
+    .await;
+    let mut a = h.client(1).await;
+    let b = h.client(2).await;
+    let gid = common::make_group(&mut a, &[&b]).await;
+    a.deliver().await;
+    let request = b.envelope("application", &gid, 1);
+    let b_key = b.disconnect().await;
+    let big = |a: &Client| {
+        let mut env = a.envelope("application", &gid, 1);
+        env["ct"] = Value::from("A".repeat(20_000));
+        env
+    };
+    for _ in 0..QUEUED {
+        assert_eq!(a.send(&big(&a)).await["t"], "accepted");
+    }
+
+    // B connects through a small buffer: the relay's drain blocks on it.
+    let mut slow = duplex_ws(&h, 64 << 10, agentconnect_relay::conn::SourceKey::unknown()).await;
+    let ready = tokio::time::timeout(GUARD, async {
+        loop {
+            let frame = next_json(&mut slow).await;
+            if frame["t"] == "challenge" {
+                let nonce = frame["nonce"].as_str().unwrap().to_owned();
+                let auth = auth_frame(&b_key, &nonce, HOST);
+                slow.send(Message::text(auth.to_string())).await.unwrap();
+            } else if frame["t"] == "ready" {
+                return frame;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ready["t"], "ready");
+
+    // A keeps storing messages for B, and notes how many it had sent when B's
+    // own message (the request) reached it: the request was handled by then.
+    let stop = Arc::new(AtomicBool::new(false));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(AtomicUsize::new(UNSET));
+    let sender = {
+        let (stop, sent, seen) = (Arc::clone(&stop), Arc::clone(&sent), Arc::clone(&seen));
+        let gid = gid.clone();
+        tokio::spawn(async move {
+            // Faster than B reads: a burst of sends, then their answers.
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..25 {
+                    let m = a.envelope("application", &gid, 1);
+                    a.send_raw(&json!({"t": "send", "env": m})).await;
+                }
+                for _ in 0..25 {
+                    assert_eq!(a.reply().await["t"], "accepted");
+                    let n = sent.fetch_add(1, Ordering::Relaxed) + 1;
+                    if a.buffered_delivers() > 0 && seen.load(Ordering::Relaxed) == UNSET {
+                        seen.store(n, Ordering::Relaxed);
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    // A's stream is well under way, and B's relay is blocked on its buffer.
+    tokio::time::timeout(GUARD, async {
+        while sent.load(Ordering::Relaxed) < 300 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("A didn't send");
+    slow.send(Message::text(
+        json!({"t": "send", "env": request}).to_string(),
+    ))
+    .await
+    .unwrap();
+
+    // Read until the answer, one frame for every three that A has sent: the
+    // stream outpaces the reader, so a drain that waited for it to run dry
+    // would never end.
+    let mut delivers = 0_usize;
+    let mut read = 0_usize;
+    tokio::time::timeout(GUARD, async {
+        loop {
+            while sent.load(Ordering::Relaxed) < 300 + 3 * read {
+                tokio::task::yield_now().await;
+            }
+            read += 1;
+            let frame = next_json(&mut slow).await;
+            if frame["t"] == "deliver" {
+                delivers += 1;
+            } else if frame["t"] == "accepted" && frame["msg_id"] == request["msg_id"] {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the answer waited for a stream that doesn't end");
+    // Everything A had stored by the time the request was handled, and the
+    // queued messages, but not what came after.
+    tokio::time::timeout(GUARD, async {
+        while seen.load(Ordering::Relaxed) == UNSET {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("A never saw B's message");
+    let at_request = seen.load(Ordering::Relaxed);
+    let at_answer = sent.load(Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    sender.await.unwrap();
+    assert!(
+        delivers <= QUEUED + at_request + 50,
+        "{delivers} messages before the answer; {QUEUED} were queued and A had sent {at_request} \
+         when the request was handled ({at_answer} by the answer)"
+    );
+}
+
 #[tokio::test]
 async fn a_reader_that_stalls_holds_one_batch_and_is_dropped_after_the_send_timeout() {
     let cap = 250_000;
