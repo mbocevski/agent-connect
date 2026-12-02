@@ -49,7 +49,19 @@ def test_a_name_or_a_data_dir_is_required() -> None:
     with pytest.raises(AgentConnectError, match="name=") as e:
         configure(None)
     assert e.value.code == "bad_config"
-    for bad in ("", "../up", "-x", "a b", "x" * 65):
+    # A trailing newline is the case `$` lets through; the others are control characters.
+    for bad in (
+        "",
+        "../up",
+        "-x",
+        "a b",
+        "x" * 65,
+        "bot\n",
+        "bot\r\n",
+        "bo\tt",
+        "bot\x00",
+        "\nbot",
+    ):
         with pytest.raises(AgentConnectError, match="name"):
             default_data_dir(bad, {"HOME": "/home/u"})
 
