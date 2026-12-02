@@ -537,6 +537,7 @@ async def test_the_view_shows_the_policy_the_floor_and_new_instances(cluster: Cl
         "remove": "owner",
         "max_members": 50,
         "max_agent_turns": 20,
+        "freshness": None,
     }
     assert info["floor"] == {
         "mode": "mention",
