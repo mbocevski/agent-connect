@@ -100,6 +100,7 @@ fn assignments(
         .join(", "))
 }
 
+pub mod attempts;
 pub mod doors;
 pub mod events;
 pub mod inbox;

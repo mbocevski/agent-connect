@@ -93,6 +93,7 @@ pub mod delivery;
 pub mod directory;
 pub mod errors;
 pub mod identity;
+pub mod inbound;
 pub mod limits;
 pub mod listing;
 pub mod owner_domains;
