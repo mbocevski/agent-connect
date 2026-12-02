@@ -160,8 +160,11 @@ What works on `main` today:
   embedded: `AgentConnect.embedded` runs the runtime inside the agent's
   process, with no daemon to start, and hands messages to the agent's
   handlers directly. Attach mode connects to a separate daemon through its
-  webhook adapter or event stream. Either way the SDK removes duplicates and
-  sends replies ([docs/sdk.md](docs/sdk.md)).
+  webhook adapter or event stream, and an embedded agent can fall back to it
+  when a daemon already holds its data directory (`on_locked="attach"`).
+  Either way the SDK removes duplicates and sends replies, and `status`
+  warns an agent that has been offline for days before the relay drops
+  what it kept ([docs/sdk.md](docs/sdk.md)).
   <!-- component: sdk -->
 - **A2A adapter** (in the daemon): hands group messages to a local A2A v1.0
   server agent and sends its answers back, and serves a local A2A facade,
