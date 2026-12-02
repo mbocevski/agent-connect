@@ -72,6 +72,7 @@ KNOWN_KINDS = frozenset(
         "control.pause",
         "control.resume",
         "control.capabilities",
+        "control.beacon",
     }
 )
 _PART_FIELDS = ("text", "data", "file", "raw", "url")

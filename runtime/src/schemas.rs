@@ -41,6 +41,8 @@ pub const MAX_COUNTER: u64 = (1 << 63) - 1;
 /// Floor counters start again at each epoch, so none comes near 2^32
 /// (SPEC §9.3).
 pub const MAX_FLOOR_COUNTER: u64 = 1 << 32;
+/// A beacon's `at`, in unix seconds (SPEC §7.3).
+pub const MAX_BEACON_AT: u64 = (1 << 53) - 1;
 /// A pause reason, an adapter name, an accepted part kind.
 pub const MAX_WORD: usize = 64;
 /// Adapters (and accepted kinds) a capabilities control keeps.
@@ -133,13 +135,14 @@ pub const SIGNATURE_FIELDS: [&str; 3] = ["protected", "signature", "header"];
 pub const CANCEL_FIELDS: [&str; 3] = ["id", "metadata", "tenant"];
 
 /// The kinds with a schema here.
-pub const SCHEMA_KINDS: [&str; 8] = [
+pub const SCHEMA_KINDS: [&str; 9] = [
     "control.leave",
     "control.resume",
     "control.close",
     "control.floor",
     "control.pause",
     "control.capabilities",
+    "control.beacon",
     "a2a.agent_card",
     "a2a.task_cancel",
 ];
@@ -317,6 +320,17 @@ fn capabilities(body: &Object) -> Shaped<Object> {
     Ok(Object::from_iter([
         ("adapters".to_owned(), adapters?),
         ("accepts".to_owned(), accepts?),
+    ]))
+}
+
+/// `{epoch, at}` (SPEC §7.3, §9.5): the epoch it was sent in and the
+/// sender's clock then, in unix seconds.
+fn beacon(body: &Object) -> Shaped<Object> {
+    let epoch = counter(body.get("epoch"), MAX_COUNTER)?;
+    let at = counter(body.get("at"), MAX_BEACON_AT)?;
+    Ok(Object::from_iter([
+        ("epoch".to_owned(), epoch.into()),
+        ("at".to_owned(), at.into()),
     ]))
 }
 
@@ -507,6 +521,7 @@ fn shape(kind: &str) -> Option<fn(&Object) -> Shaped<Object>> {
         "control.floor" => floor,
         "control.pause" => pause,
         "control.capabilities" => capabilities,
+        "control.beacon" => beacon,
         "a2a.agent_card" => card,
         "a2a.task_cancel" => cancel,
         _ => return None,

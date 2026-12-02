@@ -666,6 +666,7 @@ def _compact(value: Any) -> str:
 
 
 _INSTANCE = "0123456789abcdef"
+_BEACON = ("control.beacon", {"epoch": 3, "at": 1_800_000_000})
 _WHO = "ac:v0:someone"
 # Valid bodies of every kind with a schema; the cases are these, changed.
 SCHEMA_TEMPLATES: list[tuple[str, dict[str, Any]]] = [
@@ -864,6 +865,15 @@ def schema_cases(rng: random.Random) -> list[dict[str, Any]]:
         for _ in range(rng.randint(1, 3)):
             _mutate(rng, body)
         cases.append(_schema_case(kind, body))
+    # Beacons (SPEC 7.3) from an RNG of their own, after the others: the
+    # cases above stay as they were before the kind existed.
+    beacons = random.Random(SEED + 4)  # noqa: S311 - test vectors, not secrets
+    cases.append(_schema_case(*_BEACON))
+    for _ in range(25):
+        body = json.loads(json.dumps(_BEACON[1]))
+        for _ in range(beacons.randint(1, 3)):
+            _mutate(beacons, body)
+        cases.append(_schema_case(_BEACON[0], body))
     return cases
 
 
@@ -1051,6 +1061,20 @@ def schema_edges() -> list[dict[str, Any]]:
         cases.append(_schema_case("control.floor", {"holder": None, "counter": 1, "copy": copy}))
         drop = copy | {"sender": ""}
         cases.append(_schema_case("control.floor", {"holder": None, "counter": 0, "copy": drop}))
+    return cases + _beacon_edges()
+
+
+def _beacon_edges() -> list[dict[str, Any]]:
+    """A beacon's epoch is a counter like a floor's; its `at` is unix
+    seconds up to 2^53 - 1 (SPEC 7.3)."""
+    edges = (0, 2**53 - 1, 2**53, 2**63 - 1, 2**63, 2**64 - 1, -1, 1.0, 1.5, True, "1", None)
+    cases = [
+        _schema_case("control.beacon", {"epoch": 1, "at": 1} | {key: value})
+        for value in edges
+        for key in ("epoch", "at")
+    ]
+    for body in ({}, {"epoch": 1}, {"at": 1}, {"epoch": 1, "at": 1, "extra": 1}):
+        cases.append(_schema_case("control.beacon", body))
     return cases
 
 

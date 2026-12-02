@@ -592,6 +592,7 @@
 "test_policy.py::test_the_owner_may_close_and_the_human_may_resume" = "uses SafetyPolicy from agentconnect.policy"
 "test_policy.py::test_transcript_only_when_on" = "uses SafetyPolicy from agentconnect.policy"
 "test_policy.py::test_verification_gate" = "uses verification_holds from agentconnect.policy"
+"test_policy_regressions.py::test_a_beacon_keeps_only_its_fields" = "uses normalize from agentconnect.schemas"
 "test_policy_regressions.py::test_a_card_over_a_cap_is_refused_not_cut" = "uses normalize from agentconnect.schemas"
 "test_policy_regressions.py::test_a_changed_card_is_held_with_inbound_approval" = "uses SafetyPolicy from agentconnect.policy"
 "test_policy_regressions.py::test_a_flood_of_drops_keeps_the_injections_deliver_row" = "uses SafetyPolicy from agentconnect.policy"

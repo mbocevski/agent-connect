@@ -55,6 +55,7 @@ NON_CONTENT = (
     "control.leave",
     "control.close",
     "control.resume",
+    "control.beacon",
 )
 
 
@@ -139,6 +140,9 @@ def test_parts_under_a_non_content_kind_are_malformed(policy: SafetyPolicy, kind
         ("control.capabilities", {"adapters": ["a2a"], "accepts": ["text", "data"]}),
         ("control.leave", {}),
         ("control.close", {"reason": "done"}),
+        ("control.beacon", {"epoch": 3, "at": 1_800_000_000}),
+        ("control.beacon", {"epoch": 0, "at": 0}),
+        ("control.beacon", {"epoch": 2**63 - 1, "at": 2**53 - 1}),
     ],
 )
 def test_valid_non_content_kinds_never_trigger(
@@ -161,11 +165,30 @@ def test_valid_non_content_kinds_never_trigger(
         ("a2a.agent_card", {"name": "x", "parts": []}),
         ("a2a.agent_card", {"name": "x", "skills": [{"id": "s", "parts": [{"text": "x"}]}]}),
         ("a2a.task_cancel", {"id": "t1", "parts": [{"text": "x"}]}),
+        ("control.beacon", {"epoch": 1}),
+        ("control.beacon", {"at": 1}),
+        ("control.beacon", {"epoch": 1, "at": -1}),
+        ("control.beacon", {"epoch": 1, "at": 2**53}),
+        ("control.beacon", {"epoch": -1, "at": 1}),
+        ("control.beacon", {"epoch": 2**63, "at": 1}),
+        ("control.beacon", {"epoch": 1, "at": 1.5}),
+        ("control.beacon", {"epoch": True, "at": 1}),
+        ("control.beacon", {"epoch": 1, "at": "1"}),
+        ("control.beacon", {"epoch": 1, "at": 1, "text": "x"}),
     ],
 )
 def test_strict_schemas(policy: SafetyPolicy, kind: str, body: dict[str, Any]) -> None:
     inner = {"kind": kind, "origin": "agent", "body": body}
     assert policy.inbound(inb(inner, owner=MALLORY)) == drop("malformed")
+
+
+def test_a_beacon_keeps_only_its_fields() -> None:
+    """SPEC 7.3: ``{epoch, at}``; an unknown field is left out, as for the
+    other controls."""
+    assert normalize("control.beacon", {"epoch": 1, "at": 2, "note": "n"}) == {
+        "epoch": 1,
+        "at": 2,
+    }
 
 
 def test_the_agent_cannot_send_control_or_card_kinds(policy: SafetyPolicy) -> None:

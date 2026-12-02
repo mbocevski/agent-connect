@@ -70,7 +70,7 @@ pub const DRAIN_RATE_MULTIPLE: usize = 2;
 pub const DRAIN_WINDOW_SECS: i64 = 3600;
 
 /// The kinds of SPEC §7.2 and §7.3.
-pub const KNOWN_KINDS: [&str; 11] = [
+pub const KNOWN_KINDS: [&str; 12] = [
     "a2a.message",
     "a2a.task_status",
     "a2a.task_artifact",
@@ -82,6 +82,7 @@ pub const KNOWN_KINDS: [&str; 11] = [
     "control.pause",
     "control.resume",
     "control.capabilities",
+    "control.beacon",
 ];
 /// The kinds that update a task.
 pub const TASK_UPDATE_KINDS: [&str; 2] = ["a2a.task_status", "a2a.task_artifact"];
