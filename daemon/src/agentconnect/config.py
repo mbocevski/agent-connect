@@ -911,12 +911,18 @@ def _check_relay_url(url: str) -> str:
 
 
 def _is_loopback(host: str) -> bool:
+    """``localhost`` or a loopback address, an IPv4-mapped one judged as its
+    IPv4 address on every Python (3.13 and later 3.12 releases do; earlier
+    ones say no), as the Rust runtime judges it."""
     if host == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
 
 
 def check_callback_url(url: str, allow_remote: bool) -> str:
