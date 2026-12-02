@@ -1059,7 +1059,8 @@ make these checks and drop the vote on any failure:
    `group_id` is this group's. `succession` is set.
 2. `voter` equals the inner message's `sender`, is an admin, and is not
    `old_owner`, under the current policy.
-3. `old_owner` is the current owner, and `new_owner` is an admin.
+3. `old_owner` is the current owner, and `new_owner` is an admin other than
+   `old_owner`.
 4. `round` is the group's `succession_round`, and `seq` is the voter's
    `vote_seq`.
 5. `sig` verifies under the key `voter` names (strict Ed25519).
@@ -1742,13 +1743,16 @@ and an entry is never 0.
   since it isn't 0). Every commit by an instance of the owner raises it by
   one, in that commit's GroupContextExtensions proposal, whenever
   `succession` is set in the policy in force or in the one the commit sets,
-  so the commits that turn it on and off raise it too; so does the
+  so the commits that turn it on and off raise it too: the commit that sets
+  `succession` where it was `null` MUST raise it by one. So does the
   succession commit (§9.2). Turning `succession` off and on again therefore
   never revives a vote from an earlier period: its round is over.
 - **`vote_seq`** holds a counter per voting identity. A vote must name its
   voter's current counter, so an admin withdraws every vote it made by
-  raising its own entry (§9.2); the succession commit resets the map to
-  `{}`.
+  raising its own entry (§9.2). No entry ever goes down, and none is
+  removed while it is above 0, except that the succession commit resets the
+  map to `{}` along with raising the round. Receivers MUST reject any other
+  commit that lowers `succession_round` or a `vote_seq` entry.
 
 Limits: `max_members` is 1 to 50 (the relay's group size, §8.3), and
 `loop_guard.max_agent_turns` is 0 to 100. `admins` has no duplicates.
@@ -1806,6 +1810,8 @@ Notes on the table:
   `vote_seq` to `{}`, and changes nothing else; a Remove for every instance
   of `old_owner`; and the votes, as `{"votes": [SuccessionVote, …]}` in the
   `ac_succession_votes` extension of the commit's `authenticated_data`.
+  A commit with more votes than there are admins is rejected before any
+  signature is checked.
   Receivers accept it only if the votes come from at least `quorum` distinct
   identities and every vote passes, under the policy in force at the
   commit's epoch, the checks of §7.3 that use no clock: its signature, its

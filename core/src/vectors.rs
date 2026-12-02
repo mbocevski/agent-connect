@@ -3281,7 +3281,7 @@ fn succession_vote_vectors() {
         }
     };
     let mut out = header(
-        "ADR-008 succession votes: a SuccessionVote is JCS with exactly v, group_id, voter, old_owner, new_owner, round, seq, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the voter's IK, 'agentconnect/v0/succession-vote' || JCS(without sig)), under the key the voter identity names. `policy` is the group's ac_group_policy (JCS) and `group_id` the group. Each `valid` vote passes the clock-free checks and, at `now`, the received checks; `commit` is a valid ac_succession_votes set and the pair it carries. Each `invalid` case fails at `where` (parse, check, received at its `now`, or commit) with `error` and `kind`, under its own `policy` where it has one: the last two follow succession turned off, then on again, by owner commits that each raised succession_round, which never goes down.",
+        "ADR-008 succession votes: a SuccessionVote is JCS with exactly v, group_id, voter, old_owner, new_owner, round, seq, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the voter's IK, 'agentconnect/v0/succession-vote' || JCS(without sig)), under the key the voter identity names. `policy` is the group's ac_group_policy (JCS) and `group_id` the group. Each `valid` vote passes the clock-free checks and, at `now`, the received checks; `commit` is a valid ac_succession_votes set and the pair it carries. Each `invalid` case fails at `where` (parse, check, received at its `now`, or commit) with `error` and `kind`, under its own `policy` where it has one: the last two follow succession turned off, then on again, by owner commits that each raised succession_round, which never goes down. Each `policy_changes` case is an owner commit from `old` to `new` that changes only the policy (`facts` as the commit authorisation reads them), with its `result`, \"ok\" or the error: succession_round and every vote_seq entry never go down, and the commit that turns succession on raises the round.",
         &seed,
     );
     out["identities"] =
@@ -3343,6 +3343,103 @@ fn succession_vote_vectors() {
             .expect_err(case);
         invalid.push(json!({"name": case, "where": "check", "policy": String::from_utf8(later_json).unwrap(), "vote": text(&va), "now": now, "error": e.to_string(), "kind": e.kind().as_str()}));
     }
+    // b withdrew its vote at seq 1 (policy has b at 2). A counter lowered
+    // back to 1 while succession is off is refused as a policy change, and
+    // the vote stays void even under a policy that did lower it.
+    let withdrawn = resign(&vb, &b, &|v| v.seq = 1);
+    let lowered_on = GroupPolicy {
+        succession: policy.succession,
+        succession_round: policy.succession_round + 2,
+        vote_seq: BTreeMap::from([(b.id(), 1)]),
+        ..policy.clone()
+    };
+    // A vote for the owner itself, where the owner is also listed as an
+    // admin.
+    let self_listed = GroupPolicy {
+        admins: vec![owner.id(), a.id(), b.id(), c.id()],
+        ..policy.clone()
+    };
+    let self_vote = resign(&va, &a, &|v| v.new_owner = owner.id());
+    for (case, under, v) in [
+        (
+            "a withdrawn vote, its counter lowered while off",
+            &lowered_on,
+            &withdrawn,
+        ),
+        ("a vote for the owner itself", &self_listed, &self_vote),
+    ] {
+        let under_json = under.to_json().unwrap();
+        let e = v
+            .check(&GroupPolicy::from_json(&under_json).unwrap(), &group_id)
+            .expect_err(case);
+        invalid.push(json!({"name": case, "where": "check", "policy": String::from_utf8(under_json).unwrap(), "vote": text(v), "now": now, "error": e.to_string(), "kind": e.kind().as_str()}));
+    }
+    // More votes than admins: refused before any signature, so the forged
+    // one first in the list doesn't decide.
+    let too_many = set(vec![forged.clone(), va.clone(), vb.clone(), vote(&c, &c)]);
+    let e = SuccessionVotes::from_json(too_many.as_bytes())
+        .and_then(|vs| vs.check(&parse_policy(), &group_id))
+        .expect_err("too many");
+    assert_eq!(e, crate::Error::InvalidSuccessionVote("too many votes"));
+    invalid.push(json!({"name": "more votes than admins", "where": "commit", "votes": too_many, "error": e.to_string(), "kind": e.kind().as_str()}));
     out["invalid"] = invalid.into();
+
+    // Owner policy changes to the counters (SPEC §9.1): each through the
+    // commit authorisation, with the facts of an owner commit that changes
+    // only the policy.
+    let everyone = [owner.id(), a.id(), b.id(), c.id(), member.id()];
+    let facts = json!({
+        "committer": owner.id(), "adds": [], "removes": [],
+        "identities_before": everyone, "leaves_after": everyone.len(),
+        "identities_after": everyone, "identities_kept": everyone,
+    })
+    .to_string();
+    let off_at = |round: u64, seq: u64| GroupPolicy {
+        succession: None,
+        succession_round: round,
+        vote_seq: BTreeMap::from([(b.id(), seq)]),
+        ..policy.clone()
+    };
+    let round = policy.succession_round;
+    let on_at = |round: u64| GroupPolicy {
+        succession: policy.succession,
+        ..off_at(round, 2)
+    };
+    let changes: Vec<(&str, GroupPolicy, GroupPolicy)> = vec![
+        (
+            "turning succession off, raising the round",
+            policy.clone(),
+            off_at(round + 1, 2),
+        ),
+        (
+            "lowering the round while off",
+            off_at(round + 1, 2),
+            off_at(0, 2),
+        ),
+        (
+            "lowering a voter's counter while off",
+            off_at(round + 1, 2),
+            off_at(round + 1, 1),
+        ),
+        (
+            "turning succession on without a new round",
+            off_at(round + 1, 2),
+            on_at(round + 1),
+        ),
+        (
+            "turning succession on with a new round",
+            off_at(round + 1, 2),
+            on_at(round + 2),
+        ),
+    ];
+    out["policy_changes"] = changes
+        .into_iter()
+        .map(|(case, old, new)| {
+            let result = crate::policy::authorize_facts_for_testing(&old, Some(new.clone()), facts.as_bytes())
+                .map_or_else(|e| e.to_string(), |()| "ok".to_owned());
+            json!({"name": case, "old": String::from_utf8(old.to_json().unwrap()).unwrap(), "new": String::from_utf8(new.to_json().unwrap()).unwrap(), "facts": facts, "result": result})
+        })
+        .collect::<Vec<_>>()
+        .into();
     check_or_write(name, &out);
 }

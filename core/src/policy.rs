@@ -523,6 +523,23 @@ fn authorize_policy_change(
     if new == old {
         return Ok(());
     }
+    // SPEC §9.1: the succession round and each voter's counter never go
+    // down, so no policy change revives a vote that ended; and the commit
+    // that turns succession on raises the round. (The succession commit's
+    // reset of `vote_seq` is its own rule, §9.2.)
+    if new.succession_round < old.succession_round
+        || old.vote_seq.iter().any(|(id, &n)| new.vote_seq_of(id) < n)
+    {
+        return Err(Error::Unauthorized("succession counter lowered"));
+    }
+    if old.succession.is_none()
+        && new.succession.is_some()
+        && new.succession_round != old.succession_round + 1
+    {
+        return Err(Error::Unauthorized(
+            "succession turned on without a new round",
+        ));
+    }
     if !facts.identities_kept.contains(&new.owner) {
         return Err(Error::Unauthorized("new owner is not a member"));
     }
@@ -922,6 +939,65 @@ mod tests {
         f.removes = vec![leave(&id[2])];
         f.identities_after = [id[1].clone()].into();
         authorize(&p, &f).unwrap();
+    }
+
+    #[test]
+    fn succession_counters_never_go_down() {
+        let id = ids(3);
+        let on = GroupPolicy {
+            admins: vec![id[1].clone(), id[2].clone()],
+            succession: Some(Succession { quorum: 2 }),
+            succession_round: 3,
+            vote_seq: BTreeMap::from([(id[1].clone(), 2)]),
+            ..GroupPolicy::default_for(&id[0])
+        };
+        let change = |old: &GroupPolicy, new: GroupPolicy| {
+            let mut f = facts(&id[0]);
+            f.identities_after = id.iter().cloned().collect();
+            f.new_policy = Some(new);
+            authorize(old, &f)
+        };
+        let lowered = Err(Error::Unauthorized("succession counter lowered"));
+        // Off, raising the round: accepted.
+        let off = GroupPolicy {
+            succession: None,
+            succession_round: 4,
+            ..on.clone()
+        };
+        change(&on, off.clone()).unwrap();
+        // While off, the round can't go back, nor a voter's counter.
+        let back = GroupPolicy {
+            succession_round: 0,
+            ..off.clone()
+        };
+        assert_eq!(change(&off, back), lowered);
+        let seq_back = GroupPolicy {
+            vote_seq: BTreeMap::from([(id[1].clone(), 1)]),
+            ..off.clone()
+        };
+        assert_eq!(change(&off, seq_back), lowered);
+        let seq_gone = GroupPolicy {
+            vote_seq: BTreeMap::new(),
+            ..off.clone()
+        };
+        assert_eq!(change(&off, seq_gone), lowered);
+        // On again: only with a new round.
+        let same_round = GroupPolicy {
+            succession: on.succession,
+            ..off.clone()
+        };
+        assert_eq!(
+            change(&off, same_round),
+            Err(Error::Unauthorized(
+                "succession turned on without a new round"
+            ))
+        );
+        let on_again = GroupPolicy {
+            succession: on.succession,
+            succession_round: 5,
+            ..off.clone()
+        };
+        change(&off, on_again).unwrap();
     }
 
     #[test]

@@ -98,10 +98,23 @@ def test_a_policy_that_writes_a_default_is_refused() -> None:
 def test_turning_succession_off_and_on_never_revives_a_vote() -> None:
     """The round only goes up: after succession is turned off and on
     again, a vote from the earlier period names a round that is over."""
-    later = [c for c in VECTORS["invalid"] if "policy" in c]
+    later = [c for c in VECTORS["invalid"] if c["name"].startswith("an earlier period")]
     rounds = [json.loads(c["policy"])["succession_round"] for c in later]
     before = json.loads(VECTORS["policy"])["succession_round"]
     assert rounds == [before + 1, before + 2]
     assert "succession" not in json.loads(later[0]["policy"])
     assert [c["error"].rsplit(": ", 1)[1] for c in later] == ["succession is off", "stale round"]
     vote(later[0]["vote"])  # valid in the period it was made in
+
+
+@pytest.mark.parametrize("case", VECTORS["policy_changes"], ids=lambda c: c["name"])
+def test_the_counters_never_go_down_in_a_policy_change(case: dict[str, Any]) -> None:
+    try:
+        ac._native._authorize_for_testing(
+            case["old"].encode(), case["facts"].encode(), case["new"].encode()
+        )
+    except ac.AgentConnectError as e:
+        got = str(e)
+    else:
+        got = "ok"
+    assert got == case["result"]

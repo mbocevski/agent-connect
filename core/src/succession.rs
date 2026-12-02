@@ -216,7 +216,7 @@ impl SuccessionVote {
     /// The checks that use no clock (ADR-008 step 4), in order, under
     /// `policy` (the one in force) for the group `group_id`: succession is
     /// on, the group, the voter (an admin, not `old_owner`), the pair
-    /// (`old_owner` the owner, `new_owner` an admin), the round, the
+    /// (`old_owner` the owner, `new_owner` another admin), the round, the
     /// voter's counter, and the signature. The first failure is the error.
     ///
     /// # Errors
@@ -238,7 +238,7 @@ impl SuccessionVote {
         if self.old_owner != policy.owner {
             return Err(bad("old_owner"));
         }
-        if !is_admin(&self.new_owner) {
+        if !is_admin(&self.new_owner) || self.new_owner == self.old_owner {
             return Err(bad("new_owner"));
         }
         if self.round != policy.succession_round {
@@ -342,13 +342,18 @@ impl SuccessionVotes {
     /// # Errors
     ///
     /// The first vote's [`SuccessionVote::check`] error, or
-    /// [`Error::InvalidSuccessionVote`]: `pair`, `duplicate voter` or
-    /// `below quorum`.
+    /// [`Error::InvalidSuccessionVote`]: `too many votes` (more than
+    /// there are admins), `pair`, `duplicate voter` or `below quorum`.
     pub fn check(&self, policy: &GroupPolicy, group_id: &[u8]) -> Result<(String, String)> {
         let quorum = policy
             .succession
             .ok_or_else(|| bad("succession is off"))?
             .quorum;
+        // More votes than admins can't all be distinct admins: refused
+        // before any signature is checked.
+        if self.votes.len() > policy.admins.len() {
+            return Err(bad("too many votes"));
+        }
         let Some(first) = self.votes.first() else {
             return Err(bad("below quorum"));
         };

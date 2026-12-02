@@ -300,3 +300,35 @@ fn the_votes_extension_must_be_canonical() {
         Error::UnsupportedVersion
     );
 }
+
+#[test]
+fn a_vote_for_the_owner_itself_is_refused() {
+    let s = setup("self-pair");
+    // The owner also listed as an admin: still not its own successor.
+    let policy = GroupPolicy {
+        admins: std::iter::once(s.owner.id())
+            .chain(s.admins.iter().map(Identity::id))
+            .collect(),
+        ..s.policy.clone()
+    };
+    let v =
+        SuccessionVote::sign(&s.admins[0], &policy, &s.group_id, &s.owner.id(), s.now, 60).unwrap();
+    assert_eq!(v.check(&policy, &s.group_id), Err(bad("new_owner")));
+}
+
+#[test]
+fn more_votes_than_admins_are_refused_before_any_signature() {
+    let s = setup("too-many");
+    let good = vote(&s, &s.admins[0], &s.admins[2]);
+    let mut forged = good.clone();
+    forged.sig = [0; 64];
+    // Four votes, three admins: refused for the count, though the bad
+    // signature comes first in the list.
+    let set = SuccessionVotes {
+        votes: vec![forged, good.clone(), good.clone(), good],
+    };
+    assert_eq!(
+        set.check(&s.policy, &s.group_id),
+        Err(bad("too many votes"))
+    );
+}

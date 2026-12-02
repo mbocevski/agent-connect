@@ -1,20 +1,20 @@
 {
   "commit": {
-    "new_owner": "ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8",
-    "old_owner": "ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ",
-    "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"},{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":2,\"sig\":\"EJYQ6aA3VPOMM2nwqVOh7ylK1MPVfKubapoMiIjkuTgSqFi3Z61lMaUYaIBprqc63WAZ5Jr8rZj52YVKs0Z1DA\",\"v\":0,\"voter\":\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\"}]}"
+    "new_owner": "ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20",
+    "old_owner": "ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM",
+    "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"},{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":2,\"sig\":\"d_i7rR8-pTS4Af0KSqraH0ENBMAe84CozuRRfhGqOEgy2Yt78eUpYiQk8tDz0Epx051WbpVr-DPRHQ08Jfn7Aw\",\"v\":0,\"voter\":\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\"}]}"
   },
-  "description": "ADR-008 succession votes: a SuccessionVote is JCS with exactly v, group_id, voter, old_owner, new_owner, round, seq, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the voter's IK, 'agentconnect/v0/succession-vote' || JCS(without sig)), under the key the voter identity names. `policy` is the group's ac_group_policy (JCS) and `group_id` the group. Each `valid` vote passes the clock-free checks and, at `now`, the received checks; `commit` is a valid ac_succession_votes set and the pair it carries. Each `invalid` case fails at `where` (parse, check, received at its `now`, or commit) with `error` and `kind`, under its own `policy` where it has one: the last two follow succession turned off, then on again, by owner commits that each raised succession_round, which never goes down.",
+  "description": "ADR-008 succession votes: a SuccessionVote is JCS with exactly v, group_id, voter, old_owner, new_owner, round, seq, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the voter's IK, 'agentconnect/v0/succession-vote' || JCS(without sig)), under the key the voter identity names. `policy` is the group's ac_group_policy (JCS) and `group_id` the group. Each `valid` vote passes the clock-free checks and, at `now`, the received checks; `commit` is a valid ac_succession_votes set and the pair it carries. Each `invalid` case fails at `where` (parse, check, received at its `now`, or commit) with `error` and `kind`, under its own `policy` where it has one: the last two follow succession turned off, then on again, by owner commits that each raised succession_round, which never goes down. Each `policy_changes` case is an owner commit from `old` to `new` that changes only the policy (`facts` as the commit authorisation reads them), with its `result`, \"ok\" or the error: succession_round and every vote_seq entry never go down, and the commit that turns succession on raises the round.",
   "generator": "core/src/vectors.rs (just vectors)",
-  "group_id": "HxbB8ldJI_56_cZ2o_fncg",
+  "group_id": "Mo0zhxD-jotLQGgtx3qI5A",
   "identities": {
     "admins": [
-      "ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo",
-      "ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM",
-      "ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8"
+      "ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE",
+      "ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI",
+      "ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20"
     ],
-    "member": "ac:v0:0kXROMUlwhxtX2PQGmy-ic2fs4A0umD4oQmWt-KtcDs",
-    "owner": "ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ"
+    "member": "ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA",
+    "owner": "ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM"
   },
   "invalid": [
     {
@@ -22,7 +22,7 @@
       "kind": "signature",
       "name": "a wrong signature",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"qMElZ1B2mjXEuFzNLdTvRqXG9lyLidVMLVKiksaIWI6YvzDoJshX0JTHtAYkXDCI3bMFIWIKLsYQFPJTUWU8Ag\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"lStdmEbifhpRkpCOu_Tcb7mEr7EN-Ltlqa9gPLWzSenffy5lW6NbKRvpf4gBLdhbCY_OB1cKsVvXKD8K028qCg\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "check"
     },
     {
@@ -30,7 +30,7 @@
       "kind": "malformed",
       "name": "an expiry more than 7 days after issued_at",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1736294401,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"domXxpG8gM7fsfLNBPaeZ24MJklSiWyHw1Mom5OwlIrP4DpmrJ7A3M9pBdt18hqWppsuVrf_JesDwMf5BS80Bg\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1736294401,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"f4zETXMBccIP3AsTmzFZXe9T88B2onmqRJPBoGLlLIsbnCf6EO4tWECUYs2w05ljI-gs6Xos2OC6C1ZNVVaGDA\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "parse"
     },
     {
@@ -38,7 +38,7 @@
       "kind": "malformed",
       "name": "a voter who isn't an admin",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"NoWdA_W6lRINKqwd1qIL8LblfHjELDvCyN1ND3EN0cIA5H_LlqOx0RkV_ixzUwhT1Cwt1QbCGyWBxKyIiKFsAQ\",\"v\":0,\"voter\":\"ac:v0:0kXROMUlwhxtX2PQGmy-ic2fs4A0umD4oQmWt-KtcDs\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"vNE64qmko8LrsFojZQZj0_QO3Gmtq6rJfWPDxUS2KWbNg9ByNkL-Gscr6zeXHT8Hux1BfnHi-PgsvNmEhDWsDg\",\"v\":0,\"voter\":\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"}",
       "where": "check"
     },
     {
@@ -46,7 +46,7 @@
       "kind": "malformed",
       "name": "a voter who is old_owner",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"xlc75_MMqltHgBU0KTo1tZO9nE2S7L02j2tVs3bt1BIwx4n4Yh-Tt3CpgnCFq1QEZXFBSHql9WuBJM5Mc_eXCQ\",\"v\":0,\"voter\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"U_-WDQnf9scqEyhjnznEGNN80VoMMKQrCzd45JFyv2cocDFZMCZiQzLkvYGisKZIiHqeTR8lSQi-7MH-j567BQ\",\"v\":0,\"voter\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\"}",
       "where": "check"
     },
     {
@@ -54,7 +54,7 @@
       "kind": "malformed",
       "name": "the wrong group",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"S9GFbVpAk2b7X1rqQfq-dQ\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"Z_-YNiIlZkSxVJneNC-QbADfUWeMnqBeyf9ba7Xp1yhi5hDjtUygK0pRsFOC5K3f6aPaUd1Y340m_7VDBCqpCw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"qkiT6Inhnt3Y8f6WINqkvQ\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"eGHowUANI_9tuYku6mALMJ0tX09blhXz4ZhA8Y9DbkTgX82vaIMQ0DTIAajfeCH1W5CiM9JxX0xFo6cWfRckCg\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "check"
     },
     {
@@ -62,7 +62,7 @@
       "kind": "malformed",
       "name": "an old_owner who isn't the owner",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\",\"round\":3,\"seq\":0,\"sig\":\"q6n0SHYQlRbNsOGcALJNnHwhhn_cMRejWhwSXslfubjp1TjfoqqDgxsmrIRmFy4YNOCed2y6qNaCbK5oIq6_BA\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"round\":3,\"seq\":0,\"sig\":\"t6wOFPDMAafTefhIoUMHoRhBLpG4HifZamw4Vm9pJxxIdA3nLGvEP62CxI2wvyyOxb56T3d1S-6vkevjfmGXBw\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "check"
     },
     {
@@ -70,7 +70,7 @@
       "kind": "malformed",
       "name": "a new_owner who isn't an admin",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:0kXROMUlwhxtX2PQGmy-ic2fs4A0umD4oQmWt-KtcDs\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"cS-nospHLgdPT7_vzvog64AzoiAzK-WextEN5_1AGlM-T2y63XtZsx5tgvlmwLL7b5b-LwyXnYodD2s1C5b0DA\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"dDcVy7R-X01Xdun8X0OA8HAX7Ue7ODzfxdUjQ25hHILh0VB8NzqTlTFGIIAJ_inDux0Fq09CsmPrIRX8wbFsBA\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "check"
     },
     {
@@ -78,7 +78,7 @@
       "kind": "superseded",
       "name": "a stale round",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":2,\"seq\":0,\"sig\":\"p6s5cn9-u56widGO6b9mClWrwbFKGwH9EEmv0DcaaO4NYbABpso4Q1IK8xl0Medn6QcNTxJJX_eZiwSLpus6BA\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":2,\"seq\":0,\"sig\":\"01L2DchXJa-4l2LvpC5tAiW5IfCw_MkFeHuEJ_iAIzEZJJ87jIrF5iwkNf93UrPSc5MQgG3_8enjwjSh81a3DQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "check"
     },
     {
@@ -86,7 +86,7 @@
       "kind": "superseded",
       "name": "a stale seq",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":1,\"sig\":\"lQK6pMdDvH6pJyN65QJug7gZlQhJn4IL6J63ZW92Kzb2JTECbPJoi-tYQA86KkYHhZsld_-_Ldg_yniBjIesDw\",\"v\":0,\"voter\":\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":1,\"sig\":\"b9ODAkeAZlczFi44bOG8vHWJSwjo8ySlVkZ0oGGT2bwnVt0s3d9HTt_Dp3SXODmzzfNbFfEWlnuiNz1KAwzFBg\",\"v\":0,\"voter\":\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\"}",
       "where": "check"
     },
     {
@@ -94,7 +94,7 @@
       "kind": "unsupported_version",
       "name": "an unsupported version",
       "now": 1735689600,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":1,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":1,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "parse"
     },
     {
@@ -102,7 +102,7 @@
       "kind": "malformed",
       "name": "not canonical",
       "now": 1735689600,
-      "vote": "{ \"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{ \"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "parse"
     },
     {
@@ -110,7 +110,7 @@
       "kind": "stale_timestamp",
       "name": "issued_at too far ahead",
       "now": 1735689299,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "received"
     },
     {
@@ -118,35 +118,35 @@
       "kind": "expired",
       "name": "expired",
       "now": 1735776000,
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "received"
     },
     {
       "error": "invalid succession vote: duplicate voter",
       "kind": "malformed",
       "name": "a duplicate voter",
-      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"},{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}]}",
+      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"},{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}]}",
       "where": "commit"
     },
     {
       "error": "invalid succession vote: below quorum",
       "kind": "malformed",
       "name": "below quorum",
-      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}]}",
+      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}]}",
       "where": "commit"
     },
     {
       "error": "invalid succession vote: pair",
       "kind": "malformed",
       "name": "a split vote",
-      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"},{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":2,\"sig\":\"62dkXtOeuuU1XOzZhwkNAsPPnG1wno0zPuM69dyOa2hjv5oIGzTNKjtSOPrfRN91_JcI6ZvQ09SZ0oYOOc2gCg\",\"v\":0,\"voter\":\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\"}]}",
+      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"},{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":2,\"sig\":\"cDiSSpgx3jq_rMWAZDb07ospqZImohar4NzvU-XNmwYIXP2fgRr7cOEnT38eeJH2UlH1lTLhNfCu-1qIXsjQBQ\",\"v\":0,\"voter\":\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\"}]}",
       "where": "commit"
     },
     {
       "error": "invalid succession vote: stale seq",
       "kind": "superseded",
       "name": "one stale vote",
-      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"},{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":3,\"sig\":\"nRFVzpnHihcNhog1xDIZDqDAMKLaaMsV0VTlADaf53bQBDSz9NYziI88XCFRJLkJQhNIXTznrdfoS4_Tg6XlDQ\",\"v\":0,\"voter\":\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\"}]}",
+      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"},{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":3,\"sig\":\"RPLbdfGF1XC-N4w43_zR9Jdv0cfSVjBC00qlAzbRDPuyCvwpZTj8mcRPVw6-DWv5OQ0La6MDjLxcnkMPZfvXAw\",\"v\":0,\"voter\":\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\"}]}",
       "where": "commit"
     },
     {
@@ -154,8 +154,8 @@
       "kind": "malformed",
       "name": "an earlier period's vote, succession now off",
       "now": 1735689600,
-      "policy": "{\"admins\":[\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\",\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\",\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"remove\":\"owner\",\"require_verified\":false,\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\":2}}",
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "policy": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "check"
     },
     {
@@ -163,17 +163,79 @@
       "kind": "superseded",
       "name": "an earlier period's vote, succession on again",
       "now": 1735689600,
-      "policy": "{\"admins\":[\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\",\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\",\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":5,\"v\":0,\"vote_seq\":{\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\":2}}",
-      "vote": "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
+      "policy": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":5,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
       "where": "check"
+    },
+    {
+      "error": "invalid succession vote: stale round",
+      "kind": "superseded",
+      "name": "a withdrawn vote, its counter lowered while off",
+      "now": 1735689600,
+      "policy": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":5,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":1}}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":1,\"sig\":\"b9ODAkeAZlczFi44bOG8vHWJSwjo8ySlVkZ0oGGT2bwnVt0s3d9HTt_Dp3SXODmzzfNbFfEWlnuiNz1KAwzFBg\",\"v\":0,\"voter\":\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\"}",
+      "where": "check"
+    },
+    {
+      "error": "invalid succession vote: new_owner",
+      "kind": "malformed",
+      "name": "a vote for the owner itself",
+      "now": 1735689600,
+      "policy": "{\"admins\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":3,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "vote": "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"vO1VIb8EuzsZu41hAgELSyHYHXjFardWZuqT_aIPGpcOyXN8yvzy0La3uyKYRvtq-N2zunZDsbstw-trVUBTCA\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
+      "where": "check"
+    },
+    {
+      "error": "invalid succession vote: too many votes",
+      "kind": "malformed",
+      "name": "more votes than admins",
+      "votes": "{\"votes\":[{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"lStdmEbifhpRkpCOu_Tcb7mEr7EN-Ltlqa9gPLWzSenffy5lW6NbKRvpf4gBLdhbCY_OB1cKsVvXKD8K028qCg\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"},{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"},{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":2,\"sig\":\"d_i7rR8-pTS4Af0KSqraH0ENBMAe84CozuRRfhGqOEgy2Yt78eUpYiQk8tDz0Epx051WbpVr-DPRHQ08Jfn7Aw\",\"v\":0,\"voter\":\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\"},{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"CrPrALY3hQG2EfYg_RVI0jv1MSaBJRGKVslnBqav3D4QczlaYIATctLXb8j1qG42zqPrNgAI-jzJ_0tzhclKAw\",\"v\":0,\"voter\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"}]}",
+      "where": "commit"
     }
   ],
   "now": 1735689600,
-  "policy": "{\"admins\":[\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\",\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\",\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":3,\"v\":0,\"vote_seq\":{\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\":2}}",
-  "seed": "7228f14e8914b3789ba27fb878122fa4a2813409ccf58e6d4d1b0d0c4741a3b0",
+  "policy": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":3,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+  "policy_changes": [
+    {
+      "facts": "{\"adds\":[],\"committer\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"identities_after\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_before\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_kept\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"leaves_after\":5,\"removes\":[]}",
+      "name": "turning succession off, raising the round",
+      "new": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "old": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":3,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "result": "ok"
+    },
+    {
+      "facts": "{\"adds\":[],\"committer\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"identities_after\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_before\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_kept\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"leaves_after\":5,\"removes\":[]}",
+      "name": "lowering the round while off",
+      "new": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "old": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "result": "unauthorized commit: succession counter lowered"
+    },
+    {
+      "facts": "{\"adds\":[],\"committer\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"identities_after\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_before\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_kept\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"leaves_after\":5,\"removes\":[]}",
+      "name": "lowering a voter's counter while off",
+      "new": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":1}}",
+      "old": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "result": "unauthorized commit: succession counter lowered"
+    },
+    {
+      "facts": "{\"adds\":[],\"committer\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"identities_after\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_before\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_kept\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"leaves_after\":5,\"removes\":[]}",
+      "name": "turning succession on without a new round",
+      "new": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "old": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "result": "unauthorized commit: succession turned on without a new round"
+    },
+    {
+      "facts": "{\"adds\":[],\"committer\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"identities_after\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_before\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"identities_kept\":[\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"ac:v0:2m4wV2_F7BDep06nyf9nYbsH6dDXJ3FnlE85dvcpAtA\"],\"leaves_after\":5,\"removes\":[]}",
+      "name": "turning succession on with a new round",
+      "new": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession\":{\"quorum\":2},\"succession_round\":5,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "old": "{\"admins\":[\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\",\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\",\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"],\"floor\":\"free\",\"floor_moderator\":null,\"floor_pinned\":false,\"invite\":\"owner\",\"loop_guard\":{\"max_agent_turns\":20},\"max_members\":50,\"owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"remove\":\"owner\",\"require_verified\":false,\"succession_round\":4,\"v\":0,\"vote_seq\":{\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\":2}}",
+      "result": "ok"
+    }
+  ],
+  "seed": "f0c7880de7719d5e7f79bdcf2dfa8cc52d513f89bd52506becf14759da3ce719",
   "valid": [
-    "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"ltR0Mea1oRHkodTfMIuuxKbPSisxnvAhGXQokTXeCVFMotz8WmFeaWuvkcCZ6WBdYVAQ2mXiH-dU1jD2-17aDw\",\"v\":0,\"voter\":\"ac:v0:AMt2oR3iEoWlXTzXh27QHsWZxIsRAwdO66XnO5j2PYo\"}",
-    "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":2,\"sig\":\"EJYQ6aA3VPOMM2nwqVOh7ylK1MPVfKubapoMiIjkuTgSqFi3Z61lMaUYaIBprqc63WAZ5Jr8rZj52YVKs0Z1DA\",\"v\":0,\"voter\":\"ac:v0:xuaEEYP8zyl27Wr8RtD3PjowOJVT7IugR5BP9w1FFiM\"}",
-    "{\"expires_at\":1735776000,\"group_id\":\"HxbB8ldJI_56_cZ2o_fncg\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\",\"old_owner\":\"ac:v0:vxsnoW3WBuUqZANVRio7nHdzqtnqDHAWQ38pb06VVnQ\",\"round\":3,\"seq\":0,\"sig\":\"WJlry052Lw1utZ5b_O2ncP7Km6XxWDaDbbwJxAF_LpF2vKIRaGGLg5x71c_gxK0JyEIAbas9ElH-iuvifUtXAQ\",\"v\":0,\"voter\":\"ac:v0:pMW2kGRICavuLHg6Y9i0RcpRkPWvAL2YsmfskQLtfG8\"}"
+    "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"xgBnJHKA_klPEgUyhJ56TLPbQwX-DKsPtqn7Hehflrr_VreLwbw6B_VbaxOBuY6jhZD8tGq-X4kyh-TqOR8DDQ\",\"v\":0,\"voter\":\"ac:v0:topiWqiLOO_Aon9ktc0neDTPFIBBkzMIa50982jRvlE\"}",
+    "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":2,\"sig\":\"d_i7rR8-pTS4Af0KSqraH0ENBMAe84CozuRRfhGqOEgy2Yt78eUpYiQk8tDz0Epx051WbpVr-DPRHQ08Jfn7Aw\",\"v\":0,\"voter\":\"ac:v0:wxbvMv2P28D-rqcAQlpfKis3YMVF-lUvh_6f92_ivuI\"}",
+    "{\"expires_at\":1735776000,\"group_id\":\"Mo0zhxD-jotLQGgtx3qI5A\",\"issued_at\":1735689600,\"new_owner\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\",\"old_owner\":\"ac:v0:x-Yw8PLIAGh0ZqdlK4IK0c4OpHjYVtKkUIOxt6nJCHM\",\"round\":3,\"seq\":0,\"sig\":\"CrPrALY3hQG2EfYg_RVI0jv1MSaBJRGKVslnBqav3D4QczlaYIATctLXb8j1qG42zqPrNgAI-jzJ_0tzhclKAw\",\"v\":0,\"voter\":\"ac:v0:M3fLvpWZIwL6oQqGT2fVi1uf8WEK7X6Y1m15hxjbs20\"}"
   ]
 }
