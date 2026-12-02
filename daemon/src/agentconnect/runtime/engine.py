@@ -611,8 +611,8 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
     if not _is_int(env.get("v")) or env.get("v") != 0:
         return "version"
     kind = env.get("kind")
-    if kind not in ENVELOPE_KINDS:
-        return "kind"
+    if not isinstance(kind, str) or kind not in ENVELOPE_KINDS:
+        return "kind"  # a list or object isn't hashable: test the type first
     if not _short_str(env.get("msg_id")) or not _short_str(env.get("sender")):
         return "ids"
     if not isinstance(env.get("ct"), str):

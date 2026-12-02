@@ -56,6 +56,30 @@ async def test_a_malformed_commit_envelope_is_dropped_unprocessed(
     assert b.adapter.of_type("out_of_sync")[0].data["reason"] == "commit_dropped"
 
 
+@pytest.mark.parametrize("kind", [[], ["commit"], {}, {"commit": 1}, 7, None])
+async def test_a_kind_of_another_type_is_malformed_like_an_unknown_kind(
+    group: GroupFixture, malicious_relay: Proxy, kind: Any
+) -> None:
+    """A ``kind`` that isn't a string is refused as ``kind``, as an unknown
+    string is: the frame is acked and reported, not failed as a message."""
+    (a, b), gid = await group(2)
+
+    def mangle(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") == "deliver" and env.get("kind") == "commit":
+            env["kind"] = kind
+        return [frame]
+
+    malicious_relay(b).server_filters.append(mangle)
+    before = b.daemon.client.epoch(raw(gid))
+    a.daemon.set_policy(gid, require_verified=True)
+    await b.adapter.wait_for(lambda: bool(b.adapter.of_type("relay_misbehaviour")))
+    (alert,) = b.adapter.of_type("relay_misbehaviour")
+    assert alert.data["reason"] == "malformed_envelope"
+    assert b.daemon.client.epoch(raw(gid)) == before
+    assert not human_events(b, "message_failed")
+
+
 def human_events(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e["data"] for e in node.daemon.store.events(limit=10_000) if e["type"] == kind]
 
@@ -133,6 +157,9 @@ def test_envelope_shapes() -> None:
         ({"v": True}, "version"),
         ({"v": 1}, "version"),
         ({"kind": "x"}, "kind"),
+        ({"kind": []}, "kind"),
+        ({"kind": {"commit": 1}}, "kind"),
+        ({"kind": None}, "kind"),
         ({"msg_id": 7}, "ids"),
         ({"sender": "s" * 65}, "ids"),
         ({"ct": None}, "ct"),
