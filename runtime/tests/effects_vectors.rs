@@ -6,14 +6,20 @@
 
 use std::sync::Mutex;
 
-use agentconnect_runtime::effects::{Decision, Effects, Made, effects};
+use agentconnect_runtime::effects::{Effects, effects};
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
-use agentconnect_runtime::pyjson;
+use agentconnect_runtime::make::Made;
+use agentconnect_runtime::policy::{Decision, Verdict};
+use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::Value;
+
+fn json(value: &Value) -> Json {
+    pyjson::loads(value.to_string().as_bytes(), 64).unwrap()
+}
 
 /// `json.dumps(value, sort_keys=True)`.
 fn dumps(value: &Value) -> String {
-    pyjson::dumps_sorted(&pyjson::loads(value.to_string().as_bytes(), 64).unwrap())
+    pyjson::dumps_sorted(&json(value))
 }
 
 /// Python's `str()` of a boolean.
@@ -41,10 +47,10 @@ impl Effects for Runtime<'_> {
     fn record(
         &self,
         state: &str,
-        delivery: Option<&Value>,
-        hop: Option<i64>,
+        delivery: Option<&Json>,
+        hop: Option<u64>,
     ) -> Result<(), Failure> {
-        let delivery = delivery.map_or_else(|| "null".to_owned(), dumps);
+        let delivery = delivery.map_or_else(|| "null".to_owned(), pyjson::dumps_sorted);
         let hop = hop.map_or_else(|| "None".to_owned(), |h| h.to_string());
         self.record_call(format!("record:{state}:{delivery}:{hop}"));
         Ok(())
@@ -74,14 +80,20 @@ impl Effects for Runtime<'_> {
                 reason: "no delivery made".into(),
             });
         }
+        let verdict = match made["verdict"].as_str().unwrap() {
+            "deliver" => Verdict::Deliver,
+            "deliver_as_context" => Verdict::DeliverAsContext,
+            "hold_for_approval" => Verdict::HoldForApproval,
+            _ => Verdict::Drop,
+        };
         Ok(Made {
-            delivery: Some(made["delivery"].clone()).filter(|d| !d.is_null()),
+            delivery: Some(&made["delivery"]).filter(|d| !d.is_null()).map(json),
             decision: Decision {
-                verdict: made["verdict"].as_str().unwrap().into(),
+                verdict,
                 reason: made["reason"].as_str().unwrap().into(),
             },
             kind: made["kind"].as_str().unwrap().into(),
-            hop: made["hop"].as_i64(),
+            hop: made["hop"].as_u64(),
         })
     }
 
@@ -94,16 +106,17 @@ impl Effects for Runtime<'_> {
     ) -> Result<(), Failure> {
         self.record_call(format!(
             "audit:{identity}:{kind}:{size}:{}:{}",
-            decision.verdict, decision.reason
+            decision.verdict.as_str(),
+            decision.reason
         ));
         Ok(())
     }
 
-    fn max_turns(&self) -> i64 {
-        self.case["max_turns"].as_i64().unwrap()
+    fn max_turns(&self) -> u64 {
+        self.case["max_turns"].as_u64().unwrap()
     }
 
-    fn loop_guard<'a>(&'a self, identity: &'a str, hop: i64) -> BoxFuture<'a, Result<(), Failure>> {
+    fn loop_guard<'a>(&'a self, identity: &'a str, hop: u64) -> BoxFuture<'a, Result<(), Failure>> {
         self.done(format!("loop_guard:{identity}:{hop}"))
     }
 
@@ -124,11 +137,11 @@ impl Effects for Runtime<'_> {
         Ok(Some(self.case["alert"].clone()).filter(|a| !a.is_null()))
     }
 
-    fn hold<'a>(&'a self, _: &'a Value, size: usize) -> BoxFuture<'a, Result<(), Failure>> {
+    fn hold<'a>(&'a self, _: &'a Json, size: usize) -> BoxFuture<'a, Result<(), Failure>> {
         self.done(format!("hold:{size}"))
     }
 
-    fn transcribe(&self, _: &str, _: &Value) -> Result<(), Failure> {
+    fn transcribe(&self, _: &str, _: &Json) -> Result<(), Failure> {
         self.record_call("transcribe".into());
         Ok(())
     }
