@@ -78,6 +78,7 @@ fn t(s: &str) -> SqlValue {
 
 pub mod events;
 pub mod inbox;
+pub mod queue;
 
 /// The `kv` table: small values the runtime keeps by name.
 pub mod kv {
