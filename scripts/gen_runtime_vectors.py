@@ -83,6 +83,7 @@ ENVELOPES_OUT = ROOT / "testdata" / "runtime-envelopes.json"
 JOURNAL_OUT = ROOT / "testdata" / "runtime-journal.json"
 BARE_OUT = ROOT / "testdata" / "runtime-bare.json"
 RECEIVE_OUT = ROOT / "testdata" / "runtime-receive.json"
+B64_OUT = ROOT / "testdata" / "runtime-b64.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2714,6 +2715,67 @@ def receive_vectors() -> dict[str, Any]:
     }
 
 
+B64_ALPHABET = [*"AQgw_-+/9z", "=", "==", "!", " ", "\n", ".", "é"]
+B64_EDGES = [
+    "",
+    "A",
+    "AA",
+    "AAA",
+    "AAAA",
+    "AA=",
+    "AA==",
+    "A===",
+    "AAA=",
+    "=",
+    "====",
+    "AA=A",
+    "AA==AA",
+    "AAA=AAAA",
+    "Zm9v",
+    "Zm9",
+    "Zm8",
+    "_-_-",
+    "+/+/",
+    "Zm 9v",
+    "Zm\n9v",
+    "Zg=A",
+    "Zg==Zg==",
+    "é",
+    "AAAAé",
+    "AA=AAAA=",
+    "AA=AAAA==",
+]
+
+
+def b64_vectors() -> dict[str, Any]:
+    """``agentconnect.relay.unb64`` on random and edge texts, for
+    ``testdata/runtime-b64.json``."""
+    from agentconnect.relay import unb64  # noqa: PLC0415 - the vectors' subject
+
+    rng = random.Random(SEED + 10)  # noqa: S311 - test vectors, not secrets
+    texts = list(B64_EDGES)
+    texts += [
+        "".join(rng.choice(B64_ALPHABET) for _ in range(rng.randint(0, 14))) for _ in range(600)
+    ]
+    cases = []
+    for text in texts:
+        try:
+            cases.append({"text": text, "bytes": unb64(text).hex()})
+        except ValueError:
+            cases.append({"text": text, "refused": True})
+    return {
+        "description": (
+            "agentconnect.relay.unb64 (base64.urlsafe_b64decode of the text padded to a "
+            "multiple of four, not strict) on edge texts and random texts of base64url and "
+            "standard base64 characters, padding, characters outside the alphabet and past "
+            "ASCII: bytes is what it decoded, in hex, or refused where it raised. The relay "
+            "sends these texts, so the Rust runtime must decode the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
 def _parses(text: str) -> bool:
     try:
         json.loads(text)
@@ -3284,6 +3346,7 @@ def outputs() -> dict[Path, str]:
         JOURNAL_OUT: render(journal_vectors()),
         BARE_OUT: render(bare_vectors()),
         RECEIVE_OUT: render(receive_vectors()),
+        B64_OUT: render(b64_vectors()),
     }
 
 
