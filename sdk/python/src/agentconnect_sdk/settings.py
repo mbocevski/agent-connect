@@ -70,9 +70,18 @@ def load_settings(
             raise AgentConnectError("bad_config", f"{config_path}: {e}") from None
     daemon, api, webhook = _table(data, "daemon"), _table(data, "api"), _table(data, "webhook")
     isolation = _table(data, "isolation")
+    # As the daemon reads them (agentconnect.config): a relative path in the
+    # file is taken from the file's own directory.
+    base = Path(os.path.abspath(config_path.expanduser())).parent
     if data_dir is None:
-        raw = environ.get("AC_DATA_DIR", "") or str(daemon.get("data_dir", ""))
-        data_dir = Path(raw).expanduser() if raw else _xdg(environ, "XDG_DATA_HOME", ".local/share")
+        env = environ.get("AC_DATA_DIR", "")
+        configured = daemon.get("data_dir")
+        if env:
+            data_dir = Path(env).expanduser()
+        elif isinstance(configured, str) and configured:
+            data_dir = base / Path(configured).expanduser()
+        else:
+            data_dir = _xdg(environ, "XDG_DATA_HOME", ".local/share")
     socket = api.get("socket")
     port = api.get("tcp_port", 0)
     callback = webhook.get("callback_url")
@@ -82,14 +91,14 @@ def load_settings(
         # Where the daemon binds it: a path over the platform's limit is
         # bound at a short private one (agentconnect.sockets).
         socket=bind_path(
-            Path(socket).expanduser()
+            base / Path(socket).expanduser()
             if isinstance(socket, str) and socket
             else data_dir / SOCKET_FILE
         ),
         tcp_port=port if isinstance(port, int) and not isinstance(port, bool) else 0,
         callback_url=callback if isinstance(callback, str) and callback else None,
         callback_socket=(
-            Path(callback_socket).expanduser()
+            base / Path(callback_socket).expanduser()
             if isinstance(callback_socket, str) and callback_socket
             else None
         ),

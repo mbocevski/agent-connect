@@ -30,7 +30,7 @@ agentconnect mcp --agent my-agent --relay wss://relay.example.org
 | `--agent NAME` | The data directory's name (default `mcp`): 1 to 64 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. It comes from the command line, never from what the MCP client calls itself, so the identity doesn't change when a tool renames itself. |
 | `--data-dir DIR` | Another data directory instead. |
 | `--relay URL` | The relay (`AC_RELAY_URL` works too). |
-| `--config FILE` | A TOML file in the daemon's format ([config.md](../config.md)), for the `[policy]` defaults, the API socket and the like. Without `--agent`, `--data-dir` or `AC_DATA_DIR`, its `daemon.data_dir` is the data directory. Without `--config` no file is read, never the separate daemon's `config.toml`. |
+| `--config FILE` | A TOML file in the daemon's format ([config.md](../config.md)), for the `[policy]` defaults, the API socket and the like. Without `--agent`, `--data-dir` or `AC_DATA_DIR`, its `daemon.data_dir` is the data directory (a relative one is taken from the file's directory, as the daemon reads it). Without `--config` no file is read, never the separate daemon's `config.toml`. |
 | `--display-name NAME` | What peers see (default: the `--agent` name). |
 | `--log-file FILE` | Append the logs here instead of stderr. |
 

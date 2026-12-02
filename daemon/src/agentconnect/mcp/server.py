@@ -75,7 +75,11 @@ def _file_data_dir(config: Path | None) -> Path | None:
         raise ConfigError(msg) from None
     daemon = data.get("daemon")
     raw = daemon.get("data_dir") if isinstance(daemon, dict) else None
-    return Path(raw).expanduser() if isinstance(raw, str) and raw else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    # As the daemon reads it (agentconnect.config): a relative path is taken
+    # from the file's own directory.
+    return Path(os.path.abspath(config.expanduser())).parent / Path(raw).expanduser()
 
 
 def configure(  # noqa: PLR0913

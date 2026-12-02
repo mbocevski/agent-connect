@@ -600,6 +600,18 @@ def test_the_config_file_names_the_data_directory(tmp_path: Path) -> None:
     assert configure(None, config=plain, environ=ENV).data_dir == Path("/data/agentconnect-mcp")
 
 
+def test_a_relative_data_dir_in_the_config_file_is_next_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As the daemon reads it: from the file's directory, wherever this runs."""
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    toml = conf / "daemon.toml"
+    toml.write_text('[daemon]\ndata_dir = "state"\n', encoding="utf-8")
+    monkeypatch.chdir("/")
+    assert configure(None, config=toml, environ=ENV).data_dir == conf / "state"
+
+
 def test_names_and_ids_are_strict() -> None:
     """L7, L8, L9: no dot-only ids, a null required argument is missing, and
     an agent name is a name (no newline)."""

@@ -912,9 +912,12 @@ def _typed[T](table: Mapping[str, Any], key: str, kind: type[T], default: T) -> 
 MAX_CONTEXT_MESSAGES = 100
 
 
-def _path(table: Mapping[str, Any], key: str) -> Path | None:
+def _path(table: Mapping[str, Any], key: str, base: Path) -> Path | None:
+    """A path value of ``config.toml``: ``~`` expanded, and a relative one
+    taken from ``base``, the file's own directory, so it means the same
+    file wherever the command runs (the CLI may run from ``/``)."""
     raw = _typed(table, key, str, "")
-    return Path(raw).expanduser() if raw else None
+    return base / Path(raw).expanduser() if raw else None
 
 
 def _adapters(daemon: Mapping[str, Any]) -> tuple[str, ...]:
@@ -943,7 +946,7 @@ def _adapters(daemon: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(n) for n in names)
 
 
-def _a2a(data: Mapping[str, Any]) -> dict[str, Any]:
+def _a2a(data: Mapping[str, Any], base: Path) -> dict[str, Any]:
     table = _section(data, "a2a")
     url = _typed(table, "local_agent_url", str, "") or None
     if url is not None:
@@ -967,7 +970,7 @@ def _a2a(data: Mapping[str, Any]) -> dict[str, Any]:
         except ValueError:
             msg = f"a2a.local_agent_url has an invalid port: {url!r}"
             raise ConfigError(msg) from None
-    uds = _path(table, "local_agent_socket")
+    uds = _path(table, "local_agent_socket", base)
     if uds is not None and url is None:
         msg = "a2a.local_agent_socket needs a2a.local_agent_url (its Host and paths)"
         raise ConfigError(msg)
@@ -980,7 +983,7 @@ def _a2a(data: Mapping[str, Any]) -> dict[str, Any]:
     if not 0 <= port <= 65535:  # noqa: PLR2004
         msg = "a2a.facade_port must be 0..65535"
         raise ConfigError(msg)
-    facade_socket = _path(table, "facade_socket")
+    facade_socket = _path(table, "facade_socket", base)
     if facade_socket is not None and port:
         msg = "set a2a.facade_port or a2a.facade_socket, not both"
         raise ConfigError(msg)
@@ -995,9 +998,9 @@ def _a2a(data: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "a2a_local_agent_url": url,
         "a2a_local_agent_socket": uds,
-        "a2a_restricted_socket": _path(table, "restricted_agent_socket"),
-        "a2a_local_agent_token_file": _path(table, "local_agent_token_file"),
-        "a2a_card_keys_file": _path(table, "card_keys_file"),
+        "a2a_restricted_socket": _path(table, "restricted_agent_socket", base),
+        "a2a_local_agent_token_file": _path(table, "local_agent_token_file", base),
+        "a2a_card_keys_file": _path(table, "card_keys_file", base),
         "a2a_facade_port": port,
         "a2a_facade_socket": facade_socket,
         "a2a_context_messages": context,
@@ -1014,7 +1017,7 @@ def _users(table: Mapping[str, Any], key: str) -> tuple[str, ...]:
     return tuple(str(u) for u in raw)
 
 
-def _isolation(data: Mapping[str, Any]) -> dict[str, Any]:
+def _isolation(data: Mapping[str, Any], base: Path) -> dict[str, Any]:
     table = _section(data, "isolation")
     group = table.get("group", "agentconnect")
     if not isinstance(group, str | int) or isinstance(group, bool) or group == "":
@@ -1035,12 +1038,12 @@ def _isolation(data: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError(msg)
     return {
         "isolation": enabled,
-        "isolation_agent_dir": _path(table, "agent_dir") or Path("/run/agentconnect"),
+        "isolation_agent_dir": _path(table, "agent_dir", base) or Path("/run/agentconnect"),
         "isolation_group": str(group),
         "isolation_agent_users": _users(table, "agent_users"),
         "isolation_human_users": _users(table, "human_users"),
         "isolation_restricted_users": restricted,
-        "isolation_restricted_dir": _path(table, "restricted_dir")
+        "isolation_restricted_dir": _path(table, "restricted_dir", base)
         or Path("/run/agentconnect-restricted"),
         "isolation_restricted_group": str(restricted_group),
     }
@@ -1182,7 +1185,7 @@ def _directories(data: Mapping[str, Any]) -> tuple[DirectoryConfig, ...]:
     return tuple(out)
 
 
-def _listing(data: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, Any]:
+def _listing(data: Mapping[str, Any], environ: Mapping[str, str], base: Path) -> dict[str, Any]:
     table = _section(data, "listing")
     _closed(table, "listing", frozenset({"card_file", "token_file", "door_lifetime_secs"}))
     lifetime = _typed(table, "door_lifetime_secs", int, DEFAULT_DOOR_LIFETIME_SECS)
@@ -1194,8 +1197,8 @@ def _listing(data: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, A
         raise ConfigError(msg)
     home = _xdg(environ, "XDG_CONFIG_HOME", ".config")
     return {
-        "listing_card_file": _path(table, "card_file") or home / "listing-card.json",
-        "listing_token_file": _path(table, "token_file") or home / "listing-token.json",
+        "listing_card_file": _path(table, "card_file", base) or home / "listing-card.json",
+        "listing_token_file": _path(table, "token_file", base) or home / "listing-token.json",
         "listing_door_lifetime_secs": lifetime,
     }
 
@@ -1383,6 +1386,15 @@ def _read_file(path: Path) -> tuple[dict[str, Any], bool]:
     return data, root_owned
 
 
+def _data_dir(env: str, daemon: Mapping[str, Any], base: Path, environ: Mapping[str, str]) -> Path:
+    """``env`` (``AC_DATA_DIR``) as given: the environment's, not taken from
+    the file's directory. Else ``daemon.data_dir`` (:func:`_path`), else the
+    XDG default."""
+    if env:
+        return Path(env).expanduser()
+    return _path(daemon, "data_dir", base) or default_data_dir(environ)
+
+
 def load_config(
     path: Path | None = None,
     environ: Mapping[str, str] = os.environ,
@@ -1397,6 +1409,8 @@ def load_config(
         env_path = environ.get("AC_CONFIG", "")
         path = Path(env_path) if env_path else default_config_path(environ)
     data, root_owned = _read_file(path) if use_file else ({}, False)
+    # The file's own directory: its relative path values are taken from here.
+    base = Path(os.path.abspath(path.expanduser())).parent
     relay = _section(data, "relay")
     daemon = _section(data, "daemon")
     policy = _section(data, "policy")
@@ -1405,8 +1419,6 @@ def load_config(
     sse = _section(data, "sse")
 
     relay_url = environ.get("AC_RELAY_URL") or _typed(relay, "url", str, "")
-    data_dir_raw = environ.get("AC_DATA_DIR") or _typed(daemon, "data_dir", str, "")
-    socket_raw = _typed(api, "socket", str, "")
     keystore = _typed(daemon, "keystore", str, "auto")
     if keystore not in KEYSTORES:
         msg = f"keystore must be one of {KEYSTORES}"
@@ -1418,25 +1430,25 @@ def load_config(
     values: dict[str, Any] = {
         "relay_url": relay_url,
         "relay_host": environ.get("AC_RELAY_HOST") or _typed(relay, "host", str, ""),
-        "data_dir": Path(data_dir_raw).expanduser() if data_dir_raw else default_data_dir(environ),
+        "data_dir": _data_dir(environ.get("AC_DATA_DIR", ""), daemon, base, environ),
         "display_name": _typed(daemon, "display_name", str, "agent"),
         "default_adapter": _typed(daemon, "default_adapter", str, "none"),
         "adapters": _adapters(daemon),
         "keystore": keystore,
         "event_retention_days": _event_retention(daemon),
         "auto_approve": _typed(policy, "auto_approve", bool, False),
-        "api_socket": Path(socket_raw).expanduser() if socket_raw else None,
+        "api_socket": _path(api, "socket", base),
         "api_tcp_port": port,
         "webhook_url": _typed(webhook, "callback_url", str, "") or None,
-        "webhook_socket": _path(webhook, "callback_socket"),
-        "webhook_restricted_socket": _path(webhook, "restricted_callback_socket"),
+        "webhook_socket": _path(webhook, "callback_socket", base),
+        "webhook_restricted_socket": _path(webhook, "restricted_callback_socket", base),
         "webhook_allow_remote": _typed(webhook, "allow_remote", bool, False),
         "webhook_timeout": _typed(webhook, "timeout_secs", int, 120),
         "sse_retention": _typed(sse, "retention_secs", int, 3600),
         "config_root_owned": root_owned,
     }
-    values.update(_a2a(data) | _isolation(data) | _policy(policy) | _sdk(data))
-    values.update(_listing(data, environ), directories=_directories(data))
+    values.update(_a2a(data, base) | _isolation(data, base) | _policy(policy) | _sdk(data))
+    values.update(_listing(data, environ, base), directories=_directories(data))
     values.update(_knock(data) | _groups(data))
     values.update(overrides)
     if not 60 <= values["sse_retention"] <= 604_800:  # noqa: PLR2004
