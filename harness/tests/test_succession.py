@@ -77,7 +77,8 @@ async def test_two_admins_replace_a_lost_owner(
     await partition(o)  # the lost device
     a.daemon.succession.vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
-    # b's vote completes the quorum: b's daemon commits at once.
+    # b has a's vote, so its own completes the quorum: b's daemon commits at once.
+    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
     b.daemon.succession.vote(gid, c.me, old_owner=o.me)
     await converged([a, b, c], gid)
     for x in (a, b, c):
