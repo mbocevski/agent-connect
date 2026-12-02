@@ -63,14 +63,17 @@ traffic from identities other than its own.
    event (`group_stale`, `group_fresh`) for the human and the agent.
 
 **Countable identities.** An identity counts toward `k` only if it was a
-member when this instance was last fresh. An identity added since, by a
-commit this instance merged, becomes countable only once this instance hears
-a beacon, in that commit's epoch or a later one, from an identity that was
-already countable and isn't the commit's committer. A view that a relay
-forked from the honest group holds only the attacker's identities. So an
-Add committed there, by a removed admin for an identity it controls, never
-becomes countable, and neither does any Add committed while this instance
-isn't fresh. Replicas of one identity count once.
+member when this instance was last fresh. An identity added since becomes
+countable only after this instance has been fresh again without it: once it
+has heard, in the Add's epoch or a later one, beacons from `k` countable
+identities other than the newcomer. The rule uses no clock and doesn't
+depend on who committed the Add, so it holds as well when this instance's
+own daemon committed it (an `auto_approve` join of the attacker's identity,
+its request carried by the colluding relay). A view that a relay forked
+from the honest group holds only the attacker's identities, so a newcomer
+there counts only if `k` countable identities were already speaking in the
+fork, which is the bound below without it. Replicas of one identity count
+once.
 
 The bound: to keep a member sending in a view held back from the rest of
 the group, an attacker needs `k` identities that were members when that

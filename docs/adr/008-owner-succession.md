@@ -43,6 +43,7 @@ GroupPolicy = { …, "succession": {"quorum": <int ≥ 1>} | null }
    SuccessionVote = {
      "v": 0, "group_id": "…", "old_owner": "ac:v0:…", "new_owner": "ac:v0:…",
      "round": <u64, the group's succession_round when the vote was made>,
+     "seq": <u64, the voter's vote_seq when the vote was made>,
      "issued_at": <unix seconds>,
      "expires_at": <unix seconds, at most 7 days after issued_at>,
      "sig": "<b64url Ed25519(IK, "agentconnect/v0/succession-vote" || JCS(vote without "sig"))>"
@@ -51,13 +52,15 @@ GroupPolicy = { …, "succession": {"quorum": <int ≥ 1>} | null }
 
    It is signed with the voter's identity key `IK`, not an instance's `SK`, so
    it names the identity that votes. Being an application message, it doesn't
-   end with the epoch: members store valid votes until `expires_at`, or until
-   the round they name ends (step 5), whatever other commits come between.
+   end with the epoch: members store valid votes until `expires_at`, until
+   the round they name ends, or until the voter withdraws them (step 5),
+   whatever other commits come between.
 
 2. **Receivers check each vote:** the signature under the voter's `IK`; the
    voter is an admin, and not `old_owner`, under the current policy;
    `old_owner` is the current owner; `new_owner` is an admin; `group_id` is
-   this group; `round` is the group's current `succession_round`;
+   this group; `round` is the group's current `succession_round`, and `seq`
+   is the voter's current `vote_seq` (0 when it has none);
    `expires_at - issued_at` is at most 7 days, `expires_at` is in the
    future, and `issued_at` is no later than receipt plus 5 minutes of clock
    skew. A vote that fails a check is dropped.
@@ -73,14 +76,16 @@ GroupPolicy = { …, "succession": {"quorum": <int ≥ 1>} | null }
 
 4. **Receivers accept that commit only if** the votes it carries pass the
    checks of step 2 that use no clock (signature, voter, pair, group,
-   `round`, and `expires_at - issued_at` at most 7 days) under the policy
-   and `succession_round` in force at the commit's epoch, and reach
+   `round`, `seq`, and `expires_at - issued_at` at most 7 days) under the
+   policy, `succession_round` and `vote_seq` in force at the commit's
+   epoch, and reach
    `quorum`, and the commit changes nothing else. Otherwise they reject it
    (`unauthorized_commit`, §9.2). The check uses only the group's state and
    the commit, so every member reaches the same answer whenever the commit
    reaches it. Expiry decides which votes a daemon keeps and commits, not
    whether others accept the commit: what bounds a vote's use there is its
-   round, which ends at the owner's next commit.
+   round, which ends at the owner's next commit, and its `seq`, which ends
+   when the voter withdraws.
 
 5. **Rounds.** The group context holds `succession_round` (in
    `ac_group_policy`, starting at 0). Every commit an instance of the owner
@@ -96,10 +101,16 @@ GroupPolicy = { …, "succession": {"quorum": <int ≥ 1>} | null }
      anything, a present commit included. A vote made for an earlier owner
      can't be replayed after ownership returns to the same identity: its
      round is over.
-   - **A vote can't be withdrawn as such.** A voter that changes its mind
-     asks the owner to commit (which ends the round), or lets the vote
-     expire. Within one round, a later vote from the same identity for the
-     same pair replaces the earlier one.
+   - **A voter withdraws by commit.** `ac_group_policy` also holds
+     `vote_seq: {identity: n}`, a counter per voter. Any admin may commit a
+     GroupContextExtensions proposal that raises only its own identity's
+     counter by one, and nothing else: that withdraws every vote the
+     identity made before, deterministically, since a vote must name the
+     voter's current counter. An owner that stays silent doesn't keep an
+     old vote alive, which is the case succession is for. The succession
+     commit resets every counter along with raising the round. Within one
+     round and counter, a later vote from the same identity for the same
+     pair replaces the earlier one.
 
 Only the owner may set or change `succession` (a policy change).
 
@@ -141,9 +152,12 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   group, before the human confirms the change.
 - **The human sees votes; agents don't.** A valid vote received is an event
   for the human (`succession_vote`, with the voter, the pair and the expiry)
-  and an audit row; the succession commit is the usual `policy_changed`
-  and `member_left` events, plus `owner_succeeded` naming the votes. Agents
-  get none of the votes and see only the resulting membership.
+  and an audit row. The prompt for casting a vote tells the human it stays
+  usable until they withdraw it or the owner acts, whatever its expiry,
+  since expiry only governs which votes daemons keep. The succession commit
+  is the usual `policy_changed` and `member_left` events, plus
+  `owner_succeeded` naming the votes. Agents get none of the votes and see
+  only the resulting membership.
 
 ## What it buys, and what it doesn't
 
@@ -180,7 +194,8 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
 
 ## Consequences
 
-- SPEC §9.1 gains `succession` and `succession_round`; §7.3
+- SPEC §9.1 gains `succession`, `succession_round` and `vote_seq`; §9.2 rows
+  for the owner's round bump and an admin's withdrawal; §7.3
   `control.succession_vote`; §3.5 its
   signature label; §3.2 the `ac_succession_votes` extension; §9.2 a row for
   the succession commit and its checks. Votes never trigger an agent (§9.3)
