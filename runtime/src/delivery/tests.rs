@@ -1,0 +1,331 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicUsize;
+
+use agentconnect_core::clock::FakeClock;
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::platform::{ManualTimer, TokioSpawn};
+use agentconnect_core::rng::Rng;
+
+/// An inbox in memory: the deliveries, and what each adapter handled.
+#[derive(Default)]
+struct FakeInbox {
+    rows: Mutex<Vec<Delivery>>,
+    handled: Mutex<Vec<(u64, String, Outcome)>>,
+}
+
+impl FakeInbox {
+    fn add(&self, seq: u64, group: &str, msg_id: &str) {
+        lock(&self.rows).push(Delivery {
+            seq,
+            group: group.into(),
+            sender: "ac:v0:peer".into(),
+            msg_id: msg_id.into(),
+            payload: "{}".into(),
+        });
+    }
+}
+
+impl Inbox for Arc<FakeInbox> {
+    fn next(&self, group: &str, adapter: &str, after: u64) -> Option<Delivery> {
+        let done = lock(&self.handled);
+        lock(&self.rows)
+            .iter()
+            .find(|d| {
+                d.group == group
+                    && d.seq > after
+                    && !done.iter().any(|(s, a, _)| *s == d.seq && a == adapter)
+            })
+            .cloned()
+    }
+
+    fn handled(&self, seq: u64, adapter: &str, outcome: Outcome) {
+        lock(&self.handled).push((seq, adapter.into(), outcome));
+    }
+}
+
+/// A handler the test steers: each call takes the next scripted answer
+/// for its message (`None`: it never answers), runs as a task of its own,
+/// and once cancelled stops only when the test lets it (a Python handler
+/// still unwinding after its task was cancelled).
+#[derive(Default)]
+struct FakeAdapter {
+    script: Mutex<HashMap<String, VecDeque<Option<Outcome>>>>,
+    calls: Mutex<Vec<String>>,
+    running: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicUsize>,
+    stopped: Arc<Notify>,
+    /// Released by the test: cancelled handlers may finish stopping.
+    stop_gate: Arc<Notify>,
+}
+
+impl FakeAdapter {
+    fn answer(&self, msg_id: &str, answers: &[Option<Outcome>]) {
+        lock(&self.script).insert(msg_id.into(), answers.iter().copied().collect());
+    }
+}
+
+struct Cancel(Option<oneshot::Sender<()>>);
+
+impl Cancel {
+    /// The handler answered: nothing to cancel any more.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Adapter for Arc<FakeAdapter> {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn deliver(&self, delivery: Delivery) -> BoxFuture<Outcome> {
+        lock(&self.calls).push(delivery.msg_id.clone());
+        let answer = lock(&self.script)
+            .get_mut(&delivery.msg_id)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or(Some(Outcome::Ack));
+        let (done_tx, done_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let (running, cancelled, stopped, gate) = (
+            self.running.clone(),
+            self.cancelled.clone(),
+            self.stopped.clone(),
+            self.stop_gate.clone(),
+        );
+        running.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            if let Some(outcome) = answer {
+                let _ = done_tx.send(outcome);
+            } else {
+                let _ = cancel_rx.await;
+                cancelled.fetch_add(1, Ordering::SeqCst);
+                gate.notified().await;
+            }
+            running.fetch_sub(1, Ordering::SeqCst);
+            stopped.notify_waiters();
+        });
+        let mut cancel = Cancel(Some(cancel_tx));
+        Box::pin(async move {
+            let outcome = done_rx.await.unwrap_or(Outcome::Retry);
+            cancel.disarm();
+            outcome
+        })
+    }
+
+    fn idle(&self) -> BoxFuture<()> {
+        let (running, stopped) = (self.running.clone(), self.stopped.clone());
+        Box::pin(async move {
+            loop {
+                let woken = stopped.notified();
+                if running.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                woken.await;
+            }
+        })
+    }
+}
+
+struct Setup {
+    inbox: Arc<FakeInbox>,
+    adapter: Arc<FakeAdapter>,
+    timer: Arc<ManualTimer>,
+    deliveries: Deliveries<Arc<FakeInbox>, Arc<FakeClock>, Arc<ManualTimer>>,
+}
+
+fn setup() -> Setup {
+    let clock = Arc::new(FakeClock::default());
+    let timer = Arc::new(ManualTimer::new(clock.clone()));
+    let inbox = Arc::new(FakeInbox::default());
+    let adapter = Arc::new(FakeAdapter::default());
+    let settings = Settings {
+        timeout: Duration::from_secs(10),
+        retry_base: Duration::from_secs(1),
+        retry_cap: Duration::from_secs(4),
+    };
+    let deliveries = Deliveries::new(
+        inbox.clone(),
+        vec![Arc::new(adapter.clone()) as Arc<dyn Adapter>],
+        clock,
+        timer.clone(),
+        settings,
+        Rng::for_test("delivery-workers"),
+    )
+    .unwrap();
+    Setup {
+        inbox,
+        adapter,
+        timer,
+        deliveries,
+    }
+}
+
+/// Let every task run until none can make progress.
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn calls(s: &Setup) -> Vec<String> {
+    lock(&s.adapter.calls).clone()
+}
+
+fn spawn() -> TokioSpawn {
+    TokioSpawn::new(tokio::runtime::Handle::current())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_is_handed_over_in_order_and_a_retry_holds_the_ones_after() {
+    let s = setup();
+    s.adapter
+        .answer("m1", &[Some(Outcome::Retry), Some(Outcome::Ack)]);
+    s.inbox.add(1, "g", "m1");
+    s.inbox.add(2, "g", "m2");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    // m1 asked for a retry: m2 waits behind it, through the backoff.
+    assert_eq!(calls(&s), ["m1"]);
+    s.timer.advance(Duration::from_secs(1));
+    settle().await;
+    assert_eq!(calls(&s), ["m1", "m1", "m2"]);
+    let handled: Vec<_> = lock(&s.inbox.handled)
+        .iter()
+        .map(|(seq, _, o)| (*seq, *o))
+        .collect();
+    assert_eq!(handled, [(1, Outcome::Ack), (2, Outcome::Ack)]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_delivery_is_recorded_and_not_handed_over_again() {
+    let s = setup();
+    s.adapter.answer("m1", &[Some(Outcome::Dropped)]);
+    s.inbox.add(1, "g", "m1");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    s.timer.advance(Duration::from_secs(5));
+    settle().await;
+    assert_eq!(calls(&s), ["m1"]);
+    assert_eq!(lock(&s.inbox.handled)[0].2, Outcome::Dropped);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stuck_group_holds_up_only_itself() {
+    let s = setup();
+    s.adapter.answer("stuck", &[None]);
+    s.inbox.add(1, "a", "stuck");
+    s.inbox.add(2, "b", "free");
+    s.deliveries.start_group(&spawn(), "a").unwrap();
+    s.deliveries.start_group(&spawn(), "b").unwrap();
+    settle().await;
+    let seen = calls(&s);
+    assert!(seen.contains(&"free".to_owned()) && seen.contains(&"stuck".to_owned()));
+    assert_eq!(lock(&s.inbox.handled).len(), 1, "only b's");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_handler_past_its_timeout_is_cancelled_and_retried() {
+    let s = setup();
+    s.adapter.answer("m1", &[None, Some(Outcome::Ack)]);
+    s.inbox.add(1, "g", "m1");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    s.timer.advance(Duration::from_secs(10));
+    settle().await;
+    assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 1);
+    s.timer.advance(Duration::from_secs(1));
+    settle().await;
+    assert_eq!(calls(&s), ["m1", "m1"]);
+    assert_eq!(lock(&s.inbox.handled).len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_delivery_wakes_its_group() {
+    let s = setup();
+    assert_eq!(format!("{:?}", s.deliveries), "Deliveries");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    assert_eq!(calls(&s), Vec::<String>::new());
+    s.inbox.add(1, "g", "late");
+    s.deliveries.wake("g");
+    settle().await;
+    assert_eq!(calls(&s), ["late"]);
+}
+
+/// Spike A, condition 4: close returns only once the handlers it cancelled
+/// have stopped, not when its own workers have.
+#[tokio::test(flavor = "current_thread")]
+async fn close_waits_for_the_handlers_it_cancelled() {
+    let s = setup();
+    s.adapter.answer("m1", &[None]);
+    s.inbox.add(1, "g", "m1");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
+    tokio::select! {
+        () = &mut closing => panic!("closed while a cancelled handler still runs"),
+        () = settle() => {}
+    }
+    assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 1);
+    s.adapter.stop_gate.notify_waiters();
+    closing.await;
+    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn close_gives_up_on_a_handler_that_never_stops_after_the_grace() {
+    let s = setup();
+    s.adapter.answer("m1", &[None]);
+    s.inbox.add(1, "g", "m1");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
+    tokio::select! {
+        () = &mut closing => panic!("closed before the grace"),
+        () = settle() => {}
+    }
+    s.timer.advance(Duration::from_secs(30));
+    closing.await;
+    assert_eq!(
+        s.adapter.running.load(Ordering::SeqCst),
+        1,
+        "it never stopped"
+    );
+}
+
+#[test]
+fn the_defaults_are_the_python_runtimes_and_bad_settings_are_refused() {
+    let d = Settings::default();
+    assert_eq!(
+        (d.timeout, d.retry_base, d.retry_cap),
+        (
+            Duration::from_secs(120),
+            Duration::from_secs(1),
+            Duration::from_secs(300)
+        )
+    );
+    let clock = Arc::new(FakeClock::default());
+    let bad = Settings {
+        retry_base: Duration::ZERO,
+        ..d
+    };
+    let made = Deliveries::new(
+        Arc::new(FakeInbox::default()),
+        vec![],
+        clock.clone(),
+        Arc::new(ManualTimer::new(clock)),
+        bad,
+        Rng::for_test("bad"),
+    );
+    assert_eq!(made.map(|m| format!("{m:?}")), Err(BackoffError));
+}
