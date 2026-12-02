@@ -1088,6 +1088,7 @@
 "test_config.py::test_a_path_from_the_environment_is_not_moved_next_to_the_file" = ""
 "test_config.py::test_a_relative_config_path_is_taken_from_where_it_was_read" = ""
 "test_config.py::test_a_relative_path_in_the_file_is_next_to_the_file" = ""
+"test_config.py::test_a_root_owned_file_takes_no_relative_path" = ""
 "test_config.py::test_absolute_and_home_paths_in_the_file_are_as_written" = ""
 "test_config.py::test_adapters_lists_every_adapter_a_group_delivers_to" = ""
 "test_config.py::test_an_unlisted_a2a_adapter_is_warned_about" = ""

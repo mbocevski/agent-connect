@@ -912,12 +912,22 @@ def _typed[T](table: Mapping[str, Any], key: str, kind: type[T], default: T) -> 
 MAX_CONTEXT_MESSAGES = 100
 
 
-def _path(table: Mapping[str, Any], key: str, base: Path) -> Path | None:
+def _path(table: Mapping[str, Any], key: str, base: Path | None) -> Path | None:
     """A path value of ``config.toml``: ``~`` expanded, and a relative one
     taken from ``base``, the file's own directory, so it means the same
-    file wherever the command runs (the CLI may run from ``/``)."""
+    file wherever the command runs (the CLI may run from ``/``). ``base``
+    is ``None`` for a root-owned file (the locked mode): its directory may
+    be one the agent can write, so a relative path is refused there."""
     raw = _typed(table, key, str, "")
-    return base / Path(raw).expanduser() if raw else None
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if base is None:
+        if not path.is_absolute():
+            msg = f"{key}: a root-owned config.toml takes absolute paths only"
+            raise ConfigError(msg)
+        return path
+    return base / path
 
 
 def _adapters(daemon: Mapping[str, Any]) -> tuple[str, ...]:
@@ -946,7 +956,7 @@ def _adapters(daemon: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(n) for n in names)
 
 
-def _a2a(data: Mapping[str, Any], base: Path) -> dict[str, Any]:
+def _a2a(data: Mapping[str, Any], base: Path | None) -> dict[str, Any]:
     table = _section(data, "a2a")
     url = _typed(table, "local_agent_url", str, "") or None
     if url is not None:
@@ -1017,7 +1027,7 @@ def _users(table: Mapping[str, Any], key: str) -> tuple[str, ...]:
     return tuple(str(u) for u in raw)
 
 
-def _isolation(data: Mapping[str, Any], base: Path) -> dict[str, Any]:
+def _isolation(data: Mapping[str, Any], base: Path | None) -> dict[str, Any]:
     table = _section(data, "isolation")
     group = table.get("group", "agentconnect")
     if not isinstance(group, str | int) or isinstance(group, bool) or group == "":
@@ -1185,7 +1195,9 @@ def _directories(data: Mapping[str, Any]) -> tuple[DirectoryConfig, ...]:
     return tuple(out)
 
 
-def _listing(data: Mapping[str, Any], environ: Mapping[str, str], base: Path) -> dict[str, Any]:
+def _listing(
+    data: Mapping[str, Any], environ: Mapping[str, str], base: Path | None
+) -> dict[str, Any]:
     table = _section(data, "listing")
     _closed(table, "listing", frozenset({"card_file", "token_file", "door_lifetime_secs"}))
     lifetime = _typed(table, "door_lifetime_secs", int, DEFAULT_DOOR_LIFETIME_SECS)
@@ -1386,7 +1398,9 @@ def _read_file(path: Path) -> tuple[dict[str, Any], bool]:
     return data, root_owned
 
 
-def _data_dir(env: str, daemon: Mapping[str, Any], base: Path, environ: Mapping[str, str]) -> Path:
+def _data_dir(
+    env: str, daemon: Mapping[str, Any], base: Path | None, environ: Mapping[str, str]
+) -> Path:
     """``env`` (``AC_DATA_DIR``) as given: the environment's, not taken from
     the file's directory. Else ``daemon.data_dir`` (:func:`_path`), else the
     XDG default."""
@@ -1409,8 +1423,9 @@ def load_config(
         env_path = environ.get("AC_CONFIG", "")
         path = Path(env_path) if env_path else default_config_path(environ)
     data, root_owned = _read_file(path) if use_file else ({}, False)
-    # The file's own directory: its relative path values are taken from here.
-    base = Path(os.path.abspath(path.expanduser())).parent
+    # The file's own directory: its relative path values are taken from here,
+    # except in a root-owned file, which takes absolute paths only (_path).
+    base = None if root_owned else Path(os.path.abspath(path.expanduser())).parent
     relay = _section(data, "relay")
     daemon = _section(data, "daemon")
     policy = _section(data, "policy")

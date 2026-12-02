@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+import agentconnect.config as config_module
 from agentconnect.a2a_adapter import A2AOptions
 from agentconnect.config import (
     ConfigError,
@@ -155,6 +156,32 @@ def test_a_relative_path_in_the_file_is_next_to_the_file(
         "listing_token": conf / "listing" / "token.json",
         "callback": conf / "run" / "callback.sock",
     }
+
+
+@pytest.mark.parametrize(
+    ("table", "key"),
+    [
+        ("daemon", "data_dir"),
+        ("api", "socket"),
+        ("a2a", "local_agent_token_file"),
+        ("a2a", "card_keys_file"),
+        ("isolation", "agent_dir"),
+        ("isolation", "restricted_dir"),
+        ("listing", "token_file"),
+    ],
+)
+def test_a_root_owned_file_takes_no_relative_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: str, key: str
+) -> None:
+    """A root-owned ``config.toml`` (the locked mode) may sit in a directory
+    the agent can write: a relative path taken from there would name a file
+    the agent can swap, so it is refused. An absolute one loads."""
+    monkeypatch.setattr(config_module, "_root_owned", lambda _fd: True)
+    path = write(tmp_path, f'[{table}]\n{key} = "rel/x"\n')
+    with pytest.raises(ConfigError, match=f"^{key}: .*absolute"):
+        load_config(path, environ={"HOME": str(tmp_path)})
+    write(tmp_path, f'[{table}]\n{key} = "{tmp_path / "x"}"\n')
+    assert load_config(path, environ={"HOME": str(tmp_path)}).config_root_owned
 
 
 def test_a_relative_config_path_is_taken_from_where_it_was_read(
