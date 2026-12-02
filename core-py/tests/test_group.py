@@ -337,6 +337,12 @@ def test_group_policy_vectors(rng: random.Random) -> None:
             with pytest.raises(ac.AgentConnectError, match="malformed group policy"):
                 a.set_policy(gid, own(case["policy"]))
             continue
+        if "freshness" in json.loads(case["policy"]):
+            # Valid, but `k` must be below the group's identity count when
+            # it is set (SPEC 9.5), and this group has one.
+            with pytest.raises(ac.AgentConnectError, match="fewer than the group's identities"):
+                a.set_policy(gid, own(case["policy"]))
+            continue
         a.set_policy(gid, own(case["policy"]))
         a.discard_pending_commit(gid)
     for case in vectors["invalid"]:
