@@ -28,7 +28,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 FAKE = """#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, re, subprocess, sys
 
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
@@ -64,42 +64,38 @@ elif tool == "just":
     recipe, n = args
     pr = state[n]
     log(f"just {recipe} {n} {os.path.realpath(os.getcwd())}")
-    if recipe == "update-branch":
-        mode = pr.get("update", "ok")
-        if mode == "conflict":
-            print("update-branch: rebase stopped")
-            subprocess.run(["git", "rebase", "main"], check=False, capture_output=True)
-            sys.exit(1)
-        if mode == "refuse":
-            print("update-branch: working tree is not clean")
-            sys.exit(1)
-        git("commit", "-q", "--allow-empty", "-m", "rebased")
-        pr["previous_head"] = pr["head"]
-        pr["head"] = git("rev-parse", "HEAD")
-        pr["behind"] = [0]
-        save()
-    elif recipe == "merge":
+    if recipe == "merge":
         if pr.get("merge") == "refuse":
             print(f"merge refused: PR #{n} has the do-not-merge label")
             sys.exit(1)
-        pr["state"] = "MERGED"
-        # As on GitHub: every other open PR is now behind main.
-        for other_n, other in state.items():
-            if other_n != n and other["state"] == "OPEN":
-                other["behind"] = [1]
+        pr["enqueued"] = True
         save()
     else:
         sys.exit(99)
+elif args[:2] == ["repo", "view"]:
+    print("octo/repo")
+elif args[:2] == ["api", "graphql"]:
+    n = [a.split("=", 1)[1] for a in args if a.startswith("pr=")][0]
+    pr = state[n]
+    log(f"gh api graphql {n}")
+    if pr.get("queue_unreadable"):
+        print("HTTP 502", file=sys.stderr)
+        sys.exit(1)
+    answer = take(pr, "queue") if pr.get("enqueued") else ["OPEN", False]
+    if answer[0] == "MERGED":
+        pr["state"] = "MERGED"
+        save()
+    print(f"{answer[0]}\t{str(answer[1]).lower()}")
+elif args[:2] == ["run", "list"] and "--event" in args:
+    log("gh run list merge_group")
+    n = re.search(r"/pr-([0-9]+)-", " ".join(args)).group(1)
+    print(state[n].get("queue_run", ""))
 elif args[:2] == ["pr", "view"]:
     n = args[2]
     pr = state[n]
     log(f"gh pr view {n}")
     head = pr["head"]
-    if pr.get("lag", 0) > 0 and "previous_head" in pr:
-        pr["lag"] -= 1
-        save()
-        head = pr["previous_head"]
-    elif pr.get("pushed_during_wait") is not None:
+    if pr.get("pushed_during_wait") is not None:
         pr["pushed_views"] = pr.get("pushed_views", 0) + 1
         save()
         if pr["pushed_views"] > pr["pushed_during_wait"]:
@@ -154,14 +150,6 @@ elif args[:2] == ["run", "list"]:
             print(json.dumps(take(pr, "runs") if "runs" in pr else []))
             sys.exit(0)
     print("[]")
-elif args[0] == "api" and "/compare/main..." in args[1]:
-    sha = args[1].rsplit("...", 1)[1]
-    for pr in state.values():
-        if sha in (pr["head"], pr.get("previous_head")):
-            print(take(pr, "behind"))
-            sys.exit(0)
-    print("no such commit", file=sys.stderr)
-    sys.exit(1)
 else:
     print(f"unexpected call: {tool} {args}", file=sys.stderr)
     sys.exit(99)
@@ -214,8 +202,8 @@ class Train:
                 "branch": branch,
                 "head": head,
                 "state": "OPEN",
-                "behind": [0],
                 "checks": [GREEN],
+                "queue": [["MERGED", False]],
                 **overrides,
             }
         self.state_path.write_text(json.dumps(state), encoding="utf-8")
@@ -284,53 +272,109 @@ def train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Train:
     return t
 
 
-def test_a_green_run_merges_in_order_and_rebases_what_each_merge_left_behind(train: Train) -> None:
+def test_a_green_run_enqueues_each_pr_in_order_and_waits_for_it_to_land(train: Train) -> None:
     train.prs(p1={}, p2={}, p3={})
     result = train.run("1", "2", "3")
     assert result.returncode == 0, result.stderr
-    assert train.recipes() == [
-        "merge 1",
-        "update-branch 2",
-        "merge 2",
-        "update-branch 3",
-        "merge 3",
-    ]
+    assert train.recipes() == ["merge 1", "merge 2", "merge 3"]
     assert {pr["state"] for pr in train.state().values()} == {"MERGED"}
+
+
+def test_the_next_pr_waits_for_the_one_before_to_land(train: Train) -> None:
+    train.prs(p1={"queue": [["OPEN", True], ["OPEN", True], ["MERGED", False]]}, p2={})
+    result = train.run("1", "2")
+    assert result.returncode == 0, result.stderr
+    calls = train.calls()
+    merge_2 = next(i for i, c in enumerate(calls) if c.startswith("just merge 2"))
+    assert calls[:merge_2].count("gh api graphql 1") == 3
+    assert train.calls().count("sleep") >= 2
+
+
+def test_a_pr_that_leaves_the_queue_without_merging_stops_the_train(train: Train) -> None:
+    run = "failure https://github.com/octo/repo/actions/runs/9"
+    train.prs(
+        p1={
+            "queue": [["OPEN", True], ["OPEN", False], ["OPEN", False], ["OPEN", False]],
+            "queue_run": run,
+        },
+        p2={},
+    )
+    result = train.run("1", "2")
+    assert result.returncode == 1
+    assert "stopped at #1" in result.stderr
+    assert "left the merge queue without merging" in result.stderr
+    assert run in result.stderr
+    assert "not started: #2" in result.stderr
+    assert train.recipes() == ["merge 1"]
+    assert train.state()["1"]["state"] == "OPEN"
+
+
+def test_a_short_lag_in_the_queue_state_is_waited_out(train: Train) -> None:
+    train.prs(p1={"queue": [["OPEN", False], ["OPEN", False], ["OPEN", True], ["MERGED", False]]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_pr_closed_in_the_queue_stops_the_train(train: Train) -> None:
+    train.prs(p1={"queue": [["OPEN", True], ["CLOSED", False]]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "closed without merging" in result.stderr
+
+
+def test_a_pr_stuck_in_the_queue_times_out(train: Train) -> None:
+    train.prs(p1={"queue": [["OPEN", True]]})
+    env = {
+        **train.env,
+        "AC_TRAIN_QUEUE_TIMEOUT_SECS": "0",
+        "AC_TRAIN_TIMEOUT_SECS": "60",
+        "AC_TRAIN_POLL_SECS": "1",
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "1"],
+        cwd=train.repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "in the merge queue" in result.stderr
+    assert "timed out" in result.stderr
+
+
+def test_a_queue_that_cant_be_read_is_waited_for_not_taken_as_landed(train: Train) -> None:
+    train.prs(p1={"queue_unreadable": True})
+    env = {
+        **train.env,
+        "AC_TRAIN_QUEUE_TIMEOUT_SECS": "0",
+        "AC_TRAIN_TIMEOUT_SECS": "60",
+        "AC_TRAIN_POLL_SECS": "1",
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "1"],
+        cwd=train.repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.state()["1"]["state"] == "OPEN"
 
 
 def test_each_step_prints_the_pr_the_head_and_the_result(train: Train) -> None:
     train.prs(p1={})
     head = train.state()["1"]["head"][:12]
     result = train.run("1")
-    assert f"#1 {head} update-branch: not behind" in result.stdout
     assert f"#1 {head} checks: green" in result.stdout
+    assert f"#1 {head} merge: in the merge queue" in result.stdout
     assert f"#1 {head} merge: merged" in result.stdout
 
 
-def test_a_rebase_conflict_stops_the_train_and_leaves_the_pr_as_it_was(train: Train) -> None:
-    conflicting = train.branch("feat-2", "f.txt", "conflict\n")
-    (train.repo / "f.txt").write_text("main moved\n", encoding="utf-8")
-    train.git("add", "f.txt")
-    train.git("commit", "-q", "-m", "main moved")
-    train.prs(
-        p1={},
-        p2={"branch": "feat-2", "head": conflicting, "update": "conflict"},
-        p3={},
-    )
-    result = train.run("1", "2", "3")
-    assert result.returncode == 1
-    assert "stopped at #2" in result.stderr
-    assert "conflict" in result.stderr
-    assert "not started: #3" in result.stderr
-    assert train.recipes() == ["merge 1", "update-branch 2"]
-    assert train.state()["3"]["state"] == "OPEN"
-    # Nothing is left of the attempt: no rebase, no checkout, the branch as it was.
-    assert train.git("rev-parse", "feat-2") == conflicting
-    assert str(train.repo / "target" / "merge-train") not in train.git("worktree", "list")
-
-
-def test_a_conflict_github_already_reports_stops_before_any_local_rebase(train: Train) -> None:
-    train.prs(p1={"merge_state": "DIRTY", "behind": [1]}, p2={})
+def test_a_merge_conflict_stops_the_train_before_anything_is_enqueued(train: Train) -> None:
+    train.prs(p1={"merge_state": "DIRTY"}, p2={})
     result = train.run("1", "2")
     assert result.returncode == 1
     assert "stopped at #1" in result.stderr
@@ -644,15 +688,6 @@ def test_a_refused_merge_stops_the_train_with_the_reason(train: Train) -> None:
     assert train.state()["1"]["state"] == "OPEN"
 
 
-def test_a_refused_update_stops_the_train_with_the_reason(train: Train) -> None:
-    train.prs(p1={"behind": [1], "update": "refuse"}, p2={})
-    result = train.run("1", "2")
-    assert result.returncode == 1
-    assert "stopped at #1" in result.stderr
-    assert "not clean" in result.stderr
-    assert train.recipes() == ["update-branch 1"]
-
-
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [({"state": "MERGED"}, "MERGED"), ({"draft": True}, "draft")],
@@ -871,36 +906,6 @@ def test_a_required_check_that_was_skipped_doesnt_pass(train: Train) -> None:
     assert train.recipes() == []
 
 
-def test_after_a_rebase_it_waits_for_github_to_see_the_new_head(train: Train) -> None:
-    """The old head's green checks say nothing about the rebased commits."""
-    train.prs(p1={"behind": [1], "lag": 2, "checks": [GREEN]})
-    result = train.run("1")
-    assert result.returncode == 0, result.stderr
-    assert train.calls().count("sleep") == 2
-    assert train.recipes() == ["update-branch 1", "merge 1"]
-
-
-def test_if_main_moves_during_the_wait_it_rebases_again(train: Train) -> None:
-    # Not behind at the start, behind after the wait and at the next round.
-    train.prs(p1={"behind": [0, 1, 1]})
-    result = train.run("1")
-    assert result.returncode == 0, result.stderr
-    assert train.recipes() == ["update-branch 1", "merge 1"]
-
-
-def test_if_main_keeps_moving_it_stops(train: Train) -> None:
-    train.prs(p1={"behind": [1]})
-    fake = Path(train.env["PATH"].split(os.pathsep)[0]) / "just"
-    fake.write_text(
-        fake.read_text(encoding="utf-8").replace('pr["behind"] = [0]', 'pr["behind"] = [1]'),
-        encoding="utf-8",
-    )
-    result = train.run("1")
-    assert result.returncode == 1
-    assert "main kept moving" in result.stderr
-    assert not [r for r in train.recipes() if r.startswith("merge")]
-
-
 def test_a_push_by_someone_else_during_the_wait_stops_the_train(train: Train) -> None:
     train.prs(p1={"pushed_during_wait": 1, "checks": [PENDING, GREEN]}, p2={})
     result = train.run("1", "2")
@@ -908,53 +913,6 @@ def test_a_push_by_someone_else_during_the_wait_stops_the_train(train: Train) ->
     assert "stopped at #1" in result.stderr
     assert "head moved" in result.stderr
     assert train.recipes() == []
-
-
-def test_the_rebase_runs_in_the_worktree_that_has_the_branch(train: Train, tmp_path: Path) -> None:
-    head = train.branch("feat-1")
-    worktree = tmp_path / "wt"
-    train.git("worktree", "add", "-q", str(worktree), "feat-1")
-    train.prs(p1={"branch": "feat-1", "head": head, "behind": [1]})
-    result = train.run("1")
-    assert result.returncode == 0, result.stderr
-    assert f"just update-branch 1 {worktree.resolve()}" in train.calls()
-    assert worktree.is_dir()
-
-
-def test_without_a_worktree_it_uses_a_temporary_one_on_disk_and_removes_it(train: Train) -> None:
-    train.prs(p1={"behind": [1]})
-    result = train.run("1")
-    assert result.returncode == 0, result.stderr
-    (call,) = [c for c in train.calls() if c.startswith("just update-branch")]
-    assert call.split()[-1] == str((train.repo / "target" / "merge-train" / "pr-1").resolve())
-    assert "merge-train" not in train.git("worktree", "list")
-
-
-def test_a_branch_with_no_local_copy_is_fetched_and_the_copy_removed(train: Train) -> None:
-    train.prs(p1={"behind": [1]})
-    train.git("branch", "-q", "-D", "feat-1")
-    result = train.run("1")
-    assert result.returncode == 0, result.stderr
-    assert train.recipes() == ["update-branch 1", "merge 1"]
-    assert train.git("branch", "--list", "feat-1") == ""
-
-
-def test_a_rebase_already_under_way_is_left_alone(train: Train, tmp_path: Path) -> None:
-    head = train.branch("feat-1", "f.txt", "theirs\n")
-    (train.repo / "f.txt").write_text("main moved\n", encoding="utf-8")
-    train.git("add", "f.txt")
-    train.git("commit", "-q", "-m", "main moved")
-    worktree = tmp_path / "wt"
-    train.git("worktree", "add", "-q", str(worktree), "feat-1")
-    train.git("rebase", "main", cwd=worktree, check=False)
-    train.prs(p1={"branch": "feat-1", "head": head, "behind": [1]})
-    result = train.run("1")
-    assert result.returncode == 1
-    # Git lists a worktree mid-rebase as detached, and refuses a second checkout.
-    assert "stopped at #1" in result.stderr
-    assert "already used by worktree" in result.stderr
-    assert train.recipes() == []
-    assert "rebase in progress" in train.git("status", cwd=worktree)
 
 
 @pytest.mark.parametrize("args", [(), ("1", "x"), ("1", "--admin"), ("1", "-2")])
@@ -978,8 +936,16 @@ def test_the_script_never_calls_a_merge_or_a_bypass_itself() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     assert "just merge" in code
-    assert "just update-branch" in code
-    for banned in ("gh pr merge", "--admin", "--no-verify", "update-branch --rebase"):
+    # Only `just merge` puts a PR in the queue, and nothing here rebases one.
+    for banned in (
+        "gh pr merge",
+        "enqueuePullRequest",
+        "--admin",
+        "--no-verify",
+        "update-branch --rebase",
+        'just update-branch "',
+        "git push",
+    ):
         assert banned not in code
 
 

@@ -83,9 +83,14 @@ base branch's script, and a push to `main` runs every hook.
 `ci-ok` stays the one required check. It passes when every job it waits for
 succeeded or was skipped by `changes`; a skip with no such reason (a job that
 should have run, skipped because a dependency failed or `changes` itself
-failed) fails it (`python3 scripts/changes.py gate`). Branch protection still
-requires up-to-date branches, so a skipped job never lets a stale branch
-through.
+failed) fails it (`python3 scripts/changes.py gate`). The merge queue runs the
+whole CI again on each pull request's code on top of `main` (the `merge_group`
+event, where `changes` runs everything and `ci-ok` takes its gate from the
+commit the run is built on, never the pull request's own), so a skipped job
+never lets a stale branch through. The jobs outside `ci-ok` (`platforms`,
+`image`, `integration`) and the pull-request-only steps of `quick-checks` don't
+run in the queue: the pull request ran them, and the push to `main` runs them
+again.
 
 A pull request is classified and gated by the base branch's copy of
 `scripts/changes.py`, which both jobs read with `git show`, never by its own,

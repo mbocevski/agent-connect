@@ -1,7 +1,8 @@
 """Tests for the early refusals in scripts/merge.sh, with a fake `gh` on PATH.
 
-Only the gates before the title/hygiene/checks stages are covered: the BEHIND
-hint and the signature-verification gate.
+The gates before the title/hygiene/checks stages are covered (being behind
+main is not refused; the signature-verification gate is), and the last step:
+the PR is put in the merge queue, never merged by the script.
 """
 
 from __future__ import annotations
@@ -24,7 +25,18 @@ FAKE_GH = """#!/usr/bin/env bash
 case "$1 $2" in
     "pr view") printf '%s\\n' "$FAKE_PR_JSON" ;;
     "repo view") echo "octo/repo" ;;
-    "api graphql") printf '%s\\n' "$FAKE_SIG_JSON" ;;
+    "pr checks") printf '%s\\n' "${FAKE_CHECKS_JSON:-[]}" ;;
+    "api graphql")
+        case "$*" in
+            *enqueuePullRequest*)
+                echo "enqueue $*" >>"$FAKE_LOG"
+                if [ -n "${FAKE_ENQUEUE_FAIL:-}" ]; then
+                    echo "Pull request is not mergeable" >&2
+                    exit 1
+                fi
+                printf '%s\\n' "${FAKE_ENQUEUE_JSON:-{}}" ;;
+            *) printf '%s\\n' "$FAKE_SIG_JSON" ;;
+        esac ;;
     *) echo "unexpected gh call: $*" >&2; exit 99 ;;
 esac
 """
@@ -63,7 +75,9 @@ def _sigs(*commits: tuple[str, dict[str, object] | None]) -> str:
     )
 
 
-def _run(tmp_path: Path, pr_json: str, sig_json: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    tmp_path: Path, pr_json: str, sig_json: str, **extra: str
+) -> subprocess.CompletedProcess[str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
@@ -74,6 +88,8 @@ def _run(tmp_path: Path, pr_json: str, sig_json: str) -> subprocess.CompletedPro
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "FAKE_PR_JSON": pr_json,
         "FAKE_SIG_JSON": sig_json,
+        "FAKE_LOG": str(tmp_path / "calls.log"),
+        **extra,
     }
     return subprocess.run(
         ["bash", str(SCRIPT), "7"], cwd=REPO, env=env, capture_output=True, text=True, check=False
@@ -83,8 +99,17 @@ def _run(tmp_path: Path, pr_json: str, sig_json: str) -> subprocess.CompletedPro
 GOOD: dict[str, object] = {"isValid": True, "state": "VALID"}
 
 
-def test_behind_points_to_signed_update(tmp_path: Path) -> None:
+def test_a_branch_behind_main_is_not_refused(tmp_path: Path) -> None:
+    """The queue tests the PR on top of main, so being behind is no reason to
+    rebase; the next gate (the bad title here) is what stops it."""
     result = _run(tmp_path, _pr("BEHIND"), _sigs(("aaa1111", GOOD)))
+    assert result.returncode != 0
+    assert "behind" not in result.stderr
+    assert "not a Conventional Commit" in result.stderr
+
+
+def test_a_branch_with_conflicts_points_to_the_signed_update(tmp_path: Path) -> None:
+    result = _run(tmp_path, _pr("DIRTY"), _sigs(("aaa1111", GOOD)))
     assert result.returncode != 0
     assert "just update-branch 7" in result.stderr
     assert "gh pr update-branch" not in result.stderr
@@ -133,3 +158,63 @@ def test_a_flagged_title_on_a_dependabot_pr_is_refused(tmp_path: Path) -> None:
     result = _run(tmp_path, pr, _sigs(("aaa1111", GOOD)))
     assert result.returncode != 0
     assert "AI-tool attribution" in result.stderr
+
+
+CHECKS = json.dumps([{"name": "ci-ok", "bucket": "pass"}])
+QUEUED = json.dumps(
+    {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED", "position": 1}}}}
+)
+
+
+def _pr_with_ids(**kwargs: str) -> str:
+    return json.dumps(
+        {
+            **json.loads(_pr(title="fix(core): a title", **kwargs)),
+            "id": "PR_node",
+            "headRefOid": "abc123",
+        }
+    )
+
+
+def test_a_green_pr_is_put_in_the_merge_queue_and_not_merged(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "in the merge queue: QUEUED, position 1" in result.stdout
+    calls = (tmp_path / "calls.log").read_text(encoding="utf-8")
+    assert calls.count("enqueue ") == 1
+    # With the head that was checked, so a push in between is refused by GitHub.
+    assert "id=PR_node" in calls
+    assert "oid=abc123" in calls
+
+
+def test_a_pr_the_queue_refuses_is_reported(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_ENQUEUE_FAIL="1",
+    )
+    assert result.returncode != 0
+    assert "not mergeable" in result.stderr
+    assert "did not add #7 to the merge queue" in result.stderr
+
+
+def test_required_checks_must_have_passed_on_the_pr_before_it_is_queued(tmp_path: Path) -> None:
+    pending = json.dumps([{"name": "ci-ok", "bucket": "pending"}])
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=pending,
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode != 0
+    assert "required check 'ci-ok': pending" in result.stderr
+    assert not (tmp_path / "calls.log").exists()

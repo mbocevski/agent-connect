@@ -30,29 +30,38 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
 4. `just pr` pushes the branch and opens a PR, titled with the first
    commit's subject. Use a Conventional Commit PR title; it becomes the
    squash commit. Labels go on the command line: `just pr skip-changelog`.
-5. If `main` moved on, run `just update-branch <pr-number>` from the branch's
-   checkout. It rebases onto `origin/main`, re-signs every commit, checks the
-   signatures and pushes with `--force-with-lease`. It stops on conflicts and
-   tells you how to continue. Don't use GitHub's "Update branch" button or
-   `gh pr update-branch`: they rewrite your commits without signatures and the
-   ruleset then blocks the merge.
-6. Once CI is green: `just merge <pr-number>`.
+5. A branch that is behind `main` needs nothing: the merge queue tests it on
+   top of `main`. If it has conflicts, run `just update-branch <pr-number>`
+   from the branch's checkout. It rebases onto `origin/main`, re-signs every
+   commit, checks the signatures and pushes with `--force-with-lease`. It stops
+   on conflicts and tells you how to continue. Don't use GitHub's "Update
+   branch" button or `gh pr update-branch`: they rewrite your commits without
+   signatures and the ruleset then blocks the merge.
+6. Once CI is green: `just merge <pr-number>`. It doesn't merge the PR: it
+   checks the PR and puts it in GitHub's merge queue, which builds it on top of
+   `main`, runs CI once more on that commit (the `merge_group` event) and
+   squash-merges it if `ci-ok` passes. The queue's commit is made by GitHub,
+   with the PR title and an empty body. If that run fails, the PR leaves the
+   queue and stays open; fix it and run `just merge` again. The queue's run
+   also checks the commit message it will use (a Conventional Commit title
+   without AI-tool references), so a title edited after `just merge` is
+   still checked.
 
 To merge several PRs, use `just merge-train <pr-number> [<pr-number>...]`. It
-takes them in order: `just update-branch` if the PR is behind, a wait for its
-checks of up to 90 minutes (only the newest run of each workflow counts, so a run
-that a newer one replaced doesn't stop it), then `just merge`. For a PR that
+takes them in order: a wait for its checks of up to 90 minutes (only the newest
+run of each workflow counts, so a run that a newer one replaced doesn't stop
+it), then `just merge`, which puts it in the merge queue, then a wait for it to
+land (up to another 90 minutes). For a PR that
 changes only documents (the base branch's `scripts/changes.py` finds no job to
 run) it doesn't wait for pending CodeQL checks, and for one that changes no Rust
 (`rust=false` from the same script) it doesn't wait for a pending
 `Analyze (rust)`, since nothing they scan has changed; a failed one still stops
 it, the scan still runs on the PR and the push to `main` is scanned. The train
-stops at the first PR with a rebase conflict, a failed check, a timeout or
-a refusal, says which and why, pushes nothing for that PR and doesn't start the
-ones after it. It adds no way around a gate. The rebase runs in the worktree
-that has the PR's branch, or in a temporary one under `target/` when none does,
-so run it where your signing key is unlocked, and expect the `pre-push` hook's
-test run for each PR it rebases.
+stops at the first PR with a merge conflict, a failed check, a timeout, a
+refusal, or a failed run of the queue's (the PR leaves the queue; the message
+links that run), says which and why, and doesn't start the ones after it. It
+rebases and pushes nothing, so it needs no signing key, and adds no way around
+a gate.
 
 A job that never started, cancelled with no runner and no step because GitHub
 had none to give it, doesn't stop the train at once: it re-runs that run's
@@ -75,10 +84,10 @@ a GitHub ruleset on `main`:
 | Changelog fragment added (`changelog.d/`), every fragment well formed | `pre-push` hook and the CI `quick-checks` job, `changelog` step (`scripts/check-changelog.sh`) |
 | Docs changed with mapped code | `pre-push` hook, `just docs-check` and the CI `quick-checks` job, `docs` step (`scripts/check_docs.py`) |
 | Markdown lint, offline link check, prose rules | `pre-commit` hook and the CI `lint` job (rumdl, lychee, Vale) |
-| All required CI checks green, branch up to date, every commit verified on GitHub, title OK | `just merge` (`scripts/merge.sh`) |
+| All required CI checks green, every commit verified on GitHub, title OK, no conflicts; then the PR enters the merge queue | `just merge` (`scripts/merge.sh`) |
 | Rust and Python dependency licences on the allowlist | `just lint`, the CI `rust` job and the `quick-checks` job's `licences` step, nightly audit (`cargo deny`, `scripts/check_licences.py`) |
 | Container images (relay, directory) free of fixable HIGH and CRITICAL vulnerabilities | CI `image` job and nightly `image-scan` job (Trivy, `.github/actions/scan-image`); not part of `ci-ok`; accepted CVEs in `.trivyignore.yaml` |
-| PR required, `ci-ok` green and up to date, squash-only, linear history, signed commits, no force-push or deletion | GitHub ruleset (`.github/rulesets/main.json`) |
+| PR required, `ci-ok` green on the PR and again in the merge queue (which builds it on top of `main`), squash-only, linear history, signed commits, no force-push or deletion | GitHub ruleset (`.github/rulesets/main.json`) |
 
 The required checks are listed in `.github/required-checks.txt`, currently
 only `ci-ok`, which aggregates every CI job. After changing that file or the
