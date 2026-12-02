@@ -13,6 +13,7 @@
 use agentconnect_core::group::{MessageHeader, MessageKind};
 use serde_json::Value;
 
+use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::{envelope, pyb64};
 
 /// Where a delivered envelope goes.
@@ -153,6 +154,139 @@ pub fn before_core<E>(
         return BeforeCore::OutOfEpoch { flagged };
     }
     BeforeCore::Process { ct, flagged }
+}
+
+/// The runtime's side of finishing a processed group message.
+pub trait Finishing {
+    /// The inbox state of `sender`'s message `msg_id`, if recorded.
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String>;
+
+    /// Finish what follows a recorded message's effects
+    /// (`_settle_recorded`); idempotent.
+    fn settle_recorded(&self, env: &Value);
+
+    /// Whether this instance holds the group and it is active.
+    fn group_active(&self, group_id: &str) -> bool;
+
+    /// In one transaction (`_apply`): record the message as dropped.
+    ///
+    /// # Errors
+    ///
+    /// The transaction's failure.
+    fn apply_dropped(&self, path: &str, env: &Value) -> Result<String, Failure>;
+
+    /// In one transaction (`_apply`): the message's effects (`_effects`);
+    /// the inbox state recorded.
+    ///
+    /// # Errors
+    ///
+    /// The effects' failure; they rolled back.
+    fn apply_effects(&self, path: &str, env: &Value, from_relay: bool) -> Result<String, Failure>;
+
+    /// The cached view follows the core again (`_refresh`), whatever fails.
+    fn refresh(&self, group_id: &str);
+
+    /// The message fails alone (`_fail_message`); the state recorded.
+    fn fail_message<'a>(
+        &'a self,
+        env: &'a Value,
+        failure: Failure,
+    ) -> BoxFuture<'a, Result<String, Failure>>;
+
+    /// Consume the message's journal entry (the core's refusals ignored).
+    ///
+    /// # Errors
+    ///
+    /// Any other failure.
+    fn consume(&self, env: &Value) -> Result<(), Failure>;
+
+    /// Wake the delivery workers.
+    fn wake_delivery(&self);
+
+    /// Whether the group's pending messages are past their limits.
+    fn pending_over(&self, group_id: &str) -> bool;
+
+    /// Keep the relay's copy of the message until later.
+    fn mark_unacked(&self, sender: &str, msg_id: &str);
+
+    /// Ack the relay's copy.
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
+
+    /// Tell whoever waits on the runtime that something happened.
+    fn pulse(&self);
+}
+
+/// A message is recorded in `state`: the relay's copy can go, unless it is
+/// pending while its group's pending messages are past their limits; then
+/// it stays at the relay until delivered or drained (`_ack_recorded`).
+pub async fn ack_recorded<F: Finishing + ?Sized>(
+    f: &F,
+    sender: &str,
+    msg_id: &str,
+    group_id: Option<&str>,
+    state: Option<&str>,
+) {
+    if state == Some("pending")
+        && let Some(group_id) = group_id
+        && f.pending_over(group_id)
+    {
+        f.mark_unacked(sender, msg_id);
+        f.wake_delivery();
+        return;
+    }
+    f.ack(msg_id).await;
+}
+
+/// Record what a processed group message means, once, then consume its
+/// journal entry and ack the relay (`Engine._finish`, ADR-004). The inbox
+/// row is written in the same transaction as every other effect, so it
+/// marks the entry as applied: a replay after a crash that followed that
+/// transaction only consumes the entry.
+///
+/// # Errors
+///
+/// A transient failure of the effects (the entry stays pending: retried,
+/// or replayed), or one recording the message failed.
+pub async fn finish<F: Finishing + ?Sized>(
+    f: &F,
+    env: &Value,
+    from_relay: bool,
+    path: &str,
+) -> Result<(), Failure> {
+    let (group_id, sender, msg_id) = (
+        text(env, "group_id").unwrap_or_default(),
+        text(env, "sender").unwrap_or_default(),
+        text(env, "msg_id").unwrap_or_default(),
+    );
+    let mut state = f.inbox_state(sender, msg_id);
+    if state.is_some() {
+        f.settle_recorded(env);
+    } else if !f.group_active(group_id) {
+        state = Some(f.apply_dropped(path, env)?);
+    } else {
+        state = Some(match f.apply_effects(path, env, from_relay) {
+            Ok(state) => state,
+            Err(failure) => {
+                // The effects rolled back, but the cached view must follow
+                // the core now: local decisions use it.
+                f.refresh(group_id);
+                if matches!(failure.kind, Kind::Transient | Kind::WaitsUnbounded) {
+                    return Err(failure);
+                }
+                // It would fail the same way on every retry and replay.
+                f.fail_message(env, failure).await?
+            }
+        });
+    }
+    f.consume(env)?;
+    if state.as_deref() == Some("pending") {
+        f.wake_delivery();
+    }
+    if from_relay {
+        ack_recorded(f, sender, msg_id, Some(group_id), state.as_deref()).await;
+    }
+    f.pulse();
+    Ok(())
 }
 
 #[cfg(test)]
