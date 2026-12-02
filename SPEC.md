@@ -1986,7 +1986,8 @@ With `freshness = {"interval": T, "identities": k}`:
   message of its current epoch. `at` is its clock at sending; the sender's
   leaf signs it with the rest of the message, so the relay can't change it.
 - **A beacon counts for `2T`.** A beacon that decrypts and authenticates,
-  received at local time `r`, counts from `min(r, at + S)` for `2T`, where
+  received at `r`, this instance's own wall clock in unix seconds, counts
+  from `min(r, at + S)` for `2T`, where
   `S = T / 2` is the allowance for clock skew between members. A beacon
   whose `at` is later than `r + S` doesn't count, and the receiver SHOULD
   tell its human that the sender's clock is ahead. A beacon counts whatever
