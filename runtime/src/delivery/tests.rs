@@ -61,6 +61,8 @@ struct FakeAdapter {
     /// Messages whose handler acks only once the test releases `hold_gate`.
     held: Mutex<Vec<String>>,
     hold_gate: Arc<Notify>,
+    /// Groups the workers reported a handler ignoring its cancellation for.
+    ignored: Mutex<Vec<String>>,
 }
 
 impl FakeAdapter {
@@ -91,7 +93,7 @@ impl Adapter for Arc<FakeAdapter> {
         "fake"
     }
 
-    fn deliver(&self, delivery: Delivery) -> BoxFuture<Outcome> {
+    fn deliver(&self, delivery: Delivery) -> Handover {
         lock(&self.calls).push(delivery.msg_id.clone());
         let answer = lock(&self.script)
             .get_mut(&delivery.msg_id)
@@ -108,6 +110,7 @@ impl Adapter for Arc<FakeAdapter> {
         let hold = lock(&self.held)
             .contains(&delivery.msg_id)
             .then(|| self.hold_gate.clone());
+        let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
         running.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             if let Some(hold) = hold {
@@ -122,13 +125,23 @@ impl Adapter for Arc<FakeAdapter> {
             }
             running.fetch_sub(1, Ordering::SeqCst);
             stopped.notify_waiters();
+            let _ = stopped_tx.send(());
         });
         let mut cancel = Cancel(Some(cancel_tx));
-        Box::pin(async move {
-            let outcome = done_rx.await.unwrap_or(Outcome::Retry);
-            cancel.disarm();
-            outcome
-        })
+        Handover {
+            outcome: Box::pin(async move {
+                let outcome = done_rx.await.unwrap_or(Outcome::Retry);
+                cancel.disarm();
+                outcome
+            }),
+            stopped: Box::pin(async move {
+                let _ = stopped_rx.await;
+            }),
+        }
+    }
+
+    fn ignored_cancel(&self, group: &str) {
+        lock(&self.ignored).push(group.into());
     }
 
     fn idle(&self) -> BoxFuture<()> {
@@ -161,6 +174,7 @@ fn setup() -> Setup {
         timeout: Duration::from_secs(10),
         retry_base: Duration::from_secs(1),
         retry_cap: Duration::from_secs(4),
+        cancel_grace: Duration::from_secs(5),
     };
     let deliveries = Deliveries::new(
         inbox.clone(),
@@ -252,6 +266,8 @@ async fn a_handler_past_its_timeout_is_cancelled_and_retried() {
     s.timer.advance(Duration::from_secs(10));
     settle().await;
     assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 1);
+    s.adapter.stop_gate.notify_waiters(); // it stops within the cancel grace
+    settle().await;
     s.timer.advance(Duration::from_secs(1));
     settle().await;
     assert_eq!(calls(&s), ["m1", "m1"]);
@@ -283,18 +299,18 @@ async fn close_cancels_after_the_grace_and_waits_for_the_handler_to_stop() {
     settle().await;
     let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
     tokio::select! {
-        () = &mut closing => panic!("closed while the handler runs, within the grace"),
+        _ = &mut closing => panic!("closed while the handler runs, within the grace"),
         () = settle() => {}
     }
     assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 0, "not yet");
     s.timer.advance(Duration::from_secs(30));
     tokio::select! {
-        () = &mut closing => panic!("closed while a cancelled handler still runs"),
+        _ = &mut closing => panic!("closed while a cancelled handler still runs"),
         () = settle() => {}
     }
     assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 1);
     s.adapter.stop_gate.notify_waiters();
-    closing.await;
+    assert!(closing.await, "every handler stopped");
     assert_eq!(s.adapter.running.load(Ordering::SeqCst), 0);
 }
 
@@ -310,25 +326,173 @@ async fn close_lets_a_handler_that_finishes_within_the_grace_finish() {
     settle().await;
     let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
     tokio::select! {
-        () = &mut closing => panic!("closed while the handler runs"),
+        _ = &mut closing => panic!("closed while the handler runs"),
         () = settle() => {}
     }
     s.adapter.hold_gate.notify_waiters();
-    closing.await;
+    assert!(closing.await, "every handler stopped");
     assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 0);
     assert_eq!(lock(&s.inbox.handled).len(), 1, "m1 handled");
     assert_eq!(calls(&s), ["m1"], "m2 never started: closing");
+}
+
+type CloseFn = Box<dyn Fn() + Send + Sync>;
+
+/// [`FakeInbox`], but the first `next()` that finds a delivery first runs
+/// a close to the end, from another thread: close lands after the worker
+/// looked for work and before it hands the delivery over.
+struct RacyInbox {
+    inner: Arc<FakeInbox>,
+    close: std::sync::OnceLock<CloseFn>,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl Inbox for Arc<RacyInbox> {
+    fn next(&self, group: &str, adapter: &str, after: u64) -> Option<Delivery> {
+        let d = self.inner.next(group, adapter, after);
+        if d.is_some()
+            && !self.fired.swap(true, Ordering::SeqCst)
+            && let Some(close) = self.close.get()
+        {
+            close();
+        }
+        d
+    }
+
+    fn handled(&self, seq: u64, adapter: &str, outcome: Outcome) {
+        self.inner.handled(seq, adapter, outcome);
+    }
+}
+
+/// Spike A, condition 4: a close between the worker's look for work and
+/// its hand-over is never missed. Once close has returned, no handler
+/// starts.
+#[tokio::test(flavor = "current_thread")]
+async fn no_handler_starts_after_close_returned() {
+    let clock = Arc::new(FakeClock::default());
+    let timer = Arc::new(ManualTimer::new(clock.clone()));
+    let adapter = Arc::new(FakeAdapter::default());
+    adapter.answer("m1", &[None]);
+    let inbox = Arc::new(RacyInbox {
+        inner: Arc::new(FakeInbox::default()),
+        close: std::sync::OnceLock::new(),
+        fired: std::sync::atomic::AtomicBool::new(false),
+    });
+    inbox.inner.add(1, "g", "m1");
+    let deliveries = Arc::new(
+        Deliveries::new(
+            inbox.clone(),
+            vec![Arc::new(adapter.clone()) as Arc<dyn Adapter>],
+            clock,
+            timer,
+            Settings::default(),
+            Rng::for_test("close-race"),
+        )
+        .unwrap(),
+    );
+    let calls_at_close = Arc::new(AtomicUsize::new(usize::MAX));
+    let (d, a, at) = (deliveries.clone(), adapter.clone(), calls_at_close.clone());
+    let _ = inbox.close.set(Box::new(move || {
+        let (d, a, at) = (d.clone(), a.clone(), at.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(d.close(Duration::ZERO));
+            at.store(lock(&a.calls).len(), Ordering::SeqCst);
+        })
+        .join()
+        .unwrap();
+    }));
+    deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    assert_eq!(calls_at_close.load(Ordering::SeqCst), 0);
+    assert!(
+        lock(&adapter.calls).is_empty(),
+        "nothing handed over after close"
+    );
+    assert_eq!(adapter.running.load(Ordering::SeqCst), 0);
+}
+
+/// A handler that ignores its cancellation after a timeout is left
+/// running, at most one per group: the next timeout waits for its own
+/// handler instead of starting a third (callback.py's rule).
+#[tokio::test(flavor = "current_thread")]
+async fn handlers_that_ignore_cancel_dont_pile_up() {
+    let s = setup();
+    s.adapter.answer("m1", &[None; 8]);
+    s.inbox.add(1, "g", "m1");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    for _ in 0..5 {
+        for step in [10, 5, 4] {
+            s.timer.advance(Duration::from_secs(step));
+            settle().await;
+        }
+    }
+    assert_eq!(calls(&s), ["m1", "m1"], "one abandoned, one waited for");
+    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 2);
+    assert_eq!(*lock(&s.adapter.ignored), ["g"], "told once");
+    s.adapter.stop_gate.notify_waiters();
+    settle().await;
+    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 0);
+    s.timer.advance(Duration::from_secs(4));
+    settle().await;
+    assert_eq!(calls(&s).len(), 3, "retried once the handler stopped");
+}
+
+/// A cancelled handler that stops within the cancel grace after a timeout
+/// isn't reported, and the delivery is retried after the backoff.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_handler_that_stops_in_time_isnt_reported() {
+    let s = setup();
+    s.adapter.answer("m1", &[None, Some(Outcome::Ack)]);
+    s.inbox.add(1, "g", "m1");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    s.timer.advance(Duration::from_secs(10));
+    settle().await;
+    s.adapter.stop_gate.notify_waiters();
+    settle().await;
+    s.timer.advance(Duration::from_secs(4));
+    settle().await;
+    assert_eq!(calls(&s), ["m1", "m1"]);
+    assert!(lock(&s.adapter.ignored).is_empty());
+    assert_eq!(lock(&s.inbox.handled).len(), 1);
+}
+
+/// Close tells its caller when a handler ignored its cancellation: it
+/// gives up after the cancel grace and returns false.
+#[tokio::test(flavor = "current_thread")]
+async fn close_returns_false_when_a_handler_ignores_its_cancellation() {
+    let s = setup();
+    s.adapter.answer("m1", &[None]);
+    s.inbox.add(1, "g", "m1");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
+    for step in [30, 5] {
+        tokio::select! {
+            _ = &mut closing => panic!("closed early"),
+            () = settle() => {}
+        }
+        s.timer.advance(Duration::from_secs(step));
+    }
+    assert!(!closing.await, "a handler is still running");
+    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn the_defaults_are_the_python_runtimes_and_bad_settings_are_refused() {
     let d = Settings::default();
     assert_eq!(
-        (d.timeout, d.retry_base, d.retry_cap),
+        (d.timeout, d.retry_base, d.retry_cap, d.cancel_grace),
         (
             Duration::from_secs(120),
             Duration::from_secs(1),
-            Duration::from_secs(300)
+            Duration::from_secs(300),
+            Duration::from_secs(5)
         )
     );
     let clock = Arc::new(FakeClock::default());

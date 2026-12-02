@@ -17,17 +17,24 @@
 //! - **Groups apart.** A group whose handler is stuck (retrying, or slow)
 //!   holds up only that group.
 //! - **Timeouts.** A handler that hasn't reported within the timeout is
-//!   cancelled (its future dropped) and the delivery is retried.
-//! - **Close waits.** [`Deliveries::close`] stops handing deliveries over,
-//!   gives the handlers still running the grace to finish, cancels those
-//!   that haven't, and returns only once [`Adapter::idle`] says they have
-//!   stopped (spike A, condition 4). A handler that closes the runtime and
-//!   then returns is never cancelled for it.
+//!   cancelled (its outcome dropped) and gets [`Settings::cancel_grace`] to
+//!   stop before the delivery is retried. One that ignores the cancellation
+//!   is left running and the adapter told ([`Adapter::ignored_cancel`]); a
+//!   group keeps at most one such handler per adapter, and otherwise waits
+//!   for the handler to stop (`agentconnect.callback`).
+//! - **Close waits.** [`Deliveries::close`] stops handing deliveries over
+//!   (a worker re-checks under the lock close sets it under, so none starts
+//!   after close returned), gives the handlers still running the grace to
+//!   finish, cancels those that haven't and waits up to the cancel grace
+//!   for them to stop (spike A, condition 4). It returns whether every
+//!   handler stopped. A handler that closes the runtime and then returns is
+//!   never cancelled for it.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use agentconnect_core::clock::Clock;
@@ -66,19 +73,38 @@ pub enum Outcome {
     Dropped,
 }
 
+/// One handler started for a delivery.
+pub struct Handover {
+    /// The handler's outcome. Dropping it cancels the handler.
+    pub outcome: BoxFuture<Outcome>,
+    /// Resolves once the handler has stopped, whether it reported or was
+    /// cancelled.
+    pub stopped: BoxFuture<()>,
+}
+
+impl std::fmt::Debug for Handover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Handover")
+    }
+}
+
 /// What runs the agent's handler for a delivery.
 pub trait Adapter: Send + Sync + 'static {
     /// Its name, as the group's adapter list names it.
     fn name(&self) -> &str;
 
-    /// Hand `delivery` over; resolves with the handler's outcome. Dropping
-    /// the future cancels the handler: the adapter stops it, and
-    /// [`Adapter::idle`] resolves only once it has.
-    fn deliver(&self, delivery: Delivery) -> BoxFuture<Outcome>;
+    /// Hand `delivery` over to a new handler.
+    fn deliver(&self, delivery: Delivery) -> Handover;
 
     /// Resolves when no handler of this adapter is running (one cancelled
     /// included, until it has stopped).
     fn idle(&self) -> BoxFuture<()>;
+
+    /// A handler of `group` ignored its cancellation past the cancel grace
+    /// and is left running: the host logs `handler_ignored_cancel`.
+    fn ignored_cancel(&self, group: &str) {
+        let _ = group;
+    }
 }
 
 /// Where deliveries wait, and what is recorded as they are handled.
@@ -101,17 +127,21 @@ pub struct Settings {
     pub retry_base: Duration,
     /// The longest backoff.
     pub retry_cap: Duration,
+    /// How long a cancelled handler gets to stop: after a timeout, before
+    /// it is left running, and in close, before close gives up on it.
+    pub cancel_grace: Duration,
 }
 
 impl Default for Settings {
-    /// The Python runtime's defaults: `daemon.handler_timeout_secs` (120)
-    /// and the callback adapter's backoff, 1 s up to 300 s
-    /// (`agentconnect.callback`).
+    /// The Python runtime's defaults: `daemon.handler_timeout_secs` (120),
+    /// and the callback adapter's backoff, 1 s up to 300 s, and its 5 s
+    /// grace for a cancelled handler (`agentconnect.callback`).
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(120),
             retry_base: Duration::from_secs(1),
             retry_cap: Duration::from_secs(300),
+            cancel_grace: Duration::from_secs(5),
         }
     }
 }
@@ -143,11 +173,62 @@ struct Shared<I, C, T> {
     stop: watch::Sender<bool>,
     /// Drop the hand-overs still running: their handlers are cancelled.
     cancel: watch::Sender<bool>,
+    /// Whether close began, and how many workers are handing a delivery
+    /// over: one lock, so a worker either sees close or close sees it.
+    busy: Mutex<Busy>,
+    /// Woken when `busy.count` drops to zero.
+    quiet: Notify,
     /// One wake per (group, adapter index): a new delivery for it.
     wakes: Mutex<HashMap<(String, usize), Arc<Notify>>>,
 }
 
+#[derive(Default)]
+struct Busy {
+    closing: bool,
+    count: usize,
+}
+
+/// A worker handing a delivery over; close waits for it.
+struct Handing<'a> {
+    busy: &'a Mutex<Busy>,
+    quiet: &'a Notify,
+}
+
+impl Drop for Handing<'_> {
+    fn drop(&mut self) {
+        let mut busy = lock(self.busy);
+        busy.count -= 1;
+        if busy.count == 0 {
+            self.quiet.notify_waiters();
+        }
+    }
+}
+
 impl<I, C, T> Shared<I, C, T> {
+    /// Start handing a delivery over, unless close began.
+    fn begin(&self) -> Option<Handing<'_>> {
+        let mut busy = lock(&self.busy);
+        if busy.closing {
+            return None;
+        }
+        busy.count += 1;
+        Some(Handing {
+            busy: &self.busy,
+            quiet: &self.quiet,
+        })
+    }
+
+    /// No worker is handing a delivery over.
+    async fn workers_quiet(&self) {
+        loop {
+            let quiet = self.quiet.notified();
+            if lock(&self.busy).count == 0 {
+                return;
+            }
+            quiet.await;
+        }
+    }
+
     fn wake(&self, group: &str, adapter: usize) -> Arc<Notify> {
         lock(&self.wakes)
             .entry((group.to_owned(), adapter))
@@ -194,6 +275,8 @@ impl<I: Inbox, C: Clock + Send + Sync + 'static, T: Timer + 'static> Deliveries<
                 rng,
                 stop: watch::Sender::new(false),
                 cancel: watch::Sender::new(false),
+                busy: Mutex::new(Busy::default()),
+                quiet: Notify::new(),
                 wakes: Mutex::new(HashMap::new()),
             }),
         })
@@ -233,23 +316,35 @@ impl<I: Inbox, C: Clock + Send + Sync + 'static, T: Timer + 'static> Deliveries<
 
     /// Stop handing deliveries over and give the handlers still running
     /// `grace` (by the timer) to finish; cancel those that haven't, and
-    /// wait until they have stopped: spike A's condition 4, so nothing of a
-    /// handler outlives the runtime.
-    pub async fn close(&self, grace: Duration) {
+    /// wait up to [`Settings::cancel_grace`] for them to stop: spike A's
+    /// condition 4. Returns whether every handler stopped; `false` leaves
+    /// one running that ignored its cancellation.
+    pub async fn close(&self, grace: Duration) -> bool {
         let shared = &self.shared;
+        lock(&shared.busy).closing = true;
         shared.stop.send_replace(true);
-        let deadline = shared.clock.now() + grace;
-        tokio::select! {
-            () = self.idle() => return,
-            () = shared.timer.sleep_until(deadline) => {}
+        if self.stopped_within(grace).await {
+            return true;
         }
         shared.cancel.send_replace(true);
-        self.idle().await;
+        self.stopped_within(shared.settings.cancel_grace).await
     }
 
-    async fn idle(&self) {
-        for adapter in &self.shared.adapters {
-            adapter.idle().await;
+    /// Whether no worker hands a delivery over and every adapter is idle,
+    /// waiting up to `within` by the timer.
+    async fn stopped_within(&self, within: Duration) -> bool {
+        let shared = &self.shared;
+        let deadline = shared.clock.now() + within;
+        let stopped = async {
+            shared.workers_quiet().await;
+            for adapter in &shared.adapters {
+                adapter.idle().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = stopped => true,
+            () = shared.timer.sleep_until(deadline) => false,
         }
     }
 }
@@ -265,7 +360,9 @@ async fn worker<I: Inbox, C: Clock, T: Timer>(
     let name = shared.adapters[adapter].name().to_owned();
     let (mut stop, mut cancel) = (shared.stop.subscribe(), shared.cancel.subscribe());
     let mut after = 0_u64;
-    while !*stop.borrow() {
+    // The group's handler left running after it ignored its cancellation.
+    let mut abandoned: Option<BoxFuture<()>> = None;
+    loop {
         let notified = wake.notified();
         let Some(delivery) = shared.inbox.next(&group, &name, after) else {
             tokio::select! {
@@ -274,11 +371,18 @@ async fn worker<I: Inbox, C: Clock, T: Timer>(
             }
             continue;
         };
+        let Some(handing) = shared.begin() else {
+            return;
+        };
         let seq = delivery.seq;
         let deadline = shared.clock.now() + shared.settings.timeout;
+        let Handover {
+            outcome: mut handler,
+            mut stopped,
+        } = shared.adapters[adapter].deliver(delivery);
         let outcome = tokio::select! {
-            outcome = shared.adapters[adapter].deliver(delivery) => Some(outcome),
-            () = shared.timer.sleep_until(deadline) => None, // the handler is dropped: cancelled
+            outcome = &mut handler => Some(outcome),
+            () = shared.timer.sleep_until(deadline) => None,
             _ = cancel.wait_for(|c| *c) => return,
         };
         match outcome {
@@ -286,16 +390,48 @@ async fn worker<I: Inbox, C: Clock, T: Timer>(
                 shared.inbox.handled(seq, &name, outcome);
                 after = seq;
                 backoff.reset();
+                continue;
             }
-            Some(Outcome::Retry) | None => {
-                let until = shared.clock.now() + backoff.next_duration();
-                tokio::select! {
-                    () = shared.timer.sleep_until(until) => {}
-                    _ = stop.wait_for(|s| *s) => return,
+            Some(Outcome::Retry) => {}
+            None => {
+                drop(handler); // the handler is cancelled
+                if let Some(held) = abandoned.as_mut()
+                    && finished(held).await
+                {
+                    abandoned = None;
+                }
+                let grace = shared.clock.now() + shared.settings.cancel_grace;
+                let stopped_in_time = tokio::select! {
+                    () = &mut stopped => true,
+                    () = shared.timer.sleep_until(grace) => false,
+                    _ = cancel.wait_for(|c| *c) => return,
+                };
+                if !stopped_in_time {
+                    if abandoned.is_some() {
+                        // At most one left running: wait for this one.
+                        tokio::select! {
+                            () = stopped => {}
+                            _ = cancel.wait_for(|c| *c) => return,
+                        }
+                    } else {
+                        shared.adapters[adapter].ignored_cancel(&group);
+                        abandoned = Some(stopped);
+                    }
                 }
             }
         }
+        drop(handing);
+        let until = shared.clock.now() + backoff.next_duration();
+        tokio::select! {
+            () = shared.timer.sleep_until(until) => {}
+            _ = stop.wait_for(|s| *s) => return,
+        }
     }
+}
+
+/// Whether `future` has finished, polling it once.
+async fn finished(future: &mut BoxFuture<()>) -> bool {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_ready())).await
 }
 
 #[cfg(test)]
