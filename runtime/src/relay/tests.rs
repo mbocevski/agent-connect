@@ -797,3 +797,146 @@ async fn a_full_channel_holds_the_link_and_loses_nothing() {
     link.stop();
     running.await.unwrap();
 }
+
+/// While the engine is full only the socket read waits: frames still go
+/// out, and a request ends within [`REQUEST_TIMEOUT`] even when its answer
+/// is stuck behind the full channel.
+#[tokio::test]
+async fn a_full_engine_holds_only_the_read() {
+    let w = world("relay-full-writes");
+    let (link, mut incoming, frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for n in 0..FRAME_QUEUE + 50 {
+        say(&peer, &json!({"t": "deliver", "n": n}));
+    }
+    for _ in 0..2000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(frames.len(), FRAME_QUEUE);
+
+    // An ack is written at once.
+    link.send(&json!({"t": "ack", "n": 0})).await.unwrap();
+    assert_eq!(next(&mut peer).await["t"], "ack");
+
+    // A request is written, and its answer waits behind the full channel:
+    // it ends at the deadline all the same.
+    let l = Arc::clone(&link);
+    let req = tokio::spawn(async move {
+        l.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    say(&peer, &json!({"t": "accepted", "msg_id": "m1"}));
+    for _ in 0..2000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!req.is_finished());
+    w.timer.advance(REQUEST_TIMEOUT);
+    let got = req.await.unwrap();
+    assert_eq!(
+        got,
+        Err(RelayError::NotConnected("no reply from relay".into()))
+    );
+    drop(frames);
+    link.stop();
+}
+
+/// An engine that acks each frame it takes, through a drain larger than
+/// the channel: every frame is handled and every ack reaches the relay.
+#[tokio::test]
+async fn an_engine_that_acks_each_frame_handles_a_large_drain() {
+    let w = world("relay-acking");
+    let (link, mut incoming, mut frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let l = Arc::clone(&link);
+    let handled = Arc::new(AtomicU64::new(0));
+    let h = Arc::clone(&handled);
+    let engine = tokio::spawn(async move {
+        while let Some(f) = frames.recv().await {
+            l.send(&json!({"t": "ack", "n": f["n"]})).await.unwrap();
+            h.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    for n in 0..1000 {
+        say(&peer, &json!({"t": "deliver", "n": n}));
+    }
+    for n in 0..1000 {
+        assert_eq!(next(&mut peer).await["n"], n);
+    }
+    assert_eq!(handled.load(Ordering::SeqCst), 1000);
+    link.stop();
+    engine.abort();
+}
+
+#[test]
+fn a_refused_relay_url_shows_no_userinfo_path_or_query() {
+    let err = check_relay_url("ws://user:pw@relay.example.org:8080/v0/ws?t=x", "wss", "ws")
+        .unwrap_err()
+        .to_string();
+    assert!(err.ends_with(": ws://relay.example.org:8080"), "{err}");
+    for hidden in ["user", "pw", "/v0", "t=x"] {
+        assert!(!err.contains(hidden), "{err}");
+    }
+    let err = check_relay_url("user:pw@relay.example.org", "wss", "ws").unwrap_err();
+    assert_eq!(err.to_string(), "bad_relay_url: not a URL");
+}
+
+/// An engine that dropped its end: its frames are dropped, and answers
+/// still reach their requests.
+#[tokio::test]
+async fn a_gone_engine_drops_its_frames_and_answers_still_arrive() {
+    let w = world("relay-engine-gone");
+    let (link, mut incoming, frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    drop(frames);
+    // The first fills the slot the link already held; the second finds the
+    // engine gone.
+    say(&peer, &json!({"t": "deliver", "n": 0}));
+    say(&peer, &json!({"t": "deliver", "n": 1}));
+    let l = Arc::clone(&link);
+    let req = tokio::spawn(async move {
+        l.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    say(&peer, &json!({"t": "accepted", "msg_id": "m1"}));
+    assert_eq!(req.await.unwrap().unwrap()["t"], "accepted");
+    link.stop();
+}
+
+/// A frame queued as the link stops is never written, and says so; a
+/// request whose waiter another request for its `msg_id` replaced ends.
+#[tokio::test]
+async fn frames_the_link_drops_end_their_callers() {
+    let w = world("relay-dropped");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+
+    let (l1, l2) = (Arc::clone(&link), Arc::clone(&link));
+    let first = tokio::spawn(async move {
+        l1.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    let second = tokio::spawn(async move {
+        l2.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    let down = Err(RelayError::NotConnected("relay link is down".into()));
+    assert_eq!(first.await.unwrap(), down);
+    // Both end; callers never run two requests with one `msg_id` at once.
+    assert_eq!(second.await.unwrap(), down);
+
+    // Queued, then stopped before the link runs again: the stop comes first.
+    let frame = json!({"t": "ack"});
+    let mut ack = Box::pin(link.send(&frame));
+    let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(ack.as_mut().poll(cx))).await;
+    assert!(polled.is_pending());
+    link.stop();
+    assert_eq!(ack.await, down.map(|_: Value| ()));
+}

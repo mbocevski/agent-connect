@@ -89,17 +89,19 @@ fn loopback(host: &str) -> bool {
 ///
 /// [`RelayError::Refused`] with `bad_relay_url`.
 pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), RelayError> {
-    let bad = |why: &str| {
-        Err(RelayError::refused(
-            "bad_relay_url",
-            format!("{why}: {url}"),
-        ))
-    };
+    // The URL's userinfo, path and query never go into the error: only its
+    // scheme, host and port.
     let Some((scheme, rest)) = url.split_once("://") else {
-        return bad("not a URL");
+        return Err(RelayError::refused("bad_relay_url", "not a URL"));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let bad = |why: &str| {
+        Err(RelayError::refused(
+            "bad_relay_url",
+            format!("{why}: {scheme}://{host_port}"),
+        ))
+    };
     let host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
         None => host_port.split(':').next().unwrap_or_default(),
@@ -336,10 +338,16 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             .unwrap_or_else(PoisonError::into_inner)
             .reset();
         self.connected.send_replace(true);
+        // A slot in the engine's channel, reserved before the socket is read:
+        // while the engine is full only the read waits, and writes go on.
+        let mut slot: Option<mpsc::Permit<'_, Value>> = None;
+        // The engine dropped its end: its frames are dropped from then on.
+        let mut engine_gone = false;
         loop {
             // A connection reads and writes with `&mut`: each turn waits for
             // either, and a read cut short by a write is read again next turn
-            // (`Connection::recv` must be cancel-safe).
+            // (`Connection::recv` must be cancel-safe; so is `reserve`).
+            let can_read = slot.is_some() || engine_gone;
             tokio::select! {
                 biased;
                 () = until_stopped(&mut stopped) => return Down::Stopped,
@@ -353,12 +361,21 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                         return Down::Broken;
                     }
                 }
-                got = conn.recv() => match got {
-                    Ok(Some(raw)) => tokio::select! {
-                        // A full channel holds the link here: it reads no
-                        // more until the engine takes a frame.
-                        () = self.dispatch(&raw) => {}
-                        () = until_stopped(&mut stopped) => return Down::Stopped,
+                reserved = self.frames.reserve(), if !can_read => match reserved {
+                    Ok(permit) => slot = Some(permit),
+                    Err(_) => engine_gone = true,
+                },
+                got = conn.recv(), if can_read => match got {
+                    Ok(Some(raw)) => match self.route(&raw) {
+                        Route::Engine(frame) => {
+                            if let Some(permit) = slot.take() {
+                                permit.send(frame);
+                            }
+                        }
+                        Route::Answer(waiter, frame) => {
+                            let _ = waiter.send(Ok(frame));
+                        }
+                        Route::Dropped => {}
                     },
                     Ok(None) | Err(_) => return Down::Broken,
                 },
@@ -422,18 +439,6 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         }
     }
 
-    async fn dispatch(&self, raw: &str) {
-        match self.route(raw) {
-            Route::Engine(frame) => {
-                let _ = self.frames.send(frame).await;
-            }
-            Route::Answer(waiter, frame) => {
-                let _ = waiter.send(Ok(frame));
-            }
-            Route::Dropped => {}
-        }
-    }
-
     /// Where a frame goes: decided under the link's lock, which is released
     /// before anything waits.
     fn route(&self, raw: &str) -> Route {
@@ -482,12 +487,23 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     }
 
     /// Send `frame` without waiting for an answer (acks). Resolves once it
-    /// is written.
+    /// is written, or after [`REQUEST_TIMEOUT`] (the frame may still be
+    /// written later).
     ///
     /// # Errors
     ///
-    /// [`RelayError::NotConnected`] if the link is down or the write fails.
+    /// [`RelayError::NotConnected`] if the link is down, the write fails or
+    /// doesn't happen in time.
     pub async fn send(&self, frame: &Value) -> Result<(), RelayError> {
+        tokio::select! {
+            sent = self.write(frame) => sent,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
+                Err(RelayError::NotConnected("relay write timed out".into()))
+            }
+        }
+    }
+
+    async fn write(&self, frame: &Value) -> Result<(), RelayError> {
         let outbound = self
             .link()
             .outbound
@@ -510,9 +526,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     ///
     /// # Errors
     ///
-    /// [`RelayError::NotConnected`] if the link is down, drops, or the relay
-    /// doesn't answer in [`REQUEST_TIMEOUT`] (send the same frame again);
-    /// [`RelayError::Refused`] for an `error` answer.
+    /// [`RelayError::NotConnected`] if the link is down, drops, or the frame
+    /// isn't written and answered within [`REQUEST_TIMEOUT`] of the call
+    /// (send the same frame again); [`RelayError::Refused`] for an `error`
+    /// answer.
     pub async fn request(
         &self,
         frame: &Value,
@@ -527,17 +544,20 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             }
             link.pending.insert(msg_id.to_owned(), tx);
         }
-        let result = async {
-            self.send(frame).await?;
+        let exchange = async {
+            self.write(frame).await?;
             on_sent();
-            tokio::select! {
-                got = answer => got.unwrap_or_else(|_| Err(RelayError::NotConnected("relay link is down".into()))),
-                () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
-                    Err(RelayError::NotConnected("no reply from relay".into()))
-                }
+            answer
+                .await
+                .unwrap_or_else(|_| Err(RelayError::NotConnected("relay link is down".into())))
+        };
+        // One deadline for the write and the answer together.
+        let result = tokio::select! {
+            got = exchange => got,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
+                Err(RelayError::NotConnected("no reply from relay".into()))
             }
-        }
-        .await;
+        };
         self.link().pending.remove(msg_id);
         let reply = result?;
         if reply.get("t").and_then(Value::as_str) == Some("error") {
