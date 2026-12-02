@@ -130,15 +130,23 @@ name = "agentconnect-runtime"
 version = "0.1.0-alpha.5.dev.0"
 dependencies = [
  "agentconnect-core",
+ "agentconnect-relay",
  "agentconnect-runtime",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "proptest",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "zeroize",
 ]
 
@@ -4365,7 +4373,11 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.30.0",
 ]
 
@@ -4571,6 +4583,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.3",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror",
 ]

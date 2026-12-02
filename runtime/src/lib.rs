@@ -15,6 +15,9 @@
 //!   depth checks (`agentconnect.limits`)
 //! - [`policy`]: the safety policy's settings and decisions (SPEC §10),
 //!   with the store left out (`agentconnect.policy`)
+//! - [`relay`]: the relay client, its WebSocket session and signed REST
+//!   calls (`agentconnect.relay`), over [`platform::Transport`];
+//!   [`platform::NativeTransport`] is the native one
 //! - [`schemas`]: the schemas of the kinds that carry no content: controls,
 //!   Agent Cards and task cancellations (`agentconnect.schemas`)
 //!
@@ -63,4 +66,5 @@ pub mod identity;
 pub mod limits;
 pub mod platform;
 pub mod policy;
+pub mod relay;
 pub mod schemas;

@@ -1,0 +1,134 @@
+//! The native [`Transport`]: `tokio-tungstenite` for the relay's WebSocket
+//! and `hyper` for HTTP, both over rustls with the OS's root certificates.
+//!
+//! Not here yet: the HTTP proxy the Python runtime takes from the
+//! environment off loopback (ADR-011, phase 1c).
+
+use std::future::Future;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use super::transport::{Connection, HttpRequest, HttpResponse, Transport, TransportError};
+
+/// The largest frame or HTTP body read: the relay's frame cap (4 MiB).
+pub const MAX_BODY: usize = 4 << 20;
+/// How long a TCP connection may take to open.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Https = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// The network through the host's own sockets.
+#[derive(Debug, Clone)]
+pub struct NativeTransport {
+    http: Https,
+}
+
+impl NativeTransport {
+    /// A transport with the OS's root certificates.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Connection`] if no root certificate can be loaded.
+    pub fn new() -> Result<Self, TransportError> {
+        let mut tcp = HttpConnector::new();
+        tcp.enforce_http(false);
+        tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
+            .map_err(|e| TransportError::Connection(e.to_string()))?
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(tcp);
+        Ok(Self {
+            http: Client::builder(TokioExecutor::new()).build(https),
+        })
+    }
+}
+
+/// A WebSocket the native transport opened.
+#[derive(Debug)]
+pub struct NativeConnection {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl Connection for NativeConnection {
+    async fn send(&mut self, frame: String) -> Result<(), TransportError> {
+        self.ws
+            .send(Message::text(frame))
+            .await
+            .map_err(|e| TransportError::Connection(e.to_string()))
+    }
+
+    /// Cancel-safe: `next` takes nothing from the stream until it yields.
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        loop {
+            match self.ws.next().await {
+                None | Some(Ok(Message::Close(_))) => return Ok(None),
+                Some(Ok(Message::Text(text))) => return Ok(Some(text.as_str().to_owned())),
+                // Pings are answered by the library; the relay sends no
+                // binary frames (SPEC §8.2).
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(TransportError::Connection(e.to_string())),
+            }
+        }
+    }
+}
+
+impl Transport for NativeTransport {
+    type Conn = NativeConnection;
+
+    fn connect(
+        &self,
+        url: &str,
+    ) -> impl Future<Output = Result<Self::Conn, TransportError>> + Send {
+        let url = url.to_owned();
+        async move {
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MAX_BODY))
+                .max_frame_size(Some(MAX_BODY));
+            let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), true)
+                .await
+                .map_err(|e| TransportError::Connection(e.to_string()))?;
+            Ok(NativeConnection { ws })
+        }
+    }
+
+    fn request(
+        &self,
+        request: HttpRequest,
+    ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
+        let http = self.http.clone();
+        async move {
+            let failed = |e: &dyn std::fmt::Display| TransportError::Request(e.to_string());
+            let mut builder = hyper::Request::builder()
+                .method(request.method.as_str())
+                .uri(request.url.as_str());
+            for (name, value) in &request.headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            let req = builder
+                .body(Full::new(Bytes::from(request.body)))
+                .map_err(|e| failed(&e))?;
+            let response = http.request(req).await.map_err(|e| failed(&e))?;
+            let status = response.status().as_u16();
+            let body = Limited::new(response.into_body(), MAX_BODY)
+                .collect()
+                .await
+                .map_err(|e| failed(&e))?
+                .to_bytes()
+                .to_vec();
+            Ok(HttpResponse { status, body })
+        }
+    }
+}
