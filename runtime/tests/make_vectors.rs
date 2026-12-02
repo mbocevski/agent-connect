@@ -1,0 +1,267 @@
+//! Contract vector `testdata/runtime-make.json`: a received application
+//! message gets the same safety decision and becomes the same delivery as
+//! in the Python runtime (`Engine._make_delivery`): the same questions to
+//! the runtime in the same order, the same policy facts, and the same
+//! delivery text, byte for byte, except a body a schema reshaped, whose
+//! keys come in sorted order (see `runtime::make`). The Python side is
+//! `daemon/tests/test_runtime_vectors.py`.
+
+use std::sync::Mutex;
+
+use agentconnect_runtime::inbound::{Failure, Kind};
+use agentconnect_runtime::make::{Made, Making, TaskFacts, make};
+use agentconnect_runtime::policy::{Decision, Inbound, Verdict};
+use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::schemas;
+use serde_json::{Map, Value};
+
+fn decision(answer: &Value) -> Option<Decision> {
+    let a = answer.as_array()?;
+    let verdict = match a[0].as_str().unwrap() {
+        "deliver" => Verdict::Deliver,
+        "deliver_as_context" => Verdict::DeliverAsContext,
+        "hold_for_approval" => Verdict::HoldForApproval,
+        _ => Verdict::Drop,
+    };
+    Some(Decision {
+        verdict,
+        reason: a[1].as_str().unwrap().into(),
+    })
+}
+
+fn py_bool(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
+}
+
+/// The policy facts as the Python's stand-in wrote them.
+fn fields(m: &Inbound) -> String {
+    let s = |v: &str| Json::String(v.into());
+    let b = Json::Bool;
+    let n = |v: u64| Json::Number(v.into());
+    pyjson::dumps_sorted(&Json::Object(vec![
+        ("group_id".into(), s(&m.group_id)),
+        ("sender".into(), s(&m.sender)),
+        ("instance".into(), s(&m.instance)),
+        ("size".into(), n(m.size as u64)),
+        ("owner".into(), m.owner.as_deref().map_or(Json::Null, s)),
+        ("hop".into(), n(m.hop)),
+        ("max_turns".into(), n(m.max_turns)),
+        ("addressed".into(), b(m.addressed)),
+        ("replayed".into(), b(m.replayed)),
+        ("requested".into(), b(m.requested)),
+        ("progress".into(), b(m.progress)),
+        ("trigger".into(), b(m.trigger)),
+        ("card_changed".into(), b(m.card_changed)),
+        ("card_problem".into(), s(&m.card_problem)),
+        ("admitted".into(), b(m.admitted)),
+    ]))
+}
+
+struct Runtime<'a> {
+    a: &'a Value,
+    calls: Mutex<Vec<String>>,
+}
+
+impl Runtime<'_> {
+    fn call(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl Making for Runtime<'_> {
+    fn group_id(&self) -> &str {
+        "g"
+    }
+    fn me(&self) -> &str {
+        "ac:v0:me"
+    }
+    fn owner(&self) -> Option<String> {
+        Some("ac:v0:owner".into())
+    }
+    fn purpose(&self) -> String {
+        "Ops".into()
+    }
+    fn max_turns(&self) -> u64 {
+        self.a["max_turns"].as_u64().unwrap()
+    }
+    fn dropped_hop(&self, _: &Map<String, Value>) -> Option<u64> {
+        self.a["dropped_hop"].as_u64()
+    }
+    fn task_facts(
+        &self,
+        identity: &str,
+        instance: &str,
+        _: &Map<String, Value>,
+    ) -> Result<TaskFacts, Failure> {
+        self.call(format!("task_facts:{identity}:{instance}"));
+        let f = &self.a["facts"];
+        if f.is_null() {
+            return Err(Failure {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: "facts".into(),
+            });
+        }
+        Ok(TaskFacts {
+            hop: f["hop"].as_u64().unwrap(),
+            addressed: f["addressed"].as_bool().unwrap(),
+            granting: f["granting"].as_str().map(Into::into),
+            state: f["state"].as_str().map(Into::into),
+            trigger: f["trigger"].as_bool().unwrap(),
+        })
+    }
+    fn ending(&self, identity: &str, _: &str) -> Option<Decision> {
+        self.call(format!("ending:{identity}"));
+        decision(&self.a["ending"])
+    }
+    fn admit(&self, m: &Inbound) -> Option<Decision> {
+        self.call(format!("admit:{}", fields(m)));
+        decision(&self.a["admit"])
+    }
+    fn inbound(&self, m: &Inbound) -> Decision {
+        self.call(format!("inbound:{}", fields(m)));
+        decision(&self.a["inbound"]).unwrap()
+    }
+    fn card_changed(&self, _: &str, _: &Map<String, Value>) -> bool {
+        self.a["card_changed"].as_bool().unwrap()
+    }
+    fn card_problem(&self, _: &Map<String, Value>) -> String {
+        self.a["card_problem"].as_str().unwrap().into()
+    }
+    fn floor_ignores(&self, epoch: u64, identity: &str, _: &str, _: &Map<String, Value>) -> bool {
+        self.call(format!("floor:{epoch}:{identity}"));
+        self.a["floor_ignores"].as_bool().unwrap()
+    }
+    fn record_hop(&self, msg_id: &str, hop: u64) -> Result<(), Failure> {
+        self.call(format!("record_hop:{msg_id}:{hop}"));
+        Ok(())
+    }
+    fn record_asked(
+        &self,
+        msg_id: &str,
+        task_id: Option<&str>,
+        sender: &str,
+    ) -> Result<(), Failure> {
+        self.call(format!(
+            "record_asked:{msg_id}:{}:{sender}",
+            task_id.unwrap_or("None")
+        ));
+        Ok(())
+    }
+    fn reset_loop_guard(&self) -> Result<(), Failure> {
+        self.call("reset_loop_guard".into());
+        Ok(())
+    }
+    fn triggered(&self, hop: u64, msg_id: &str, identity: &str) -> Result<(), Failure> {
+        self.call(format!("triggered:{hop}:{msg_id}:{identity}"));
+        Ok(())
+    }
+    fn task_entered(
+        &self,
+        granting: &str,
+        identity: &str,
+        state: &str,
+        terminal: bool,
+    ) -> Result<(), Failure> {
+        self.call(format!(
+            "task_entered:{granting}:{identity}:{state}:{}",
+            py_bool(terminal)
+        ));
+        Ok(())
+    }
+    fn verified(&self, identity: &str) -> bool {
+        // The Python's stand-in lists one member, `ac:v0:p`.
+        identity == "ac:v0:p" && self.a["verified"].as_bool().unwrap()
+    }
+    fn display_name(&self, _: &str) -> Option<String> {
+        self.a["display_name"].as_str().map(Into::into)
+    }
+    fn trust_of(&self, _: &str, _: bool) -> (String, Option<String>) {
+        let t = self.a["trust_of"].as_array().unwrap();
+        (t[0].as_str().unwrap().into(), t[1].as_str().map(Into::into))
+    }
+    fn trust_state(&self) -> Json {
+        Json::Object(vec![("verified".into(), Json::String("1 of 2".into()))])
+    }
+    fn frame_text(&self) -> bool {
+        self.a["frame_text"].as_bool().unwrap()
+    }
+}
+
+/// Whether a schema reshapes this message's body (its keys then come in
+/// sorted order).
+fn reshaped(plaintext: &str) -> bool {
+    let Ok(Value::Object(inner)) = serde_json::from_str::<Value>(plaintext) else {
+        return false;
+    };
+    let kind = inner
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let empty = Map::new();
+    let body = inner
+        .get("body")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    schemas::normalize(kind, body).is_some_and(|shaped| &shaped != body)
+}
+
+#[test]
+fn messages_are_made_into_the_pythons_deliveries() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-make.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() > 400);
+    let mut reshaped_seen = 0;
+    for case in cases {
+        let rt = Runtime {
+            a: &case["answers"],
+            calls: Mutex::new(Vec::new()),
+        };
+        let plaintext = case["plaintext"].as_str().unwrap();
+        let event = serde_json::json!({
+            "epoch": 3,
+            "sender": {"identity": case["identity"], "instance_id_hex": "0a"},
+        });
+        let got = make(
+            &rt,
+            "m1",
+            &event,
+            plaintext.as_bytes(),
+            case["replayed"].as_bool().unwrap(),
+        );
+        let want = &case["made"];
+        let calls: Vec<String> = want["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(*rt.calls.lock().unwrap(), calls, "{case}");
+        let Ok(Made {
+            delivery,
+            decision,
+            kind,
+            hop,
+        }) = got
+        else {
+            assert_eq!(want["raised"], Value::Bool(true), "{case}");
+            continue;
+        };
+        assert_eq!(decision.verdict.as_str(), want["verdict"], "{case}");
+        assert_eq!(decision.reason, want["reason"].as_str().unwrap(), "{case}");
+        assert_eq!(kind, want["kind"].as_str().unwrap(), "{case}");
+        assert_eq!(hop, want["hop"].as_u64(), "{case}");
+        let text = delivery.as_ref().map(pyjson::dumps);
+        let wanted = want["delivery"].as_str();
+        if text.as_deref() != wanted && reshaped(plaintext) {
+            // Same keys and values; a reshaped body's keys in sorted order.
+            let parse = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+            assert_eq!(text.as_deref().map(parse), wanted.map(parse), "{case}");
+            reshaped_seen += 1;
+        } else {
+            assert_eq!(text.as_deref(), wanted, "{case}");
+        }
+    }
+    assert!(reshaped_seen > 0, "a reshaped body is among the cases");
+}
