@@ -79,6 +79,7 @@ pub mod directory;
 pub mod envelope;
 pub mod identity;
 pub mod inbound;
+pub mod journal;
 pub mod limits;
 pub mod ownerfile;
 pub mod platform;
