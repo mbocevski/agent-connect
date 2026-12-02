@@ -250,6 +250,37 @@ fn urlsplit(url: &str) -> Url<'_> {
     }
 }
 
+/// `url` split, or refused as the Python refuses it: control characters or
+/// surrounding whitespace (urlsplit drops them, the stored URL would keep
+/// them), or a netloc it can't split (an unbalanced `[` or `]`, or a
+/// bracketed host that isn't an IPv6 address).
+fn split<'a>(url: &'a str, what: &str) -> Result<Url<'a>> {
+    if url != url.trim() || url.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
+        return refuse(format!(
+            "{what} must not have control characters or surrounding whitespace: {}",
+            py_repr(url)
+        ));
+    }
+    let parts = urlsplit(url);
+    let (open, close) = (parts.netloc.contains('['), parts.netloc.contains(']'));
+    let bracketed_ok = || {
+        let inner = parts
+            .netloc
+            .split_once('[')
+            .and_then(|(_, r)| r.split_once(']'))
+            .map_or("", |(h, _)| h);
+        inner.starts_with('v')
+            || inner
+                .split('%')
+                .next()
+                .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+    };
+    if open != close || (open && !bracketed_ok()) {
+        return refuse(format!("{what} is not a valid URL: {}", py_repr(url)));
+    }
+    Ok(parts)
+}
+
 impl Url<'_> {
     /// The netloc without its userinfo, then split into host and port.
     fn host_port(&self) -> (&str, Option<&str>) {
@@ -337,13 +368,19 @@ fn home(environ: &Environ) -> String {
         .unwrap_or_default()
 }
 
-fn expanduser(raw: &str, environ: &Environ) -> PathBuf {
+/// `raw` with `~` and `~/` expanded from the environment's `HOME`. `~user`
+/// is refused, as the Python refuses it: what it names depends on the
+/// host's user database.
+fn expanduser(raw: &str, environ: &Environ, what: &str) -> Result<PathBuf> {
     if raw == "~" {
-        return py_path(&home(environ));
+        return Ok(py_path(&home(environ)));
     }
     match raw.strip_prefix("~/") {
-        Some(rest) => py_path(&home(environ)).join(py_path(rest)),
-        None => py_path(raw),
+        Some(rest) => Ok(py_path(&home(environ)).join(py_path(rest))),
+        None if raw.starts_with('~') => {
+            refuse(format!("{what}: ~user paths aren't supported here"))
+        }
+        None => Ok(py_path(raw)),
     }
 }
 
@@ -443,7 +480,7 @@ impl Load<'_> {
         if raw.is_empty() {
             return Ok(None);
         }
-        let path = expanduser(&raw, self.environ);
+        let path = expanduser(&raw, self.environ, key)?;
         match &self.base {
             None if !path.is_absolute() => refuse(format!(
                 "{key}: a root-owned config.toml takes absolute paths only"
@@ -457,7 +494,7 @@ impl Load<'_> {
 // -- the sections ---------------------------------------------------------------------
 
 fn check_relay_url(url: &str) -> Result<()> {
-    let parts = urlsplit(url);
+    let parts = split(url, "relay url")?;
     if !matches!(parts.scheme.as_str(), "ws" | "wss") || parts.netloc.is_empty() {
         return refuse(format!(
             "relay url must be ws:// or wss://, got {}",
@@ -477,7 +514,7 @@ fn check_relay_url(url: &str) -> Result<()> {
 /// A webhook callback: loopback unless `allow_remote`, and a remote one
 /// over https.
 fn check_callback_url(url: &str, allow_remote: bool) -> Result<()> {
-    let parts = urlsplit(url);
+    let parts = split(url, "webhook callback_url")?;
     let Some(host) = parts
         .hostname()
         .filter(|_| matches!(parts.scheme.as_str(), "http" | "https"))
@@ -564,7 +601,7 @@ fn a2a(data: &Map<String, Value>, load: &Load<'_>) -> Result<A2a> {
     let table = section(data, "a2a")?;
     let url = Some(str_or(table, "local_agent_url", "")?).filter(|u| !u.is_empty());
     if let Some(url) = &url {
-        let parts = urlsplit(url);
+        let parts = split(url, "a2a.local_agent_url")?;
         let host = parts
             .hostname()
             .filter(|_| matches!(parts.scheme.as_str(), "http" | "https"));
@@ -792,7 +829,7 @@ fn never_dialled(hostname: &str) -> bool {
 }
 
 fn directory_url(url: &str, host: &str) -> Result<String> {
-    let parts = urlsplit(url);
+    let parts = split(url, "directory.url")?;
     let hostname = parts.hostname();
     let plain = parts.scheme == "http" && hostname.as_deref().is_some_and(is_loopback);
     if parts.scheme != "https" && !plain {
@@ -956,6 +993,13 @@ impl Config {
     /// (the Python's `config_from_tables`). `root_owned`: root owned the
     /// file as it was read, so it takes absolute paths only.
     ///
+    /// `root_owned` is a security decision, and only the reading of the
+    /// file may make it, as the Python's `_read_file` does: the file opened
+    /// with `O_NOFOLLOW` (a link in the last component loads but never
+    /// counts), and the open descriptor's `fstat` and every directory above
+    /// its real path owned by uid 0 with no group or other write. Never
+    /// take it from an argument, an option or the file's contents.
+    ///
     /// # Errors
     ///
     /// [`ConfigError`] with the Python's message.
@@ -966,10 +1010,16 @@ impl Config {
         path: &Path,
         environ: &Environ,
     ) -> Result<Self> {
-        let base = (!root_owned).then(|| {
-            let file = abspath(&expanduser(&path.to_string_lossy(), environ));
-            file.parent().map_or_else(PathBuf::new, Path::to_path_buf)
-        });
+        let base = if root_owned {
+            None
+        } else {
+            let file = abspath(&expanduser(
+                &path.to_string_lossy(),
+                environ,
+                "config file",
+            )?);
+            Some(file.parent().map_or_else(PathBuf::new, Path::to_path_buf))
+        };
         let load = Load { environ, base };
         let relay = section(data, "relay")?;
         let daemon = section(data, "daemon")?;
@@ -996,7 +1046,7 @@ impl Config {
             None => str_or(relay, "host", "")?,
         };
         let data_dir = match env("AC_DATA_DIR") {
-            Some(d) => expanduser(&d, environ),
+            Some(d) => expanduser(&d, environ, "AC_DATA_DIR")?,
             None => match load.path(daemon, "data_dir")? {
                 Some(p) => p,
                 None => xdg(environ, "XDG_DATA_HOME", ".local/share"),

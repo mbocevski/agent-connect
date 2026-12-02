@@ -1740,11 +1740,105 @@ def refused_cases() -> list[dict[str, Any]]:  # noqa: PLR0915 - one list of case
     return [case(n, t, e, root_owned=r) for n, t, e, r in bad]
 
 
+def differential_cases() -> list[dict[str, Any]]:
+    """URLs and paths at the edges, where the two runtimes' parsers could
+    differ: each answer, refusal or not, must be the same."""
+    out: list[dict[str, Any]] = []
+    urls = [
+        "ws://localhost/",
+        "ws://LOCALHOST/",
+        "WS://127.0.0.1/",
+        "ws://127.0.0.2/",
+        "ws://127.255.255.255/",
+        "ws://[::1]/",
+        "ws://[::ffff:127.0.0.1]/",
+        "ws://[::ffff:7f00:1]/",
+        "ws://[0:0:0:0:0:ffff:127.0.0.1]/",
+        "ws://[::1%25lo]/",
+        "ws://[::1%lo]/",
+        "ws://::1/",
+        "ws://user:pw@127.0.0.1/",
+        "ws://127.0.0.1@evil.example/",
+        "ws://evil.example@127.0.0.1/",
+        "ws://evil.example\\@127.0.0.1/",
+        "ws://127.0.0.1\\@evil.example/",
+        "ws://127.0.0.1:80@evil.example/",
+        "ws://127.0.0.1#@evil.example/",
+        "ws://127.0.0.1?@evil.example/",
+        "ws://%31%32%37.0.0.1/",
+        "ws://127.0.0.1%2f.evil/",
+        "ws://0x7f.0.0.1/",
+        "ws://2130706433/",
+        "ws://0177.0.0.1/",
+        "ws://127.1/",
+        "ws://localhost./",
+        "ws://local\thost/",
+        " ws://127.0.0.1/",
+        "ws://127.0.0.1 /",
+        "ws://127.0.0.1:65536/",
+        "ws://127.0.0.1:+80/",
+        "ws://127.0.0.1:０/",  # noqa: RUF001 - a fullwidth digit, on purpose
+        "ws://127.0.0.1:/",
+        "ws://[::1]:99999/",
+        "ws:127.0.0.1",
+        "ws:/127.0.0.1",
+        "ws:///127.0.0.1",
+        "ws://",
+        "wss://evil.example/",
+        "wss://[::ffff:8.8.8.8]/",
+        "http://127.0.0.1/",
+        "ws+unix://x",
+        "ws://[::ffff:127.0.0.1",
+        "ws://127.0.0.1]/",
+        "ws://[evil.example]/",
+        "ws://[v1.x]/",
+    ]
+    for i, u in enumerate(urls):
+        out.append(case(f"relay {i}: {u!r}", {"relay": {"url": u}}))
+    for i, u in enumerate(
+        [
+            "http://127.0.0.1:8808/",
+            "http://[::ffff:127.0.0.1]:1/",
+            "http://evil.example\\@127.0.0.1/",
+            "http://localhost.evil.example/",
+            "https://evil.example/",
+            "http://0x7f000001/",
+        ]
+    ):
+        out.append(case(f"callback {i}: {u!r}", {"webhook": {"callback_url": u}}))
+    for i, u in enumerate(
+        [
+            "http://127.0.0.1:9999/",
+            "http://[::ffff:127.0.0.1]:9/",
+            "http://user@127.0.0.1/",
+            "https://evil.example/",
+            "http://127.0.0.1/x?y#z",
+        ]
+    ):
+        out.append(case(f"a2a {i}: {u!r}", {"a2a": {"local_agent_url": u}}))
+    for i, p in enumerate(
+        [
+            "../x.sock",
+            "/abs/x.sock",
+            "~/x.sock",
+            "~root/x.sock",
+            "~nobodyhere/x",
+            "./a/../b.sock",
+            "a//b.sock",
+            "",
+            "\x00x",
+        ]
+    ):
+        out.append(case(f"path {i}: {p!r}", {"api": {"socket": p}}))
+        out.append(case(f"path root {i}: {p!r}", {"api": {"socket": p}}, root_owned=True))
+    return out
+
+
 def config_vectors() -> dict[str, Any]:
-    good, bad = valid_cases(), refused_cases()
+    good, bad, edges = valid_cases(), refused_cases(), differential_cases()
     wrong = [c["name"] for c in good if "config" not in c]
     wrong += [c["name"] for c in bad if "error" not in c]
-    cases = good + bad
+    cases = good + bad + edges
     if wrong or len({c["name"] for c in cases}) != len(cases):
         msg = f"config cases that don't do what their names say, or repeat: {wrong}"
         raise ValueError(msg)

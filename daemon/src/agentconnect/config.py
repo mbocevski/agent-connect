@@ -82,7 +82,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import agentconnect_core as ac
 from agentconnect import log
@@ -874,8 +874,33 @@ CONFIG_ENV_EXTRA: tuple[tuple[str, str], ...] = (("AC_CONFIG", "The path of the 
 CONFIG_FIELDS_WITHOUT_KEY = frozenset({"relay_rest_url", "config_root_owned"})
 
 
+def _split(url: str, what: str) -> SplitResult:
+    """``url`` split, or a :class:`ConfigError` naming ``what``. urlsplit
+    drops control characters and surrounding whitespace that the stored URL
+    would keep, so a URL with any is refused; and one it can't split (an
+    unbalanced ``[`` or ``]``) is refused too."""
+    if url != url.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):  # noqa: PLR2004
+        msg = f"{what} must not have control characters or surrounding whitespace: {url!r}"
+        raise ConfigError(msg)
+    try:
+        return urlsplit(url)
+    except ValueError:
+        msg = f"{what} is not a valid URL: {url!r}"
+        raise ConfigError(msg) from None
+
+
+def _expand(raw: str, what: str) -> Path:
+    """``raw`` with ``~`` and ``~/`` expanded. ``~user`` is refused: what it
+    names depends on the host's user database (or raises for an unknown
+    user), so the two runtimes would read it differently."""
+    if raw.startswith("~") and raw != "~" and not raw.startswith("~/"):
+        msg = f"{what}: ~user paths aren't supported here"
+        raise ConfigError(msg)
+    return Path(raw).expanduser()
+
+
 def _check_relay_url(url: str) -> str:
-    parts = urlsplit(url)
+    parts = _split(url, "relay url")
     if parts.scheme not in ("ws", "wss") or not parts.netloc:
         msg = f"relay url must be ws:// or wss://, got {url!r}"
         raise ConfigError(msg)
@@ -897,7 +922,7 @@ def _is_loopback(host: str) -> bool:
 def check_callback_url(url: str, allow_remote: bool) -> str:
     """A webhook callback must be loopback unless ``allow_remote`` is set,
     and a remote one must use ``https`` (message text travels in the body)."""
-    parts = urlsplit(url)
+    parts = _split(url, "webhook callback_url")
     host = parts.hostname
     if parts.scheme not in ("http", "https") or host is None or host == "":
         msg = f"webhook callback_url must be http:// or https://, got {url!r}"
@@ -944,7 +969,7 @@ def _path(table: Mapping[str, Any], key: str, base: Path | None) -> Path | None:
     raw = _typed(table, key, str, "")
     if not raw:
         return None
-    path = Path(raw).expanduser()
+    path = _expand(raw, key)
     if base is None:
         if not path.is_absolute():
             msg = f"{key}: a root-owned config.toml takes absolute paths only"
@@ -983,11 +1008,7 @@ def _a2a(data: Mapping[str, Any], base: Path | None) -> dict[str, Any]:
     table = _section(data, "a2a")
     url = _typed(table, "local_agent_url", str, "") or None
     if url is not None:
-        try:
-            parts = urlsplit(url)
-        except ValueError:
-            msg = f"a2a.local_agent_url is not a valid URL: {url!r}"
-            raise ConfigError(msg) from None
+        parts = _split(url, "a2a.local_agent_url")
         if parts.scheme not in ("http", "https") or parts.hostname is None or parts.hostname == "":
             msg = f"a2a.local_agent_url must be http:// or https://, got {url!r}"
             raise ConfigError(msg)
@@ -1150,7 +1171,7 @@ def _b64url(text: str) -> bytes | None:
 
 
 def _directory_url(url: str, host: str) -> str:
-    parts = urlsplit(url)
+    parts = _split(url, "directory.url")
     plain = parts.scheme == "http" and parts.hostname is not None and _is_loopback(parts.hostname)
     if parts.scheme != "https" and not plain:
         msg = f"directory.url must be https:// (or http:// for a loopback directory), got {url!r}"
@@ -1428,7 +1449,7 @@ def _data_dir(
     the file's directory. Else ``daemon.data_dir`` (:func:`_path`), else the
     XDG default."""
     if env:
-        return Path(env).expanduser()
+        return _expand(env, "AC_DATA_DIR")
     return _path(daemon, "data_dir", base) or default_data_dir(environ)
 
 
@@ -1461,7 +1482,7 @@ def config_from_tables(
     ``testdata/runtime-config.json`` is made with it)."""
     # The file's own directory: its relative path values are taken from here,
     # except in a root-owned file, which takes absolute paths only (_path).
-    base = None if root_owned else Path(os.path.abspath(path.expanduser())).parent
+    base = None if root_owned else Path(os.path.abspath(_expand(str(path), "config file"))).parent
     relay = _section(data, "relay")
     daemon = _section(data, "daemon")
     policy = _section(data, "policy")
