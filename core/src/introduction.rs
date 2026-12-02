@@ -413,7 +413,42 @@ mod tests {
         assert_eq!(back.introducer, s.b.instance().identity());
         assert_eq!(back.introduced, s.c.instance().identity());
         assert!(json.starts_with(b"{\"expires_at\":"));
-        assert!(!format!("{i:?}").contains(&b64(&i.sig)));
+        let shown = format!("{i:?}");
+        assert!(!shown.contains(&b64(&i.sig)));
+        assert!(shown.starts_with("Introduction {"), "{shown}");
+        assert!(shown.contains(&b64(&i.intro_id)), "{shown}");
+        assert!(shown.contains(&i.introducer), "{shown}");
+    }
+
+    #[test]
+    fn the_times_are_checked_at_the_edge_of_the_safe_integers() {
+        let max = MAX_SAFE_INTEGER;
+        assert!(check_times(max - 1, max).is_ok());
+        assert!(check_times(max - MAX_INTRODUCTION_SECS, max).is_ok());
+        // One past the last safe integer, whichever field it is in.
+        for (issued, expires) in [(max, max + 1), (max + 1, max + 2), (max - 1, max + 1)] {
+            assert!(
+                matches!(
+                    check_times(issued, expires),
+                    Err(Error::InvalidIntroduction("time out of range"))
+                ),
+                "{issued} {expires}"
+            );
+        }
+        // In range, but no lifetime.
+        assert!(matches!(
+            check_times(max, max),
+            Err(Error::InvalidIntroduction("lifetime"))
+        ));
+        assert!(matches!(
+            check_times(10, 10),
+            Err(Error::InvalidIntroduction("lifetime"))
+        ));
+        assert!(matches!(
+            check_times(10, 10 + MAX_INTRODUCTION_SECS + 1),
+            Err(Error::InvalidIntroduction("lifetime"))
+        ));
+        assert!(check_times(10, 10 + MAX_INTRODUCTION_SECS).is_ok());
     }
 
     #[test]
