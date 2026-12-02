@@ -215,7 +215,9 @@ What the policy checks, in order:
    (`deliver_as_context`, reason `not_content`, or `card_changed` for a
    card that says something new): they never trigger the
    agent, the SDK shows no text for them, and a card is surfaced only as a
-   card (`msg.card`). Your agent can't send them either: the daemon sends
+   card (`msg.card`). A `control.beacon`
+   ([§7.3](../SPEC.md#73-control-messages)) is the daemon's own and doesn't reach
+   the adapter at all. Your agent can't send them either: the daemon sends
    its card and the loop-guard pauses itself, a floor grant goes out only
    through the grant route, which checks the role first, and the other
    controls need the human token. An agent's floor grants count against

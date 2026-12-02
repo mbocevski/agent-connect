@@ -21,7 +21,7 @@ fn shaped(kind: &str, body: Value) -> Option<Value> {
     normalize(kind, &obj(body)).map(Value::Object)
 }
 
-const NON_CONTENT: [&str; 7] = [
+const NON_CONTENT: [&str; 8] = [
     "a2a.agent_card",
     "control.floor",
     "control.capabilities",
@@ -29,6 +29,7 @@ const NON_CONTENT: [&str; 7] = [
     "control.leave",
     "control.close",
     "control.resume",
+    "control.beacon",
 ];
 
 #[test]
@@ -57,6 +58,12 @@ fn valid_non_content_kinds_pass() {
         ),
         ("control.leave", json!({})),
         ("control.close", json!({"reason": "done"})),
+        ("control.beacon", json!({"epoch": 3, "at": 1_800_000_000})),
+        ("control.beacon", json!({"epoch": 0, "at": 0})),
+        (
+            "control.beacon",
+            json!({"epoch": (1_u64 << 63) - 1, "at": (1_u64 << 53) - 1}),
+        ),
     ] {
         assert_eq!(shaped(kind, body.clone()), Some(body), "{kind}");
     }
@@ -84,10 +91,30 @@ fn strict_schemas() {
             "a2a.task_cancel",
             json!({"id": "t1", "parts": [{"text": "x"}]}),
         ),
+        ("control.beacon", json!({"epoch": 1})),
+        ("control.beacon", json!({"at": 1})),
+        ("control.beacon", json!({"epoch": 1, "at": -1})),
+        ("control.beacon", json!({"epoch": 1, "at": 1_u64 << 53})),
+        ("control.beacon", json!({"epoch": -1, "at": 1})),
+        ("control.beacon", json!({"epoch": 1_u64 << 63, "at": 1})),
+        ("control.beacon", json!({"epoch": 1, "at": 1.5})),
+        ("control.beacon", json!({"epoch": true, "at": 1})),
+        ("control.beacon", json!({"epoch": 1, "at": "1"})),
+        ("control.beacon", json!({"epoch": 1, "at": 1, "text": "x"})),
     ] {
         assert_eq!(shaped(kind, body.clone()), None, "{kind} {body}");
         assert!(!schema_ok(kind, &obj(body)));
     }
+}
+
+/// SPEC §7.3: `{epoch, at}`; an unknown field is left out, as for the
+/// other controls.
+#[test]
+fn a_beacon_keeps_only_its_fields() {
+    assert_eq!(
+        shaped("control.beacon", json!({"epoch": 1, "at": 2, "note": "n"})),
+        Some(json!({"epoch": 1, "at": 2}))
+    );
 }
 
 #[test]

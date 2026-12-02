@@ -36,6 +36,7 @@ MAX_ID = 256
 # Floor epochs: what a signed 64-bit SQLite integer holds. Floor counters
 # start again at each epoch, so no honest one comes near 2**32 (SPEC 9.3).
 MAX_COUNTER = 2**63 - 1
+MAX_BEACON_AT = 2**53 - 1  # SPEC 7.3: a beacon's `at`, in unix seconds
 MAX_FLOOR_COUNTER = 2**32
 INSTANCE_ID = re.compile(r"[0-9a-f]{16}")
 MAX_WORD = 64  # a pause reason, an adapter name, an accepted part kind
@@ -200,6 +201,12 @@ def _pause(body: dict[str, Any]) -> dict[str, Any]:
     return {"reason": _word(body.get("reason"))}
 
 
+def _beacon(body: dict[str, Any]) -> dict[str, Any]:
+    """``{epoch, at}`` (SPEC 7.3, 9.5): the epoch it was sent in and the
+    sender's clock then, in unix seconds."""
+    return {"epoch": _counter(body.get("epoch")), "at": _counter(body.get("at"), MAX_BEACON_AT)}
+
+
 def _capabilities(body: dict[str, Any]) -> dict[str, Any]:
     adapters, accepts = body.get("adapters"), body.get("accepts")
     if not isinstance(adapters, list) or not isinstance(accepts, list):
@@ -347,6 +354,7 @@ SCHEMAS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "control.floor": _floor,
     "control.pause": _pause,
     "control.capabilities": _capabilities,
+    "control.beacon": _beacon,
     "a2a.agent_card": _card,
     "a2a.task_cancel": _cancel,
 }

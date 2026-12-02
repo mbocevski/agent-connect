@@ -33,13 +33,14 @@ pub const HOLDABLE_KINDS: [&str; 4] = [
 ];
 /// The kinds with a schema and no content (`agentconnect.schemas`): the
 /// controls and Agent Cards. They never trigger the agent.
-pub const NON_CONTENT_KINDS: [&str; 7] = [
+pub const NON_CONTENT_KINDS: [&str; 8] = [
     "control.leave",
     "control.resume",
     "control.close",
     "control.floor",
     "control.pause",
     "control.capabilities",
+    "control.beacon",
     "a2a.agent_card",
 ];
 /// Drop reasons that count against the sender (an unknown kind doesn't:

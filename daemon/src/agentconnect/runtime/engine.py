@@ -681,6 +681,14 @@ def _ceremony_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     return inner
 
 
+def _is_beacon(event: dict[str, Any]) -> bool:
+    """Whether a received message is a ``control.beacon`` (SPEC 7.3, 9.5):
+    the daemon's own, never delivered, whatever its body."""
+    plaintext = event.get("plaintext")
+    inner = parse_inner(plaintext) if isinstance(plaintext, bytes | str) else None
+    return bool(inner is not None and inner.get("kind") == "control.beacon")
+
+
 def _introduction_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     """The inner message of a received ``control.introduction``, within the
     SPEC 7.2 bounds (one outside them is malformed and dropped like any
@@ -2635,8 +2643,10 @@ class Engine:
         """Handle a message the daemon keeps to itself, never delivered to
         an adapter, not even as context, and triggering nobody: an
         introduction (ADR-007 Decision 5) or a SAS ceremony message (SPEC
-        11.5, outside the safety policy's rates, SPEC 11.3). False for any
-        other message."""
+        11.5, outside the safety policy's rates, SPEC 11.3), or a beacon
+        (SPEC 9.5; nothing counts it yet). False for any other message."""
+        if _is_beacon(event):
+            return True
         introduction = _introduction_inner(event)
         ceremony = None if introduction is not None else _ceremony_inner(event)
         if introduction is None and ceremony is None:
