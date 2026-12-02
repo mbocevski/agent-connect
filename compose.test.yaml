@@ -11,7 +11,9 @@ services:
       # Bound to 127.0.0.1 only, for tests: no password.
       POSTGRES_HOST_AUTH_METHOD: trust
     ports:
-      - "127.0.0.1:55432:5432"
+      # A host port Docker picks, so parallel runs don't collide: `just test-int-stores`
+      # reads it with `docker compose port`.
+      - "127.0.0.1::5432"
     tmpfs:
       - /var/lib/postgresql
     healthcheck:

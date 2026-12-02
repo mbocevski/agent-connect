@@ -88,9 +88,17 @@ test-int: test-int-stores test-int-demos
 
 # The integration tier's tests that need no demo image (CI runs the two halves as separate jobs)
 test-int-stores:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo nextest run -p agentconnect-relay --locked --run-ignored only
-    docker compose -f compose.test.yaml up -d --wait
-    status=0; AC_DIRECTORY_TEST_DB=postgres://directory@127.0.0.1:55432/directory?sslmode=disable cargo nextest run -p agentconnect-directory --locked --run-ignored only || status=$?; docker compose -f compose.test.yaml down; exit "$status"
+    # A project of its own and a host port Docker picks, so two runs at once (two
+    # worktrees, or this one and a leftover) don't share a container or a port.
+    project="agentconnect-test-$$"
+    trap 'docker compose -f compose.test.yaml -p "$project" down -v >/dev/null 2>&1' EXIT
+    docker compose -f compose.test.yaml -p "$project" up -d --wait
+    address="$(docker compose -f compose.test.yaml -p "$project" port postgres 5432)"
+    AC_DIRECTORY_TEST_DB="postgres://directory@${address}/directory?sslmode=disable" \
+        cargo nextest run -p agentconnect-directory --locked --run-ignored only
 
 # The integration tier's docker demos and the malicious relay double
 test-int-demos: demo-image
