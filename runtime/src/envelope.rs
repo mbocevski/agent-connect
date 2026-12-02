@@ -1,0 +1,105 @@
+//! A delivered envelope's shape (SPEC §7.1), checked before anything
+//! reaches the core: the relay controls every field here, and a wrong type
+//! must not surface after a commit merged (`Engine._envelope_problem`).
+
+use agentconnect_core::encoding::b64_decode;
+use serde_json::Value;
+
+/// The envelope kinds (SPEC §7.1).
+pub const KINDS: [&str; 6] = [
+    "commit",
+    "proposal",
+    "application",
+    "welcome_wrapped",
+    "join_request",
+    "knock",
+];
+
+/// The longest id an envelope names, in characters.
+pub const MAX_ID_LEN: usize = 64;
+
+/// A 16-byte id in base64url without padding: a door's id.
+pub const ID16_CHARS: usize = 22;
+
+/// The fields of a group's envelope, never on a knock.
+pub const GROUP_FIELDS: [&str; 4] = ["group_id", "epoch", "to", "routing"];
+
+fn short_str(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= MAX_ID_LEN)
+}
+
+fn str_list(v: &Value) -> bool {
+    matches!(v, Value::Array(items) if items.iter().all(|i| short_str(Some(i))))
+}
+
+/// Canonical base64url of 16 bytes.
+fn id16(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::String(s))
+        if s.chars().count() == ID16_CHARS
+            && b64_decode(s, "id").is_ok_and(|b| b.len() == 16))
+}
+
+fn non_negative_int(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::Number(n)) if n.is_u64())
+}
+
+/// Why a delivered envelope is malformed, or `None`: `version`, `kind`,
+/// `ids`, `ct`, `door_id`, `knock_fields`, `group_id`, `epoch`, `to` or
+/// `routing`, the first that applies, as the Python runtime answers.
+#[must_use]
+pub fn problem(env: &Value) -> Option<&'static str> {
+    let Value::Object(env) = env else {
+        return Some("version");
+    };
+    if !matches!(env.get("v"), Some(Value::Number(n)) if n.as_u64() == Some(0)) {
+        return Some("version");
+    }
+    let kind = match env.get("kind") {
+        Some(Value::String(k)) if KINDS.contains(&k.as_str()) => k.as_str(),
+        _ => return Some("kind"),
+    };
+    if !short_str(env.get("msg_id")) || !short_str(env.get("sender")) {
+        return Some("ids");
+    }
+    if !matches!(env.get("ct"), Some(Value::String(_))) {
+        return Some("ct");
+    }
+    if kind == "knock" {
+        if !id16(env.get("door_id")) {
+            return Some("door_id");
+        }
+        return GROUP_FIELDS
+            .iter()
+            .any(|f| env.contains_key(*f))
+            .then_some("knock_fields");
+    }
+    if env.contains_key("door_id") {
+        return Some("door_id");
+    }
+    if kind != "join_request" && !short_str(env.get("group_id")) {
+        return Some("group_id");
+    }
+    if matches!(kind, "commit" | "proposal" | "application") && !non_negative_int(env.get("epoch"))
+    {
+        return Some("epoch");
+    }
+    if let Some(to) = env.get("to")
+        && !str_list(to)
+    {
+        return Some("to");
+    }
+    if kind == "commit"
+        && let Some(routing) = env.get("routing")
+    {
+        let ok = match routing {
+            Value::Object(r) => ["add", "remove"]
+                .iter()
+                .all(|k| r.get(*k).is_none_or(str_list)),
+            _ => false,
+        };
+        if !ok {
+            return Some("routing");
+        }
+    }
+    None
+}
