@@ -216,6 +216,45 @@ That is the platform layer an app is built on; the apps themselves
 6. Which minimum OS versions (they decide the keystore and passkey
    features available)?
 
+### Recommended answers
+
+The team's recommendations. They don't change the status: the owner
+decides.
+
+1. **`uniffi`.** It generates the Swift and Kotlin bindings from one
+   interface definition, async calls included, so they follow the runtime's
+   interface and can't drift from it the way a hand-written C ABI and two
+   hand-written wrappers can.
+2. **Generic notifications first, the Notification Service Extension
+   later.** Generic notifications need no runtime in the extension, so they
+   ship without waiting on the memory spike (section 3), and they don't
+   take decrypted text out of the encrypted store. Notification content
+   follows once the spike shows the runtime fits.
+3. **Each application's publisher runs its push service, and
+   AgentConnect's own apps run theirs.** The APNs and FCM credentials are
+   issued to the publisher (section 3), so whoever holds them runs the
+   service. A shared service would put every application's push metadata
+   in one place.
+4. **macOS is the only desktop app.** Linux and Windows stay with the
+   daemon, which already serves them. macOS comes from the Swift binding
+   the iOS app needs anyway, so it costs little more.
+5. **Yes, a native app is the first ADR-010 key client,** ahead of the
+   static web origin. It runs a signed release rather than code its origin
+   serves on every load (section 4), so the served-code problem doesn't
+   arise.
+6. **iOS and iPadOS 18, macOS 15, Android 14.** The PRF extension is what
+   lets a passkey unwrap `IK` (section 5):
+   - Apple's native passkey API offers PRF from iOS 18 and macOS 15 (the
+     `ASAuthorizationPublicKeyCredentialPRF` types), so iOS 17 wouldn't
+     have it. This moves the minimum from the iOS 17 first suggested.
+   - Android has offered passkeys since Android 9 through Credential
+     Manager, and Google Password Manager passkeys have supported PRF for a
+     while. Android 14 adds third-party credential providers to Credential
+     Manager, so a person's own password manager works too.
+   - Whether a passkey supports PRF depends on the provider, not only the OS
+     version. The app checks PRF support when the passkey is registered,
+     since a passkey without it can't unwrap `IK`.
+
 ## Consequences, if accepted
 
 - ADR-005 gains native hosts beside the browser (ADR-011).
