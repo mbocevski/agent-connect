@@ -1482,7 +1482,7 @@ fn an_update_may_not_change_its_instance_certificate() {
         let staged = m.gs[3].mls.pending_commit().unwrap();
         assert_eq!(
             m.gs[3]
-                .inspect_commit(&m.cs[3], staged, m.gs[3].mls.own_leaf_index())
+                .inspect_commit(&m.cs[3], staged, m.gs[3].mls.own_leaf_index(), &[])
                 .map(|_| ()),
             Err(Error::Unauthorized(FIXED_CERT))
         );
@@ -1634,4 +1634,299 @@ fn wire_sizes_fit_the_relay_caps() {
     assert!(welcome <= WELCOME_CAP, "Welcome {welcome} B");
     assert!(join <= JOIN_CAP, "join_request {join} B");
     assert!(commits <= RESERVE_COMMIT_CAP, "commit {commits} B");
+}
+
+// --- Owner succession (SPEC §9.2, ADR-008) ---------------------------------
+
+/// The owner (0), three admins (1, 2, 3) and a member (4), with succession
+/// on at quorum 2: the owner turned it on, raising the round to 1.
+fn succession_group(label: &str, clock: &Arc<FakeClock>) -> Members {
+    let labels: Vec<String> = ["o", "a", "b", "c", "m"]
+        .iter()
+        .map(|w| format!("{label}-{w}"))
+        .collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut m = Members::of(&refs, clock);
+    let policy = GroupPolicy {
+        admins: vec![m.id(1), m.id(2), m.id(3)],
+        succession: Some(crate::policy::Succession { quorum: 2 }),
+        succession_round: 1,
+        ..m.policy()
+    };
+    m.set_policy(0, &policy);
+    m
+}
+
+/// Member `voter`'s vote, signed with its identity key, for `new_owner`
+/// (a member index) under the group's policy, valid an hour from now.
+fn vote_of(m: &Members, label: &str, voter: usize, new_owner: usize) -> SuccessionVote {
+    let words = ["o", "a", "b", "c", "m"];
+    let ik = identity(&format!("{label}-{}", words[voter]));
+    let gid: [u8; 16] = m.gs[0].group_id().try_into().unwrap();
+    let now = m.cs[0].clock().unix_millis() / 1000;
+    SuccessionVote::sign(&ik, &m.policy(), &gid, &m.id(new_owner), now, 3600).unwrap()
+}
+
+/// `votes` as a commit's `authenticated_data`.
+fn votes_aad(votes: Vec<SuccessionVote>) -> Vec<u8> {
+    succession_aad(&SuccessionVotes { votes }.to_json()).unwrap()
+}
+
+#[test]
+fn a_quorum_of_admins_replaces_the_owner_in_one_commit() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "succ-ok";
+    let mut m = succession_group(label, &clock);
+    let before = m.policy();
+    let votes = [vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3)];
+    let out = m.gs[1].succession_commit(&m.cs[1], &votes).unwrap();
+    let s = m.apply(1, &out);
+    // The old owner is out, with all its instances.
+    assert_eq!(
+        s.removed
+            .iter()
+            .map(|r| r.identity.clone())
+            .collect::<Vec<_>>(),
+        vec![m.id(0)]
+    );
+    assert!(!m.gs[0].is_active());
+    let after = m.gs[1].policy().unwrap();
+    assert_eq!(after, before.succeeded(&m.id(3)));
+    assert_eq!(after.owner, m.id(3));
+    assert_eq!(after.admins, vec![m.id(1), m.id(2), m.id(3)]);
+    assert_eq!(after.succession_round, 2);
+    assert!(after.vote_seq.is_empty());
+    assert!(s.policy_changed);
+    m.converged();
+    // The new owner owns: it may change the policy.
+    let pinned = GroupPolicy {
+        floor_pinned: true,
+        succession_round: 3,
+        ..after
+    };
+    m.set_policy(3, &pinned);
+}
+
+#[test]
+fn a_vote_expired_after_the_commit_still_carries_it() {
+    // Expiry decides what a daemon commits, not what a receiver accepts:
+    // the check on receipt uses no clock.
+    let clock = Arc::new(FakeClock::default());
+    let label = "succ-late";
+    let mut m = succession_group(label, &clock);
+    let votes = [vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3)];
+    let out = m.gs[1].succession_commit(&m.cs[1], &votes).unwrap();
+    clock.advance(Duration::from_secs(7200));
+    m.apply(1, &out);
+    assert_eq!(m.gs[2].policy().unwrap().owner, m.id(3));
+}
+
+#[test]
+fn the_builder_refuses_what_it_must_not_commit() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "succ-build";
+    let mut m = succession_group(label, &clock);
+    let (va, vb) = (vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3));
+    let try_commit = |m: &mut Members, by: usize, votes: &[SuccessionVote]| {
+        m.gs[by].succession_commit(&m.cs[by], votes).map(|_| ())
+    };
+    assert_eq!(
+        try_commit(&mut m, 1, std::slice::from_ref(&va)),
+        Err(Error::InvalidSuccessionVote("below quorum"))
+    );
+    // Only an admin commits it; the member may not, nor the owner.
+    assert!(matches!(
+        try_commit(&mut m, 4, &[va.clone(), vb.clone()]),
+        Err(Error::NotPermitted(_))
+    ));
+    assert!(matches!(
+        try_commit(&mut m, 0, &[va.clone(), vb.clone()]),
+        Err(Error::NotPermitted(_))
+    ));
+    // An expired vote is never committed.
+    clock.advance(Duration::from_secs(3600));
+    assert_eq!(
+        try_commit(&mut m, 1, &[va, vb]),
+        Err(Error::InvalidSuccessionVote("expired"))
+    );
+    // Nothing stayed behind: the next commit carries no votes.
+    let out = m.gs[1].update(&m.cs[1]).unwrap();
+    m.apply(1, &out);
+}
+
+/// What a bad succession commit carries: its votes, the leaves it
+/// removes and its new policy.
+type BadCommit = (Vec<SuccessionVote>, Vec<u32>, GroupPolicy);
+
+/// In a fresh group, admin 1 commits what `make` gives without any local
+/// check, and every other member rejects it with `err`.
+fn rejected_succession(label: &str, make: impl Fn(&Members, &str) -> BadCommit, err: &Error) {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = succession_group(label, &clock);
+    let (votes, removes, policy) = make(&m, label);
+    m.gs[1].mls.set_aad(votes_aad(votes));
+    m.rejected(1, &[], &removes, None, Some(&policy), err);
+}
+
+/// The honest commit's parts: votes of admins 1 and 2 for admin 3, the
+/// owner's leaf, and the succeeded policy.
+fn honest(m: &Members, label: &str) -> BadCommit {
+    (
+        vec![vote_of(m, label, 1, 3), vote_of(m, label, 2, 3)],
+        vec![m.gs[0].own_leaf_index()],
+        m.policy().succeeded(&m.id(3)),
+    )
+}
+
+#[test]
+fn every_member_rejects_a_succession_commit_with_bad_votes() {
+    let err = Error::Unauthorized("succession votes");
+    rejected_succession(
+        "succ-short",
+        |m, l| {
+            let (mut votes, removes, policy) = honest(m, l);
+            votes.pop();
+            (votes, removes, policy)
+        },
+        &err,
+    );
+    rejected_succession(
+        "succ-forged",
+        |m, l| {
+            let (mut votes, removes, policy) = honest(m, l);
+            votes[1].sig = votes[0].sig;
+            (votes, removes, policy)
+        },
+        &err,
+    );
+    rejected_succession(
+        "succ-member",
+        |m, l| {
+            let (mut votes, removes, policy) = honest(m, l);
+            votes[1] = vote_of(m, l, 4, 3);
+            (votes, removes, policy)
+        },
+        &err,
+    );
+    rejected_succession(
+        "succ-group",
+        |m, l| {
+            let (mut votes, removes, policy) = honest(m, l);
+            votes[1].group_id = [9; 16];
+            votes[1].sig = identity(&format!("{l}-b")).sign(&votes[1].signing_input());
+            (votes, removes, policy)
+        },
+        &err,
+    );
+}
+
+#[test]
+fn every_member_rejects_a_succession_commit_that_changes_more() {
+    let err = Error::Unauthorized("a succession commit changes nothing else");
+    rejected_succession(
+        "succ-remove",
+        |m, l| {
+            let (votes, mut removes, policy) = honest(m, l);
+            removes.push(m.gs[4].own_leaf_index());
+            (votes, removes, policy)
+        },
+        &err,
+    );
+    rejected_succession(
+        "succ-policy",
+        |m, l| {
+            let (votes, removes, policy) = honest(m, l);
+            let more = GroupPolicy {
+                require_verified: true,
+                ..policy
+            };
+            (votes, removes, more)
+        },
+        &err,
+    );
+    rejected_succession(
+        "succ-kept",
+        |m, l| {
+            let (votes, _, policy) = honest(m, l);
+            (votes, vec![], policy)
+        },
+        &Error::Unauthorized("a succession commit removes every instance of the old owner"),
+    );
+}
+
+#[test]
+fn every_member_rejects_a_succession_commit_with_an_add() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "succ-add";
+    let mut m = succession_group(label, &clock);
+    let (votes, removes, policy) = honest(&m, label);
+    let joiner = key_package(&client("succ-add-j", &clock));
+    m.gs[1].mls.set_aad(votes_aad(votes));
+    m.rejected(
+        1,
+        &[joiner],
+        &removes,
+        None,
+        Some(&policy),
+        &Error::Unauthorized("a succession commit changes nothing else"),
+    );
+}
+
+#[test]
+fn only_an_admin_commits_a_succession_and_other_aad_is_refused() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "succ-who";
+    let mut m = succession_group(label, &clock);
+    // The plain member commits honest votes: refused.
+    let (votes, removes, policy) = honest(&m, label);
+    m.gs[4].mls.set_aad(votes_aad(votes));
+    m.rejected(
+        4,
+        &[],
+        &removes,
+        None,
+        Some(&policy),
+        &Error::Unauthorized("only an admin commits a succession"),
+    );
+    // The right extension, but no votes in it: refused.
+    m.gs[1].mls.set_aad(succession_aad(b"{}").unwrap());
+    m.rejected(
+        1,
+        &[],
+        &[],
+        None,
+        None,
+        &Error::Unauthorized("succession votes"),
+    );
+    // Any other authenticated_data on a commit: refused.
+    m.gs[2].mls.set_aad(b"something else".to_vec());
+    m.rejected(
+        2,
+        &[],
+        &[],
+        None,
+        None,
+        &Error::Unauthorized("authenticated_data"),
+    );
+}
+
+#[test]
+fn a_pending_leave_of_another_member_is_committed_first() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "succ-leave";
+    let mut m = succession_group(label, &clock);
+    let votes = [vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3)];
+    let leave = m.gs[4].propose_leave(&m.cs[4]).unwrap();
+    for i in 0..4 {
+        m.gs[i].process(&m.cs[i], &leave).unwrap();
+    }
+    assert!(matches!(
+        m.gs[1].succession_commit(&m.cs[1], &votes),
+        Err(Error::NotPermitted(_))
+    ));
+    let out = m.gs[1].commit_pending_proposals(&m.cs[1]).unwrap();
+    m.apply(1, &out);
+    let out = m.gs[1].succession_commit(&m.cs[1], &votes).unwrap();
+    m.apply(1, &out);
+    assert_eq!(m.gs[2].policy().unwrap().owner, m.id(3));
 }

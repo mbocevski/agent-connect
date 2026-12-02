@@ -17,7 +17,7 @@ use openmls_traits::OpenMlsProvider as _;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
-use crate::encoding::{b64, hex};
+use crate::encoding::{b64, b64_decode, hex};
 use crate::error::{Error, Result, mls, storage};
 use crate::failpoint::Failpoints;
 use crate::identity::Instance;
@@ -30,17 +30,19 @@ use crate::mls::{
     CS, GroupContextInfo, InstanceSigner, LeafInfo, MAX_PAST_EPOCHS, capabilities,
     check_group_context, check_group_info_extensions, check_tree_keys, check_welcome_kem_outputs,
     group_context_extensions, guard, instance_cert_bytes, join_config, join_config_with_padding,
-    leaf_extensions, leaf_mailbox, validate_key_package, validate_leaf,
+    leaf_extensions, leaf_mailbox, parse_commit_aad, succession_aad, validate_key_package,
+    validate_leaf,
 };
 use crate::padding::bucket_for;
 use crate::policy::{
-    CommitFacts, Floor, GroupMeta, GroupPolicy, OWNER_MUST_TRANSFER, Removal, authorize,
-    check_anchor,
+    CommitFacts, Floor, GroupMeta, GroupPolicy, OWNER_MUST_TRANSFER, Removal, Role,
+    SuccessionFacts, authorize, check_anchor,
 };
 use crate::provider::{Provider, Store};
 use crate::records::{self, OwnCommits, PendingRecord, PreviousMembers, wire_hash};
 use crate::rng::Rng;
 use crate::sas::{self, Participant, Sas, SasNonce};
+use crate::succession::{SuccessionVote, SuccessionVotes};
 
 /// Why an instance whose own leave is pending may not commit: the commit
 /// would carry its own removal.
@@ -1566,6 +1568,9 @@ macro_rules! commit {
     ($self:ident, $client:ident, $wrap:expr, |$b:ident| $build:expr) => {{
         $self.ready()?;
         let kept = $self.leaves_for_commit()?;
+        // OpenMLS clears the AAD once the commit is staged: keep it for the
+        // checks and the record.
+        let aad = $self.mls.aad().to_vec();
         $self.handshake_padding($client)?;
         let signer = $client.signer();
         let $b = $self.mls.commit_builder();
@@ -1581,7 +1586,7 @@ macro_rules! commit {
             .map_err(mls)?
             .stage_commit(&$client.provider)
             .map_err(mls)?;
-        $self.finish_commit($client, &bundle, $wrap)
+        $self.finish_commit($client, &bundle, $wrap, &aad)
     }};
 }
 
@@ -1748,8 +1753,39 @@ impl Group {
                 members_after: staying.len(),
                 identities_after: staying.iter().map(|m| m.identity.clone()).collect(),
                 identities_kept: staying.iter().map(|m| m.identity.clone()).collect(),
+                succession: None,
             },
         )
+    }
+
+    /// Commits a succession (SPEC §9.2, ADR-008): one GroupContextExtensions
+    /// proposal with [`GroupPolicy::succeeded`], a Remove for every
+    /// instance of the old owner, and `votes` in the commit's
+    /// `authenticated_data` (`ac_succession_votes`). Every receiver checks
+    /// the votes again, without a clock.
+    ///
+    /// Here each vote also passes the clock checks on this client's clock
+    /// ([`SuccessionVote::check_received`]): an expired vote is never
+    /// committed. Only an admin commits a succession, and only when no
+    /// other member's leave is pending (the commit changes nothing else; a
+    /// pending leave of the old owner is carried, as it removes that
+    /// instance anyway).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSuccessionVote`] for a vote or a set that fails,
+    /// [`Error::NotPermitted`] for a committer that isn't an admin or a
+    /// pending leave of another member, [`Error::CommitPending`], or an MLS
+    /// error.
+    pub fn succession_commit<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        votes: &[SuccessionVote],
+    ) -> Result<CommitOut> {
+        let built = self.atomically(client, |g| g.succession_inner(client, votes));
+        // Whatever happened, no later commit carries these votes.
+        self.mls.set_aad(Vec::new());
+        built
     }
 
     /// Commits pending proposals (other members' leaves).
@@ -2413,13 +2449,29 @@ impl Group {
         Ok(Some((committer.leaf_index, info)))
     }
 
+    /// A commit's `authenticated_data`: empty, or a succession commit's
+    /// votes (SPEC §9.2).
+    fn succession_facts(&self, aad: &[u8]) -> Result<Option<SuccessionFacts>> {
+        let Some(json) = parse_commit_aad(aad)? else {
+            return Ok(None);
+        };
+        let votes = SuccessionVotes::from_json(&json)
+            .map_err(|_| Error::Unauthorized("succession votes"))?;
+        Ok(Some(SuccessionFacts {
+            votes,
+            group_id: self.group_id().to_vec(),
+        }))
+    }
+
     fn inspect_commit<S: Store>(
         &self,
         client: &Client<S>,
         staged: &StagedCommit,
         committer: LeafNodeIndex,
+        aad: &[u8],
     ) -> Result<Inspection> {
         let current = check_group_context(self.mls.extensions())?;
+        let succession = self.succession_facts(aad)?;
         let committer = self.member_info(committer)?;
         let mut added = Vec::new();
         let mut added_refs = Vec::new();
@@ -2506,6 +2558,7 @@ impl Group {
             members_after: members.len() + added.len() - removed_leaves.len(),
             identities_after,
             identities_kept,
+            succession,
         };
         authorize(&current.policy, &facts)?;
         if let Some(p) = facts.new_policy.as_ref() {
@@ -2557,6 +2610,7 @@ impl Group {
         client: &Client<S>,
         bundle: &openmls::prelude::CommitMessageBundle,
         wrap: Option<WelcomeWrap<'_>>,
+        aad: &[u8],
     ) -> Result<CommitOut> {
         let epoch = self.epoch();
         let staged = self
@@ -2564,7 +2618,7 @@ impl Group {
             .pending_commit()
             .ok_or(Error::Internal("staged commit missing"))?;
         let inspection = match self
-            .inspect_commit(client, staged, self.mls.own_leaf_index())
+            .inspect_commit(client, staged, self.mls.own_leaf_index(), aad)
             .and_then(|i| self.check_not_reserved(client, &i).map(|()| i))
         {
             Ok(i) => i,
@@ -2587,6 +2641,7 @@ impl Group {
             own.pending = Some(PendingRecord {
                 msg_id: msg_id.clone(),
                 hash: hash.clone(),
+                aad: b64(aad),
             });
             own.save(client.provider.records(), self.group_id())?;
             records::reserve_key_packages(
@@ -3011,6 +3066,48 @@ impl Group {
             .map_err(mls)?)
     }
 
+    fn succession_inner<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        votes: &[SuccessionVote],
+    ) -> Result<CommitOut> {
+        let policy = self.policy()?;
+        if policy.role_of(client.instance.identity()) != Role::Admin {
+            return Err(Error::NotPermitted("only an admin commits a succession"));
+        }
+        let now = client.now();
+        for vote in votes {
+            vote.check_received(&policy, self.group_id(), now)?;
+        }
+        let set = SuccessionVotes {
+            votes: votes.to_vec(),
+        };
+        let (old_owner, new_owner) = set.check(&policy, self.group_id())?;
+        let members = self.members()?;
+        let leaving = self.pending_leave_leaves()?;
+        if members
+            .iter()
+            .any(|m| leaving.contains(&m.leaf_index) && m.identity != old_owner)
+        {
+            return Err(Error::NotPermitted(
+                "another member's leave is pending: commit it first",
+            ));
+        }
+        let removals: Vec<LeafNodeIndex> = members
+            .iter()
+            .filter(|m| m.identity == old_owner && !leaving.contains(&m.leaf_index))
+            .map(|m| LeafNodeIndex::new(m.leaf_index))
+            .collect();
+        let ctx = check_group_context(self.mls.extensions())?;
+        let succeeded = policy.succeeded(&new_owner);
+        let exts = group_context_extensions(&ctx.meta_bytes, &succeeded.to_json()?)?;
+        self.mls.set_aad(succession_aad(&set.to_json())?);
+        commit!(self, client, None, |b| b
+            .propose_group_context_extensions(exts)
+            .map_err(mls)?
+            .propose_removals(removals))
+    }
+
     fn commit_pending_proposals_inner<S: Store>(
         &mut self,
         client: &Client<S>,
@@ -3098,10 +3195,14 @@ impl Group {
 
     fn merge_own<S: Store>(&mut self, client: &Client<S>) -> Result<CommitSummary> {
         let staged = self.mls.pending_commit().ok_or(Error::NoPendingCommit)?;
-        let inspection = self.inspect_commit(client, staged, self.mls.own_leaf_index())?;
-        let sent = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?
-            .pending
-            .map(|p| p.hash);
+        let pending =
+            OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?.pending;
+        let aad = match &pending {
+            Some(p) if !p.aad.is_empty() => b64_decode(&p.aad, "aad")?,
+            _ => Vec::new(),
+        };
+        let inspection = self.inspect_commit(client, staged, self.mls.own_leaf_index(), &aad)?;
+        let sent = pending.map(|p| p.hash);
         let previous = self.snapshot()?;
         self.mls
             .merge_pending_commit(&client.provider)
@@ -3220,6 +3321,7 @@ impl Group {
         let sender = processed.sender().clone();
         let msg_epoch = processed.epoch().as_u64();
         let credential = processed.credential().clone();
+        let aad = processed.aad().to_vec();
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(m) => {
                 let Sender::Member(index) = sender else {
@@ -3265,7 +3367,7 @@ impl Group {
                     return Err(Error::Unauthorized("commit from a non-member"));
                 };
                 let had_pending = self.has_pending_commit();
-                let inspection = self.inspect_commit(client, &staged, committer)?;
+                let inspection = self.inspect_commit(client, &staged, committer, &aad)?;
                 let self_removed = staged.self_removed();
                 let previous = self.snapshot()?;
                 self.mls

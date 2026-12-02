@@ -165,7 +165,7 @@ will move to IANA-assigned values if the protocol is standardised.
 | `ac_group_policy` | `0xF0A1` | GroupContext | JCS JSON (RFC 8785), §9.1 |
 | `ac_group_meta` | `0xF0A2` | GroupContext | JCS JSON, §3.4 |
 | `ac_instance_cert` | `0xF0A3` | LeafNode | §3.3 |
-| `ac_succession_votes` | `0xF0A4` | A commit's `authenticated_data` | JCS JSON, §9.2 |
+| `ac_succession_votes` | `0xF0A4` | A succession commit's `authenticated_data`, as one MLS `Extension` | JCS JSON, §9.2 |
 
 All four values are JSON objects in canonical JCS form (RFC 8785: no
 insignificant whitespace, keys sorted, no duplicate keys). Receivers MUST
@@ -1850,9 +1850,18 @@ Notes on the table:
 - **Succession** (ADR-008). The commit carries exactly: one
   GroupContextExtensions proposal that sets `owner` to `new_owner`, drops
   `old_owner` from `admins`, raises `succession_round` by one and resets
-  `vote_seq` to `{}`, and changes nothing else; a Remove for every instance
-  of `old_owner`; and the votes, as `{"votes": [SuccessionVote, …]}` in the
+  `vote_seq` to `{}`, and changes nothing else (`new_owner` stays in
+  `admins`); a Remove for every instance of `old_owner`; no other proposal;
+  and the votes, as `{"votes": [SuccessionVote, …]}` in the
   `ac_succession_votes` extension of the commit's `authenticated_data`.
+  That `authenticated_data` is one MLS `Extension` (RFC 9420 §13):
+  `extension_type` 0xF0A4 and the votes' JCS as `extension_data`. Every other
+  commit's `authenticated_data` is empty, and receivers MUST reject a commit
+  whose `authenticated_data` is anything else. The committer is an admin
+  other than the owner; it commits other members' pending leaves first,
+  since the succession commit carries none (a pending leave of `old_owner`
+  is carried, as it removes that instance anyway). The owner's own rules for
+  removing the owner's instances don't apply to this commit.
   A commit with more votes than there are admins is rejected before any
   signature is checked.
   Receivers accept it only if the votes come from at least `quorum` distinct

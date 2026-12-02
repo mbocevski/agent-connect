@@ -48,6 +48,11 @@ pub(crate) struct PendingRecord {
     pub msg_id: String,
     /// [`wire_hash`] of the commit as sent.
     pub hash: String,
+    /// The commit's `authenticated_data` (a succession commit's votes),
+    /// b64url; empty for any other commit. Merging the commit checks it
+    /// again, maybe after a restart.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub aad: String,
 }
 
 /// Own commits built in one epoch.
@@ -191,6 +196,7 @@ mod tests {
         rec.pending = Some(PendingRecord {
             msg_id: "m".into(),
             hash: wire_hash(b"x"),
+            aad: String::new(),
         });
         rec.save(store, gid).unwrap();
         assert_eq!(OwnCommits::load(store, gid, 3).unwrap(), rec);

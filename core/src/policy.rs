@@ -273,6 +273,25 @@ impl GroupPolicy {
         }
     }
 
+    /// The policy after a succession to `new_owner` (SPEC §9.2): `owner` is
+    /// `new_owner`, the old owner is dropped from `admins` (where it was
+    /// listed), the round goes up by one and every counter is reset.
+    #[must_use]
+    pub fn succeeded(&self, new_owner: &str) -> Self {
+        Self {
+            owner: new_owner.to_owned(),
+            admins: self
+                .admins
+                .iter()
+                .filter(|a| **a != self.owner)
+                .cloned()
+                .collect(),
+            succession_round: self.succession_round + 1,
+            vote_seq: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
+
     /// `identity`'s succession vote counter (0 without an entry).
     #[must_use]
     pub fn vote_seq_of(&self, identity: &str) -> u64 {
@@ -420,6 +439,16 @@ pub(crate) struct CommitFacts {
     /// Identities that keep an instance from before the commit, one it
     /// doesn't remove: the instances its Adds bring are not counted.
     pub identities_kept: BTreeSet<String>,
+    /// The votes a succession commit carries in its `authenticated_data`
+    /// (SPEC §9.2), with the group they must name.
+    pub succession: Option<SuccessionFacts>,
+}
+
+/// A succession commit's votes and the group it is in.
+#[derive(Clone, Debug)]
+pub(crate) struct SuccessionFacts {
+    pub votes: crate::succession::SuccessionVotes,
+    pub group_id: Vec<u8>,
 }
 
 /// Why a commit may not set `freshness` (SPEC §9.5).
@@ -464,6 +493,9 @@ pub(crate) const OWNER_MUST_TRANSFER: &str = "the owner must transfer ownership 
 ///   group past two identities, unless `floor_pinned`) is accepted from any
 ///   committer allowed to make that Add.
 pub(crate) fn authorize(policy: &GroupPolicy, facts: &CommitFacts) -> Result<()> {
+    if let Some(succession) = &facts.succession {
+        return authorize_succession(policy, facts, succession);
+    }
     let committer = facts.committer.as_str();
     for added in &facts.adds {
         if added != committer && !policy.may_invite(committer) {
@@ -557,8 +589,44 @@ pub fn authorize_facts_for_testing(
             .ok_or_else(bad)?,
         identities_after: texts("identities_after")?.into_iter().collect(),
         identities_kept: texts("identities_kept")?.into_iter().collect(),
+        succession: None,
     };
     authorize(in_force, &facts)
+}
+
+/// The succession commit (SPEC §9.2, ADR-008): any admin, with votes that
+/// pass every check that uses no clock under the policy in force and reach
+/// the quorum, and exactly this change: the policy [`GroupPolicy::succeeded`]
+/// gives, every instance of the old owner removed, nothing added, and the
+/// new owner keeping an instance.
+fn authorize_succession(
+    policy: &GroupPolicy,
+    facts: &CommitFacts,
+    succession: &SuccessionFacts,
+) -> Result<()> {
+    let refused = Error::Unauthorized;
+    if policy.role_of(&facts.committer) != Role::Admin {
+        return Err(refused("only an admin commits a succession"));
+    }
+    let (old_owner, new_owner) = succession
+        .votes
+        .check(policy, &succession.group_id)
+        .map_err(|_| refused("succession votes"))?;
+    if !facts.adds.is_empty() || facts.removes.iter().any(|r| r.identity != old_owner) {
+        return Err(refused("a succession commit changes nothing else"));
+    }
+    if facts.identities_kept.contains(&old_owner) {
+        return Err(refused(
+            "a succession commit removes every instance of the old owner",
+        ));
+    }
+    if !facts.identities_kept.contains(&new_owner) {
+        return Err(refused("new owner is not a member"));
+    }
+    if facts.new_policy.as_ref() != Some(&policy.succeeded(&new_owner)) {
+        return Err(refused("a succession commit changes nothing else"));
+    }
+    Ok(())
 }
 
 fn authorize_policy_change(
@@ -665,6 +733,7 @@ mod tests {
             members_after: 2,
             identities_after: BTreeSet::new(),
             identities_kept: BTreeSet::new(),
+            succession: None,
         }
     }
 
