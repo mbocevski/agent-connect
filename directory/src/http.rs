@@ -48,6 +48,9 @@ pub const CACHE_PUBLIC: &str = "public, max-age=60, must-revalidate";
 pub const CACHE_MISSING: &str = "public, max-age=60";
 /// Cache policy of writes and operational endpoints.
 pub const CACHE_NONE: &str = "no-store";
+/// Cache-Control for a response to a search: what someone searched for is
+/// theirs, so no shared cache keeps it.
+pub const CACHE_SEARCH: &str = "private, no-store";
 
 /// Where the operator's fonts are served (route template).
 const FONT_ROUTE: &str = "/static/fonts/{file}";
@@ -72,9 +75,6 @@ pub struct HttpConfig {
     /// included: at most this many header entries are walked, from the
     /// right (0 counts as 1).
     pub trusted_hops: usize,
-    /// Serve `/metrics` on this router (false when it has its own
-    /// listener).
-    pub hide_metrics: bool,
     /// The stylesheet served at [`render::CSS_PATH`] instead of the default.
     pub stylesheet: Option<Arc<str>>,
     /// A directory of fonts served at `/static/fonts/{file}`. Setting it also
@@ -257,10 +257,15 @@ async fn home_page<S: Store>(
     };
     let site = site(app);
     let alternate = query.alternate();
+    let cache = if query.is_search() {
+        CACHE_SEARCH
+    } else {
+        CACHE_PUBLIC
+    };
     let mut r = page(
         StatusCode::OK,
         markdown,
-        CACHE_PUBLIC,
+        cache,
         &alternate,
         || render::home_html(&site, &query, &results),
         || render::home_md(&site, &query, &results),
@@ -296,7 +301,7 @@ async fn search<S: Store>(State(app): State<Shared<S>>, Query(p): Query<SearchPa
             if truncated {
                 body["truncated"] = json!(true);
             }
-            respond(StatusCode::OK, JSON_TYPE, CACHE_PUBLIC, body.to_string())
+            respond(StatusCode::OK, JSON_TYPE, CACHE_SEARCH, body.to_string())
         }
         Err(e) => error_json(e),
     }
@@ -809,7 +814,6 @@ pub fn metrics_app<S: Store>(dir: Arc<Directory<S>>) -> Router {
 /// Build the directory's router.
 pub fn app<S: Store>(dir: Arc<Directory<S>>, config: HttpConfig) -> Router {
     let mcp = crate::mcp::service(Arc::clone(&dir), &dir.settings().host);
-    let hide_metrics = config.hide_metrics;
     let has_fonts = config.font_dir.is_some();
     let state = Arc::new(App {
         dir,
@@ -847,11 +851,6 @@ pub fn app<S: Store>(dir: Arc<Directory<S>>, config: HttpConfig) -> Router {
         router.route(FONT_ROUTE, get(font::<S>))
     } else {
         router
-    };
-    let router = if hide_metrics {
-        router
-    } else {
-        router.route("/metrics", get(metrics::<S>))
     };
     router
         .fallback(fallback::<S>)

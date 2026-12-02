@@ -58,6 +58,7 @@ async fn trace_logs_carry_no_bodies_tokens_or_client_addresses() {
     let rust_log = "trace,axum=trace,axum::serve=trace,hyper=trace,hyper_util=trace,rmcp=trace,tower=trace,sqlx=trace";
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentconnect-directory"))
         .env("AC_DIRECTORY_ADDR", "127.0.0.1:0")
+        .env("AC_DIRECTORY_METRICS_ADDR", "127.0.0.1:0")
         .env("AC_DIRECTORY_HOST", HOST)
         .env("AC_DIRECTORY_RELAYS", RELAY)
         .env("AC_DIRECTORY_TOKEN_KEYS", b64(&h.dk.public_key()))
@@ -153,7 +154,11 @@ async fn trace_logs_carry_no_bodies_tokens_or_client_addresses() {
             "client address in logs"
         );
     }
+    // Only the listeners' own addresses, never a client's.
     for line in logs.iter().filter(|l| l.contains("127.0.0.1")) {
-        assert!(line.contains("directory listening"), "address in {line}");
+        assert!(
+            line.contains("directory listening") || line.contains("metrics listening"),
+            "address in {line}"
+        );
     }
 }

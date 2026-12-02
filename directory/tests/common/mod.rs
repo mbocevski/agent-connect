@@ -453,6 +453,21 @@ impl Harness {
         self.get_with(path, &[]).await
     }
 
+    /// A GET on the operator's listener (`/metrics`, `/healthz`), which the
+    /// public one never serves `/metrics` on.
+    pub async fn metrics_get(&self, path: &str) -> Resp {
+        let resp = agentconnect_directory::http::metrics_app(self.dir.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = resp.into_parts();
+        Resp {
+            status: parts.status,
+            headers: parts.headers,
+            body: body.collect().await.unwrap().to_bytes().to_vec(),
+        }
+    }
+
     pub async fn get_with(&self, path: &str, headers: &[(&str, &str)]) -> Resp {
         let host = self.dir.settings().host.clone();
         let mut b = Request::get(path).header("host", host);

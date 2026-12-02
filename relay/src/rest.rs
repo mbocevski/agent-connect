@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
@@ -291,10 +291,21 @@ pub(crate) async fn metrics<S: Store>(State(relay): State<Arc<Relay<S>>>) -> Res
         .into_response()
 }
 
+/// Every `/v0/*` response, an error included: JSON that isn't to be sniffed
+/// as anything else, nor kept by a cache (an invite's status changes).
+async fn api_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 /// REST routes.
 pub fn routes<S: Store>() -> Router<Arc<Relay<S>>> {
     Router::new()
-        .route("/healthz", get(healthz))
         .route("/v0/invites", axum::routing::post(create_invite::<S>))
         .route(
             "/v0/invites/{invite_id}",
@@ -306,5 +317,8 @@ pub fn routes<S: Store>() -> Router<Arc<Relay<S>>> {
             "/v0/doors/{door_id}",
             axum::routing::delete(delete_door::<S>),
         )
+        // One layer over every /v0 route, so a new one gets it too.
+        .layer(axum::middleware::map_response(api_headers))
+        .route("/healthz", get(healthz))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
