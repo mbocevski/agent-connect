@@ -2697,6 +2697,110 @@ def _receive_calls(
     return calls
 
 
+def _before_core_calls(
+    env: dict[str, Any], head: dict[str, Any] | None, core_epoch: int
+) -> list[str]:
+    """The engine calls ``Engine._on_group_message`` makes up to and around
+    ``client.process``, with the MLS header peek answering ``head`` (``None``:
+    it fails), recorded by a stand-in engine."""
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    import agentconnect_core as ac  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    calls: list[str] = []
+
+    def peek(_ct: bytes) -> dict[str, Any]:
+        if head is None:
+            raise ac.AgentConnectError("unparsable")
+        return {**head, "group_id": bytes.fromhex(head["group_id"])}
+
+    async def malformed(_env: dict[str, Any], problem: str) -> None:
+        calls.append(f"malformed:{problem}")
+
+    async def rejected(_g: str, _env: dict[str, Any], _e: Exception) -> None:
+        calls.append("rejected")
+
+    async def ack(_m: str) -> None:
+        calls.append("ack")
+
+    async def emit(_g: Any, kind: str, **data: Any) -> None:
+        calls.append(f"emit:{kind}:{data.get('reason')}")
+
+    def process(_gid: bytes, ct: bytes, **_kw: Any) -> dict[str, Any]:
+        calls.append(f"process:{ct.hex()}")
+        return {}
+
+    async def finish(*_a: Any, **_kw: Any) -> None:
+        calls.append("finish")
+
+    def record_inbox(_s: str, _m: str, _g: Any, state: str, _now: int) -> None:
+        calls.append(f"record_inbox:{state}")
+
+    engine = SimpleNamespace(
+        _malformed=malformed,
+        _rejected=rejected,
+        _ack=ack,
+        emit=emit,
+        now=lambda: START,
+        _core_epoch=lambda _gid: core_epoch,
+        failpoints=SimpleNamespace(hit=lambda _n: None),
+        client=SimpleNamespace(process=process),
+        _finish=finish,
+        store=SimpleNamespace(record_inbox=record_inbox),
+    )
+    group = SimpleNamespace(group_id=env["group_id"])
+    with mock.patch.object(ac, "peek_header", peek):
+        asyncio.run(Engine._on_group_message(cast("Engine", engine), cast("Any", group), env))
+    return calls
+
+
+def before_core_vectors(rng: random.Random) -> list[dict[str, Any]]:
+    """The checks before the core, for ``testdata/runtime-receive.json``."""
+    gid = bytes(rng.getrandbits(8) for _ in range(16))
+    other = bytes(rng.getrandbits(8) for _ in range(16))
+    cases = []
+    for kind in ("application", "proposal", "commit"):
+        for ct in ("Y3Q", "AAA", "A", "é", "Y3!Q"):
+            for head_kind in (None, "application", "proposal", "commit"):
+                for head_gid in (gid, other):
+                    for head_epoch in (5, 6):
+                        for core_epoch in (5, 4):
+                            env = {
+                                "v": 0,
+                                "kind": kind,
+                                "msg_id": "m",
+                                "sender": "s",
+                                "group_id": b64(gid),
+                                "epoch": 5,
+                                "ct": ct,
+                            }
+                            head = (
+                                None
+                                if head_kind is None
+                                else {
+                                    "group_id": head_gid.hex(),
+                                    "epoch": head_epoch,
+                                    "content_type": head_kind,
+                                }
+                            )
+                            cases.append(
+                                {
+                                    "env": env,
+                                    "head": head,
+                                    "core_epoch": core_epoch,
+                                    "calls": _before_core_calls(env, head, core_epoch),
+                                }
+                            )
+                            if head_kind is None:
+                                break
+                        if head_kind is None:
+                            break
+    return cases
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -2719,6 +2823,7 @@ def receive_vectors() -> dict[str, Any]:
                             "calls": calls,
                         }
                     )
+    before = before_core_vectors(rng)
     return {
         "description": (
             "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004): "
@@ -2726,10 +2831,15 @@ def receive_vectors() -> dict[str, Any]:
             "not, the group held active, held and ended or not held, and a join pending or "
             "not; calls is what the engine was asked to do, in order (malformed, settle and "
             "ack_recorded, knock, join_request then ack, welcome, park, group, or record_inbox "
-            "then ack). The Rust runtime must route them the same (ADR-011). Written by "
+            "then ack). before_core: Engine._on_group_message's checks before the core, for "
+            "each kind, ciphertexts that decode or don't, an MLS header that doesn't parse or "
+            "names the group and epoch or not, and the core's epoch: the calls it made "
+            "(malformed, rejected, record_inbox and ack and emit, or process then finish). The "
+            "Rust runtime must route them the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
         "cases": cases,
+        "before_core": before,
     }
 
 
