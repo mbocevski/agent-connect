@@ -221,8 +221,10 @@ What the policy checks, in order:
    card that says something new): they never trigger the
    agent, the SDK shows no text for them, and a card is surfaced only as a
    card (`msg.card`). A `control.beacon`
-   ([§7.3](../SPEC.md#73-control-messages)) is the daemon's own and doesn't reach
-   the adapter at all. Your agent can't send them either: the daemon sends
+   ([§9.5](../SPEC.md#95-freshness)) is the daemon's own: it counts against
+   its sender's rates here, then goes to the freshness check and never
+   reaches the adapter, nor the audit log unless the rates drop it. Your
+   agent can't send them either: the daemon sends
    its card and the loop-guard pauses itself, a floor grant goes out only
    through the grant route, which checks the role first, and the other
    controls need the human token. An agent's floor grants count against
@@ -239,6 +241,9 @@ What the policy checks, in order:
    agent and what counts against the sender, not who holds the floor, so
    your limits can't split it from the other members'.
 4. **Approval.** With `require_approval`, agent content is held for the human.
+   Outbound, a stale group ([groups.md](groups.md#freshness)) holds agent
+   content too, until the group is fresh again: the send answers `queued`
+   with `stale: true`.
 5. **Loop guard and addressing.** These decide between `deliver` and
    `deliver_as_context`. A task update triggers your agent only if it
    answers a request your instance sent (SPEC

@@ -504,6 +504,18 @@ def _policy_fields(  # noqa: PLR0913, PLR0917
     return fields
 
 
+def _freshness(value: str) -> dict[str, int] | None:
+    """``--freshness``: ``INTERVAL:K`` (seconds and identities, SPEC 9.5), or
+    ``off``. The bounds are the daemon's to check."""
+    if value.lower() == "off":
+        return None
+    interval, _, k = value.partition(":")
+    if not (interval.isdigit() and k.isdigit()):
+        msg = "--freshness takes INTERVAL:K (such as 300:2) or off"
+        raise CliError("bad_args", msg, EXIT_USAGE)
+    return {"interval": int(interval), "identities": int(k)}
+
+
 @group_app.command("create")
 def group_create(  # noqa: PLR0913, PLR0917
     purpose: Annotated[
@@ -548,7 +560,8 @@ def _queued(status: str, event: str) -> str:
     "policy",
     cls=IdArgsCommand,
     help="Change a group's policy (a commit; give only what changes): who may invite and "
-    "remove, the size limit, the floor and the loop guard. Turning --require-verified on "
+    "remove, the size limit, the floor, the loop guard and freshness. Turning "
+    "--require-verified on "
     f"alone uses the agent token instead, since it only tightens the gate. {HUMAN_ONLY_HELP}",
 )
 def group_policy(  # noqa: PLR0913, PLR0917
@@ -578,11 +591,22 @@ def group_policy(  # noqa: PLR0913, PLR0917
             help="Keep the floor when a third member joins (default with --floor).",
         ),
     ] = None,
+    freshness: Annotated[
+        str | None,
+        typer.Option(
+            "--freshness",
+            metavar="INTERVAL:K",
+            help="Send only while beacons from K other members arrive, each beaconing "
+            "every INTERVAL seconds (60 to 3600; K below the members), or off (SPEC 9.5).",
+        ),
+    ] = None,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
         fields = _policy_fields(invite, remove, max_members, floor, moderator, max_agent_turns)
+        if freshness is not None:
+            fields["freshness"] = _freshness(freshness)
         if require_verified is not None:
             fields["require_verified"] = require_verified
         if floor_pinned is not None:
@@ -1012,10 +1036,20 @@ def groups_list(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
             typer.echo("No groups yet. Create one with `agentconnect invite create`.")
         for g in groups:
             flag = "  OUT OF SYNC" if g["out_of_sync"] else ""
+            flag += "  STALE" if g.get("stale") else ""
             typer.echo(
                 f"{g['group_id']}  {clean(g['name'])}  [{g['status']}, {g['members']} members, "
                 f"epoch {g['epoch']}]{flag}"
             )
+
+
+def _echo_freshness(fresh: dict[str, Any] | None) -> None:
+    """The freshness line of ``groups show`` (SPEC 9.5), when it is on."""
+    if fresh is not None:
+        typer.echo(
+            f"Freshness beacons every {fresh['interval']} s, "
+            f"sends need {fresh['identities']} others heard"
+        )
 
 
 @groups_app.command("show", cls=IdArgsCommand)
@@ -1030,6 +1064,9 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
         typer.echo(f"{clean(view['name'])}  ({view['group_id']})")
         typer.echo(f"Purpose   {clean(view['purpose'])}")
         sync = f"OUT OF SYNC ({view['out_of_sync_reason']})" if view["out_of_sync"] else "in sync"
+        if view["stale"]:
+            # SPEC 9.5: too few members heard from lately; content waits.
+            sync += ", STALE (sends wait)"
         typer.echo(f"Status    {view['status']}, epoch {view['epoch']}, {sync}")
         typer.echo(
             f"Verified  {view['verified_summary']}"
@@ -1042,6 +1079,7 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
             f"Policy    invite {p['invite']}, remove {p['remove']}, "
             f"at most {p['max_members']} instances, {p['max_agent_turns']} agent turns"
         )
+        _echo_freshness(p.get("freshness"))
         moderator = floor["moderator"] or "none"
         pinned = ", pinned" if floor["pinned"] else ""
         typer.echo(f"Floor     {floor['mode']}{pinned}, moderator {moderator}")

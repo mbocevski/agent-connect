@@ -461,6 +461,7 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
         "epoch": info["epoch"],
         "out_of_sync": info["out_of_sync"],
         "out_of_sync_reason": info["out_of_sync_reason"],
+        "stale": bool(info.get("stale")),
         "require_verified": bool(info["policy"].get("require_verified")),
         "trust_state": {**trust, "auto_members": int(trust.get("auto_members", 0))},
         "verified_summary": f"{trust['verified_members']} of {others} verified",

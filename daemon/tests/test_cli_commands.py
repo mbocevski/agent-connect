@@ -58,6 +58,7 @@ def group_info(*, verified: bool = False, members: int = 2, epoch: int = 1) -> d
         "policy": {"require_verified": False},
         "out_of_sync": False,
         "out_of_sync_reason": None,
+        "stale": False,
         "trust_state": {
             "self": "verified" if verified else "unverified",
             "verified_members": 1 if verified else 0,
@@ -69,6 +70,7 @@ def group_info(*, verified: bool = False, members: int = 2, epoch: int = 1) -> d
             "remove": "owner",
             "max_members": 50,
             "max_agent_turns": 20,
+            "freshness": None,
         },
         "floor": {
             "mode": "free",
@@ -122,7 +124,7 @@ class Fake:
             "GET /v0/groups": {
                 "groups": [
                     {"group_id": GID, "name": "Ops", "status": "active", "epoch": 1, "members": 2}
-                    | {"out_of_sync": False}
+                    | {"out_of_sync": False, "stale": False}
                 ]
             },
             f"GET /v0/groups/{GID}": group_info(),
@@ -405,6 +407,22 @@ def test_groups_list_and_default(fake: Fake) -> None:
     code, out = fake.json("groups", "list")
     assert code == 0
     assert conforms(out, SCHEMAS["groups list"])
+
+
+def test_a_stale_group_is_marked(fake: Fake) -> None:
+    """SPEC 9.5: the list and the group's own view say it is stale, and
+    show its freshness setting."""
+    listed = fake.routes["GET /v0/groups"]["groups"][0]
+    fake.routes["GET /v0/groups"] = {"groups": [listed | {"stale": True}]}
+    assert "STALE" in fake.run("groups", "list").stdout
+    info = fake.routes[f"GET /v0/groups/{GID}"]
+    summary = info["policy_summary"] | {"freshness": {"interval": 300, "identities": 2}}
+    fake.routes[f"GET /v0/groups/{GID}"] = info | {"stale": True, "policy_summary": summary}
+    out = fake.run("groups", "show", GID).stdout
+    assert "STALE (sends wait)" in out
+    assert "beacons every 300 s, sends need 2 others heard" in out
+    code, view = fake.json("groups", "show", GID)
+    assert (code, view["stale"]) == (0, True)
 
 
 def test_groups_show_human(fake: Fake) -> None:
@@ -1198,6 +1216,21 @@ def test_group_policy_sends_what_changes_with_the_human_token(fake: Fake) -> Non
     fake.json("group", "policy", GID, "--moderator", BOB, "--floor-pinned")
     assert fake.posts("/policy")[-1] == (True, {"floor_moderator": BOB, "floor_pinned": True})
     assert "policy_changed" in fake.run("group", "policy", GID, "--remove", "owner").stdout
+
+
+def test_group_policy_sets_and_clears_freshness(fake: Fake) -> None:
+    """SPEC 9.5: ``--freshness INTERVAL:K`` sets it, ``off`` clears it; any
+    other value is a usage error, before anything is sent."""
+    fake.routes[f"POST /v0/groups/{GID}/policy"] = {"status": "committing"}
+    fake.json("group", "policy", GID, "--freshness", "300:2")
+    assert fake.posts("/policy")[-1] == (True, {"freshness": {"interval": 300, "identities": 2}})
+    fake.json("group", "policy", GID, "--freshness", "off")
+    assert fake.posts("/policy")[-1] == (True, {"freshness": None})
+    sent = len(fake.posts("/policy"))
+    for bad in ("300", "x:2", "300:", "300:2:1", "-1:2"):
+        code, out = fake.json("group", "policy", GID, "--freshness", bad)
+        assert (code, out["error"]["code"]) == (2, "bad_args"), bad
+    assert len(fake.posts("/policy")) == sent
 
 
 def test_turning_require_verified_on_alone_uses_the_agent_token(fake: Fake) -> None:

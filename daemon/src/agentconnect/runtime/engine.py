@@ -127,6 +127,7 @@ from agentconnect.relay import (
     unb64,
 )
 from agentconnect.runtime import ledger as replay
+from agentconnect.runtime.freshness import FreshnessService
 from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.runtime.sas import (
     PROPOSAL_PENDING,
@@ -245,6 +246,8 @@ HUMAN_EVENTS = (
             # ADR-007 Decision 6: the restricted endpoint mustn't learn of it.
             "tier_budget_exhausted",
             "message_failed",
+            # SPEC 9.5: a peer's beacon dated ahead of this clock.
+            "beacon_clock_ahead",
             "invite_flooded",
             "join_ledger_full",
             # SPEC 7.3: leaving is the human's decision. The agent gets the
@@ -788,14 +791,6 @@ def _ceremony_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     return inner
 
 
-def _is_beacon(event: dict[str, Any]) -> bool:
-    """Whether a received message is a ``control.beacon`` (SPEC 7.3, 9.5):
-    the daemon's own, never delivered, whatever its body."""
-    plaintext = event.get("plaintext")
-    inner = parse_inner(plaintext) if isinstance(plaintext, bytes | str) else None
-    return bool(inner is not None and inner.get("kind") == "control.beacon")
-
-
 def _introduction_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     """The inner message of a received ``control.introduction``, within the
     SPEC 7.2 bounds (one outside them is malformed and dropped like any
@@ -1091,6 +1086,8 @@ class Engine:
         self.introductions = IntroductionService(self)
         # SAS runs: the commit-then-reveal exchange behind the short code (SPEC 11).
         self.sas = SasService(self)
+        # Beacons and whether each group is fresh (SPEC 9.5, ADR-009).
+        self.freshness = FreshnessService(self)
         # The inviter's JoinRequest replay ledger (SPEC 6.2, "Replays").
         self._join_capacity = ac.DEFAULT_LEDGER_CAPACITY
         self._join_ledger = self._load_join_ledger()
@@ -1144,6 +1141,7 @@ class Engine:
             "knock_timer": self.knocks.run,
             "group_timer": self.groups.run,
             "sas_timer": self.sas.run,
+            "freshness_timer": self.freshness.run,
             "relay_link": self.link.run,
         }
         for name, worker in workers.items():
@@ -3129,10 +3127,8 @@ class Engine:
         """Handle a message the daemon keeps to itself, never delivered to
         an adapter, not even as context, and triggering nobody: an
         introduction (ADR-007 Decision 5) or a SAS ceremony message (SPEC
-        11.5, outside the safety policy's rates, SPEC 11.3), or a beacon
-        (SPEC 9.5; nothing counts it yet). False for any other message."""
-        if _is_beacon(event):
-            return True
+        11.5, outside the safety policy's rates, SPEC 11.3). False for any
+        other message."""
         introduction = _introduction_inner(event)
         ceremony = None if introduction is not None else _ceremony_inner(event)
         if introduction is None and ceremony is None:
@@ -3167,6 +3163,12 @@ class Engine:
                 group, msg_id, event, replayed=replayed
             )
             identity, size = str(event["sender"]["identity"]), len(event["plaintext"])
+            if delivery is not None and delivery.kind == "control.beacon":
+                # SPEC 9.5: counted against the rates above, then the
+                # daemon's own: no delivery, no audit row, nobody triggered.
+                await self.freshness.on_beacon(group, identity, int(event["epoch"]), delivery.body)
+                self.store.record_inbox(sender, msg_id, group_id, "done", now)
+                return "done"
             self.safety.audit(
                 group_id,
                 "in",
@@ -4500,6 +4502,8 @@ class Engine:
             # SPEC §6.3: the invite secret goes once the join succeeded.
             self._defer(lambda: self._forget_secret(f"join/{invite_id}"))
             await self.emit(group_id, "joined", invite_id=invite_id)
+            # SPEC 9.5: a joiner starts stale, and beacons from now on.
+            self._defer(self.freshness.wake)
             if before is not None:
                 await self.groups.tell_rejoined(group_id, before, inviter)
             await self.send_capabilities(group_id)
@@ -5144,7 +5148,8 @@ class Engine:
         if now < self._throttled_until:
             return None
         held = self._app_messages_held(now)
-        if not self._postponed and not held:
+        stale = {g.group_id: g for g in self.store.groups() if self.freshness.is_stale(g)}
+        if not self._postponed and not held and not stale:
             return self.store.next_outbox()
         lanes = self.store.outbox_lanes()
         queued = {seq for seq, _ in lanes}
@@ -5154,11 +5159,18 @@ class Engine:
         for seq, lane in lanes:
             if lane in seen:
                 continue
+            row = None
+            if lane in stale:
+                # SPEC 9.5: a stale group's content waits, in order; its
+                # beacons, commits and the human's controls go past it.
+                row = self.store.outbox_row(seq)
+                if row is not None and self.freshness.holds(row, stale[lane]):
+                    continue
             seen.add(lane)
             wait = self._postponed.get(seq)
             if wait is not None and wait.at > now:
                 continue
-            row = self.store.outbox_row(seq)
+            row = row if row is not None else self.store.outbox_row(seq)
             if held and row is not None and row.kind == "app":
                 # Its lane waits behind it until the drain is handled.
                 self._app_gate_ends = self._app_gate[1] + APP_HOLD_SECS
@@ -5448,6 +5460,7 @@ class Engine:
                     if payload.get("floor"):
                         # Taken as it is sealed, in this epoch (FloorService.seal).
                         event = self.floor.seal(group.group_id, payload, epoch)
+                    self.freshness.seal(payload["inner"], epoch)
                     inner = canonical(payload["inner"])
                     payload["env"] = {
                         "v": 0,
@@ -6046,6 +6059,7 @@ class Engine:
             },
         )
         LOG.info("group_created", group=log.hid(group_id))
+        self.freshness.wake()  # its policy may set freshness (SPEC 9.5)
         return group_id
 
     def _check_pinned_only(
@@ -6985,6 +6999,21 @@ class Engine:
             warning = f"offline for days: the relay drops this mailbox's messages in {left} h"
         return {"last_online_at": last, "warning": warning}
 
+    def send_result(
+        self, group_id: str, msg_id: str, status: str, kind: str, origin: str
+    ) -> dict[str, Any]:
+        """A send's answer: ``stale`` when the group is stale and the
+        message waits until it is fresh again (SPEC 9.5)."""
+        out: dict[str, Any] = {"msg_id": msg_id, "status": status}
+        group = self.store.group(group_id)
+        if (
+            status == "queued"
+            and group is not None
+            and self.freshness.would_hold(kind, origin, group)
+        ):
+            out["stale"] = True
+        return out
+
     def list_groups(self) -> list[dict[str, Any]]:
         return [
             {
@@ -6994,6 +7023,7 @@ class Engine:
                 "epoch": g.epoch,
                 "members": len(self.store.members(g.group_id)),
                 "out_of_sync": g.out_of_sync,
+                "stale": self.freshness.is_stale(g),
             }
             for g in self.store.groups()
         ]

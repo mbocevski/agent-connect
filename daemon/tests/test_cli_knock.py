@@ -68,6 +68,7 @@ GROUP = {
     "policy": {"require_verified": False},
     "out_of_sync": False,
     "out_of_sync_reason": None,
+    "stale": False,
     "trust_state": {"self": "unverified", "verified_members": 0, "members": 2},
     "members": [],
     "sas": SAS,

@@ -292,6 +292,7 @@ _GROUP_INFO: dict[str, Any] = {
     "policy": "object",
     "out_of_sync": "bool",
     "out_of_sync_reason": Opt("str"),
+    "stale": "bool",
     "adapters": Opt(["str"]),
     "delivers_to": ["str"],
     "delivery_held": "bool",
@@ -307,6 +308,7 @@ _GROUP_INFO: dict[str, Any] = {
         "remove": Opt("str"),
         "max_members": Opt("int"),
         "max_agent_turns": Opt("int"),
+        "freshness": Opt({"interval": "int", "identities": "int"}),
     },
     "floor": {
         "mode": Opt("str"),
@@ -458,6 +460,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
                     "epoch": "int",
                     "members": "int",
                     "out_of_sync": "bool",
+                    "stale": "bool",
                 }
             ]
         },
@@ -568,7 +571,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "only turn `require_verified` on (SPEC 10.4); every other change needs the human "
         "token. `status` is `committing` (then `policy_changed` or `commit_failed`) or "
         "`unchanged`. A change your role doesn't allow is refused at once with "
-        "`403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)).",
+        "`403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). "
+        "`freshness` takes `{interval, identities}` or `null` to turn it off "
+        "([groups.md](groups.md#freshness)).",
         request={
             "require_verified?": "bool",
             "invite?": "str",
@@ -578,6 +583,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "floor_pinned?": "bool",
             "floor_moderator?": Opt("str"),
             "max_agent_turns?": "int",
+            "freshness?": Opt({"interval": "int", "identities": "int"}),
         },
         response={"status": "str"},
     ),
@@ -651,7 +657,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "the human token as the human; kinds reserved to humans (such as "
         "`control.resume`) need the human token (SPEC 7.3). `status` is `queued`, or "
         "`held` when the group's `require_approval` holds the agent's message for the "
-        "human (see [safety.md](safety.md#approvals)).",
+        "human (see [safety.md](safety.md#approvals)). `stale` is true when the group is stale "
+        "and the message waits until it is fresh again "
+        "([groups.md](groups.md#freshness)).",
         request={
             "text?": "str",
             "body?": "object",
@@ -661,7 +669,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "addressee?": ["str"],
             "instance?": "str",
         },
-        response={"msg_id": "str", "status": "str"},
+        response={"msg_id": "str", "status": "str", "stale?": "bool"},
         restricted=True,
     ),
     RouteSpec(
@@ -1943,7 +1951,7 @@ class ApiServer:
             addressee=addressee,
             instance=instance,
         )
-        return {"msg_id": msg_id, "status": status}
+        return self.daemon.send_result(p["gid"], msg_id, status, kind, "human")
 
     async def _leave(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         return await self._agent(p).leave(p["gid"], human=p.get(SCOPE) == "human")
