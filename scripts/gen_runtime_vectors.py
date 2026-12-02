@@ -81,6 +81,7 @@ EVENTS_OUT = ROOT / "testdata" / "runtime-events.json"
 QUEUE_OUT = ROOT / "testdata" / "runtime-queue.json"
 INBOUND_OUT = ROOT / "testdata" / "runtime-inbound.json"
 ENVELOPES_OUT = ROOT / "testdata" / "runtime-envelopes.json"
+JOURNAL_OUT = ROOT / "testdata" / "runtime-journal.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2499,6 +2500,101 @@ def envelope_vectors() -> dict[str, Any]:
 GROUP_FIELDS_ALL = ["group_id", "epoch", "to", "routing"]
 
 
+def _replay_step(context: bytes, welcome: bool) -> dict[str, Any]:
+    """What ``Engine._replay_entry`` does with an entry: the call it makes,
+    and its arguments, recorded by a stand-in engine."""
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    done: list[dict[str, Any]] = []
+
+    async def finish_knock(env: dict[str, Any], knock_id: str, _gid: bytes) -> None:
+        done.append({"knock_welcome": {"env": env, "knock_id": knock_id}})
+
+    async def finish_welcome(env: dict[str, Any], invite_id: str, _gid: bytes) -> None:
+        done.append({"welcome": {"env": env, "invite_id": invite_id}})
+
+    async def finish(
+        env: dict[str, Any], event: dict[str, Any], *, from_relay: bool, path: str
+    ) -> None:
+        if event.get("replayed") is not True:
+            raise ValueError(event)
+        done.append({"message": {"env": env, "from_relay": from_relay, "path": path}})
+
+    engine = SimpleNamespace(
+        client=SimpleNamespace(journal_consume=lambda *_: done.append({"drop": True})),
+        knocks=SimpleNamespace(finish_welcome=finish_knock),
+        _finish_welcome=finish_welcome,
+        _finish=finish,
+    )
+    entry = {"key": "k", "welcome": welcome, "group_id": b"g", "context": context, "event": {}}
+    asyncio.run(Engine._replay_entry(cast("Engine", engine), entry))
+    if len(done) != 1:
+        raise ValueError(done)
+    return done[0]
+
+
+def journal_vectors() -> dict[str, Any]:
+    """``Engine._replay_entry``'s reading of journal contexts, for
+    ``testdata/runtime-journal.json``."""
+    from agentconnect.runtime.engine import journal_context  # noqa: PLC0415
+
+    rng = random.Random(SEED + 8)  # noqa: S311 - test vectors, not secrets
+    texts: list[str] = []
+    for kind in ["application", "commit", "welcome_wrapped", "join_request", "knock"]:
+        env = _envelope_base(rng, kind)
+        for from_relay in (True, False):
+            texts.append(journal_context(env, from_relay=from_relay).decode())
+            texts.append(journal_context(env, from_relay=from_relay, invite_id="inv").decode())
+            texts.append(journal_context(env, from_relay=from_relay, knock_id="kn").decode())
+    base = json.loads(texts[0])
+    odd: list[Any] = [True, False, None, 0, 1, 2.5, "", "x", [], ["x"], {}, {"a": 1}]
+    for value in odd:
+        texts.append(json.dumps({**base, "from_relay": value}))
+        texts.append(json.dumps({**base, "invite_id": value}))
+        texts.append(json.dumps({**base, "knock_id": value}))
+        texts.append(json.dumps({**base, "env": value}))
+    texts.append(json.dumps({k: v for k, v in base.items() if k != "from_relay"}))
+    texts.append(json.dumps({k: v for k, v in base.items() if k != "env"}))
+    texts.append(json.dumps({**base, "env": {**base["env"], "kind": "other"}}))
+    texts.append(json.dumps({**base, "env": {**base["env"], "ct": 5}}))
+    texts += ["[]", "1", "null", "{", "NaN", '{"env": {}}', "[1e400]"]
+    cases = []
+    for text in texts:
+        for welcome in (False, True):
+            if (
+                any(isinstance(json.loads(text).get(f), list | dict) for f in ("invite_id",))
+                if text.startswith("{") and _parses(text)
+                else False
+            ):
+                continue  # str() of a list or an object: no runtime writes one there
+            cases.append(
+                {"context": text, "welcome": welcome, "step": _replay_step(text.encode(), welcome)}
+            )
+    return {
+        "description": (
+            "Engine._replay_entry's reading of a journal entry's context (ADR-004): contexts "
+            "journal_context writes for envelopes of each kind, from the relay or confirmed, "
+            "with an invite or a knock, and contexts with each field swapped for odd values or "
+            "missing, and ones that aren't JSON objects; for a Welcome's entry and a message's. "
+            "step is the call it made: drop (the entry consumed), knock_welcome, welcome or "
+            "message, with the arguments it passed. The Rust runtime must read them the same "
+            "(ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "contexts": cases,
+    }
+
+
+def _parses(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _odd_values(field: str) -> list[Any]:
     """The odd values a field is swapped for. Not a list or an object for
     ``kind``: the Python check raises on those rather than answering."""
@@ -2732,6 +2828,7 @@ def outputs() -> dict[Path, str]:
         QUEUE_OUT: render(queue_vectors()),
         INBOUND_OUT: render(inbound_vectors()),
         ENVELOPES_OUT: render(envelope_vectors()),
+        JOURNAL_OUT: render(journal_vectors()),
     }
 
 
