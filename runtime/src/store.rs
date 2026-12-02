@@ -76,6 +76,7 @@ fn t(s: &str) -> SqlValue {
     SqlValue::Text(s.to_owned())
 }
 
+pub mod events;
 pub mod inbox;
 
 /// The `kv` table: small values the runtime keeps by name.

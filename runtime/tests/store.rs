@@ -9,7 +9,7 @@ use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
-use agentconnect_runtime::store::{Store, groups, inbox, kv, members};
+use agentconnect_runtime::store::{Store, events, groups, inbox, kv, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -281,4 +281,38 @@ fn inbox_rows_the_python_store_wouldnt_write_are_refused() {
             "{group}: {load:?}"
         );
     }
+}
+
+/// Event rows and marks the Python store wouldn't write are refused: data
+/// that isn't JSON text, and a purge mark that isn't a number.
+#[test]
+fn event_rows_the_python_store_wouldnt_write_are_refused() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            let data = agentconnect_runtime::pyjson::loads(b"{}", 4).unwrap();
+            assert!(events::add(
+                tx, None, "joined", &data, 1, "e-bad", true, false
+            )?);
+            assert!(!events::add(
+                tx, None, "joined", &data, 1, "e-bad", true, false
+            )?);
+            tx.execute(
+                "UPDATE events SET data = 'not json' WHERE event_id = 'e-bad'",
+                &[],
+            )?;
+            kv::set(tx, "events/purged", "x")
+        })
+        .unwrap();
+    let read = store.transaction(|tx| events::unnotified(tx));
+    assert!(matches!(read, Err(StorageError::Backend(_))), "{read:?}");
+    let purged = store.transaction(|tx| events::purged(tx));
+    assert!(
+        matches!(purged, Err(StorageError::Backend(_))),
+        "{purged:?}"
+    );
+    store
+        .transaction(|tx| kv::set(tx, "events/purged", ""))
+        .unwrap();
+    assert_eq!(store.transaction(|tx| events::purged(tx)).unwrap().0, 0);
 }
