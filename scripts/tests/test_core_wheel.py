@@ -53,10 +53,26 @@ def test_every_attempt_builds_the_same_thing() -> None:
     }
 
 
-def test_maturin_runs_only_in_the_attempt_and_nothing_is_mounted_into_it() -> None:
-    assert "PyO3/maturin-action@" not in WHEEL
-    assert ATTEMPT.count("uses: PyO3/maturin-action@") == 1
+def test_maturin_runs_only_in_the_attempt_and_nothing_else_is_mounted_into_it() -> None:
+    """The workspace at its own path and the tmpfs HOME, and nothing else: no
+    other volume, env file or curl configuration."""
+    assert "uses:" not in ATTEMPT
     assert "continue-on-error" not in ATTEMPT
-    options = ATTEMPT.split("docker-options: >-\n", 1)[1]
-    assert not re.search(r"(^|\s)(-v|--volume|--mount|--env-file)\s", options)
-    assert "CURL_HOME" not in options
+    run = ATTEMPT.split("docker run ", 1)[1].split("||", 1)[0]
+    mounts = re.findall(r"(?:^|\s)(-v|--volume|--mount|--env-file|--tmpfs)\s+(\S+)", run)
+    assert mounts == [
+        ("-v", '"$GITHUB_WORKSPACE:$GITHUB_WORKSPACE"'),
+        ("--tmpfs", '"${home}:exec"'),
+    ]
+    assert "CURL_HOME" not in run
+
+
+def test_both_builds_install_the_pinned_maturin() -> None:
+    """In the container and on the macOS host: never an unchecked download."""
+    container = (ACTIONS / "core-wheel-attempt" / "build-in-container.sh").read_text(
+        encoding="utf-8"
+    )
+    assert '"$root/scripts/install-maturin.sh" /usr/local/bin' in container
+    assert 'scripts/install-maturin.sh "$bin"' in ATTEMPT
+    for text in (container, ATTEMPT):
+        assert "releases/download" not in text

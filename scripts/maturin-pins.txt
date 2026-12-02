@@ -1,0 +1,20 @@
+# The maturin release that builds the core wheel (scripts/install-maturin.sh),
+# and the sha256 of each release archive it may install: the manylinux
+# container on x86_64 and aarch64, and the macOS runners. Nothing else picks
+# the version: change it here, with all four hashes, in one change.
+#
+# To update to vX.Y.Z (it must meet core-py's [build-system] requirement):
+#   1. gh release download vX.Y.Z -R PyO3/maturin -p 'maturin-<triple>.tar.gz'
+#      for each triple below, and sha256sum each archive.
+#   2. Check each hash against upstream's published checksum, the asset's
+#      digest: gh release view vX.Y.Z -R PyO3/maturin --json assets
+#      --jq '.assets[] | "\(.name) \(.digest)"'
+#   3. Check each archive's provenance: gh attestation verify <archive>
+#      --repo PyO3/maturin (signed by PyO3/maturin's release workflow at that
+#      tag).
+#   4. Record the version and the four hashes below.
+version 1.16.0
+x86_64-unknown-linux-musl 804add817bf3b8a3760324ace2e2c39c345f7a99b3ace1296aeed1abc3a1d8c4
+aarch64-unknown-linux-musl 7b7321340805f90d65f138ba8831c789b706086153f1cfb97d915c5ac6ad6c4d
+x86_64-apple-darwin ef7dd01584717c0ebf49b9a2aedf49a6586d17543adb2e8f08577af7d987a525
+aarch64-apple-darwin 1abe6c9d188b674103a4c3d9bbaa6817cc45c4b7e2ecd5908643624ff5cbf657

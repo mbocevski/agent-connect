@@ -256,9 +256,11 @@ locks and Unix sockets).
   GitHub's Intel image. QEMU would turn the OpenSSL and libcrux builds into
   a 30-minute job and add an emulator to the trust base.
 - **Wheels.** `agentconnect-core` is one abi3 wheel (`abi3-py312`) per
-  platform, built by maturin: manylinux 2.28 on Linux (in the maturin
+  platform, built by maturin: manylinux 2.28 on Linux (in the manylinux
   container for the runner's own architecture), a plain `macosx_*_arm64` or
-  `macosx_*_x86_64` wheel on macOS. The daemon and CLI (`agentconnect-cli`)
+  `macosx_*_x86_64` wheel on macOS. The maturin binary that builds them is
+  pinned by version and sha256 (`scripts/maturin-pins.txt`) and checked
+  before it runs (`scripts/install-maturin.sh`). The daemon and CLI (`agentconnect-cli`)
   and the SDK (`agentconnect-sdk`) are pure Python and ship once.
 - **PyPI.** Tags publish the three packages through trusted publishing
   (OIDC, one environment per package: `pypi-core`, `pypi-cli`,
