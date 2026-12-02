@@ -483,6 +483,90 @@ async fn close_returns_false_when_a_handler_ignores_its_cancellation() {
     assert_eq!(s.adapter.running.load(Ordering::SeqCst), 1);
 }
 
+/// Once the group's abandoned handler has stopped, the next handler that
+/// ignores its cancellation takes its place, and is reported too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_abandoned_handler_makes_room_for_the_next() {
+    let s = setup();
+    s.adapter.answer("m1", &[None; 4]);
+    s.inbox.add(1, "g", "m1");
+    s.deliveries.start_group(&spawn(), "g").unwrap();
+    settle().await;
+    for step in [10, 5] {
+        s.timer.advance(Duration::from_secs(step));
+        settle().await;
+    }
+    s.adapter.stop_gate.notify_waiters(); // the abandoned one stops
+    for step in [4, 10, 5] {
+        s.timer.advance(Duration::from_secs(step));
+        settle().await;
+    }
+    assert_eq!(calls(&s), ["m1", "m1"]);
+    assert_eq!(*lock(&s.adapter.ignored), ["g", "g"]);
+}
+
+/// Close while a worker waits for a cancelled handler to stop (in the
+/// cancel grace, or for a second one that ignored it): the worker stops at
+/// the cancellation, and close reports the handlers still running.
+#[tokio::test(flavor = "current_thread")]
+async fn close_ends_a_worker_waiting_for_a_cancelled_handler() {
+    for steps in [&[10][..], &[10, 5, 4, 10, 5][..]] {
+        let s = setup();
+        s.adapter.answer("m1", &[None; 4]);
+        s.inbox.add(1, "g", "m1");
+        s.deliveries.start_group(&spawn(), "g").unwrap();
+        settle().await;
+        for step in steps {
+            s.timer.advance(Duration::from_secs(*step));
+            settle().await;
+        }
+        let mut closing = Box::pin(s.deliveries.close(Duration::ZERO));
+        tokio::select! {
+            _ = &mut closing => panic!("closed with handlers running"),
+            () = settle() => {}
+        }
+        s.timer.advance(Duration::from_secs(5));
+        assert!(!closing.await);
+        s.adapter.stop_gate.notify_waiters();
+        settle().await;
+        assert_eq!(s.adapter.running.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// The trait's defaults: a hand-over prints without its futures, and an
+/// adapter that doesn't watch for handlers ignoring their cancellation
+/// needn't.
+#[tokio::test(flavor = "current_thread")]
+async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
+    struct Quiet;
+    impl Adapter for Quiet {
+        fn name(&self) -> &'static str {
+            "quiet"
+        }
+        fn deliver(&self, _: Delivery) -> Handover {
+            Handover {
+                outcome: Box::pin(async { Outcome::Ack }),
+                stopped: Box::pin(async {}),
+            }
+        }
+        fn idle(&self) -> BoxFuture<()> {
+            Box::pin(async {})
+        }
+    }
+    let handover = Quiet.deliver(Delivery {
+        seq: 1,
+        group: "g".into(),
+        sender: "ac:v0:peer".into(),
+        msg_id: "m1".into(),
+        payload: "{}".into(),
+    });
+    assert_eq!(format!("{handover:?}"), "Handover");
+    Quiet.ignored_cancel("g");
+    assert_eq!(handover.outcome.await, Outcome::Ack);
+    handover.stopped.await;
+    Quiet.idle().await;
+}
+
 #[test]
 fn the_defaults_are_the_python_runtimes_and_bad_settings_are_refused() {
     let d = Settings::default();
