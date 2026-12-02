@@ -492,6 +492,9 @@ async def test_rest_maps_transport_and_body_errors(
             raise httpx.ConnectError("refused", request=request)
         if request.url.path.endswith("/html"):
             return httpx.Response(502, text="<html>bad gateway</html>")
+        if request.url.path.endswith("/huge"):
+            # An integer no runtime holds exactly: not a JSON object it reads.
+            return httpx.Response(200, content=b'{"n": 99999999999999999999999}')
         return httpx.Response(200, json=[1])
 
     rest = RelayRest(
@@ -501,6 +504,7 @@ async def test_rest_maps_transport_and_body_errors(
         ("down", "relay_unreachable"),
         ("html", "internal"),
         ("list", "bad_response"),
+        ("huge", "bad_response"),
     ):
         with pytest.raises(RelayError) as err:
             await rest.invite_meta(path)

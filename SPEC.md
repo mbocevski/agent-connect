@@ -898,7 +898,10 @@ Inner = {
   at most 50 entries (§9.3), and no entry of either is longer than 128
   characters. No string and no object key, at any depth, may hold a lone
   surrogate: JSON's `\ud800` escape decodes to one, and no UTF-8 encoder
-  takes it. A receiver MUST treat a message outside these bounds as
+  takes it. No number, at any depth, is `NaN` or an infinity (they aren't
+  JSON, and neither is a float literal past the largest double), and every
+  integer is in the 64-bit range, from −2^63 to 2^64 − 1, and isn't written
+  `-0`: every receiver holds such a value exactly. A receiver MUST treat a message outside these bounds as
   malformed and drop it, whatever its `kind`: a control message (§7.3) or
   a SAS ceremony message (§11) outside them is never acted on. They keep
   one message from costing the receiver more than its size, and honest

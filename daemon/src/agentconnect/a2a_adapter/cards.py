@@ -33,6 +33,8 @@ from jwt import PyJWK
 from jwt.exceptions import PyJWKError, PyJWTError
 from jwt.utils import base64url_decode
 
+from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads
+
 # Asymmetric only: a symmetric (HS*) key in a JWKS would let anyone holding
 # it forge cards, and accepting HS* invites algorithm confusion.
 ALGORITHMS = ["ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "EdDSA"]
@@ -61,7 +63,7 @@ def _kids(card: AgentCard) -> list[str | None]:
     kids: list[str | None] = []
     for sig in card.signatures:
         try:
-            header = json.loads(base64url_decode(sig.protected.encode("ascii")))
+            header = loads(base64url_decode(sig.protected.encode("ascii")), MAX_PAYLOAD_DEPTH)
         except (ValueError, UnicodeError):
             kids.append(None)
             continue

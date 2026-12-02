@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import subprocess
 import sys
@@ -170,6 +171,59 @@ def test_objects_nested_too_deep_are_unsound() -> None:
         value = {"a": value}
     assert unsound(value)
     assert not unsound({"a": [{"b": "😀"}]})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        '{"a": [1, NaN]}',
+        "1e400",
+        "-1e400",
+        str(2**64),
+        str(-(2**63) - 1),
+        '{"n": 123456789012345678901234567890}',
+        '"\\ud800"',
+        '"\\udc00"',
+        '{"\\ud800": 1}',
+        '["ok", {"deep": ["\\udfff"]}]',
+        "-0",
+        '{"hop": -0}',
+    ],
+)
+def test_loads_refuses_what_isnt_exact_json(text: str) -> None:
+    """Not JSON (RFC 8259) or not held exactly by every runtime: NaN and
+    Infinity, a float that overflows, an integer outside 64 bits, a lone
+    surrogate. The Rust runtime can't hold any of them, so both refuse."""
+    with pytest.raises(ValueError, match=r"isn't JSON|out of range|lone surrogate"):
+        loads(text)
+    assert parse_inner('{"kind": "a2a.message", "x": ' + text + "}") is None
+
+
+def test_loads_keeps_the_edges_it_can_hold() -> None:
+    assert loads(str(2**64 - 1)) == 2**64 - 1
+    assert loads(str(-(2**63))) == -(2**63)
+    assert loads("1e-400") == 0.0
+    assert math.copysign(1, loads("-0.0")) == -1
+    assert loads("1.7976931348623157e308") == 1.7976931348623157e308
+    assert loads('"\\ud83d\\ude00"') == "\U0001f600"
+    assert loads('"123456789012345678901234567890"') == "123456789012345678901234567890"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), -float("inf"), 2**64, -(2**63) - 1],
+    ids=["nan", "inf", "-inf", "2^64", "-2^63-1"],
+)
+def test_a_number_no_runtime_holds_exactly_is_malformed(value: Any) -> None:
+    """What an agent hands over is checked as what a peer sends: a message
+    every receiver would refuse is never sent."""
+    message = {"kind": "a2a.message", "body": {"parts": [{"data": {"n": [value]}}]}}
+    assert unsound(message)
+    assert inner_problem(message) == "malformed"
+    assert not unsound({"n": [2**64 - 1, -(2**63), 1.5, True]})
 
 
 def test_a_surrogate_pair_is_a_character() -> None:

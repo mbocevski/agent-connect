@@ -774,6 +774,10 @@ def test_signatures_with_unpinned_or_garbled_headers() -> None:
     garbled = _signed(k1, "k1")
     garbled.signatures[0].protected = "%%%"
     assert cards.signature_status(garbled, {"k1": public}) == "unverified"
+    # A header no runtime holds exactly (NaN isn't JSON) names no key.
+    odd = _signed(k1, "k1")
+    odd.signatures[0].protected = base64url_encode(b'{"alg":"ES256","kid":"k1","n":NaN}').decode()
+    assert cards.signature_status(odd, {"k1": public}) == "unverified"
 
 
 async def test_a_cancel_delivered_as_context_does_not_cancel(tmp_path: Path) -> None:

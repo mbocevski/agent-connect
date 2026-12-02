@@ -46,6 +46,8 @@ async def test_a_listing_is_fetched_as_its_exact_bytes(rng: random.Random) -> No
         (404, {"json": {"code": "not_found"}}, "not_found", False),
         (410, {"json": {"code": "withdrawn"}}, "listing_withdrawn", False),
         (500, {"content": b"<html>"}, "unreadable", True),
+        # Not JSON every runtime reads alike (NaN): no code in it.
+        (500, {"content": b'{"code": "not_found", "n": NaN}'}, "unreadable", True),
         (200, {"content": b"{}", "headers": {"content-type": "text/html"}}, "unreadable", True),
         (302, {"headers": {"location": "https://127.0.0.1/a/x.json"}}, "redirect", True),
         (

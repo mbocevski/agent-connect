@@ -234,7 +234,7 @@ peer's control.
 |---|---|---|
 | `verified` | a signature checks out with a pinned key | card used |
 | `unsigned` | no signature | card used |
-| `unverified` | signed, but no pinned key matches its `kid` | card used |
+| `unverified` | signed, but no pinned key matches its `kid` (or its protected header isn't JSON the daemon reads, so it names none) | card used |
 | `invalid` | a pinned key matches, and no signature checks out | card ignored |
 
 An invalid local card is not sent. Symmetric (`oct`) keys in the JWKS are

@@ -121,9 +121,11 @@ What the policy checks, in order:
    kind (SPEC [§7.2](../SPEC.md#72-inner-message-mls-application-plaintext)):
    at most 64 levels of nested objects and arrays, a `hop` from 0 to
    2^32 − 1, a `to` of at most 50 strings and an `addressee` of at most 50
-   entries, none longer than 128 characters, and no lone surrogate in any
+   entries, none longer than 128 characters, no lone surrogate in any
    string or key (JSON's `\ud800` escape decodes to one, and nothing can
-   write it out as UTF-8). Anything else is `malformed` and counts as a
+   write it out as UTF-8), and no number that every runtime can't hold
+   exactly: no `NaN` or infinity, no integer outside 64 bits and no
+   integer written `-0`. Anything else is `malformed` and counts as a
    violation, so one message can't make the daemon, the SDK or your agent
    recurse without end, walk a huge recipient list or fail to write it
    out. The nesting is counted on the JSON text before it is parsed: on a

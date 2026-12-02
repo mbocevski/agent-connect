@@ -295,13 +295,76 @@ pub enum LoadError {
     /// It nests past the limit; it wasn't parsed.
     #[error("JSON nested too deep")]
     TooDeep,
-    /// It isn't JSON.
+    /// It holds an integer outside 64 bits (SPEC §7.2), which `serde_json`
+    /// would read as a float; the Python runtime refuses it too.
+    #[error("integer out of range")]
+    IntOutOfRange,
+    /// It isn't JSON. That includes `NaN`, `Infinity`, a float past the
+    /// largest double and a lone surrogate, which the Python runtime refuses
+    /// as well.
     #[error("not JSON: {0}")]
     NotJson(#[from] serde_json::Error),
 }
 
-/// Parse JSON a peer or the relay controls: UTF-8 only, and nested at most
-/// `limit` levels, checked before the parser runs ([`json_too_deep`]).
+/// Whether `text` (JSON, or something like it) holds an integer, outside a
+/// string, that is outside 64 bits (below `-2^63` or above `2^64 - 1`), or
+/// is `-0`. One pass; a number with a fraction or an exponent is a float,
+/// not checked.
+#[must_use]
+pub(crate) fn int_out_of_range(text: &[u8]) -> bool {
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'"' => {
+                i += 1;
+                while i < text.len() && text[i] != b'"' {
+                    i += if text[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < text.len()
+                    && matches!(text[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    i += 1;
+                }
+                let token = &text[start..i];
+                if token.iter().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+                    continue;
+                }
+                let (negative, digits) = match token.split_first() {
+                    Some((b'-', rest)) => (true, rest),
+                    _ => (false, token),
+                };
+                // 20 digits hold every 64-bit integer; more never fit.
+                let value = (digits.len() <= 20)
+                    .then(|| std::str::from_utf8(digits).ok()?.parse::<u128>().ok())
+                    .flatten();
+                // `-0` too: `serde_json` reads it as the float -0.0, Python as
+                // the integer 0, so both refuse it (no encoder writes it).
+                let fits = value.is_some_and(|v| {
+                    if negative {
+                        (1..=1 << 63).contains(&v)
+                    } else {
+                        v <= u128::from(u64::MAX)
+                    }
+                });
+                if !fits && !digits.is_empty() {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Parse JSON a peer or the relay controls: UTF-8 only, nested at most
+/// `limit` levels (checked before the parser runs, [`json_too_deep`]), and
+/// only what both runtimes hold exactly: no `NaN` or `Infinity`, no float
+/// past the largest double, no integer outside 64 bits and no lone
+/// surrogate (SPEC §7.2; `agentconnect.limits.loads` refuses the same).
 ///
 /// # Errors
 ///
@@ -310,6 +373,9 @@ pub fn loads(text: &[u8], limit: usize) -> Result<Value, LoadError> {
     let text = std::str::from_utf8(text).map_err(|_| LoadError::NotUtf8)?;
     if json_too_deep(text.as_bytes(), limit) {
         return Err(LoadError::TooDeep);
+    }
+    if int_out_of_range(text.as_bytes()) {
+        return Err(LoadError::IntOutOfRange);
     }
     let mut de = serde_json::Deserializer::from_str(text);
     // The depth was checked above, so the parser's own recursion limit is
