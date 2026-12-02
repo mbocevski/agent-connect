@@ -2783,6 +2783,111 @@ def before_core_vectors(rng: random.Random) -> list[dict[str, Any]]:
     return cases
 
 
+def _finish_calls(
+    recorded: str | None,
+    group_status: str | None,
+    outcome: str,
+    *,
+    from_relay: bool,
+    pending_over: bool,
+) -> list[str]:
+    """The engine calls ``Engine._finish`` makes (with the real
+    ``_ack_recorded``), recorded by a stand-in engine. ``outcome`` is the
+    state the effects record, or ``transient``/``fails`` for their failure."""
+    import asyncio  # noqa: PLC0415
+    import contextlib  # noqa: PLC0415
+    import functools  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine, TransientError  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    async def apply(_path: str, body: Any) -> str:
+        calls.append("apply")
+        return str(await body())
+
+    async def effects(*_a: Any, **_kw: Any) -> str:
+        calls.append("effects")
+        if outcome == "transient":
+            raise TransientError("g", "x")
+        if outcome == "fails":
+            raise ValueError("x")
+        return outcome
+
+    async def fail_message(_env: Any, e: Exception, _event: Any) -> str:
+        calls.append(f"fail_message:{type(e).__name__}")
+        return "failed"
+
+    async def ack(_m: str) -> None:
+        calls.append("ack")
+
+    def record_inbox(_s: str, _m: str, _g: Any, state: str, _now: int) -> None:
+        calls.append(f"record_inbox:{state}")
+
+    def group(_g: str) -> Any:
+        return None if group_status is None else SimpleNamespace(group_id="g", status=group_status)
+
+    engine = SimpleNamespace(
+        store=SimpleNamespace(
+            inbox_state=lambda _s, _m: recorded,
+            group=group,
+            record_inbox=record_inbox,
+            mark_unacked=lambda _s, _m: calls.append("mark_unacked"),
+        ),
+        _settle_recorded=lambda _env: calls.append("settle"),
+        _causing=lambda _scope: contextlib.nullcontext(),
+        _apply=apply,
+        _effects=effects,
+        _refresh=lambda _g: calls.append("refresh"),
+        _fail_message=fail_message,
+        client=SimpleNamespace(journal_consume=lambda *_: calls.append("consume")),
+        failpoints=SimpleNamespace(hit=lambda _n: None),
+        _delivery_wake=SimpleNamespace(set=lambda: calls.append("wake")),
+        _pending_over=lambda _g: pending_over,
+        _ack=ack,
+        _pulse=lambda: calls.append("pulse"),
+        now=lambda: START,
+    )
+    engine._ack_recorded = functools.partial(Engine._ack_recorded, cast("Engine", engine))
+    env = {"group_id": "Zw", "sender": "s", "msg_id": "m"}
+    try:
+        asyncio.run(
+            Engine._finish(cast("Engine", engine), env, {}, from_relay=from_relay, path="receive")
+        )
+    except TransientError:
+        calls.append("raised")
+    return calls
+
+
+def finish_vectors() -> list[dict[str, Any]]:
+    """``Engine._finish`` across its inputs, for ``testdata/runtime-receive.json``."""
+    cases = []
+    for recorded in (None, "done", "pending"):
+        for group_status in (None, "left", "active"):
+            for outcome in ("pending", "done", "dropped", "transient", "fails"):
+                for from_relay in (True, False):
+                    for pending_over in (False, True):
+                        calls = _finish_calls(
+                            recorded,
+                            group_status,
+                            outcome,
+                            from_relay=from_relay,
+                            pending_over=pending_over,
+                        )
+                        cases.append(
+                            {
+                                "recorded": recorded,
+                                "group_status": group_status,
+                                "outcome": outcome,
+                                "from_relay": from_relay,
+                                "pending_over": pending_over,
+                                "calls": calls,
+                            }
+                        )
+    return cases
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -2806,6 +2911,7 @@ def receive_vectors() -> dict[str, Any]:
                         }
                     )
     before = before_core_vectors(rng)
+    finishes = finish_vectors()
     return {
         "description": (
             "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004): "
@@ -2816,12 +2922,17 @@ def receive_vectors() -> dict[str, Any]:
             "then ack). before_core: Engine._on_group_message's checks before the core, for "
             "each kind, ciphertexts that decode or don't, an MLS header that doesn't parse or "
             "names the group and epoch or not, and the core's epoch: the calls it made "
-            "(malformed, rejected, record_inbox and ack and emit, or process then finish). The "
+            "(malformed, rejected, record_inbox and ack and emit, or process then finish). "
+            "finish: Engine._finish (with the real _ack_recorded) for a message recorded or "
+            "not, its group held active, ended or not, its effects recording each state or "
+            "failing transiently or for good, from the relay or not, and its group's pending "
+            "messages over their limits or not: the calls it made. The "
             "Rust runtime must route them the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
         "cases": cases,
         "before_core": before,
+        "finish": finishes,
     }
 
 
