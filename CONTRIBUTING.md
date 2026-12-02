@@ -42,7 +42,10 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    `main`, runs CI once more on that commit (the `merge_group` event) and
    squash-merges it if `ci-ok` passes. The queue's commit is made by GitHub,
    with the PR title and an empty body. If that run fails, the PR leaves the
-   queue and stays open; fix it and run `just merge` again.
+   queue and stays open; fix it and run `just merge` again. The queue's run
+   also checks the commit message it will use (a Conventional Commit title
+   without AI-tool references), so a title edited after `just merge` is
+   still checked.
 
 To merge several PRs, use `just merge-train <pr-number> [<pr-number>...]`. It
 takes them in order: a wait for its checks of up to 90 minutes (only the newest

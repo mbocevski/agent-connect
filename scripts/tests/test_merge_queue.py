@@ -93,6 +93,22 @@ def test_the_pull_request_only_checks_skip_themselves_in_the_queue() -> None:
         assert "github.event_name == 'pull_request'" in block, step
 
 
+def test_the_queue_checks_the_message_it_will_merge_with_the_base_copy_of_the_script() -> None:
+    body = _jobs()["quick-checks"]
+    block = body.split("- name: hygiene of the queued commit message\n", 1)[1].split("- name:", 1)[
+        0
+    ]
+    assert "github.event_name == 'merge_group'" in block
+    # The value comes in through env and is quoted, never pasted into the script.
+    assert "MESSAGE: ${{ github.event.merge_group.head_commit.message }}" in block
+    run = block.split("run: |\n", 1)[1]
+    assert "${{" not in run
+    assert 'git show "$BASE_SHA:scripts/hygiene.py"' in run
+    assert 'python3 "$RUNNER_TEMP/hygiene.py" pr merge-queue' in run
+    assert "scripts/hygiene.py pr" not in run
+    assert "Conventional Commit" in run
+
+
 def test_the_squash_commit_is_the_pr_title_and_an_empty_body() -> None:
     text = (REPO / "scripts" / "apply-ruleset.sh").read_text(encoding="utf-8")
     assert "squash_merge_commit_title=PR_TITLE" in text
