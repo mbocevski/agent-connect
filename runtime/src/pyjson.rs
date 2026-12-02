@@ -151,11 +151,20 @@ pub fn loads(text: &[u8], limit: usize) -> Result<Json, LoadError> {
 #[must_use]
 pub fn dumps(value: &Json) -> String {
     let mut out = String::new();
-    write(value, &mut out);
+    write(value, &mut out, false);
     out
 }
 
-fn write(value: &Json, out: &mut String) {
+/// `json.dumps(value, sort_keys=True)`: every object's keys by code point,
+/// which is the order of their UTF-8 bytes.
+#[must_use]
+pub fn dumps_sorted(value: &Json) -> String {
+    let mut out = String::new();
+    write(value, &mut out, true);
+    out
+}
+
+fn write(value: &Json, out: &mut String, sort: bool) {
     match value {
         Json::Null => out.push_str("null"),
         Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -167,19 +176,23 @@ fn write(value: &Json, out: &mut String) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write(item, out);
+                write(item, out, sort);
             }
             out.push(']');
         }
         Json::Object(members) => {
             out.push('{');
-            for (i, (key, item)) in members.iter().enumerate() {
+            let mut members: Vec<&(String, Json)> = members.iter().collect();
+            if sort {
+                members.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            for (i, (key, item)) in members.into_iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
                 string(key, out);
                 out.push_str(": ");
-                write(item, out);
+                write(item, out, sort);
             }
             out.push('}');
         }

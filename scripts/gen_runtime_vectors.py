@@ -77,6 +77,7 @@ BASE64URL_OUT = ROOT / "testdata" / "base64url.json"
 CONFIG_OUT = ROOT / "testdata" / "runtime-config.json"
 INBOX_OUT = ROOT / "testdata" / "runtime-inbox.json"
 EVENTS_OUT = ROOT / "testdata" / "runtime-events.json"
+QUEUE_OUT = ROOT / "testdata" / "runtime-queue.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -1290,6 +1291,8 @@ def _json_case(text: str) -> dict[str, Any]:
         case["value"] = loads(text)
         # What the store writes for it (``json.dumps``' defaults).
         case["dumped"] = json.dumps(case["value"])
+        # ... and with its keys sorted, as the feed and the adapters' queue keep it.
+        case["dumped_sorted"] = json.dumps(case["value"], sort_keys=True)
     except ValueError:
         case["refused"] = True
     if text.startswith("{"):
@@ -1315,7 +1318,8 @@ def json_vectors() -> dict[str, Any]:
             "and paired surrogates, each alone, in an array and in an object, and in random "
             "documents. refused is true where loads refuses; otherwise value is what it parsed, "
             "and dumped is what json.dumps writes for it, as the store keeps JSON (key order, "
-            "separators, ASCII escapes, float spellings). inner is parse_inner's answer for an "
+            "separators, ASCII escapes, float spellings), dumped_sorted the same with sort_keys. "
+            "inner is parse_inner's answer for an "
             "object. The Rust runtime must answer the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
@@ -2210,6 +2214,191 @@ def events_vectors() -> dict[str, Any]:
     }
 
 
+def _queue_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        "adapter_events": [
+            list(r) for r in db.execute("SELECT * FROM adapter_events ORDER BY seq")
+        ],
+        "handled": [list(r) for r in db.execute("SELECT * FROM handled ORDER BY seq")],
+        "feed": [list(r) for r in db.execute("SELECT * FROM feed ORDER BY seq")],
+        "feed_restricted": [
+            list(r) for r in db.execute("SELECT * FROM feed_restricted ORDER BY seq")
+        ],
+        "kv": [
+            list(r)
+            for r in db.execute("SELECT key, value FROM kv WHERE key LIKE 'feed_%' ORDER BY key")
+        ],
+    }
+
+
+def _queue_payload(rng: random.Random, group: str | None, identity: str) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "sender": {"identity": identity, "instance_id": rng.choice(["i1", "i2", "i3"])},
+        "x": _value(rng, 0, 2),
+    }
+    if group is not None:
+        payload["group"] = {"id": group, "name": "g"}
+    return payload
+
+
+def _queue_op(  # noqa: PLR0911, PLR0912 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on the delivery queue, the handled ids or a feed,
+    with random arguments, and what it answered."""
+    group = rng.choice([GROUP, "g2AAAAAAAAAAAAAAAAAAAA", None])
+    adapter = rng.choice(["a", "b"])
+    identity = rng.choice(["ac:v0:alice", "ac:v0:bob"])
+    instances = rng.choice([None, ["i1"], ["i2", "i3"]])
+    audience = rng.choice(["agent", "restricted"])
+    key = f"k{rng.randint(0, 40)}"
+    seqs = [s for (s,) in store._db.execute("SELECT seq FROM adapter_events")] or [0]
+    seq = rng.choice([*seqs, max(seqs) + 1])
+    keep = rng.choice([4, 10_000])
+    op = rng.choice(
+        ["add"] * 6
+        + ["feed_add"] * 6
+        + [
+            "of",
+            "groups",
+            "done",
+            "rows",
+            "withdraw",
+            "finish",
+            "handled_has",
+            "handled_add",
+            "feed_purge",
+            "feed_purged",
+            "feed_withdraw",
+            "feed_since",
+            "feed_last",
+        ]
+    )
+    if op == "add":
+        payload = _queue_payload(rng, group, identity)
+        args = {
+            "adapter": adapter,
+            "event_id": key,
+            "payload": json.dumps(payload),
+            "keep": keep,
+            "addressed": rng.random() < 0.4,
+        }
+        result = store.adapter_event_add(adapter, key, payload, keep, addressed=args["addressed"])
+        return {"op": op, "args": args, "result": result}
+    if op == "of":
+        args = {"adapter": adapter, "group_id": group, "limit": rng.choice([1, 100])}
+        return {"op": op, "args": args, "result": store.adapter_events(**args)}
+    if op == "groups":
+        return {
+            "op": op,
+            "args": {"adapter": adapter},
+            "result": store.adapter_event_groups(adapter),
+        }
+    if op == "done":
+        store.adapter_event_done(seq)
+        return {"op": op, "args": {"seq": seq}, "result": None}
+    if op == "rows":
+        args = {
+            "adapter": adapter,
+            "group_id": group,
+            "skip": rng.sample(seqs, min(len(seqs), rng.randint(0, 2))),
+            "limit": rng.choice([1, 3, 100]),
+            "addressed": rng.random() < 0.4,
+            "before": rng.choice([None, seq]),
+        }
+        return {"op": op, "args": args, "result": store.queue_rows(**args)}
+    if op == "withdraw":
+        args = {"adapter": adapter, "group_id": group or GROUP, "identity": identity}
+        result = store.adapter_events_withdraw(**args, instances=instances)
+        return {"op": op, "args": {**args, "instances": instances}, "result": result}
+    if op == "finish":
+        args = {"adapter": adapter, "seq": seq}
+        return {"op": op, "args": args, "result": store.adapter_event_finish(**args)}
+    if op == "handled_has":
+        return {"op": op, "args": {"key": key}, "result": store.handled_has(key)}
+    if op == "handled_add":
+        args = {"key": key, "keep": rng.choice([3, 50])}
+        store.handled_add(**args)
+        return {"op": op, "args": args, "result": None}
+    if op == "feed_add":
+        payload = _queue_payload(rng, group, identity)
+        args = {
+            "audience": audience,
+            "key": key,
+            "group_id": group,
+            "payload": json.dumps(payload),
+            "now": now,
+            "keep": keep,
+        }
+        result = store.feed_add(key, group, payload, now, keep, audience=audience)
+        return {"op": op, "args": args, "result": result}
+    if op == "feed_purge":
+        args = {"audience": audience, "before": now - rng.randint(0, 100)}
+        return {
+            "op": op,
+            "args": args,
+            "result": store.feed_purge(args["before"], audience=audience),
+        }
+    if op == "feed_purged":
+        args = {"audience": audience}
+        return {"op": op, "args": args, "result": store.feed_purged(audience=audience)}
+    if op == "feed_withdraw":
+        args = {"audience": audience, "group_id": group or GROUP, "identity": identity}
+        result = store.feed_withdraw(args["group_id"], identity, instances, audience=audience)
+        return {"op": op, "args": {**args, "instances": instances}, "result": result}
+    if op == "feed_since":
+        args = {
+            "audience": audience,
+            "after": rng.randint(0, 20),
+            "group_id": group,
+            "limit": rng.choice([1, 100]),
+        }
+        result = store.feed_since(args["after"], group, args["limit"], audience=audience)
+        return {"op": op, "args": args, "result": result}
+    return {
+        "op": "feed_last",
+        "args": {"audience": audience},
+        "result": store.feed_last(audience=audience),
+    }
+
+
+def queue_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s delivery queue, handled ids and feeds on a
+    copy of the data-directory fixture, for ``testdata/runtime-queue.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 6)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            for i in range(400):
+                step = _queue_op(rng, store, START + 10 * i)
+                if i % 25 == 24:
+                    step["tables"] = _queue_tables(store)
+                steps.append(step)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _queue_tables(store)})
+        finally:
+            store.close()
+    return {
+        "description": (
+            "The Python store's in-process adapters' queue (adapter_event_add, queue_rows, "
+            "adapter_events_withdraw, adapter_event_finish and the rest), its handled ids, and "
+            "each audience's SSE feed (feed_add, feed_purge, feed_withdraw, feed_since, "
+            "feed_last) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: "
+            "each call's arguments (a payload as its JSON text) and answer, and every 25 calls "
+            "the rows of adapter_events, handled, feed, feed_restricted and the feeds' kv keys "
+            "as stored. The Rust store must answer and store the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "steps": steps,
+    }
+
+
 def inbox_vectors() -> dict[str, Any]:
     """``agentconnect.store``'s inbox calls on a copy of the data-directory
     fixture, for ``testdata/runtime-inbox.json``."""
@@ -2256,6 +2445,7 @@ def outputs() -> dict[Path, str]:
         CONFIG_OUT: render(config_vectors()),
         INBOX_OUT: render(inbox_vectors()),
         EVENTS_OUT: render(events_vectors()),
+        QUEUE_OUT: render(queue_vectors()),
     }
 
 
