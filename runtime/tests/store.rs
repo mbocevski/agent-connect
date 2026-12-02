@@ -356,3 +356,33 @@ fn queue_and_feed_rows_the_python_store_wouldnt_write_are_refused() {
         0
     );
 }
+
+/// The attempts table counts each handling, keeps the count across
+/// transactions, and forgets it when cleared or old.
+#[test]
+fn handlings_are_counted_cleared_and_purged() {
+    use agentconnect_runtime::inbound::Attempts;
+    use agentconnect_runtime::store::attempts;
+
+    let (_dir, store) = open();
+    assert_eq!(store.attempt("m1", 10), Ok(1));
+    assert_eq!(store.attempt("m1", 20), Ok(2));
+    assert_eq!(store.count("m1"), Ok(2));
+    assert_eq!(store.count("m2"), Ok(0));
+    assert_eq!(store.clear("m1"), Ok(()));
+    assert_eq!(store.count("m1"), Ok(0));
+    store.attempt("old", 5).unwrap();
+    store.attempt("new", 50).unwrap();
+    store.transaction(|tx| attempts::purge(tx, 40)).unwrap();
+    assert_eq!(store.count("old"), Ok(0));
+    assert_eq!(store.count("new"), Ok(1));
+    store
+        .transaction(|tx| tx.execute("UPDATE attempts SET n = 'x'", &[]).map(drop))
+        .unwrap();
+    assert!(store.count("new").is_err());
+    store
+        .transaction(|tx| tx.execute("DROP TABLE attempts", &[]).map(drop))
+        .unwrap();
+    assert!(store.attempt("m1", 1).is_err());
+    assert!(store.clear("m1").is_err());
+}

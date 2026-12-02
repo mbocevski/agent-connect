@@ -76,6 +76,7 @@ fn t(s: &str) -> SqlValue {
     SqlValue::Text(s.to_owned())
 }
 
+pub mod attempts;
 pub mod events;
 pub mod inbox;
 pub mod queue;
