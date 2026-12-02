@@ -119,7 +119,8 @@ fn the_checks_before_the_core_answer_as_the_python() {
     for case in cases {
         let env = &case["env"];
         let group_id =
-            agentconnect_runtime::pyb64::unb64(env["group_id"].as_str().unwrap()).unwrap();
+            agentconnect_core::encoding::b64_decode(env["group_id"].as_str().unwrap(), "gid")
+                .unwrap();
         let head = &case["head"];
         let peek = |_: &[u8]| -> Result<MessageHeader, ()> {
             if head.is_null() {
