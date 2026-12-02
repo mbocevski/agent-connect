@@ -1071,7 +1071,14 @@ def test_status_over_fake(fake: Fake) -> None:
         "pending_approvals": 0,
     }
     assert "connected" in fake.run("status").stdout
+    assert "warning" not in fake.run("status").stdout
     assert fake.json("status")[1]["identity"] == ME
+    # Days offline (ADR-005 Decision 3): the warning is shown.
+    fake.routes["GET /v0/status"] = {
+        **fake.routes["GET /v0/status"],
+        "offline": {"last_online_at": 1, "warning": "offline for days: soon gone"},
+    }
+    assert "warning      offline for days: soon gone" in fake.run("status").stdout
 
 
 def test_help_documents_exit_codes_and_the_human_token() -> None:

@@ -530,6 +530,13 @@ REPLAY_JOURNAL = "_replay_journal"
 SUMMARY_REPORTS_LEAVES = "left_reported"
 # Since when a Welcome waits for a locked keystore (Engine._welcome_waiting).
 WELCOME_WAITING = "welcome_waiting"
+# When this instance was last online with its mailbox read (unix seconds),
+# for the offline warning in status (ADR-005 Decision 3).
+LAST_ONLINE = "last_online"
+# How long the relay keeps an offline instance's mailbox (SPEC 8.3), and how
+# long before that status starts to warn.
+MAILBOX_TTL_SECS = 7 * DAY_SECS
+OFFLINE_WARN_SECS = 5 * DAY_SECS
 # Secrets a locked keystore kept from being deleted (Engine._forget_secret).
 KEPT_SECRETS = "secrets/kept"
 TransientFailure = (TransientError, FailpointError)
@@ -1069,6 +1076,8 @@ class Engine:
         if self._closed:
             return
         self.running = False
+        if self.link.connected:
+            self._note_online()
         try:
             await self.link.stop()
         finally:
@@ -1951,6 +1960,8 @@ class Engine:
         retention. Runs before each inbound frame (outside its failure
         handling, :meth:`_housekeeping`) and on (re)connect."""
         now = self.now()
+        if self.link.connected:
+            self._note_online()
         self._forget_kept_secrets()
         ended = []
         for invite in self.store.invites("open"):
@@ -2109,6 +2120,7 @@ class Engine:
         elif t == "deliver" and isinstance(frame.get("env"), dict):
             await self._handle_env(frame["env"])
         elif t == CAUGHT_UP:
+            self._note_online()
             connection = int(frame.get("connection") or 0)
             if connection > self._gave_up:  # a drain with no frame given up
                 self._caught_up = connection
@@ -6348,6 +6360,29 @@ class Engine:
         elif group is not None and group.origin is not None:
             info["origin"] = dict(group.origin)
 
+    def _note_online(self) -> None:
+        """Record that the mailbox was read now (see :meth:`offline`)."""
+        self.store.kv_set(LAST_ONLINE, str(self.now()))
+
+    def offline(self) -> dict[str, Any]:
+        """``status.offline`` (ADR-005 Decision 3): when this instance was
+        last online, and a warning as it nears or passes the relay's 7-day
+        mailbox TTL. Past it, commits it missed are gone and its groups may
+        be out of sync: they need a new invite."""
+        now = self.now()
+        raw = self.store.kv_get(LAST_ONLINE) or ""
+        last = now if self.link.connected else (int(raw) if raw else None)
+        warning = None
+        if last is not None and now - last >= MAILBOX_TTL_SECS:
+            warning = (
+                "offline longer than the relay keeps messages (7 days): commits may be lost, "
+                "and groups out of sync"
+            )
+        elif last is not None and now - last >= OFFLINE_WARN_SECS:
+            left = (last + MAILBOX_TTL_SECS - now) // 3600
+            warning = f"offline for days: the relay drops this mailbox's messages in {left} h"
+        return {"last_online_at": last, "warning": warning}
+
     def list_groups(self) -> list[dict[str, Any]]:
         return [
             {
@@ -6389,6 +6424,7 @@ class Engine:
             "inbox_pending": len(inbox),
             "pending_approvals": len(pending),
             "held_messages": len(self.held_messages()),
+            "offline": self.offline(),
         }
 
 

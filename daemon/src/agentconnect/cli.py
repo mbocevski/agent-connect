@@ -222,6 +222,9 @@ def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
         )
         typer.echo(f"approvals    {info['pending_approvals']} pending")
         typer.echo(f"held         {info.get('held_messages', 0)} message(s) waiting for approval")
+        warning = (info.get("offline") or {}).get("warning")
+        if warning:
+            typer.echo(f"warning      {warning}")
 
 
 @daemon_app.command("run")

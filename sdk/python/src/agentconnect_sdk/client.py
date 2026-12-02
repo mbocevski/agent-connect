@@ -42,7 +42,7 @@ from agentconnect.sockets import (
 )
 from agentconnect_sdk import _log
 from agentconnect_sdk.dedupe import Deduper
-from agentconnect_sdk.errors import AgentConnectError, PayloadError
+from agentconnect_sdk.errors import AgentConnectError, DataDirLockedError, PayloadError
 from agentconnect_sdk.models import Event, Message, idempotency_key, parse_payload
 from agentconnect_sdk.receiver import WebhookReceiver, iter_sse
 from agentconnect_sdk.settings import (
@@ -382,6 +382,10 @@ class AgentConnect:
         self._task_handlers: list[MessageHandler] = []
         self._event_handlers: list[EventHandler] = []
         self.last_event_id: str | None = None
+        # Embedded only: what start() does when the data directory is held.
+        self._on_locked: Literal["fail", "attach"] = "fail"
+        self._attach_config: Path | None = None
+        self._own_dedupe = False
 
     @classmethod
     def attach(  # noqa: PLR0913
@@ -417,6 +421,7 @@ class AgentConnect:
         config: Path | str | None = None,
         display_name: str | None = None,
         dedupe: Deduper | None = None,
+        on_locked: Literal["fail", "attach"] = "fail",
     ) -> AgentConnect:
         """Run the runtime inside this process (ADR-005's embedded mode).
 
@@ -431,7 +436,11 @@ class AgentConnect:
 
         Nothing starts until ``async with`` (or :meth:`start`). Starting
         takes the data directory's lock: :class:`DataDirLockedError` if a
-        separate daemon or another embedded agent already runs on it. The
+        separate daemon or another embedded agent already runs on it, unless
+        ``on_locked="attach"``: then this client attaches to that runtime
+        instead (:attr:`mode` is ``attach``), through the local API its
+        data directory and ``config`` name, and :meth:`serve` reads its SSE
+        feed or serves its webhook. The
         runtime serves the local API socket in the data directory, so the
         human runs ``AC_DATA_DIR=<data_dir> agentconnect approvals`` (and
         ``verify``, ``safety set``) against it from a terminal. Deliveries
@@ -448,17 +457,37 @@ class AgentConnect:
                 environ=os.environ,
             )
         )
-        return cls.hosted(host, dedupe=dedupe)
+        attach_config = None if config is None else Path(config)
+        return cls.hosted(host, dedupe=dedupe, on_locked=on_locked, config=attach_config)
 
     @classmethod
-    def hosted(cls, host: EmbeddedHost, *, dedupe: Deduper | None = None) -> AgentConnect:
+    def hosted(
+        cls,
+        host: EmbeddedHost,
+        *,
+        dedupe: Deduper | None = None,
+        on_locked: Literal["fail", "attach"] = "fail",
+        config: Path | None = None,
+    ) -> AgentConnect:
         """A client over an :class:`~agentconnect_sdk.embedded.EmbeddedHost`
         you built yourself; :meth:`embedded` is the usual way."""
+        if on_locked not in ("fail", "attach"):
+            raise AgentConnectError("bad_config", "on_locked is fail or attach")
         self = cls.__new__(cls)
-        self._setup(dedupe or host.deduper(), time.time, asyncio.sleep, DEFAULT_TOLERANCE)
+        clock = host.clock
+        self._setup(
+            dedupe or host.deduper(),
+            lambda: clock.unix_millis() / 1000,
+            asyncio.sleep,
+            DEFAULT_TOLERANCE,
+        )
         self._http = None
         self._ops = host.operations()
         self._host = host
+        self._on_locked, self._attach_config = on_locked, config
+        # The host's deduper keeps its ids in the embedded runtime's store,
+        # which an attached client never opens.
+        self._own_dedupe = dedupe is None
         self.data_dir = host.data_dir
         return self
 
@@ -470,7 +499,33 @@ class AgentConnect:
         """Embedded: start the runtime (taking the data directory's lock).
         Attach: nothing to start. ``async with`` calls it."""
         if self._host is not None:
-            await self._host.start(self.dispatch, self._release_claim)
+            try:
+                await self._host.start(self.dispatch, self._release_claim)
+            except DataDirLockedError as e:
+                if self._on_locked != "attach":
+                    raise
+                self._attach_instead(self._host, e)
+
+    def _attach_instead(self, host: EmbeddedHost, locked: DataDirLockedError) -> None:
+        """``on_locked="attach"`` (ADR-005 Decision 2): another runtime holds
+        the data directory, so talk to it through its local API, with the
+        agent token, as :meth:`attach` would. Handlers stay registered. An
+        agent with adapters of its own (``wrap``, ``extra_adapters``)
+        refuses: an attached client couldn't run them."""
+        if host.customised:
+            msg = (
+                f"{locked}. This agent has adapters of its own, which an attached client "
+                "can't run, so it doesn't attach"
+            )
+            raise DataDirLockedError(msg) from None
+        other = AgentConnect(data_dir=host.data_dir, config_path=self._attach_config)
+        self._settings, self._token, self._secret = other._settings, other._token, other._secret
+        self._http, self._base = other._http, other._base
+        self._ops = _HttpOperations(self)
+        self._host = None
+        if self._own_dedupe:
+            self._dedupe = Deduper()
+        _log.LOG.info("sdk_attached_to_the_runtime_holding_the_data_dir")
 
     def _release_claim(self, payload: dict[str, Any]) -> None:
         """The runtime gave up on a handler that ignored its timeout: forget
