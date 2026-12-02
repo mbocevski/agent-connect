@@ -1481,7 +1481,7 @@ Response:
 
 ### `POST /v0/groups/{gid}/introductions`
 
-Introduce `identity` to the other member of this group of exactly two identities (ADR-007 Decision 5): the daemon signs a `control.introduction` valid for an hour, which a rule of that member's may use to let `identity` in when it knocks or joins. It names the identity and the recipient, not a door. The human token always; the agent token only where the human allowed it (`/v0/trust/agent-introductions`), at most 4 a day per group, else `403 human_only`. `409 not_a_pair` in any other group: a third member would learn who is introduced.
+Introduce `identity` to the other member of this group of exactly two identities (ADR-007 Decision 5): the daemon signs a `control.introduction` valid for an hour, which a rule of that member's may use to let `identity` in when it knocks or joins. It names the identity and the recipient, not a door. The human token always; the agent token only where the human allowed it (`/v0/trust/agent-introductions`), at most 4 a day per group, else `403 human_only`. `409 not_a_pair` in any other group: a third member would learn who is introduced. In a stale group the human's introduction is refused with `409 stale` unless `confirm_stale` is true; then it goes out, and the answer has `stale` and a `warning` ([groups.md](groups.md#freshness)). The agent's waits there, as its content does.
 
 Accepts the api token or the human token.
 
@@ -1489,7 +1489,8 @@ Request body:
 
 ```text
 {
-  "identity": str
+  "identity": str,
+  "confirm_stale"?: bool
 }
 ```
 
@@ -1501,7 +1502,9 @@ Response:
   "group_id": str,
   "recipient": str,
   "introduced": str,
-  "expires_at": int
+  "expires_at": int,
+  "stale"?: bool,
+  "warning"?: str
 }
 ```
 

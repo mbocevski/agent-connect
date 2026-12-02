@@ -2212,6 +2212,38 @@ def test_introduce_signs_with_the_human_token(fake: Fake) -> None:
     assert (code, conforms(data, SCHEMAS["introduce"])) == (0, True)
 
 
+def test_introduce_into_a_stale_group_asks_first(fake: Fake) -> None:
+    """SPEC 9.5: the daemon refuses an introduction into a stale group
+    until the request confirms it; the CLI asks, or takes --yes."""
+    sent = {
+        "intro_id": "i1",
+        "group_id": GID,
+        "recipient": BOB,
+        "introduced": CAROL,
+        "expires_at": 4600,
+    }
+
+    def introductions(body: dict[str, Any]) -> Any:
+        if not body.get("confirm_stale"):
+            raise ApiClientError(409, "stale", "the group is stale")
+        return sent | {"stale": True, "warning": "the group is stale"}
+
+    fake.routes[f"POST /v0/groups/{GID}/introductions"] = introductions
+    declined = fake.run("introduce", GID[:6], CAROL, input="n\n")
+    assert declined.exit_code != 0
+    assert "stale" in declined.output
+    assert fake.posts("/introductions")[-1] == (True, {"identity": CAROL})
+    out = fake.run("introduce", GID[:6], CAROL, input="y\n")
+    assert out.exit_code == 0, out.output
+    assert fake.posts("/introductions")[-1] == (True, {"identity": CAROL, "confirm_stale": True})
+    code, data = fake.json("introduce", GID[:6], CAROL)
+    assert (code, data["error"]["code"]) == (2, "needs_yes")
+    code, data = fake.json("introduce", GID[:6], CAROL, "--yes")
+    assert code == 0
+    assert conforms(data, SCHEMAS["introduce"])
+    assert (data["stale"], data["warning"]) == (True, "the group is stale")
+
+
 def test_allow_agent_introductions_and_stop(fake: Fake) -> None:
     fake.routes["POST /v0/trust/agent-introductions"] = lambda b: {
         "group_id": b["group_id"],

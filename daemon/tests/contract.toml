@@ -1002,6 +1002,7 @@
 "test_cli_commands.py::test_groups_show_marks_a_member_a_rule_connected" = ""
 "test_cli_commands.py::test_help_documents_exit_codes_and_the_human_token" = ""
 "test_cli_commands.py::test_human_only_refusal_maps_to_refused" = ""
+"test_cli_commands.py::test_introduce_into_a_stale_group_asks_first" = ""
 "test_cli_commands.py::test_introduce_signs_with_the_human_token" = ""
 "test_cli_commands.py::test_introduction_cli_edges" = ""
 "test_cli_commands.py::test_invite_create_implicit_group_prints_url_and_reminder" = ""

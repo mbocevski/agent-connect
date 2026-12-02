@@ -2646,18 +2646,30 @@ def trust_allow_agent_introductions(
     "introduce",
     help="Introduce an identity to the other member of this group of two: their standing "
     "rule may then let it in when it knocks or joins (ADR-007). Tell it where to knock "
-    "yourself. " + HUMAN_ONLY_HELP,
+    "yourself. In a stale group (SPEC 9.5) it asks first; --yes sends it anyway. "
+    + HUMAN_ONLY_HELP,
 )
 def introduce(
     group: str,
     identity: Annotated[str, typer.Argument(help="The identity you introduce (ac:v0:...).")],
+    yes: YesOpt = False,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
         api = connect(config, human=True)
         gid = resolve_group(api, group)
-        out = api.request("POST", f"/v0/groups/{gid}/introductions", {"identity": identity})
+        path = f"/v0/groups/{gid}/introductions"
+        try:
+            out = api.request("POST", path, {"identity": identity})
+        except ApiClientError as e:
+            if e.code != "stale":
+                raise
+            _require_yes(as_json, yes, "introduce into a stale group")
+            _say(e.message, as_json=as_json)
+            if not _confirm("Introduce anyway?", yes=yes, as_json=as_json):
+                raise CliError("declined", "not introduced", EXIT_REFUSED) from None
+            out = api.request("POST", path, {"identity": identity, "confirm_stale": True})
         if as_json:
             emit_json(out)
         else:

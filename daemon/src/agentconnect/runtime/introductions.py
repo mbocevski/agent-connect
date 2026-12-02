@@ -62,6 +62,13 @@ QUIET_DROPS = frozenset({"rate_limited", "ledger_full"})
 AUDIT_WINDOW_SECS = 3600
 #: Introductions the agent may ask for, per group and day.
 AGENT_PER_DAY = 4
+# SPEC 9.5: what the human is told before an introduction goes into a
+# stale group.
+STALE_WARNING = (
+    "The group is stale: this instance hasn't heard from enough of its members "
+    "lately, so a relay may be holding it in a view of the group the others left. "
+    "An introduction sent now may reach only that view."
+)
 DAY = 86_400
 #: The groups where the human let the agent ask for introductions.
 AGENT_ALLOWED_KEY = "introductions/agent_allowed"
@@ -405,14 +412,22 @@ class IntroductionService:
         times = [*self._sent(group_id, now), now]
         self._store.kv_set(f"introductions/agent_sent/{group_id}", json.dumps(times))
 
-    def introduce(self, group_id: str, identity: str, *, origin: str) -> dict[str, Any]:
+    def introduce(
+        self, group_id: str, identity: str, *, origin: str, confirm_stale: bool = False
+    ) -> dict[str, Any]:
         """Sign and queue an introduction of ``identity`` to the other member
         of this group of two. ``origin`` ``agent`` only where the human
-        allowed it here, and at most :data:`AGENT_PER_DAY` a day."""
+        allowed it here, and at most :data:`AGENT_PER_DAY` a day. The
+        human's goes out even while the group is stale (SPEC 9.5), so in a
+        stale group it needs ``confirm_stale``; the agent's waits there,
+        held like its content."""
         engine, store = self._engine, self._store
         group = engine._refuse_if_ending(group_id, held=True)
         if origin == "agent" and not self.agent_allowed(group_id):
             raise ApiError(403, "human_only", "introducing needs the human token here")
+        stale = origin == "human" and engine.freshness.is_stale(group)
+        if stale and not confirm_stale:
+            raise ApiError(409, "stale", STALE_WARNING + " Confirm to send it anyway.")
         others = [m.identity for m in store.members(group_id) if m.identity != engine.me]
         if len(others) != 1:
             raise ApiError(
@@ -440,13 +455,16 @@ class IntroductionService:
             msg_id = b64(secrets.token_bytes(16))
             engine._enqueue("app", group.group_id, {"inner": inner, "msg_id": msg_id})
         LOG.info("introduction_sent")
-        return {
+        out = {
             "intro_id": obj["intro_id"],
             "group_id": group.group_id,
             "recipient": recipient,
             "introduced": identity,
             "expires_at": obj["expires_at"],
         }
+        if stale:
+            out |= {"stale": True, "warning": STALE_WARNING}
+        return out
 
 
 def _holds(fields: Mapping[str, Any], intro: Introduced) -> bool:

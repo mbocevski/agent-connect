@@ -1058,14 +1058,19 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "It names the identity and the recipient, not a door. The human token always; the "
         "agent token only where the human allowed it (`/v0/trust/agent-introductions`), at "
         "most 4 a day per group, else `403 human_only`. `409 not_a_pair` in any other "
-        "group: a third member would learn who is introduced.",
-        request={"identity": "str"},
+        "group: a third member would learn who is introduced. In a stale group the human's "
+        "introduction is refused with `409 stale` unless `confirm_stale` is true; then it "
+        "goes out, and the answer has `stale` and a `warning` "
+        "([groups.md](groups.md#freshness)). The agent's waits there, as its content does.",
+        request={"identity": "str", "confirm_stale?": "bool"},
         response={
             "intro_id": "str",
             "group_id": "str",
             "recipient": "str",
             "introduced": "str",
             "expires_at": "int",
+            "stale?": "bool",
+            "warning?": "str",
         },
     ),
     RouteSpec(
@@ -2162,11 +2167,15 @@ class ApiServer:
         return self.daemon.knocks.claim_domain(domain)
 
     async def _introduce(self, p: dict[str, str], b: dict[str, Any]) -> Any:
-        identity = b.get("identity")
-        if set(b) != {"identity"} or not isinstance(identity, str):
+        identity, confirm = b.get("identity"), b.get("confirm_stale", False)
+        if not set(b) <= {"identity", "confirm_stale"} or not isinstance(identity, str):
             raise ApiError(400, "bad_request", "the body is identity, a string")
+        if not isinstance(confirm, bool):
+            raise ApiError(400, "bad_request", "confirm_stale is true or false")
         origin = "human" if p.get(SCOPE) == "human" else "agent"
-        return self.daemon.introductions.introduce(p["gid"], identity, origin=origin)
+        return self.daemon.introductions.introduce(
+            p["gid"], identity, origin=origin, confirm_stale=confirm
+        )
 
     async def _agent_introductions(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
         group_id, allow = b.get("group_id"), b.get("allow")
