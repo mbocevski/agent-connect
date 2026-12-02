@@ -221,7 +221,10 @@ What the policy checks, in order:
    its card and the loop-guard pauses itself, a floor grant goes out only
    through the grant route, which checks the role first, and the other
    controls need the human token. An agent's floor grants count against
-   its send rate. A received `control.floor` counts only if, in the epoch
+   its send rate. A pause reason and each capability word (an adapter name
+   or a part kind) must be a control word, `[a-z0-9._/-]{1,64}`: a body with
+   any other is malformed and dropped, so no free text reaches your agent
+   there. A received `control.floor` counts only if, in the epoch
    it was sent in, the group was `moderated`, the sender was the effective
    moderator or the owner and the holder it names was a member; any other
    is dropped as `floor_ignored`, which is not a violation (an honest
