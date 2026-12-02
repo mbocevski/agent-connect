@@ -50,4 +50,4 @@ for v in cp37-cp37m cp38-cp38 cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312; do
 	PATH="$PATH:/opt/python/$v/bin"
 done
 export PATH
-maturin build --manylinux "$MANYLINUX" --release --locked --out "../$OUT_DIR"
+/usr/local/bin/maturin build --manylinux "$MANYLINUX" --release --locked --out "../$OUT_DIR"
