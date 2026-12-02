@@ -436,7 +436,9 @@ _POLICY_KEYS: tuple[ConfigKey, ...] = (
         "mailbox other than the one it names that you never received from its own mailbox "
         "(only someone holding the link can make one), and `join_resent` for a copy of a "
         "request you did receive, delivered under another mailbox (the relay's doing; it "
-        "doesn't need the link). While any goes on, its events wait twice as long as the last "
+        "doesn't need the link). `join_forged` is a signal against an honest relay: a relay "
+        "working with a holder of the link can make a forgery look like an ordinary request. "
+        "While any goes on, its events wait twice as long as the last "
         f"({JOIN_FAILURE_WINDOW_SECS // 60} minutes up to a day); a quiet "
         f"{JOIN_FAILURE_WINDOW_SECS // 60} minutes starts over. Failed requests are "
         "dropped; the others are never held back for them.",

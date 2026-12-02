@@ -459,6 +459,25 @@ async def test_a_relay_resending_a_genuine_request_isnt_a_forgery(
     assert "someone holding the link" in forged["warning"]
 
 
+@pytest.mark.parametrize("reuse_msg_id", [False, True])
+async def test_forgeries_that_reuse_a_seen_msg_id_are_still_forgeries(
+    owner: Owner, rng: random.Random, reuse_msg_id: bool
+) -> None:
+    """A link holder sends its own genuine request, then requests that name
+    other mailboxes (that their holders never sent), from its own mailbox. Whether it
+    reuses the first request's msg_id or not, each is a forgery: only the
+    request itself, never a msg_id the sender picks, makes a copy."""
+    await owner.restart(policy_max_failed_joins_per_invite=3)
+    url = await owner.invite(max_uses=50)
+    holder = Joiner(rng, owner.now)
+    first = await owner.deliver(holder.request(url), holder.mailbox)
+    for _ in range(3):
+        victim = Joiner(rng, owner.now)
+        sender = Joiner(rng, owner.now).mailbox
+        await owner.deliver(victim.request(url), sender, msg_id=first if reuse_msg_id else None)
+    assert [e["data"]["reason"] for e in owner.flooded()] == ["join_forged"]
+
+
 async def test_a_long_flood_is_told_less_and_less_often(owner: Owner, rng: random.Random) -> None:
     """One failed request a minute for three hours: notices 10, 20, 40 and
     80 minutes apart (up to a day), and the daemon keeps only the newest

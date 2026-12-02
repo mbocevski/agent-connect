@@ -743,7 +743,10 @@ forge one, so its warning says the link has been shared beyond its intended
 holder), unless the request is a copy of one the daemon already received
 from its own mailbox: a relay can re-deliver those under another sender
 without the link, and that is `join_resent` instead, whose warning says the
-relay did it and the invite still works. While any goes on, its notices for the invite wait twice as
+relay did it and the invite still works. Whether a request is a copy is decided by the
+request itself (its KeyPackage), never by its msg_id, which its sender picks; and
+`join_forged` is a signal against an honest relay, since a relay working with a holder of the
+link can make a forgery look like an ordinary request. While any goes on, its notices for the invite wait twice as
 long as the last, from 10 minutes up to a day, and 10 quiet minutes start
 over; a stranger's flood of wrong MACs doesn't delay a `join_forged` notice. Nothing else is dropped
 for it, so whoever knows the invite id can't lock joiners out; the relay

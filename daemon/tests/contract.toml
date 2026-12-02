@@ -235,6 +235,7 @@
 "test_join_ledger.py::test_closed_invites_drop_their_secrets_and_are_revoked_when_the_relay_answers" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_expiring_many_invites_reloads_the_ledger_once" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_failed_requests_are_counted_to_tell_the_human_never_to_drop" = "uses Engine from agentconnect.runtime.engine"
+"test_join_ledger.py::test_forgeries_that_reuse_a_seen_msg_id_are_still_forgeries" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_one_identity_has_a_few_requests_waiting_per_invite" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_open_invites_cant_reserve_more_than_the_join_ledger" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_or_introduced_goes_with_pinned_only" = "uses Engine from agentconnect.runtime.engine"

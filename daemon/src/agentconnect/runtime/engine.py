@@ -4203,29 +4203,34 @@ class Engine:
                 # requests an invite gets.
                 if str(e) != SENDER_MISMATCH:
                     counted = JOIN_FAILURES
-                elif self._is_resent_copy(raw, obj, msg_id):
+                elif self._is_resent_copy(raw, obj):
                     counted = JOIN_RESENT
                 else:
                     counted = JOIN_FORGED
                 await self._count_join_failure(str(invite["group_id"]), invite_id, counted)
             return None
 
-    def _is_resent_copy(self, raw: bytes, obj: ac.Invite, msg_id: str) -> bool:
+    def _is_resent_copy(self, raw: bytes, obj: ac.Invite) -> bool:
         """Whether a request from another sender is a copy of one this daemon
         already took from its own mailbox: the same request (valid MAC and
-        signature, read as from the mailbox it names) is in the replay ledger
-        or has an approval. Only a relay can deliver such a copy, and it
-        doesn't need the link to; a request never seen from its own mailbox
-        can only have been made by someone holding the link."""
+        signature, read as from the mailbox it names) has its KeyPackage in the
+        replay ledger or in an approval. Only the request itself decides, never
+        a msg_id, which whoever sends it picks: a link holder could reuse an
+        earlier one to pass its forgeries off as copies. Only a relay can
+        deliver such a copy without the link; a request never seen from its own
+        mailbox can only have been made by someone holding the link (or by a
+        relay working with one)."""
         try:
             claimed = loads(raw, MAX_PAYLOAD_DEPTH)["mailbox_id"]
             again = self.client.verify_join_request(raw, obj, str(claimed))
         except (ValueError, KeyError, TypeError, ac.AgentConnectError, ac.CoreError):
             return False
         ref = again.key_package_ref
-        key = replay.entry_key("join", msg_id)
+        # The ledger matches on the id or the KeyPackage: an id of zeros, which
+        # no entry has (they are hashes), leaves the KeyPackage to decide.
+        no_id = bytes(len(replay.entry_key("join", "")))
         return (
-            self._join_ledger.seen(key, ref) or self.store.open_approval_for(b64(ref)) is not None
+            self._join_ledger.seen(no_id, ref) or self.store.open_approval_for(b64(ref)) is not None
         )
 
     async def _count_join_failure(
