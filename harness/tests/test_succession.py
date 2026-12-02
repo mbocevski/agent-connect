@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from agentconnect.apiclient import ApiClient, ApiClientError
-from agentconnect.runtime.engine import new_msg_id
+from agentconnect.runtime.engine import DaemonError, new_msg_id
 from agentconnect.runtime.succession import KIND, VOTES_PER_MINUTE
 from agentconnect_harness.cluster import Node, converged, serve_api
 from agentconnect_harness.proxy import RelayProxy
@@ -341,3 +341,11 @@ async def test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row(
     await advance(61)
     send({"note": "later"})
     await c.wait(lambda: audit(c).count(("drop", "succession:malformed")) > malformed)
+
+
+async def test_a_new_group_never_starts_with_succession(group: GroupFixture) -> None:
+    """Its owner turns succession on by a commit, which starts a round."""
+    (a, _), _ = await group(2)
+    with pytest.raises(DaemonError, match="after the group is created") as e:
+        a.daemon.create_group("Fleet", "Devices", {"succession": {"quorum": 2}})
+    assert e.value.code == "bad_request"

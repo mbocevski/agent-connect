@@ -505,7 +505,12 @@ class GroupService:
 
     def initial_policy(self, fields: dict[str, Any]) -> bytes:
         """A new group's policy: the SPEC 9.1 defaults with this identity as
-        the owner, and the changes ``fields`` ask for (:func:`policy_changes`)."""
+        the owner, and the changes ``fields`` ask for (:func:`policy_changes`).
+        A new group never starts with ``succession`` (a knock's included): its
+        owner turns it on with a commit, which starts a round (SPEC 9.1)."""
+        if "succession" in fields:
+            msg = "turn succession on after the group is created (group policy)"
+            raise DaemonError("bad_request", msg)
         defaults = json.loads(ac.default_group_policy(self._engine.me))
         return canonical(_merged(defaults, policy_changes(fields)))
 

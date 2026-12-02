@@ -499,7 +499,8 @@ policy doesn't allow it, the daemon reports `commit_failed` with `intent`
 A group can let its admins replace an owner whose identity is lost, such as
 a stolen device that owns the group ([ADR-008](adr/008-owner-succession.md),
 SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)). It is off unless the
-owner turns it on:
+owner turns it on, with a commit once the group exists: a new group, a
+knock's included, never starts with it.
 
 ```sh
 agentconnect group policy <group> --succession-quorum 2
