@@ -1446,6 +1446,19 @@ def load_config(
         env_path = environ.get("AC_CONFIG", "")
         path = Path(env_path) if env_path else default_config_path(environ)
     data, root_owned = _read_file(path) if use_file else ({}, False)
+    return config_from_tables(data, root_owned, path, environ, **overrides)
+
+
+def config_from_tables(
+    data: Mapping[str, Any],
+    root_owned: bool,
+    path: Path,
+    environ: Mapping[str, str],
+    **overrides: Any,
+) -> Config:
+    """The config the tables of the file at ``path`` make, with ``environ``
+    and keyword overrides applied (:func:`load_config` after reading it;
+    ``testdata/runtime-config.json`` is made with it)."""
     # The file's own directory: its relative path values are taken from here,
     # except in a root-owned file, which takes absolute paths only (_path).
     base = None if root_owned else Path(os.path.abspath(path.expanduser())).parent
