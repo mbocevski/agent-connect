@@ -83,6 +83,7 @@ pub mod envelope;
 pub mod errors;
 pub mod identity;
 pub mod inbound;
+pub mod journal;
 pub mod limits;
 pub mod listing;
 pub mod ownerfile;

@@ -115,6 +115,10 @@
       "description": "The Python store's inbox calls (record_inbox, set_inbox_state, mark_delivered, settle_deliveries, take_unacked, pending_deliveries and the rest) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each answer, and the inbox, inbox_acks, inbox_pending_bytes and hops rows every 25 calls. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust store replays it (runtime/tests/inbox_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-journal.json": {
+      "description": "Engine._replay_entry's reading of a journal entry's context (ADR-004): contexts journal_context writes for each kind, from the relay or confirmed, with an invite or a knock, and ones with fields swapped, missing or not JSON objects, for a Welcome's entry and a message's: the step it took (drop, knock_welcome, welcome or message) and its arguments. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/journal_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-json.json": {
       "description": "What the Python runtime's loads (agentconnect.limits) makes of JSON at its edges, where the runtimes' parsers differ unless loads refuses: NaN and the infinities, floats that overflow, integers at and past 64 bits, -0, lone and paired surrogates, alone, nested and in random documents; refused or the value parsed with what json.dumps writes for it (the store's JSON text: key order, separators, ASCII escapes, float spellings), and parse_inner's answer for an object. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/json_vectors.rs, runtime::pyjson).",
       "suites": ["rust", "python"]
