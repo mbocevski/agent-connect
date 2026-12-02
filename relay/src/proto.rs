@@ -274,10 +274,16 @@ impl Envelope {
                 if self.epoch.is_none() {
                     return Err("epoch is required");
                 }
+                if !self.to.is_empty() {
+                    return Err("recipients are only valid on welcome_wrapped and join_request");
+                }
             }
             Kind::WelcomeWrapped => {
                 if self.group_id.is_none() {
                     return Err("group_id is required");
+                }
+                if self.epoch.is_some() {
+                    return Err("epoch is only valid on commit, proposal and application");
                 }
                 if self.to.is_empty() || self.to.len() > MAX_WELCOME_RECIPIENTS {
                     return Err("welcome_wrapped needs 1..=50 recipients");
@@ -286,7 +292,22 @@ impl Envelope {
                     return Err("malformed recipient mailbox id");
                 }
             }
-            Kind::JoinRequest => {}
+            Kind::JoinRequest => {
+                // The relay routes it by its invite; recipients, if a client
+                // sends any, are only checked for shape (SPEC §7.1).
+                if self.group_id.is_some() {
+                    return Err("a join_request has no group_id");
+                }
+                if self.epoch.is_some() {
+                    return Err("epoch is only valid on commit, proposal and application");
+                }
+                if self.to.len() > MAX_WELCOME_RECIPIENTS {
+                    return Err("join_request takes at most 50 recipients");
+                }
+                if !self.to.iter().all(|m| is_mailbox_id(m)) {
+                    return Err("malformed recipient mailbox id");
+                }
+            }
             Kind::Knock => {
                 if self.group_id.is_some() || self.epoch.is_some() || !self.to.is_empty() {
                     return Err("a knock has no group_id, epoch or recipients");
@@ -687,6 +708,7 @@ mod tests {
             assert_eq!(env(kind).validate(), Ok(()));
         }
         let mut welcome = env(Kind::WelcomeWrapped);
+        welcome.epoch = None;
         welcome.to = vec![mailbox_id_from_key(b"x")];
         assert_eq!(welcome.validate(), Ok(()));
         let mut join = env(Kind::JoinRequest);
@@ -739,6 +761,55 @@ mod tests {
             remove: vec![],
         });
         assert!(e.validate().is_err());
+    }
+
+    fn join() -> Envelope {
+        Envelope {
+            group_id: None,
+            epoch: None,
+            ..env(Kind::JoinRequest)
+        }
+    }
+
+    /// SPEC §7.1: each field only on the kinds that carry it (T-41).
+    #[test]
+    fn misplaced_fields_are_refused() {
+        let someone = mailbox_id_from_key(b"x");
+        for kind in [Kind::Commit, Kind::Proposal, Kind::Application] {
+            let mut e = env(kind);
+            e.to = vec![someone.clone()];
+            assert_eq!(
+                e.validate(),
+                Err("recipients are only valid on welcome_wrapped and join_request"),
+                "{kind:?}"
+            );
+        }
+        let mut welcome = env(Kind::WelcomeWrapped);
+        welcome.to = vec![someone.clone()];
+        assert_eq!(
+            welcome.validate(),
+            Err("epoch is only valid on commit, proposal and application")
+        );
+        let mut e = join();
+        e.epoch = Some(0);
+        assert_eq!(
+            e.validate(),
+            Err("epoch is only valid on commit, proposal and application")
+        );
+        let mut e = join();
+        e.group_id = Some(id16(1));
+        assert_eq!(e.validate(), Err("a join_request has no group_id"));
+        // A join request's recipients, if any, are mailbox ids, and few.
+        let mut e = join();
+        e.to = vec![someone.clone()];
+        assert_eq!(e.validate(), Ok(()));
+        e.to = vec!["bad".into()];
+        assert_eq!(e.validate(), Err("malformed recipient mailbox id"));
+        e.to = vec![someone; MAX_WELCOME_RECIPIENTS + 1];
+        assert_eq!(
+            e.validate(),
+            Err("join_request takes at most 50 recipients")
+        );
     }
 
     fn knock() -> Envelope {
@@ -909,12 +980,10 @@ mod tests {
                 "{f}"
             );
         }
-        let mut join = env(Kind::JoinRequest);
-        join.group_id = None;
         let j = format!(
             r#"{{"t":"join","invite_id":"{}","env":{}}}"#,
             id16(5),
-            serde_json::to_string(&join).unwrap()
+            serde_json::to_string(&join()).unwrap()
         );
         assert!(matches!(
             parse_client_frame(&j, crate::store::DEFAULT_FRAME_MAX),

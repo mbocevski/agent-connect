@@ -1032,6 +1032,32 @@ _BYTES: list[tuple[str, dict[str, Any], tuple[Any, ...], int]] = [
 ]
 
 
+def _word_cases() -> list[dict[str, Any]]:
+    """Control words, `[a-z0-9._/-]{1,64}`, where each is used: accepted and
+    refused (a pause reason, an adapter name, an accepted part kind)."""
+    cases = []
+    for word in (
+        "text",
+        "text/plain",
+        "restricted-webhook",
+        "a.b_c-d/0",
+        "Text",
+        "TEXT",
+        "text plain",
+        "a+b",
+        "a:b",
+        "é",
+        "😀",
+        "line\nbreak",
+        "\x00",
+        "a\\b",
+    ):
+        cases.append(_schema_case("control.pause", {"reason": word}))
+        cases.append(_schema_case("control.capabilities", {"adapters": [word], "accepts": []}))
+        cases.append(_schema_case("control.capabilities", {"adapters": [], "accepts": [word]}))
+    return cases
+
+
 def schema_edges() -> list[dict[str, Any]]:
     """Every cap at its edge (strings in ASCII, two-byte and astral
     characters; lists; canonical JSON bytes), the counters' bounds, the
@@ -1067,6 +1093,7 @@ def schema_edges() -> list[dict[str, Any]]:
         "\x7f",
     ):
         cases.append(_schema_case("a2a.agent_card", {"name": name}))
+    cases += _word_cases()
     identity = "ac:v0:"
     for holder in (
         identity,

@@ -443,3 +443,52 @@ fn a_body_nested_past_the_depth_limit_counts_as_content() {
         .is_some()
     );
 }
+
+/// Control words are `[a-z0-9._/-]{1,64}`, as in the Python runtime: any
+/// other word makes the body malformed (T-53).
+#[test]
+fn control_words_are_lowercase_ascii_and_a_few_marks() {
+    let bodies = |word: &str| {
+        [
+            ("control.pause", json!({"reason": word})),
+            (
+                "control.capabilities",
+                json!({"adapters": [word], "accepts": []}),
+            ),
+            (
+                "control.capabilities",
+                json!({"adapters": [], "accepts": [word]}),
+            ),
+        ]
+    };
+    let long = "x".repeat(MAX_WORD);
+    for word in [
+        "text",
+        "text/plain",
+        "restricted-webhook",
+        "a.b_c-d/0",
+        long.as_str(),
+    ] {
+        for (kind, body) in bodies(word) {
+            assert_eq!(shaped(kind, body.clone()), Some(body), "{kind} {word:?}");
+        }
+    }
+    let too_long = "x".repeat(MAX_WORD + 1);
+    for word in [
+        "",
+        "Text",
+        "text plain",
+        "a+b",
+        "é",
+        "line\nbreak",
+        "😀",
+        too_long.as_str(),
+    ] {
+        for (kind, body) in bodies(word) {
+            assert_eq!(shaped(kind, body), None, "{kind} {word:?}");
+        }
+    }
+    // A task id is the peer's own identifier, not a control word.
+    let cancel = json!({"id": "Task 7/Ünïcode", "tenant": "Tenant A"});
+    assert_eq!(shaped("a2a.task_cancel", cancel.clone()), Some(cancel));
+}
