@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{
-    KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError,
+    KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
 use agentconnect_runtime::store::{Store, groups, kv, members};
 use serde_json::{Value, json};
@@ -155,6 +155,7 @@ fn rows_decode_the_python_stores_encodings_and_refuse_others() {
         "policy = 'not json'",
         "adapters = '{\"a\":1}'",
         "epoch = 'x'",
+        "name = X'41'",
     ] {
         let (_d, fresh) = open();
         fresh
@@ -188,4 +189,39 @@ fn table_functions_compose_in_one_transaction() {
     assert!(group.is_some());
     assert_eq!(owner.len(), 1);
     assert_eq!(store.kv_get("phase2/seen").unwrap().as_deref(), Some("1"));
+}
+
+#[test]
+fn a_verified_member_keeps_its_epoch_and_bad_instances_are_refused() {
+    let (_dir, store) = open();
+    let gid = expected()["group_id"].as_str().unwrap().to_owned();
+    let add = |instances: &str| {
+        store
+            .storage()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO members (group_id, identity, role, verified, \
+                     instances, verified_epoch) VALUES (?, 'ac:v0:v', 'member', 1, ?, 7)",
+                    &[
+                        SqlValue::Text(gid.clone()),
+                        SqlValue::Text(instances.into()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+    };
+    add("[]");
+    let verified = store
+        .members(&gid)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.identity == "ac:v0:v")
+        .unwrap();
+    assert_eq!(
+        (verified.verified, verified.verified_epoch),
+        (true, Some(7))
+    );
+    add("{}");
+    assert!(matches!(store.members(&gid), Err(StorageError::Backend(_))));
 }
