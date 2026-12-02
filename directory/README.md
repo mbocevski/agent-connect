@@ -116,7 +116,7 @@ give the supervisor a longer stop timeout too (`docker stop -t`,
 | `AC_DIRECTORY_TOKEN_KEYS` | required | Comma-separated operator token public keys (`DK.pub`, base64url): one, or two while rotating. Tokens, revocations and the well-known file use them. A stored listing whose token is under a key no longer listed counts as expired (`410 Gone`, out of search and the index), as knockers would refuse it: issue new tokens before you drop the old key. The directory records each listing's token key at publish and leaves out the unlisted ones in its queries; listings stored before it recorded keys are read once by maintenance. |
 | `AC_DIRECTORY_CLIENT_IP_HEADER` | none | A header reverse proxies append the client address to, for rate limiting. Believed only on connections from `AC_DIRECTORY_TRUSTED_PROXIES`, which it requires. |
 | `AC_DIRECTORY_TRUSTED_PROXIES` | none | Comma-separated address blocks (`10.0.0.0/8`, `::1`) of the reverse proxies whose client-address header is believed. Blocks broader than /8 (IPv4) or /32 (IPv6), `/0` included, are refused. Write IPv4 proxies as IPv4 blocks: a peer on an IPv4-mapped IPv6 address is matched as IPv4. List your own proxies, not a CDN's shared ranges: anyone sending from such a range is believed as a proxy. |
-| `AC_DIRECTORY_TRUSTED_HOPS` | `1` | How many proxies stand in front of the directory, the connecting one included (1 to 8). At most this many entries of the client-address header, from the right, are believed; the client is the first one outside `AC_DIRECTORY_TRUSTED_PROXIES`, or the last one believed. Above 1 the entry that many places from the right is believed, so every hop's addresses must belong to proxies only you use. Behind a CDN, keep it at 1 (see "Behind a CDN"). |
+| `AC_DIRECTORY_TRUSTED_HOPS` | `1` | How many proxies append to the client-address header, the connecting one included (1 to 8). The client is the entry exactly this many places from the right, picked as the relay picks it (`AC_RELAY_PROXY_HOPS`); a header with fewer entries, or an entry that isn't an address, counts against the connecting proxy. The entries to its left are never used. Above 1 the entry that many places from the right is believed, so every hop's addresses must belong to proxies only you use. Behind a CDN, keep it at 1 (see "Behind a CDN"). |
 | `AC_DIRECTORY_TRUST_ANY_PROXY` | unset | `1` allows the broad blocks above. |
 | `AC_DIRECTORY_METRICS_ADDR` | `127.0.0.1:9092` | The operator's listener: `/metrics` and `/healthz`, without the public listener's connection caps; `healthcheck` probes it. The public listener has no `/metrics`. In a container, set it to an address only your monitoring network reaches. Two directories on one host collide on the default port, and a directory that can't bind it exits at start: give each its own. |
 | `AC_DIRECTORY_SHUTDOWN_GRACE_SECS` | `8` | After SIGTERM or SIGINT, how long open connections may hold the exit up (1 to 3600 seconds). |
@@ -211,9 +211,11 @@ can't pick its rate-limit bucket by prepending addresses, even from inside
 a listed block. An entry is an address, with or without a port: `192.0.2.1`,
 `192.0.2.1:443`, `2001:db8::1`, `[2001:db8::1]` or `[2001:db8::1]:443` (a
 port on an IPv6 address needs the brackets), read as the relay reads one,
-and an IPv4-mapped IPv6 address counts as its IPv4 address. An entry that
-isn't one of these ends the walk, and the request counts as the last proxy
-believed. With nginx on the same machine:
+and an IPv4-mapped IPv6 address counts as its IPv4 address. With
+`AC_DIRECTORY_CLIENT_IP_HEADER=forwarded` (RFC 7239) the entry is a
+`Forwarded` element and its `for=` value is read the same way. A header too
+short for the hop count, or an entry that isn't an address, counts as the
+connecting proxy's address. With nginx on the same machine:
 
 ```nginx
 location / {
@@ -231,12 +233,10 @@ AC_DIRECTORY_TRUSTED_PROXIES=127.0.0.1/32
 The header is ignored on any other connection, so a client that reaches the
 port directly can't choose its own bucket. Behind a chain of your own
 proxies, list every hop's block and set `AC_DIRECTORY_TRUSTED_HOPS` to how
-many there are: the directory reads at most that many entries from the
-right, skips addresses in `AC_DIRECTORY_TRUSTED_PROXIES`, and takes the
-first one that isn't (or the last one it read). Above 1 it believes the
-entry that many places from the right, so every hop's addresses must belong
-to proxies only you use: anyone who can send from a listed address can
-write the entries behind it.
+many there are: the client is the entry that many places from the right,
+as in the relay. Above 1 it believes that entry, so every hop's addresses
+must belong to proxies only you use: anyone who can send from a listed
+address can write the entries behind it.
 
 #### Behind a CDN
 

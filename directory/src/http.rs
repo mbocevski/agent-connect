@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agentconnect_core::net::parse_forwarded_node;
+use agentconnect_core::net::forwarded_client;
 use axum::body::Bytes;
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, Extension, MatchedPath, Path, Query, Request, State,
@@ -656,8 +656,8 @@ async fn fallback<S: Store>(State(app): State<Shared<S>>, headers: HeaderMap) ->
 }
 
 /// The client address used for rate limiting: from the trusted proxy
-/// header if configured (at most `trusted_hops` entries from the right),
-/// else the TCP peer. Also whether the request
+/// header if configured (the entry `trusted_hops` places from the right, as
+/// the relay picks it), else the TCP peer. Also whether the request
 /// names a client (the header, `X-Forwarded-For` or `Forwarded`) while its
 /// peer is outside the trusted proxies, which suggests a proxy that isn't
 /// listed.
@@ -677,31 +677,18 @@ fn client_ip(req: &Request, config: &HttpConfig) -> (Option<IpAddr>, bool) {
             || headers.contains_key("forwarded");
         return (peer, peer.is_some() && names_a_client);
     }
-    // Walk the chain from the right (each proxy appends the address it saw),
-    // skipping trusted proxies; the first untrusted hop is the client. At
-    // most `trusted_hops` entries are believed: past them every entry is
-    // the client's own say, so a client inside a trusted block (a shared CDN
-    // range) can't pick its key (SR-22). An entry is read as the relay reads
-    // one (`ip`, `ip:port`, `[v6]`, `[v6]:port`); one that doesn't parse ends
-    // the walk at the last trusted hop.
-    let hops: Vec<&str> = req
+    // Each trusted proxy appends the address it saw, so the client is the
+    // entry `trusted_hops` places from the right and entries a client writes
+    // itself are never used, even from inside a trusted block (SR-22). It is
+    // picked and read as the relay does (`agentconnect_core::net`); a header
+    // too short, or an entry that isn't an address, counts against the peer.
+    let values = req
         .headers()
         .get_all(name)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .collect();
-    let mut key = peer;
-    for hop in hops.iter().rev().take(config.trusted_hops.max(1)) {
-        let Some(ip) = parse_forwarded_node(hop) else {
-            break;
-        };
-        key = Some(ip);
-        if !trusted(ip) {
-            break;
-        }
-    }
-    (key, false)
+        .filter_map(|v| v.to_str().ok());
+    let key = forwarded_client(values, name.as_str() == "forwarded", config.trusted_hops);
+    (key.or(peer), false)
 }
 
 /// The rate-limit key a request was counted under, for the handlers' own
@@ -889,6 +876,44 @@ mod tests {
     fn empty_accept_ranges_are_ignored() {
         assert!(wants_markdown(&accept("text/markdown,, ,")));
         assert!(!wants_markdown(&accept(",,")));
+    }
+
+    /// `testdata/client-entry.json`, which the core and the relay also run:
+    /// the same headers and hop counts name the same client here.
+    #[test]
+    fn the_client_is_the_entry_at_the_hop_count() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/client-entry.json");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let peer: SocketAddr = "10.0.0.5:4000".parse().unwrap();
+        for c in raw["cases"].as_array().unwrap() {
+            let name = if c["forwarded"].as_bool().unwrap() {
+                "forwarded"
+            } else {
+                "x-forwarded-for"
+            };
+            let mut req = Request::builder().uri("/healthz");
+            for v in c["values"].as_array().unwrap() {
+                req = req.header(name, v.as_str().unwrap());
+            }
+            let mut req = req.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let config = HttpConfig {
+                client_ip_header: Some(HeaderName::from_static(name)),
+                trusted_proxies: vec![crate::config::Cidr::parse("10.0.0.0/8").unwrap()],
+                trusted_hops: usize::try_from(c["hops"].as_u64().unwrap()).unwrap(),
+                ..HttpConfig::default()
+            };
+            let want = c["client"]
+                .as_str()
+                .map_or(peer.ip(), |s| s.parse().unwrap());
+            assert_eq!(
+                client_ip(&req, &config),
+                (Some(want), false),
+                "{}",
+                c["why"]
+            );
+        }
     }
 
     fn accept(v: &str) -> HeaderMap {

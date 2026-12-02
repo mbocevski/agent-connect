@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use agentconnect_core::net::parse_forwarded_node;
+use agentconnect_core::net::forwarded_client;
 use axum::http::{HeaderMap, HeaderName};
 
 use crate::store::Window;
@@ -160,38 +160,12 @@ impl ClientIp {
             let warning = (forwarded && peer.is_some()).then_some(ClientIpWarning::UntrustedPeer);
             return (peer, warning);
         }
-        let rfc7239 = name.as_str() == "forwarded";
-        let entries: Vec<&str> = headers
-            .get_all(name)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .collect();
-        let Some(entry) = entries
-            .len()
-            .checked_sub(self.hops)
-            .and_then(|i| entries.get(i))
-        else {
-            return (peer, Some(ClientIpWarning::Unreadable));
-        };
-        let address = if rfc7239 {
-            forwarded_for(entry)
-        } else {
-            Some(entry.trim())
-        };
-        match address.and_then(parse_forwarded_node) {
+        let values = headers.get_all(name).iter().filter_map(|v| v.to_str().ok());
+        match forwarded_client(values, name.as_str() == "forwarded", self.hops) {
             Some(ip) => (Some(ip), None),
             None => (peer, Some(ClientIpWarning::Unreadable)),
         }
     }
-}
-
-/// The `for=` value of one RFC 7239 element (`for=192.0.2.1;proto=https`).
-fn forwarded_for(element: &str) -> Option<&str> {
-    element.split(';').find_map(|pair| {
-        let (k, v) = pair.trim().split_once('=')?;
-        k.trim().eq_ignore_ascii_case("for").then(|| v.trim())
-    })
 }
 
 /// The key an address is limited under: the address for IPv4 (and IPv4
@@ -436,6 +410,35 @@ mod tests {
     }
 
     const XFF: &str = "x-forwarded-for";
+
+    /// `testdata/client-entry.json`, which the core and the directory run too.
+    #[test]
+    fn the_client_is_the_entry_at_the_hop_count() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/client-entry.json");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let peer = Some(ip("127.0.0.1"));
+        for c in raw["cases"].as_array().unwrap() {
+            let name = if c["forwarded"].as_bool().unwrap() {
+                "forwarded"
+            } else {
+                XFF
+            };
+            let values: Vec<&str> = c["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let hops = usize::try_from(c["hops"].as_u64().unwrap()).unwrap();
+            let got = behind(name, &["127.0.0.1/32"], hops).resolve(peer, &headers(name, &values));
+            let want = match c["client"].as_str() {
+                Some(client) => (Some(ip(client)), None),
+                None => (peer, Some(ClientIpWarning::Unreadable)),
+            };
+            assert_eq!(got, want, "{}", c["why"]);
+        }
+    }
 
     #[test]
     fn without_a_header_the_peer_is_the_client_and_a_forwarded_request_warns() {

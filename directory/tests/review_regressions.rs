@@ -276,6 +276,35 @@ async fn n3_forwarded_chains_walk_past_trusted_proxies() {
     assert_eq!(r.status, StatusCode::OK);
 }
 
+/// MAR-372: with `AC_DIRECTORY_CLIENT_IP_HEADER=forwarded` the `for=` value is
+/// the client, so two clients behind the proxy have two buckets.
+#[tokio::test]
+async fn a_forwarded_header_gives_each_client_its_own_bucket() {
+    let mut h = Harness::with(|d| d.with_limits(tight()));
+    h.http.client_ip_header = Some(HeaderName::from_static("forwarded"));
+    h.http.trusted_proxies =
+        vec![agentconnect_directory::config::Cidr::parse("10.0.0.0/8").unwrap()];
+    let proxy: IpAddr = PROXY.parse().unwrap();
+    let via = |client: &str| {
+        Request::get("/healthz")
+            .header("host", HOST)
+            .header("forwarded", format!("for={client};proto=https"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    // Two requests fill one client's bucket; the other client's is empty.
+    for _ in 0..2 {
+        let r = h.send_from(via("192.0.2.1"), proxy).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    let r = h.send_from(via("192.0.2.1"), proxy).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    let r = h.send_from(via("\"[2001:db8::7]:443\""), proxy).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = h.send_from(via("192.0.2.2"), proxy).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
 /// SR-22: a client whose own address is inside a trusted block (a shared
 /// CDN range listed as a proxy) can't pick its bucket by prepending
 /// addresses: the walk stops after `trusted_hops` entries (one by default).

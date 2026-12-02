@@ -2,7 +2,7 @@
 //! attacker-controlled text: the directory's owner-file check and the
 //! daemon's (SPEC §13.2.4: only public addresses after DNS resolution). And
 //! the reading of a forwarded client address, shared by the relay's and the
-//! directory's rate limits ([`parse_forwarded_node`]).
+//! directory's rate limits ([`parse_forwarded_node`], [`forwarded_client`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -102,6 +102,41 @@ pub fn parse_forwarded_node(s: &str) -> Option<IpAddr> {
     v4.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
 }
 
+/// The client address in a forwarded-address header: the entry exactly `hops`
+/// places from the right, read with [`parse_forwarded_node`]. `values` are
+/// the header's lines in order, each a comma-separated list; together they
+/// count as one list. Each trusted proxy appends the address it saw, so
+/// entries a client writes itself lie to the left and are never used, even
+/// by a client inside a trusted block. With `rfc7239` each entry is an
+/// RFC 7239 `Forwarded` element (its `for=` value); otherwise it is a bare
+/// address, as `X-Forwarded-For` has it. `None` when the header has fewer than
+/// `hops` entries (a `hops` of 0 counts as 1) or that entry isn't an address:
+/// the caller falls back to the connecting peer. The relay's and the
+/// directory's rate limits both pick the client with this.
+#[must_use]
+pub fn forwarded_client<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    rfc7239: bool,
+    hops: usize,
+) -> Option<IpAddr> {
+    let entries: Vec<&str> = values.into_iter().flat_map(|v| v.split(',')).collect();
+    let entry = entries.get(entries.len().checked_sub(hops.max(1))?)?;
+    let node = if rfc7239 {
+        forwarded_for(entry)?
+    } else {
+        entry.trim()
+    };
+    parse_forwarded_node(node)
+}
+
+/// The `for=` value of one RFC 7239 element (`for=192.0.2.1;proto=https`).
+fn forwarded_for(element: &str) -> Option<&str> {
+    element.split(';').find_map(|pair| {
+        let (k, v) = pair.trim().split_once('=')?;
+        k.trim().eq_ignore_ascii_case("for").then(|| v.trim())
+    })
+}
+
 /// A TCP port in decimal: 0 to 65535, digits only.
 fn is_port(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok()
@@ -177,6 +212,40 @@ mod tests {
         // IPv6 address needs the brackets (RFC 7239, RFC 3986).
         let ip: IpAddr = "2001:db8::1:443".parse().unwrap();
         assert_eq!(parse_forwarded_node("2001:db8::1:443"), Some(ip));
+    }
+
+    /// `testdata/client-entry.json`, which the relay and the directory also run.
+    #[test]
+    fn the_client_is_the_entry_at_the_hop_count() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/client-entry.json");
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let cases = raw["cases"].as_array().unwrap();
+        assert!(cases.len() > 20);
+        for c in cases {
+            let values: Vec<&str> = c["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let want: Option<IpAddr> = c["client"].as_str().map(|s| s.parse().unwrap());
+            let hops = usize::try_from(c["hops"].as_u64().unwrap()).unwrap();
+            let got = forwarded_client(
+                values.iter().copied(),
+                c["forwarded"].as_bool().unwrap(),
+                hops,
+            );
+            assert_eq!(got, want, "{}", c["why"]);
+        }
+    }
+
+    #[test]
+    fn zero_hops_counts_as_one() {
+        let ip: IpAddr = "198.51.100.1".parse().unwrap();
+        assert_eq!(
+            forwarded_client(["192.0.2.1, 198.51.100.1"], false, 0),
+            Some(ip)
+        );
     }
 
     fn cases(key: &str) -> Vec<(IpAddr, String)> {
