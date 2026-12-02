@@ -259,3 +259,56 @@ async fn the_native_transport_refuses_a_frame_past_the_cap() {
         Err(TransportError::Connection(_))
     ));
 }
+
+/// A failure says why, not only that it failed: the transport carries the
+/// whole chain of causes, a TLS one included (both clients on ring).
+#[tokio::test]
+async fn the_native_transport_says_why_a_connection_failed() {
+    use agentconnect_runtime::platform::{HttpRequest, Transport, TransportError};
+    use tokio::io::AsyncWriteExt;
+
+    let transport = NativeTransport::new().unwrap();
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let get = |url: String| HttpRequest {
+        method: "GET".into(),
+        url,
+        headers: vec![],
+        body: vec![],
+    };
+    let Err(TransportError::Request(refused)) =
+        transport.request(get(format!("http://{closed}/"))).await
+    else {
+        panic!("connected to a closed port");
+    };
+    assert!(refused.to_lowercase().contains("refused"), "{refused}");
+
+    // A server that answers TLS with plain text: a TLS error, with its cause.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        }
+    });
+    let Err(TransportError::Request(tls)) =
+        transport.request(get(format!("https://{addr}/"))).await
+    else {
+        panic!("TLS to a plain server succeeded");
+    };
+    assert!(
+        tls.matches(": ").count() >= 1 && tls.len() > "client error (Connect)".len(),
+        "{tls}"
+    );
+    let Err(TransportError::Connection(ws)) = transport.connect(&format!("wss://{addr}/")).await
+    else {
+        panic!("wss to a plain server succeeded");
+    };
+    assert!(ws.contains("InvalidContentType"), "{ws}");
+}

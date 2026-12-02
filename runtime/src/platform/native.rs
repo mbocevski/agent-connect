@@ -14,6 +14,7 @@
 //! environment off loopback.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -26,7 +27,7 @@ use hyper_util::rt::TokioExecutor;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use super::transport::{Connection, HttpRequest, HttpResponse, Transport, TransportError};
 
@@ -41,6 +42,26 @@ type Https = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 #[derive(Debug, Clone)]
 pub struct NativeTransport {
     http: Https,
+    /// The one TLS configuration, on the ring provider, for the WebSocket
+    /// and HTTP alike: never the process's default provider, which another
+    /// crate linking aws-lc would make ambiguous.
+    tls: Arc<rustls::ClientConfig>,
+}
+
+/// `e` and every error under it, so a failure says why ("client error
+/// (Connect): … certificate …"), not only that it failed.
+fn chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let more = cause.to_string();
+        if !text.contains(&more) {
+            text.push_str(": ");
+            text.push_str(&more);
+        }
+        source = cause.source();
+    }
+    text
 }
 
 impl NativeTransport {
@@ -50,17 +71,30 @@ impl NativeTransport {
     ///
     /// [`TransportError::Connection`] if no root certificate can be loaded.
     pub fn new() -> Result<Self, TransportError> {
+        use hyper_rustls::ConfigBuilderExt as _;
+
+        let failed = |e: &(dyn std::error::Error + 'static)| TransportError::Connection(chain(e));
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| failed(&e))?
+            .with_native_roots()
+            .map_err(|e| failed(&e))?
+            .with_no_client_auth(),
+        );
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
         tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
-            .map_err(|e| TransportError::Connection(e.to_string()))?
+            .with_tls_config((*tls).clone())
             .https_or_http()
             .enable_http1()
             .wrap_connector(tcp);
         Ok(Self {
             http: Client::builder(TokioExecutor::new()).build(https),
+            tls,
         })
     }
 }
@@ -76,7 +110,7 @@ impl Connection for NativeConnection {
         self.ws
             .send(Message::text(frame))
             .await
-            .map_err(|e| TransportError::Connection(e.to_string()))
+            .map_err(|e| TransportError::Connection(chain(&e)))
     }
 
     /// Cancel-safe: `next` takes nothing from the stream until it yields.
@@ -88,7 +122,7 @@ impl Connection for NativeConnection {
                 // Pings are answered by the library; the relay sends no
                 // binary frames (SPEC §8.2).
                 Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(TransportError::Connection(e.to_string())),
+                Some(Err(e)) => return Err(TransportError::Connection(chain(&e))),
             }
         }
     }
@@ -102,13 +136,19 @@ impl Transport for NativeTransport {
         url: &str,
     ) -> impl Future<Output = Result<Self::Conn, TransportError>> + Send {
         let url = url.to_owned();
+        let tls = Connector::Rustls(Arc::clone(&self.tls));
         async move {
             let config = WebSocketConfig::default()
                 .max_message_size(Some(MAX_BODY))
                 .max_frame_size(Some(MAX_BODY));
-            let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), true)
-                .await
-                .map_err(|e| TransportError::Connection(e.to_string()))?;
+            let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+                url,
+                Some(config),
+                true,
+                Some(tls),
+            )
+            .await
+            .map_err(|e| TransportError::Connection(chain(&e)))?;
             Ok(NativeConnection { ws })
         }
     }
@@ -119,7 +159,7 @@ impl Transport for NativeTransport {
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
         let http = self.http.clone();
         async move {
-            let failed = |e: &dyn std::fmt::Display| TransportError::Request(e.to_string());
+            let failed = |e: &(dyn std::error::Error + 'static)| TransportError::Request(chain(e));
             let mut builder = hyper::Request::builder()
                 .method(request.method.as_str())
                 .uri(request.url.as_str());
@@ -134,7 +174,7 @@ impl Transport for NativeTransport {
             let body = Limited::new(response.into_body(), MAX_BODY)
                 .collect()
                 .await
-                .map_err(|e| failed(&e))?
+                .map_err(|e| failed(&*e))?
                 .to_bytes()
                 .to_vec();
             Ok(HttpResponse { status, body })
