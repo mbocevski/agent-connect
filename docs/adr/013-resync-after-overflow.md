@@ -97,12 +97,15 @@ its keys are current, shows its human (or its agent) a gap, and goes on.
 - **Replay:** none added.
 - **Cost:** storage. A group's commit rate is bounded by the relay's
   ordering (one commit an epoch, each needing the last accepted) and the
-  per-sender rates. A member that commits Updates in a loop can still fill
-  every other member's reserve, as it can fill their queues today. The
-  reserve is per (mailbox, group), so it can't take room from the
-  mailbox's other groups. Commits are at most about 1.4 MiB on the wire
-  (the frame cap), so 8 MiB holds a few large ones or hundreds of small
-  ones.
+  per-sender rates. Commits are at most about 1.4 MiB on the wire (the
+  frame cap).
+- **Bounds** (settled in review):
+  - **Per mailbox:** the reserve is 16 MiB in all, shared fairly among the
+    mailbox's groups, as the group part is (one group holds at most half),
+    so a busy group can't take it from the mailbox's other groups.
+  - **Per committer:** reserve use is counted per committer, so a member
+    that commits Updates in a loop fills only its own share of every other
+    member's reserve.
 - **Limit:** it doesn't help past the 7-day message TTL, or when the
   reserve fills.
 
@@ -123,6 +126,13 @@ the same instance, with a Welcome to it.
   - **Visibility:** nothing in it is secret. The relay sees that this
     mailbox wants back into this group, which the overflow already told it.
 
+- **When it runs** (settled in review). Only after the instance's own
+  send was refused with `epoch_conflict` (a commit, a proposal or an
+  application message older than the grace window). The overflow
+  marker is unauthenticated, and a relay can send one at will, so a marker
+  alone never starts a re-sync. A refusal of the instance's own send is
+  still the relay's word, which is why (a) and (d) below are needed too.
+
 - **Who may trigger it:** only the instance itself.
   - Receivers verify the signature under the `signature_key` of the leaf
     named in the current tree, and the KeyPackage's certificate must equal
@@ -138,6 +148,13 @@ the same instance, with a Welcome to it.
   a leaf in the tree and is refused. The KeyPackage is single-use (SPEC
   §6.2, "KeyPackage reuse"). A request older than a bound (say 1 hour) is
   dropped.
+
+- **A late request** (settled in review). A request that arrives after the
+  instance caught up some other way could remove a working instance.
+  - **Receivers:** they refuse a request from a leaf they have heard from in
+    an epoch later than the one the request names. That leaf isn't stale.
+  - **The instance:** it keeps the request's KeyPackage private key until
+    the request expires, so a re-sync that lands late can still be joined.
 
 - **Who commits.** It's a new §9.2 row, "re-sync": a commit whose only
   proposals are the Remove of one leaf and the Add of a KeyPackage with that
@@ -162,16 +179,34 @@ the same instance, with a Welcome to it.
 - **What it skips.** The instance doesn't see the commits between its last
   epoch and the new one, so it doesn't check them against the policy. It
   trusts the committer for those epochs, and through MLS every other member
-  who processed them. A malicious member can hand it a forked group, as it
-  can on a rejoin today. Proposed handling, open for review:
-  - reset verification, as a rejoin does;
-  - show the human what changed: the members, roles and policy before and
-    after;
-  - tell the agent it re-synced.
+  who processed them.
 
-  A softer rule could keep verification where a member's leaf signature
-  key didn't change. It can't tell a fork from the real group either way,
-  so this ADR doesn't propose it.
+- **The gap this opens** (found in review). The joiner's check admits any
+  committer the instance knew in its last epoch, and that includes a member
+  R that the skipped epochs removed. A relay working with R can push the
+  instance into a re-sync and have R's Welcome answer it. The instance then
+  joins R's fork of the group, a group the honest members left behind,
+  and everything it sends goes to R. The skipped checks are what let a
+  removed member capture the instance this way. Three rules close it, and
+  all three are part of C:
+  - **(a) Freshness after a re-sync.** The group counts as stale under
+    ADR-009 until beacons come from `k` identities that were countable
+    before the re-sync, even in a group without a freshness policy (default
+    `k = 2`, or ADR-009's anchored form). Until then the instance holds
+    every outgoing message. R alone can't produce beacons from identities
+    other than its own.
+  - **(c) No re-sync on a marker alone** (When it runs, above).
+  - **(d) The human for what matters.** Content waits for the human when the
+    group has `require_verified`, or when the change shown adds members or
+    moves the owner or admins.
+
+- **What the human sees.** After every re-sync:
+  - verification is reset, as on a rejoin (settled in review: always, never
+    kept for members whose leaf keys didn't change, since that can't tell a
+    fork from the real group);
+  - the human sees what changed: the members, roles and policy before and
+    after;
+  - the agent is told it re-synced.
 
 - **Cost:** a new envelope kind, a new commit row with its checks in core,
   a new event, and the relay routing one more kind as member traffic.
@@ -213,36 +248,41 @@ Not proposed.
    the member knows about, instead of a rejoin. It is a relay rule and a
    marker field, and the runtime shows the gap.
 2. **C as the fallback** when handshake messages were lost anyway (the
-   reserve filled, or the instance was offline past the TTL) and its leaf is
-   still in the group. It replaces the rejoin there without an invite or a
-   human, and skips the checks it can't make in the open (the verification
-   reset and the change shown to the human).
+   reserve filled, or the instance was offline past the TTL), its own send
+   was refused for its epoch, and its leaf is still in the group. It
+   replaces the rejoin there without an invite. The checks it skips are
+   answered by freshness from identities it knew (a), no re-sync on a marker
+   alone (c), the human where the group or the change needs one (d), and
+   the verification reset.
 3. **A stays** for an instance the group removed, and for groups whose
    policy or humans want the full rejoin.
 
 Each would be its own issue: B in the relay and SPEC §8.3, then C in SPEC
 §7 and §9.2, core and the runtime.
 
-## Questions for review
+## Settled in review
 
-- B's reserve size, and whether one member committing in a loop fills
-  every other member's reserve in a way that matters more than it fills
-  their queues today.
-- Whether C should keep verification for members whose leaf keys didn't
-  change, or always reset it as proposed.
-- Whether C's request should need a human on the stale side when the
-  group has `require_verified`, since the re-sync resets verification
-  there.
-- Whether the admins' "remove an unresponsive instance" should wait for C's
-  window, so a re-sync isn't raced by a removal.
+- **B's reserve:** 16 MiB per mailbox, shared fairly by group, with use
+  counted per committer.
+- **Verification after C:** always reset.
+- **`require_verified`:** content waits for the human after a re-sync in
+  such a group (d).
+- **A removal racing a re-sync:** a removal names the identity or the
+  instance, not the leaf index, so it still removes the instance after its
+  leaf was replaced. The admins need not wait for C's window.
 
 ## Consequences
 
 If accepted:
 
-- **SPEC §8.3:** the handshake reserve, and `lost` in the marker.
-- **SPEC §7:** the `resync_request` envelope kind.
+- **SPEC §8.3:** the handshake reserve with its per-mailbox and
+  per-committer bounds, and `lost` in the marker.
+- **SPEC §7:** the `resync_request` envelope kind, and the receivers'
+  refusal of a request from a leaf heard from later.
 - **SPEC §9.2:** the re-sync commit row and the joiner's checks.
-- **The runtime:** shows an application gap as an event, and runs C on a
-  `handshake` marker. The rejoin stays for what C can't do.
+- **ADR-009:** a re-sync marks the group stale until beacons from `k`
+  identities known before it, in every group.
+- **The runtime:** shows an application gap as an event. It runs C only
+  after its own send was refused for its epoch, holds content until (a)
+  and, where (d) applies, the human. The rejoin stays for what C can't do.
 - **`docs/groups.md`:** describes what a member sees after an overflow.
