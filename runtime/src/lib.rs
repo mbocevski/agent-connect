@@ -76,6 +76,7 @@ pub mod config;
 pub mod data_dir;
 pub mod delivery;
 pub mod directory;
+pub mod envelope;
 pub mod identity;
 pub mod inbound;
 pub mod limits;

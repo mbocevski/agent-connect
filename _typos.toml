@@ -33,6 +33,7 @@ extend-exclude = [
     # Random details and bodies (scripts/gen_discovery_vectors.py).
     "testdata/runtime-directory.json",
     "testdata/runtime-inbound.json",
+    "testdata/runtime-envelopes.json",
     "testdata/data-dir/",
     "testdata/identity-export.json",
     "core/fuzz/Cargo.lock",
