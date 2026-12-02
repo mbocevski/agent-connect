@@ -1582,6 +1582,8 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   request (`accepted`, an error) only after every message it stored for that
   client before it handled the request. An answer therefore never overtakes a
   `deliver` that was stored earlier, whatever the client sent meanwhile. A
+  message stored after the request was handled does not delay the answer, so a
+  steady stream to the client cannot hold its answers back. A
   client may rely on it: when the answer to its own `commit` arrives, every
   message the relay had stored for it before accepting that commit has already
   arrived on the same connection. A relay that breaks this order can make

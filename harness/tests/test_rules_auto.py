@@ -1010,12 +1010,6 @@ async def test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group
     await _heard(a, b2, gid, "from bob's second instance")
 
 
-SAME_FRAMES_EITHER_ORDER = [
-    ["accepted", "deliver:welcome_wrapped", "accepted", "accepted", "deliver:application"],
-    ["accepted", "deliver:welcome_wrapped", "accepted", "deliver:application", "accepted"],
-]
-
-
 async def _knocked(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random, tag: str, *, by_rule: bool
 ) -> tuple[list[tuple[str, int]], dict[str, Any], tuple[Any, ...]]:
@@ -1072,6 +1066,10 @@ async def _knocked(
     gid = await joined(k, sent["knock_id"])
     await cluster.settle(gid, 1)
     k.daemon.send_message(gid, {"text": "from the knocker"})
+    # The owner answers only once the knocker has read the relay's answer to
+    # its own send, so the relay's order of the two is the same in every run
+    # (SPEC 8.3, "Order on the connection").
+    await k.idle()
     await owner.wait(lambda: any(d.sender.identity == k.me for d in owner.adapter.deliveries))
     owner.daemon.send_message(gid, {"text": "from the owner"})
     assert await k.wait_texts(gid, 1) == ["from the owner"]
@@ -1113,14 +1111,7 @@ async def test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_t
     human_frames, human_view, human_told = await _knocked(
         cluster, directory, rng, "human", by_rule=False
     )
-    # The same frames, with the same sizes. The relay writes them in the order
-    # it stored them in (SPEC 8.3), so the knocker's last answer comes before
-    # or after the owner's message by timing, whichever kind of approval it
-    # was. Both kinds must stay inside the same two orders, so a third order,
-    # or one that only one kind shows, fails; the join itself is ordered.
-    assert sorted(rule_frames) == sorted(human_frames)
-    for frames in (rule_frames, human_frames):
-        assert [kind for kind, _ in frames] in SAME_FRAMES_EITHER_ORDER
+    assert rule_frames == human_frames
     assert rule_view == human_view
     kinds = [kind for kind, _ in rule_frames]
     assert kinds[:2] == ["accepted", "deliver:welcome_wrapped"]
