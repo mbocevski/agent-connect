@@ -180,3 +180,21 @@ fn a_lock_that_is_no_regular_file_is_refused() {
         "{err}"
     );
 }
+
+/// A hard link planted as the lock file is refused, and the file it names
+/// keeps its content: the lock must be the file's only name.
+#[test]
+fn a_hard_link_planted_as_the_lock_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir(&dir).unwrap();
+    let target = tmp.path().join("notes.txt");
+    std::fs::write(&target, "the user's own file\n").unwrap();
+    std::fs::hard_link(&target, dir.join(LOCK_FILE)).unwrap();
+    let err = DataDirLock::acquire(&dir, Holder::Daemon, true).unwrap_err();
+    assert!(err.to_string().contains("has more than one link"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "the user's own file\n"
+    );
+}

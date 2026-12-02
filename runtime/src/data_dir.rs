@@ -159,8 +159,8 @@ fn io(e: &std::io::Error) -> LockError {
 /// Opens the lock file without following a symlink (`O_NOFOLLOW`), so a
 /// link planted as `daemon.lock` in a directory that was once loose can't
 /// make the note overwrite its target. It must be a regular file. With
-/// `owner` (this user's uid), it must also be that user's, and it is
-/// tightened to 0600.
+/// `owner` (this user's uid), it must also be that user's and its only
+/// link, and it is tightened to 0600.
 fn open_lock(path: &Path, create: bool, owner: Option<u32>) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
@@ -179,10 +179,31 @@ fn open_lock(path: &Path, create: bool, owner: Option<u32>) -> std::io::Result<s
             path.display()
         )));
     }
+    // Another name for the same file (a hard link) would take the note
+    // too: the lock must be the file's only name.
+    if owner.is_some() && meta.nlink() != 1 {
+        return Err(std::io::Error::other(format!(
+            "{} has more than one link",
+            path.display()
+        )));
+    }
     if owner.is_some() && meta.permissions().mode() & 0o777 != 0o600 {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+/// The error for a data directory this user can't make private: another
+/// user's, or the file system's own error.
+fn dir_error(dir: &Path, e: &std::io::Error) -> LockError {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        LockError::Io(format!(
+            "{}: the data directory belongs to another user",
+            dir.display()
+        ))
+    } else {
+        io(e)
+    }
 }
 
 /// The holder's note: `(kind, pid)`, or `None` when it's missing or not
@@ -233,7 +254,7 @@ impl DataDirLock {
             .create(dir)
             .map_err(|e| io(&e))?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| io(&e))?;
+            .map_err(|e| dir_error(dir, &e))?;
         // Only the directory's owner (or root) could chmod it: its uid is
         // this user's.
         let me = std::fs::metadata(dir).map_err(|e| io(&e))?.uid();
@@ -301,5 +322,24 @@ impl DataDirLock {
 impl Drop for DataDirLock {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory this user may not chmod is another user's, and the
+    /// error says so instead of blaming the lock file.
+    #[test]
+    fn a_directory_this_user_cant_chmod_belongs_to_another_user() {
+        let dir = Path::new("/srv/agent");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            dir_error(dir, &denied).to_string(),
+            "/srv/agent: the data directory belongs to another user"
+        );
+        let other = std::io::Error::other("disk on fire");
+        assert_eq!(dir_error(dir, &other).to_string(), "disk on fire");
     }
 }

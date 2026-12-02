@@ -10,6 +10,7 @@ import keyring.errors
 import pytest
 
 from agentconnect.keystore import (
+    DataDirAccessError,
     DataDirLock,
     DataDirLockedError,
     FileKeystore,
@@ -221,6 +222,37 @@ def test_a_lock_another_user_owns_is_refused(
     monkeypatch.setattr("os.fstat", foreign)
     with pytest.raises(OSError, match="not a regular file this user owns"):
         DataDirLock(tmp_path / "data")
+
+
+def test_a_hard_link_planted_as_the_lock_is_refused(tmp_path: Path) -> None:
+    """The lock must be the file's only name, so the note can't reach
+    another file through it."""
+    data = tmp_path / "data"
+    data.mkdir()
+    target = tmp_path / "notes.txt"
+    target.write_text("the user's own file\n")
+    (data / "daemon.lock").hardlink_to(target)
+    with pytest.raises(OSError, match="has more than one link"):
+        DataDirLock(data)
+    assert target.read_text() == "the user's own file\n"
+
+
+def test_another_users_data_directory_is_named_as_such(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+
+    def denied(self: Path, mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted", str(self))
+
+    monkeypatch.setattr(Path, "chmod", denied)
+    with pytest.raises(DataDirAccessError, match="the data directory belongs to another user"):
+        DataDirLock(data)
+    # A directory that couldn't be made is the file system's own error.
+    monkeypatch.setattr(Path, "mkdir", lambda self, **_: denied(self, 0))
+    with pytest.raises(PermissionError, match="Operation not permitted"):
+        DataDirLock(tmp_path / "missing")
 
 
 def test_a_loose_lock_file_is_tightened(tmp_path: Path) -> None:

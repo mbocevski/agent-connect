@@ -104,7 +104,13 @@ class DataDirLock:
     FILE = "daemon.lock"
 
     def __init__(self, data_dir: Path, owner: str = "daemon", *, note: bool = True) -> None:
-        private_dir(data_dir)
+        try:
+            private_dir(data_dir)
+        except PermissionError:
+            if not data_dir.is_dir():
+                raise
+            msg = f"{data_dir}: the data directory belongs to another user"
+            raise DataDirAccessError(msg) from None
         # Only the directory's owner (or root) could chmod it: its uid is
         # this user's.
         me = data_dir.stat().st_uid
@@ -169,14 +175,19 @@ def _open_lock(path: Path, *, create: bool, owner: int | None) -> int:
     """Open the lock file without following a symlink (``O_NOFOLLOW``), so
     a link planted as ``daemon.lock`` in a directory that was once loose
     can't make the note overwrite its target. It must be a regular file.
-    With ``owner`` (this user's uid), it must also be that user's, and it
-    is tightened to 0600."""
+    With ``owner`` (this user's uid), it must also be that user's and its
+    only link, and it is tightened to 0600."""
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_CREAT if create else 0)
     fd = os.open(path, flags, 0o600)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or (owner is not None and st.st_uid != owner):
             msg = f"{path} is not a regular file this user owns"
+            raise OSError(msg)
+        # Another name for the same file (a hard link) would take the note
+        # too: the lock must be the file's only name.
+        if owner is not None and st.st_nlink != 1:
+            msg = f"{path} has more than one link"
             raise OSError(msg)
         if owner is not None and stat.S_IMODE(st.st_mode) != 0o600:  # noqa: PLR2004
             os.fchmod(fd, 0o600)
