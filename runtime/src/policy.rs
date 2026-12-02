@@ -689,8 +689,6 @@ pub struct Inbound {
     pub addressed: bool,
     /// A journal replay: counted when first received.
     pub replayed: bool,
-    /// Part of the reconnect drain's exemption.
-    pub drain_exempt: bool,
     /// An Agent Card that differs from the one kept.
     pub card_changed: bool,
     /// An unusable card: `malformed`, `bad_signature`.
@@ -797,7 +795,17 @@ impl Policy<'_> {
     /// SPEC §10.2 before anything else reads a received message: its size,
     /// shape and parts, then the sender's rates, which count it (except
     /// replays and the reconnect drain). A drop, or `None`.
-    pub fn admit(&mut self, m: &Inbound) -> Option<Decision> {
+    ///
+    /// `drain_exempt` says whether the message is part of the reconnect
+    /// drain and within its budget. Asking spends that budget, so it is
+    /// asked only where the Python's lambda is called: for a message whose
+    /// content passed, that isn't a replay, and isn't a trigger that will
+    /// reach the agent.
+    pub fn admit(
+        &mut self,
+        m: &Inbound,
+        drain_exempt: &mut dyn FnMut() -> bool,
+    ) -> Option<Decision> {
         let limits = self.settings.limits(Some(&m.sender));
         if let Some(problem) = content_problem(&m.inner, m.size, &limits) {
             return Some(Decision::drop(problem));
@@ -807,7 +815,7 @@ impl Policy<'_> {
         // will reach the agent is never lost to the budget its own progress
         // used (SPEC §10.2).
         let reaches_agent = m.trigger && m.addressed && m.hop <= m.max_turns;
-        let counted = !(m.replayed || reaches_agent || m.drain_exempt);
+        let counted = !(m.replayed || reaches_agent || drain_exempt());
         if counted
             && !self.limiter.allow_inner(
                 &m.group_id,
@@ -831,9 +839,14 @@ impl Policy<'_> {
 
     /// The decision for a received message: [`Policy::admit`] first,
     /// unless it passed already, then the rest of the policy.
-    pub fn inbound(&mut self, m: &Inbound, hold: &mut Hold<'_>) -> Decision {
+    pub fn inbound(
+        &mut self,
+        m: &Inbound,
+        hold: &mut Hold<'_>,
+        drain_exempt: &mut dyn FnMut() -> bool,
+    ) -> Decision {
         if !m.admitted
-            && let Some(refused) = self.admit(m)
+            && let Some(refused) = self.admit(m, drain_exempt)
         {
             return refused;
         }
