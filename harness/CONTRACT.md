@@ -59,6 +59,10 @@ in the same places. Byte columns hold ciphertext or keys, random by design,
 and are compared by length (`<blob N bytes>`). A mismatch fails with the
 unified diff of the two traces.
 
+A scenario waits for each step's effect before the next step: the rows of
+steps that overlap (a member's announcement and a message sent at the same
+time) land in either order, on any host.
+
 `twin.compare(scenario)` compares `daemon` with `rust`. A test that does
 carries `@pytest.mark.differential` and, like every `rust` item, is
 expected to fail with `RustRuntimeMissingError` until its path is ported.

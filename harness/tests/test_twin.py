@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster
+from agentconnect_harness.cluster import WAIT, Cluster
 from agentconnect_harness.twin import Trace, Twin, _cell, diff
 
 
@@ -20,12 +20,18 @@ async def two_agents_talk(cluster: Cluster) -> None:
 
 async def talk(cluster: Cluster) -> str:
     """Alice makes a group, invites bob, and each sends the other a message;
-    the group's id."""
+    the group's id. Each step waits for the one before to land: rows of
+    steps that overlap land in either order."""
     a = await cluster.node("alice")
     b = await cluster.node("bob")
     gid = a.daemon.create_group("Ops", "Deploys")
     await a.idle()
     await cluster.invite(a, b, gid)
+    # Bob announces his capabilities as he joins.
+    await a.adapter.wait_for(
+        lambda: any(d.kind == "control.capabilities" for d in a.adapter.deliveries), WAIT
+    )
+    await b.idle()
     a.daemon.send_message(gid, {"text": "from alice"})
     assert await b.wait_texts(gid, 1) == ["from alice"]
     b.daemon.send_message(gid, {"text": "from bob"})
