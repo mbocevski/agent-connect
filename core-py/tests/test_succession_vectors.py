@@ -28,8 +28,8 @@ def b64d(s: str) -> bytes:
 GROUP_ID = b64d(VECTORS["group_id"])
 
 
-def vote(text: str, now: int | None = None) -> dict[str, Any]:
-    return ac.verify_succession_vote(text.encode(), policy=POLICY, group_id=GROUP_ID, now=now)
+def vote(text: str, now: int | None = None, policy: bytes = POLICY) -> dict[str, Any]:
+    return ac.verify_succession_vote(text.encode(), policy=policy, group_id=GROUP_ID, now=now)
 
 
 def test_the_valid_votes_pass_with_and_without_the_clock() -> None:
@@ -73,7 +73,7 @@ def run(case: dict[str, Any]) -> object:
     if case["where"] == "commit":
         return ac.verify_succession_votes(case["votes"].encode(), policy=POLICY, group_id=GROUP_ID)
     now = int(case["now"]) if case["where"] == "received" else None
-    return vote(case["vote"], now)
+    return vote(case["vote"], now, case.get("policy", VECTORS["policy"]).encode())
 
 
 @pytest.mark.parametrize("case", VECTORS["invalid"], ids=lambda c: c["name"])
@@ -93,3 +93,15 @@ def test_a_policy_that_writes_a_default_is_refused() -> None:
     canonical = json.dumps(policy, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     with pytest.raises(ac.AgentConnectError, match="policy default written"):
         ac.verify_succession_vote(text, policy=canonical.encode(), group_id=GROUP_ID)
+
+
+def test_turning_succession_off_and_on_never_revives_a_vote() -> None:
+    """The round only goes up: after succession is turned off and on
+    again, a vote from the earlier period names a round that is over."""
+    later = [c for c in VECTORS["invalid"] if "policy" in c]
+    rounds = [json.loads(c["policy"])["succession_round"] for c in later]
+    before = json.loads(VECTORS["policy"])["succession_round"]
+    assert rounds == [before + 1, before + 2]
+    assert "succession" not in json.loads(later[0]["policy"])
+    assert [c["error"].rsplit(": ", 1)[1] for c in later] == ["succession is off", "stale round"]
+    vote(later[0]["vote"])  # valid in the period it was made in

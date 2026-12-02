@@ -1737,10 +1737,14 @@ and an entry is never 0.
   owner is accepted, and no succession can happen until there are enough of
   them. An implementation SHOULD warn its human, before the change is
   confirmed, that with `quorum` 1 any single admin can take the group.
-- **`succession_round`** names the current round of votes. While
-  `succession` is set, every commit by an instance of the owner raises it by
-  one, in that commit's GroupContextExtensions proposal, and so does the
-  succession commit (§9.2).
+- **`succession_round`** names the current round of votes. It never goes
+  down: no commit lowers it, and turning `succession` off keeps it (written,
+  since it isn't 0). Every commit by an instance of the owner raises it by
+  one, in that commit's GroupContextExtensions proposal, whenever
+  `succession` is set in the policy in force or in the one the commit sets,
+  so the commits that turn it on and off raise it too; so does the
+  succession commit (§9.2). Turning `succession` off and on again therefore
+  never revives a vote from an earlier period: its round is over.
 - **`vote_seq`** holds a counter per voting identity. A vote must name its
   voter's current counter, so an admin withdraws every vote it made by
   raising its own entry (§9.2); the succession commit resets the map to
@@ -1787,7 +1791,7 @@ and SHOULD leave the group if the honest members can't converge.
 | Remove self | The leaving member sends a Remove proposal for its own leaf (as a `PrivateMessage`); any other member commits it. The owner's last instance may not leave until it has transferred ownership. A sole remaining member only deletes its local state. |
 | Policy change (GroupContextExtensions) | Owner. Admins may change `floor`, `floor_pinned` and `floor_moderator` only. Any committer allowed to make the Add may apply the §9.1 floor switch. A change that sets or changes `freshness` needs `freshness.identities` below the number of identities after the commit. |
 | Owner transfer | Owner. The new owner must keep an instance that was in the group before the commit; one the commit adds doesn't count. |
-| Raise `succession_round` | While `succession` is set: every commit by an instance of the owner, in its GroupContextExtensions proposal (with whatever policy change the commit also makes). An owner commit that doesn't raise it by exactly one is rejected. A "present" commit is a GroupContextExtensions proposal that changes nothing but the round. |
+| Raise `succession_round` | Whenever `succession` is set in the policy in force or in the one the commit sets: every commit by an instance of the owner, in its GroupContextExtensions proposal (with whatever policy change the commit also makes). An owner commit that doesn't raise it by exactly one is rejected, and so is any commit that lowers it. A "present" commit is a GroupContextExtensions proposal that changes nothing but the round. |
 | Withdraw votes (raise one's own `vote_seq`) | While `succession` is set: any admin, with a GroupContextExtensions proposal that raises only its own identity's entry, by exactly one, and nothing else. |
 | Succession | While `succession` is set: any admin, with valid votes from `quorum` distinct identities ("Succession" below). |
 | Update (own leaf) | The instance itself |

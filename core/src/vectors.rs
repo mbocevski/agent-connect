@@ -3281,7 +3281,7 @@ fn succession_vote_vectors() {
         }
     };
     let mut out = header(
-        "ADR-008 succession votes: a SuccessionVote is JCS with exactly v, group_id, voter, old_owner, new_owner, round, seq, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the voter's IK, 'agentconnect/v0/succession-vote' || JCS(without sig)), under the key the voter identity names. `policy` is the group's ac_group_policy (JCS) and `group_id` the group. Each `valid` vote passes the clock-free checks and, at `now`, the received checks; `commit` is a valid ac_succession_votes set and the pair it carries. Each `invalid` case fails at `where` (parse, check, received at its `now`, or commit) with `error` and `kind`.",
+        "ADR-008 succession votes: a SuccessionVote is JCS with exactly v, group_id, voter, old_owner, new_owner, round, seq, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the voter's IK, 'agentconnect/v0/succession-vote' || JCS(without sig)), under the key the voter identity names. `policy` is the group's ac_group_policy (JCS) and `group_id` the group. Each `valid` vote passes the clock-free checks and, at `now`, the received checks; `commit` is a valid ac_succession_votes set and the pair it carries. Each `invalid` case fails at `where` (parse, check, received at its `now`, or commit) with `error` and `kind`, under its own `policy` where it has one: the last two follow succession turned off, then on again, by owner commits that each raised succession_round, which never goes down.",
         &seed,
     );
     out["identities"] =
@@ -3320,6 +3320,29 @@ fn succession_vote_vectors() {
             .expect_err(case);
         json!({"name": case, "where": "commit", "votes": t, "error": e.to_string(), "kind": e.kind().as_str()})
     }));
+    // Succession turned off, then on again, by two owner commits: each
+    // raised the round, so a vote from before is refused under either
+    // policy. Those cases carry their own `policy`.
+    let off = GroupPolicy {
+        succession: None,
+        succession_round: policy.succession_round + 1,
+        ..policy.clone()
+    };
+    let on_again = GroupPolicy {
+        succession: policy.succession,
+        succession_round: policy.succession_round + 2,
+        ..policy.clone()
+    };
+    for (case, later) in [
+        ("an earlier period's vote, succession now off", &off),
+        ("an earlier period's vote, succession on again", &on_again),
+    ] {
+        let later_json = later.to_json().unwrap();
+        let e = SuccessionVote::from_json(&va.to_json())
+            .and_then(|v| v.check(&GroupPolicy::from_json(&later_json)?, &group_id))
+            .expect_err(case);
+        invalid.push(json!({"name": case, "where": "check", "policy": String::from_utf8(later_json).unwrap(), "vote": text(&va), "now": now, "error": e.to_string(), "kind": e.kind().as_str()}));
+    }
     out["invalid"] = invalid.into();
     check_or_write(name, &out);
 }
