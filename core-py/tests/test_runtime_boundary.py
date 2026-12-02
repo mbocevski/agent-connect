@@ -263,6 +263,23 @@ async def test_a_handler_ignoring_its_cancellation_is_reported_and_left_running(
     assert len(ignored) == 1
 
 
+async def test_a_hand_over_that_cant_be_prepared_isnt_counted_as_running() -> None:
+    """An adapter without ``deliver`` can't be handed anything: the
+    delivery is retried, nothing counts as running, and aclose() finds the
+    runtime idle."""
+
+    class NoDeliver:
+        name = "no-deliver"
+
+    rt = ac.Runtime([NoDeliver()], retry=0.01, retry_cap=0.02, cancel_grace=0.05)
+    rt.receive("g", "ac:v0:peer", "m1", "{}")
+    await asyncio.wait_for(_until(lambda: rt.stats()["batches"] >= 2), WAIT)
+    assert rt.stats()["handed"] == 0
+    assert rt.live_handlers() == 0
+    assert rt.stats()["dispatcher_lost"] is False
+    assert await asyncio.wait_for(rt.aclose(grace=0.0), WAIT) is True
+
+
 async def test_aclose_from_inside_a_handler_schedules_it_and_returns() -> None:
     """ADR-005: a handler that closes the runtime gets False at once; the
     close ends once the handler has returned."""
