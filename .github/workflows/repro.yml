@@ -80,7 +80,11 @@ jobs:
       - name: Python packages and sdists
         if: matrix.pure
         run: |
-          uv build --package agentconnect-core --sdist --out-dir dist
+          # The core sdist with the pinned maturin, as its wheel: a PEP 517
+          # build (`uv build`) would fetch maturin from PyPI, unpinned.
+          bin="$RUNNER_TEMP/maturin-bin"
+          scripts/install-maturin.sh "$bin"
+          (cd core-py && "$bin/maturin" sdist --out ../dist)
           uv build --package agentconnect-cli --sdist --wheel --out-dir dist
           uv build --package agentconnect-sdk --sdist --wheel --out-dir dist
       - name: Checksums

@@ -12,50 +12,65 @@ inputs:
 runs:
   using: composite
   steps:
-    # The container does not see the host's env, so the calling workflow's
-    # git-fetch settings (CARGO_NET_*) are passed on with `-e`. RUSTFLAGS is passed as one
-    # token (docker-options splits on spaces): HOME, and with it Cargo and
-    # rustup, moves under the workspace so a single prefix remap covers
-    # every path.
+    # maturin is installed by scripts/install-maturin.sh, at the version and
+    # sha256 pinned in scripts/maturin-pins.txt, and checked before it is
+    # unpacked: it builds the published wheel.
     #
-    # HOME is a tmpfs. openmls_sqlite_storage 0.3.0 embeds its SQL
-    # migrations with refinery 0.9, which lists them in the directory's
-    # readdir order (fixed in refinery 0.10, which the crate can't use yet).
-    # On the runners' ext4 that order depends on the filesystem's hash seed,
-    # so two runners build different wheels; a tmpfs lists files in the
-    # order they were created, which unpacking the same .crate gives.
-    # Remove this once the crate is on refinery 0.10.
-    - uses: PyO3/maturin-action@423a6347767a8b16e65c2a7a7042e4a921528da8 # v1.51.0
-      with:
-        command: build
-        working-directory: core-py
-        manylinux: ${{ inputs.manylinux }}
-        args: --release --locked --out ../${{ inputs.out-dir }}
-        # Vendored OpenSSL's Configure needs IPC::Cmd and Time::Piece, which
-        # manylinux_2_28 does not ship. They only run the build; nothing of
-        # them is in the wheel. Both come from AppStream; EPEL is disabled so
-        # its mirrors can't fail the build.
-        #
-        # A mirror sometimes serves an empty repomd.xml ("Failed to download
-        # metadata for repo 'baseos'"). The install is retried up to four
-        # times with a growing pause and a metadata cache clean in between;
-        # a failure that repeats still fails the step with dnf's output.
-        before-script-linux: |
-          attempt=1
-          until dnf install -y --disablerepo=epel perl-IPC-Cmd perl-Time-Piece; do
-            if [ "$attempt" -ge 4 ]; then
-              echo "dnf install failed after $attempt attempts" >&2
-              exit 1
-            fi
-            echo "dnf install failed (attempt $attempt); retrying" >&2
-            dnf clean metadata || true
-            sleep $((attempt * 15))
-            attempt=$((attempt + 1))
-          done
-        docker-options: >-
-          -e SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
-          -e HOME=${{ github.workspace }}/.container-home
-          -e CARGO_NET_GIT_FETCH_WITH_CLI=${{ env.CARGO_NET_GIT_FETCH_WITH_CLI }}
-          -e CARGO_NET_RETRY=${{ env.CARGO_NET_RETRY }}
-          --tmpfs ${{ github.workspace }}/.container-home:exec
-          -e RUSTFLAGS=--remap-path-prefix=${{ github.workspace }}=/src
+    # Linux: the manylinux image for the runner's own architecture, run as
+    # maturin-action ran it (the workspace mounted at its own path, the build
+    # from core-py/), with build-in-container.sh as the script. The container
+    # does not see the host's env, so SOURCE_DATE_EPOCH and the workflow's
+    # git-fetch settings (CARGO_NET_*) are passed on with `-e`. HOME, and with
+    # it Cargo and rustup, moves under the workspace so a single prefix remap
+    # in RUSTFLAGS covers every path.
+    #
+    # HOME is a tmpfs. openmls_sqlite_storage 0.3.0 embeds its SQL migrations
+    # with refinery 0.9, which lists them in the directory's readdir order
+    # (fixed in refinery 0.10, which the crate can't use yet). On the runners'
+    # ext4 that order depends on the filesystem's hash seed, so two runners
+    # build different wheels; a tmpfs lists files in the order they were
+    # created, which unpacking the same .crate gives. Remove this once the
+    # crate is on refinery 0.10.
+    - name: Build in the manylinux container
+      if: inputs.manylinux != 'off'
+      shell: bash
+      env:
+        MANYLINUX: ${{ inputs.manylinux }}
+        OUT_DIR: ${{ inputs.out-dir }}
+      run: |
+        image="quay.io/pypa/manylinux_${MANYLINUX}_$(uname -m):latest"
+        docker pull "$image"
+        home="$GITHUB_WORKSPACE/.container-home"
+        status=0
+        docker run --rm \
+          --workdir "$GITHUB_WORKSPACE/core-py" \
+          -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+          -e SOURCE_DATE_EPOCH \
+          -e CARGO_NET_GIT_FETCH_WITH_CLI \
+          -e CARGO_NET_RETRY \
+          -e MANYLINUX \
+          -e OUT_DIR \
+          -e "HOME=$home" \
+          --tmpfs "${home}:exec" \
+          -e "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/src" \
+          "$image" "$GITHUB_WORKSPACE/.github/actions/core-wheel-attempt/build-in-container.sh" ||
+          status=$?
+        # The container ran as root: what it wrote goes back to this user.
+        for dir in "$GITHUB_WORKSPACE/target" "$GITHUB_WORKSPACE/$OUT_DIR"; do
+          if [ -e "$dir" ]; then sudo chown -R "$(id -u):$(id -g)" "$dir"; fi
+        done
+        exit "$status"
+    # macOS: on the host, with the calling job's RUSTFLAGS and SOURCE_DATE_EPOCH.
+    - name: Build on the host
+      if: inputs.manylinux == 'off'
+      shell: bash
+      env:
+        OUT_DIR: ${{ inputs.out-dir }}
+      run: |
+        channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        rustup update --no-self-update "$channel"
+        rustup override set "$channel"
+        bin="$RUNNER_TEMP/maturin-bin"
+        scripts/install-maturin.sh "$bin"
+        cd core-py
+        "$bin/maturin" build --release --locked --out "../$OUT_DIR"

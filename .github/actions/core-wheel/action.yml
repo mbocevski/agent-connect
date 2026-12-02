@@ -14,11 +14,12 @@ inputs:
 runs:
   using: composite
   steps:
-    # Up to three attempts. maturin-action downloads maturin inside the build
-    # container with no retry of its own, and GitHub sometimes answers with an
-    # error page instead of the archive. The whole build is run again rather
-    # than anything being changed inside the container. A failure that lasts,
-    # such as a compile error, fails all three and then the job.
+    # Up to three attempts. The build downloads its image, Rust and maturin,
+    # and a registry or GitHub sometimes answers with an error instead. The
+    # whole build is run again rather than anything being changed inside the
+    # container. A failure that lasts, such as a compile error or a maturin
+    # archive that doesn't match its pinned hash, fails all three and then the
+    # job.
     - id: first
       continue-on-error: true
       uses: ./.github/actions/core-wheel-attempt

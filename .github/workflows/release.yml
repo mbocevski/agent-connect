@@ -130,19 +130,29 @@ jobs:
       - name: Python packages and sdists
         if: matrix.pure
         run: |
-          uv build --package agentconnect-core --sdist --out-dir dist
+          # The core sdist with the pinned maturin, as its wheel: a PEP 517
+          # build (`uv build`) would fetch maturin from PyPI, unpinned.
+          bin="$RUNNER_TEMP/maturin-bin"
+          scripts/install-maturin.sh "$bin"
+          (cd core-py && "$bin/maturin" sdist --out ../dist)
           uv build --package agentconnect-cli --sdist --wheel --out-dir dist
           uv build --package agentconnect-sdk --sdist --wheel --out-dir dist
       # A broken sdist can't be replaced on PyPI: build a wheel from each one,
       # outside the workspace's uv settings (no test hooks), with the pinned
-      # Rust toolchain.
+      # Rust toolchain. The core one with the pinned maturin, from the unpacked
+      # sdist alone, as a PEP 517 build runs it (`--compatibility off`).
       - name: The sdists build
         if: matrix.pure
         run: |
           RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           export RUSTUP_TOOLCHAIN
           out="$RUNNER_TEMP/sdist-wheels"
-          for sdist in dist/agentconnect_core-*.tar.gz dist/agentconnect_cli-*.tar.gz dist/agentconnect_sdk-*.tar.gz; do
+          bin="$RUNNER_TEMP/maturin-bin"
+          src="$RUNNER_TEMP/core-sdist"
+          mkdir -p "$src"
+          tar -xzf dist/agentconnect_core-*.tar.gz -C "$src"
+          (cd "$src"/agentconnect_core-* && "$bin/maturin" build --release --compatibility off --out "$out")
+          for sdist in dist/agentconnect_cli-*.tar.gz dist/agentconnect_sdk-*.tar.gz; do
             uv build --no-config --wheel --out-dir "$out" "$sdist"
           done
           uv run --no-project python scripts/check_wheel_hooks.py "$out"/agentconnect_core-*.whl
