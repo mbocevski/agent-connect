@@ -9,6 +9,11 @@
 //! character is skipped; a padding sequence that completes a quad ends the
 //! input; and what is left over must not be a quad's first character alone
 //! or an unpadded partial quad.
+//!
+//! This leniency is the Python runtime's, kept so the runtimes agree. It is
+//! meant to go: SPEC §7.1 is to require canonical unpadded base64url of
+//! relay-sent texts, and both runtimes to decode strictly, and this module
+//! is replaced by the core's strict decoder then.
 
 /// Why a text doesn't decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
