@@ -26,6 +26,8 @@ fn loads_answers_as_the_python() {
             // the order the text gave the keys.
             let json = pyjson::loads(text.as_bytes(), MAX_DEPTH).unwrap();
             assert_eq!(pyjson::dumps(&json), dumped, "{text}");
+            let sorted = case["dumped_sorted"].as_str().unwrap();
+            assert_eq!(pyjson::dumps_sorted(&json), sorted, "{text}");
             assert_eq!(Some(&Value::from(&json)), got.as_ref().ok(), "{text}");
         }
         if let Some(inner) = case.get("inner").and_then(Value::as_bool) {
