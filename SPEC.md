@@ -864,7 +864,8 @@ Envelope = {
   its kind doesn't have above: `to` on `commit`, `proposal` or
   `application`, `epoch` on `welcome_wrapped` or `join_request`, `group_id`
   on `join_request`. A `join_request`'s `to`, if present, holds at most 50
-  mailbox ids.
+  mailbox ids; it is only checked for that shape, and never used for
+  routing: the relay delivers a join request to the invite's inviter.
 - A receiver MUST drop, before any MLS processing, an envelope whose fields
   don't have the types above (for example an `epoch` that isn't an
   integer, `routing` that isn't an object of mailbox lists, or a `door_id`
