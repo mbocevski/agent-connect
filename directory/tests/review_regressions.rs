@@ -520,13 +520,12 @@ async fn l9_llms_txt_lists_every_name() {
     assert!(home.contains("zzz-good"));
 }
 
-/// L9: `/metrics` can move to its own (private) listener.
+/// L9, T-42: `/metrics` is only on its own listener (loopback by default,
+/// `AC_DIRECTORY_METRICS_ADDR`), never the public one.
 #[tokio::test]
 async fn l9_metrics_on_a_separate_listener() {
     use tower::ServiceExt as _;
-    let mut h = Harness::new();
-    assert_eq!(h.get("/metrics").await.status, StatusCode::OK);
-    h.http.hide_metrics = true;
+    let h = Harness::new();
     assert_eq!(h.get("/metrics").await.status, StatusCode::NOT_FOUND);
     let r = agentconnect_directory::http::metrics_app(h.dir.clone())
         .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())

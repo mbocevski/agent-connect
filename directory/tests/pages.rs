@@ -580,16 +580,26 @@ async fn cards_have_etags_and_revalidate() {
         .get_with("/a/etagged.json", &[("accept", "text/markdown")])
         .await;
     assert_eq!(md.body, r.body);
-    for path in ["/search?q=x", "/llms.txt", "/"] {
+    for path in ["/llms.txt", "/", "/index.md"] {
         let c = h.get(path).await.header("cache-control").unwrap();
         assert!(c.starts_with("public, max-age=60"), "{path}: {c}");
     }
-    for path in ["/healthz", "/metrics"] {
-        assert_eq!(
-            h.get(path).await.header("cache-control").as_deref(),
-            Some("no-store")
-        );
+    // What someone searched for is theirs: no shared cache keeps it.
+    for path in ["/search?q=x", "/?q=x", "/index.md?q=x", "/?skill=x"] {
+        let c = h.get(path).await.header("cache-control");
+        assert_eq!(c.as_deref(), Some("private, no-store"), "{path}");
     }
+    assert_eq!(
+        h.get("/healthz").await.header("cache-control").as_deref(),
+        Some("no-store")
+    );
+    assert_eq!(
+        h.metrics_get("/metrics")
+            .await
+            .header("cache-control")
+            .as_deref(),
+        Some("no-store")
+    );
 }
 
 #[tokio::test]
@@ -620,7 +630,7 @@ async fn health_and_metrics_carry_no_identifiers() {
     let _ = h.get("/search?q=metered").await;
     let health = h.get("/healthz").await.json();
     assert_eq!(health["status"], "ok");
-    let m = h.get("/metrics").await.text();
+    let m = h.metrics_get("/metrics").await.text();
     assert!(m.contains("route=\"/a/{name}\",status=\"200\""), "{m}");
     assert!(m.contains("route=\"/v0/listings\",status=\"201\""), "{m}");
     assert!(m.contains("kind=\"publish\",outcome=\"published\""), "{m}");

@@ -79,6 +79,8 @@ def run_directory(relay_host: str, seed: int) -> Generator[DirectoryProcess]:
         env = {
             **os.environ,
             "AC_DIRECTORY_ADDR": f"127.0.0.1:{port}",
+            # Its own metrics listener on any free port: several may run at once.
+            "AC_DIRECTORY_METRICS_ADDR": "127.0.0.1:0",
             "AC_DIRECTORY_HOST": f"127.0.0.1:{port}",
             "AC_DIRECTORY_DB": "memory:",
             "AC_DIRECTORY_RELAYS": relay_host,

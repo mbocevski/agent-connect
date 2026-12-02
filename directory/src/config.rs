@@ -11,6 +11,9 @@ use crate::ratelimit::Limits as RateLimits;
 
 /// Default listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8090";
+/// Default address of the operator's listener (`/metrics`, `/healthz`): on
+/// loopback, as the relay's (`127.0.0.1:9091`) is.
+pub const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9092";
 /// `AC_DIRECTORY_DB` value for a throwaway in-memory store.
 pub const MEMORY_DB: &str = "memory:";
 /// Default `AC_DIRECTORY_SHUTDOWN_GRACE_SECS`: under Docker's 10 s stop
@@ -203,9 +206,10 @@ pub struct Config {
     /// `AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR`: write requests per source
     /// address per hour, 1 to 1000000.
     pub writes_per_address: usize,
-    /// `AC_DIRECTORY_METRICS_ADDR`: serve `/metrics` on this address only
-    /// (for example a private interface) instead of the public listener.
-    pub metrics_addr: Option<SocketAddr>,
+    /// `AC_DIRECTORY_METRICS_ADDR`: the operator's listener for `/metrics`
+    /// and `/healthz` (default [`DEFAULT_METRICS_ADDR`]). The public listener
+    /// never serves `/metrics`.
+    pub metrics_addr: SocketAddr,
     /// `AC_DIRECTORY_NAME`: the operator's name for the site, shown as the
     /// home page's heading and the header's site name.
     pub name: Option<String>,
@@ -434,13 +438,12 @@ impl Config {
                 "AC_DIRECTORY_CLIENT_IP_HEADER needs AC_DIRECTORY_TRUSTED_PROXIES".to_owned(),
             );
         }
-        let metrics_addr =
-            match get("AC_DIRECTORY_METRICS_ADDR").filter(|a| !a.is_empty()) {
-                Some(a) => Some(a.parse().map_err(|_| {
-                    format!("AC_DIRECTORY_METRICS_ADDR is not a socket address: {a}")
-                })?),
-                None => None,
-            };
+        let metrics_text = get("AC_DIRECTORY_METRICS_ADDR")
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| DEFAULT_METRICS_ADDR.to_owned());
+        let metrics_addr: SocketAddr = metrics_text.parse().map_err(|_| {
+            format!("AC_DIRECTORY_METRICS_ADDR is not a socket address: {metrics_text}")
+        })?;
         let name = get("AC_DIRECTORY_NAME")
             .map(|n| site_text("AC_DIRECTORY_NAME", "name", &n, MAX_SITE_TEXT))
             .transpose()?;
@@ -519,6 +522,8 @@ mod tests {
     fn defaults() {
         let c = Config::from_lookup(lookup(&[DB, KEYS, HOST, RELAYS])).unwrap();
         assert_eq!(c.addr.to_string(), DEFAULT_ADDR);
+        assert_eq!(c.metrics_addr.to_string(), DEFAULT_METRICS_ADDR);
+        assert!(c.metrics_addr.ip().is_loopback());
         assert_eq!(c.host, "directory.example.org");
         assert_eq!(c.relays, ["relay.example.org"]);
         assert_eq!(c.token_keys, ["k"]);
@@ -528,7 +533,6 @@ mod tests {
         assert!(!c.db_insecure);
         assert!(c.stylesheet.is_none());
         assert!(c.font_dir.is_none());
-        assert!(c.metrics_addr.is_none());
         assert_eq!(c.writes_per_address, 120);
         assert_eq!(c.rate_limits(), RateLimits::default());
     }
@@ -604,7 +608,7 @@ mod tests {
         assert!(c.db_insecure);
         assert_eq!(c.stylesheet, Some(PathBuf::from("/etc/directory/site.css")));
         assert_eq!(c.font_dir, Some(PathBuf::from("/etc/directory/fonts")));
-        assert_eq!(c.metrics_addr.map(|a| a.port()), Some(9100));
+        assert_eq!(c.metrics_addr.port(), 9100);
     }
 
     #[test]

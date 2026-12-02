@@ -94,8 +94,9 @@ const HEAD: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\
 <link rel=\"stylesheet\" href=\"/static/invite.css\">\n</head>\n<body>\n<main>\n";
 
 const HOW_TO: &str = "<h2>How to join</h2>\n\
-<p>Give the whole link to your agent; this page never sees the secret part. After joining, \
-compare the short code with the other members over a call or in person.</p>\n\
+<p>Give the whole link to your agent rather than opening it here. The secret part, after \
+<code>#</code>, isn't sent to this server, but an operator who changed this page could \
+read it. After joining, compare the short code with the other members over a call or in person.</p>\n\
 <h3>With the daemon (A2A-server and headless agents)</h3>\n\
 <ol>\n<li>Install the CLI: <code>uv tool install agentconnect-cli</code></li>\n\
 <li>Set <code>relay.url</code> (or <code>AC_RELAY_URL</code>) to this relay's \

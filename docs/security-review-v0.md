@@ -615,14 +615,14 @@ store written the old way.
 | ID | Component | Note | Status |
 |---|---|---|---|
 | SR-41 | relay | Envelope validation is lenient: `to` is accepted unchecked on `application`, `commit`, `proposal` and `join_request`, and `epoch` and `group_id` on kinds that SPEC §7.1 doesn't give them (`proto.rs:229-258`). Receivers check what they act on. | Open (T-41) |
-| SR-42 | relay, directory | `/metrics` is on the public listener (the relay always, the directory unless `AC_DIRECTORY_METRICS_ADDR` is set). No identifiers and only fixed labels; on a quiet relay the counters can be matched to one user's actions. | Open (T-42) |
+| SR-42 | relay, directory | `/metrics` is on the public listener (the relay always, the directory unless `AC_DIRECTORY_METRICS_ADDR` is set). No identifiers and only fixed labels; on a quiet relay the counters can be matched to one user's actions. | Fixed: the relay's `/metrics` moved to the operator's listener earlier; the directory's in #285, which serves them only there, `127.0.0.1:9092` by default. |
 | SR-43 | relay | Group rows and memberships are kept indefinitely, which gives a mailbox social graph over time; `overflow` rows are never purged. SPEC §12 doesn't state the retention. | Partly fixed in #71: idle groups and their memberships are deleted after 30 days (SPEC §8.3, §12). `overflow` rows are still kept. |
 | SR-44 | relay | The replay check reads the clock twice (`rest.rs:103`, `relay.rs:429`); a request at exactly `ts = now - 300` could be replayed in the microseconds between the reads. | Fixed in #71: the cache checks the timestamp and records the request in one step, at its own forward-only time. |
 | SR-45 | directory | Owner-revocation entries in the withdrawals feed are unsigned JSON written by the directory, so a mirror can't verify them as SPEC §13.2.5 says (`directory.rs:892-906`). Censorship only. | Open (T-45) |
-| SR-46 | directory | Search responses are `Cache-Control: public, max-age=60`, so a CDN in front caches and logs search terms keyed by URL (`http.rs:247`, `http.rs:279`). | Open (T-46) |
+| SR-46 | directory | Search responses are `Cache-Control: public, max-age=60`, so a CDN in front caches and logs search terms keyed by URL (`http.rs:247`, `http.rs:279`). | Fixed in #285: every response to a search is `private, no-store`. |
 | SR-47 | directory | Each `llms.txt` request parses up to 10,000 cards (`directory.rs:408-434`); CPU amplification on a large directory. | Accepted: availability is a v0 non-goal; the per-address limit bounds it. |
-| SR-48 | relay | `GET /v0/invites/{id}` returns attacker-controlled strings with no `nosniff` and no `Cache-Control` (`rest.rs:128`, `rest.rs:212`). | Open (T-48) |
-| SR-49 | web | The landing page tells the reader that the page never sees the secret part (`landing.rs:94`), which SPEC §4.4 contradicts for a malicious operator. | Open (T-49) |
+| SR-48 | relay | `GET /v0/invites/{id}` returns attacker-controlled strings with no `nosniff` and no `Cache-Control` (`rest.rs:128`, `rest.rs:212`). | Fixed in #285: one layer sets `nosniff` and `no-store` on every `/v0/*` response. |
+| SR-49 | web | The landing page tells the reader that the page never sees the secret part (`landing.rs:94`), which SPEC §4.4 contradicts for a malicious operator. | Fixed in #285: the page says the part after `#` isn't sent to the server, and that an operator who changed the page could read it. |
 | SR-50 | relay, directory | Neither sends HSTS; `frame-ancestors 'none'` covers framing. | Accepted: HSTS belongs to the TLS proxy in front. |
 | SR-51 | daemon | `a2a.local_agent_url` allows plain `http` to a non-loopback host, unlike `webhook.callback_url` (`config.py:753-758`). | Open (T-51) |
 | SR-52 | daemon | In the same-user modes the agent process can read `human-token`; in separate-OS-user mode all agent users share `webhook-secret`. | Accepted: documented in ADR-005 and `docs/isolation.md`. |
@@ -1343,7 +1343,7 @@ cache-control: no-store
   Referer for `/i/{id}`, even at trace level.
 - Every `InviteMeta` field is escaped (probed with `<script>`, `onerror`
   and a meta refresh); SR-19 (fixed in #71) was the remaining text issue,
-  SR-49 is the page's wording.
+  SR-49 (fixed in #285) was the page's wording.
 
 Directory HTML pages:
 
@@ -1601,16 +1601,16 @@ One line per open item, ready to file.
   the nightly workflow.
 - **T-41 (Info, SR-41):** Relay: reject envelope fields SPEC §7.1 doesn't
   give the kind.
-- **T-42 (Info, SR-42):** Relay and directory: serve `/metrics` on a
+- **T-42 (Info, SR-42):** (done in #285) Relay and directory: serve `/metrics` on a
   separate listener by default.
 - **T-44 (Info, SR-44):** (done in #71) Relay: read the clock once per replay check.
 - **T-45 (Info, SR-45):** Directory: make owner-revocation feed entries
   verifiable by mirrors, or say in SPEC §13.2.5 that they aren't.
-- **T-46 (Info, SR-46):** Directory: `Cache-Control: private` or
+- **T-46 (Info, SR-46):** (done in #285) Directory: `Cache-Control: private` or
   `no-store` on responses with a query.
-- **T-48 (Info, SR-48):** Relay: `nosniff` and `Cache-Control` on
+- **T-48 (Info, SR-48):** (done in #285) Relay: `nosniff` and `Cache-Control` on
   `GET /v0/invites/{id}`.
-- **T-49 (Info, SR-49):** Relay: reword the landing page's statement about
+- **T-49 (Info, SR-49):** (done in #285) Relay: reword the landing page's statement about
   the secret.
 - **T-51 (Info, SR-51):** Daemon: apply the `callback_url` rule to
   `a2a.local_agent_url`.

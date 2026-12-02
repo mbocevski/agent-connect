@@ -5,8 +5,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
@@ -291,10 +292,28 @@ pub(crate) async fn metrics<S: Store>(State(relay): State<Arc<Relay<S>>>) -> Res
         .into_response()
 }
 
+/// Every response to a `/v0/` path, a route's or not (an unknown path, a
+/// trailing slash, `/v0/ws` without an upgrade), an error included: JSON
+/// that isn't to be sniffed as anything else, nor kept by a cache (an
+/// invite's status changes). The app's outermost layer ([`crate::app`]), so
+/// nothing under `/v0/` escapes it.
+pub(crate) async fn api_headers(request: Request, next: Next) -> Response {
+    let api = request.uri().path().starts_with("/v0/");
+    let mut response = next.run(request).await;
+    if api {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
 /// REST routes.
 pub fn routes<S: Store>() -> Router<Arc<Relay<S>>> {
     Router::new()
-        .route("/healthz", get(healthz))
         .route("/v0/invites", axum::routing::post(create_invite::<S>))
         .route(
             "/v0/invites/{invite_id}",
@@ -306,5 +325,6 @@ pub fn routes<S: Store>() -> Router<Arc<Relay<S>>> {
             "/v0/doors/{door_id}",
             axum::routing::delete(delete_door::<S>),
         )
+        .route("/healthz", get(healthz))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }

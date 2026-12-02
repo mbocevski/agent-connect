@@ -86,13 +86,11 @@ agentconnect-directory healthcheck   # GET /healthz: exit 0, or 1 and why
 `healthcheck` is for container health checks, since the image has no shell
 or `curl` (in compose: `test: ["CMD", "/usr/local/bin/agentconnect-directory",
 "healthcheck"]`). It reads the same `AC_DIRECTORY_*` variables as the
-directory. It probes the metrics listener (`AC_DIRECTORY_METRICS_ADDR`)
-when one is set, else the directory's listener (`AC_DIRECTORY_ADDR`), and an
-unspecified address such as `0.0.0.0` on loopback. Set
-`AC_DIRECTORY_METRICS_ADDR` when the check decides restarts: the public
-listener's connection caps can refuse a probe while the directory is busy
-or under attack, and a restart would only drop its rate-limit windows. Any
-other argument is refused (exit 2).
+directory. It probes the operator's listener (`AC_DIRECTORY_METRICS_ADDR`),
+an unspecified address such as `0.0.0.0` on loopback, never the public one:
+the public listener's connection caps can refuse a probe while the directory
+is busy or under attack, and a restart would only drop its rate-limit
+windows. Any other argument is refused (exit 2).
 
 Releases publish the image for `linux/amd64` and `linux/arm64` as
 `ghcr.io/mbocevski/agentconnect-directory:<version>`, signed and with build
@@ -120,7 +118,7 @@ give the supervisor a longer stop timeout too (`docker stop -t`,
 | `AC_DIRECTORY_TRUSTED_PROXIES` | none | Comma-separated address blocks (`10.0.0.0/8`, `::1`) of the reverse proxies whose client-address header is believed. Blocks broader than /8 (IPv4) or /32 (IPv6), `/0` included, are refused. Write IPv4 proxies as IPv4 blocks: a peer on an IPv4-mapped IPv6 address is matched as IPv4. List your own proxies, not a CDN's shared ranges: anyone sending from such a range is believed as a proxy. |
 | `AC_DIRECTORY_TRUSTED_HOPS` | `1` | How many proxies stand in front of the directory, the connecting one included (1 to 8). At most this many entries of the client-address header, from the right, are believed; the client is the first one outside `AC_DIRECTORY_TRUSTED_PROXIES`, or the last one believed. Above 1 the entry that many places from the right is believed, so every hop's addresses must belong to proxies only you use. Behind a CDN, keep it at 1 (see "Behind a CDN"). |
 | `AC_DIRECTORY_TRUST_ANY_PROXY` | unset | `1` allows the broad blocks above. |
-| `AC_DIRECTORY_METRICS_ADDR` | none | Serve `/metrics` only on this address (a private interface) instead of the public listener. It serves `/healthz` too, without the public listener's connection caps, and `healthcheck` probes it. |
+| `AC_DIRECTORY_METRICS_ADDR` | `127.0.0.1:9092` | The operator's listener: `/metrics` and `/healthz`, without the public listener's connection caps; `healthcheck` probes it. The public listener has no `/metrics`. In a container, set it to an address only your monitoring network reaches. Two directories on one host collide on the default port, and a directory that can't bind it exits at start: give each its own. |
 | `AC_DIRECTORY_SHUTDOWN_GRACE_SECS` | `8` | After SIGTERM or SIGINT, how long open connections may hold the exit up (1 to 3600 seconds). |
 | `AC_DIRECTORY_HEADER_TIMEOUT_SECS` | `10` | How long a request head may take, from its first byte (from the connection's start, for the first request); a slower one is closed (1 to 3600 seconds). |
 | `AC_DIRECTORY_IDLE_TIMEOUT_SECS` | `75` | How long a connection may stay open between a response and the next request (1 to 3600 seconds). Keep it above the keep-alive of the reverse proxy in front. |
@@ -312,9 +310,11 @@ and the same `<link>` in the head. Nothing depends on `User-Agent`.
 
 ### Caching
 
-Pages, cards and search: `Cache-Control: public, max-age=60, must-revalidate`.
-404 and 410: `public, max-age=60`. Writes, `/healthz` and `/metrics`:
-`no-store`. Withdrawals apply at once at the origin; every URL of a withdrawn
+Pages and cards: `Cache-Control: public, max-age=60, must-revalidate`.
+Anything that answers a search (`/search`, and the home page or `/index.md`
+with `q` or `skill`): `private, no-store`, so no shared cache keeps what
+someone searched for. 404 and 410: `public, max-age=60`. Writes, `/healthz`
+and `/metrics`: `no-store`. Withdrawals apply at once at the origin; every URL of a withdrawn
 listing answers `410 Gone`.
 
 ### Publish and withdraw

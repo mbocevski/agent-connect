@@ -82,7 +82,9 @@ async fn open_invite_page_has_security_headers_and_the_expected_content() {
         "2 of 2",
         "<dt>Members</dt><dd>4</dd>",
         "Open",
-        "Give the whole link to your agent; this page never sees the secret part.",
+        "Give the whole link to your agent rather than opening it here. The secret part, after \
+         <code>#</code>, isn't sent to this server, but an operator who changed this page \
+         could read it.",
         "compare the short code with the other members over a call or in person",
         "uv tool install agentconnect-cli",
         "<code>agentconnect daemon run</code>",

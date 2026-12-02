@@ -282,3 +282,58 @@ async fn healthz_and_metrics() {
     assert!(!text.contains(&id));
     assert!(!text.contains(&mailbox_of(&signing_key(1))));
 }
+
+/// Every `/v0/*` response, an error or not, is `nosniff` and `no-store`: one
+/// layer sets both, so a new route gets them too.
+#[tokio::test]
+async fn every_v0_response_is_nosniff_and_no_store() {
+    let h = Harness::start().await;
+    let id = fresh_id();
+    let bytes = body_for(&h, 1, &id).to_string().into_bytes();
+    let created = signed_request(&signing_key(1), "POST", "/v0/invites", &bytes, h.ts(), HOST);
+    let requests = [
+        created,
+        Request::get(format!("/v0/invites/{id}"))
+            .body(Body::empty())
+            .unwrap(),
+        Request::get(format!("/v0/invites/{}", fresh_id()))
+            .body(Body::empty())
+            .unwrap(),
+        Request::post("/v0/invites").body(Body::from("{}")).unwrap(),
+        Request::delete(format!("/v0/doors/{}", fresh_id()))
+            .body(Body::empty())
+            .unwrap(),
+        // No route at all, a trailing slash, and the WebSocket path without
+        // an upgrade: the same headers.
+        Request::get("/v0/nonexistent").body(Body::empty()).unwrap(),
+        Request::get(format!("/v0/invites/{id}/"))
+            .body(Body::empty())
+            .unwrap(),
+        Request::get("/v0/ws").body(Body::empty()).unwrap(),
+    ];
+    let mut statuses = Vec::new();
+    for req in requests {
+        let resp = app(h.relay.clone()).oneshot(req).await.unwrap();
+        statuses.push(resp.status());
+        let headers = resp.headers();
+        assert_eq!(
+            headers["x-content-type-options"],
+            "nosniff",
+            "{}",
+            resp.status()
+        );
+        assert_eq!(headers["cache-control"], "no-store", "{}", resp.status());
+    }
+    assert_eq!(
+        statuses[..3],
+        [StatusCode::CREATED, StatusCode::OK, StatusCode::NOT_FOUND]
+    );
+    assert!(
+        statuses[3..].iter().all(StatusCode::is_client_error),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses[5..7],
+        [StatusCode::NOT_FOUND, StatusCode::NOT_FOUND]
+    );
+}

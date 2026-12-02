@@ -108,14 +108,12 @@ async fn serve<S: Store>(
         }
     });
 
-    if let Some(addr) = config.metrics_addr {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        let metrics = metrics_app(Arc::clone(&dir));
-        tracing::info!(addr = %listener.local_addr()?, "metrics listening");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, metrics).await;
-        });
-    }
+    let listener = tokio::net::TcpListener::bind(config.metrics_addr).await?;
+    let metrics = metrics_app(Arc::clone(&dir));
+    tracing::info!(addr = %listener.local_addr()?, "metrics listening");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, metrics).await;
+    });
 
     let http = HttpConfig {
         client_ip_header: config
@@ -124,7 +122,6 @@ async fn serve<S: Store>(
             .and_then(|h| HeaderName::from_bytes(h.as_bytes()).ok()),
         trusted_proxies: config.trusted_proxies.clone(),
         trusted_hops: config.trusted_hops,
-        hide_metrics: config.metrics_addr.is_some(),
         stylesheet: match &config.stylesheet {
             Some(path) => Some(std::fs::read_to_string(path)?.into()),
             None => None,
@@ -178,15 +175,14 @@ async fn serve<S: Store>(
 }
 
 /// `agentconnect-directory healthcheck`: `GET /healthz` on the metrics
-/// listener (`AC_DIRECTORY_METRICS_ADDR`) when there is one, else on the
-/// directory's listener (`AC_DIRECTORY_ADDR`), for a container health check
-/// in an image without a shell or `curl`. The metrics listener has no
-/// connection caps, so a busy public listener doesn't fail the check. 0 when
-/// healthy, 1 with the reason on stderr otherwise.
+/// listener (`AC_DIRECTORY_METRICS_ADDR`), for a container health check in an
+/// image without a shell or `curl`. The metrics listener has no connection
+/// caps, so a busy public listener doesn't fail the check. 0 when healthy, 1
+/// with the reason on stderr otherwise.
 fn healthcheck() -> i32 {
     let checked = Config::from_env().and_then(|config| {
         agentconnect_core::healthcheck::probe(
-            config.metrics_addr.unwrap_or(config.addr),
+            config.metrics_addr,
             agentconnect_core::healthcheck::TIMEOUT,
         )
     });

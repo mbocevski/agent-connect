@@ -35,6 +35,7 @@ fn start(env: &[(&str, &str)]) -> Directory {
     let key = DirectoryKey::generate(&rng()).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentconnect-directory"));
     cmd.env("AC_DIRECTORY_ADDR", "127.0.0.1:0")
+        .env("AC_DIRECTORY_METRICS_ADDR", "127.0.0.1:0")
         .env("AC_DIRECTORY_HOST", HOST)
         .env("AC_DIRECTORY_RELAYS", RELAY)
         .env("AC_DIRECTORY_DB", "memory:")
