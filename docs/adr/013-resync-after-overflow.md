@@ -128,7 +128,8 @@ the same instance, with a Welcome to it.
 
 - **When it runs** (settled in review). Only after the instance's own
   send was refused with `epoch_conflict` (a commit, a proposal or an
-  application message older than the grace window). The overflow
+  application message older than the grace window; SPEC §8.3 names the
+  code for each). The overflow
   marker is unauthenticated, and a relay can send one at will, so a marker
   alone never starts a re-sync. A refusal of the instance's own send is
   still the relay's word, which is why (a) and (d) below are needed too.
@@ -195,7 +196,18 @@ the same instance, with a Welcome to it.
     `k = 2`, or ADR-009's anchored form). Until then the instance holds
     every outgoing message. R alone can't produce beacons from identities
     other than its own.
+
+    A group with fewer than `k + 1` identities (every 1:1, with `k = 2`)
+    can never collect beacons from `k` others. There, (a) is met through
+    the group's anchor when its policy names one (ADR-009's anchored form,
+    `{"anchor": "<group_id>"}`, proposed as an amendment there): the
+    instance is fresh in the anchor group and every other instance of this
+    group is in the anchor's roster. A small group without an anchor waits
+    for the human instead, as in (d). Without this, C would leave every 1:1
+    it re-syncs holding its messages for good.
+
   - **(c) No re-sync on a marker alone** (When it runs, above).
+
   - **(d) The human for what matters.** Content waits for the human when the
     group has `require_verified`, or when the change shown adds members or
     moves the owner or admins.
@@ -280,6 +292,10 @@ If accepted:
 - **SPEC §7:** the `resync_request` envelope kind, and the receivers'
   refusal of a request from a leaf heard from later.
 - **SPEC §9.2:** the re-sync commit row and the joiner's checks.
+- **SPEC §8.3, already:** the application-message rule names
+  `epoch_conflict` for a message outside the grace window, as the
+  reference relay answers, so C's trigger points at a SPEC line. This PR
+  makes that one-line edit; it changes no behaviour.
 - **ADR-009:** a re-sync marks the group stale until beacons from `k`
   identities known before it, in every group.
 - **The runtime:** shows an application gap as an event. It runs C only

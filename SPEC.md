@@ -1310,7 +1310,8 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 
 - **Application messages:** accepted when `env.epoch == current_epoch` or
   `current_epoch - 1` (a grace window), and the sender is a member. They are
-  fanned out to every member except the sender.
+  fanned out to every member except the sender. A message from any other
+  epoch gets `epoch_conflict{current_epoch}`.
 
 - **Grace window at the endpoints:** members keep the previous epoch's
   application secrets for exactly one epoch, matching the relay. A message
