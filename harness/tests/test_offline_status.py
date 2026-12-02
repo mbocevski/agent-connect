@@ -36,3 +36,18 @@ async def test_status_warns_before_and_after_the_mailbox_ttl(
     await heal(a)
     await a.connected()
     assert a.daemon.status()["offline"]["warning"] is None
+
+
+async def test_being_online_is_recorded_at_most_once_a_minute(cluster: Cluster) -> None:
+    """Housekeeping runs before every inbound frame: recording that the
+    instance is online is throttled to a write a minute."""
+    (a, b), gid = await cluster.group(2)
+    noted = a.daemon.store.kv_get("last_online")
+    await cluster.advance(10)
+    b.daemon.send_message(gid, {"text": "one"})
+    await a.wait_texts(gid, 1)
+    assert a.daemon.store.kv_get("last_online") == noted
+    await cluster.advance(61)
+    b.daemon.send_message(gid, {"text": "two"})
+    await a.wait_texts(gid, 2)
+    assert int(a.daemon.store.kv_get("last_online") or 0) == a.daemon.now()

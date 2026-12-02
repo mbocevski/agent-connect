@@ -333,7 +333,7 @@ class EmbeddedHost:
             )
         except DataDirLockedError as e:
             msg = f"{e}. Use another name or data_dir for a second agent."
-            raise LockedError(msg) from None
+            raise LockedError(msg, e.holder) from None
         except SchemaTooNewError as e:
             raise TooNewError(str(e)) from None
         await runtime.start()  # stops it again itself if this fails

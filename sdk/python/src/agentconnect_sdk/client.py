@@ -512,12 +512,20 @@ class AgentConnect:
         agent token, as :meth:`attach` would. Handlers stay registered. An
         agent with adapters of its own (``wrap``, ``extra_adapters``)
         refuses: an attached client couldn't run them."""
+        if locked.holder != "daemon":
+            # Another embedded agent or an MCP server delivers to its own
+            # handlers or sessions only: a second agent would get nothing.
+            holder = {"embedded": "an embedded agent", "mcp": "an MCP server"}.get(
+                str(locked.holder), "an unknown runtime"
+            )
+            msg = f"{locked}. It is {holder}, not a daemon, so this agent doesn't attach to it"
+            raise DataDirLockedError(msg, locked.holder) from None
         if host.customised:
             msg = (
                 f"{locked}. This agent has adapters of its own, which an attached client "
                 "can't run, so it doesn't attach"
             )
-            raise DataDirLockedError(msg) from None
+            raise DataDirLockedError(msg, locked.holder) from None
         other = AgentConnect(data_dir=host.data_dir, config_path=self._attach_config)
         self._settings, self._token, self._secret = other._settings, other._token, other._secret
         self._http, self._base = other._http, other._base

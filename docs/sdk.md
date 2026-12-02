@@ -78,9 +78,11 @@ To use the runtime that holds the directory instead, pass
 token), `ac.mode` is `"attach"`, and `serve()` reads its SSE feed or serves
 its webhook, as [attach mode](#attach-mode) does. The other runtime's
 policy and lifetime are then yours too, which is why it isn't the default.
-An agent built with adapters of its own (`wrap`, `extra_adapters`) doesn't
-attach, since an attached client can't run them: it raises
-`DataDirLockedError`.
+It attaches only to a separate daemon: another embedded agent or an MCP
+server delivers to its own handlers or sessions only, so `start()` raises
+`DataDirLockedError` naming it (`e.holder`), as it does for an agent built
+with adapters of its own (`wrap`, `extra_adapters`), which an attached client
+can't run.
 
 If a newer AgentConnect version has migrated the data directory's database
 (you went back to an older one since), `start()` raises `SchemaTooNewError`

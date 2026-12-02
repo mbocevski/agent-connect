@@ -537,6 +537,8 @@ LAST_ONLINE = "last_online"
 # long before that status starts to warn.
 MAILBOX_TTL_SECS = 7 * DAY_SECS
 OFFLINE_WARN_SECS = 5 * DAY_SECS
+# How often housekeeping may record that this instance is online.
+ONLINE_NOTE_SECS = 60
 # Secrets a locked keystore kept from being deleted (Engine._forget_secret).
 KEPT_SECRETS = "secrets/kept"
 TransientFailure = (TransientError, FailpointError)
@@ -944,6 +946,7 @@ class Engine:
         # The relay connection (RelayLink.connections) whose reconnect drain
         # the inbound worker has handled: until then the view may be stale.
         self._caught_up = 0
+        self._online_noted = 0  # when _note_online last wrote
         # The connection during which the inbound worker last gave a frame up:
         # the view misses it until the relay redelivers it, so only a later
         # connection's drain can be caught up.
@@ -1077,7 +1080,7 @@ class Engine:
             return
         self.running = False
         if self.link.connected:
-            self._note_online()
+            self._note_online(force=True)
         try:
             await self.link.stop()
         finally:
@@ -2120,7 +2123,7 @@ class Engine:
         elif t == "deliver" and isinstance(frame.get("env"), dict):
             await self._handle_env(frame["env"])
         elif t == CAUGHT_UP:
-            self._note_online()
+            self._note_online(force=True)
             connection = int(frame.get("connection") or 0)
             if connection > self._gave_up:  # a drain with no frame given up
                 self._caught_up = connection
@@ -6360,9 +6363,16 @@ class Engine:
         elif group is not None and group.origin is not None:
             info["origin"] = dict(group.origin)
 
-    def _note_online(self) -> None:
-        """Record that the mailbox was read now (see :meth:`offline`)."""
-        self.store.kv_set(LAST_ONLINE, str(self.now()))
+    def _note_online(self, *, force: bool = False) -> None:
+        """Record that the mailbox was read now (see :meth:`offline`): at
+        most once a :data:`ONLINE_NOTE_SECS` from housekeeping, which runs
+        before every inbound frame; always (``force``) when a drain
+        completes and on stop."""
+        now = self.now()
+        if not force and now - self._online_noted < ONLINE_NOTE_SECS:
+            return
+        self._online_noted = now
+        self.store.kv_set(LAST_ONLINE, str(now))
 
     def offline(self) -> dict[str, Any]:
         """``status.offline`` (ADR-005 Decision 3): when this instance was

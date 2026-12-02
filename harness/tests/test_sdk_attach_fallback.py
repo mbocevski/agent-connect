@@ -87,3 +87,19 @@ async def test_an_agent_with_adapters_of_its_own_doesnt_attach(
     with pytest.raises(DataDirLockedError, match="adapters of its own"):
         await ac.start()
     await held.close()
+
+
+async def test_an_embedded_agent_doesnt_attach_to_another_embedded_agent(
+    cluster: Cluster, sockdir: Path
+) -> None:
+    """Another embedded agent (or an MCP server) delivers to its own
+    handlers only, so a second agent attached to it would get nothing: it
+    refuses, naming what holds the directory."""
+    owner = await cluster.node("agent", host="embedded", serve_api=True, data_dir=sockdir / "agent")
+    ac = AgentConnect.embedded(
+        data_dir=owner.config.data_dir, relay=owner.config.relay_url, on_locked="attach"
+    )
+    with pytest.raises(DataDirLockedError, match="an embedded agent, not a daemon") as e:
+        await ac.start()
+    assert e.value.holder == "embedded"
+    assert ac.mode == "embedded"
