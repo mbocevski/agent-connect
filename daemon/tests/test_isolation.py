@@ -628,6 +628,32 @@ def test_daemon_run_refuses_a_held_data_directory_without_a_traceback(tmp_path: 
     assert "DataDirLockedError" not in result.output
 
 
+def test_daemon_run_refuses_a_newer_database_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store refuses a file a newer version migrated
+    (``test_store_schema.py``): the CLI says so in one line, with the exit
+    code of a refused start."""
+    from agentconnect import daemon as daemon_host  # noqa: PLC0415 - patched here only
+    from agentconnect.store import SchemaTooNewError  # noqa: PLC0415
+
+    async def serve(_cfg: object) -> None:
+        raise SchemaTooNewError(tmp_path / "daemon.sqlite3", 9, 1)
+
+    monkeypatch.setattr(daemon_host, "serve", serve)
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'[relay]\nurl = "ws://127.0.0.1:1"\n[daemon]\ndata_dir = "{tmp_path / "data"}"\n',
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(app, ["daemon", "run", "--config", str(path)])
+    assert result.exit_code == EXIT_USAGE
+    assert "refusing to start" in result.output
+    assert "schema 9" in result.output
+    assert "Traceback" not in result.output
+    assert len(result.output.strip().splitlines()) == 1
+
+
 def test_peer_refused_is_explained_by_the_cli() -> None:
     err = map_api_error(ApiClientError(403, "peer_refused", "user refused"))
     assert err.exit_code == EXIT_REFUSED

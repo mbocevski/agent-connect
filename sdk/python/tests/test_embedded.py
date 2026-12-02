@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from agentconnect.runtime import Config
-from agentconnect_sdk import AgentConnect, AgentConnectError, Deduper
+from agentconnect_sdk import AgentConnect, AgentConnectError, Deduper, SchemaTooNewError
 from agentconnect_sdk.embedded import ADAPTER_NAME, EmbeddedHost, default_data_dir
 
 RELAY = "wss://relay.example.org"
@@ -136,6 +136,27 @@ async def test_an_unstarted_embedded_client(tmp_path: Path) -> None:
         await ac.receive({}, b"{}")
     await ac.aclose()  # nothing started, nothing to stop
     assert not (tmp_path / "bot").exists()  # nothing was created
+
+
+async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store refuses it before writing anything (the daemon's
+    test_store_schema.py): start() says so as the SDK's own error."""
+    from agentconnect.store import SchemaTooNewError as StoreTooNew  # noqa: PLC0415
+    from agentconnect_sdk import embedded  # noqa: PLC0415
+
+    def refused(*_a: object, **_k: object) -> None:
+        raise StoreTooNew(tmp_path / "daemon.sqlite3", 9, 1)
+
+    monkeypatch.setattr(embedded, "Runtime", refused)
+    ac = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+    with pytest.raises(SchemaTooNewError) as e:
+        await ac.start()
+    assert e.value.code == "schema_too_new"
+    assert "schema 9" in e.value.message
+    assert isinstance(e.value, AgentConnectError)
+    await ac.aclose()
 
 
 def test_attach_is_the_daemon_client(isolated_env: None, data_dir: Path) -> None:

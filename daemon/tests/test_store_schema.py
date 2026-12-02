@@ -14,8 +14,10 @@ import shutil
 import sys
 from pathlib import Path
 
+import pytest
+
 import agentconnect_core as ac
-from agentconnect.store import SCHEMA_VERSION, Store
+from agentconnect.store import SCHEMA_VERSION, SchemaTooNewError, Store
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
@@ -68,6 +70,34 @@ def test_a_file_from_before_the_version_is_migrated_and_stamped(
     assert _user_version(path, db_key) == 0
     Store(path, db_key).close()
     assert _user_version(path, db_key) == SCHEMA_VERSION
+
+
+def _files(path: Path) -> dict[str, bytes]:
+    """The database and the files SQLite keeps beside it."""
+    return {p.name: p.read_bytes() for p in sorted(path.parent.glob(path.name + "*"))}
+
+
+def test_a_file_a_newer_version_stamped_is_refused_and_left_as_it_is(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """After a downgrade: this version doesn't know that schema, so it
+    neither reads nor migrates the file, and says what to do."""
+    db_key = rng.randbytes(ac.DB_KEY_LEN)
+    path = tmp_path / "daemon.sqlite3"
+    Store(path, db_key).close()
+    db = ac.Database(str(path), db_key)
+    db.execute_script(f"PRAGMA user_version = {SCHEMA_VERSION + 1};")
+    db.close()
+    before = _files(path)
+    with pytest.raises(SchemaTooNewError) as e:
+        Store(path, db_key)
+    assert (e.value.found, e.value.known) == (SCHEMA_VERSION + 1, SCHEMA_VERSION)
+    message = str(e.value)
+    assert f"schema {SCHEMA_VERSION + 1}" in message
+    assert f"knows {SCHEMA_VERSION}" in message
+    assert "newer" in message
+    assert _files(path) == before  # nothing written
+    assert _user_version(path, db_key) == SCHEMA_VERSION + 1
 
 
 def test_the_data_dir_fixture_is_at_this_version_and_holds_its_rows(tmp_path: Path) -> None:

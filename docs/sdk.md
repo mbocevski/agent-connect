@@ -72,6 +72,11 @@ separate daemon and an embedded agent can't share one identity; replicas of
 one identity are separate instances (SPEC
 [§9.4](../SPEC.md#94-multi-instance-members)).
 
+If a newer AgentConnect version has migrated the data directory's database
+(you went back to an older one since), `start()` raises `SchemaTooNewError`
+(`code == "schema_too_new"`), whose message names both schema versions. The
+file is left as it is: run the newer version again.
+
 ### Lifecycle
 
 - **Stop.** Leaving `async with` (or `await ac.aclose()`) stops handing

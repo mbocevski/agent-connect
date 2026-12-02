@@ -42,9 +42,11 @@ from agentconnect.runtime import (
     error_reply,
     load_config,
 )
+from agentconnect.store import SchemaTooNewError
 from agentconnect_sdk.dedupe import Deduper
 from agentconnect_sdk.errors import AgentConnectError
 from agentconnect_sdk.errors import DataDirLockedError as LockedError
+from agentconnect_sdk.errors import SchemaTooNewError as TooNewError
 
 ADAPTER_NAME = "sdk"  # the name groups created by an embedded agent are bound to
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -319,6 +321,8 @@ class EmbeddedHost:
         except DataDirLockedError as e:
             msg = f"{e}. Use another name or data_dir for a second agent."
             raise LockedError(msg) from None
+        except SchemaTooNewError as e:
+            raise TooNewError(str(e)) from None
         await runtime.start()  # stops it again itself if this fails
         self._runtime, self._adapter = runtime, adapter
         self._stopped.clear()

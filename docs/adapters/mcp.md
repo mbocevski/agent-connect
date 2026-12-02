@@ -279,7 +279,9 @@ others for 120 seconds; if that session doesn't acknowledge it, it is queued
 again, and only the session that took it may acknowledge it. At most 4 long
 polls per token wait at the runtime at once, and part of its local API's
 connections is kept for the human token, so the agent's waits can't keep the
-human's CLI out.
+human's CLI out. A session that would run the runtime on a data directory a
+newer AgentConnect version migrated refuses instead (`schema_too_new`; at
+start, one line and exit 2): run the newer version.
 
 - **Takeover.** When the session that runs the runtime ends, an attached
   session looks at the lock again on its next call, as it is then: free, it

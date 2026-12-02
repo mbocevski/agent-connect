@@ -721,3 +721,23 @@ async def test_an_unreadable_data_directory_is_a_clear_error(tmp_path: Path) -> 
     with pytest.raises(ToolError) as e:
         await Session(config, FakeClock()).open()
     assert e.value.code == "data_dir_not_accessible"
+
+
+async def test_a_database_a_newer_version_migrated_is_a_clear_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a downgrade the store refuses the file (test_store_schema.py):
+    the session says so as a tool error, which `agentconnect mcp` prints as
+    one line."""
+    from agentconnect.mcp import session as session_module  # noqa: PLC0415
+    from agentconnect.store import SchemaTooNewError  # noqa: PLC0415
+
+    async def start(*_a: object, **_k: object) -> None:
+        raise SchemaTooNewError(tmp_path / "daemon.sqlite3", 9, 1)
+
+    monkeypatch.setattr(session_module.HostBackend, "start", start)
+    config = Config(relay_url="wss://relay.invalid", relay_host="", data_dir=tmp_path / "data")
+    with pytest.raises(ToolError) as e:
+        await Session(config, FakeClock()).open()
+    assert e.value.code == "schema_too_new"
+    assert "schema 9" in str(e.value)

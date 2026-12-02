@@ -78,6 +78,9 @@ class _Connection:
     def executescript(self, sql: str) -> None:
         self._db.execute_script(sql)
 
+    def user_version(self) -> int:
+        return int(self._db.query("PRAGMA user_version", [])[0][0])
+
     def close(self) -> None:
         self._db.close()
 
@@ -178,6 +181,20 @@ def _scrubbed(payload: dict[str, Any]) -> dict[str, Any]:
 # change; `testdata/store-schema.json` records each version's schema, and
 # `test_store_schema.py` fails a change that doesn't.
 SCHEMA_VERSION = 1
+
+
+class SchemaTooNewError(Exception):
+    """The file was migrated by a newer version (a downgrade since): this
+    one doesn't know its schema, so it neither reads nor changes it."""
+
+    def __init__(self, path: Path, found: int, known: int) -> None:
+        super().__init__(
+            f"{path} was written by a newer AgentConnect (database schema {found}; this "
+            f"version knows {known}): run the newer version, or restore the data directory "
+            "from before the upgrade"
+        )
+        self.found, self.known = found, known
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS groups (
@@ -1003,6 +1020,12 @@ class Store:
         """
         private_file(path)
         self._db = _Connection(path, db_key)
+        # Before anything is written, the WAL pragma included: a newer
+        # version's schema is left as it is (a downgrade since).
+        found = self._db.user_version()
+        if found > SCHEMA_VERSION:
+            self._db.close()
+            raise SchemaTooNewError(path, found, SCHEMA_VERSION)
         # FULL: a committed transaction survives a power loss. With NORMAL in
         # WAL mode the last commits can roll back after their effects (frames
         # sent, acks) went out (ADR-004).
