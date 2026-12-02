@@ -297,6 +297,51 @@ async fn requests_made_during_a_long_drain_are_answered_after_it() {
     }
 }
 
+/// B commits at epoch e while A proposes at epoch e. A proposal is accepted
+/// only at the current epoch, so when both are accepted A's proposal was
+/// stored before B's commit was accepted: B must get the proposal before the
+/// answer to its commit (SPEC 8.3, "Order on the connection"), however the two
+/// requests interleave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_follows_a_message_another_request_stored_just_before_it() {
+    let h = Harness::start().await;
+    let mut a = h.client(1).await;
+    let mut b = h.client(2).await;
+    let gid = make_group(&mut a, &[&b]).await;
+    a.deliver().await;
+    let (mut epoch, mut taken, mut both) = (1_u64, 0_usize, 0_usize);
+    for round in 0..1000 {
+        let p = a.envelope("proposal", &gid, epoch);
+        let c = commit(&b, &gid, epoch, &[], &[]);
+        let (pr, (cr, before)) = tokio::join!(a.send(&p), async {
+            b.send_raw(&json!({"t": "send", "env": &c})).await;
+            b.reply_after_delivers().await
+        });
+        assert_eq!(cr["t"], "accepted", "{cr}");
+        epoch += 1;
+        a.deliver().await; // B's commit
+        if pr["t"] != "accepted" {
+            continue;
+        }
+        both += 1;
+        let ahead = before - taken;
+        let mut seen = 0_usize;
+        loop {
+            let d = b.deliver().await;
+            taken += 1;
+            if d["msg_id"] == p["msg_id"] {
+                break;
+            }
+            seen += 1;
+        }
+        assert!(
+            seen < ahead,
+            "round {round}: the answer to B's commit came before A's proposal, stored first"
+        );
+    }
+    assert!(both > 0, "the proposal and the commit never both got in");
+}
+
 #[tokio::test]
 async fn application_at_epoch_zero_has_no_grace_underflow() {
     let h = Harness::start().await;

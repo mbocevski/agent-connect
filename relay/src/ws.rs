@@ -788,14 +788,19 @@ impl<'r, S: Store> Conn<'r, S> {
         frame: ClientFrame,
         live: Option<&crate::relay::Registration>,
     ) -> Flow {
-        let mark = match self.mark().await {
-            Ok(mark) => mark,
-            Err(flow) => return flow,
-        };
         let (reply, knock) = self
             .relay
             .handle_deferred(&self.mailbox, self.ip, frame)
             .await;
+        // After the request is handled, not before: a message that another
+        // connection's request stored between the two (ahead of this one's own
+        // in the store's order) is stored before this request was accepted, and
+        // the answer must follow it. What arrives after this point is not
+        // waited for.
+        let mark = match self.mark().await {
+            Ok(mark) => mark,
+            Err(flow) => return flow,
+        };
         // An accepted knock, forwarded or dropped, goes to the knock worker,
         // which writes on its own clock: neither the answer nor the store's
         // load after it depends on which it was.
@@ -809,7 +814,7 @@ impl<'r, S: Store> Conn<'r, S> {
     }
 
     /// The newest message stored for this client now: what an answer to the
-    /// request being handled has to follow (and nothing stored later).
+    /// request just handled has to follow (and nothing stored later).
     async fn mark(&mut self) -> Result<i64, Flow> {
         match self.relay.newest_seq(&self.mailbox).await {
             Ok(mark) => Ok(mark),
