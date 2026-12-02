@@ -1561,6 +1561,16 @@ fn is_leave_of(q: &QueuedProposal, leaf: u32) -> bool {
     )
 }
 
+/// `$b` with the GroupContextExtensions proposal `$gce`, if there is one.
+macro_rules! with_gce {
+    ($b:expr, $gce:expr) => {
+        match $gce {
+            Some(exts) => $b.propose_group_context_extensions(exts).map_err(mls)?,
+            None => $b,
+        }
+    };
+}
+
 /// Builds, stages and checks a commit; `$build` maps the commit builder.
 /// The commit carries every stored proposal (the pending leaves) but the
 /// owner leave [`Group::kept_owner_leaf`] leaves out.
@@ -1703,6 +1713,30 @@ impl Group {
         self.atomically(client, |g| g.set_policy_inner(client, policy))
     }
 
+    /// The owner's "present" commit (SPEC §9.2): a GroupContextExtensions
+    /// proposal that changes nothing but `succession_round`, raised by one.
+    /// It ends the round of votes, so every standing vote is void.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotPermitted`] if this identity isn't the owner or
+    /// succession is off, [`Error::CommitPending`], or an MLS error.
+    pub fn present<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
+        self.atomically(client, |g| g.present_inner(client))
+    }
+
+    /// An admin withdraws every succession vote it made (SPEC §9.2): a
+    /// GroupContextExtensions proposal that raises only its own `vote_seq`
+    /// entry, by one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotPermitted`] if this identity isn't an admin or
+    /// succession is off, [`Error::CommitPending`], or an MLS error.
+    pub fn withdraw_votes<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
+        self.atomically(client, |g| g.withdraw_votes_inner(client))
+    }
+
     /// What [`Group::set_policy`] with `policy` would answer now, without
     /// building a commit: the policy's limits, then the checks of any
     /// commit of this instance (a member, no commit pending, its own leave
@@ -1748,7 +1782,7 @@ impl Group {
                         self_proposed: true,
                     })
                     .collect(),
-                new_policy: Some(policy.clone()),
+                new_policy: self.commit_policy(client, Some(policy.clone()))?,
                 identities_before,
                 members_after: staying.len(),
                 identities_after: staying.iter().map(|m| m.identity.clone()).collect(),
@@ -2748,31 +2782,20 @@ impl Group {
             .map(|m| m.identity.as_str())
             .collect();
         after.insert(request.info.identity.as_str());
-        let gce = if switch_floor
+        let switched = (switch_floor
             && ctx.policy.floor == Floor::Free
             && !ctx.policy.floor_pinned
             && before.len() <= 2
-            && after.len() > 2
-        {
-            let policy = GroupPolicy {
+            && after.len() > 2)
+            .then(|| GroupPolicy {
                 floor: Floor::Mention,
-                ..ctx.policy
-            };
-            Some(group_context_extensions(
-                &ctx.meta_bytes,
-                &policy.to_json()?,
-            )?)
-        } else {
-            None
-        };
+                ..ctx.policy.clone()
+            });
+        let gce = self.commit_gce(client, switched)?;
         let key_package = request.key_package.clone();
         guard(|| {
             commit!(self, client, Some(WelcomeWrap::Invite(invite)), |b| {
-                let b = b.propose_adds([key_package]);
-                match gce {
-                    Some(exts) => b.propose_group_context_extensions(exts).map_err(mls)?,
-                    None => b,
-                }
+                with_gce!(b.propose_adds([key_package]), gce)
             })
         })
     }
@@ -2810,6 +2833,9 @@ impl Group {
         }
         if !roles_only_for(&ctx.policy, me) {
             return Err(Error::NotPermitted("roles for another identity"));
+        }
+        if ctx.policy.succession.is_some() {
+            return Err(Error::NotPermitted("succession is set"));
         }
         if self.mls.members().count() != 1 || self.epoch() != 0 {
             return Err(Error::NotPermitted("not a fresh group"));
@@ -2878,7 +2904,11 @@ impl Group {
         if identity != me && !leaves.is_empty() && !policy.may_remove(me) {
             return Err(Error::NotPermitted("this identity may not remove members"));
         }
-        commit!(self, client, None, |b| b.propose_removals(leaves))
+        let gce = self.commit_gce(client, None)?;
+        commit!(self, client, None, |b| with_gce!(
+            b.propose_removals(leaves),
+            gce
+        ))
     }
 
     fn remove_instances_inner<S: Store>(
@@ -2926,7 +2956,11 @@ impl Group {
             .iter()
             .map(|m| LeafNodeIndex::new(m.leaf_index))
             .collect();
-        commit!(self, client, None, |b| b.propose_removals(by_value))
+        let gce = self.commit_gce(client, None)?;
+        commit!(self, client, None, |b| with_gce!(
+            b.propose_removals(by_value),
+            gce
+        ))
     }
 
     /// Builds, sends and merges a commit with these proposals, skipping
@@ -3050,7 +3084,11 @@ impl Group {
     }
 
     fn update_inner<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
-        commit!(self, client, None, |b| b.force_self_update(true))
+        let gce = self.commit_gce(client, None)?;
+        commit!(self, client, None, |b| with_gce!(
+            b.force_self_update(true),
+            gce
+        ))
     }
 
     fn set_policy_inner<S: Store>(
@@ -3059,11 +3097,81 @@ impl Group {
         policy: &GroupPolicy,
     ) -> Result<CommitOut> {
         policy.validate()?;
+        let gce = self.commit_gce(client, Some(policy.clone()))?;
+        commit!(self, client, None, |b| with_gce!(b, gce))
+    }
+
+    fn present_inner<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
+        let policy = self.policy()?;
+        if policy.role_of(client.instance.identity()) != Role::Owner {
+            return Err(Error::NotPermitted(
+                "only the owner commits a present commit",
+            ));
+        }
+        if policy.succession.is_none() {
+            return Err(Error::NotPermitted("succession is off"));
+        }
+        let gce = self.commit_gce(client, None)?;
+        commit!(self, client, None, |b| with_gce!(b, gce))
+    }
+
+    fn withdraw_votes_inner<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
+        let policy = self.policy()?;
+        let me = client.instance.identity();
+        if policy.role_of(me) != Role::Admin {
+            return Err(Error::NotPermitted("only an admin withdraws votes"));
+        }
+        if policy.succession.is_none() {
+            return Err(Error::NotPermitted("succession is off"));
+        }
+        let withdrawn = policy.withdrawn(me);
+        let gce = Some(self.context_extensions(&withdrawn)?);
+        commit!(self, client, None, |b| with_gce!(b, gce))
+    }
+
+    /// The policy a commit of this instance sets, given the change `new` it
+    /// makes (if any): an owner commit raises `succession_round` by one
+    /// whenever succession is set in the policy in force or in `new`
+    /// (SPEC §9.2), so it always sets one then. Any other commit sets `new`.
+    fn commit_policy<S: Store>(
+        &self,
+        client: &Client<S>,
+        new: Option<GroupPolicy>,
+    ) -> Result<Option<GroupPolicy>> {
+        let current = self.policy()?;
+        let owner = current.role_of(client.instance.identity()) == Role::Owner;
+        let on =
+            current.succession.is_some() || new.as_ref().is_some_and(|p| p.succession.is_some());
+        if !(owner && on) {
+            return Ok(new);
+        }
+        let round = current.succession_round + 1;
+        Ok(Some(GroupPolicy {
+            succession_round: round,
+            ..new.unwrap_or(current)
+        }))
+    }
+
+    /// [`Self::commit_policy`] as the GroupContextExtensions proposal's
+    /// extensions.
+    fn commit_gce<S: Store>(
+        &self,
+        client: &Client<S>,
+        new: Option<GroupPolicy>,
+    ) -> Result<Option<openmls::prelude::Extensions<openmls::prelude::GroupContext>>> {
+        self.commit_policy(client, new)?
+            .map(|p| self.context_extensions(&p))
+            .transpose()
+    }
+
+    /// The group context's extensions with `policy`: the unchanged
+    /// `ac_group_meta` and `RequiredCapabilities` (SPEC §9.2).
+    fn context_extensions(
+        &self,
+        policy: &GroupPolicy,
+    ) -> Result<openmls::prelude::Extensions<openmls::prelude::GroupContext>> {
         let ctx = check_group_context(self.mls.extensions())?;
-        let exts = group_context_extensions(&ctx.meta_bytes, &policy.to_json()?)?;
-        commit!(self, client, None, |b| b
-            .propose_group_context_extensions(exts)
-            .map_err(mls)?)
+        group_context_extensions(&ctx.meta_bytes, &policy.to_json()?)
     }
 
     fn succession_inner<S: Store>(
@@ -3115,7 +3223,8 @@ impl Group {
         if self.pending_leave_leaves()?.is_empty() {
             return Err(Error::NothingToCommit);
         }
-        commit!(self, client, None, |b| b)
+        let gce = self.commit_gce(client, None)?;
+        commit!(self, client, None, |b| with_gce!(b, gce))
     }
 
     fn propose_leave_inner<S: Store>(&mut self, client: &Client<S>) -> Result<Vec<u8>> {

@@ -1953,3 +1953,190 @@ fn a_succession_after_a_withdrawal_resets_the_counters() {
     assert!(after.vote_seq.is_empty());
     assert_eq!(after.succession_round, 3);
 }
+
+// --- Owner rounds and withdrawals (SPEC §9.2) ----------------------------------
+
+#[test]
+fn every_owner_commit_raises_the_round() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = succession_group("round-all", &clock);
+    let round = |m: &Members| m.gs[1].policy().unwrap().succession_round;
+    assert_eq!(round(&m), 1);
+    // An Add.
+    m.join(0, client("round-all-j", &clock));
+    assert_eq!(round(&m), 2);
+    // A Remove.
+    let joined = m.id(5);
+    let out = m.gs[0].remove(&m.cs[0], &joined).unwrap();
+    m.apply(0, &out);
+    assert_eq!(round(&m), 3);
+    // An Update.
+    let out = m.gs[0].update(&m.cs[0]).unwrap();
+    let s = m.apply(0, &out);
+    assert!(s.policy_changed);
+    assert_eq!(round(&m), 4);
+    // A commit of a pending leave.
+    let leave = m.gs[4].propose_leave(&m.cs[4]).unwrap();
+    for i in 0..4 {
+        m.gs[i].process(&m.cs[i], &leave).unwrap();
+    }
+    let out = m.gs[0].commit_pending_proposals(&m.cs[0]).unwrap();
+    m.apply(0, &out);
+    assert_eq!(round(&m), 5);
+    // A policy change sets the raised round, whatever round it names.
+    let pinned = GroupPolicy {
+        floor_pinned: true,
+        ..m.policy()
+    };
+    m.set_policy(0, &pinned);
+    assert_eq!(round(&m), 6);
+    // The present commit changes only the round.
+    let before = m.policy();
+    let out = m.gs[0].present(&m.cs[0]).unwrap();
+    m.apply(0, &out);
+    assert_eq!(
+        m.policy(),
+        GroupPolicy {
+            succession_round: 7,
+            ..before
+        }
+    );
+    // Turning succession off raises it once more, and then owner commits
+    // leave it alone.
+    let off = GroupPolicy {
+        succession: None,
+        ..m.policy()
+    };
+    m.set_policy(0, &off);
+    assert_eq!(round(&m), 8);
+    let out = m.gs[0].update(&m.cs[0]).unwrap();
+    assert!(!m.apply(0, &out).policy_changed);
+    assert_eq!(round(&m), 8);
+    // An admin's commit never raises it.
+    let out = m.gs[1].update(&m.cs[1]).unwrap();
+    m.apply(1, &out);
+    assert_eq!(round(&m), 8);
+}
+
+#[test]
+fn every_member_rejects_an_owner_commit_at_the_same_round() {
+    let err = Error::Unauthorized(crate::policy::OWNER_RAISES_ROUND);
+    let clock = Arc::new(FakeClock::default());
+    // An Update with no policy, a Remove, and a policy change that keeps
+    // the round.
+    let mut m = succession_group("round-same-u", &clock);
+    m.rejected(0, &[], &[], None, None, &err);
+    let mut m = succession_group("round-same-r", &clock);
+    let member = m.gs[4].own_leaf_index();
+    m.rejected(0, &[], &[member], None, None, &err);
+    let mut m = succession_group("round-same-p", &clock);
+    let same = GroupPolicy {
+        floor_pinned: true,
+        ..m.policy()
+    };
+    m.rejected(0, &[], &[], None, Some(&same), &err);
+}
+
+#[test]
+fn a_present_commit_voids_every_standing_vote() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "round-present";
+    let mut m = succession_group(label, &clock);
+    let votes = [vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3)];
+    let out = m.gs[0].present(&m.cs[0]).unwrap();
+    m.apply(0, &out);
+    assert_eq!(
+        m.gs[1].succession_commit(&m.cs[1], &votes).map(|_| ()),
+        Err(Error::InvalidSuccessionVote("stale round"))
+    );
+    // Nor does any receiver take them.
+    m.gs[1].mls.set_aad(votes_aad(votes.to_vec()));
+    let succeeded = m.policy().succeeded(&m.id(3));
+    let owner_leaf = m.gs[0].own_leaf_index();
+    m.rejected(
+        1,
+        &[],
+        &[owner_leaf],
+        None,
+        Some(&succeeded),
+        &Error::Unauthorized("succession votes"),
+    );
+}
+
+#[test]
+fn an_admin_withdraws_its_votes_and_may_vote_again() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "round-withdraw";
+    let mut m = succession_group(label, &clock);
+    let (v1, old_v2) = (vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3));
+    let out = m.gs[2].withdraw_votes(&m.cs[2]).unwrap();
+    let s = m.apply(2, &out);
+    assert!(s.policy_changed);
+    let after = m.policy();
+    assert_eq!(after.vote_seq_of(&m.id(2)), 1);
+    assert_eq!(after.succession_round, 1, "an admin leaves the round alone");
+    assert_eq!(
+        m.gs[1]
+            .succession_commit(&m.cs[1], &[v1.clone(), old_v2])
+            .map(|_| ()),
+        Err(Error::InvalidSuccessionVote("stale seq"))
+    );
+    let new_v2 = vote_of(&m, label, 2, 3);
+    let out = m.gs[1].succession_commit(&m.cs[1], &[v1, new_v2]).unwrap();
+    m.apply(1, &out);
+    assert_eq!(m.gs[2].policy().unwrap().owner, m.id(3));
+}
+
+#[test]
+fn only_an_admin_withdraws_and_only_its_own_counter_by_one() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = succession_group("round-w-bad", &clock);
+    let policy = m.policy();
+    // The builders refuse who may not.
+    assert!(matches!(
+        m.gs[4].withdraw_votes(&m.cs[4]),
+        Err(Error::NotPermitted(_))
+    ));
+    assert!(matches!(
+        m.gs[0].withdraw_votes(&m.cs[0]),
+        Err(Error::NotPermitted(_))
+    ));
+    assert!(matches!(
+        m.gs[1].present(&m.cs[1]),
+        Err(Error::NotPermitted(_))
+    ));
+    // Receivers refuse a member's withdrawal, an admin raising another's
+    // counter, and a raise by two.
+    let by_member = policy.withdrawn(&m.id(4));
+    m.rejected(4, &[], &[], None, Some(&by_member), &MAY_NOT_CHANGE);
+    let another = policy.withdrawn(&m.id(2));
+    m.rejected(1, &[], &[], None, Some(&another), &MAY_NOT_CHANGE);
+    let by_two = policy.withdrawn(&m.id(3)).withdrawn(&m.id(3));
+    m.rejected(3, &[], &[], None, Some(&by_two), &MAY_NOT_CHANGE);
+}
+
+#[test]
+fn without_succession_an_owner_commit_is_unchanged() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = Members::of(&["round-off-o", "round-off-a"], &clock);
+    let off = GroupPolicy {
+        succession: None,
+        ..m.policy()
+    };
+    assert!(matches!(
+        m.gs[0].present(&m.cs[0]),
+        Err(Error::NotPermitted(_))
+    ));
+    let out = m.gs[0].update(&m.cs[0]).unwrap();
+    assert!(!m.apply(0, &out).policy_changed);
+    assert_eq!(m.policy(), off);
+    let admin = GroupPolicy {
+        admins: vec![m.id(1)],
+        ..off
+    };
+    m.set_policy(0, &admin);
+    assert!(matches!(
+        m.gs[1].withdraw_votes(&m.cs[1]),
+        Err(Error::NotPermitted(_))
+    ));
+}
