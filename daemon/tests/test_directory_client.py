@@ -170,3 +170,33 @@ def test_owner_states_are_the_specs_or_unknown() -> None:
     assert owner_state({"owner_state": "\x1b]0;x"}) == "unknown"
     assert owner_state({"owner_state": 3}) == "unknown"
     assert owner_state({}) is None
+
+
+async def test_a_search_sends_its_terms_and_reads_the_answer(rng: random.Random) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"results": []}, headers=JSON)
+
+    assert await client(handler, rng).search("release & plan", "") == {"results": []}
+    assert await client(handler, rng).search(None, None) == {"results": []}
+    first, second = seen
+    assert str(first.url) == "https://directory.example.org/search?q=release+%26+plan"
+    assert str(second.url) == "https://directory.example.org/search"
+
+
+@pytest.mark.parametrize(
+    ("status", "kw", "code"),
+    [
+        (500, {"json": {"code": "internal"}}, "internal"),
+        (200, {"content": b"[]", "headers": JSON}, "unreadable"),
+        (200, {"content": b"{}", "headers": {"content-type": "text/html"}}, "unreadable"),
+    ],
+)
+async def test_a_search_the_directory_refuses_or_garbles_is_an_error(
+    rng: random.Random, status: int, kw: dict[str, object], code: str
+) -> None:
+    with pytest.raises(DirectoryError) as e:
+        await client(answer(status, **kw), rng).search("x", None)
+    assert e.value.code == code

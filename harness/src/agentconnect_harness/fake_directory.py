@@ -102,6 +102,8 @@ class FakeDirectory:
         self.faults = Faults()
         # Served for GET /a/<name>.json in place of what is listed (a lying directory).
         self.serve: dict[str, bytes] = {}
+        # Served for GET /search in place of the listings found (a lying directory).
+        self.search_answer: httpx.Response | None = None
         self.transport = httpx.MockTransport(self.handle)
 
     def now(self) -> int:
@@ -135,7 +137,42 @@ class FakeDirectory:
             return self._withdraw(body)
         if request.method == "GET" and path.startswith("/a/") and path.endswith(".json"):
             return self._card(path.removeprefix("/a/").removesuffix(".json"))
+        if request.method == "GET" and path == "/search":
+            return self.search_answer or self._search(request)
         return _error(404, "not_found", "no such endpoint")
+
+    def _search(self, request: httpx.Request) -> httpx.Response:
+        """The listed cards whose name or description holds ``q`` and whose
+        skills include ``skill``, in the directory's result shape."""
+        q = request.url.params.get("q", "").lower()
+        skill = request.url.params.get("skill", "").lower()
+        results = []
+        for name, data in sorted(self.listed.items()):
+            listing = ac.verify_listing(data)
+            card = json.loads(listing.content)
+            words = [str(s.get("name", "")).lower() for s in card.get("skills", [])]
+            text = f"{card.get('name', '')} {card.get('description', '')}".lower()
+            if (q and q not in text) or (skill and skill not in words):
+                continue
+            results.append(
+                {
+                    "name": name,
+                    "knock": f"agentconnect knock {self.host}/a/{name}",
+                    "identity": listing.identity,
+                    "fingerprint": listing.fingerprint,
+                    "owner": {"state": "verified", "domain": "badge.example"},
+                    "door": {"state": "open", "expires_at": self.now() + 3600},
+                    "card": {
+                        "name": card.get("name", ""),
+                        "description": card.get("description", ""),
+                        "skills": words,
+                        "organization": "Badge Org",
+                    },
+                    "signed_card": data.decode(),
+                }
+            )
+        body = {"untrusted": True, "notice": "from the directory", "results": results}
+        return httpx.Response(200, json=body)
 
     def _publish(self, body: bytes) -> httpx.Response:  # noqa: PLR0911
         now = self.now()

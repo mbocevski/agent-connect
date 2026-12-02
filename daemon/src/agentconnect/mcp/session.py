@@ -57,7 +57,16 @@ MAX_WAITS = 2  # agentconnect_wait calls running at once in one session
 SUPERVISED = frozenset({"daemon", "embedded"})  # holders a session never takes over
 # Calls that are safe to repeat when the owner went away mid-request.
 REPEATABLE = frozenset(
-    {"groups", "group_info", "events", "knock_inspect", "knocks", "listing_status", "take"}
+    {
+        "groups",
+        "group_info",
+        "events",
+        "directory_search",
+        "knock_inspect",
+        "knocks",
+        "listing_status",
+        "take",
+    }
 )
 
 # The MCP request a tool call serves (set by the server around each call).
@@ -219,6 +228,11 @@ class Session:
     async def events(self, after: int, group: str | None) -> dict[str, Any]:
         await self.retry_acks()
         return await self._call("events", after, group)
+
+    async def directory_search(
+        self, directory: str | None, q: str | None, skill: str | None
+    ) -> dict[str, Any]:
+        return await self._call("directory_search", directory, q, skill)
 
     async def knock_inspect(self, listing: str, domain_check: bool | None) -> dict[str, Any]:
         return await self._call("knock_inspect", listing, domain_check)

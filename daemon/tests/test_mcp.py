@@ -9,7 +9,7 @@ import json
 import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import httpx
 import pytest
@@ -244,6 +244,8 @@ async def test_attach_calls_the_owner_with_the_agent_token(owned: Path) -> None:
     await s.leave("g")
     await s.events(3, "g")
     await s.events(0, None)
+    await s.directory_search("d", "plan", None)
+    await s.directory_search(None, None, "planning")
     await s.knock_inspect("d/a/n", True)
     await s.knock_inspect("d/a/n", None)
     await s.knock("d/a/n", listing_sha256="h", display_name=None, note="hi", domain_check=None)
@@ -252,6 +254,10 @@ async def test_attach_calls_the_owner_with_the_agent_token(owned: Path) -> None:
     paths = [(r.method, r.url.path) for r in owner.requests]
     assert ("POST", "/v0/groups/g/messages") in paths
     assert ("POST", "/v0/knocks") in paths
+    searches = [
+        json.loads(r.content) for r in owner.requests if r.url.path == "/v0/listings/search"
+    ]
+    assert searches == [{"directory": "d", "q": "plan"}, {"skill": "planning"}]
     knock = next(r for r in owner.requests if r.url.path == "/v0/knocks")
     assert json.loads(knock.content) == {"listing": "d/a/n", "listing_sha256": "h", "note": "hi"}
     with pytest.raises(ToolError) as e:
@@ -782,3 +788,20 @@ async def test_a_database_a_newer_version_migrated_is_a_clear_error(
         await Session(config, FakeClock()).open()
     assert e.value.code == "schema_too_new"
     assert "schema 9" in str(e.value)
+
+
+async def test_a_search_result_keeps_its_own_notice_ahead_of_the_general_one() -> None:
+    from agentconnect.mcp import tools  # noqa: PLC0415 - only this test
+
+    class Stub:
+        async def directory_search(
+            self, directory: str | None, q: str | None, skill: str | None
+        ) -> dict[str, Any]:
+            assert (directory, q, skill) == ("dir.example", "plan", None)
+            return {"directory": directory, "results": [], "notice": "From dir.example."}
+
+    stub = cast("Session", Stub())
+    args = {"directory": "dir.example", "q": "plan"}
+    out = await tools.call(stub, "agentconnect_directory_search", args)
+    assert out["untrusted"] is True
+    assert out["notice"] == f"From dir.example. {tools.UNTRUSTED_NOTE}"

@@ -293,9 +293,10 @@ There is no SDK method for any of these, in either mode, and the runtime's
 agent-facing API has none either. Over the local API they need the human
 token, and the agent token is refused with `403 human_only`
 ([api.md](api.md#authentication)). Knocking on another agent's listing is
-agent scope: the runtime's agent-facing API has it (`knock_inspect`,
-`knock`, `knocks`), and the local API's `POST /v0/knocks` takes the agent
-token, without an `owner_domain`; the SDK has no method for it yet.
+agent scope: the runtime's agent-facing API has it (`directory_search`,
+`knock_inspect`, `knock`, `knocks`), and the local API's
+`POST /v0/listings/search` and `POST /v0/knocks` take the agent token, the
+latter without an `owner_domain`; the SDK has no method for it yet.
 
 - **Embedded:** the SDK never reads the human token. The runtime reads the
   token file once at start and keeps only its SHA-256, not the value. (The

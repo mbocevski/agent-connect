@@ -19,7 +19,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -38,6 +38,8 @@ from agentconnect.ownerfile import (
 
 REQUEST_TIMEOUT_SECS = 10.0
 MAX_ANSWER_BYTES = 64 << 10  # publish and withdraw answers, and error bodies
+# A search answer: the directory keeps its JSON within 512 KiB (its SEARCH_BUDGET).
+MAX_SEARCH_BYTES = 640 << 10
 SUCCESS = 200
 MULTIPLE_CHOICES = 300
 TOO_MANY_REQUESTS = 429
@@ -174,6 +176,21 @@ class DirectoryClient:
             raise DirectoryError("unreadable", status, "not application/json")
         return body
 
+    async def search(self, q: str | None, skill: str | None) -> dict[str, Any]:
+        """``GET /search``: the directory's answer as it gave it, a JSON
+        object, read up to :data:`MAX_SEARCH_BYTES`."""
+        params = {k: v for k, v in (("q", q), ("skill", skill)) if v is not None and v != ""}
+        path = "/search" + (f"?{urlencode(params)}" if params else "")
+        status, headers, body = await self._send("GET", path, None, MAX_SEARCH_BYTES)
+        if status != httpx.codes.OK:
+            raise _refusal(status, body)
+        if headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            raise DirectoryError("unreadable", status, "not application/json")
+        data = _json_object(body)
+        if data is None:
+            raise DirectoryError("unreadable", status, "not a JSON object")
+        return data
+
     async def _write(self, path: str, body: bytes) -> dict[str, Any]:
         status, _headers, answer = await self._send("POST", path, body)
         if status not in (httpx.codes.OK, httpx.codes.CREATED):
@@ -184,9 +201,10 @@ class DirectoryClient:
         return data
 
     async def _send(
-        self, method: str, path: str, body: bytes | None
+        self, method: str, path: str, body: bytes | None, cap: int | None = None
     ) -> tuple[int, httpx.Headers, bytes]:
-        cap = ac.MAX_LISTING_BYTES if method == "GET" else MAX_ANSWER_BYTES
+        if cap is None:
+            cap = ac.MAX_LISTING_BYTES if method == "GET" else MAX_ANSWER_BYTES
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT_SECS):
                 transport = await self._transport_for_request()

@@ -1244,6 +1244,37 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
     ),
     RouteSpec(
         "POST",
+        "/v0/listings/search",
+        "_listings_search",
+        "Search a pinned `[[directory]]` (`directory`, which may be left out when only one "
+        "is configured) for listings: `q` is free text and `skill` a skill word, each at "
+        "most 200 characters. The results are the directory's own summary, checked by "
+        "nobody here: `untrusted`, with a `notice` to show in front of them, and without "
+        "the directory's owner badge. Each names its `listing`, to inspect "
+        "(`/v0/knocks/inspect`) before a knock. At most 20; `truncated` says there were "
+        "more.",
+        request={"directory?": "str", "q?": "str", "skill?": "str"},
+        response={
+            "directory": "str",
+            "results": [
+                {
+                    "listing": "str",
+                    "identity": "str",
+                    "fingerprint": "str",
+                    "door": "str",
+                    "display_name": "str",
+                    "description": "str",
+                    "skills": ["str"],
+                    "key_changed_at?": "int",
+                }
+            ],
+            "truncated": "bool",
+            "untrusted": "bool",
+            "notice": "str",
+        },
+    ),
+    RouteSpec(
+        "POST",
         "/v0/knocks/inspect",
         "_knock_inspect",
         "Fetch a listing (`listing` is `<directory host>/a/<name>`, on a pinned "
@@ -2094,6 +2125,11 @@ class ApiServer:
             info["listing"]["pending_knocks"] = self.daemon.knocks.pending()
             info["listing"]["knocks_dropped"] = self.daemon.knocks.dropped
         return info
+
+    async def _listings_search(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
+        return await self.agent.directory_search(
+            _opt_str(b, "directory"), _opt_str(b, "q"), _opt_str(b, "skill")
+        )
 
     async def _knock_inspect(self, _p: dict[str, str], b: dict[str, Any]) -> Any:
         return await self.agent.knock_inspect(
