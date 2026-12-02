@@ -88,10 +88,9 @@ class _State:
     @classmethod
     def from_json(cls, raw: str) -> _State:
         d = json.loads(raw)
-        countable = set(d["countable"])
         return cls(
-            countable=countable,
-            members=set(d.get("members", countable | set(d["newcomers"]))),
+            countable=set(d["countable"]),
+            members=set(d["members"]),
             newcomers={n: (int(v[0]), set(v[1])) for n, v in d["newcomers"].items()},
             credits={k: float(v) for k, v in d["credits"].items()},
             stale=bool(d["stale"]),
@@ -140,8 +139,13 @@ class FreshnessService:
         return {m.identity for m in self._engine.store.members(group_id)} - {me}
 
     def _load(self, group_id: str) -> _State | None:
+        """The stored state, or ``None``. State without ``members`` was
+        written only by development builds before it was kept: it counts as
+        absent, so the group starts stale and rebuilds."""
         raw = self._engine.store.kv_get(KEY + group_id)
-        return None if raw is None or raw == "" else _State.from_json(raw)
+        if raw is None or raw == "" or "members" not in json.loads(raw):
+            return None
+        return _State.from_json(raw)
 
     def _save(self, group_id: str, state: _State | None) -> None:
         self._engine.store.kv_set(KEY + group_id, "" if state is None else state.to_json())

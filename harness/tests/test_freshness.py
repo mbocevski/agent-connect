@@ -4,6 +4,7 @@ content a stale member holds back."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -487,3 +488,22 @@ async def test_a_timer_step_during_a_merge_doesnt_let_a_newcomer_count(
     await b.wait(lambda: d.me in {m.identity for m in b.daemon.store.members(gid)})
     await b.wait(lambda: bool(ran))
     assert d.me not in b.daemon.freshness.countable(gid), "a newcomer, not countable at once"
+
+
+async def test_state_without_its_members_is_started_again(cluster: Cluster) -> None:
+    """State that doesn't record the members freshness processed is treated
+    as absent: the group is stale and rebuilds, and an identity left in its
+    countable never comes back through it."""
+    nodes, gid = await cluster.group(3)
+    a, b, _ = nodes
+    await turn_on(cluster, a, gid, nodes)
+    await tick(cluster, nodes, gid, T)
+    for n in nodes:
+        await n.wait(lambda n=n: not stale(n, gid))
+    key = "freshness/" + gid
+    old = json.loads(b.daemon.store.kv_get(key) or "{}")
+    del old["members"]
+    old["countable"] = [*old["countable"], "ac:v0:departed"]
+    b.daemon.store.kv_set(key, json.dumps(old))
+    assert stale(b, gid)
+    assert "ac:v0:departed" not in b.daemon.freshness.countable(gid)
