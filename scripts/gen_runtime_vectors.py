@@ -76,6 +76,7 @@ JSON_OUT = ROOT / "testdata" / "runtime-json.json"
 BASE64URL_OUT = ROOT / "testdata" / "base64url.json"
 CONFIG_OUT = ROOT / "testdata" / "runtime-config.json"
 INBOX_OUT = ROOT / "testdata" / "runtime-inbox.json"
+EVENTS_OUT = ROOT / "testdata" / "runtime-events.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2038,6 +2039,177 @@ def _inbox_op(  # noqa: PLR0911, PLR0912, PLR0915 - one branch per store call
     return {"op": "hops", "args": args, "result": store.inbox_hops(**args)}
 
 
+def _events_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        "events": [list(r) for r in db.execute("SELECT * FROM events ORDER BY seq")],
+        "event_acks": [
+            list(r) for r in db.execute("SELECT * FROM event_acks ORDER BY event_id, adapter")
+        ],
+        "kv": [
+            list(r)
+            for r in db.execute(
+                "SELECT key, value FROM kv WHERE key LIKE 'events/%' "
+                "OR key = 'schema/agent_seq' ORDER BY key"
+            )
+        ],
+    }
+
+
+EVENT_KINDS = ["member_joined", "epoch_changed", "message_held", "send_failed", "joined"]
+
+
+def _events_op(  # noqa: PLR0911, PLR0912 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on the events tables, with random arguments, and what
+    it answered."""
+    group = rng.choice([GROUP, "g2AAAAAAAAAAAAAAAAAAAA", None])
+    adapters = ["a", "b"]
+    event_id = f"e{rng.randint(0, 50)}"
+    hidden = rng.sample(EVENT_KINDS, rng.randint(0, 2))
+    after = rng.randint(0, 30)
+    limit = rng.choice([1, 5, 200])
+    op = rng.choice(
+        ["add"] * 8
+        + ["mark"] * 3
+        + [
+            "number",
+            "release",
+            "visible",
+            "unnotified",
+            "notified",
+            "mark_notified",
+            "purge",
+            "purged",
+            "restricted_purged",
+            "read",
+            "unnotified_groups",
+            "settle_unseen",
+            "unnotified_for",
+            "settle",
+            "marked",
+            "all",
+            "agent",
+            "restricted",
+            "reset_numbering",
+        ]
+    )
+    if op == "add":
+        data = {"n": rng.randint(0, 9), "x": _value(rng, 0, 2)}
+        args = {
+            "group_id": group,
+            "kind": rng.choice(EVENT_KINDS),
+            "data": json.dumps(data),  # as text: its key order is stored
+            "now": now,
+            "event_id": event_id,
+            "agent": rng.random() < 0.6,
+            "restricted": rng.random() < 0.3,
+        }
+        result = store.add_event(
+            group,
+            args["kind"],
+            data,
+            now,
+            event_id,
+            agent=args["agent"],
+            restricted=args["restricted"],
+        )
+        return {"op": op, "args": args, "result": result}
+    if op == "number":
+        store.number_agent_events(frozenset(hidden))
+        return {"op": op, "args": {"hidden": hidden}, "result": None}
+    if op == "reset_numbering":
+        store.kv_set("schema/agent_seq", "0")
+        return {"op": op, "args": {}, "result": None}
+    if op == "release":
+        args = {"group_id": group or GROUP, "hidden": hidden, "restricted": rng.random() < 0.3}
+        out = store.release_agent_events(
+            args["group_id"], frozenset(hidden), restricted=args["restricted"]
+        )
+        return {"op": op, "args": args, "result": out}
+    if op == "visible":
+        return {"op": op, "args": {"event_id": event_id}, "result": store.agent_visible(event_id)}
+    if op == "unnotified":
+        return {"op": op, "args": {}, "result": store.unnotified_events()}
+    if op == "notified":
+        args = {"event_id": event_id}
+        return {"op": op, "args": args, "result": store.event_notified(event_id)}
+    if op == "mark_notified":
+        store.mark_notified(event_id)
+        return {"op": op, "args": {"event_id": event_id}, "result": None}
+    if op == "purge":
+        args = {"before": now - rng.randint(0, 200), "keep": rng.choice([3, 10, 1000])}
+        store.events_purge(**args)
+        return {"op": op, "args": args, "result": None}
+    if op == "purged":
+        return {"op": op, "args": {}, "result": list(store.events_purged())}
+    if op == "restricted_purged":
+        return {"op": op, "args": {}, "result": store.restricted_purged()}
+    if op == "read":
+        store.events_read(after)
+        return {"op": op, "args": {"seq": after}, "result": None}
+    if op == "unnotified_groups":
+        return {"op": op, "args": {}, "result": sorted(store.unnotified_groups(), key=str)}
+    if op == "settle_unseen":
+        return {"op": op, "args": {}, "result": store.settle_unseen_events()}
+    if op == "unnotified_for":
+        args = {"group_id": group, "adapter": rng.choice(adapters), "limit": limit}
+        return {"op": op, "args": args, "result": store.unnotified_for(**args)}
+    if op == "settle":
+        args = {"group_id": group, "targets": rng.sample(adapters, rng.randint(0, 2))}
+        return {"op": op, "args": args, "result": store.settle_events(**args)}
+    if op == "marked":
+        args = {"event_id": event_id, "adapter": rng.choice(adapters)}
+        return {"op": op, "args": args, "result": store.event_marked(**args)}
+    if op == "mark":
+        args = {"event_id": event_id, "adapter": rng.choice(adapters)}
+        store.mark_event(**args)
+        return {"op": op, "args": args, "result": None}
+    reader = {
+        "all": store.events,
+        "agent": store.agent_events,
+        "restricted": store.restricted_events,
+    }
+    args = {"after": after, "limit": limit, "group_id": group}
+    return {"op": op, "args": args, "result": reader[op](**args)}
+
+
+def events_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s event calls on a copy of the data-directory
+    fixture, for ``testdata/runtime-events.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 5)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            for i in range(400):
+                step = _events_op(rng, store, START + 10 * i)
+                if i % 25 == 24:
+                    step["tables"] = _events_tables(store)
+                steps.append(step)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _events_tables(store)})
+        finally:
+            store.close()
+    return {
+        "description": (
+            "The Python store's event calls (agentconnect.store: add_event, the agent's and the "
+            "restricted tier's sequences, release_agent_events, notification and per-adapter "
+            "acks, events_purge and its marks, and the three readers) in a seeded random order "
+            "on a copy of testdata/data-dir/daemon.sqlite3: each call's arguments (an event's "
+            "data as its JSON text) and answer, and every 25 calls the rows of events, "
+            "event_acks and the events' kv keys as stored. The Rust store must answer and store "
+            "the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "steps": steps,
+    }
+
+
 def inbox_vectors() -> dict[str, Any]:
     """``agentconnect.store``'s inbox calls on a copy of the data-directory
     fixture, for ``testdata/runtime-inbox.json``."""
@@ -2083,6 +2255,7 @@ def outputs() -> dict[Path, str]:
         BASE64URL_OUT: render(base64url_vectors()),
         CONFIG_OUT: render(config_vectors()),
         INBOX_OUT: render(inbox_vectors()),
+        EVENTS_OUT: render(events_vectors()),
     }
 
 
