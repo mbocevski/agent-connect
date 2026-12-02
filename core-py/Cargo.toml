@@ -21,7 +21,10 @@ test-hooks = ["agentconnect-core/test-hooks"]
 
 [dependencies]
 agentconnect-core.workspace = true
+agentconnect-runtime.workspace = true
 pyo3.workspace = true
+pyo3-async-runtimes.workspace = true
+tokio.workspace = true
 zeroize.workspace = true
 
 # PyO3's macros expand to unsafe code, so this crate can't inherit
