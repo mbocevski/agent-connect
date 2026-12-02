@@ -42,21 +42,25 @@ GroupPolicy = { …, "succession": {"quorum": <int ≥ 1>} | null }
    ```text
    SuccessionVote = {
      "v": 0, "group_id": "…", "old_owner": "ac:v0:…", "new_owner": "ac:v0:…",
-     "expires_at": <unix seconds, at most 7 days ahead>,
+     "round": <u64, the group's succession_round when the vote was made>,
+     "issued_at": <unix seconds>,
+     "expires_at": <unix seconds, at most 7 days after issued_at>,
      "sig": "<b64url Ed25519(IK, "agentconnect/v0/succession-vote" || JCS(vote without "sig"))>"
    }
    ```
 
    It is signed with the voter's identity key `IK`, not an instance's `SK`, so
    it names the identity that votes. Being an application message, it doesn't
-   end with the epoch: members store valid votes until `expires_at`, whatever
-   commits come between.
+   end with the epoch: members store valid votes until `expires_at`, or until
+   the round they name ends (step 5), whatever other commits come between.
 
 2. **Receivers check each vote:** the signature under the voter's `IK`; the
    voter is an admin, and not `old_owner`, under the current policy;
    `old_owner` is the current owner; `new_owner` is an admin; `group_id` is
-   this group; `expires_at` is in the future and at most 7 days after receipt.
-   A vote that fails a check is dropped.
+   this group; `round` is the group's current `succession_round`;
+   `expires_at - issued_at` is at most 7 days, `expires_at` is in the
+   future, and `issued_at` is no later than receipt plus 5 minutes of clock
+   skew. A vote that fails a check is dropped.
 
 3. **One commit carries the succession.** Once valid votes for the same
    `old_owner` and `new_owner` come from `quorum` distinct identities, any
@@ -67,10 +71,35 @@ GroupPolicy = { …, "succession": {"quorum": <int ≥ 1>} | null }
    JCS, in the commit's `authenticated_data`). RFC 9420 §12.2 allows one
    GroupContextExtensions proposal per commit, and this needs only one.
 
-4. **Receivers accept that commit only if** the votes it carries pass step 2
-   under the policy in force at the commit's epoch and reach `quorum`, and
-   the commit changes nothing else. Otherwise they reject it
-   (`unauthorized_commit`, §9.2).
+4. **Receivers accept that commit only if** the votes it carries pass the
+   checks of step 2 that use no clock (signature, voter, pair, group,
+   `round`, and `expires_at - issued_at` at most 7 days) under the policy
+   and `succession_round` in force at the commit's epoch, and reach
+   `quorum`, and the commit changes nothing else. Otherwise they reject it
+   (`unauthorized_commit`, §9.2). The check uses only the group's state and
+   the commit, so every member reaches the same answer whenever the commit
+   reaches it. Expiry decides which votes a daemon keeps and commits, not
+   whether others accept the commit: what bounds a vote's use there is its
+   round, which ends at the owner's next commit.
+
+5. **Rounds.** The group context holds `succession_round` (in
+   `ac_group_policy`, starting at 0). Every commit an instance of the owner
+   makes raises it by one, in that commit's GroupContextExtensions proposal
+   (with whatever policy change the commit also makes), and so does the
+   succession commit. An owner commit that doesn't raise it is rejected.
+   An owner that only wants to show it is still there makes a "present"
+   commit: a GroupContextExtensions proposal that changes nothing but the
+   round.
+   Votes name the round they were made in, and a commit is valid only with
+   votes for the current round, so:
+   - **An owner that comes back voids every standing vote** by committing
+     anything, a present commit included. A vote made for an earlier owner
+     can't be replayed after ownership returns to the same identity: its
+     round is over.
+   - **A vote can't be withdrawn as such.** A voter that changes its mind
+     asks the owner to commit (which ends the round), or lets the vote
+     expire. Within one round, a later vote from the same identity for the
+     same pair replaces the earlier one.
 
 Only the owner may set or change `succession` (a policy change).
 
@@ -95,6 +124,21 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   (SPEC [§9.4](../../SPEC.md#94-multi-instance-members), "Provisioning a
   replica"), so the vote comes from whichever
   instance the human uses; identities, not instances, count.
+- **Who commits.** The daemon whose own vote completes the quorum commits
+  the succession at once. Other admins' daemons that see a quorum commit it
+  only if no succession commit lands within a random delay of 30 to 120
+  seconds, so one admin offline at the moment doesn't stall it and several
+  online don't race. Two that do race are resolved by the relay's commit
+  ordering (§8.3): the second is for a stale epoch and gets
+  `epoch_conflict`.
+- **Recovering from a stolen admin device.** Every instance of an identity
+  holds its `IK` (§9.4), so removing the stolen instance isn't enough: the
+  thief can still sign votes, and make a new instance, as that identity.
+  The owner takes the identity out of `admins`, or the person rotates the
+  identity and re-adds it. Until then the identity's votes still count.
+- **A quorum of 1 is warned about in words.** The runtime's policy preview
+  says, when `succession.quorum` is 1, that any single admin can take the
+  group, before the human confirms the change.
 - **The human sees votes; agents don't.** A valid vote received is an event
   for the human (`succession_vote`, with the voter, the pair and the expiry)
   and an audit row; the succession commit is the usual `policy_changed`
@@ -105,9 +149,12 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
 
 - **One commit instead of a migration.** The lost owner is out at once; no
   second set of groups, and no week of reading the old ones.
-- **Votes survive the owner's commits.** An owner, or a thief holding it,
-  can't reset the count by committing an empty update, and ordinary group
-  traffic doesn't wipe it either.
+- **Votes survive other members' commits.** Ordinary group traffic, and
+  commits by members other than the owner, don't wipe the count. The
+  owner's commits do, by design: an owner that is still there ends the
+  round. A thief holding the owner's identity can do the same, but it could
+  already remove the voters or set `succession` to `null` (below), so the
+  rounds give it nothing new.
 - **It doesn't win a race against an active thief.** Whoever holds the
   owner's identity can still act first: remove the voting admins, or set
   `succession` to `null`. Succession helps only when the people act before
@@ -133,7 +180,8 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
 
 ## Consequences
 
-- SPEC §9.1 gains `succession`; §7.3 `control.succession_vote`; §3.5 its
+- SPEC §9.1 gains `succession` and `succession_round`; §7.3
+  `control.succession_vote`; §3.5 its
   signature label; §3.2 the `ac_succession_votes` extension; §9.2 a row for
   the succession commit and its checks. Votes never trigger an agent (§9.3)
   and never reach an adapter's inbox.

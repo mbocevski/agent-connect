@@ -36,28 +36,50 @@ Make silence expensive to fake. The evidence the attacker can't forge is
 traffic from identities other than its own.
 
 1. **Beacons.** Every instance sends a `control.beacon` (§7.3 control kind,
-   no body beyond its epoch and a timestamp) at least every `T` in each group
-   it is in, as an ordinary `PrivateMessage` of its current epoch.
-2. **Freshness rule.** An instance whose current epoch has seen beacons, or
-   any application message, from fewer than `k` distinct identities other
-   than its own within `2T` marks the group `stale` and stops sending
-   application messages there until it hears from `k` again. It keeps
-   receiving and committing. `T` and `k` are group policy
+   no body beyond its epoch and `at`, its sending time in unix seconds) at
+   least every `T` in each group it is in, as an ordinary `PrivateMessage`
+   of its current epoch. The sender's leaf signs the content, so `at` is the
+   sender's own statement and the relay can't change it.
+2. **Freshness rule.** An instance that has heard beacons from fewer than
+   `k` distinct countable identities other than its own within the last
+   `2T` marks the group `stale` and stops sending application messages
+   there until it hears from `k` again. It keeps receiving and committing.
+   `T` and `k` are group policy
    (`freshness: {"interval": T, "identities": k}`), default off.
-   **Time is the receiver's own:** a message counts from when this instance
-   received and decrypted it, by its local monotonic clock. The timestamp
-   inside a beacon is informational and never used for the rule, so a
-   colluding member can't backdate or forward-date its way into the count,
-   and the relay holding messages back makes them count late, not early.
+   **Time.** Freshness is each instance's own decision, so it uses this
+   instance's clock; no other member has to reach the same answer. A beacon
+   received at local time `r` with signed time `at` counts from
+   `min(r, at + S)` for `2T`, where `S = T/2` is the allowance for clock
+   skew between members. A beacon whose `at` is later than `r + S` doesn't
+   count, and the human is told that the sender's clock is ahead. So a
+   relay that holds honest beacons back and releases them later gains no
+   freshness past `2T + S` from when they were signed: hoarding a long
+   epoch's beacons and handing them out one at a time buys at most that.
+   A colluding member that backdates `at` only shortens its own count.
 3. **Beacons are not content.** `control.beacon` never triggers an agent
    (§9.3), never reaches an adapter's inbox or the audit log as a message,
    and doesn't count as an agent turn for the loop guard (§10.3).
 4. **Reporting.** `stale` is a group state next to `out_of_sync`, with an
    event (`group_stale`, `group_fresh`) for the human and the agent.
 
-With `k = 2`, a removed member alone can't keep a stale member sending: it
-counts as one identity, and the relay can't forge a second. An attacker needs
-two colluding identities that were both in the old epoch.
+**Countable identities.** An identity counts toward `k` only if it was a
+member when this instance was last fresh. An identity added since, by a
+commit this instance merged, becomes countable only once this instance hears
+a beacon, in that commit's epoch or a later one, from an identity that was
+already countable and isn't the commit's committer. A view that a relay
+forked from the honest group holds only the attacker's identities. So an
+Add committed there, by a removed admin for an identity it controls, never
+becomes countable, and neither does any Add committed while this instance
+isn't fresh. Replicas of one identity count once.
+
+The bound: to keep a member sending in a view held back from the rest of
+the group, an attacker needs `k` identities that were members when that
+member was last fresh, each sending beacons through the relay. With
+`k = 2`, a removed member alone isn't enough: it counts as one, the relay
+can't forge a second, and an identity the removed member adds in the forked
+view never counts. It needs one more colluding member, and a member of the
+honest group's current epoch can't help it, since that member's beacons are
+of an epoch the stale member can't decrypt.
 
 ## Settled on acceptance
 
@@ -68,16 +90,24 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   count when it is set, or the policy change is refused. A later drop below
   `k + 1` identities makes the group `stale` until the owner lowers `k`;
   that is what the rule says, and the human is told why.
-- **A grace period on entering an epoch.** The rule applies from `2T` after
-  this instance entered its current epoch (merged the commit, or joined):
-  without it every commit would make every member stale at once, since
-  nobody has sent in the new epoch yet. A member held back in an old epoch
-  is in it for longer than that, which is the case the rule is for.
-- **What counts as heard.** Any message of the current epoch that decrypts
-  and authenticates counts, whatever the safety policy then does with it
-  (delivered, held, dropped as malformed or rate-limited): the evidence is
-  that another identity reached this member in this epoch, not that its
-  content was welcome.
+- **The window slides across epochs.** No grace period starts with an
+  epoch. The `2T` window looks back across epoch changes: a beacon from the
+  previous epoch that this instance received within it still counts. A
+  legitimate commit makes nobody stale, since the beacons heard before it
+  still count, and a commit that a relay feeds to one member alone (a
+  removed member committing in the old epoch) gives that member no fresh
+  start. A grace period per epoch was rejected for exactly that: each
+  manufactured commit would have bought the stale member another `2T`.
+- **A new instance starts stale.** An instance that joins, or whose group
+  turns `freshness` on, is fresh once it has heard from `k` countable
+  identities, about `T` with everyone beaconing. Its countable identities
+  are the members of the epoch it joined, or of the epoch the policy change
+  took effect.
+- **What counts as heard.** Beacons only. A beacon that decrypts and
+  authenticates counts, under the time rule above, whatever the safety
+  policy then does with it. Other messages don't count: they carry no
+  signed time (§7.2's inner message has no timestamp), and a beacon from
+  each instance every `T` is enough evidence.
 - **What a stale instance still sends.** Beacons, commits and proposals
   (its own leave included), SAS ceremony messages, and the human's
   controls. Everything else, an agent's content and its controls, waits.
@@ -118,5 +148,9 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
 - SPEC §7.3 gains `control.beacon`, §9.1 the `freshness` policy, and the
   group states a `stale` state. The reference runtime sends beacons from its
   worker loop and checks freshness before each application send.
+- Freshness depends on the instance's clock being roughly right: a clock
+  more than `S` behind every other member's makes their beacons look
+  future-dated, and the group stays stale. The runtime tells the human
+  which sender's clock disagrees.
 - pi-connect would set `freshness` on its machines' groups and close the
   gap described above.
