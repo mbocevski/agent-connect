@@ -416,10 +416,14 @@ fn short(s: &str) -> bool {
 /// from costing the receiver more than its size: nesting past
 /// [`MAX_DEPTH`], a `hop` outside a u32, a `to` that isn't a list of at most
 /// [`MAX_RECIPIENTS`] strings of at most [`MAX_RECIPIENT_LEN`] characters,
-/// or an `addressee` list longer than that or with a longer string. (Any
-/// other `addressee` shape triggers nobody, SPEC §9.3.)
+/// an `addressee` list longer than that or with a longer string, or a `kind`
+/// that isn't a string. (Any other `addressee` shape triggers nobody, SPEC
+/// §9.3.)
 #[must_use]
 pub fn inner_problem(inner: &Map<String, Value>) -> Option<&'static str> {
+    if inner.get("kind").is_some_and(|k| !k.is_string()) {
+        return Some("malformed");
+    }
     if inner.get("hop").is_some_and(|h| !valid_hop(h)) {
         return Some("malformed");
     }

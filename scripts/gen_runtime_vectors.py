@@ -233,6 +233,18 @@ def messages(rng: random.Random) -> list[dict[str, Any]]:
                 "content_problem": content_problem(inner, size, Limits(**limits)),
             }
         )
+    # A kind that isn't a string: malformed, and no known kind.
+    for odd in ([], ["a2a.message"], {}, {"a2a.message": 1}, 7, 1.5, True, None):
+        inner = {"kind": odd, "body": {"parts": [{"text": "x"}]}}
+        cases.append(
+            {
+                "inner": inner,
+                "size": 10,
+                "limits": {},
+                "inner_problem": inner_problem(inner),
+                "content_problem": content_problem(inner, 10, Limits()),
+            }
+        )
     return cases
 
 
