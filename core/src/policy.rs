@@ -493,6 +493,8 @@ pub(crate) const OWNER_MUST_TRANSFER: &str = "the owner must transfer ownership 
 ///   group past two identities, unless `floor_pinned`) is accepted from any
 ///   committer allowed to make that Add.
 pub(crate) fn authorize(policy: &GroupPolicy, facts: &CommitFacts) -> Result<()> {
+    // First, and alone: the succession commit's rules replace the others,
+    // its reset of every `vote_seq` entry included (never "lowered").
     if let Some(succession) = &facts.succession {
         return authorize_succession(policy, facts, succession);
     }

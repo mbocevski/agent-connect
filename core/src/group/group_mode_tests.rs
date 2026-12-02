@@ -1930,3 +1930,26 @@ fn a_pending_leave_of_another_member_is_committed_first() {
     m.apply(1, &out);
     assert_eq!(m.gs[2].policy().unwrap().owner, m.id(3));
 }
+
+/// After a withdrawal (admin 2's counter is 1), the succession commit's
+/// reset of every counter is its own rule, not a lowered counter.
+#[test]
+fn a_succession_after_a_withdrawal_resets_the_counters() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "succ-withdrawn";
+    let mut m = succession_group(label, &clock);
+    let withdrawn = GroupPolicy {
+        vote_seq: std::collections::BTreeMap::from([(m.id(2), 1)]),
+        succession_round: 2,
+        ..m.policy()
+    };
+    m.set_policy(0, &withdrawn);
+    let votes = [vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3)];
+    assert_eq!(votes[1].seq, 1);
+    let out = m.gs[1].succession_commit(&m.cs[1], &votes).unwrap();
+    m.apply(1, &out);
+    let after = m.gs[2].policy().unwrap();
+    assert_eq!(after.owner, m.id(3));
+    assert!(after.vote_seq.is_empty());
+    assert_eq!(after.succession_round, 3);
+}
