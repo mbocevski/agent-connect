@@ -49,7 +49,9 @@ from agentconnect_sdk.errors import DataDirLockedError as LockedError
 from agentconnect_sdk.errors import SchemaTooNewError as TooNewError
 
 ADAPTER_NAME = "sdk"  # the name groups created by an embedded agent are bound to
-_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_NAME = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+)  # fullmatch: `$` would allow a trailing newline
 
 Dispatch = Callable[[dict[str, Any]], Awaitable[Literal["handled", "duplicate", "busy"]]]
 Release = Callable[[dict[str, Any]], None]  # forget a payload's claim (an abandoned handler)
@@ -58,7 +60,7 @@ Wrap = Callable[[CallbackAdapter], Adapter]
 
 def default_data_dir(name: str, environ: Mapping[str, str] = os.environ) -> Path:
     """``$XDG_DATA_HOME/agentconnect-<name>`` (``~/.local/share`` without it)."""
-    if not _NAME.match(name):
+    if not _NAME.fullmatch(name):
         msg = "name: 1 to 64 of A-Z a-z 0-9 . _ -, starting with a letter or digit"
         raise AgentConnectError("bad_config", msg)
     raw = environ.get("XDG_DATA_HOME", "").strip()
