@@ -295,8 +295,8 @@ overwrites (`CF-Connecting-IP`, `Fastly-Client-IP`), believing it only from
 the CDN's published ranges (nginx `set_real_ip_from` and `real_ip_header`),
 authenticate the CDN's origin pulls where it offers that, and run the relay
 at `AC_RELAY_PROXY_HOPS=1` trusting only your proxy
-([docs/relay-operations.md](../docs/relay-operations.md) has an example). `ip:port` and `[v6]:port` entries are
-read, and so are RFC 7239 `for=` values with `AC_RELAY_CLIENT_IP_HEADER=forwarded`.
+([docs/relay-operations.md](../docs/relay-operations.md) has an example). `ip:port`, `[v6]` and `[v6]:port` entries are
+read (a port is 0 to 65535, and an IPv6 address needs brackets to carry one; the directory reads them the same way), and so are RFC 7239 `for=` values with `AC_RELAY_CLIENT_IP_HEADER=forwarded`.
 A header too short for the hop count, or with no address at that place,
 counts as the proxy's address and logs a warning once. A request that
 carries the header (or `X-Forwarded-For` or `Forwarded`) from a peer outside

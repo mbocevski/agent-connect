@@ -1,6 +1,8 @@
 //! Network address rules shared by everything that fetches a URL taken from
 //! attacker-controlled text: the directory's owner-file check and the
-//! daemon's (SPEC §13.2.4: only public addresses after DNS resolution).
+//! daemon's (SPEC §13.2.4: only public addresses after DNS resolution). And
+//! the reading of a forwarded client address, shared by the relay's and the
+//! directory's rate limits ([`parse_forwarded_node`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -73,11 +75,109 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// One node of a client-address header, as proxies write it: `192.0.2.1`,
+/// `192.0.2.1:443`, `2001:db8::1`, `[2001:db8::1]` or `[2001:db8::1]:443`,
+/// optionally in double quotes (an RFC 7239 `for=` value). A port on an
+/// IPv6 address needs the brackets: unbracketed, every colon is the
+/// address's. The relay's and the directory's rate limits read forwarded
+/// addresses with this, so both bucket a client alike. `None` for anything
+/// else (a name, `unknown`, an obfuscated `_node`, a bad port).
+#[must_use]
+pub fn parse_forwarded_node(s: &str) -> Option<IpAddr> {
+    let s = s.trim().trim_matches('"');
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (v6, tail) = rest.split_once(']')?;
+        if !(tail.is_empty() || tail.strip_prefix(':').is_some_and(is_port)) {
+            return None;
+        }
+        return v6.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    let (v4, port) = s.rsplit_once(':')?;
+    if !is_port(port) {
+        return None;
+    }
+    v4.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+}
+
+/// A TCP port in decimal: 0 to 65535, digits only.
+fn is_port(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn a_forwarded_node_is_an_address_with_or_without_a_port() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        for (node, want) in [
+            ("192.0.2.1", v4),
+            ("192.0.2.1:443", v4),
+            (" 192.0.2.1:0 ", v4),
+            ("192.0.2.1:65535", v4),
+            ("2001:db8::1", v6),
+            ("[2001:db8::1]", v6),
+            ("[2001:db8::1]:443", v6),
+            ("\"[2001:db8::1]:443\"", v6),
+            ("\"192.0.2.1\"", v4),
+            ("::ffff:192.0.2.1", mapped),
+            ("[::ffff:192.0.2.1]:80", mapped),
+        ] {
+            assert_eq!(parse_forwarded_node(node), Some(want), "{node}");
+        }
+    }
+
+    #[test]
+    fn anything_else_is_no_node() {
+        for node in [
+            "",
+            " ",
+            "unknown",
+            "_hidden",
+            "example.org",
+            "example.org:443",
+            "192.0.2.1:",
+            "192.0.2.1:http",
+            "192.0.2.1:123456",
+            "192.0.2.1:65536",
+            "192.0.2.1:+80",
+            "[2001:db8::1]:99999",
+            "192.0.2.1:1:2",
+            "192.0.2",
+            "192.0.2.256",
+            "2001:db8::1:443:x",
+            "[2001:db8::1",
+            "2001:db8::1]",
+            "[2001:db8::1]443",
+            "[2001:db8::1]:",
+            "[2001:db8::1]:x",
+            "[2001:db8::1]:443:1",
+            "[192.0.2.1]",
+            "[192.0.2.1]:443",
+            "[]",
+            "[]:443",
+            "[2001:db8::1]]:443",
+            "1:2:3:4:5:6:7:8:9",
+        ] {
+            assert_eq!(parse_forwarded_node(node), None, "{node:?}");
+        }
+    }
+
+    #[test]
+    fn an_unbracketed_v6_with_colons_is_read_as_an_address_not_a_port() {
+        // `2001:db8::1:443` is a valid IPv6 address on its own; a port on an
+        // IPv6 address needs the brackets (RFC 7239, RFC 3986).
+        let ip: IpAddr = "2001:db8::1:443".parse().unwrap();
+        assert_eq!(parse_forwarded_node("2001:db8::1:443"), Some(ip));
+    }
 
     fn cases(key: &str) -> Vec<(IpAddr, String)> {
         let path = concat!(

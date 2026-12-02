@@ -210,7 +210,12 @@ what a proxy listed by the wrong address looks like (behind Docker, use the
 bridge gateway, not `127.0.0.1`). Entries past `AC_DIRECTORY_TRUSTED_HOPS`
 (1 by default) are the client's own say and are never believed, so a client
 can't pick its rate-limit bucket by prepending addresses, even from inside
-a listed block. With nginx on the same machine:
+a listed block. An entry is an address, with or without a port: `192.0.2.1`,
+`192.0.2.1:443`, `2001:db8::1`, `[2001:db8::1]` or `[2001:db8::1]:443` (a
+port on an IPv6 address needs the brackets), read as the relay reads one,
+and an IPv4-mapped IPv6 address counts as its IPv4 address. An entry that
+isn't one of these ends the walk, and the request counts as the last proxy
+believed. With nginx on the same machine:
 
 ```nginx
 location / {

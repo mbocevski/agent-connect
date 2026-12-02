@@ -295,6 +295,45 @@ async fn a_client_inside_a_trusted_range_cannot_pick_its_bucket() {
     assert!(limited, "every request counted against 10.1.2.3");
 }
 
+/// MAR-321: a proxy that writes `ip:port`, `[v6]` or `[v6]:port` still gives
+/// each client its own bucket (the relay reads these forms the same way);
+/// one client written several ways is one bucket, an IPv4-mapped address
+/// its IPv4 one; and an entry that still doesn't parse ends the walk, so it
+/// counts against the proxy.
+#[tokio::test]
+async fn forwarded_entries_with_ports_and_brackets_name_their_client() {
+    let mut h = Harness::with(|d| d.with_limits(tight()));
+    h.http.client_ip_header = Some(HeaderName::from_static("x-forwarded-for"));
+    h.http.trusted_proxies =
+        vec![agentconnect_directory::config::Cidr::parse("10.0.0.0/8").unwrap()];
+    let proxy: IpAddr = PROXY.parse().unwrap();
+    // Three clients, one request each: three buckets, none full.
+    for client in ["192.0.2.21:443", "[2001:db8:1::1]:443", "[2001:db8:2::1]"] {
+        let r = h.send_from(from("/healthz", Some(client)), proxy).await;
+        assert_eq!(r.status, StatusCode::OK, "{client}");
+    }
+    // One client three ways: its bucket (two a minute) is full on the third.
+    for client in ["192.0.2.30:1", "192.0.2.30"] {
+        let r = h.send_from(from("/healthz", Some(client)), proxy).await;
+        assert_eq!(r.status, StatusCode::OK, "{client}");
+    }
+    let r = h
+        .send_from(from("/healthz", Some("[::ffff:192.0.2.30]:3")), proxy)
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "mapped: the same client"
+    );
+    // Unreadable entries: the proxy's own bucket, which fills.
+    let mut limited = false;
+    for garbage in ["example.org:443", "192.0.2.40:99999", "[2001:db8::1]443"] {
+        let r = h.send_from(from("/healthz", Some(garbage)), proxy).await;
+        limited |= r.status == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(limited, "each counted against {PROXY}");
+}
+
 /// M2: one client flooding one name doesn't block publishing other names.
 #[tokio::test]
 async fn m2_write_limits_are_per_name_too() {
