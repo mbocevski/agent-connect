@@ -19,12 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, override
 
+from agentconnect.config import named_data_dir
 from agentconnect.runtime import (
     STOP_FLUSH_SECS,
     Adapter,
@@ -49,9 +49,6 @@ from agentconnect_sdk.errors import DataDirLockedError as LockedError
 from agentconnect_sdk.errors import SchemaTooNewError as TooNewError
 
 ADAPTER_NAME = "sdk"  # the name groups created by an embedded agent are bound to
-_NAME = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
-)  # fullmatch: `$` would allow a trailing newline
 
 Dispatch = Callable[[dict[str, Any]], Awaitable[Literal["handled", "duplicate", "busy"]]]
 Release = Callable[[dict[str, Any]], None]  # forget a payload's claim (an abandoned handler)
@@ -59,13 +56,13 @@ Wrap = Callable[[CallbackAdapter], Adapter]
 
 
 def default_data_dir(name: str, environ: Mapping[str, str] = os.environ) -> Path:
-    """``$XDG_DATA_HOME/agentconnect-<name>`` (``~/.local/share`` without it)."""
-    if not _NAME.fullmatch(name):
+    """``$XDG_DATA_HOME/agentconnect-<name>`` (``~/.local/share`` without it):
+    :func:`agentconnect.config.named_data_dir`, the CLI's and the MCP host's."""
+    try:
+        return named_data_dir(name, environ)
+    except ConfigError:
         msg = "name: 1 to 64 of A-Z a-z 0-9 . _ -, starting with a letter or digit"
-        raise AgentConnectError("bad_config", msg)
-    raw = environ.get("XDG_DATA_HOME", "").strip()
-    base = Path(raw) if raw else Path(environ.get("HOME", str(Path.home()))) / ".local/share"
-    return base / f"agentconnect-{name}"
+        raise AgentConnectError("bad_config", msg) from None
 
 
 class _BusyError(Exception):
