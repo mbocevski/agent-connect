@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from agentconnect.runtime.engine import DaemonError
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import Frame, RelayProxy
 
@@ -313,3 +314,50 @@ async def test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told(
         (told,) = events(n, "beacon_clock_ahead")
         assert told["data"]["identity"] == c.me
         assert not [e for e in n.adapter.events if e.type == "beacon_clock_ahead"]
+
+
+async def test_only_the_daemon_sends_a_beacon(cluster: Cluster) -> None:
+    """A beacon's `at` is the daemon's clock: neither the human token nor
+    the agent's may send one with a time of its choosing."""
+    (a, _b), gid = await cluster.group(2)
+    body = {"epoch": a.epoch(gid), "at": 1}
+    for origin in ("human", "agent"):
+        with pytest.raises(DaemonError) as e:
+            a.daemon.queue_message(gid, body, kind="control.beacon", origin=origin)
+        assert e.value.code == "forbidden", origin
+    with pytest.raises(DaemonError) as refused:
+        await a.runtime.agent.send(gid, body=body, kind="control.beacon")
+    assert refused.value.code == "forbidden"  # 403 at the API
+
+
+@pytest.mark.parametrize("bad", ["at", "epoch"])
+async def test_a_malformed_beacon_is_dropped_and_counted(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    """A beacon outside its schema, or one naming another epoch than the
+    one it was sealed in, is dropped as malformed and counts against its
+    sender (SPEC 7.3, 10.2), never recorded as handled."""
+    nodes, gid = await cluster.group(3)
+    a, b, c = nodes
+
+    def seal(inner: dict[str, Any], epoch: int) -> None:
+        if inner.get("kind") == "control.beacon":
+            now = int(cluster.clock.unix_millis() / 1000)
+            inner["body"] = (
+                {"epoch": epoch, "at": -1}
+                if bad == "at"
+                else {
+                    "epoch": epoch + 5,
+                    "at": now,
+                }
+            )
+
+    monkeypatch.setattr(c.daemon.freshness, "seal", seal)
+    await turn_on(cluster, a, gid, nodes)
+    await tick(cluster, nodes, gid, T)
+    sent = c.daemon.freshness._queued[gid]
+    for n in (a, b):
+        await n.wait(lambda n=n: n.daemon.store.inbox_state(c.daemon.mailbox, sent) is not None)
+        assert n.daemon.store.inbox_state(c.daemon.mailbox, sent) == "dropped"
+        assert n.daemon.safety.violations(gid, c.me) >= 1
+        assert c.me not in n.daemon.freshness.credited(gid)

@@ -791,6 +791,24 @@ def _ceremony_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     return inner
 
 
+def _check_kind(kind: str, origin: str, *, internal: bool, floor_grant: bool) -> None:
+    """Who may queue a message of ``kind`` (SPEC 7.3), as ``origin``; raises
+    :class:`DaemonError` if nobody here may."""
+    if kind not in KNOWN_KINDS:
+        raise DaemonError("bad_request", "unknown message kind")
+    if kind == "control.beacon" and not internal:
+        # SPEC 9.5: its `at` is this daemon's clock, set as it is sealed;
+        # nobody else may choose one.
+        raise DaemonError("forbidden", "control.beacon is the daemon's own")
+    if origin not in ("agent", "human"):
+        raise DaemonError("bad_request", "origin must be agent or human")
+    if kind in HUMAN_ONLY_KINDS and origin != "human":
+        raise DaemonError("forbidden", f"{kind} must come from the human")
+    if kind == "control.floor" and not (internal or floor_grant):
+        # The grant checks the role first (FloorService.grant).
+        raise DaemonError("bad_request", "grant the floor with POST /v0/groups/{gid}/floor")
+
+
 def _introduction_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     """The inner message of a received ``control.introduction``, within the
     SPEC 7.2 bounds (one outside them is malformed and dropped like any
@@ -3164,11 +3182,18 @@ class Engine:
             )
             identity, size = str(event["sender"]["identity"]), len(event["plaintext"])
             if delivery is not None and delivery.kind == "control.beacon":
-                # SPEC 9.5: counted against the rates above, then the
-                # daemon's own: no delivery, no audit row, nobody triggered.
-                await self.freshness.on_beacon(group, identity, int(event["epoch"]), delivery.body)
-                self.store.record_inbox(sender, msg_id, group_id, "done", now)
-                return "done"
+                if int(delivery.body["epoch"]) != int(event["epoch"]):
+                    # SPEC 7.3: a beacon names the epoch it was sealed in.
+                    delivery, decision = None, drop("malformed")
+                else:
+                    # SPEC 9.5: counted against the rates above, then the
+                    # daemon's own: no delivery, no audit row, nobody
+                    # triggered.
+                    await self.freshness.on_beacon(
+                        group, identity, int(event["epoch"]), delivery.body
+                    )
+                    self.store.record_inbox(sender, msg_id, group_id, "done", now)
+                    return "done"
             self.safety.audit(
                 group_id,
                 "in",
@@ -6620,7 +6645,7 @@ class Engine:
             return Decision(Verdict.DROP, "connection_ending")  # the human's audit only
         return None
 
-    def queue_message(  # noqa: PLR0912, PLR0913, PLR0915
+    def queue_message(  # noqa: PLR0913, PLR0915
         self,
         group_id: str,
         body: dict[str, Any],
@@ -6670,15 +6695,7 @@ class Engine:
             _str_list(addressee) and 0 < len(addressee) <= MAX_ADDRESSEE
         ):
             raise DaemonError("bad_request", f"addressee must list 1 to {MAX_ADDRESSEE} members")
-        if kind not in KNOWN_KINDS:
-            raise DaemonError("bad_request", "unknown message kind")
-        if origin not in ("agent", "human"):
-            raise DaemonError("bad_request", "origin must be agent or human")
-        if kind in HUMAN_ONLY_KINDS and origin != "human":
-            raise DaemonError("forbidden", f"{kind} must come from the human")
-        if kind == "control.floor" and not (internal or floor_grant):
-            # The grant checks the role first (FloorService.grant).
-            raise DaemonError("bad_request", "grant the floor with POST /v0/groups/{gid}/floor")
+        _check_kind(kind, origin, internal=internal, floor_grant=floor_grant)
         body = with_instance(kind, body, instance)
         if daemon_control:
             hop, refs, task_refs = 0, [], []
