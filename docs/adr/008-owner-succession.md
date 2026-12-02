@@ -1,6 +1,6 @@
 # ADR-008: Owner succession by an admin quorum
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-02)
 - **Date:** 2026-11-29
 - **Deciders:** Marko Bocevski
 
@@ -73,6 +73,33 @@ GroupPolicy = { …, "succession": {"quorum": <int ≥ 1>} | null }
    (`unauthorized_commit`, §9.2).
 
 Only the owner may set or change `succession` (a policy change).
+
+## Settled on acceptance
+
+What the proposal left open, decided so the SPEC text and the runtime agree:
+
+- **`new_owner` needn't vote.** A vote from `new_owner` counts toward the
+  quorum like any other admin's, but the commit doesn't require one: the
+  quorum decides, and `new_owner` may then hand ownership on as any owner
+  can (§9.2).
+- **One standing vote per identity and pair.** A later vote from the same
+  identity for the same `old_owner` replaces its earlier one (the later
+  `expires_at` stands). Votes for different `new_owner`s are counted
+  separately, so a split vote reaches no quorum.
+- **A quorum the admins can't reach is allowed.** `quorum` is checked only
+  as an integer of at least 1 when it is set: admins come and go, so a
+  `quorum` above the number of admins other than the owner is accepted, and
+  the runtime tells the human that no succession can happen until there are
+  enough of them.
+- **Any instance of a voting identity can sign.** Every instance holds `IK`
+  (SPEC [§9.4](../../SPEC.md#94-multi-instance-members), "Provisioning a
+  replica"), so the vote comes from whichever
+  instance the human uses; identities, not instances, count.
+- **The human sees votes; agents don't.** A valid vote received is an event
+  for the human (`succession_vote`, with the voter, the pair and the expiry)
+  and an audit row; the succession commit is the usual `policy_changed`
+  and `member_left` events, plus `owner_succeeded` naming the votes. Agents
+  get none of the votes and see only the resulting membership.
 
 ## What it buys, and what it doesn't
 

@@ -1,6 +1,6 @@
 # ADR-009: Epoch freshness: noticing a view held back by the relay
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-02)
 - **Date:** 2026-11-29
 - **Deciders:** Marko Bocevski
 
@@ -58,6 +58,36 @@ traffic from identities other than its own.
 With `k = 2`, a removed member alone can't keep a stale member sending: it
 counts as one identity, and the relay can't forge a second. An attacker needs
 two colluding identities that were both in the old epoch.
+
+## Settled on acceptance
+
+What the proposal left open, decided so the SPEC text and the runtime agree:
+
+- **Bounds.** `interval` (`T`) is 60 to 3600 seconds, and `identities`
+  (`k`) is 1 to 16 and must be smaller than the group's member identity
+  count when it is set, or the policy change is refused. A later drop below
+  `k + 1` identities makes the group `stale` until the owner lowers `k`;
+  that is what the rule says, and the human is told why.
+- **A grace period on entering an epoch.** The rule applies from `2T` after
+  this instance entered its current epoch (merged the commit, or joined):
+  without it every commit would make every member stale at once, since
+  nobody has sent in the new epoch yet. A member held back in an old epoch
+  is in it for longer than that, which is the case the rule is for.
+- **What counts as heard.** Any message of the current epoch that decrypts
+  and authenticates counts, whatever the safety policy then does with it
+  (delivered, held, dropped as malformed or rate-limited): the evidence is
+  that another identity reached this member in this epoch, not that its
+  content was welcome.
+- **What a stale instance still sends.** Beacons, commits and proposals
+  (its own leave included), SAS ceremony messages, and the human's
+  controls. Everything else, an agent's content and its controls, waits.
+  Beacons going out is what lets a group of stale members recover.
+- **Sends while stale wait.** They stay in the outbox, in order, and go
+  once the group is fresh; the agent's send answers `queued` with
+  `stale: true`. They fail only as any queued send does (the group ends, or
+  the send expires).
+- **Beacons are spread.** Each instance sends its beacon at a random point
+  in each interval, so beacons don't arrive together after a reconnect.
 
 ## Costs and limits
 
