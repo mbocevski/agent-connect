@@ -227,6 +227,42 @@ async def test_aclose_waits_for_the_handlers_it_cancelled() -> None:
     assert rt.live_handlers() == 0
 
 
+async def test_a_handler_ignoring_its_cancellation_is_reported_and_left_running() -> None:
+    """After a timeout a handler gets the cancel grace to stop. One that
+    ignores its cancellation is left running and the adapter told once, on
+    the loop thread; aclose() gives up on it after the grace and says so."""
+    release = asyncio.Event()
+    told = asyncio.Event()
+    ignored: list[tuple[str, str]] = []
+    calls: list[str] = []
+
+    class Stubborn:
+        name = "stubborn"
+
+        async def deliver(self, d: dict[str, Any]) -> str:
+            calls.append(d["msg_id"])
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+            return "ack"
+
+        def ignored_cancel(self, group: str) -> None:
+            ignored.append((group, threading.current_thread().name))
+            told.set()
+
+    rt = ac.Runtime([Stubborn()], timeout=0.05, retry=0.01, retry_cap=0.02, cancel_grace=0.05)
+    rt.receive("g", "ac:v0:peer", "m1", "{}")
+    await asyncio.wait_for(told.wait(), WAIT)
+    assert ignored == [("g", threading.current_thread().name)]
+    assert await asyncio.wait_for(rt.aclose(grace=0.0), WAIT) is False
+    assert rt.live_handlers() >= 1
+    release.set()
+    await asyncio.wait_for(_until(lambda: rt.live_handlers() == 0), WAIT)
+    assert len(ignored) == 1
+
+
 async def test_aclose_from_inside_a_handler_schedules_it_and_returns() -> None:
     """ADR-005: a handler that closes the runtime gets False at once; the
     close ends once the handler has returned."""
