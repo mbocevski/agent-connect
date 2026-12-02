@@ -51,17 +51,20 @@ async fn the_relay_client_talks_to_the_real_relay() {
     );
     let transport = Arc::new(NativeTransport::new().unwrap());
     let timer = Arc::new(TokioTimer);
-    let (frames_tx, mut frames) = mpsc::unbounded_channel();
-    let link = Arc::new(RelayLink::new(
-        format!("ws://{addr}/v0/ws"),
-        HOST,
-        Arc::clone(&instance),
-        clock.clone() as Arc<dyn Clock>,
-        Arc::clone(&timer),
-        Arc::clone(&transport),
-        Backoff::new(0.1, 1.0, 2.0, Rng::for_test("relay-client-backoff")).unwrap(),
-        frames_tx,
-    ));
+    let (frames_tx, mut frames) = mpsc::channel(agentconnect_runtime::relay::FRAME_QUEUE);
+    let link = Arc::new(
+        RelayLink::new(
+            format!("ws://{addr}/v0/ws"),
+            HOST,
+            Arc::clone(&instance),
+            clock.clone() as Arc<dyn Clock>,
+            Arc::clone(&timer),
+            Arc::clone(&transport),
+            Backoff::new(0.1, 1.0, 2.0, Rng::for_test("relay-client-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
     let runner = Arc::clone(&link);
     let running = tokio::spawn(async move { runner.run().await });
     tokio::time::timeout(Duration::from_secs(20), link.wait_connected())
@@ -98,7 +101,8 @@ async fn the_relay_client_talks_to_the_real_relay() {
         transport,
         0,
         None,
-    );
+    )
+    .unwrap();
     let invite_id = id16(&rng);
     let expires = since_epoch.as_secs() + 3600;
     let meta = json!({
@@ -225,6 +229,30 @@ async fn the_native_transport_refuses_a_bad_request_a_huge_body_and_a_broken_str
         let _ = ws.get_mut().flush().await;
         std::future::pending::<()>().await;
     });
+    let mut conn = transport.connect(&format!("ws://{addr}/")).await.unwrap();
+    assert!(matches!(
+        conn.recv().await,
+        Err(TransportError::Connection(_))
+    ));
+}
+
+/// A message past the relay's frame cap is refused, as the Python link
+/// refuses one (websockets `max_size`): an error, not 4 MiB read into a string.
+#[tokio::test]
+async fn the_native_transport_refuses_a_frame_past_the_cap() {
+    use agentconnect_runtime::platform::{Connection, MAX_BODY, Transport, TransportError};
+    use futures_util::SinkExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let big = tokio_tungstenite::tungstenite::Message::text("x".repeat(MAX_BODY + 1));
+        let _ = ws.send(big).await;
+        std::future::pending::<()>().await;
+    });
+    let transport = NativeTransport::new().unwrap();
     let mut conn = transport.connect(&format!("ws://{addr}/")).await.unwrap();
     assert!(matches!(
         conn.recv().await,

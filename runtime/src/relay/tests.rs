@@ -4,7 +4,7 @@ use std::time::Duration;
 use agentconnect_core::Identity;
 use agentconnect_core::clock::FakeClock;
 use agentconnect_core::rng::Rng;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
 
 use super::*;
 use crate::platform::{HttpResponse, ManualTimer, MemoryTransport, Peer, TransportError};
@@ -43,7 +43,7 @@ fn running(
 ) -> (
     Arc<Link>,
     UnboundedReceiver<(String, Peer)>,
-    UnboundedReceiver<Value>,
+    Receiver<Value>,
 ) {
     running_for(w, HOST)
 }
@@ -55,22 +55,25 @@ fn running_for(
 ) -> (
     Arc<Link>,
     UnboundedReceiver<(String, Peer)>,
-    UnboundedReceiver<Value>,
+    Receiver<Value>,
 ) {
     let (transport, incoming) =
         MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
-    let (frames_tx, frames) = mpsc::unbounded_channel();
+    let (frames_tx, frames) = mpsc::channel(FRAME_QUEUE);
     let backoff = Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-backoff")).unwrap();
-    let link = Arc::new(RelayLink::new(
-        URL,
-        host,
-        Arc::clone(&w.instance),
-        w.clock.clone(),
-        Arc::clone(&w.timer),
-        Arc::new(transport),
-        backoff,
-        frames_tx,
-    ));
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            host,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            backoff,
+            frames_tx,
+        )
+        .unwrap(),
+    );
     let runner = Arc::clone(&link);
     tokio::spawn(async move { runner.run().await });
     (link, incoming, frames)
@@ -346,7 +349,8 @@ fn rest(
         Arc::new(transport),
         last_ts,
         Some(Box::new(move |ts| keep.lock().unwrap().push(ts))),
-    );
+    )
+    .unwrap();
     (r, stored)
 }
 
@@ -636,7 +640,8 @@ async fn rest_edges_an_empty_body_a_host_it_cant_sign_for_and_no_answer() {
         Arc::new(transport),
         0,
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(
         unsignable.close_door("d").await.unwrap_err().code(),
         "bad_request"
@@ -651,7 +656,8 @@ async fn rest_edges_an_empty_body_a_host_it_cant_sign_for_and_no_answer() {
         Arc::new(Hanging),
         0,
         None,
-    );
+    )
+    .unwrap();
     let hanging = Arc::new(hanging);
     let calling = Arc::clone(&hanging);
     let call = tokio::spawn(async move { calling.invite_meta("i").await });
@@ -684,4 +690,110 @@ impl crate::platform::Transport for Hanging {
     ) -> impl std::future::Future<Output = Result<HttpResponse, TransportError>> + Send {
         std::future::pending()
     }
+}
+
+#[test]
+fn a_relay_url_is_secure_unless_the_relay_is_this_machine() {
+    for ok in [
+        "wss://relay.example.org/v0/ws",
+        "wss://user@relay.example.org:8443/v0/ws",
+        "ws://localhost:8080/v0/ws",
+        "ws://127.0.0.1:8080/v0/ws",
+        "ws://[::1]:8080/v0/ws",
+    ] {
+        assert_eq!(check_relay_url(ok, "wss", "ws"), Ok(()), "{ok}");
+    }
+    for bad in [
+        "ws://relay.example.org/v0/ws",
+        "ws://10.0.0.1/v0/ws",
+        "ws://127.0.0.2/v0/ws",
+        "ws://localhost.example.org/v0/ws",
+        "https://relay.example.org/v0/ws",
+        "wss:///v0/ws",
+        "relay.example.org",
+    ] {
+        assert_eq!(
+            check_relay_url(bad, "wss", "ws").unwrap_err().code(),
+            "bad_relay_url",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        check_relay_url("http://127.0.0.1:8080", "https", "http"),
+        Ok(())
+    );
+    assert!(check_relay_url("http://relay.example.org", "https", "http").is_err());
+
+    // Neither client can be made for one.
+    let w = world("relay-url");
+    let (transport, _incoming) = MemoryTransport::new(|_| json_answer(200, &json!({})));
+    let transport = Arc::new(transport);
+    let (frames, _rx) = mpsc::channel(1);
+    let link = RelayLink::new(
+        "ws://relay.example.org/v0/ws",
+        HOST,
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        Arc::clone(&transport),
+        Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-url-backoff")).unwrap(),
+        frames,
+    );
+    assert_eq!(link.unwrap_err().code(), "bad_relay_url");
+    let rest = RelayRest::new(
+        "http://relay.example.org",
+        HOST,
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        transport,
+        0,
+        None,
+    );
+    assert_eq!(rest.unwrap_err().code(), "bad_relay_url");
+}
+
+#[tokio::test]
+async fn a_full_channel_holds_the_link_and_loses_nothing() {
+    let w = world("relay-full");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, mut frames) = mpsc::channel(2);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-full-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    let running = tokio::spawn(async move { runner.run().await });
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for seq in 0..10 {
+        say(&peer, &json!({"t": "deliver", "seq": seq}));
+    }
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    // Two wait in the channel; the link holds the third and reads no more.
+    assert_eq!(frames.len(), 2);
+    for seq in 0..10 {
+        assert_eq!(frames.recv().await.unwrap()["seq"], seq);
+    }
+    // And a link held by a full channel still stops.
+    for seq in 0..5 {
+        say(&peer, &json!({"t": "deliver", "seq": seq}));
+    }
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    link.stop();
+    running.await.unwrap();
 }

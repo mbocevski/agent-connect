@@ -4,7 +4,11 @@
 //!
 //! [`RelayLink`] keeps one authenticated WebSocket up until it is stopped,
 //! reconnecting on the [`Backoff`] through the [`Timer`] seam. Frames it
-//! receives go to the engine over a channel, in order: each carries
+//! receives go to the engine over a bounded channel, in order. While the
+//! channel is full the link stops reading the socket until the engine takes
+//! a frame, so a slow engine slows the relay's delivery instead of growing
+//! memory (the relay keeps what it hasn't delivered); answers to requests
+//! wait with it. Each frame carries
 //! [`DRAIN_KEY`] (was it queued at the relay before this connection), and
 //! the relay's `drained` becomes a [`CAUGHT_UP`] frame after the drain.
 //! `accepted` and `error` answers go to the [`RelayLink::request`] waiting
@@ -35,6 +39,8 @@ pub const MAX_FRAME: usize = 4 << 20;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a connection may take to open.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// A good size for the channel of frames to the engine.
+pub const FRAME_QUEUE: usize = 256;
 /// The challenge nonce's length (SPEC §8.2).
 pub const NONCE_LEN: usize = 32;
 /// How far ahead of the clock a REST `ts` may run before it is reset.
@@ -67,6 +73,49 @@ pub enum RelayError {
         /// Seconds until a retry, when the relay says (REST).
         retry_after: Option<u64>,
     },
+}
+
+/// Whether `host` is this machine, as the Python runtime's config decides
+/// it for a plain `ws://` relay.
+fn loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// `url` is `secure://host…`, or `plain://host…` with a loopback host (as
+/// `agentconnect.config` requires of a relay URL): never plain text to a
+/// relay off this machine.
+///
+/// # Errors
+///
+/// [`RelayError::Refused`] with `bad_relay_url`.
+pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), RelayError> {
+    let bad = |why: &str| {
+        Err(RelayError::refused(
+            "bad_relay_url",
+            format!("{why}: {url}"),
+        ))
+    };
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return bad("not a URL");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    if host.is_empty() {
+        return bad("no host");
+    }
+    if scheme == secure || (scheme == plain && loopback(host)) {
+        Ok(())
+    } else if scheme == plain {
+        bad(&format!(
+            "plain {plain}:// is only allowed for a loopback relay"
+        ))
+    } else {
+        bad(&format!("must be {secure}:// (or {plain}:// on loopback)"))
+    }
 }
 
 impl RelayError {
@@ -127,6 +176,16 @@ struct Link {
     draining: bool,
 }
 
+/// Where a frame from the relay goes.
+enum Route {
+    /// To the engine.
+    Engine(Value),
+    /// To the request waiting for this answer.
+    Answer(oneshot::Sender<Result<Value, RelayError>>, Value),
+    /// Nowhere.
+    Dropped,
+}
+
 /// Why a handshake or a connection ended.
 #[derive(Debug)]
 enum Down {
@@ -143,7 +202,7 @@ pub struct RelayLink<T: Transport, M: Timer> {
     clock: Arc<dyn Clock>,
     timer: Arc<M>,
     transport: Arc<T>,
-    frames: mpsc::UnboundedSender<Value>,
+    frames: mpsc::Sender<Value>,
     backoff: Mutex<Backoff>,
     link: Mutex<Link>,
     connected: watch::Sender<bool>,
@@ -161,9 +220,13 @@ impl<T: Transport, M: Timer> std::fmt::Debug for RelayLink<T, M> {
 
 impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     /// A link to the relay at `url` (`wss://host/v0/ws`) for `instance`,
-    /// whose relay host (SPEC §8.1.1) is `host`. Frames go to `frames`.
+    /// whose relay host (SPEC §8.1.1) is `host`. Frames go to `frames`, a
+    /// bounded channel (see the module docs; [`FRAME_QUEUE`] is a good size).
+    ///
+    /// # Errors
+    ///
+    /// `bad_relay_url` unless `url` is `wss://`, or `ws://` on loopback.
     #[allow(clippy::too_many_arguments)]
-    #[must_use]
     pub fn new(
         url: impl Into<String>,
         host: impl Into<String>,
@@ -172,10 +235,12 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         timer: Arc<M>,
         transport: Arc<T>,
         backoff: Backoff,
-        frames: mpsc::UnboundedSender<Value>,
-    ) -> Self {
-        Self {
-            url: url.into(),
+        frames: mpsc::Sender<Value>,
+    ) -> Result<Self, RelayError> {
+        let url = url.into();
+        check_relay_url(&url, "wss", "ws")?;
+        Ok(Self {
+            url,
             host: host.into(),
             instance,
             clock,
@@ -187,7 +252,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             connected: watch::Sender::new(false),
             stop: watch::Sender::new(false),
             kick: watch::Sender::new(0),
-        }
+        })
     }
 
     fn link(&self) -> std::sync::MutexGuard<'_, Link> {
@@ -289,7 +354,12 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     }
                 }
                 got = conn.recv() => match got {
-                    Ok(Some(raw)) => self.dispatch(&raw),
+                    Ok(Some(raw)) => tokio::select! {
+                        // A full channel holds the link here: it reads no
+                        // more until the engine takes a frame.
+                        () = self.dispatch(&raw) => {}
+                        () = until_stopped(&mut stopped) => return Down::Stopped,
+                    },
                     Ok(None) | Err(_) => return Down::Broken,
                 },
             }
@@ -352,43 +422,47 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         }
     }
 
-    fn dispatch(&self, raw: &str) {
+    async fn dispatch(&self, raw: &str) {
+        match self.route(raw) {
+            Route::Engine(frame) => {
+                let _ = self.frames.send(frame).await;
+            }
+            Route::Answer(waiter, frame) => {
+                let _ = waiter.send(Ok(frame));
+            }
+            Route::Dropped => {}
+        }
+    }
+
+    /// Where a frame goes: decided under the link's lock, which is released
+    /// before anything waits.
+    fn route(&self, raw: &str) -> Route {
         // Not UTF-8 JSON, nested too deep, or not an object: dropped.
         let Ok(Value::Object(mut frame)) = loads(raw.as_bytes(), MAX_PAYLOAD_DEPTH) else {
-            return;
+            return Route::Dropped;
         };
-        let t = frame.get("t").and_then(Value::as_str).map(str::to_owned);
         let mut link = self.link();
-        match t.as_deref() {
+        match frame.get("t").and_then(Value::as_str) {
+            // In order after the drain's frames: once the engine has handled
+            // it, it has seen all the relay held.
             Some("drained") => {
                 link.draining = false;
-                let connection = link.connections;
-                drop(link);
-                // In order after the drain's frames: once the engine has
-                // handled it, it has seen all the relay held.
-                let _ = self
-                    .frames
-                    .send(json!({"t": CAUGHT_UP, "connection": connection}));
-                return;
+                return Route::Engine(json!({"t": CAUGHT_UP, "connection": link.connections}));
             }
-            Some(CAUGHT_UP) => return, // never the relay's
+            Some(CAUGHT_UP) => return Route::Dropped, // never the relay's
             Some("accepted" | "error") => {
                 let msg_id = frame
                     .get("msg_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if let Some(waiter) = link.pending.remove(&msg_id) {
-                    drop(link);
-                    let _ = waiter.send(Ok(Value::Object(frame)));
-                    return;
+                    .unwrap_or_default();
+                if let Some(waiter) = link.pending.remove(msg_id) {
+                    return Route::Answer(waiter, Value::Object(frame));
                 }
             }
             _ => {}
         }
         frame.insert(DRAIN_KEY.into(), Value::Bool(link.draining));
-        drop(link);
-        let _ = self.frames.send(Value::Object(frame));
+        Route::Engine(Value::Object(frame))
     }
 
     /// The link went down: nothing more is written, and every request
@@ -521,8 +595,12 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
     /// REST calls to the relay at `base` (`https://host`) for `instance`.
     /// `last_ts` is the last `ts` a request used (stored by `on_ts`), so a
     /// restart in the same second doesn't sign the same input again.
+    ///
+    /// # Errors
+    ///
+    /// `bad_relay_url` unless `base` is `https://`, or `http://` on
+    /// loopback.
     #[allow(clippy::too_many_arguments)]
-    #[must_use]
     pub fn new(
         base: &str,
         host: impl Into<String>,
@@ -532,8 +610,9 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
         transport: Arc<T>,
         last_ts: u64,
         on_ts: Option<Box<OnTs>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RelayError> {
+        check_relay_url(base, "https", "http")?;
+        Ok(Self {
             base: base.trim_end_matches('/').to_owned(),
             host: host.into(),
             instance,
@@ -542,7 +621,7 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
             transport,
             last_ts: Mutex::new(last_ts),
             on_ts,
-        }
+        })
     }
 
     /// The next `ts`: strictly increasing, so two requests never share a

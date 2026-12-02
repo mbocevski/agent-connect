@@ -1,8 +1,17 @@
 //! The native [`Transport`]: `tokio-tungstenite` for the relay's WebSocket
 //! and `hyper` for HTTP, both over rustls with the OS's root certificates.
 //!
+//! Trust: the Python runtime's WebSocket (`websockets`) trusts the OS's
+//! store too; its REST client (`httpx`) trusts certifi's copy of Mozilla's
+//! list. Here both use the OS's store, which a host can extend for a relay
+//! behind a private CA; the Rust copy of Mozilla's list (`webpki-roots`) is
+//! under a licence the workspace doesn't take. Frames and bodies stop at
+//! [`MAX_BODY`], as the Python link's `max_size` does. Plain `ws://` and
+//! `http://` reach only a relay on this machine
+//! ([`crate::relay::check_relay_url`]).
+//!
 //! Not here yet: the HTTP proxy the Python runtime takes from the
-//! environment off loopback (ADR-011, phase 1c).
+//! environment off loopback.
 
 use std::future::Future;
 use std::time::Duration;
