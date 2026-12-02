@@ -6,10 +6,12 @@ diff."""
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from agentconnect_harness.cluster import Cluster
-from agentconnect_harness.twin import Trace, Twin, diff
+from agentconnect_harness.twin import Trace, Twin, _cell, diff
 
 
 async def two_agents_talk(cluster: Cluster) -> None:
@@ -63,21 +65,39 @@ async def test_a_run_that_differs_fails_with_the_diff(twin: Twin) -> None:
     assert any(line.startswith("+") and '"on embedded"' in line for line in changed)
 
 
-def test_ids_compare_by_where_they_appear() -> None:
-    """Random ids are renamed in order of first appearance: the same ids
-    in the same places match, whatever their values; ids that swap places
-    don't."""
-    first, second, third, fourth = "A" * 22, "B" * 22, "C" * 22, "D" * 22
+def trace(host: str, group: str, sent: str, replied: str) -> Trace:
+    """A node that sent ``sent`` in ``group``, and got a reply to it."""
+    t = Trace(host)
+    t.nodes["alice"] = {
+        "delivery": [{"group_id": group, "msg_id": replied, "reply_to": [sent]}],
+        "tables": {"outbox": [{"payload": json.dumps({"msg_id": sent}), "group_id": group}]},
+    }
+    return t
 
-    def trace(host: str, sent: str, acked: str) -> Trace:
-        t = Trace(host)
-        t.nodes["alice"] = {"delivery": [{"msg_id": sent}, {"reply_to": [acked]}]}
-        return t
 
-    assert diff(trace("a", first, first), trace("b", second, second)) == []
-    assert diff(trace("a", first, second), trace("b", third, fourth)) == []
-    assert diff(trace("a", first, first), trace("b", third, fourth)) != []
-    assert trace("a", first, second).lines() == [
-        'alice delivery: {"msg_id": "<id1>"}',
-        'alice delivery: {"reply_to": ["<id2>"]}',
+def test_random_ids_compare_by_where_they_appear() -> None:
+    """Message, event and request ids are renamed in order of first
+    appearance, JSON text included: the same ids in the same places match,
+    whatever their values; ids that swap places don't."""
+    group, one, two, three, four = (c * 22 for c in "GABCD")
+    assert diff(trace("a", group, one, two), trace("b", group, three, four)) == []
+    assert diff(trace("a", group, one, two), trace("b", group, three, three)) != []
+    assert trace("a", group, one, two).lines() == [
+        f'alice delivery: {{"group_id": "{group}", "msg_id": "<id1>", "reply_to": ["<id2>"]}}',
+        f'alice outbox: {{"group_id": "{group}", "payload": "{{\\"msg_id\\": \\"<id2>\\"}}"}}',
     ]
+
+
+def test_seeded_ids_are_compared_as_they_are() -> None:
+    """A group id (or identity, instance, mailbox or invite id) comes from
+    the seed: a port that derives it differently fails, though the random
+    ids line up."""
+    one, two = "A" * 22, "B" * 22
+    assert diff(trace("a", "G" * 22, one, two), trace("b", "H" * 22, one, two)) != []
+
+
+def test_byte_columns_compare_by_length() -> None:
+    assert _cell(b"\x00" * 48) == "<blob 48 bytes>"
+    assert _cell(bytearray(3)) == "<blob 3 bytes>"
+    assert _cell("text") == "text"
+    assert _cell(7) == 7

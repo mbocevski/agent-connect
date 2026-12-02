@@ -9,10 +9,14 @@ format is the same on every host: ADR-011, "no data migration"). Each run
 has a relay of its own, so the seeded group ids of one run don't meet the
 other's. A mismatch fails as a diff of the two traces.
 
-Keys, identities, instances and group ids come from the seed. Message,
-event and request ids are random on every host, so the trace renames each
-16-byte id to ``<idN>`` in order of first appearance: two runs match when
-they use the same ids in the same places, whatever the random values.
+Keys, identities, instances, group, mailbox and invite ids come from the
+seed, and are compared as they are. Message, event and request ids are
+random on every host: the trace finds them by field (``msg_id``,
+``event_id``, ``request_id``, in JSON text columns too) and renames each to
+``<idN>`` in order of first appearance, wherever it appears. Two runs match
+when they use the same ids in the same places, whatever the random values.
+Byte columns are compared by length (``<blob N bytes>``): what is in them is
+ciphertext or keys, random by design.
 """
 
 from __future__ import annotations
@@ -36,10 +40,13 @@ Scenario = Callable[[Cluster], Awaitable[None]]
 
 #: The tables a differential scenario compares unless it names its own: what
 #: a group and its messages leave behind.
-TABLES = ("groups", "members", "inbox", "outbox", "transcript", "events")
+TABLES = ("groups", "members", "inbox", "outbox", "transcript", "events", "audit", "kv")
 
-#: A 16-byte id in base64url without padding, standing alone.
-_ID = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{22}(?![A-Za-z0-9_-])")
+#: The fields whose values are random on every host.
+RANDOM_FIELDS = frozenset({"msg_id", "event_id", "request_id"})
+
+#: A token that could be an id, standing alone.
+_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")
 
 
 @dataclass
@@ -52,21 +59,46 @@ class Trace:
 
     def lines(self) -> list[str]:
         """One line per item, in a stable order, for a readable diff, with
-        each id renamed in order of first appearance."""
+        each random id renamed in order of first appearance."""
         out: list[str] = []
+        random_ids: set[str] = set()
         for name in sorted(self.nodes):
             for section, items in self.nodes[name].items():
                 if isinstance(items, dict):
                     for table, rows in items.items():
                         out.extend(f"{name} {table}: {_line(r)}" for r in rows)
+                        random_ids.update(_random_ids(rows))
                 else:
                     out.extend(f"{name} {section}: {_line(i)}" for i in items)
+                    random_ids.update(_random_ids(items))
         names: dict[str, str] = {}
 
         def rename(m: re.Match[str]) -> str:
-            return names.setdefault(m.group(0), f"<id{len(names) + 1}>")
+            token = m.group(0)
+            if token not in random_ids:
+                return token
+            return names.setdefault(token, f"<id{len(names) + 1}>")
 
-        return [_ID.sub(rename, line) for line in out]
+        return [_TOKEN.sub(rename, line) for line in out]
+
+
+def _random_ids(value: Any) -> Iterable[str]:
+    """The values of :data:`RANDOM_FIELDS` anywhere in ``value``, JSON text
+    included."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k in RANDOM_FIELDS and isinstance(v, str):
+                yield v
+            else:
+                yield from _random_ids(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _random_ids(v)
+    elif isinstance(value, str) and value[:1] in "{[":
+        try:
+            yield from _random_ids(json.loads(value))
+        except ValueError:
+            return
 
 
 def _line(value: Any) -> str:
@@ -94,10 +126,17 @@ def dump(data_dir: Path, tables: Iterable[str]) -> dict[str, list[dict[str, Any]
         for table in tables:
             columns = [str(c[1]) for c in db.query(f"PRAGMA table_info({table})", [])]
             rows = db.query(f"SELECT * FROM {table} ORDER BY rowid", [])  # noqa: S608 - our table names
-            out[table] = [dict(zip(columns, row, strict=True)) for row in rows]
+            out[table] = [{c: _cell(v) for c, v in zip(columns, row, strict=True)} for row in rows]
         return out
     finally:
         db.close()
+
+
+def _cell(value: Any) -> Any:
+    """A column's value as compared: bytes by their length only."""
+    if isinstance(value, bytes | bytearray):
+        return f"<blob {len(value)} bytes>"
+    return value
 
 
 class Twin:

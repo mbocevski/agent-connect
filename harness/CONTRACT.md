@@ -37,21 +37,27 @@ stay as they are and every runtime runs them.
 
 A scenario can also be run on two hosts and their traces compared
 (`agentconnect_harness.twin`, the `twin` fixture). Both runs get the same
-seed, so the same keys, identities, instances and group ids, and the same
-fake clock start. Each run has a relay of its own. A run's trace is, per
-node:
+seed, so the same keys, identities, instances and group, mailbox and invite
+ids, and the same fake clock start. Each run has a relay of its own. A
+run's trace is, per node:
 
 - the events and deliveries its adapter got;
-- the rows of the tables the ported paths own (`groups`, `members`,
-  `inbox`, `outbox`, `transcript` and `events` unless the test names
-  others), read from the data directory once the nodes have stopped. MLS
-  state, and its randomness, is in the core's own database, which isn't
-  read.
+- the rows of the tables the ported paths own, read from the data
+  directory once the nodes have stopped: `groups`, `members`, `inbox`,
+  `outbox`, `transcript`, `events`, `audit` and `kv`, unless the test names
+  others. The tables of later paths join the list as each path is ported
+  (`approvals`, `joins`, `invites`, `auto_connections`, `succession_votes`,
+  `hops` and the rest). MLS state, and its randomness, is in the core's own
+  database, which isn't read.
 
-Message, event and request ids are random on every host, so each is
-renamed to `<idN>` in order of first appearance: two runs match when they
-use the same ids in the same places. A mismatch fails with the unified diff
-of the two traces.
+Seeded values are compared as they are, so a port that derives them
+differently fails. Message, event and request ids are random on every host:
+the trace finds them by field (`msg_id`, `event_id`, `request_id`, inside
+JSON text columns too) and renames each to `<idN>` in order of first
+appearance, wherever it appears. Two runs match when they use the same ids
+in the same places. Byte columns hold ciphertext or keys, random by design,
+and are compared by length (`<blob N bytes>`). A mismatch fails with the
+unified diff of the two traces.
 
 `twin.compare(scenario)` compares `daemon` with `rust`. A test that does
 carries `@pytest.mark.differential` and, like every `rust` item, is
