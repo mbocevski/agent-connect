@@ -11,29 +11,9 @@
 use serde_json::Value;
 
 use crate::inbound::{BoxFuture, Failure};
-
-/// The safety policy's decision on an inbound message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Decision {
-    /// `deliver`, `deliver_as_context`, `hold_for_approval` or `drop`.
-    pub verdict: String,
-    /// Why, for the audit (empty: no reason).
-    pub reason: String,
-}
-
-/// What the runtime makes of an application message for its adapters
-/// (`Engine._make_delivery`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Made {
-    /// The delivery, as the inbox keeps it; `None`: it is dropped.
-    pub delivery: Option<Value>,
-    /// The policy's decision.
-    pub decision: Decision,
-    /// The inner message's kind, for the audit.
-    pub kind: String,
-    /// Its SPEC §10.3 hop, if it counts for the loop guard.
-    pub hop: Option<i64>,
-}
+use crate::make::Made;
+use crate::policy::{Decision, Verdict};
+use crate::pyjson::Json;
 
 /// The runtime's side of [`effects`].
 pub trait Effects {
@@ -43,12 +23,8 @@ pub trait Effects {
     /// # Errors
     ///
     /// The store's failure.
-    fn record(
-        &self,
-        state: &str,
-        delivery: Option<&Value>,
-        hop: Option<i64>,
-    ) -> Result<(), Failure>;
+    fn record(&self, state: &str, delivery: Option<&Json>, hop: Option<u64>)
+    -> Result<(), Failure>;
 
     /// Emit an event about the group.
     fn emit<'a>(&'a self, kind: &'a str, data: Value) -> BoxFuture<'a, Result<(), Failure>>;
@@ -89,10 +65,10 @@ pub trait Effects {
     ) -> Result<(), Failure>;
 
     /// The most agent turns the group allows (SPEC §10.3).
-    fn max_turns(&self) -> i64;
+    fn max_turns(&self) -> u64;
 
     /// The loop guard trips: the group is paused (SPEC §10.3).
-    fn loop_guard<'a>(&'a self, identity: &'a str, hop: i64) -> BoxFuture<'a, Result<(), Failure>>;
+    fn loop_guard<'a>(&'a self, identity: &'a str, hop: u64) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// The floor grant the message carries, if any (`_floor_inner`).
     fn floor_grant(&self, event: &Value) -> Option<Value>;
@@ -113,14 +89,14 @@ pub trait Effects {
     fn violation(&self, identity: &str, reason: &str) -> Result<Option<Value>, Failure>;
 
     /// Hold the message for the human's approval.
-    fn hold<'a>(&'a self, delivery: &'a Value, size: usize) -> BoxFuture<'a, Result<(), Failure>>;
+    fn hold<'a>(&'a self, delivery: &'a Json, size: usize) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Keep the message in the group's transcript.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn transcribe(&self, identity: &str, delivery: &Value) -> Result<(), Failure>;
+    fn transcribe(&self, identity: &str, delivery: &Json) -> Result<(), Failure>;
 
     /// Wake the delivery workers once the transaction commits.
     fn defer_wake(&self);
@@ -241,9 +217,12 @@ async fn application<E: Effects + ?Sized>(
         }
         return Ok("dropped".into());
     };
-    let held = made.decision.verdict == "hold_for_approval";
+    let held = made.decision.verdict == Verdict::HoldForApproval;
     let state = if held { "held" } else { "pending" };
-    let hop = delivery.get("hop").and_then(Value::as_i64);
+    let hop = match delivery.get("hop") {
+        Some(Json::Number(n)) => n.as_u64(),
+        _ => None,
+    };
     e.record(state, Some(&delivery), hop)?;
     if held {
         e.hold(&delivery, size).await?;
@@ -251,16 +230,18 @@ async fn application<E: Effects + ?Sized>(
         e.transcribe(identity, &delivery)?;
         e.defer_wake();
     }
-    if delivery.get("kind").and_then(Value::as_str) == Some("control.close") {
+    if delivery.get("kind") == Some(&Json::String("control.close".into())) {
         // SPEC §7.3: the owner asks everyone to leave; leaving is the
         // human's decision.
         e.close_pending()?;
-        let reason = delivery
-            .get("body")
-            .and_then(|b| b.get("reason"))
-            .and_then(Value::as_str)
-            .map_or_else(String::new, |r| first_chars(r, 200));
-        let sender = text(&delivery, &["sender", "identity"]);
+        let reason = match delivery.get("body").and_then(|b| b.get("reason")) {
+            Some(Json::String(r)) => first_chars(r, 200),
+            _ => String::new(),
+        };
+        let sender = match delivery.get("sender").and_then(|s| s.get("identity")) {
+            Some(Json::String(s)) => s.clone(),
+            _ => String::new(),
+        };
         e.emit(
             "close_requested",
             serde_json::json!({"sender": sender, "reason": reason}),
