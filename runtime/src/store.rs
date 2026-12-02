@@ -101,6 +101,7 @@ fn assignments(
 }
 
 pub mod doors;
+pub mod events;
 pub mod inbox;
 pub mod listings;
 
