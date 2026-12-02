@@ -345,6 +345,7 @@
 "test_knocks.py::test_a_search_goes_only_to_a_pinned_directory" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_search_keeps_only_what_names_a_listing" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_search_names_listings_to_inspect_and_drops_the_badge" = "uses Engine from agentconnect.runtime.engine"
+"test_knocks.py::test_a_search_result_is_cut_to_a_listings_caps" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_search_the_directory_fails_is_a_directory_error" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_sender_failing_checks_is_cut_off_for_the_hour" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_used_key_package_is_dropped" = "uses Engine from agentconnect.runtime.engine"

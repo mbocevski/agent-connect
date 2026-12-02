@@ -762,6 +762,31 @@ async def test_a_search_keeps_only_what_names_a_listing(world: World) -> None:
     }
 
 
+async def test_a_search_result_is_cut_to_a_listings_caps(world: World) -> None:
+    """A directory can't push more into the agent's context than a listing
+    could: text is cut to the listing's caps, and an identity, fingerprint
+    or door state that isn't one is left out."""
+    k = world.node("knocker")
+    huge = {
+        "name": "a-listing",
+        "identity": "ac:v0:" + "A" * 10_000,
+        "fingerprint": "F" * 10_000,
+        "door": {"state": "open" * 1000},
+        "card": {
+            "name": "N" * 10_000,
+            "description": "D" * 100_000,
+            "skills": ["S" * 1000] * 100,
+        },
+    }
+    world.directory.search_answer = httpx.Response(200, json={"results": [huge]})
+    (result,) = (await k.knocks.search(None, None, None))["results"]
+    assert (result["identity"], result["fingerprint"], result["door"]) == ("", "", "")
+    assert result["display_name"] == "N" * 80
+    assert result["description"] == "D" * 500
+    assert result["skills"] == ["S" * 80] * 16
+    assert len(json.dumps(result)) < 3000
+
+
 @pytest.mark.parametrize(
     ("answer", "detail"),
     [

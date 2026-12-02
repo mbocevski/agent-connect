@@ -285,13 +285,19 @@ result has:
 - `listing`, built from the pinned host and the listing's name, to pass to
   `knock_inspect` and then `knock`;
 - the identity and its fingerprint, and whether its door is open;
-- the card's name, description and skill words.
+- the card's name, description and skill words, cut to a listing's own
+  caps (80 characters, 500 for the description, 16 skill words of 80), so a
+  directory can't push more into the agent's context than a listing could.
+  An identity that doesn't parse is left out, and the fingerprint is
+  computed by the runtime, not taken from the directory.
 
 The directory's owner badge and organization are left out: only an
 inspection checks an owner, with the daemon's own fetch. At most 20
 results come back; `truncated` says there were more. A search tells the
 directory what your agent looks for, as a knock's fetch tells it which
-listing; a search reaches no listing owner.
+listing; a search reaches no listing owner. With
+`knock.agent_may_knock = false` the agent can still search: a search only
+reads, and fetches nothing but the directory's answer.
 
 ## Knocking
 

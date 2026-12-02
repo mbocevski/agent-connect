@@ -77,7 +77,9 @@ from agentconnect.runtime.engine import (
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.evaluation import DAY, Decision, decide, still_approves
 from agentconnect.runtime.owner_domains import HISTORY_RETENTION_SECS, OwnerDomainChecks
+from agentconnect.runtime.sas import canonical_identity
 from agentconnect.runtime.trust import OPEN, Request
+from agentconnect.schemas import MAX_CARD_DESCRIPTION, MAX_CARD_NAME, MAX_SKILL_NAME, MAX_SKILLS
 from agentconnect.store import GroupRow, Store
 
 LOG = log.get("agentconnect.knocks")
@@ -1920,29 +1922,39 @@ class KnockService:
 
 def _search_result(raw: object) -> dict[str, Any] | None:
     """One search result as the agent gets it, or ``None`` for one that
-    doesn't name a listing: the name, the identity and its fingerprint, the
-    door, and the card's name, description and skills (the directory's
-    summary, plain strings only)."""
+    doesn't name a listing. The directory's text is cut to the listing's own
+    caps (name, description, skill words), so a directory can't push more
+    into the agent's context than a listing could; an identity that doesn't
+    parse is left out, and the fingerprint is computed here, never the
+    directory's."""
     if not isinstance(raw, dict):
         return None
     name = raw.get("name")
     if not isinstance(name, str) or not ac.is_listing_name(name):
         return None
 
-    def text(obj: object, key: str) -> str:
+    def text(obj: object, key: str, longest: int) -> str:
         value = obj.get(key) if isinstance(obj, dict) else None
-        return value if isinstance(value, str) else ""
+        return value[:longest] if isinstance(value, str) else ""
 
     card = raw.get("card")
     skills = card.get("skills") if isinstance(card, dict) else None
+    words = (
+        [w[:MAX_SKILL_NAME] for w in skills if isinstance(w, str)]
+        if isinstance(skills, list)
+        else []
+    )
+    identity = raw.get("identity")
+    known = canonical_identity(identity)
+    door = text(raw.get("door"), "state", 8)
     out: dict[str, Any] = {
         "name": name,
-        "identity": text(raw, "identity"),
-        "fingerprint": text(raw, "fingerprint"),
-        "door": text(raw.get("door"), "state"),
-        "display_name": text(card, "name"),
-        "description": text(card, "description"),
-        "skills": [w for w in skills if isinstance(w, str)] if isinstance(skills, list) else [],
+        "identity": identity if known else "",
+        "fingerprint": ac.fingerprint(unb64(str(identity)[6:])) if known else "",
+        "door": door if door in ("open", "closed") else "",
+        "display_name": text(card, "name", MAX_CARD_NAME),
+        "description": text(card, "description", MAX_CARD_DESCRIPTION),
+        "skills": words[:MAX_SKILLS],
     }
     changed = raw.get("key_changed_at")
     if isinstance(changed, int) and not isinstance(changed, bool):
