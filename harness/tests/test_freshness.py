@@ -298,7 +298,9 @@ async def test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told(
     other member's human is told once, not to the agent."""
     nodes, gid = await cluster.group(3)
     a, b, c = nodes
-    ahead = T  # more than S = T / 2
+    # Far more than S = T / 2: the test's ticks don't wait for receivers,
+    # so a beacon may be processed a few ticks after it was sealed.
+    ahead = 20 * T
 
     def seal(inner: dict[str, Any], epoch: int) -> None:
         if inner.get("kind") == "control.beacon":
