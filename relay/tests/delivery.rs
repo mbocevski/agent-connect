@@ -231,6 +231,72 @@ async fn application_messages_get_a_one_epoch_grace_window() {
     );
 }
 
+/// SPEC §8.3, "Order on the connection": an answer to a client's request is
+/// written only after every message stored for that client before the request
+/// was handled. B sends requests back to back (so the next one is readable
+/// while it is being answered) and A stores a message for B meanwhile; the
+/// request B sends after A's message was accepted is answered after that
+/// message was delivered, however many answers are still owed.
+#[tokio::test]
+async fn an_answer_follows_every_message_stored_before_its_request() {
+    let h = Harness::start().await;
+    let mut a = h.client(1).await;
+    let mut b = h.client(2).await;
+    let gid = make_group(&mut a, &[&b]).await;
+    a.deliver().await;
+    for i in 0..300_usize {
+        let burst: Vec<Value> = (0..4).map(|_| b.envelope("application", &gid, 1)).collect();
+        for env in &burst {
+            b.send_raw(&json!({"t": "send", "env": env})).await;
+        }
+        let m = a.envelope("application", &gid, 1);
+        assert_eq!(a.send(&m).await["t"], "accepted", "message {i}");
+        // Stored now: a request sent from here is handled after it.
+        let last = b.envelope("application", &gid, 1);
+        b.send_raw(&json!({"t": "send", "env": last})).await;
+        let mut after = Vec::new();
+        for _ in 0..=burst.len() {
+            let (reply, delivers) = b.reply_after_delivers().await;
+            assert_eq!(reply["t"], "accepted", "round {i}");
+            after.push(delivers);
+        }
+        assert!(
+            after[burst.len()] > i,
+            "round {i}: the answer to a request made after A's message was accepted \
+             came before the message (delivers before each answer: {after:?})"
+        );
+    }
+}
+
+/// A long drain does not starve a request: B sends requests while a drain
+/// of hundreds of stored messages is being written. Every answer arrives, in
+/// the order of its request, after the drain's messages.
+#[tokio::test]
+async fn requests_made_during_a_long_drain_are_answered_after_it() {
+    let h = Harness::start().await;
+    let mut a = h.client(1).await;
+    let b = h.client(2).await;
+    let mut b_key = None;
+    let gid = make_group(&mut a, &[&b]).await;
+    a.deliver().await;
+    b_key.replace(b.disconnect().await);
+    for _ in 0..400 {
+        let m = a.envelope("application", &gid, 1);
+        assert_eq!(a.send(&m).await["t"], "accepted");
+    }
+    let mut b = Client::connect(h.addr, b_key.unwrap()).await;
+    let sent: Vec<Value> = (0..5).map(|_| b.envelope("application", &gid, 1)).collect();
+    for env in &sent {
+        b.send_raw(&json!({"t": "send", "env": env})).await;
+    }
+    for env in &sent {
+        let (reply, delivers) = b.reply_after_delivers().await;
+        assert_eq!(reply["t"], "accepted");
+        assert_eq!(reply["msg_id"], env["msg_id"]);
+        assert_eq!(delivers, 400, "an answer came before the drain ended");
+    }
+}
+
 #[tokio::test]
 async fn application_at_epoch_zero_has_no_grace_underflow() {
     let h = Harness::start().await;

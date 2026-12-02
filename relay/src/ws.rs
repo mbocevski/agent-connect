@@ -311,6 +311,11 @@ struct Conn<'r, S: Store> {
     /// Acks: delayed over the rate, so they never use up the requests'
     /// tokens and are never refused.
     acks: Bucket,
+    /// True while a batch of stored messages is being written: the answers to
+    /// requests that arrive meanwhile wait in `held` until it is over, so none
+    /// overtakes a message stored before its request was handled.
+    batching: bool,
+    held: Vec<String>,
 }
 
 /// True if `notify` holds a stored wake-up (and takes it), without waiting.
@@ -348,6 +353,8 @@ impl<'r, S: Store> Conn<'r, S> {
             closing: None,
             requests: Bucket::new(limits, now),
             acks: Bucket::new(limits, now),
+            batching: false,
+            held: Vec::new(),
         }
     }
 
@@ -425,9 +432,31 @@ impl<'r, S: Store> Conn<'r, S> {
         mailbox
     }
 
-    /// Send every queued message after `last_seq`, oldest first, one batch
-    /// (at most [`BATCH`] messages and `drain_batch_bytes`) at a time.
+    /// Send every queued message after `last_seq` (see [`Conn::write_stored`]),
+    /// then the answers that were held back meanwhile.
     async fn flush(&mut self, registration: &crate::relay::Registration) -> bool {
+        self.batching = true;
+        let written = self.write_stored(registration).await;
+        self.batching = false;
+        written && self.write_held().await
+    }
+
+    /// The answers held while a batch was written, in the order of their
+    /// requests.
+    async fn write_held(&mut self) -> bool {
+        for text in std::mem::take(&mut self.held) {
+            if !self.send(Message::text(text)).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Send every queued message after `last_seq`, oldest first, one batch
+    /// (at most [`BATCH`] messages and `drain_batch_bytes`) at a time. Answers
+    /// to requests handled meanwhile are held (`batching`): the caller writes
+    /// them once this returns.
+    async fn write_stored(&mut self, registration: &crate::relay::Registration) -> bool {
         let cap = self.limits.drain_batch_bytes;
         // A batch cut short by the byte cap holds more than `cap` minus one
         // message (a frame at most); a smaller one means the queue is empty.
@@ -490,7 +519,7 @@ impl<'r, S: Store> Conn<'r, S> {
             () = std::future::ready(()) => None,
         };
         if let Some(m) = ready
-            && self.on_message(m).await == Flow::Stop
+            && self.on_message(m, None).await == Flow::Stop
         {
             return Flow::Stop;
         }
@@ -608,7 +637,14 @@ impl<'r, S: Store> Conn<'r, S> {
     }
 
     /// Handle one thing read from the socket.
-    async fn on_message(&mut self, incoming: Option<Result<Message, axum::Error>>) -> Flow {
+    /// `live` is the registration while the connection is in its live loop: a
+    /// request's answer then waits for the messages stored before the request
+    /// was handled (SPEC section 8.3, "Order on the connection").
+    async fn on_message(
+        &mut self,
+        incoming: Option<Result<Message, axum::Error>>,
+        live: Option<&crate::relay::Registration>,
+    ) -> Flow {
         let msg = match incoming {
             Some(Ok(Message::Close(_)) | Err(_)) | None => return Flow::Stop,
             Some(Ok(m)) => m,
@@ -634,11 +670,11 @@ impl<'r, S: Store> Conn<'r, S> {
                     } else if self.requests.take(now).is_err() {
                         self.relay.metrics().frame_rate_limited();
                         let corr = peek(text.as_str()).1;
-                        return self.rate_limited(corr).await;
+                        return self.rate_limited(corr, live).await;
                     }
                 }
                 match parse_client_frame(text.as_str(), frame_max) {
-                    Ok(frame) => return self.handle(frame).await,
+                    Ok(frame) => return self.handle(frame, live).await,
                     Err((code, detail)) => {
                         self.relay.error_frame(None, RelayError::new(code, detail))
                     }
@@ -649,7 +685,7 @@ impl<'r, S: Store> Conn<'r, S> {
                 self.active();
                 if self.requests.take(now).is_err() {
                     self.relay.metrics().frame_rate_limited();
-                    return self.rate_limited(None).await;
+                    return self.rate_limited(None, live).await;
                 }
                 self.relay.error_frame(
                     None,
@@ -672,7 +708,7 @@ impl<'r, S: Store> Conn<'r, S> {
             }
             Message::Close(_) => return Flow::Continue,
         };
-        self.reply(&reply).await
+        self.answer(&reply, live).await
     }
 
     /// A ping, or a pong nobody asked for: allowed at the frame rate.
@@ -684,15 +720,23 @@ impl<'r, S: Store> Conn<'r, S> {
         self.end(CLOSE_POLICY, "frame_rate")
     }
 
-    async fn rate_limited(&mut self, corr: Option<String>) -> Flow {
+    async fn rate_limited(
+        &mut self,
+        corr: Option<String>,
+        live: Option<&crate::relay::Registration>,
+    ) -> Flow {
         let e = self.relay.error_frame(
             corr,
             RelayError::new(ErrorCode::RateLimited, "frame rate exceeded"),
         );
-        self.reply(&e).await
+        self.answer(&e, live).await
     }
 
     async fn reply(&mut self, frame: &ServerFrame) -> Flow {
+        if self.batching {
+            self.held.push(frame.to_json());
+            return Flow::Continue;
+        }
         if self.send_frame(frame).await {
             Flow::Continue
         } else {
@@ -700,7 +744,11 @@ impl<'r, S: Store> Conn<'r, S> {
         }
     }
 
-    async fn handle(&mut self, frame: ClientFrame) -> Flow {
+    async fn handle(
+        &mut self,
+        frame: ClientFrame,
+        live: Option<&crate::relay::Registration>,
+    ) -> Flow {
         let (reply, knock) = self
             .relay
             .handle_deferred(&self.mailbox, self.ip, frame)
@@ -712,9 +760,38 @@ impl<'r, S: Store> Conn<'r, S> {
             self.relay.queue_knock(knock, self.source);
         }
         match reply {
-            Some(reply) => self.reply(&reply).await,
+            Some(reply) => self.answer(&reply, live).await,
             None => Flow::Continue,
         }
+    }
+
+    /// Write an answer to a request. In the live loop every message stored
+    /// before the request was handled goes out first: the select there takes
+    /// a readable request before a stored message, so without this an answer
+    /// overtook messages stored earlier. The answers to requests that arrive
+    /// while those are written follow this one, in the order of their
+    /// requests.
+    async fn answer(
+        &mut self,
+        reply: &ServerFrame,
+        live: Option<&crate::relay::Registration>,
+    ) -> Flow {
+        let Some(registration) = live else {
+            // Inside a batch: held until it is written.
+            return self.reply(reply).await;
+        };
+        self.batching = true;
+        // Boxed: writing the stored messages handles requests between them,
+        // which are answered here (held, as `registration` isn't passed).
+        let written = Box::pin(self.write_stored(registration)).await;
+        self.batching = false;
+        if !written {
+            return Flow::Stop;
+        }
+        if self.reply(reply).await == Flow::Stop || !self.write_held().await {
+            return Flow::Stop;
+        }
+        Flow::Continue
     }
 
     /// Live traffic, until the connection ends.
@@ -724,7 +801,7 @@ impl<'r, S: Store> Conn<'r, S> {
             let next_ping = self.next_ping;
             let flow = tokio::select! {
                 biased;
-                incoming = self.socket.recv() => self.on_message(incoming).await,
+                incoming = self.socket.recv() => self.on_message(incoming, Some(registration)).await,
                 () = registration.replaced.notified() => self.replaced(),
                 () = self.kick.notified() => self.evicted(),
                 () = self.rx.evict.notified() => self.shed(),

@@ -1578,6 +1578,17 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   instance that stays unresponsive. A direct send to a full mailbox (a `join`
   to the inviter) and a Welcome are instead refused with `quota_exceeded`.
 
+- **Order on the connection:** the relay writes the answer to a client's
+  request (`accepted`, an error) only after every message it stored for that
+  client before it handled the request. An answer therefore never overtakes a
+  `deliver` that was stored earlier, whatever the client sent meanwhile. A
+  client may rely on it: when the answer to its own `commit` arrives, every
+  message the relay had stored for it before accepting that commit has already
+  arrived on the same connection. A relay that breaks this order can make
+  application messages unreadable to a member that merged the commit first (the
+  grace window is one epoch, above), a denial of service a relay already has;
+  it reveals nothing.
+
 - **Logging:** the relay MUST NOT log `ct`, and MUST NOT log fragments or
   secrets, nor client addresses. Identifiers in logs SHOULD be replaced
   by a keyed hash under a key the relay draws at random when it starts
