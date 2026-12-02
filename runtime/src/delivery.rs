@@ -18,20 +18,21 @@
 //!   holds up only that group.
 //! - **Timeouts.** A handler that hasn't reported within the timeout is
 //!   cancelled (its future dropped) and the delivery is retried.
-//! - **Close waits.** [`Deliveries::close`] stops the workers, cancels the
-//!   handlers still running, and returns only once [`Adapter::idle`] says
-//!   they have stopped (spike A, condition 4), or the grace has passed.
+//! - **Close waits.** [`Deliveries::close`] stops handing deliveries over,
+//!   gives the handlers still running the grace to finish, cancels those
+//!   that haven't, and returns only once [`Adapter::idle`] says they have
+//!   stopped (spike A, condition 4). A handler that closes the runtime and
+//!   then returns is never cancelled for it.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use agentconnect_core::clock::Clock;
 use agentconnect_core::rng::Rng;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::backoff::{Backoff, BackoffError};
 use crate::platform::{Spawn, Timer};
@@ -138,9 +139,10 @@ struct Shared<I, C, T> {
     settings: Settings,
     /// Seeds each worker's own backoff jitter.
     rng: Rng,
-    closing: AtomicBool,
-    /// Wakes every worker when the runtime closes.
-    closed: Notify,
+    /// No new hand-over: workers finish what they have, then stop.
+    stop: watch::Sender<bool>,
+    /// Drop the hand-overs still running: their handlers are cancelled.
+    cancel: watch::Sender<bool>,
     /// One wake per (group, adapter index): a new delivery for it.
     wakes: Mutex<HashMap<(String, usize), Arc<Notify>>>,
 }
@@ -190,8 +192,8 @@ impl<I: Inbox, C: Clock + Send + Sync + 'static, T: Timer + 'static> Deliveries<
                 timer,
                 settings,
                 rng,
-                closing: AtomicBool::new(false),
-                closed: Notify::new(),
+                stop: watch::Sender::new(false),
+                cancel: watch::Sender::new(false),
                 wakes: Mutex::new(HashMap::new()),
             }),
         })
@@ -229,25 +231,25 @@ impl<I: Inbox, C: Clock + Send + Sync + 'static, T: Timer + 'static> Deliveries<
         }
     }
 
-    /// Stop the workers and cancel the handlers still running, then wait
-    /// until every adapter is idle, at most `grace` by the timer: spike A's
-    /// condition 4, so nothing of a handler outlives the runtime.
+    /// Stop handing deliveries over and give the handlers still running
+    /// `grace` (by the timer) to finish; cancel those that haven't, and
+    /// wait until they have stopped: spike A's condition 4, so nothing of a
+    /// handler outlives the runtime.
     pub async fn close(&self, grace: Duration) {
         let shared = &self.shared;
-        shared.closing.store(true, Ordering::SeqCst);
-        shared.closed.notify_waiters();
-        for wake in lock(&shared.wakes).values() {
-            wake.notify_one();
-        }
+        shared.stop.send_replace(true);
         let deadline = shared.clock.now() + grace;
-        let idle = async {
-            for adapter in &shared.adapters {
-                adapter.idle().await;
-            }
-        };
         tokio::select! {
-            () = idle => {}
+            () = self.idle() => return,
             () = shared.timer.sleep_until(deadline) => {}
+        }
+        shared.cancel.send_replace(true);
+        self.idle().await;
+    }
+
+    async fn idle(&self) {
+        for adapter in &self.shared.adapters {
+            adapter.idle().await;
         }
     }
 }
@@ -261,13 +263,14 @@ async fn worker<I: Inbox, C: Clock, T: Timer>(
 ) {
     let wake = shared.wake(&group, adapter);
     let name = shared.adapters[adapter].name().to_owned();
+    let (mut stop, mut cancel) = (shared.stop.subscribe(), shared.cancel.subscribe());
     let mut after = 0_u64;
-    while !shared.closing.load(Ordering::SeqCst) {
+    while !*stop.borrow() {
         let notified = wake.notified();
         let Some(delivery) = shared.inbox.next(&group, &name, after) else {
             tokio::select! {
                 () = notified => {}
-                () = shared.closed.notified() => {}
+                _ = stop.wait_for(|s| *s) => return,
             }
             continue;
         };
@@ -276,7 +279,7 @@ async fn worker<I: Inbox, C: Clock, T: Timer>(
         let outcome = tokio::select! {
             outcome = shared.adapters[adapter].deliver(delivery) => Some(outcome),
             () = shared.timer.sleep_until(deadline) => None, // the handler is dropped: cancelled
-            () = shared.closed.notified() => return,
+            _ = cancel.wait_for(|c| *c) => return,
         };
         match outcome {
             Some(outcome @ (Outcome::Ack | Outcome::Dropped)) => {
@@ -288,7 +291,7 @@ async fn worker<I: Inbox, C: Clock, T: Timer>(
                 let until = shared.clock.now() + backoff.next_duration();
                 tokio::select! {
                     () = shared.timer.sleep_until(until) => {}
-                    () = shared.closed.notified() => return,
+                    _ = stop.wait_for(|s| *s) => return,
                 }
             }
         }

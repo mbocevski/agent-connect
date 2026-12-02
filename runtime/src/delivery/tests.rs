@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentconnect_core::clock::FakeClock;
 use tokio::sync::oneshot;
@@ -58,6 +58,9 @@ struct FakeAdapter {
     stopped: Arc<Notify>,
     /// Released by the test: cancelled handlers may finish stopping.
     stop_gate: Arc<Notify>,
+    /// Messages whose handler acks only once the test releases `hold_gate`.
+    held: Mutex<Vec<String>>,
+    hold_gate: Arc<Notify>,
 }
 
 impl FakeAdapter {
@@ -102,9 +105,15 @@ impl Adapter for Arc<FakeAdapter> {
             self.stopped.clone(),
             self.stop_gate.clone(),
         );
+        let hold = lock(&self.held)
+            .contains(&delivery.msg_id)
+            .then(|| self.hold_gate.clone());
         running.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
-            if let Some(outcome) = answer {
+            if let Some(hold) = hold {
+                hold.notified().await;
+                let _ = done_tx.send(Outcome::Ack);
+            } else if let Some(outcome) = answer {
                 let _ = done_tx.send(outcome);
             } else {
                 let _ = cancel_rx.await;
@@ -262,16 +271,23 @@ async fn a_new_delivery_wakes_its_group() {
     assert_eq!(calls(&s), ["late"]);
 }
 
-/// Spike A, condition 4: close returns only once the handlers it cancelled
-/// have stopped, not when its own workers have.
+/// Spike A, condition 4: a handler still running when the grace is over
+/// is cancelled, and close returns only once it has stopped, not when its
+/// own workers have.
 #[tokio::test(flavor = "current_thread")]
-async fn close_waits_for_the_handlers_it_cancelled() {
+async fn close_cancels_after_the_grace_and_waits_for_the_handler_to_stop() {
     let s = setup();
     s.adapter.answer("m1", &[None]);
     s.inbox.add(1, "g", "m1");
     s.deliveries.start_group(&spawn(), "g").unwrap();
     settle().await;
     let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
+    tokio::select! {
+        () = &mut closing => panic!("closed while the handler runs, within the grace"),
+        () = settle() => {}
+    }
+    assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 0, "not yet");
+    s.timer.advance(Duration::from_secs(30));
     tokio::select! {
         () = &mut closing => panic!("closed while a cancelled handler still runs"),
         () = settle() => {}
@@ -282,25 +298,26 @@ async fn close_waits_for_the_handlers_it_cancelled() {
     assert_eq!(s.adapter.running.load(Ordering::SeqCst), 0);
 }
 
+/// A handler that finishes within the grace (one that closed the runtime
+/// and then returns, say) is never cancelled, and its delivery is handled.
 #[tokio::test(flavor = "current_thread")]
-async fn close_gives_up_on_a_handler_that_never_stops_after_the_grace() {
+async fn close_lets_a_handler_that_finishes_within_the_grace_finish() {
     let s = setup();
-    s.adapter.answer("m1", &[None]);
+    lock(&s.adapter.held).push("m1".into());
     s.inbox.add(1, "g", "m1");
+    s.inbox.add(2, "g", "m2");
     s.deliveries.start_group(&spawn(), "g").unwrap();
     settle().await;
     let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
     tokio::select! {
-        () = &mut closing => panic!("closed before the grace"),
+        () = &mut closing => panic!("closed while the handler runs"),
         () = settle() => {}
     }
-    s.timer.advance(Duration::from_secs(30));
+    s.adapter.hold_gate.notify_waiters();
     closing.await;
-    assert_eq!(
-        s.adapter.running.load(Ordering::SeqCst),
-        1,
-        "it never stopped"
-    );
+    assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 0);
+    assert_eq!(lock(&s.inbox.handled).len(), 1, "m1 handled");
+    assert_eq!(calls(&s), ["m1"], "m2 never started: closing");
 }
 
 #[test]
