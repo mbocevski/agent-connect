@@ -750,7 +750,9 @@ while beacons from at least `K` other identities arrived within the last
 - A stale member keeps receiving, and still sends beacons, commits, its own
   leave, SAS ceremony messages and controls its human sends. Everything
   else waits in the outbox, in order, and goes once it is fresh again: the
-  send answers `queued` with `stale: true`. An introduction you send
+  send answers `queued` with `stale: true`. A message already being sent
+  when the group turns stale still goes: staleness is decided as each
+  message is picked to send. An introduction you send
   (`agentconnect introduce`) is one of your controls, so it isn't held:
   in a stale group the daemon refuses it with `409 stale` until you
   confirm (the CLI asks, or takes `--yes`; the API takes
