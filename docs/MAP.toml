@@ -1,4 +1,4 @@
-# What scripts/check_docs.py (just docs-check, pre-push, the CI `docs` job)
+# What scripts/check_docs.py (just docs-check, pre-push, the CI `quick-checks` job's `docs` step)
 # enforces. Globs use fnmatch syntax (`*` also matches `/`).
 #
 # [[rule]]      User-facing code and the docs that must change with it. A

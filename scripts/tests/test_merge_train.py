@@ -847,6 +847,22 @@ def test_green_checks_without_the_required_one_arent_enough(train: Train) -> Non
     assert train.calls().count("sleep") == 2
 
 
+def test_jobs_that_were_skipped_dont_hold_the_merge(train: Train) -> None:
+    """The heavy jobs wait for lint, so a pull request that failed it shows them
+    skipped: that is not a failure, and the required check decides."""
+    skipped = [
+        *GREEN,
+        {"name": "platforms / test (macos-arm64)", "bucket": "skipping"},
+        {"name": "image (relay, amd64)", "bucket": "skipping"},
+        {"name": "integration (demos)", "bucket": "skipping"},
+        {"name": "quick-checks", "bucket": "pass"},
+    ]
+    train.prs(p1={"checks": [skipped]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["merge 1"]
+
+
 def test_a_required_check_that_was_skipped_doesnt_pass(train: Train) -> None:
     train.prs(p1={"checks": [[{"name": "ci-ok", "bucket": "skipping"}]]})
     result = train.run("1", timeout=0)

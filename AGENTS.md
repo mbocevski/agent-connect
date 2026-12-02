@@ -158,8 +158,8 @@ Python. Don't use `pip install` or global venvs.
 - Docs change with the code they describe. `docs/MAP.toml` maps user-facing
   code to its docs, lists the components behind the README Status section
   (one `<!-- component: name -->` bullet each) and the `internal` source
-  files. `scripts/check_docs.py` (pre-push, `just docs-check`, CI `docs`
-  job) fails a branch whose non-docs/test/ci/chore/build/style commits change
+  files. `scripts/check_docs.py` (pre-push, `just docs-check`, CI `quick-checks`
+  job, `docs` step) fails a branch whose non-docs/test/ci/chore/build/style commits change
   mapped code without touching one of its docs, a new `added` changelog
   fragment with component code but no README change, an unclassified workspace
   member or source file, and a Status bullet and component that don't match.
@@ -191,7 +191,7 @@ Enforcement: `scripts/hygiene.py` runs at three points.
 |---|---|
 | `pre-commit` hook | All staged text files |
 | `commit-msg` hook | The commit message |
-| CI (`hygiene` job) | Every commit message in the PR, plus the PR title and body |
+| CI (`quick-checks` job, `hygiene` step) | Every commit message in the PR, plus the PR title and body |
 
 `just merge` also checks the PR title and body, and squash-merges with an
 empty body. For a PR whose author is Dependabot, both checks skip the

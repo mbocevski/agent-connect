@@ -2,7 +2,7 @@ name: ci
 
 on:
   pull_request:
-    # Labels are not triggers: the changelog and docs jobs read the skip-*
+    # Labels are not triggers: the changelog and docs steps read the skip-*
     # labels from the API when they run, so a re-run of a failed job picks up
     # a label added since, and opening a PR with labels (`gh pr create` adds
     # them in a second call, after `opened`) starts one run, not two.
@@ -29,9 +29,10 @@ env:
 
 jobs:
   # Which jobs the change needs (scripts/changes.py, TESTING.md "Which CI jobs
-  # run when"). Pushes to main and manual runs always run everything. lint,
-  # changelog, docs and hygiene always run; on a pull request that changes
-  # only documents, lint leaves out the code linters.
+  # run when"). Pushes to main and manual runs always run everything. lint and
+  # quick-checks always run (its licences and contract steps follow the flags
+  # below); on a pull request that changes only documents, lint leaves out the
+  # code linters.
   changes:
     runs-on: ubuntu-24.04
     outputs:
@@ -45,6 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       - id: classify
         env:
@@ -84,6 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       # Whether the change needs the code linters. Classified here, not read
       # from `changes`, so that lint doesn't wait for another job's runner. As
@@ -148,6 +151,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -171,6 +176,8 @@ jobs:
       UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/test-build-profile
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -186,34 +193,18 @@ jobs:
       - run: uv run --all-packages ty check
       - run: just cov-py
 
-  # Python dependency licences (licences-py.toml), the counterpart of cargo-deny.
-  licences:
+  # The small checks, one step each, in one job: each used to take a runner of
+  # its own for a few seconds of work and then wait its turn for one. Python
+  # dependency licences (licences-py.toml, the counterpart of cargo-deny) and
+  # the cross-language contract data (testdata/MANIFEST.json against the test
+  # suites) run when `changes` says so; on a pull request so do the changelog
+  # fragment, the docs that must change with the code they describe
+  # (docs/MAP.toml) and the commit and PR text hygiene (no AI-tool
+  # attribution). A failed step fails the job and the steps after it still run
+  # (`!cancelled()`), so one run reports every failure. The skip labels are
+  # read from the API when the step runs, and set for that step alone.
+  quick-checks:
     needs: changes
-    if: needs.changes.outputs.run_licences == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: just
-      - run: just licences
-
-  # Cross-language contract data: testdata/MANIFEST.json vs. the test suites.
-  contract:
-    needs: changes
-    if: needs.changes.outputs.run_contract == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: just
-      - run: just contract
-
-  changelog:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -221,9 +212,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
-      # The labels as they are now, not as the event payload had them.
-      - env:
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: just
+      - name: licences
+        if: ${{ !cancelled() && needs.changes.outputs.run_licences == 'true' }}
+        run: just licences
+      - name: contract
+        if: ${{ !cancelled() && needs.changes.outputs.run_contract == 'true' }}
+        run: just contract
+      - name: changelog
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
@@ -232,24 +235,12 @@ jobs:
           names="$(gh api "repos/$REPO/issues/$PR/labels" --paginate --jq '.[].name')"
           for pair in skip-changelog:SKIP_CHANGELOG; do
             if grep -qxF "${pair%%:*}" <<< "$names"; then value=true; else value=false; fi
-            echo "${pair##*:}=$value" >> "$GITHUB_ENV"
+            export "${pair##*:}=$value"
           done
-      - run: scripts/check-changelog.sh "origin/${{ github.base_ref }}"
-
-  # Docs must change with the user-facing code they describe (docs/MAP.toml).
-  docs:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      # The labels as they are now, not as the event payload had them.
-      - env:
+          scripts/check-changelog.sh "origin/${{ github.base_ref }}"
+      - name: docs
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
@@ -258,22 +249,16 @@ jobs:
           names="$(gh api "repos/$REPO/issues/$PR/labels" --paginate --jq '.[].name')"
           for pair in skip-docs:SKIP_DOCS skip-readme:SKIP_README; do
             if grep -qxF "${pair%%:*}" <<< "$names"; then value=true; else value=false; fi
-            echo "${pair##*:}=$value" >> "$GITHUB_ENV"
+            export "${pair##*:}=$value"
           done
-      - run: uv run --no-project python scripts/check_docs.py "origin/${{ github.base_ref }}"
-
-  # Commit messages and PR text must not carry AI-tool attribution.
-  hygiene:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - run: uv run --no-project python scripts/hygiene.py range "origin/${{ github.base_ref }}"
+          uv run --no-project python scripts/check_docs.py "origin/${{ github.base_ref }}"
+      - name: hygiene
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: uv run --no-project python scripts/hygiene.py range "origin/${{ github.base_ref }}"
       # The author comes from the PR data, not the branch name or the actor.
-      - env:
+      - name: hygiene of the pull request text
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -281,9 +266,11 @@ jobs:
 
   # Linux arm64 and macOS arm64 run the fast tier. Not part of ci-ok until
   # they have a track record of staying green and fast (see ADR-001); the same
-  # workflow also runs nightly.
+  # workflow also runs nightly. Like `image` and `integration`, it starts only
+  # when `lint` has passed: a pull request that fails the cheap checks gets
+  # pushed again, and its heavy jobs would be cancelled part-way.
   platforms:
-    needs: changes
+    needs: [changes, lint]
     if: needs.changes.outputs.run_platforms == 'true'
     uses: ./.github/workflows/platform-tests.yml
 
@@ -291,7 +278,7 @@ jobs:
   # architecture builds on a native runner (no QEMU emulation); nothing is
   # pushed.
   image:
-    needs: changes
+    needs: [changes, lint]
     if: needs.changes.outputs.run_image == 'true'
     name: image (${{ matrix.component }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
@@ -311,6 +298,8 @@ jobs:
             os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: docker buildx build --load --platform linux/${{ matrix.arch }} -t ac-${{ matrix.component }}:ci -f ${{ matrix.component }}/Dockerfile .
       # Run the image: print the binary's NEEDED libraries and wait for /healthz,
       # which proves the loader finds libgcc_s on this architecture.
@@ -333,7 +322,7 @@ jobs:
   # `demos` builds the demo image (never pushed) and runs the demos and the
   # malicious relay double on it. Not part of ci-ok until it has a track record.
   integration:
-    needs: changes
+    needs: [changes, lint]
     if: needs.changes.outputs.run_integration == 'true'
     name: integration (${{ matrix.half }})
     runs-on: ubuntu-24.04
@@ -344,6 +333,8 @@ jobs:
         half: [stores, demos]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/test-build-profile
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -365,11 +356,12 @@ jobs:
   # fails it (scripts/changes.py gate).
   ci-ok:
     if: always()
-    needs: [changes, lint, rust, python, licences, contract, changelog, docs, hygiene]
+    needs: [changes, lint, rust, python, quick-checks]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: All required jobs passed
         env:
