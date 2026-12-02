@@ -1,10 +1,10 @@
 //! Group metadata, group policy and commit authorisation (SPEC §3.4, §9).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::encoding::{from_jcs, jcs};
+use crate::encoding::{MAX_SAFE_INTEGER, from_jcs, jcs};
 use crate::error::{Error, Result};
 use crate::identity::parse_identity;
 
@@ -147,6 +147,19 @@ fn present<'de, D: serde::Deserializer<'de>>(
     Freshness::deserialize(d).map(Some)
 }
 
+/// Owner succession by a quorum of admins (SPEC §9.1, ADR-008).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Succession {
+    /// How many distinct admins' votes replace the owner: at least 1.
+    pub quorum: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// `ac_group_policy` (SPEC §9.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,6 +197,16 @@ pub struct GroupPolicy {
         skip_serializing_if = "Option::is_none"
     )]
     pub freshness: Option<Freshness>,
+    /// Owner succession, or `None` (SPEC §9.1). Written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succession: Option<Succession>,
+    /// The current round of succession votes. Written only when not 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub succession_round: u64,
+    /// Each voter's counter; an identity without an entry has 0. Written
+    /// only when not empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vote_seq: BTreeMap<String, u64>,
 }
 
 /// A member's role (SPEC §9).
@@ -216,7 +239,16 @@ impl GroupPolicy {
                 max_agent_turns: 20,
             },
             freshness: None,
+            succession: None,
+            succession_round: 0,
+            vote_seq: BTreeMap::new(),
         }
+    }
+
+    /// `identity`'s succession vote counter (0 without an entry).
+    #[must_use]
+    pub fn vote_seq_of(&self, identity: &str) -> u64 {
+        self.vote_seq.get(identity).copied().unwrap_or(0)
     }
 
     /// Checks the field constraints.
@@ -252,6 +284,19 @@ impl GroupPolicy {
         }) {
             return Err(Error::InvalidGroupContext("policy freshness"));
         }
+        if self.succession.is_some_and(|s| s.quorum == 0) {
+            return Err(Error::InvalidGroupContext("policy succession quorum"));
+        }
+        if self.succession_round > MAX_SAFE_INTEGER {
+            return Err(Error::InvalidGroupContext("policy succession_round"));
+        }
+        if self
+            .vote_seq
+            .iter()
+            .any(|(id, &n)| bad_id(id) || n == 0 || n > MAX_SAFE_INTEGER)
+        {
+            return Err(Error::InvalidGroupContext("policy vote_seq"));
+        }
         Ok(())
     }
 
@@ -272,6 +317,22 @@ impl GroupPolicy {
     /// [`Error::InvalidGroupContext`].
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
         let policy: Self = from_jcs(bytes, "group policy")?;
+        // The succession fields are written only away from their defaults
+        // (SPEC §9.1): one that writes a default isn't canonical.
+        let raw: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(bytes).map_err(|_| Error::Malformed("group policy"))?;
+        let written_default = |key: &str| match raw.get(key) {
+            Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::Number(n)) => n.as_u64() == Some(0),
+            Some(serde_json::Value::Object(o)) => o.is_empty(),
+            _ => false,
+        };
+        if ["succession", "succession_round", "vote_seq"]
+            .into_iter()
+            .any(written_default)
+        {
+            return Err(Error::InvalidGroupContext("policy default written"));
+        }
         policy.validate()?;
         Ok(policy)
     }
@@ -1225,6 +1286,68 @@ mod tests {
 
     /// D4 compatibility: a policy written before `floor_pinned` existed
     /// (no such key) reads as unpinned, and is canonical as it is.
+    #[test]
+    fn succession_fields_are_written_only_when_set() {
+        let id = ids(3);
+        let p = GroupPolicy::default_for(&id[0]);
+        let json = String::from_utf8(p.to_json().unwrap()).unwrap();
+        for key in ["succession", "succession_round", "vote_seq"] {
+            assert!(!json.contains(key), "{json}");
+        }
+        let set = GroupPolicy {
+            admins: vec![id[1].clone()],
+            succession: Some(Succession { quorum: 2 }),
+            succession_round: 3,
+            vote_seq: BTreeMap::from([(id[1].clone(), 1)]),
+            ..p.clone()
+        };
+        let json = set.to_json().unwrap();
+        assert_eq!(GroupPolicy::from_json(&json).unwrap(), set);
+        assert_eq!(set.vote_seq_of(&id[1]), 1);
+        assert_eq!(set.vote_seq_of(&id[2]), 0);
+
+        // A default written out is refused, as is any field out of range.
+        let text = String::from_utf8(p.to_json().unwrap()).unwrap();
+        for extra in [
+            r#""succession":null,"#,
+            r#""succession_round":0,"#,
+            r#""vote_seq":{},"#,
+        ] {
+            let with = insert_sorted(&text, extra);
+            assert!(GroupPolicy::from_json(with.as_bytes()).is_err(), "{with}");
+        }
+        for bad in [
+            GroupPolicy {
+                succession: Some(Succession { quorum: 0 }),
+                ..set.clone()
+            },
+            GroupPolicy {
+                succession_round: MAX_SAFE_INTEGER + 1,
+                ..set.clone()
+            },
+            GroupPolicy {
+                vote_seq: BTreeMap::from([(id[1].clone(), 0)]),
+                ..set.clone()
+            },
+            GroupPolicy {
+                vote_seq: BTreeMap::from([("nobody".to_owned(), 1)]),
+                ..set.clone()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    /// `json` with the `"key":value,` entry `extra` put where JCS sorts it.
+    fn insert_sorted(json: &str, extra: &str) -> String {
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(json).unwrap();
+        let entry: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&format!("{{{}}}", extra.trim_end_matches(','))).unwrap();
+        map.extend(entry);
+        String::from_utf8(crate::encoding::jcs(&map).unwrap()).unwrap()
+    }
+
     #[test]
     fn a_policy_without_floor_pinned_reads_as_unpinned() {
         let id = ids(1);

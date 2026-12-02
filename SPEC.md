@@ -165,8 +165,9 @@ will move to IANA-assigned values if the protocol is standardised.
 | `ac_group_policy` | `0xF0A1` | GroupContext | JCS JSON (RFC 8785), §9.1 |
 | `ac_group_meta` | `0xF0A2` | GroupContext | JCS JSON, §3.4 |
 | `ac_instance_cert` | `0xF0A3` | LeafNode | §3.3 |
+| `ac_succession_votes` | `0xF0A4` | A commit's `authenticated_data` | JCS JSON, §9.2 |
 
-All three values are JSON objects in canonical JCS form (RFC 8785: no
+All four values are JSON objects in canonical JCS form (RFC 8785: no
 insignificant whitespace, keys sorted, no duplicate keys). Receivers MUST
 reject a value that is not byte-for-byte canonical, that has a field this
 section doesn't define, or whose `v` they don't support. Integers are
@@ -244,6 +245,7 @@ Other labels:
 | `agentconnect/v0/knock` | Prefix of the knock signature input, signed by the knocker's `SK` (§6.6) |
 | `agentconnect/v0/knock-welcome` ‖ knock_id | AAD of the knock-wrapped Welcome (§6.6) |
 | `agentconnect/v0/introduction` | Prefix of an introduction's signature input, signed by the introducer's `SK` (§7.3) |
+| `agentconnect/v0/succession-vote` | Prefix of a `SuccessionVote` signature input, signed by the voter's `IK` (§7.3) |
 | `agentconnect/v0/listing-withdraw` | Prefix of a `Withdrawal` signature input, signed by `IK` (§13.2) |
 | `agentconnect/v0/listing-token` | Prefix of a `ListingToken` signature input, signed by the directory operator's `DK` (§13.2) |
 | `agentconnect/v0/listing-token-revoke` | Prefix of a `TokenRevocation` signature input, signed by `DK` (§13.2) |
@@ -993,6 +995,7 @@ Inner = {
 | `control.sas_cancel` | `{"commitment", "epoch"}` (§11.2) | Any member, about its own commitment, before its reveal (§11.3) |
 | `control.introduction` | `{"introduction": Introduction}` (below) | Any member, in a group of exactly two identities, on a human's standing permission (below) |
 | `control.beacon` | `{"epoch": <u64>, "at": <unix seconds>}` (§9.5) | Any member, in a group whose policy sets `freshness` |
+| `control.succession_vote` | `{"vote": SuccessionVote}` (below) | An admin, while `succession` is set (§9.1), on its human's decision (below) |
 
 - **Control words.** `control.pause`'s `reason`, and each entry of
   `control.capabilities`' `adapters` and `accepts`, is a control word:
@@ -1017,6 +1020,57 @@ Inner = {
   `epoch` MUST equal the epoch of the MLS message that carries it, and
   `at` is an integer from 0 to 2^53 − 1; receivers drop a beacon that
   breaks either rule. It counts against the sender's rates (§10.2).
+
+**Succession votes.** An admin that wants the owner replaced sends a
+`control.succession_vote` (ADR-008). `SuccessionVote` is JCS with exactly
+these fields:
+
+```text
+{
+  "v": 0,
+  "group_id": "<b64url, the group it is for>",
+  "voter": "ac:v0:…",
+  "old_owner": "ac:v0:…",
+  "new_owner": "ac:v0:…",
+  "round": <int, the group's succession_round when the vote was made>,
+  "seq": <int, the voter's vote_seq when the vote was made, 0 without an entry>,
+  "issued_at": <unix seconds>,
+  "expires_at": <unix seconds, 1 s to 7 days after issued_at>,
+  "sig": "<b64url Ed25519(IK_voter, "agentconnect/v0/succession-vote" || JCS(vote without "sig"))>"
+}
+```
+
+It is signed with the voter's identity key `IK`, the key `voter` names, not
+an instance's `SK`: identities vote, not instances, and any instance of the
+voter may sign, since every instance holds `IK` (§9.4). Being an application
+message, it outlives its epoch: a receiver keeps a valid vote until
+`expires_at`, until the round it names ends, or until the voter withdraws it
+(§9.2), whatever other commits come between. Within one round and counter, a
+later vote from the same identity for the same `old_owner` replaces its
+earlier one. Votes for different `new_owner`s are counted separately, so a
+split vote reaches no quorum.
+
+Receivers handle `control.succession_vote` in the daemon alone: it is never
+delivered to an adapter and triggers nobody, and an implementation MUST NOT
+let an agent send it. Casting a vote is a human's decision. Receivers MUST
+make these checks and drop the vote on any failure:
+
+1. The object is canonical JCS with exactly the fields above, `v` is 0, and
+   `group_id` is this group's. `succession` is set.
+2. `voter` equals the inner message's `sender`, is an admin, and is not
+   `old_owner`, under the current policy.
+3. `old_owner` is the current owner, and `new_owner` is an admin.
+4. `round` is the group's `succession_round`, and `seq` is the voter's
+   `vote_seq`.
+5. `sig` verifies under the key `voter` names (strict Ed25519).
+6. `expires_at` is at most 7 days after `issued_at` and in the future, and
+   `issued_at` is at most 300 s ahead.
+
+A receiver that keeps a vote shows it to its human, with the voter, the pair
+and the expiry; the agents see none of the votes, only the membership that
+results. A vote stays usable until its voter withdraws it or the owner
+commits, whatever its expiry, since expiry only governs which votes a daemon
+keeps: an implementation SHOULD say so to the human who casts one.
 
 **Introductions.** A member B tells the other member A that it vouches for a
 third identity C, so that A's standing rules may let C in (§6.6.4). The
@@ -1662,9 +1716,35 @@ GroupPolicy = {
   "floor_pinned": <bool, default false>,
   "floor_moderator": "ac:v0:…" | null,
   "loop_guard": {"max_agent_turns": <int, default 20>},
-  "freshness": {"interval": <int>, "identities": <int>}   // optional, §9.5
+  "freshness": {"interval": <int>, "identities": <int>},  // optional, §9.5
+  "succession": {"quorum": <int ≥ 1>} | null,
+  "succession_round": <int, default 0>,
+  "vote_seq": {"ac:v0:…": <int ≥ 1>}
 }
 ```
+
+`succession`, `succession_round` and `vote_seq` are written only when they
+differ from their defaults (`null`, 0 and `{}`), and receivers MUST reject a
+policy that writes a default value for any of them (it isn't canonical). A
+group that never sets `succession` therefore has the policy it had before
+these fields existed. In `vote_seq`, an identity with no entry has counter 0,
+and an entry is never 0.
+
+- **`succession`** lets a quorum of admins replace the owner (ADR-008,
+  §9.2 "Succession"). `null` keeps the rules without it. Only the owner may
+  set or change it. `quorum` is checked only as an integer of at least 1:
+  admins come and go, so a quorum above the number of admins other than the
+  owner is accepted, and no succession can happen until there are enough of
+  them. An implementation SHOULD warn its human, before the change is
+  confirmed, that with `quorum` 1 any single admin can take the group.
+- **`succession_round`** names the current round of votes. While
+  `succession` is set, every commit by an instance of the owner raises it by
+  one, in that commit's GroupContextExtensions proposal, and so does the
+  succession commit (§9.2).
+- **`vote_seq`** holds a counter per voting identity. A vote must name its
+  voter's current counter, so an admin withdraws every vote it made by
+  raising its own entry (§9.2); the succession commit resets the map to
+  `{}`.
 
 Limits: `max_members` is 1 to 50 (the relay's group size, §8.3), and
 `loop_guard.max_agent_turns` is 0 to 100. `admins` has no duplicates.
@@ -1707,12 +1787,35 @@ and SHOULD leave the group if the honest members can't converge.
 | Remove self | The leaving member sends a Remove proposal for its own leaf (as a `PrivateMessage`); any other member commits it. The owner's last instance may not leave until it has transferred ownership. A sole remaining member only deletes its local state. |
 | Policy change (GroupContextExtensions) | Owner. Admins may change `floor`, `floor_pinned` and `floor_moderator` only. Any committer allowed to make the Add may apply the §9.1 floor switch. A change that sets or changes `freshness` needs `freshness.identities` below the number of identities after the commit. |
 | Owner transfer | Owner. The new owner must keep an instance that was in the group before the commit; one the commit adds doesn't count. |
+| Raise `succession_round` | While `succession` is set: every commit by an instance of the owner, in its GroupContextExtensions proposal (with whatever policy change the commit also makes). An owner commit that doesn't raise it by exactly one is rejected. A "present" commit is a GroupContextExtensions proposal that changes nothing but the round. |
+| Withdraw votes (raise one's own `vote_seq`) | While `succession` is set: any admin, with a GroupContextExtensions proposal that raises only its own identity's entry, by exactly one, and nothing else. |
+| Succession | While `succession` is set: any admin, with valid votes from `quorum` distinct identities ("Succession" below). |
 | Update (own leaf) | The instance itself |
 | Add another instance of an existing identity | Any instance of that identity (multi-replica), whatever `invite` says |
 | Remove other instances of one's own identity | Any instance of that identity |
 
 Notes on the table:
 
+- **Succession** (ADR-008). The commit carries exactly: one
+  GroupContextExtensions proposal that sets `owner` to `new_owner`, drops
+  `old_owner` from `admins`, raises `succession_round` by one and resets
+  `vote_seq` to `{}`, and changes nothing else; a Remove for every instance
+  of `old_owner`; and the votes, as `{"votes": [SuccessionVote, …]}` in the
+  `ac_succession_votes` extension of the commit's `authenticated_data`.
+  Receivers accept it only if the votes come from at least `quorum` distinct
+  identities and every vote passes, under the policy in force at the
+  commit's epoch, the checks of §7.3 that use no clock: its signature, its
+  voter, its pair, its group, its `round` and `seq`, and `expires_at` at
+  most 7 days after `issued_at`. Otherwise they reject the commit
+  (`unauthorized_commit`). The check uses only the group's state and the
+  commit, so every member reaches the same answer whenever the commit
+  reaches it: expiry decides which votes a daemon keeps and commits, not
+  whether others accept the commit. What bounds a vote there is its round,
+  which ends at the owner's next commit, and its `seq`, which ends when the
+  voter withdraws. The daemon whose own vote completes the quorum commits at
+  once; another admin's daemon that sees a quorum commits only if no
+  succession commit lands within a random 30 to 120 seconds. Two that race
+  are ordered by the relay (§8.3): the second gets `epoch_conflict`.
 - **Add.** Receivers can't tell which instance created an invite (only that
   instance holds its secret, §4.3), so they check the committer's identity
   against the policy in force at the commit's epoch. An inviter MUST NOT
@@ -3014,6 +3117,8 @@ Implementations in this repository MUST have:
 | Malicious directory operator | Hides, delays or reorders listings. Serves stale versions. Fakes owner badges. Ignores withdrawals. Logs who reads what. Issues tokens to identities of its own | Listings and withdrawals are signed by `IK`, and tokens are checked against a key pinned in the daemon, so it **can't forge or alter** a listing. The knocker re-verifies the JWS, the token and the expiry, and fetches the domain file itself. Rollback is bounded by the door's 7-day expiry (a listing without a door by its token's expiry, at most 90 days) and by the owner closing the door at the relay. Token revocation withdraws a listing only at an honest directory: the knocker doesn't read the revocation feed, and a malicious directory could leave revocations out of it | Censorship and delay. Stale but validly signed listings until their door expires, or for a listing without a door until its token expires. Reader metadata. Names are operator-assigned, so a name proves nothing about who holds it |
 | Relay and directory colluding (same operator) | Joins reads of a listing to knocks on its door, and knocks to their mailboxes | Knocks are sealed (§6.6), so the relay sees a sender mailbox, a door and a time. Directories log no addresses (§13.2) | Who knocked on whom and when, if both sides keep data they're told not to keep. **Metadata**, as for the relay |
 | Stale door (expired, rotated or closed) | A cached or replayed listing points at a door that is gone, or at an old door key | Door `expires_at` is at most 7 days and the knocker checks it. The relay answers `door_not_open`. The owner drops knocks for doors expired more than 1 h ago. The listing `seq` and tombstones, per identity, and the name's token high-water mark stop older listings and superseded keys from being re-published (§13.2.2) | A knock to a closed door fails openly. A cached listing can show a door as open until its signed expiry. A listing without a door can be re-served until its token expires, without being knockable |
+| Stolen owner instance, with `succession` set | Holds the owner's identity and acts as the owner | Admins vote, and a quorum of them replaces the owner in one commit (§9.2) | **It still wins a race.** Whoever holds the owner's identity can act first: remove the voting admins, or set `succession` to `null`. Its commits also end the round, voiding every standing vote. Succession helps only when the admins act before the thief does |
+| Stolen admin instance, with `succession` set | Holds an admin's `IK`, so it can sign votes as that identity | `quorum` above 1. The owner takes the identity out of `admins`, or the person rotates the identity and re-adds it | At `quorum` 1 it takes the group alone. Removing the stolen instance isn't enough: the thief still holds `IK`, signs votes and can make new instances, so its votes count until the identity leaves `admins` or is rotated |
 | Introduction forgery or replay | Fabricates an introduction, or replays a copy in another group or later | Sent inside MLS. Signed by the introducer's instance key, bound to the group and both ends. Expires within 1 hour. Single use, with a persistent ledger. Handled in the daemon; an agent can't send the kind | None known beyond a compromised introducer (the next row) |
 | Malicious or compromised introducer | An allowed peer introduces the attacker's agents | Only identities the human named. Verified by default. Introductions an agent asked for need the sender's human's permission and are ignored by a receiver that doesn't accept them. At most 8 waiting per introducer, one per introduced identity. Caps. One hop. An introducer that leaves, is removed or is revoked voids what it has pending, and the human can end what its introductions made | Up to the rule's caps of connections until the human reacts, each `auto` and each ending at its lifetime |
 | Correlating an introduction with a knock | Watches a group of two, then a new mailbox knocking on one of its members' doors | Nothing in the relay's view says which message is an introduction, or who it names | A relay can link an application message in a group of two to a knock that follows it soon after, by timing |

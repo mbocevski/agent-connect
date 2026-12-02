@@ -19,6 +19,7 @@ extend-exclude = [
     "testdata/knocks.json",
     "testdata/introductions.json",
     "testdata/runtime-config.json",
+    "testdata/succession-votes.json",
     "testdata/group-policy.json",
     # Random JSON fragments (scripts/gen_runtime_vectors.py).
     "testdata/runtime-leaves.json",
