@@ -283,9 +283,8 @@ pub fn purge(tx: &mut dyn Tx, before: i64, keep: i64) -> Result<(), StorageError
         &format!("SELECT MAX(seq), MAX(agent_seq), MAX(restricted_seq) FROM events WHERE {GONE}"),
         &args,
     )?;
-    let Some(r) = rows.first() else {
-        return Ok(());
-    };
+    // An aggregate: always one row.
+    let r = rows.first().ok_or_else(|| bad("events"))?;
     let Some(seq) = opt_int(&r[0], "events.seq")? else {
         return Ok(());
     };

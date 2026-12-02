@@ -9,6 +9,7 @@ use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
+use agentconnect_runtime::store::queue::{self, Audience};
 use agentconnect_runtime::store::{Store, events, groups, inbox, kv, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -315,4 +316,43 @@ fn event_rows_the_python_store_wouldnt_write_are_refused() {
         .transaction(|tx| kv::set(tx, "events/purged", ""))
         .unwrap();
     assert_eq!(store.transaction(|tx| events::purged(tx)).unwrap().0, 0);
+}
+
+/// Queued and fed payloads, and feed marks, the Python store wouldn't write
+/// are refused.
+#[test]
+fn queue_and_feed_rows_the_python_store_wouldnt_write_are_refused() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            let p = agentconnect_runtime::pyjson::loads(b"{}", 4).unwrap();
+            assert!(queue::add(tx, "a", "e1", &p, 10, false)?);
+            assert_eq!(
+                queue::feed_add(tx, Audience::Agent, "k1", None, &p, 1, 10)?,
+                Some(1)
+            );
+            assert_eq!(
+                queue::feed_add(tx, Audience::Agent, "k1", None, &p, 1, 10)?,
+                None
+            );
+            tx.execute("UPDATE adapter_events SET payload = 'x'", &[])?;
+            tx.execute("UPDATE feed SET payload = 'x'", &[])?;
+            kv::set(tx, "feed_purged_restricted", "x")
+        })
+        .unwrap();
+    let read = store.transaction(|tx| queue::of(tx, "a", None, 10));
+    assert!(matches!(read, Err(StorageError::Backend(_))), "{read:?}");
+    let fed = store.transaction(|tx| queue::feed_since(tx, Audience::Agent, 0, None, 10));
+    assert!(matches!(fed, Err(StorageError::Backend(_))), "{fed:?}");
+    let mark = store.transaction(|tx| queue::feed_purged(tx, Audience::Restricted));
+    assert!(matches!(mark, Err(StorageError::Backend(_))), "{mark:?}");
+    store
+        .transaction(|tx| kv::set(tx, "feed_purged_restricted", ""))
+        .unwrap();
+    assert_eq!(
+        store
+            .transaction(|tx| queue::feed_purged(tx, Audience::Restricted))
+            .unwrap(),
+        0
+    );
 }
