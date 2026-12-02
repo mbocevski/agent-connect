@@ -84,6 +84,7 @@ JOURNAL_OUT = ROOT / "testdata" / "runtime-journal.json"
 BARE_OUT = ROOT / "testdata" / "runtime-bare.json"
 RECEIVE_OUT = ROOT / "testdata" / "runtime-receive.json"
 SETTLE_OUT = ROOT / "testdata" / "runtime-settle.json"
+EFFECTS_OUT = ROOT / "testdata" / "runtime-effects.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2842,6 +2843,208 @@ def finish_vectors() -> list[dict[str, Any]]:
     return cases
 
 
+def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:
+    """The calls ``Engine._effects`` makes for one case, and the state it
+    returns, recorded by a stand-in engine answering from the case."""
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.policy import Decision, Verdict  # noqa: PLC0415
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    async def emit(_g: Any, kind: str, **data: Any) -> None:
+        calls.append(f"emit:{kind}:{json.dumps(data, sort_keys=True)}")
+
+    def record_inbox(
+        _s: str, _m: str, _g: Any, state: str, _now: int, *, delivery: Any = None, hop: Any = None
+    ) -> None:
+        calls.append(f"record:{state}:{json.dumps(delivery, sort_keys=True)}:{hop}")
+
+    made = case.get("made")
+    delivery = None
+    if made is not None and made["delivery"] is not None:
+        d = made["delivery"]
+        delivery = SimpleNamespace(
+            to_json=lambda: d,
+            hop=d["hop"],
+            kind=d["kind"],
+            body=d["body"],
+            sender=SimpleNamespace(identity=d["sender"]["identity"]),
+            inner=d,
+        )
+
+    def make_delivery(_group: Any, _msg_id: str, _event: Any, *, replayed: bool) -> Any:
+        calls.append(f"make_delivery:{replayed}")
+        if made is None:
+            raise ValueError("no delivery made")
+        decision = Decision(Verdict(made["verdict"]), made["reason"])
+        return delivery, decision, made["kind"], made["hop"]
+
+    def audit(_g: str, _dir: str, **kw: Any) -> None:
+        calls.append(
+            f"audit:{kw['sender']}:{kw['kind']}:{kw['size']}:{kw['decision']}:{kw['reason']}"
+        )
+
+    def violation(_g: str, identity: str, reason: str) -> Any:
+        calls.append(f"violation:{identity}:{reason}")
+        return case.get("alert")
+
+    def daemon_only(_group: Any, _event: Any) -> bool:
+        calls.append("daemon_only")
+        return bool(case.get("daemon_only"))
+
+    async def loop_guard(_group: Any, _msg_id: str, identity: str, hop: int) -> None:
+        calls.append(f"loop_guard:{identity}:{hop}")
+
+    async def accept(_g: str, _epoch: int, _identity: str, _inst: str, grant: Any) -> None:
+        calls.append(f"floor:{json.dumps(grant, sort_keys=True)}")
+
+    async def hold(_group: Any, _sender: str, _delivery: Any, size: int) -> None:
+        calls.append(f"hold:{size}")
+
+    async def after_commit(_g: str, _event: Any, _env: Any, *, own: bool) -> None:
+        calls.append(f"after_commit:{own}")
+
+    async def removed(_g: str, _event: Any, *, legacy: bool) -> None:
+        calls.append("removed")
+
+    async def leave_proposed(_g: str, _member: Any) -> None:
+        calls.append("leave_proposed")
+
+    engine = SimpleNamespace(
+        now=lambda: START,
+        store=SimpleNamespace(
+            record_inbox=record_inbox,
+            bump_messages=lambda _g: calls.append("bump"),
+            kv_set=lambda _k, _v: calls.append("close_pending"),
+        ),
+        emit=emit,
+        _daemon_only=daemon_only,
+        _make_delivery=make_delivery,
+        safety=SimpleNamespace(
+            audit=audit,
+            violation=violation,
+            transcribe=lambda *_a: calls.append("transcribe"),
+        ),
+        _tier_turns=lambda _g: None,
+        _loop_guard=loop_guard,
+        floor=SimpleNamespace(accept=accept),
+        _hold_inbound=hold,
+        _defer=lambda _fn: calls.append("defer_wake"),
+        _delivery_wake=SimpleNamespace(set=lambda: None),
+        groups=SimpleNamespace(
+            after_commit=after_commit, on_removed=removed, on_leave_proposed=leave_proposed
+        ),
+        _journalled_by_an_older_daemon=lambda _k: False,
+    )
+    group = SimpleNamespace(group_id="g", policy={})
+    event = case["event"]
+    env = {"sender": "s", "msg_id": "m", "epoch": case["env_epoch"]}
+    with (
+        mock.patch.object(engine_module, "_max_turns", return_value=case["max_turns"]),
+        mock.patch.object(engine_module, "_floor_inner", return_value=case.get("grant")),
+    ):
+        try:
+            state = asyncio.run(
+                engine_module.Engine._effects(
+                    cast("Any", engine), cast("Any", group), env, event, from_relay=True
+                )
+            )
+        except ValueError:
+            return calls, None
+    return calls, state
+
+
+def effects_vectors() -> dict[str, Any]:
+    """``Engine._effects`` across its branches, for ``testdata/runtime-effects.json``."""
+    delivery = {
+        "kind": "a2a.message",
+        "hop": 2,
+        "body": {"text": "x"},
+        "sender": {"identity": "ac:v0:p"},
+    }
+    close = {**delivery, "kind": "control.close", "body": {"reason": "r" * 250}}
+    close_no_reason = {**delivery, "kind": "control.close", "body": {"reason": 5}}
+    makes: list[Any] = [None]
+    for verdict, d in (
+        ("deliver", delivery),
+        ("deliver_as_context", delivery),
+        ("hold_for_approval", delivery),
+        ("deliver", close),
+        ("hold_for_approval", close),
+        ("deliver", close_no_reason),
+        ("drop", None),
+    ):
+        for hop in (None, 3, 30):
+            makes.append(
+                {
+                    "delivery": d,
+                    "verdict": verdict,
+                    "reason": "" if d is not None else "rate",
+                    "kind": "k",
+                    "hop": hop,
+                }
+            )
+    cases: list[dict[str, Any]] = []
+    for etype in ("commit", "own_commit_confirmed", "removed", "leave_proposed", "other"):
+        cases.append({"event": {"type": etype, "member": "x"}, "env_epoch": 1, "max_turns": 20})
+    for make in makes:
+        for daemon_only in (False, True):
+            for grant in (None, {"holder": "x"}):
+                for replayed in (False, True):
+                    for alert in (None, {"count": 3}):
+                        event = {
+                            "type": "application",
+                            "epoch": 1,
+                            "sender": {"identity": "ac:v0:p", "instance_id_hex": "00"},
+                            "plaintext": "héllo",
+                        }
+                        if replayed:
+                            event["replayed"] = True
+                        cases.append(
+                            {
+                                "event": event,
+                                "env_epoch": 1,
+                                "max_turns": 20,
+                                "made": make,
+                                "daemon_only": daemon_only,
+                                "grant": grant,
+                                "alert": alert,
+                            }
+                        )
+    cases.append(
+        {
+            "event": {
+                "type": "application",
+                "epoch": 2,
+                "plaintext": "x",
+                "sender": {"identity": "p"},
+            },
+            "env_epoch": 1,
+            "max_turns": 20,
+        }
+    )
+    for case in cases:
+        case["calls"], case["state"] = _effects_calls(case)
+        case["size"] = len(case["event"].get("plaintext", ""))
+    return {
+        "description": (
+            "Engine._effects, one processed group event's effects inside its transaction: for "
+            "each event type, and for an application message across the delivery made (none, "
+            "each verdict, a close request with a long reason or none), its hop against the "
+            "loop guard's limit, a daemon-only message, a floor grant, a replay, a violation "
+            "alert and an epoch that disagrees: calls is what it asked of the pieces, in order, "
+            "and state the inbox state it recorded (null: making the delivery failed). size is "
+            "the plaintext's length. The Rust runtime must do the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -3712,6 +3915,7 @@ def outputs() -> dict[Path, str]:
         BARE_OUT: render(bare_vectors()),
         RECEIVE_OUT: render(receive_vectors()),
         SETTLE_OUT: render(settle_vectors()),
+        EFFECTS_OUT: render(effects_vectors()),
     }
 
 
