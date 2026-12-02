@@ -118,18 +118,18 @@ pub fn parse_forwarded_node(s: &str) -> Option<IpAddr> {
 /// address, or the header is shorter than `hops` and all of it is trusted
 /// proxies (a `hops` of 0 counts as 1): the caller falls back to the
 /// connecting peer. The relay's and the directory's rate limits both pick the
-/// client with this.
+/// client with this; [`ForwardedClient::short_walk`] tells them when to warn.
 #[must_use]
 pub fn forwarded_client<'a>(
     values: impl IntoIterator<Item = &'a str>,
     rfc7239: bool,
     hops: usize,
     is_trusted: impl Fn(IpAddr) -> bool,
-) -> Option<IpAddr> {
+) -> Option<ForwardedClient> {
     let entries: Vec<&str> = values.into_iter().flat_map(|v| v.split(',')).collect();
     let hops = hops.max(1);
     let mut last = None;
-    for entry in entries.iter().rev().take(hops) {
+    for (i, entry) in entries.iter().rev().take(hops).enumerate() {
         let node = if rfc7239 {
             forwarded_for(entry)?
         } else {
@@ -137,11 +137,35 @@ pub fn forwarded_client<'a>(
         };
         let ip = parse_forwarded_node(node)?;
         if !is_trusted(ip) {
-            return Some(ip);
+            return Some(ForwardedClient {
+                ip,
+                short_walk: (i + 1 < hops).then_some(i + 1),
+            });
         }
         last = Some(ip);
     }
-    if entries.len() >= hops { last } else { None }
+    if entries.len() >= hops {
+        last.map(|ip| ForwardedClient {
+            ip,
+            short_walk: None,
+        })
+    } else {
+        None
+    }
+}
+
+/// The client [`forwarded_client`] picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardedClient {
+    /// The client's address.
+    pub ip: IpAddr,
+    /// With more than one hop configured, the walk stopped at an untrusted
+    /// entry this many places from the right, before reaching the hop count.
+    /// That is how a request that came through fewer proxies than configured
+    /// looks, and also how a configuration that lists only some of its hops
+    /// does: the inner proxy's address is then taken for the client, and every
+    /// client shares its bucket. Callers log it once, without an address.
+    pub short_walk: Option<usize>,
 }
 
 /// The `for=` value of one RFC 7239 element (`for=192.0.2.1;proto=https`).
@@ -257,22 +281,23 @@ mod tests {
                 hops,
                 |ip| trusted.contains(&ip),
             );
-            assert_eq!(got, want, "{}", c["why"]);
+            assert_eq!(got.map(|c| c.ip), want, "{}", c["why"]);
+            let short = c["short_walk"]
+                .as_u64()
+                .map(|n| usize::try_from(n).unwrap());
+            assert_eq!(got.and_then(|c| c.short_walk), short, "{}", c["why"]);
         }
     }
 
     #[test]
     fn zero_hops_counts_as_one() {
         let ip: IpAddr = "198.51.100.1".parse().unwrap();
-        assert_eq!(
-            forwarded_client(["192.0.2.1, 198.51.100.1"], false, 0, |_| false),
-            Some(ip)
-        );
+        let pick = |trusted: bool| {
+            forwarded_client(["192.0.2.1, 198.51.100.1"], false, 0, move |_| trusted).map(|c| c.ip)
+        };
+        assert_eq!(pick(false), Some(ip));
         // Trusting everything, one hop: the last entry.
-        assert_eq!(
-            forwarded_client(["192.0.2.1, 198.51.100.1"], false, 0, |_| true),
-            Some(ip)
-        );
+        assert_eq!(pick(true), Some(ip));
     }
 
     fn cases(key: &str) -> Vec<(IpAddr, String)> {

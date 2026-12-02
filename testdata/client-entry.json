@@ -1,5 +1,5 @@
 {
-  "description": "Which entry of a forwarded-address header is the client, given how many trusted proxies append to it (`hops`) and which addresses are those proxies' (`trusted`). Walking from the right through at most `hops` entries, the client is the first entry that is not a trusted proxy's address; when every entry in that window is a trusted proxy's, it is the entry exactly `hops` places from the right (so a client inside a trusted block still can't choose its entry); when the header is shorter than `hops` and every entry is a trusted proxy's, there is no client. An entry that is not an address (a name, `unknown`, `_obfuscated`, a bad port) met in the walk, or an empty header, also gives no client (`client` is null) and the connecting peer stands in. Entries are `ip`, `ip:port`, `[v6]` or `[v6]:port` (in `Forwarded`, the `for=` value of that element). `values` are the header's lines in order; `forwarded` is true for an RFC 7239 `Forwarded` header, false for `X-Forwarded-For`. agentconnect_core::net::forwarded_client, the relay's ClientIp and the directory's rate limiting must agree. Hand-written; none is a secret.",
+  "description": "Which entry of a forwarded-address header is the client, given how many trusted proxies append to it (`hops`) and which addresses are those proxies' (`trusted`). Walking from the right through at most `hops` entries, the client is the first entry that is not a trusted proxy's address; when every entry in that window is a trusted proxy's, it is the entry exactly `hops` places from the right (so a client inside a trusted block still can't choose its entry); when the header is shorter than `hops` and every entry is a trusted proxy's, there is no client. An entry that is not an address (a name, `unknown`, `_obfuscated`, a bad port) met in the walk, or an empty header, also gives no client (`client` is null) and the connecting peer stands in. `short_walk`, when present, is the place from the right (1 is the last entry) of the untrusted entry the walk stopped at before reaching `hops`; the services log a one-time warning for it, because it is also how a configuration that lists only some of its hops looks. Entries are `ip`, `ip:port`, `[v6]` or `[v6]:port` (in `Forwarded`, the `for=` value of that element). `values` are the header's lines in order; `forwarded` is true for an RFC 7239 `Forwarded` header, false for `X-Forwarded-For`. agentconnect_core::net::forwarded_client, the relay's ClientIp and the directory's rate limiting must agree. Hand-written; none is a secret.",
   "trusted": ["10.0.0.2", "10.0.0.3", "10.0.0.5", "10.0.0.9", "10.1.2.3"],
   "cases": [
     {"why": "one hop, one entry", "forwarded": false, "values": ["198.51.100.1"], "hops": 1, "client": "198.51.100.1"},
@@ -9,9 +9,9 @@
     {"why": "three hops", "forwarded": false, "values": ["192.0.2.66, 198.51.100.1, 10.0.0.3, 10.0.0.2"], "hops": 3, "client": "198.51.100.1"},
     {"why": "entries a client prepends don't move the client", "forwarded": false, "values": ["192.0.2.1, 192.0.2.2, 198.51.100.1, 10.0.0.2"], "hops": 2, "client": "198.51.100.1"},
     {"why": "every entry in the window is a trusted proxy's: the entry at the hop count", "forwarded": false, "values": ["10.0.0.9, 10.0.0.2"], "hops": 2, "client": "10.0.0.9"},
-    {"why": "shorter path: two hops configured, the request came through one proxy, whose entry is the real client; a first entry the client wrote is not used", "forwarded": false, "values": ["192.0.2.66, 198.51.100.1"], "hops": 2, "client": "198.51.100.1"},
-    {"why": "shorter path, one entry", "forwarded": false, "values": ["198.51.100.1"], "hops": 2, "client": "198.51.100.1"},
-    {"why": "shorter path with a trusted proxy on the right", "forwarded": false, "values": ["198.51.100.1, 10.0.0.2"], "hops": 3, "client": "198.51.100.1"},
+    {"why": "shorter path: two hops configured, the request came through one proxy, whose entry is the real client; a first entry the client wrote is not used", "forwarded": false, "values": ["192.0.2.66, 198.51.100.1"], "hops": 2, "client": "198.51.100.1", "short_walk": 1},
+    {"why": "shorter path, one entry", "forwarded": false, "values": ["198.51.100.1"], "hops": 2, "client": "198.51.100.1", "short_walk": 1},
+    {"why": "shorter path with a trusted proxy on the right", "forwarded": false, "values": ["198.51.100.1, 10.0.0.2"], "hops": 3, "client": "198.51.100.1", "short_walk": 2},
     {"why": "a header shorter than the hop count, every entry a trusted proxy's", "forwarded": false, "values": ["10.0.0.2"], "hops": 2, "client": null},
     {"why": "no entry at all", "forwarded": false, "values": [], "hops": 1, "client": null},
     {"why": "an empty value", "forwarded": false, "values": [""], "hops": 1, "client": null},
@@ -19,7 +19,7 @@
     {"why": "the last entry is a name", "forwarded": false, "values": ["198.51.100.1, unknown"], "hops": 1, "client": null},
     {"why": "an unreadable entry beyond the hop count is never looked at", "forwarded": false, "values": ["unknown, 198.51.100.1"], "hops": 1, "client": "198.51.100.1"},
     {"why": "an unreadable entry in the window, after a trusted proxy", "forwarded": false, "values": ["unknown, 10.0.0.2"], "hops": 2, "client": null},
-    {"why": "an untrusted entry stops the walk before an unreadable one", "forwarded": false, "values": ["unknown, 198.51.100.1, 10.0.0.2"], "hops": 3, "client": "198.51.100.1"},
+    {"why": "an untrusted entry stops the walk before an unreadable one", "forwarded": false, "values": ["unknown, 198.51.100.1, 10.0.0.2"], "hops": 3, "client": "198.51.100.1", "short_walk": 2},
     {"why": "a port", "forwarded": false, "values": ["198.51.100.1:4430"], "hops": 1, "client": "198.51.100.1"},
     {"why": "a bad port", "forwarded": false, "values": ["198.51.100.1:99999"], "hops": 1, "client": null},
     {"why": "IPv6", "forwarded": false, "values": ["2001:db8::1"], "hops": 1, "client": "2001:db8::1"},
@@ -34,6 +34,6 @@
     {"why": "Forwarded obfuscated identifier", "forwarded": true, "values": ["for=_hidden"], "hops": 1, "client": null},
     {"why": "Forwarded unknown", "forwarded": true, "values": ["for=unknown"], "hops": 1, "client": null},
     {"why": "Forwarded element without for", "forwarded": true, "values": ["proto=https;by=10.0.0.2"], "hops": 1, "client": null},
-    {"why": "Forwarded, shorter path", "forwarded": true, "values": ["for=198.51.100.1"], "hops": 2, "client": "198.51.100.1"}
+    {"why": "Forwarded, shorter path", "forwarded": true, "values": ["for=198.51.100.1"], "hops": 2, "client": "198.51.100.1", "short_walk": 1}
   ]
 }

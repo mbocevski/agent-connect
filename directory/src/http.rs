@@ -100,6 +100,9 @@ struct App<S: Store> {
     /// Whether the operator has been told about a trusted proxy's header
     /// that gave no client address.
     warned_unreadable_header: AtomicBool,
+    /// Whether the operator has been told that the walk stopped before the
+    /// hop count (a hop missing from the trusted proxies).
+    warned_short_walk: AtomicBool,
 }
 
 type Shared<S> = Arc<App<S>>;
@@ -668,6 +671,11 @@ enum ClientIpNotice {
     /// The trusted proxy's header was too short, or had an entry that isn't
     /// an address, so the request counts as the proxy's.
     Unreadable,
+    /// With more than one hop configured, the walk stopped at an untrusted
+    /// entry this many places from the right, before the hop count: the
+    /// request came through fewer proxies than configured, or the trusted
+    /// proxies don't list every hop.
+    ShortWalk(usize),
 }
 
 /// The client address used for rate limiting: from the trusted proxy header
@@ -707,7 +715,7 @@ fn client_ip(req: &Request, config: &HttpConfig) -> (Option<IpAddr>, Option<Clie
         config.trusted_hops,
         trusted,
     ) {
-        Some(ip) => (Some(ip), None),
+        Some(c) => (Some(c.ip), c.short_walk.map(ClientIpNotice::ShortWalk)),
         None => (peer, Some(ClientIpNotice::Unreadable)),
     }
 }
@@ -781,6 +789,19 @@ async fn guard<S: Store>(State(app): State<Shared<S>>, mut req: Request, next: N
                  AC_DIRECTORY_TRUSTED_HOPS from the right; the request counts as the proxy's"
             );
         }
+        Some(ClientIpNotice::ShortWalk(n))
+            if !app.warned_short_walk.swap(true, Ordering::Relaxed) =>
+        {
+            // How far from the right it stopped; never an address.
+            tracing::warn!(
+                entry = n,
+                "an entry of a trusted proxy's client-address header, within \
+                 AC_DIRECTORY_TRUSTED_HOPS from the right, isn't a trusted proxy's address, so \
+                 the walk stopped there; with AC_DIRECTORY_TRUSTED_HOPS above 1, list every \
+                 hop's address in AC_DIRECTORY_TRUSTED_PROXIES, or every client behind the \
+                 inner proxy shares its rate limits"
+            );
+        }
         _ => {}
     }
     req.extensions_mut().insert(ClientKey(key));
@@ -824,6 +845,7 @@ pub fn metrics_app<S: Store>(dir: Arc<Directory<S>>) -> Router {
         config: HttpConfig::default(),
         warned_untrusted_proxy: AtomicBool::new(false),
         warned_unreadable_header: AtomicBool::new(false),
+        warned_short_walk: AtomicBool::new(false),
     });
     Router::new()
         .route("/metrics", get(metrics::<S>))
@@ -843,6 +865,7 @@ pub fn app<S: Store>(dir: Arc<Directory<S>>, config: HttpConfig) -> Router {
         config,
         warned_untrusted_proxy: AtomicBool::new(false),
         warned_unreadable_header: AtomicBool::new(false),
+        warned_short_walk: AtomicBool::new(false),
     });
     let router = Router::new()
         .route("/", get(home::<S>))
@@ -949,7 +972,12 @@ mod tests {
                 ..HttpConfig::default()
             };
             let want = match c["client"].as_str() {
-                Some(s) => (Some(s.parse().unwrap()), None),
+                Some(s) => (
+                    Some(s.parse().unwrap()),
+                    c["short_walk"]
+                        .as_u64()
+                        .map(|n| ClientIpNotice::ShortWalk(usize::try_from(n).unwrap())),
+                ),
                 None => (Some(peer.ip()), Some(ClientIpNotice::Unreadable)),
             };
             assert_eq!(client_ip(&req, &config), want, "{}", c["why"]);

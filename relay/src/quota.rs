@@ -127,6 +127,12 @@ pub enum ClientIpWarning {
     /// header is ignored and the peer is the client. Behind a proxy whose
     /// address isn't listed, every client shares that proxy's buckets.
     UntrustedPeer,
+    /// With more than one hop configured, the walk stopped at an untrusted
+    /// entry that many places from the right, before the hop count. Either
+    /// the request came through fewer proxies than configured, or the
+    /// trusted proxies don't list every hop and the inner proxy's address is
+    /// taken for the client, so every client shares its limits.
+    ShortWalk(usize),
 }
 
 impl ClientIp {
@@ -167,7 +173,7 @@ impl ClientIp {
         }
         let values = headers.get_all(name).iter().filter_map(|v| v.to_str().ok());
         match forwarded_client(values, name.as_str() == "forwarded", self.hops, trusted) {
-            Some(ip) => (Some(ip), None),
+            Some(c) => (Some(c.ip), c.short_walk.map(ClientIpWarning::ShortWalk)),
             None => (peer, Some(ClientIpWarning::Unreadable)),
         }
     }
@@ -416,6 +422,36 @@ mod tests {
 
     const XFF: &str = "x-forwarded-for";
 
+    /// Review R1 (the probe of #292): two hops, a chain client, P1, P2, relay,
+    /// and the operator lists only the connecting proxy P2. The walk stops at
+    /// P1, which is not listed, so every client is keyed as P1 (as the
+    /// README says it must be listed): the relay says so, once, instead of
+    /// quietly sharing one bucket.
+    #[test]
+    fn a_hop_missing_from_the_trusted_proxies_is_warned_about() {
+        let p2 = ip("10.0.0.2");
+        let c = behind(XFF, &["10.0.0.2/32"], 2);
+        for client in ["198.51.100.1", "198.51.100.2"] {
+            let h = headers(XFF, &[&format!("{client}, 10.0.0.9")]);
+            assert_eq!(
+                c.resolve(Some(p2), &h),
+                (Some(ip("10.0.0.9")), Some(ClientIpWarning::ShortWalk(1))),
+                "{client}"
+            );
+        }
+        // Listing every hop keys each client on its own, with no warning.
+        let listed = behind(XFF, &["10.0.0.2/32", "10.0.0.9/32"], 2);
+        let h = headers(XFF, &["198.51.100.1, 10.0.0.9"]);
+        assert_eq!(
+            listed.resolve(Some(p2), &h),
+            (Some(ip("198.51.100.1")), None)
+        );
+        // At one hop the last entry is the client: nothing to warn about.
+        let one = behind(XFF, &["10.0.0.2/32"], 1);
+        let h = headers(XFF, &["198.51.100.1"]);
+        assert_eq!(one.resolve(Some(p2), &h), (Some(ip("198.51.100.1")), None));
+    }
+
     /// `testdata/client-entry.json`, which the core and the directory run too.
     #[test]
     fn the_client_is_picked_from_the_right_past_trusted_proxies() {
@@ -445,7 +481,12 @@ mod tests {
             let hops = usize::try_from(c["hops"].as_u64().unwrap()).unwrap();
             let got = behind(name, &blocks, hops).resolve(peer, &headers(name, &values));
             let want = match c["client"].as_str() {
-                Some(client) => (Some(ip(client)), None),
+                Some(client) => (
+                    Some(ip(client)),
+                    c["short_walk"]
+                        .as_u64()
+                        .map(|n| ClientIpWarning::ShortWalk(usize::try_from(n).unwrap())),
+                ),
                 None => (peer, Some(ClientIpWarning::Unreadable)),
             };
             assert_eq!(got, want, "{}", c["why"]);
@@ -547,9 +588,12 @@ mod tests {
         assert_eq!(two.resolve(peer, &h), (Some(ip("203.0.113.9")), None));
         // A request that came through one proxy only (an origin reachable
         // another way): its entry is the client, and the first entry the
-        // client wrote is not used.
+        // client wrote is not used; the walk stopped short, which is logged.
         let h = headers(XFF, &["1.1.1.1, 203.0.113.9"]);
-        assert_eq!(two.resolve(peer, &h), (Some(ip("203.0.113.9")), None));
+        assert_eq!(
+            two.resolve(peer, &h),
+            (Some(ip("203.0.113.9")), Some(ClientIpWarning::ShortWalk(1)))
+        );
         // Too short with only trusted proxies, or junk at that place: the
         // peer, with a warning.
         let h = headers(XFF, &["10.0.0.2"]);

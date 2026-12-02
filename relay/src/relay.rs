@@ -813,7 +813,7 @@ pub struct Relay<S: Store> {
     /// process accepted.
     replay_floor_secs: u64,
     /// Whether each [`ClientIpWarning`] was logged already.
-    warned: [AtomicBool; 3],
+    warned: [AtomicBool; 4],
     /// When the purge last looked for idle groups, unix ms. Starts at the
     /// start time, so members have an hour to reconnect after a restart.
     idle_swept_at: AtomicU64,
@@ -929,6 +929,7 @@ impl<S: Store> Relay<S> {
             live_groups: Mutex::default(),
             replay_floor_secs: 0,
             warned: [
+                AtomicBool::new(false),
                 AtomicBool::new(false),
                 AtomicBool::new(false),
                 AtomicBool::new(false),
@@ -1172,9 +1173,22 @@ impl<S: Store> Relay<S> {
                      limits; list the proxy's address as the relay sees it (behind Docker, \
                      the bridge gateway, not 127.0.0.1)",
                 ),
+                ClientIpWarning::ShortWalk(_) => (
+                    3,
+                    "an entry of a trusted proxy's client-address header, within \
+                     AC_RELAY_PROXY_HOPS from the right, isn't a trusted proxy's address, so the \
+                     walk stopped there; with AC_RELAY_PROXY_HOPS above 1, list every hop's \
+                     address in AC_RELAY_TRUSTED_PROXIES, or every client behind the inner \
+                     proxy shares its per-address limits",
+                ),
             };
             if !self.warned[i].swap(true, Ordering::Relaxed) {
-                tracing::warn!("{msg}");
+                if let ClientIpWarning::ShortWalk(n) = w {
+                    // How far from the right it stopped; never an address.
+                    tracing::warn!(entry = n, "{msg}");
+                } else {
+                    tracing::warn!("{msg}");
+                }
             }
         }
         ip

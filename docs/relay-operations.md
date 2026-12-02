@@ -160,10 +160,15 @@ server {
 
 - Behind a chain of your own proxies (a load balancer in front of nginx),
   use `$proxy_add_x_forwarded_for` so each proxy appends, and set
-  `AC_RELAY_PROXY_HOPS` to the number of proxies that append. The relay
-  reads the entry that many places from the right and never one a client
+  `AC_RELAY_PROXY_HOPS` to the number of proxies that append, and list
+  every one of their addresses in `AC_RELAY_TRUSTED_PROXIES`, not only the
+  one that connects. The relay walks the header from the right through at
+  most that many entries and takes the first that isn't a listed proxy,
+  else the entry that many places from the right, and never one a client
   wrote itself; above 1, every hop's addresses must belong to proxies only
-  you use. `AC_RELAY_CLIENT_IP_HEADER=forwarded` reads RFC 7239
+  you use. A hop left out of the list is taken for the client, so every
+  client behind it shares one set of limits; the relay logs a warning once
+  when the walk stops at an unlisted entry before the hop count. `AC_RELAY_CLIENT_IP_HEADER=forwarded` reads RFC 7239
   `Forwarded` headers instead.
 
 - Behind a CDN, don't list its ranges or raise the hop count: anyone

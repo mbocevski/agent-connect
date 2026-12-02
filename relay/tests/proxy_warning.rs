@@ -93,6 +93,42 @@ async fn a_forwarded_header_from_an_untrusted_peer_is_logged_once() {
     assert_eq!(logs.text().matches("AC_RELAY_TRUSTED_PROXIES").count(), 1);
 }
 
+/// Review R1 (the probe of #292): two hops, a chain client, P1, P2, relay, and
+/// only the connecting proxy P2 listed. The walk stops at the unlisted P1, so
+/// every client is keyed as P1: the relay says so once, without an address.
+#[tokio::test]
+async fn a_hop_missing_from_the_trusted_proxies_is_logged_once() {
+    let mut quotas = roomy_quotas();
+    quotas.client_ip = ClientIp {
+        header: Some(HeaderName::from_static("x-forwarded-for")),
+        trusted_proxies: vec![Cidr::parse("10.0.0.2/32").unwrap()],
+        hops: 2,
+    };
+    let h = Harness::with_quotas(quotas).await;
+    let logs = Captured::default();
+    let _log = tracing::subscriber::set_default(logging::subscriber(Some("warn"), logs.clone()));
+    let p2: IpAddr = "10.0.0.2".parse().unwrap();
+    let p1: IpAddr = "10.0.0.9".parse().unwrap();
+    for client in ["198.51.100.1", "198.51.100.2", "198.51.100.3"] {
+        assert_eq!(
+            h.relay
+                .client_ip(Some(p2), &forwarded(&format!("{client}, 10.0.0.9"))),
+            Some(p1),
+            "{client}"
+        );
+    }
+    let text = logs.text();
+    assert_eq!(
+        text.matches("list every hop's address").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text.contains("10.0.0.9") && !text.contains("198.51.100"),
+        "an address was logged: {text}"
+    );
+}
+
 #[tokio::test]
 async fn no_warning_without_a_configured_header_names_the_other_setting() {
     // The neighbouring case is unchanged: no header configured at all.
