@@ -361,3 +361,97 @@ async def test_a_malformed_beacon_is_dropped_and_counted(
         assert n.daemon.store.inbox_state(c.daemon.mailbox, sent) == "dropped"
         assert n.daemon.safety.violations(gid, c.me) >= 1
         assert c.me not in n.daemon.freshness.credited(gid)
+
+
+async def test_the_gate_holds_once_credits_lapse_though_the_timer_stopped(
+    cluster: Cluster, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Staleness is computed when the gate asks, not read from what the
+    timer last stored: b is fresh, its timer then fails on every step, and
+    the relay withholds a and c. Once every credit has lapsed, b's agent
+    send waits."""
+    nodes, gid = await cluster.group(3)
+    a, b, c = nodes
+    await turn_on(cluster, a, gid, nodes)
+    await tick(cluster, nodes, gid, T)
+    for n in nodes:
+        await n.wait(lambda n=n: not stale(n, gid))
+
+    async def broken() -> float | None:
+        raise RuntimeError("timer step failed")
+
+    monkeypatch.setattr(b.daemon.freshness, "step", broken)
+    malicious_relay(b).drop_deliveries(_from(a, c))
+    for _ in range(3 * T // STEP):
+        await cluster.advance(STEP)
+    assert b.daemon.freshness.counted(gid) == set()
+    assert stale(b, gid)
+    sent = await b.runtime.agent.send(gid, text="after every credit lapsed")
+    assert sent.get("stale") is True
+    await tick(cluster, [a, c], gid, STEP)
+    await b.wait(lambda: b.daemon.store.outbox_state_of(sent["msg_id"]) == "queued")
+    assert "after every credit lapsed" not in a.adapter.texts(gid)
+
+
+async def test_a_restart_doesnt_make_a_lapsed_group_fresh(
+    cluster: Cluster, malicious_relay: Proxy
+) -> None:
+    """After a restart, b decides from what it heard and when, not from a
+    flag stored while it was fresh."""
+    nodes, gid = await cluster.group(3)
+    a, b, c = nodes
+    await turn_on(cluster, a, gid, nodes)
+    await tick(cluster, nodes, gid, T)
+    for n in nodes:
+        await n.wait(lambda n=n: not stale(n, gid))
+    await b.stop()
+    for _ in range(3 * T // STEP):
+        await cluster.advance(STEP)
+    malicious_relay(b).drop_deliveries(_from(a, c))
+    await b.start()
+    assert stale(b, gid)
+
+
+async def test_a_removed_identity_counts_again_only_as_a_newcomer(cluster: Cluster) -> None:
+    """d is removed while b is fresh: it stops being countable with the
+    commit that removes it, so when it is added again it waits like any
+    newcomer instead of counting at once."""
+    nodes, gid = await cluster.group(4)
+    a, b, c, d = nodes
+    await turn_on(cluster, a, gid, nodes)
+    await tick(cluster, nodes, gid, T)
+    for n in nodes:
+        await n.wait(lambda n=n: not stale(n, gid))
+    a.daemon.remove_member(gid, d.me)
+    await b.wait(lambda: d.me not in {m.identity for m in b.daemon.store.members(gid)})
+    assert d.me not in b.daemon.freshness.countable(gid)
+    await tick(cluster, [a, b, c], gid, 3 * T)
+    await b.wait(lambda: not stale(b, gid))
+    assert d.me not in b.daemon.freshness.countable(gid)
+    await cluster.invite(a, d, gid, approve=False)
+    await b.wait(lambda: d.me in {m.identity for m in b.daemon.store.members(gid)})
+    assert d.me not in b.daemon.freshness.countable(gid), "a newcomer, not countable at once"
+
+
+async def test_one_groups_failing_step_stops_no_other_group(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each group's beacons and events are stepped on their own: a group
+    whose step fails doesn't stop another's."""
+    nodes, gid = await cluster.group(3)
+    a = nodes[0]
+    other = a.daemon.create_group("Other", "Another group")
+    await a.idle()
+    await turn_on(cluster, a, gid, nodes)
+    real = a.daemon.freshness._step_group
+
+    async def step_group(group: Any, now: float) -> list[float]:
+        if group.group_id == other:
+            raise RuntimeError("this group's step fails")
+        return await real(group, now)
+
+    monkeypatch.setattr(a.daemon.freshness, "_step_group", step_group)
+    a.daemon.freshness.wake()
+    await tick(cluster, nodes, gid, T)
+    for n in nodes:
+        await n.wait(lambda n=n: not stale(n, gid))

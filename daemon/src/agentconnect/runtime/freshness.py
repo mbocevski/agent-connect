@@ -45,6 +45,8 @@ KEY = "freshness/"
 # Kinds a stale instance still sends whatever their origin (SPEC 9.5); the
 # SAS ceremony messages carry a ``sas`` mark in their outbox row instead.
 ALWAYS_SENT = frozenset({BEACON})
+# After a group's step failed, its next try.
+RETRY_SECS = 30.0
 
 
 @dataclass
@@ -147,11 +149,22 @@ class FreshnessService:
         return state
 
     def is_stale(self, group: GroupRow) -> bool:
-        """Whether ``group`` is stale (SPEC 9.5): never without ``freshness``."""
-        if group.status != "active" or settings(group.policy) is None:
+        """Whether ``group`` is stale (SPEC 9.5) now, from what was heard and
+        when: never what the timer last stored, so a lapsed credit counts as
+        lapsed whether or not the timer has run since. Never stale without
+        ``freshness``."""
+        cfg = settings(group.policy) if group.status == "active" else None
+        if cfg is None:
             return False
         state = self._load(group.group_id)
-        return state is None or state.stale
+        if state is None:
+            return True
+        return len(self._counted(state, group.group_id, self._now())) < cfg[1]
+
+    def countable(self, group_id: str) -> set[str]:
+        """The identities that count toward ``k`` once heard (SPEC 9.5)."""
+        state = self._load(group_id)
+        return set() if state is None else set(state.countable)
 
     def counted(self, group_id: str) -> set[str]:
         """The identities whose beacons count now (SPEC 9.5)."""
@@ -252,6 +265,11 @@ class FreshnessService:
             return
         started = self._load(group_id) is None
         state = self._state(group_id, exclude=newcomers)
+        # Who left stops counting with the commit that took it out: added
+        # again later, it waits as any newcomer does.
+        present = self._identities(group_id)
+        state.countable &= present
+        state.newcomers = {n: v for n, v in state.newcomers.items() if n in present}
         epoch = int(summary["epoch"])
         for n in newcomers - state.countable:
             state.newcomers.setdefault(n, (epoch, set()))
@@ -277,6 +295,10 @@ class FreshnessService:
         state.stale = stale
         if changed:
             state.turns += 1
+        if not stale:
+            # Fresh: the members now are the ones that count, but for the
+            # newcomers still waiting to.
+            state.countable = self._identities(group.group_id) - set(state.newcomers)
         self._save(group.group_id, state)
         if changed:
             await self._tell(group, state)
@@ -304,34 +326,42 @@ class FreshnessService:
     async def step(self) -> float | None:
         """Send the beacons that are due and let credits lapse; when to come
         back."""
-        e = self._engine
         now = self._now()
         due: list[float] = []
-        for group in e.store.groups():
-            cfg = settings(group.policy) if group.status == "active" else None
-            if cfg is None or group.out_of_sync:
-                self._next_beacon.pop(group.group_id, None)
-                continue
-            interval, _ = cfg
-            state = self._load(group.group_id)
-            if state is None:
-                state = self._state(group.group_id)
-                state.turns += 1
-                self._save(group.group_id, state)
-                await self._tell(group, state)
-            nxt = self._next_beacon.get(group.group_id)
-            if nxt is None:
-                # The first one soon after start or join, then at a random
-                # point in each interval, never more than T apart.
-                nxt = now + self._rng.uniform(0, interval / 4)
-            if nxt <= now:
-                self._beacon(group)
-                nxt = now + self._rng.uniform(interval / 2, interval)
-            self._next_beacon[group.group_id] = nxt
-            due.append(nxt)
-            await self._settle(group, state, now)
-            due.extend(u for u in state.credits.values() if u > now)
+        for group in self._engine.store.groups():
+            try:
+                due.extend(await self._step_group(group, now))
+            except Exception as err:
+                # One group's failure stops neither the others' beacons nor
+                # their events; the gate decides from the state either way.
+                LOG.warning("freshness_group_failed", error=type(err).__name__)
+                due.append(now + RETRY_SECS)
         return min(due) if due else None
+
+    async def _step_group(self, group: GroupRow, now: float) -> list[float]:
+        """:meth:`step` for one group: the times to come back for it."""
+        cfg = settings(group.policy) if group.status == "active" else None
+        if cfg is None or group.out_of_sync:
+            self._next_beacon.pop(group.group_id, None)
+            return []
+        interval, _ = cfg
+        state = self._load(group.group_id)
+        if state is None:
+            state = self._state(group.group_id)
+            state.turns += 1
+            self._save(group.group_id, state)
+            await self._tell(group, state)
+        nxt = self._next_beacon.get(group.group_id)
+        if nxt is None:
+            # The first one soon after start or join, then at a random
+            # point in each interval, never more than T apart.
+            nxt = now + self._rng.uniform(0, interval / 4)
+        if nxt <= now:
+            self._beacon(group)
+            nxt = now + self._rng.uniform(interval / 2, interval)
+        self._next_beacon[group.group_id] = nxt
+        await self._settle(group, state, now)
+        return [nxt, *(u for u in state.credits.values() if u > now)]
 
     def _beacon(self, group: GroupRow) -> None:
         """Queue a beacon, unless the last one is still waiting to go: its
