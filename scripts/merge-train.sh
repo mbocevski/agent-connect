@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Merge an ordered list of PRs unattended, with the same gates as by hand.
 #
-# For each PR in turn: `just update-branch` if it is behind its base, wait for
-# its checks, then `just merge`. The train stops at the first PR that has a
-# rebase conflict, fails a check, times out or is refused, and leaves that PR
-# and the ones after it alone. Every merge goes through `just merge` and every
-# rebase through `just update-branch`, so nothing here can skip their gates.
-#
-# The rebase runs in the worktree that has the PR's branch, or in a temporary
-# one under target/ when none does, since update-branch signs locally. A rebase
-# that stops on a conflict is aborted, so the branch stays as it was.
+# For each PR in turn: wait for its checks, then `just merge`, which puts it in
+# GitHub's merge queue, then wait for it to land. The queue tests the PR on top
+# of main in a run of its own (the `merge_group` event) and merges it only when
+# that passes, so nothing here rebases a PR. The train stops at the first PR
+# that has a merge conflict, fails a check, times out, is refused, or leaves the
+# queue without merging (a failed run of the queue's), and leaves that PR and
+# the ones after it alone. Every merge goes through `just merge`, so nothing here
+# can skip its gates. A merge conflict is resolved by hand with
+# `just update-branch`.
 #
 # Two waits are shorter, both for pending CodeQL checks that scan nothing the
 # PR changes: for a PR that changes only documents, none are waited for; for one
@@ -36,31 +36,17 @@ for pr in "$@"; do
 done
 
 timeout_secs="${AC_TRAIN_TIMEOUT_SECS:-5400}"
+# How long a PR may sit in the merge queue before the train gives up on it.
+queue_timeout_secs="${AC_TRAIN_QUEUE_TIMEOUT_SECS:-5400}"
 poll_secs="${AC_TRAIN_POLL_SECS:-30}"
 remote="${AC_REMOTE:-origin}"
-# How many times one PR may be rebased because main moved during its wait.
-max_rounds=3
 # How many times one wait may re-run jobs that never got a runner.
 max_reruns=3
 
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 log="$(mktemp)"
-temp_worktree=""
-temp_branch=""
-
-remove_temp_worktree() {
-    if [[ -n "$temp_worktree" ]]; then
-        git worktree remove --force "$temp_worktree" >/dev/null 2>&1 || true
-        temp_worktree=""
-    fi
-    if [[ -n "$temp_branch" ]]; then
-        git branch -q -D "$temp_branch" >/dev/null 2>&1 || true
-        temp_branch=""
-    fi
-}
-cleanup() { remove_temp_worktree; rm -f "$log"; }
-trap cleanup EXIT
+trap 'rm -f "$log"' EXIT
 
 later=""
 stop() {
@@ -78,67 +64,6 @@ view() {
     { read -r state; read -r draft; read -r base; read -r branch; read -r head; read -r merge_state; } < <(
         jq -r '.state, .isDraft, .baseRefName, .headRefName, .headRefOid, .mergeStateStatus' <<<"$json"
     )
-}
-
-# mergeStateStatus can lag behind a merge, so ask how the commits compare.
-behind_by() { gh api "repos/{owner}/{repo}/compare/$base...$head" --jq .behind_by 2>/dev/null; }
-
-# Sets checkout to the worktree that has the branch, or to a temporary one.
-find_checkout() {
-    local line path="" found=""
-    while IFS= read -r line; do
-        case "$line" in
-            "worktree "*) path="${line#worktree }" ;;
-            "branch refs/heads/$branch") [[ ! -d "$path" ]] || found="$path" ;;
-        esac
-    done < <(git worktree list --porcelain)
-    if [[ -n "$found" ]]; then
-        checkout="$found"
-        return 0
-    fi
-    # Under target/: a test run builds there, and it is ignored by git.
-    checkout="$root/target/merge-train/pr-$pr"
-    mkdir -p "$(dirname "$checkout")"
-    if git show-ref --verify --quiet "refs/heads/$branch"; then
-        git worktree add -q "$checkout" "$branch" >"$log" 2>&1 || return 1
-    else
-        git fetch --quiet "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" >"$log" 2>&1 || return 1
-        git worktree add -q --track -b "$branch" "$checkout" "$remote/$branch" >"$log" 2>&1 || return 1
-        temp_branch="$branch"
-    fi
-    temp_worktree="$checkout"
-}
-
-rebase_in_progress() {
-    (
-        cd "$checkout"
-        [[ -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]]
-    )
-}
-
-# `just update-branch` in the branch's checkout. Sets expected to the new head.
-update_branch() {
-    find_checkout || { show_log; stop "couldn't check out $branch"; }
-    if rebase_in_progress; then
-        stop "a rebase is in progress in $checkout; finish or abort it, then run the train again"
-    fi
-    if ! (
-        cd "$checkout"
-        [[ -z "$temp_worktree" ]] || export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
-        just update-branch "$pr"
-    ) >"$log" 2>&1 </dev/null; then
-        if rebase_in_progress; then
-            git -C "$checkout" rebase --abort >/dev/null 2>&1 || true
-            git -C "$checkout" config --unset "branch.$branch.updateBranchRemoteTip" || true
-            remove_temp_worktree
-            stop "the rebase onto $base stopped on a conflict or a commit it could not sign; nothing was pushed. Run 'just update-branch $pr' from its checkout to resolve it"
-        fi
-        show_log
-        remove_temp_worktree
-        stop "just update-branch refused"
-    fi
-    expected="$(git -C "$checkout" rev-parse HEAD)"
-    remove_temp_worktree
 }
 
 # The PR's checks without those of a superseded run, one that a newer run of the
@@ -238,21 +163,17 @@ rerun_unstarted() {
 }
 
 # Polls until every check has finished, every required one passed and nothing
-# failed. Right after a push GitHub may still show the old head, or only some
-# of the new one's checks, so green alone isn't enough.
+# failed. Right after a push GitHub may show only some of the new head's checks,
+# so green alone isn't enough.
 wait_for_checks() {
     local start="$SECONDS" checks failed pending required missing check bucket
     local unawaited reruns=0 rerun_asked=""
     choose_unawaited
     while :; do
         if view; then
-            if [[ "$head" == "$expected" ]]; then
-                rebased=0
-            elif [[ "$rebased" == 0 ]]; then
-                stop "head moved to ${head:0:12} during the wait; someone else pushed to it"
-            fi
+            [[ "$head" == "$expected" ]] || stop "head moved to ${head:0:12} during the wait; someone else pushed to it"
             checks="$(current_checks || true)"
-            if [[ "$rebased" == 0 ]] && jq -e 'type == "array"' <<<"$checks" >/dev/null 2>&1; then
+            if jq -e 'type == "array"' <<<"$checks" >/dev/null 2>&1; then
                 failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")"
                 if [[ -n "$failed" ]]; then
                     rerun_unstarted "$checks" || stop "failed checks: $failed"
@@ -279,39 +200,60 @@ wait_for_checks() {
     done
 }
 
-# Everything for one PR, ending in `just merge`.
-run_pr() {
-    local round behind
-    for ((round = 1; round <= max_rounds; round++)); do
-        view || stop "gh pr view failed"
-        [[ "$state" == "OPEN" ]] || stop "PR is $state"
-        [[ "$draft" == "false" ]] || stop "PR is a draft"
-        [[ "$merge_state" != "DIRTY" ]] || stop "branch has merge conflicts with $base; run 'just update-branch $pr' from its checkout to resolve them"
-        behind="$(behind_by)" || stop "couldn't compare the branch with $base"
-        expected="$head"
-        rebased=0
-        if [[ "$behind" == 0 ]]; then
-            step update-branch "not behind"
-        else
-            update_branch
-            rebased=1
-            head="$expected"
-            step update-branch "rebased onto $base"
-        fi
-        wait_for_checks
-        step checks green
-        behind="$(behind_by)" || stop "couldn't compare the branch with $base"
-        if [[ "$behind" == 0 ]]; then
-            if ! just merge "$pr" >"$log" 2>&1 </dev/null; then
-                show_log
-                stop "just merge refused"
+# Polls the merge queue until the PR has landed. Stops when it is closed, when it
+# is out of the queue without having merged (three polls in a row, since the
+# queue's state can lag behind an enqueue), or when it waits longer than
+# queue_timeout_secs. A PR that left the queue says which merge queue run
+# failed, when it can be found.
+wait_for_landing() {
+    local start="$SECONDS" gone=0 repo answer pr_state queued run
+    repo="$(gh repo view --json owner,name --jq '.owner.login + "/" + .name' 2>/dev/null)" || stop "couldn't read the repository"
+    # shellcheck disable=SC2016  # GraphQL variables, not shell ones
+    local query='query($owner: String!, $name: String!, $pr: Int!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $pr) { state isInMergeQueue } }
+    }'
+    while :; do
+        if answer="$(gh api graphql -F owner="${repo%%/*}" -F name="${repo##*/}" -F pr="$pr" -f query="$query" \
+            --jq '.data.repository.pullRequest | [.state, .isInMergeQueue] | @tsv' 2>/dev/null)"; then
+            IFS=$'\t' read -r pr_state queued <<<"$answer"
+            case "$pr_state" in
+                MERGED) return 0 ;;
+                CLOSED) stop "PR was closed without merging" ;;
+            esac
+            if [[ "$queued" == "true" ]]; then
+                gone=0
+            else
+                gone=$((gone + 1))
+                if ((gone >= 3)); then
+                    run="$(gh run list --event merge_group --limit 30 --json headBranch,conclusion,url \
+                        --jq "[.[] | select(.headBranch | contains(\"/pr-$pr-\"))][0] | if . == null then \"\" else .conclusion + \" \" + .url end" 2>/dev/null || true)"
+                    stop "left the merge queue without merging${run:+; the merge queue run: $run}"
+                fi
             fi
-            step merge merged
-            return 0
         fi
-        step checks "main moved during the wait"
+        if ((SECONDS - start >= queue_timeout_secs)); then
+            stop "timed out after ${queue_timeout_secs}s in the merge queue"
+        fi
+        sleep "$poll_secs"
     done
-    stop "main kept moving; it moved during each of $max_rounds waits"
+}
+
+# Everything for one PR, ending in its landing.
+run_pr() {
+    view || stop "gh pr view failed"
+    [[ "$state" == "OPEN" ]] || stop "PR is $state"
+    [[ "$draft" == "false" ]] || stop "PR is a draft"
+    [[ "$merge_state" != "DIRTY" ]] || stop "branch has merge conflicts with $base; run 'just update-branch $pr' from its checkout to resolve them"
+    expected="$head"
+    wait_for_checks
+    step checks green
+    if ! just merge "$pr" >"$log" 2>&1 </dev/null; then
+        show_log
+        stop "just merge refused"
+    fi
+    step merge "in the merge queue"
+    wait_for_landing
+    step merge merged
 }
 
 remaining=("$@")

@@ -70,9 +70,9 @@ just docs-check # docs changed with the code they describe (docs/MAP.toml)
 just licences   # Python dependency licences vs licences-py.toml (also run by `just lint`)
 just ci         # exactly what PR CI runs, including coverage gates
 just pr [label…] # push branch, open/refresh PR, with labels: just pr skip-changelog
-just update-branch <n> # branch behind main: signed local rebase + push (never GitHub's Update branch)
-just merge <n>  # the ONLY way to merge: refuses unless every required check is green
-just merge-train <n>... # in order: update-branch if behind, wait for checks, merge; stops at the first failure
+just update-branch <n> # merge conflicts only: signed local rebase + push (never GitHub's Update branch)
+just merge <n>  # the ONLY way to merge: refuses unless every required check is green, then queues the PR
+just merge-train <n>... # in order: wait for checks, queue, wait for it to land; stops at the first failure
 ```
 
 Testing rules, tiers, coverage thresholds and the harness are in `TESTING.md`.
@@ -149,8 +149,10 @@ Python. Don't use `pip install` or global venvs.
   `changelog.d/README.md` has the format; `just changelog-preview` shows the
   result.
 - Work on a branch and never push to `main`; the pre-push hook refuses it.
-  Merge only with `just merge <pr>` after CI is green. GitHub enforces the
-  same rules server-side through the ruleset in `.github/rulesets/main.json`
+  Merge only with `just merge <pr>` after CI is green: it puts the PR in
+  GitHub's merge queue, which tests it on top of `main` (CI runs on the
+  `merge_group` event) and squash-merges it. GitHub enforces the same rules
+  server-side through the ruleset in `.github/rulesets/main.json`
   (`just apply-ruleset`).
 - Hooks run via `prek`: pre-commit (lint/format, docs), commit-msg (Conventional
   Commits), pre-push (`just test`, changelog fragment and docs checks). If a hook fails, fix the
@@ -193,8 +195,8 @@ Enforcement: `scripts/hygiene.py` runs at three points.
 | `commit-msg` hook | The commit message |
 | CI (`quick-checks` job, `hygiene` step) | Every commit message in the PR, plus the PR title and body |
 
-`just merge` also checks the PR title and body, and squash-merges with an
-empty body. For a PR whose author is Dependabot, both checks skip the
+`just merge` also checks the PR title and body, and the queue squash-merges with an
+empty body (the repository's squash settings, set by `just apply-ruleset`). For a PR whose author is Dependabot, both checks skip the
 generated body (it quotes upstream notes and Dependabot rewrites it on every
 rebase) and still check the title and every commit message. If the checker flags something legitimate, add it to
 `ALLOWED_PHRASES` in `scripts/hygiene.py`, with a test.

@@ -3,9 +3,15 @@
 # ruleset and adds checks the ruleset can't express (title format, hygiene).
 #
 # Refuses unless: PR is open, not draft, targets main, has no do-not-merge
-# label, is up to date with main, has only GitHub-verified (signed) commits, has
+# label, has no merge conflicts, has only GitHub-verified (signed) commits, has
 # a Conventional Commit title, and every check listed in
-# .github/required-checks.txt has passed.
+# .github/required-checks.txt has passed on the PR.
+#
+# Then it puts the PR in GitHub's merge queue, which tests it on top of main in
+# a run of its own and squash-merges it when that passes (the title and an empty
+# body, from the repository's squash settings). Being behind main is not
+# refused: the queue is what keeps main's history tested. It doesn't wait; the
+# train (`just merge-train`) does.
 #
 # usage: scripts/merge.sh <pr-number>
 set -euo pipefail
@@ -14,7 +20,7 @@ pr="${1:?usage: just merge <pr-number>}"
 root="$(git rev-parse --show-toplevel)"
 fail() { echo "merge refused: $*" >&2; exit 1; }
 
-pr_json="$(gh pr view "$pr" --json state,isDraft,baseRefName,mergeStateStatus,labels,title,body,author)"
+pr_json="$(gh pr view "$pr" --json id,headRefOid,state,isDraft,baseRefName,mergeStateStatus,labels,title,body,author)"
 field() { jq -r "$1" <<<"$pr_json"; }
 
 [[ "$(field .state)" == "OPEN" ]] || fail "PR #$pr is $(field .state)"
@@ -24,10 +30,9 @@ if jq -e '.labels[].name | select(. == "do-not-merge")' <<<"$pr_json" >/dev/null
     fail "PR #$pr has the do-not-merge label"
 fi
 
-case "$(field .mergeStateStatus)" in
-    BEHIND) fail "branch is behind main; run 'just update-branch $pr' (a signed local rebase; GitHub's Update branch drops the signatures and the ruleset then blocks the merge)" ;;
-    DIRTY) fail "branch has merge conflicts" ;;
-esac
+# Behind main is for the queue to handle. Conflicts are for a signed local
+# rebase (GitHub's Update branch drops the signatures).
+[[ "$(field .mergeStateStatus)" != DIRTY ]] || fail "branch has merge conflicts; run 'just update-branch $pr' to resolve them"
 
 # The ruleset requires verified signatures. GitHub's own rebase/update-branch
 # strips them, so check here rather than failing at the merge API.
@@ -73,7 +78,19 @@ while IFS= read -r check; do
 done <"$root/.github/required-checks.txt"
 [[ "$missing" -eq 0 ]] || fail "required checks are not all green"
 
-echo "all gates passed; squash-merging #$pr"
-# Empty body: GitHub's default squash body would concatenate every branch
-# commit message.
-gh pr merge "$pr" --squash --delete-branch --subject "$title (#$pr)" --body ""
+echo "all gates passed; adding #$pr to the merge queue"
+# The squash commit is the title and an empty body: the repository's squash
+# settings (title from the PR, body blank), applied by `just apply-ruleset`,
+# because the queue builds that commit, not this script. The mutation is checked
+# against the head that was verified above.
+# shellcheck disable=SC2016  # GraphQL variables, not shell ones
+enqueue='mutation($id: ID!, $oid: GitObjectID!) {
+  enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) {
+    mergeQueueEntry { state position }
+  }
+}'
+if ! out="$(gh api graphql -f query="$enqueue" -f id="$(field .id)" -f oid="$(field .headRefOid)" 2>&1)"; then
+    echo "$out" >&2
+    fail "GitHub did not add #$pr to the merge queue"
+fi
+echo "#$pr is in the merge queue: $(jq -r '.data.enqueuePullRequest.mergeQueueEntry | "\(.state), position \(.position)"' <<<"$out")"
