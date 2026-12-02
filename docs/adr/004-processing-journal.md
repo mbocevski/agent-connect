@@ -230,3 +230,46 @@ changes:
   own limit. A daemon-wide cap would let one group's undelivered
   messages stall the others' early acks; the per-group bound and the
   human events were preferred.
+
+## Amendment (2026-12-02): changes after acceptance
+
+An own commit is merged when the relay accepts it, not when its fan-out copy
+comes back, and the relay's answer reaches the sender at once while every
+other frame goes through the inbound queue. So the answer could overtake an
+application message the relay had delivered first. A member that committed
+twice before reading it was then two epochs on, and the message, readable only
+in the current and the previous epoch (SPEC section 8.3), failed with
+"Generation is too old to be processed": lost for that member alone
+(`harness/tests/test_crash_consistency.py`, the failed-grant test, 23 to 31
+of 200 runs on four cores). Two changes:
+
+- **An own commit is confirmed at the relay's accept only after every frame
+  delivered before the answer has been handled.** `_confirm_own` waits until
+  the inbound worker has finished as many frames as had been queued when it
+  started (counted over every connection, so a frame of an earlier one counts
+  too), then merges as before. The wait holds no lock and no transaction. The
+  outbox worker waits for the inbound worker and nothing waits for it, so there
+  is no cycle; the inbound path never calls `_confirm_own`, the outbox, or a
+  lock the commit path holds. If the frames aren't handled in 30 seconds the
+  row fails transiently and runs again after its backoff, and the commit's
+  fan-out copy, reached in its place in the queue, confirms it meanwhile: it is
+  never merged out of order. A crash while waiting leaves what a crash before
+  the merge leaves (`confirm.waiting`): the restart finds no confirmation, and
+  the resend or the journal finishes it as for `confirm.before_core`.
+- **After a (re)connect, queued application messages wait until the relay's
+  drain has been handled** (the `_caught_up` marker for the connection),
+  for at most 60 seconds. One sealed before that is sealed in the epoch this
+  member had when it went away, which the group may have left. Commits,
+  acknowledgements and everything else go as before.
+
+The relay now also writes an answer only after the messages it stored before
+the request (SPEC section 8.3, "Order on the connection"), so a fan-out copy of
+an own commit normally reaches the sender before the answer and confirms it
+first. The two changes above remain for what the relay's order doesn't cover: a
+frame that has arrived but not yet been handled when the answer comes, and
+frames of an earlier connection. A relay that breaks the order of section 8.3
+can make messages unreadable to a member that merged first. That is a denial
+of service a malicious relay already has, not a loss of confidentiality.
+
+The order of the two is part of the contract that the Rust runtime
+([ADR-011](011-runtime-in-rust.md)) must keep.
