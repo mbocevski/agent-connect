@@ -261,7 +261,11 @@ locks and Unix sockets).
   `macosx_*_x86_64` wheel on macOS. The maturin binary that builds them,
   and the core sdist, is pinned by version and sha256
   (`scripts/maturin-pins.txt`) and checked before it runs
-  (`scripts/install-maturin.sh`). The daemon and CLI (`agentconnect-cli`)
+  (`scripts/install-maturin.sh`). The manylinux image is pulled by its
+  digest and the rustup-init that installs Rust in it is pinned by version and
+  sha256 (`scripts/wheel-build-pins.txt`, `scripts/install-rustup.sh`), and a
+  test (`scripts/tests/test_wheel_build_guard.py`) fails on any line of the
+  release build path that isn't a known one. The daemon and CLI (`agentconnect-cli`)
   and the SDK (`agentconnect-sdk`) are pure Python and ship once.
 - **PyPI.** Tags publish the three packages through trusted publishing
   (OIDC, one environment per package: `pypi-core`, `pypi-cli`,

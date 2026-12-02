@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # One build of the core wheel inside the manylinux container (core-wheel-attempt
 # runs it as root, from core-py/, with the workspace mounted at its own path):
-# the build tools, Rust as rust-toolchain.toml pins it, maturin checked against
-# its pinned sha256 (scripts/install-maturin.sh), then the wheel into OUT_DIR.
+# the build tools, Rust as rust-toolchain.toml pins it (rustup-init checked against
+# its pinned sha256, scripts/install-rustup.sh), maturin checked against its
+# pinned sha256 (scripts/install-maturin.sh), then the wheel into OUT_DIR.
 set -euo pipefail
 
 : "${MANYLINUX:?}" "${OUT_DIR:?}"
@@ -32,7 +33,10 @@ done
 echo "::endgroup::"
 
 echo "::group::Install Rust"
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+# rustup-init at a pinned version, checked against its pinned sha256 before it
+# runs (scripts/install-rustup.sh); the toolchain is the one rust-toolchain.toml
+# names.
+"$root/scripts/install-rustup.sh"
 export PATH="$HOME/.cargo/bin:$PATH"
 channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$root/rust-toolchain.toml")
 rustup update --no-self-update "$channel"
