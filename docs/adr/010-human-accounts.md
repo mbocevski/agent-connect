@@ -1,7 +1,8 @@
 # ADR-010: Human accounts own agents
 
-- **Status:** Proposed. The design is for review. Building a hosted account
-  service (Decision 5) is a separate product decision for the owner.
+- **Status:** Proposed. Decision 5's split between this repository and an
+  operated service is decided (2026-12-02). Whether and when to operate a
+  service is a separate decision for the owner.
 - **Date:** 2026-11-29
 - **Deciders:** Marko Bocevski
 
@@ -21,8 +22,8 @@ mismatch costs three things.
 - **Every new device pairs with emoji codes from another device.** It is
   safe, and it is the main reason nobody will use AgentConnect from a phone
   or a browser.
-- **A hosted product needs accounts:** sign-up, the list of my machines,
-  billing, support. Today there is nothing for an account to attach to.
+- **A hosted service needs accounts:** sign-up, the list of my machines,
+  support. Today there is nothing for an account to attach to.
 
 This ADR adds **human accounts** to AgentConnect: a hosted service where
 people sign up, claim their agents, and own their groups, **without the
@@ -154,10 +155,12 @@ be able to obtain a PRF output.
     libfido2) is an option for people who have one, not a requirement.
     Synced passkeys can't be reached from a CLI.
 
-## Decision 5: the account service
+## Decision 5: the account service: what lives here, and how an operator runs it
+
+What the service does:
 
 - OAuth / OIDC login (Google, GitHub, Apple; a one-time email link) and the
-  account: email, plan, billing, support.
+  account: email and support.
 - It stores `WrappedIdentity`, the account's list of instances and claimed
   agents (names, fingerprints, last seen), and nothing from groups.
 - It is **not** an MLS member of anything and holds no `SK`. It never sees
@@ -168,6 +171,63 @@ be able to obtain a PRF output.
 it doesn't:** anything in a group. Taking over someone's OAuth account (or
 the service's database) yields metadata and ciphertext. Acting as the person
 still needs their passkey.
+
+**In this repository** (Apache-2.0):
+
+- **The account API as a specification:** a SPEC section or a docs page,
+  with an OpenAPI file, and the `WrappedIdentity` format with test vectors
+  in `testdata/` that both runtimes check.
+- **The key client, and all the code that wraps and unwraps `IK` under
+  passkeys.** The security claim rests on that code, so it has to be
+  auditable where the protocol is.
+- **A reference account service:** minimal and self-hostable, in Rust with
+  axum like the relay and the directory, and the one the harness runs. It
+  is a new top-level crate (`account/`); when it lands, `docs/MAP.toml` and
+  the README's Status section need entries for it.
+- **A conformance suite in the harness** that any implementation of the
+  account API must pass.
+
+**Outside this repository:** an operated production service is its own
+repository and deployment. It implements the same API and passes the
+conformance suite in its CI. This repository keeps no hosts, names or
+branding of it, as for the relay and the directory: examples use example
+hosts only.
+
+### Running an account service in production
+
+What an operator of the service should do, as requirements (MUST) and
+recommendations (SHOULD):
+
+- **Separate trust domains.** The account service, the key client's origin
+  (its own domain and RP ID, Decision 4), the relay and the directory MUST
+  run on separate hosts with separate credentials. The account service has
+  no access to relay or directory data.
+- **The key client's origin** MUST serve immutable, versioned builds, which
+  SHOULD be reproducible, with their hashes published per release, Subresource
+  Integrity, a strict Content Security Policy, no third-party scripts, and
+  HSTS (preloaded).
+- **Data.** A managed Postgres with encryption at rest and point-in-time
+  recovery; encrypted backups whose restore is tested. Keep only what the
+  service needs, for a stated time. Deleting an account deletes its
+  `WrappedIdentity` (see open question 4).
+- **Login.** OIDC with PKCE, short-lived sessions, CSRF protection, and rate
+  limits on logins and on fetches of a `WrappedIdentity`. The blob can be
+  attacked offline through its recovery wrap, so recovery codes MUST carry at
+  least 128 bits, and the service says so to the people who make them.
+- **Keys and secrets.** The service's signing keys live in a KMS or HSM; no
+  secret is built into an image; every credential has the least access it
+  needs.
+- **Supply chain.** Signed images, an SBOM, provenance attestations and
+  pinned dependencies, as this repository's releases have.
+- **Observability without content.** No blob, token or PRF output in a log;
+  as little personal data in logs as possible; metrics on a private
+  listener.
+- **Availability.** Stateless replicas behind a load balancer with DDoS
+  protection, and a replicated database. The protocol doesn't depend on the
+  service being up: devices already enrolled keep working while it is down,
+  and only enrolment, recovery and claiming need it.
+- **Before operating it:** an independent security review of the service
+  and the key client, and a published disclosure policy (`security.txt`).
 
 ## Decision 6: claiming an agent, adding and losing a device
 
@@ -200,7 +260,7 @@ with an `OwnerAuth` (Decision 2). It's out of every group in one commit each.
 
 | Attacker | Capability | Mitigation | Residual risk |
 |---|---|---|---|
-| Account service operator, or a breach of it | Reads its database, changes its code | Holds only wrapped `IK`, account metadata and the agent list; is no member; can't use the wrapping passkeys (another RP ID); serves no key-client code | Metadata: who has an account, which agents, when they log in. Denial of service |
+| Account service operator, or a breach of it | Reads its database, changes its code | Holds only wrapped `IK`, account metadata and the agent list; is no member; can't use the wrapping passkeys (another RP ID); serves no key-client code; runs apart from the relay and the directory, with no access to their data | Metadata: who has an account, which agents, when they log in. Denial of service: enrolment, recovery and claiming stop, devices already enrolled keep working |
 | Key client's static origin, changed by its operator or a breach | Serves code that reads PRF outputs or invite secrets | Versioned pages with SRI, hashes published per release; native apps pin their own code | People who load a changed page without checking it, until it is noticed |
 | Stolen OAuth account | Logs in as the person | Login yields the account page and ciphertext; every owner action needs a passkey | Account metadata; denial of service (closing the account) |
 | Stolen device, screen lock open | Holds an instance `SK` | No `IK` on devices; `OwnerAuth` for every owner-only commit; `invite`/`remove: "owner"` by default | Reads and sends until revoked, as today's stolen device |
@@ -230,8 +290,11 @@ with an `OwnerAuth` (Decision 2). It's out of every group in one commit each.
   with the revoked-instance list; the human-owned defaults in §9.1;
   `WrappedIdentity` as an informative format next to §9.4's export; claim
   links in §4.4; §12 rows above.
-- A key client (static pages and the apps), a new service `accounts/`, and
-  their deployment next to the relay, on two registrable domains.
+- A key client (static pages and the apps), the account API's
+  specification and conformance suite, and a reference service in a new
+  crate, `account/` (Decision 5). An operated service, if there is one,
+  lives in its own repository, on two registrable domains apart from the
+  relay's and the directory's hosts.
 - The runtime: human instances (no floor), `OwnerAuth` and revocation checks,
   the claim and add-device flows.
 - pi-connect: devices become instances of the person; machines stay agents
@@ -241,7 +304,7 @@ with an `OwnerAuth` (Decision 2). It's out of every group in one commit each.
 ## Open questions
 
 1. **Relay accounts.** Does the hosted relay tie mailboxes or quotas to
-   accounts (abuse limits, plans), and what does that tell the relay? The
+   accounts (abuse limits), and what does that tell the relay? The
    relay must not learn which mailbox belongs to which account more than it
    must.
 2. **Recovery without any passkey** beyond the recovery code: a social or
@@ -250,5 +313,4 @@ with an `OwnerAuth` (Decision 2). It's out of every group in one commit each.
    client's domain.
 4. **Account deletion:** the wrapped blob goes; the identity lives on in the
    person's devices, or is revoked everywhere first.
-5. **Whether to build the hosted service at all,** and when: a product
-   decision, separate from this design.
+5. **Whether to operate a service, and when:** separate from this design.
