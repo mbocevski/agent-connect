@@ -52,6 +52,7 @@ from agentconnect.policy import (
     task_of,
     task_state,
 )
+from agentconnect.relay import b64, unb64
 from agentconnect.schemas import INTERFACE_FIELDS, normalize
 
 if TYPE_CHECKING:
@@ -62,6 +63,7 @@ OUT = ROOT / "testdata" / "runtime-leaves.json"
 POLICY_OUT = ROOT / "testdata" / "runtime-policy.json"
 SCHEMAS_OUT = ROOT / "testdata" / "runtime-schemas.json"
 JSON_OUT = ROOT / "testdata" / "runtime-json.json"
+BASE64URL_OUT = ROOT / "testdata" / "base64url.json"
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 ALPHABET = ['"', "\\", "[", "]", "{", "}", ",", ":", "a", " ", "\n", "é", "\U0001f600"]
@@ -1272,6 +1274,82 @@ def json_vectors() -> dict[str, Any]:
     }
 
 
+#: Texts a lenient decoder (base64.urlsafe_b64decode, padded) accepts and
+#: canonical base64url refuses: padding, the standard alphabet, other
+#: characters it skipped, data after a padding that completes a quad, and
+#: non-zero unused bits.
+BASE64URL_REFUSED = [
+    "AA==",
+    "AAA=",
+    "AA=",
+    "=",
+    "====",
+    "AA=A",
+    "AA==AA",
+    "AAA=AAAA",
+    "AA=AAAA=",
+    "AA=AAAA==",
+    "Zg==Zg==",
+    "1z1=y",
+    "+/+/",
+    "Zm9+",
+    "Zm9/",
+    "Zm 9v",
+    "Zm\n9v",
+    " Zm9v",
+    "Zm9v ",
+    "Zm9v.",
+    "Zm!9v",
+    "Y3!Q",
+    "é",
+    "AAAAé",
+    "AAAA\u0000",
+    "AB",
+    "AAB",
+    "Zh",
+    "Zm9",
+    "A",
+    "AAAAA",
+    "Zm9vY",
+    "_-_-_",
+]
+
+
+def _base64url_case(text: str) -> dict[str, Any]:
+    try:
+        return {"text": text, "bytes": unb64(text).hex()}
+    except ValueError:
+        return {"text": text, "refused": True}
+
+
+def base64url_vectors() -> dict[str, Any]:
+    """Canonical base64url, as SPEC §7.1 requires of relay-sent binary
+    fields, for ``testdata/base64url.json``: canonical texts of every length
+    up to 40 bytes, and texts that aren't (every way a lenient decoder
+    accepts them, and random mutations of canonical ones)."""
+    rng = random.Random(SEED + 12)  # noqa: S311 - test vectors, not secrets
+    texts = [b64(bytes(rng.getrandbits(8) for _ in range(n))) for n in range(41)]
+    texts += BASE64URL_REFUSED
+    for _ in range(200):
+        text = list(b64(bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 24)))))
+        at = rng.randrange(len(text) + 1)
+        text.insert(at, rng.choice(["=", "+", "/", " ", "\n", ".", "é", "A", "-"]))
+        texts.append("".join(text))
+    return {
+        "description": (
+            "Canonical unpadded base64url (SPEC 7.1): what a receiver decodes from a relay-sent "
+            "binary field, and what it refuses as malformed. bytes is the decoding in hex; "
+            "refused marks a text with a character outside A-Z a-z 0-9 - _ (padding, + and /, "
+            "whitespace, anything else), a length one over a multiple of four, or non-zero "
+            "unused bits in its last character. It includes every text a lenient decoder "
+            "(base64.urlsafe_b64decode) accepts and canonical base64url refuses. Both runtimes "
+            "decode exactly these: agentconnect.relay.unb64 and agentconnect_core's b64_decode. "
+            "Written by scripts/gen_runtime_vectors.py."
+        ),
+        "cases": [_base64url_case(t) for t in texts],
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -1279,6 +1357,7 @@ def outputs() -> dict[Path, str]:
         POLICY_OUT: render(policy_vectors()),
         SCHEMAS_OUT: render(schemas_vectors()),
         JSON_OUT: render(json_vectors()),
+        BASE64URL_OUT: render(base64url_vectors()),
     }
 
 

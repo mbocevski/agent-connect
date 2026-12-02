@@ -411,3 +411,37 @@ async def test_a_relay_replaying_under_new_ids_raises_one_alert_per_cause(
     assert flooded
     assert 1 <= len(alerts) <= 2, [(e["type"], e["data"]) for e in alerts]
     assert len({e["event_id"] for e in alerts}) == len(alerts)
+
+
+@pytest.mark.parametrize(
+    "respell",
+    [
+        pytest.param(lambda ct: ct + "=" * (-len(ct) % 4 or 4), id="padded"),
+        pytest.param(lambda ct: ct[:8] + " " + ct[8:], id="whitespace"),
+        pytest.param(lambda ct: ct[:8] + "." + ct[8:], id="stray-character"),
+    ],
+)
+async def test_a_ciphertext_not_in_canonical_base64url_is_dropped_as_malformed(
+    group: GroupFixture, malicious_relay: Proxy, respell: Callable[[str], str]
+) -> None:
+    """SPEC §7.1: a lenient decoder reads each of these as the same bytes;
+    a receiver refuses them, reports the relay, and the next message, sent
+    canonically, still arrives."""
+    (a, b), gid = await group(2)
+    respelled = False
+
+    def mangle(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal respelled
+        env = frame.get("env") or {}
+        if not respelled and frame.get("t") == "deliver" and env.get("kind") == "application":
+            respelled = True
+            env["ct"] = respell(str(env["ct"]))
+        return [frame]
+
+    malicious_relay(b).server_filters.append(mangle)
+    a.daemon.send_message(gid, {"text": "respelled"})
+    await b.adapter.wait_for(lambda: bool(b.adapter.of_type("relay_misbehaviour")))
+    (alert,) = b.adapter.of_type("relay_misbehaviour")
+    assert alert.data["reason"] == "malformed_envelope"
+    a.daemon.send_message(gid, {"text": "canonical"})
+    assert await b.wait_texts(gid, 1) == ["canonical"]
