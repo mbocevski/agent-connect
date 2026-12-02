@@ -371,6 +371,16 @@ pub(crate) fn int_out_of_range(text: &[u8]) -> bool {
 ///
 /// [`LoadError`].
 pub fn loads(text: &[u8], limit: usize) -> Result<Value, LoadError> {
+    load_as(text, limit)
+}
+
+/// [`loads`], into any type `serde` builds: the same checks, then the
+/// value as `T` (as [`crate::pyjson::Json`], which keeps key order).
+///
+/// # Errors
+///
+/// [`LoadError`].
+pub fn load_as<T: serde::de::DeserializeOwned>(text: &[u8], limit: usize) -> Result<T, LoadError> {
     let text = std::str::from_utf8(text).map_err(|_| LoadError::NotUtf8)?;
     if json_too_deep(text.as_bytes(), limit) {
         return Err(LoadError::TooDeep);

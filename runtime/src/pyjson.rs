@@ -1,0 +1,345 @@
+//! JSON text as the Python runtime writes it: `json.dumps(value)` with its
+//! defaults, which is how the Python store keeps JSON in its TEXT columns
+//! (an inbox row's delivery, an event's data). Both runtimes share the
+//! database (ADR-011, "no data migration") and the store counts a pending
+//! delivery by the bytes of that text (`inbox_pending_bytes`), so the Rust
+//! runtime writes the same bytes (`testdata/runtime-json.json`, `dumped`).
+//!
+//! `json.dumps`' defaults: `", "` between items and `": "` after a key; keys
+//! in the order the object holds them, which is the order the received
+//! text gave them, as `json.loads` keeps it in a dict; every character
+//! outside printable ASCII escaped, as `\u` and four lowercase hex digits,
+//! a surrogate pair past the BMP; a float as Python's `repr`.
+//!
+//! `serde_json::Value` sorts an object's keys, and its `preserve_order`
+//! feature would change the core's JSON as well (features are unified across
+//! a build), so JSON whose text matters is held as a [`Json`], which keeps
+//! keys in order: a key that appears twice keeps its first place and its
+//! last value, as a Python dict does. [`loads`] reads one with the checks of
+//! [`limits::loads`] (SPEC §7.2), so a value outside what both runtimes hold
+//! never gets here.
+
+use std::fmt::{self, Write as _};
+
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Number, Value};
+
+use crate::limits::{self, LoadError};
+
+/// A JSON value with its objects' keys in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    /// `null`.
+    Null,
+    /// `true` or `false`.
+    Bool(bool),
+    /// A number: an integer, or a float.
+    Number(Number),
+    /// A string.
+    String(String),
+    /// An array.
+    Array(Vec<Json>),
+    /// An object, its members in order.
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// The member `key` of an object, if any.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+impl From<&Json> for Value {
+    /// The value as `serde_json` holds it (its keys sorted).
+    fn from(json: &Json) -> Self {
+        match json {
+            Json::Null => Value::Null,
+            Json::Bool(b) => Value::Bool(*b),
+            Json::Number(n) => Value::Number(n.clone()),
+            Json::String(s) => Value::String(s.clone()),
+            Json::Array(items) => Value::Array(items.iter().map(Value::from).collect()),
+            Json::Object(members) => Value::Object(
+                members
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::from(v)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Json {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(JsonVisitor)
+    }
+}
+
+struct JsonVisitor;
+
+impl<'de> Visitor<'de> for JsonVisitor {
+    type Value = Json;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, b: bool) -> Result<Json, E> {
+        Ok(Json::Bool(b))
+    }
+
+    fn visit_i64<E: de::Error>(self, n: i64) -> Result<Json, E> {
+        Ok(Json::Number(n.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, n: u64) -> Result<Json, E> {
+        Ok(Json::Number(n.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, f: f64) -> Result<Json, E> {
+        Number::from_f64(f)
+            .map(Json::Number)
+            .ok_or_else(|| E::custom("not a finite number"))
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<Json, E> {
+        Ok(Json::String(s.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, s: String) -> Result<Json, E> {
+        Ok(Json::String(s))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Json::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        let mut members: Vec<(String, Json)> = Vec::new();
+        while let Some((key, value)) = map.next_entry::<String, Json>()? {
+            match members.iter_mut().find(|(k, _)| *k == key) {
+                Some(member) => member.1 = value,
+                None => members.push((key, value)),
+            }
+        }
+        Ok(Json::Object(members))
+    }
+}
+
+/// JSON text, read as `limits::loads` reads it, keys in order.
+///
+/// # Errors
+///
+/// [`LoadError`].
+pub fn loads(text: &[u8], limit: usize) -> Result<Json, LoadError> {
+    limits::load_as(text, limit)
+}
+
+/// `json.dumps(value)`.
+#[must_use]
+pub fn dumps(value: &Json) -> String {
+    let mut out = String::new();
+    write(value, &mut out);
+    out
+}
+
+fn write(value: &Json, out: &mut String) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Number(n) => number(n, out),
+        Json::String(s) => string(s, out),
+        Json::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write(item, out);
+            }
+            out.push(']');
+        }
+        Json::Object(members) => {
+            out.push('{');
+            for (i, (key, item)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                string(key, out);
+                out.push_str(": ");
+                write(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn number(n: &Number, out: &mut String) {
+    if let Some(i) = n.as_i64() {
+        let _ = write!(out, "{i}");
+    } else if let Some(u) = n.as_u64() {
+        let _ = write!(out, "{u}");
+    } else {
+        // Not an integer, so a finite float.
+        float(n.as_f64().unwrap_or_default(), out);
+    }
+}
+
+/// Python's `repr` of a finite float: the shortest digits that read back
+/// as the same float, written out in full while the decimal point falls
+/// from 4 places before the first digit to 16 after it (`0.0001`,
+/// `1000000000000000.0`), in exponent form otherwise (`1e-05`, `1e+16`).
+fn float(f: f64, out: &mut String) {
+    // Rust's `{:e}` gives the same shortest digits: `d.ddde-5`.
+    let sci = format!("{f:e}");
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let (sign, mantissa) = mantissa
+        .strip_prefix('-')
+        .map_or(("", mantissa), |m| ("-", m));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let point = exp + 1; // where the point falls, counted from the first digit
+    out.push_str(sign);
+    if digits == "0" {
+        out.push_str("0.0");
+    } else if (-3..=16).contains(&point) {
+        let n = digits.len();
+        match usize::try_from(point) {
+            Ok(p) if p >= n => {
+                out.push_str(&digits);
+                out.extend(std::iter::repeat_n('0', p - n));
+                out.push_str(".0");
+            }
+            Ok(p) if p > 0 => {
+                out.push_str(&digits[..p]);
+                out.push('.');
+                out.push_str(&digits[p..]);
+            }
+            _ => {
+                out.push_str("0.");
+                out.extend(std::iter::repeat_n('0', point.unsigned_abs() as usize));
+                out.push_str(&digits);
+            }
+        }
+    } else {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let _ = write!(
+            out,
+            "e{}{:02}",
+            if exp < 0 { '-' } else { '+' },
+            exp.unsigned_abs()
+        );
+    }
+}
+
+/// A string as `json.dumps` writes it with `ensure_ascii`.
+fn string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let mut units = [0_u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dumped(text: &str) -> String {
+        dumps(&loads(text.as_bytes(), limits::MAX_DEPTH).unwrap())
+    }
+
+    #[test]
+    fn floats_are_spelled_as_python_spells_them() {
+        for (f, want) in [
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.0, "1.0"),
+            (0.5, "0.5"),
+            (1e16, "1e+16"),
+            (1e15, "1000000000000000.0"),
+            (1.5e-7, "1.5e-07"),
+            (1e-5, "1e-05"),
+            (0.0001, "0.0001"),
+            (-0.000_123, "-0.000123"),
+            (123_456.789, "123456.789"),
+            (1.234_567_890_123_456_8e17, "1.2345678901234568e+17"),
+            (1e100, "1e+100"),
+            (5e-324, "5e-324"),
+        ] {
+            assert_eq!(dumped(&format!("{f:e}")), want, "{f}");
+        }
+    }
+
+    #[test]
+    fn separators_and_escapes_are_pythons() {
+        assert_eq!(dumped("[]"), "[]");
+        assert_eq!(dumped("{}"), "{}");
+        assert_eq!(
+            dumped(r#"{"a":[1,null,true,false],"é":"\u007f"}"#),
+            r#"{"a": [1, null, true, false], "\u00e9": "\u007f"}"#
+        );
+        assert_eq!(dumped("18446744073709551615"), "18446744073709551615");
+        assert_eq!(dumped("-9223372036854775808"), "-9223372036854775808");
+    }
+
+    #[test]
+    fn json_is_built_from_any_serde_value_and_only_a_value() {
+        use serde::de::IntoDeserializer;
+        use serde::de::value::{BytesDeserializer, Error, F64Deserializer};
+
+        let owned: Json = serde_json::from_value(serde_json::json!(["x", null, 1.5])).unwrap();
+        assert_eq!(dumps(&owned), r#"["x", null, 1.5]"#);
+        let s: Result<Json, Error> = Json::deserialize("y".to_owned().into_deserializer());
+        assert_eq!(s.unwrap(), Json::String("y".into()));
+        let nan = Json::deserialize(F64Deserializer::<Error>::new(f64::NAN));
+        assert!(nan.is_err());
+        let bytes = Json::deserialize(BytesDeserializer::<Error>::new(b"z")).unwrap_err();
+        assert!(bytes.to_string().contains("expected JSON"), "{bytes}");
+    }
+
+    #[test]
+    fn keys_keep_their_order_and_a_repeated_key_its_first_place() {
+        let json = loads(br#"{"b": 1, "a": {"z": 2, "y": 3}, "b": 4}"#, 8).unwrap();
+        assert_eq!(dumps(&json), r#"{"b": 4, "a": {"z": 2, "y": 3}}"#);
+        assert_eq!(json.get("b"), Some(&Json::Number(4.into())));
+        assert_eq!(json.get("c"), None);
+        assert_eq!(Json::Null.get("b"), None);
+        assert_eq!(
+            Value::from(&json),
+            serde_json::json!({"a": {"y": 3, "z": 2}, "b": 4})
+        );
+        assert!(loads(b"[NaN]", 8).is_err());
+    }
+}
