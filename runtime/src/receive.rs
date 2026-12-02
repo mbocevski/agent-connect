@@ -10,11 +10,12 @@
 //! this instance may be about to join is parked until the Welcome arrives;
 //! anything else is recorded as dropped and acked.
 
+use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{MessageHeader, MessageKind};
 use serde_json::Value;
 
+use crate::envelope;
 use crate::inbound::{BoxFuture, Failure, Kind};
-use crate::{envelope, pyb64};
 
 /// Where a delivered envelope goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,7 +131,8 @@ pub fn before_core<E>(
     peek: impl FnOnce(&[u8]) -> Result<MessageHeader, E>,
     core_epoch: impl FnOnce() -> u64,
 ) -> BeforeCore {
-    let Ok(ct) = pyb64::unb64(text(env, "ct").unwrap_or_default()) else {
+    // SPEC §7.1: canonical unpadded base64url, nothing else.
+    let Ok(ct) = b64_decode(text(env, "ct").unwrap_or_default(), "ct") else {
         return BeforeCore::Malformed;
     };
     // Peeking uses no key, so a dropped message consumes none.
