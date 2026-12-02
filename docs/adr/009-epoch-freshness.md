@@ -204,9 +204,13 @@ many identities countable in `A`.
   group is stale while `A`'s `k` is below `n`, and the human is told when
   `A`'s policy drops below it.
 - **`A` is the group this instance already holds under that id**, never
-  one it joins later: group ids are unique, and the runtime refuses to join
-  a second group under an id it already holds, so an anchor can't be
-  swapped for a group of the attacker's making.
+  one it joins later. SPEC
+  [§9.1](../../SPEC.md#91-policy-ac_group_policy) ("Rejoining") already
+  makes an instance refuse a Welcome for any group id it has a record of,
+  unless its human asked to rejoin that same group, so an anchor can't be
+  swapped for a group of an attacker's making. A rejoin of `A` is the
+  human's act, and makes the anchored group stale until the instance is
+  fresh in `A` again.
 - **Instances, not only identities.** Rule 2 compares instances (identity
   and instance id). A stolen device may be one instance of an identity that
   stays, a replica; comparing identities alone would miss its removal.
