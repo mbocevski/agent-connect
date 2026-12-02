@@ -303,6 +303,13 @@ async fn every_v0_response_is_nosniff_and_no_store() {
         Request::delete(format!("/v0/doors/{}", fresh_id()))
             .body(Body::empty())
             .unwrap(),
+        // No route at all, a trailing slash, and the WebSocket path without
+        // an upgrade: the same headers.
+        Request::get("/v0/nonexistent").body(Body::empty()).unwrap(),
+        Request::get(format!("/v0/invites/{id}/"))
+            .body(Body::empty())
+            .unwrap(),
+        Request::get("/v0/ws").body(Body::empty()).unwrap(),
     ];
     let mut statuses = Vec::new();
     for req in requests {
@@ -321,5 +328,12 @@ async fn every_v0_response_is_nosniff_and_no_store() {
         statuses[..3],
         [StatusCode::CREATED, StatusCode::OK, StatusCode::NOT_FOUND]
     );
-    assert!(statuses[3].is_client_error() && statuses[4].is_client_error());
+    assert!(
+        statuses[3..].iter().all(StatusCode::is_client_error),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses[5..7],
+        [StatusCode::NOT_FOUND, StatusCode::NOT_FOUND]
+    );
 }

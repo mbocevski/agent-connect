@@ -116,11 +116,13 @@ services:
 ```
 
 The directory has the same subcommand, `agentconnect-directory healthcheck`.
-It probes the directory's metrics listener (`AC_DIRECTORY_METRICS_ADDR`)
-when one is set, and its public listener (`AC_DIRECTORY_ADDR`) otherwise.
-Set the metrics listener for a check that restarts the directory: under
+It probes the directory's operator listener (`AC_DIRECTORY_METRICS_ADDR`,
+always bound, `127.0.0.1:9092` by default), never the public one: under
 load or an attack the public listener's connection caps can refuse the
 probe, and a restart would only drop the directory's rate-limit windows.
+That listener also serves the directory's `/metrics`, which the public
+listener doesn't. In a container, set it to an address only your
+monitoring network reaches, as for the relay.
 
 To run the binary without a container, build it with
 `cargo build --release -p agentconnect-relay` and run it under a service
