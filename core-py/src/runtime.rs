@@ -30,7 +30,7 @@ use std::time::Duration;
 use agentconnect_core::clock::SystemClock;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::delivery::{
-    Adapter, BoxFuture, Deliveries, Delivery, Inbox, Outcome, Settings,
+    Adapter, BoxFuture, Deliveries, Delivery, Handover, Inbox, Outcome, Settings,
 };
 use agentconnect_runtime::platform::{TokioSpawn, TokioTimer};
 use pyo3::exceptions::PyRuntimeError;
@@ -103,11 +103,19 @@ type Reported = (String, Option<String>);
 enum Job {
     /// Prepare and start a hand-over on the loop.
     Hand {
-        adapter: Py<PyAny>,
+        adapter: Arc<Py<PyAny>>,
         name: String,
         delivery: Delivery,
         reported: oneshot::Sender<Reported>,
+        /// Sent (or dropped) once the handler's task has ended.
+        stopped: oneshot::Sender<()>,
         call: oneshot::Sender<Py<PyAny>>,
+    },
+    /// Tell the adapter a handler of `group` ignored its cancellation
+    /// (`adapter.ignored_cancel(group)`, if it has one, on the loop).
+    Ignored {
+        adapter: Arc<Py<PyAny>>,
+        group: String,
     },
     /// Cancel a started hand-over (`Call.cancel`, on the loop).
     Cancel(Py<PyAny>),
@@ -149,6 +157,7 @@ fn prepare<'py>(
     name: &str,
     delivery: &Delivery,
     reported: oneshot::Sender<Reported>,
+    stopped: oneshot::Sender<()>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let d = PyDict::new(py);
     d.set_item("seq", delivery.seq)?;
@@ -156,7 +165,7 @@ fn prepare<'py>(
     d.set_item("sender", &delivery.sender)?;
     d.set_item("msg_id", &delivery.msg_id)?;
     d.set_item("payload", &delivery.payload)?;
-    let reported = Mutex::new(Some(reported));
+    let reported = Mutex::new(Some((reported, stopped)));
     let weak = Arc::downgrade(boundary);
     boundary.live.fetch_add(1, Ordering::SeqCst);
     let done = PyCFunction::new_closure(
@@ -174,8 +183,9 @@ fn prepare<'py>(
             } else {
                 Some(value.str()?.to_string())
             };
-            if let Some(tx) = lock(&reported).take() {
+            if let Some((tx, stopped)) = lock(&reported).take() {
                 let _ = tx.send((kind, value));
+                let _ = stopped.send(());
             }
             Ok(())
         },
@@ -234,19 +244,29 @@ fn dispatcher(weak: Weak<Boundary>, rx: mpsc::Receiver<Job>) {
                         name,
                         delivery,
                         reported,
+                        stopped,
                         call,
-                    } => match prepare(py, &boundary, &adapter, &name, &delivery, reported) {
-                        Ok(c) => {
-                            if let Ok(start) = c.getattr("start") {
-                                let _ = starts.append(start);
-                                boundary.handed.fetch_add(1, Ordering::SeqCst);
-                                let _ = call.send(c.unbind());
+                    } => {
+                        match prepare(py, &boundary, &adapter, &name, &delivery, reported, stopped)
+                        {
+                            Ok(c) => {
+                                if let Ok(start) = c.getattr("start") {
+                                    let _ = starts.append(start);
+                                    boundary.handed.fetch_add(1, Ordering::SeqCst);
+                                    let _ = call.send(c.unbind());
+                                }
                             }
+                            Err(e) => e.print(py),
                         }
-                        Err(e) => e.print(py),
-                    },
+                    }
                     Job::Cancel(call) => {
                         let _ = cancels.append(call);
+                    }
+                    Job::Ignored { adapter, group } => {
+                        if let Ok(hook) = adapter.bind(py).getattr("ignored_cancel") {
+                            let lp = boundary.event_loop.bind(py);
+                            let _ = lp.call_method1("call_soon_threadsafe", (hook, group));
+                        }
                     }
                 }
             }
@@ -283,7 +303,8 @@ impl Drop for CancelOnDrop {
 /// `withdraw(group, identity) -> list[msg_id]`.
 struct PyAdapter {
     name: String,
-    obj: Py<PyAny>,
+    /// Shared, so a worker hands it over without taking the GIL (rule 1).
+    obj: Arc<Py<PyAny>>,
     boundary: Arc<Boundary>,
 }
 
@@ -292,19 +313,20 @@ impl Adapter for PyAdapter {
         &self.name
     }
 
-    fn deliver(&self, delivery: Delivery) -> BoxFuture<Outcome> {
+    fn deliver(&self, delivery: Delivery) -> Handover {
         let (reported_tx, reported_rx) = oneshot::channel();
+        let (stopped_tx, stopped_rx) = oneshot::channel();
         let (call_tx, call_rx) = oneshot::channel();
-        let adapter = Python::attach(|py| self.obj.clone_ref(py));
         let sent = self.boundary.send(Job::Hand {
-            adapter,
+            adapter: self.obj.clone(),
             name: self.name.clone(),
             delivery,
             reported: reported_tx,
+            stopped: stopped_tx,
             call: call_tx,
         });
         let boundary = self.boundary.clone();
-        Box::pin(async move {
+        let outcome = Box::pin(async move {
             if !sent {
                 return Outcome::Retry;
             }
@@ -325,7 +347,20 @@ impl Adapter for PyAdapter {
                 },
                 Err(_) => Outcome::Retry,
             }
-        })
+        });
+        Handover {
+            outcome,
+            stopped: Box::pin(async move {
+                let _ = stopped_rx.await;
+            }),
+        }
+    }
+
+    fn ignored_cancel(&self, group: &str) {
+        self.boundary.send(Job::Ignored {
+            adapter: self.obj.clone(),
+            group: group.to_owned(),
+        });
     }
 
     fn idle(&self) -> BoxFuture<()> {
@@ -370,15 +405,18 @@ impl Runtime {
     /// A runtime handing deliveries to `adapters`, on the running asyncio
     /// loop (made from inside it). `timeout` is a handler's limit before it
     /// is cancelled and retried; retries back off from `retry` to
-    /// `retry_cap` seconds.
+    /// `retry_cap` seconds. A cancelled handler gets `cancel_grace` seconds
+    /// to stop; one that doesn't is left running, and the adapter's
+    /// `ignored_cancel(group)` is called, if it has one.
     #[new]
-    #[pyo3(signature = (adapters, *, timeout=120.0, retry=1.0, retry_cap=300.0))]
+    #[pyo3(signature = (adapters, *, timeout=120.0, retry=1.0, retry_cap=300.0, cancel_grace=5.0))]
     fn new(
         py: Python<'_>,
         adapters: Vec<Py<PyAny>>,
         timeout: f64,
         retry: f64,
         retry_cap: f64,
+        cancel_grace: f64,
     ) -> PyResult<Self> {
         let event_loop = py
             .import("asyncio")?
@@ -419,7 +457,7 @@ impl Runtime {
             let withdraws = b.hasattr("withdraw")?;
             workers.push(Arc::new(PyAdapter {
                 name: name.clone(),
-                obj: a.clone_ref(py),
+                obj: Arc::new(a.clone_ref(py)),
                 boundary: boundary.clone(),
             }));
             refs.push((name, a, withdraws));
@@ -428,6 +466,7 @@ impl Runtime {
             timeout: Duration::try_from_secs_f64(timeout).map_err(err)?,
             retry_base: Duration::try_from_secs_f64(retry).map_err(err)?,
             retry_cap: Duration::try_from_secs_f64(retry_cap).map_err(err)?,
+            cancel_grace: Duration::try_from_secs_f64(cancel_grace).map_err(err)?,
         };
         let deliveries = Deliveries::new(
             boundary.inbox.clone(),
@@ -600,10 +639,11 @@ impl Runtime {
         Ok(d.unbind())
     }
 
-    /// Stop handing deliveries over, cancel the handlers still running,
-    /// and resolve once they have stopped, at most `grace` seconds
-    /// (rule 4); `True`. From inside a handler it only schedules that and
-    /// resolves `False` at once: the handler must return for close to end
+    /// Stop handing deliveries over, give the handlers still running
+    /// `grace` seconds to finish, cancel the rest and wait up to the cancel
+    /// grace for them to stop (rule 4). Resolves whether every handler
+    /// stopped. From inside a handler it only schedules that and resolves
+    /// `False` at once: the handler must return for close to end
     /// (ADR-005).
     #[pyo3(signature = (grace=5.0))]
     fn aclose<'py>(&self, py: Python<'py>, grace: f64) -> PyResult<Bound<'py, PyAny>> {
@@ -611,17 +651,15 @@ impl Runtime {
         let grace = Duration::try_from_secs_f64(grace).map_err(err)?;
         let (deliveries, boundary) = (self.deliveries.clone(), self.boundary.clone());
         let shutdown = async move {
-            deliveries.close(grace).await;
+            let stopped = deliveries.close(grace).await;
             lock(&boundary.dispatch).take();
+            stopped
         };
         if from_handler {
             rt().spawn(shutdown);
             pyo3_async_runtimes::tokio::future_into_py(py, async { Ok(false) })
         } else {
-            pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                shutdown.await;
-                Ok(true)
-            })
+            pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(shutdown.await) })
         }
     }
 }
