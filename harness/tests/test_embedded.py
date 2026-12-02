@@ -394,3 +394,29 @@ async def test_engine_crashes_propagate_out_of_the_embedded_host(cluster: Cluste
     node.daemon.failpoints.arm("invite.after_register", "crash")
     with pytest.raises(SimulatedCrash):
         await node.daemon.create_invite(gid)
+
+
+async def test_the_human_names_the_embedded_agent_with_agent(
+    cluster: Cluster, sockdir: Path
+) -> None:
+    """``agentconnect --agent <name>`` finds the agent's data directory and
+    socket as the SDK does, and reads no config file: one that would send
+    the CLI elsewhere (a separate daemon's ``api.tcp_port``) is ignored.
+    Commands with the human token work too."""
+    agent = await cluster.node(
+        "agent", host="embedded", serve_api=True, data_dir=sockdir / "agentconnect-agent"
+    )
+    elsewhere = sockdir / "daemon-config.toml"
+    elsewhere.write_text("[api]\ntcp_port = 1\n", encoding="utf-8")
+    env = {"XDG_DATA_HOME": str(sockdir), "AC_CONFIG": str(elsewhere)}
+
+    def run(*args: str) -> tuple[int, str]:
+        result = run_cli(["--agent", "agent", *args], env=env)
+        return result.exit_code, result.stdout
+
+    code, out = await asyncio.to_thread(run, "status", "--json")
+    assert code == 0, out
+    assert json.loads(out)["identity"] == agent.me
+    code, out = await asyncio.to_thread(run, "approvals", "--json")  # the human token
+    assert code == 0, out
+    assert json.loads(out)["approvals"] == []

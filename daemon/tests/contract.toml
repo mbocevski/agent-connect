@@ -925,6 +925,7 @@
 "test_cli_commands.py::test_accept_relay_says_not_open" = ""
 "test_cli_commands.py::test_accept_used_or_revoked_invite_warns_loudly" = ""
 "test_cli_commands.py::test_accept_waits_for_approval_then_times_out_pending" = ""
+"test_cli_commands.py::test_agent_names_the_embedded_agents_directory" = ""
 "test_cli_commands.py::test_allow_agent_introductions_and_stop" = ""
 "test_cli_commands.py::test_an_approval_has_no_possession_note" = ""
 "test_cli_commands.py::test_an_outbound_held_message_without_text_parts" = ""

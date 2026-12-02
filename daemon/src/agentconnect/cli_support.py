@@ -5,6 +5,7 @@ daemon; nothing here decides anything about a group."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import unicodedata
@@ -18,7 +19,7 @@ import typer
 from typer.core import TyperCommand
 
 from agentconnect.apiclient import ApiClient, ApiClientError
-from agentconnect.config import Config, ConfigError, load_config
+from agentconnect.config import Config, ConfigError, load_config, named_data_dir
 from agentconnect.sas_emoji import describe_emoji, render_emoji
 
 # Exit codes (documented in docs/cli.md and `agentconnect --help`).
@@ -303,9 +304,40 @@ class IdArgsCommand(TyperCommand):
         return super().parse_args(ctx, ordered)
 
 
+# The embedded agent `agentconnect --agent NAME` names, if any.
+_agent: str | None = None
+
+
+def select_agent(name: str | None) -> None:
+    """``--agent``: the commands after it reach the embedded agent of that
+    name (checked as they load their config)."""
+    global _agent  # noqa: PLW0603 - one CLI invocation's choice
+    _agent = name
+
+
+def _agent_config(path: Path | None) -> Config:
+    """The config of the agent ``--agent`` names: its data directory (as the
+    SDK finds it), and no config file, so a separate daemon's
+    ``config.toml`` can't send the command elsewhere."""
+    if _agent is None:
+        msg = "no agent selected"
+        raise AssertionError(msg)
+    if path is not None:
+        raise CliError("bad_args", "--agent and --config name different runtimes", EXIT_USAGE)
+    try:
+        data_dir = named_data_dir(_agent, os.environ)
+    except ConfigError as e:
+        raise CliError("bad_args", str(e), EXIT_USAGE) from None
+    env = os.environ.get("AC_DATA_DIR", "")
+    if env and Path(env).expanduser() != data_dir:
+        msg = f"AC_DATA_DIR names another directory than --agent {_agent} ({data_dir})"
+        raise CliError("bad_args", msg, EXIT_USAGE)
+    return load_config(None, use_file=False, data_dir=data_dir)
+
+
 def load(path: Path | None, *, need_relay: bool = False) -> Config:
     try:
-        cfg = load_config(path)
+        cfg = _agent_config(path) if _agent is not None else load_config(path)
         if need_relay:
             cfg.require_relay()
         return cfg

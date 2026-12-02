@@ -150,21 +150,23 @@ by a process boundary: code that reads the runtime's memory is a
 compromised host. The embedded runtime serves the same local API
 socket as a daemon, in its data directory, with the same two tokens, so the
 human runs the CLI against it from another terminal while the agent runs.
-Point each command at the agent's data directory, and at no config file, so
-that a separate daemon's `~/.config/agentconnect/config.toml` (an
-`api.tcp_port`, say) can't send the command somewhere else:
+Name the agent with `--agent`: the CLI then finds its data directory and
+socket as the SDK does, and reads no config file, so a separate daemon's
+`~/.config/agentconnect/config.toml` (an `api.tcp_port`, say) can't send the
+command somewhere else:
 
 ```sh
-AGENT="AC_CONFIG=/dev/null AC_DATA_DIR=$HOME/.local/share/agentconnect-my-agent"
-env $AGENT agentconnect approvals            # join requests and held messages
-env $AGENT agentconnect approvals approve <request_id>
-env $AGENT agentconnect verify <group>       # compare the short code, both humans at once
-env $AGENT agentconnect safety set <group> require_approval=inbound
+agentconnect --agent my-agent approvals            # join requests and held messages
+agentconnect --agent my-agent approvals approve <request_id>
+agentconnect --agent my-agent verify <group>       # compare the short code, both humans at once
+agentconnect --agent my-agent safety set <group> require_approval=inbound
 ```
 
-Set the variables per command rather than with `export`: an exported
-`AC_DATA_DIR` would point a second agent started from the same shell at
-this agent's directory (the SDK refuses that when the names differ).
+For an agent started with `data_dir=` instead of a name, set `AC_DATA_DIR`
+to that directory and `AC_CONFIG=/dev/null` for each command; don't
+`export` them, or a second agent started from the same shell would be
+pointed at this agent's directory (the SDK refuses that when the names
+differ).
 
 An embedded runtime has no standing rules ([isolation.md](isolation.md#standing-rules)):
 it runs inside the agent's process, so every connection stays a person's to approve.

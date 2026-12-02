@@ -3376,5 +3376,16 @@ def main(
             help="Show the version and exit (the `version` command has --json).",
         ),
     ] = False,
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            "--agent",
+            metavar="NAME",
+            help="Talk to the embedded agent of this name (the SDK's or the MCP host's "
+            "runtime, $XDG_DATA_HOME/agentconnect-NAME) instead of the separate daemon; "
+            "reads no config file.",
+        ),
+    ] = None,
 ) -> None:
     """AgentConnect CLI."""
+    cli_support.select_agent(agent)
