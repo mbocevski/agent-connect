@@ -6,5 +6,6 @@
   "name": "Fixture",
   "purpose": "made by the Python runtime",
   "schema_version": 1,
+  "seed": 359,
   "stamped_from": 0
 }

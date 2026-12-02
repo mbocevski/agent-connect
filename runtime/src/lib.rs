@@ -9,6 +9,8 @@
 //! Ported so far (ADR-011, phase 1), each with the Python module's tests:
 //!
 //! - [`backoff`]: exponential backoff with jitter (`agentconnect.backoff`)
+//! - [`identity`]: the identity, its instance and the database key, from
+//!   the keystore (`agentconnect.identity`)
 //! - [`limits`]: the SPEC §10.2 endpoint limits and the §7.2 kind, part and
 //!   depth checks (`agentconnect.limits`)
 //! - [`policy`]: the safety policy's settings and decisions (SPEC §10),
@@ -57,6 +59,7 @@
 
 pub mod backoff;
 pub mod data_dir;
+pub mod identity;
 pub mod limits;
 pub mod platform;
 pub mod policy;

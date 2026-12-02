@@ -180,6 +180,8 @@ def make(out: Path) -> dict[str, Any]:
             "scripts/gen_data_dir_fixture.py."
         ),
         "schema_version": SCHEMA_VERSION,
+        # The test seed the identity and instance come from (Seeded).
+        "seed": SEED,
         "stamped_from": 0,
         "epoch": 0,
     }

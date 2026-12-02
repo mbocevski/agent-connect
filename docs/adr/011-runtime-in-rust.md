@@ -241,7 +241,12 @@ contract.
   writes anything, so a downgraded daemon doesn't run on a schema it
   doesn't know.
   `testdata/data-dir/` is a data directory the Python runtime made, which
-  the Rust tests open.
+  the Rust tests open. Identity: the identity, its instance and the database
+  key load from the keystore as `agentconnect.identity` loads them, made
+  only on first start, and no new database key while a file it protects
+  has content. The test seeding agrees with Python's
+  (`testdata/runtime-leaves.json`), and the identity of `testdata/data-dir/`
+  comes back from its seed.
 - **Phase 2: the engine, by path.** Receive and the processing journal;
   send and the outbox; groups (create, invite, join, commit, leave,
   remove); the SAS run; floor control; knocks and listings; **trust and
