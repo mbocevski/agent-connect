@@ -7,7 +7,10 @@
 use std::fmt::Write as _;
 
 use agentconnect_core::group::{MessageHeader, MessageKind};
-use agentconnect_runtime::receive::{BeforeCore, Lookups, Route, before_core, route};
+use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::receive::{
+    BeforeCore, Finishing, Lookups, Route, before_core, finish, route,
+};
 use serde_json::Value;
 
 struct Answers<'a>(&'a Value);
@@ -144,5 +147,128 @@ fn the_checks_before_the_core_answer_as_the_python() {
             want,
             "{case}"
         );
+    }
+}
+
+/// A runtime that answers `_finish`'s questions from a case and records
+/// what it was asked to do, as the Python's stand-in did.
+struct Finisher<'a> {
+    case: &'a Value,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl Finisher<'_> {
+    fn record(&self, call: &str) {
+        self.calls.lock().unwrap().push(call.to_owned());
+    }
+
+    fn outcome(&self) -> Result<String, Failure> {
+        let outcome = self.case["outcome"].as_str().unwrap();
+        let kind = match outcome {
+            "transient" => Kind::Transient,
+            "fails" => Kind::Fails,
+            state => return Ok(state.to_owned()),
+        };
+        Err(Failure {
+            kind,
+            group_id: Some("g".into()),
+            reason: "x".into(),
+        })
+    }
+}
+
+impl Finishing for Finisher<'_> {
+    fn inbox_state(&self, _: &str, _: &str) -> Option<String> {
+        self.case["recorded"].as_str().map(str::to_owned)
+    }
+
+    fn settle_recorded(&self, _: &Value) {
+        self.record("settle");
+    }
+
+    fn group_active(&self, _: &str) -> bool {
+        self.case["group_status"].as_str() == Some("active")
+    }
+
+    fn apply_dropped(&self, _: &str, _: &Value) -> Result<String, Failure> {
+        self.record("apply");
+        self.record("record_inbox:dropped");
+        Ok("dropped".into())
+    }
+
+    fn apply_effects(&self, _: &str, _: &Value, _: bool) -> Result<String, Failure> {
+        self.record("apply");
+        self.record("effects");
+        self.outcome()
+    }
+
+    fn refresh(&self, _: &str) {
+        self.record("refresh");
+    }
+
+    fn fail_message<'a>(
+        &'a self,
+        _: &'a Value,
+        failure: Failure,
+    ) -> BoxFuture<'a, Result<String, Failure>> {
+        assert_eq!(failure.kind, Kind::Fails);
+        // The Python's stand-in names the error's type.
+        self.record("fail_message:ValueError");
+        Box::pin(async { Ok("failed".to_owned()) })
+    }
+
+    fn consume(&self, _: &Value) -> Result<(), Failure> {
+        self.record("consume");
+        Ok(())
+    }
+
+    fn wake_delivery(&self) {
+        self.record("wake");
+    }
+
+    fn pending_over(&self, _: &str) -> bool {
+        self.case["pending_over"].as_bool().unwrap()
+    }
+
+    fn mark_unacked(&self, _: &str, _: &str) {
+        self.record("mark_unacked");
+    }
+
+    fn ack<'a>(&'a self, _: &'a str) -> BoxFuture<'a, ()> {
+        self.record("ack");
+        Box::pin(async {})
+    }
+
+    fn pulse(&self) {
+        self.record("pulse");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finishing_a_message_makes_the_pythons_calls() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/runtime-receive.json"
+    );
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["finish"].as_array().unwrap();
+    assert!(cases.len() > 100);
+    let env = serde_json::json!({"group_id": "Zw", "sender": "s", "msg_id": "m"});
+    for case in cases {
+        let f = Finisher {
+            case,
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let from_relay = case["from_relay"].as_bool().unwrap();
+        if finish(&f, &env, from_relay, "receive").await.is_err() {
+            f.record("raised");
+        }
+        let want: Vec<String> = case["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(*f.calls.lock().unwrap(), want, "{case}");
     }
 }
