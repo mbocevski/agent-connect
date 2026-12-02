@@ -221,10 +221,12 @@ it, say), the invite is revoked at the relay again and creating it fails
 with `404 not_found`: no link comes back for a group that's gone.
 
 A request with a wrong invite MAC, or sent from a mailbox other than the one
-it names, is dropped and counts against its invite: at 16 within 10 minutes
-(`policy.max_failed_joins_per_invite`) the human gets `invite_flooded` with
-reason `join_failures`; while they go on, each notice waits twice as long
-as the last, up to a day. Requests that pass
+it names, is dropped and counts against its invite: at 16 of either within 10
+minutes (`policy.max_failed_joins_per_invite`) the human gets `invite_flooded`,
+with reason `join_failures` for wrong MACs and `join_forged` for another
+sender's requests (only a link holder can send one: the link has leaked), each
+counted and backed off on its own; while they go on, each notice waits twice
+as long as the last, up to a day. Requests that pass
 the checks are never held back for it. The count is in memory; a restart
 clears it.
 

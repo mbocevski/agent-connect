@@ -734,12 +734,15 @@ ledger holds, so the shares alone can't fill it. A revoked, expired or used
 up invite's entries are forgotten at once, which frees its share. A request
 with a wrong MAC, or sent from a mailbox other than the one it names (SPEC
 §6.2 steps 2 and 3), is dropped with no audit row (it proves nothing about
-who sent it) but counts against its invite: at
-`policy.max_failed_joins_per_invite` (16) failures within 10 minutes the
-daemon raises `invite_flooded` with reason `join_failures` (human token
-only); while the failures go on, each notice for the invite waits twice as
+who sent it) but counts against its invite, in two counts: at
+`policy.max_failed_joins_per_invite` (16) wrong MACs within 10 minutes the
+daemon raises `invite_flooded` with reason `join_failures`, and at the same
+number of requests from another sender it raises `invite_flooded` with
+reason `join_forged` (human token only; only a holder of the link can forge
+one, so its warning says the link has been shared beyond its intended
+holder). While either goes on, its notices for the invite wait twice as
 long as the last, from 10 minutes up to a day, and 10 quiet minutes start
-over. Nothing else is dropped
+over; a stranger's flood of wrong MACs doesn't delay a `join_forged` notice. Nothing else is dropped
 for it, so whoever knows the invite id can't lock joiners out; the relay
 caps how many requests an invite gets. The count is kept in memory, so a
 restart clears it.

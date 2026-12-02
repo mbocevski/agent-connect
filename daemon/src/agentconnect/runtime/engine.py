@@ -162,6 +162,7 @@ APPROVAL_TIMEOUT_SECS = 3600  # SPEC §6.2 step 4
 MAX_PENDING_PER_IDENTITY = 4
 JOIN_IDENTITY_FULL = "join_identity_full"
 JOIN_FAILURES = "join_failures"
+JOIN_FORGED = "join_forged"
 # An instance id as SPEC 3.3 writes it: the 64-bit id, 16 lowercase hex.
 INSTANCE_ID = re.compile(r"^[0-9a-f]{16}$")
 INSTANCE_ID_RULE = "must be an instance id: 16 lowercase hex characters"
@@ -297,11 +298,20 @@ INVITE_FLOOD_WARNING = (
     "it with `agentconnect invite revoke <invite_id>`."
 )
 JOIN_FAILURES_WARNING = (
-    "{limit} join requests for this invite failed within {minutes} minutes: a wrong "
-    "invite MAC, or a request sent from a mailbox other than the one it names. They "
-    "were dropped; requests that pass the checks still reach you. Someone may be "
-    "probing the invite, or forging requests with a leaked link: if you didn't expect "
-    "that, revoke it with `agentconnect invite revoke <invite_id>`."
+    "{limit} join requests for this invite failed within {minutes} minutes with a wrong "
+    "invite MAC. Anyone who has seen the invite URL can send one. They were dropped; "
+    "requests that pass the checks still reach you. If you didn't expect that, someone "
+    "may be probing the invite: revoke it with `agentconnect invite revoke <invite_id>`."
+)
+# Join requests sent from a mailbox other than the one they name: only someone
+# who holds the link can make one, so it is told apart from a stranger's
+# wrong-MAC noise, with a count and a back-off of its own.
+JOIN_FORGED_WARNING = (
+    "{limit} join requests for this invite were sent from a mailbox other than the one "
+    "they name, within {minutes} minutes. Only someone who holds the link can send one, "
+    "so the link has been shared beyond its intended holder. They were dropped; requests "
+    "that pass the checks still reach you. Revoke the invite with `agentconnect invite "
+    "revoke <invite_id>` and send a new one to the person you meant."
 )
 # The message of a JoinRequest from another sender (SPEC 6.2 step 3).
 # The core's error for a JoinRequest's ``sig`` that doesn't verify (SPEC 6.1).
@@ -1076,8 +1086,13 @@ class Engine:
         # When each invite's recent failed requests arrived (SPEC 6.2 steps 2
         # and 3), and when the human was last told of them; in memory, so a
         # restart starts the window again.
+        # Two counts per invite, each with its own back-off: a wrong MAC (anyone
+        # who has seen the URL) and a request from another sender (only a link
+        # holder), so a stranger's flood can't delay news of a forged request.
         self._join_failures: dict[str, deque[int]] = {}
         self._join_failures_told: dict[str, tuple[int, int]] = {}
+        self._join_forgeries: dict[str, deque[int]] = {}
+        self._join_forgeries_told: dict[str, tuple[int, int]] = {}
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -4167,35 +4182,48 @@ class Engine:
                     reason="join_check:sig",
                 )
             if reason == "authentication" or str(e) == SENDER_MISMATCH:
-                # Step 2: counted, to tell the human. Nothing is dropped
+                # Steps 2 and 3: counted, to tell the human. Nothing is dropped
                 # unchecked for it: anyone who knows the invite id could
                 # then lock its joiners out, and the relay already caps the
                 # requests an invite gets.
-                await self._count_join_failure(str(invite["group_id"]), invite_id)
+                await self._count_join_failure(
+                    str(invite["group_id"]),
+                    invite_id,
+                    JOIN_FORGED if str(e) == SENDER_MISMATCH else JOIN_FAILURES,
+                )
             return None
 
-    async def _count_join_failure(self, group_id: str, invite_id: str) -> None:
-        """A failed request for ``invite_id``. At the limit within the window
-        the human is told; while the failures go on, the next notice waits
-        twice as long as the last (from the window up to a day), and a quiet
-        window starts over, so an attack that comes back is told again."""
+    async def _count_join_failure(
+        self, group_id: str, invite_id: str, reason: str = JOIN_FAILURES
+    ) -> None:
+        """A failed request for ``invite_id``: ``join_failures`` for a wrong
+        MAC, ``join_forged`` for a request from another sender. Each reason has
+        its own count and back-off. At the limit within the window the human
+        is told; while the failures go on, the next notice waits twice as long
+        as the last (from the window up to a day), and a quiet window starts
+        over, so an attack that comes back is told again."""
         now, limit = self.now(), self.config.policy_max_failed_joins_per_invite
+        failures, told_at = (
+            (self._join_forgeries, self._join_forgeries_told)
+            if reason == JOIN_FORGED
+            else (self._join_failures, self._join_failures_told)
+        )
         # Only the newest `limit` times matter: a full deque whose oldest is
         # inside the window is the limit reached.
-        times = self._join_failures.setdefault(invite_id, deque(maxlen=limit))
+        times = failures.setdefault(invite_id, deque(maxlen=limit))
         while times and times[0] <= now - JOIN_FAILURE_WINDOW_SECS:
             times.popleft()
         if not times:
-            self._join_failures_told.pop(invite_id, None)
+            told_at.pop(invite_id, None)
         times.append(now)
         if len(times) < limit:
             return
-        told = self._join_failures_told.get(invite_id)
+        told = told_at.get(invite_id)
         if told is not None and now - told[0] < told[1]:
             return
         interval = JOIN_FAILURE_WINDOW_SECS if told is None else min(2 * told[1], 86_400)
-        self._join_failures_told[invite_id] = (now, interval)
-        await self._tell_join_flood(group_id, invite_id, JOIN_FAILURES)
+        told_at[invite_id] = (now, interval)
+        await self._tell_join_flood(group_id, invite_id, reason)
 
     async def _tell_join_flood(
         self,
@@ -4233,8 +4261,10 @@ class Engine:
             )
             return
         warning, cause = INVITE_FLOOD_WARNING, f"invite_flooded/{invite_id}/{reason}"
-        if reason == JOIN_FAILURES:
-            warning = JOIN_FAILURES_WARNING.format(
+        if reason in (JOIN_FAILURES, JOIN_FORGED):
+            warning = (
+                JOIN_FORGED_WARNING if reason == JOIN_FORGED else JOIN_FAILURES_WARNING
+            ).format(
                 limit=self.config.policy_max_failed_joins_per_invite,
                 minutes=JOIN_FAILURE_WINDOW_SECS // 60,
             )
