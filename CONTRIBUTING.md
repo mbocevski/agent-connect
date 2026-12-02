@@ -72,11 +72,11 @@ a GitHub ruleset on `main`:
 | Conventional Commit message | `commit-msg` hook |
 | No direct pushes to `main` | `pre-push` hook (`scripts/hooks/no-push-main.sh`) |
 | Fast test tier passes | `pre-push` hook (`just test`) |
-| Changelog fragment added (`changelog.d/`), every fragment well formed | `pre-push` hook and the CI `changelog` job (`scripts/check-changelog.sh`) |
-| Docs changed with mapped code | `pre-push` hook, `just docs-check` and the CI `docs` job (`scripts/check_docs.py`) |
+| Changelog fragment added (`changelog.d/`), every fragment well formed | `pre-push` hook and the CI `quick-checks` job, `changelog` step (`scripts/check-changelog.sh`) |
+| Docs changed with mapped code | `pre-push` hook, `just docs-check` and the CI `quick-checks` job, `docs` step (`scripts/check_docs.py`) |
 | Markdown lint, offline link check, prose rules | `pre-commit` hook and the CI `lint` job (rumdl, lychee, Vale) |
 | All required CI checks green, branch up to date, every commit verified on GitHub, title OK | `just merge` (`scripts/merge.sh`) |
-| Rust and Python dependency licences on the allowlist | `just lint`, the CI `rust` and `licences` jobs, nightly audit (`cargo deny`, `scripts/check_licences.py`) |
+| Rust and Python dependency licences on the allowlist | `just lint`, the CI `rust` job and the `quick-checks` job's `licences` step, nightly audit (`cargo deny`, `scripts/check_licences.py`) |
 | Container images (relay, directory) free of fixable HIGH and CRITICAL vulnerabilities | CI `image` job and nightly `image-scan` job (Trivy, `.github/actions/scan-image`); not part of `ci-ok`; accepted CVEs in `.trivyignore.yaml` |
 | PR required, `ci-ok` green and up to date, squash-only, linear history, signed commits, no force-push or deletion | GitHub ruleset (`.github/rulesets/main.json`) |
 
@@ -90,8 +90,8 @@ Never bypass hooks with `--no-verify`. If a hook fails, fix the cause.
 
 Commits, PR text, comments and docs must not mention the AI assistants,
 agent tools or planning tools used to produce them. `scripts/hygiene.py`
-enforces this in the `pre-commit` and `commit-msg` hooks, in the CI `hygiene`
-job, and in `just merge`. See AGENTS.md for the details and how to allow a
+enforces this in the `pre-commit` and `commit-msg` hooks, in the CI `quick-checks`
+job (`hygiene` step), and in `just merge`. See AGENTS.md for the details and how to allow a
 legitimate product name.
 
 ### Skipping the changelog

@@ -3,7 +3,7 @@ CI jobs that read those labels when they run.
 
 `gh pr create --label` creates the pull request and adds the labels in a
 second call, so a workflow that started on `labeled` ran twice for every such
-pull request and cancelled the first run. The changelog and docs jobs read
+pull request and cancelled the first run. The changelog and docs steps read
 the labels from the API instead, and labels are no longer triggers."""
 
 from __future__ import annotations
@@ -179,19 +179,34 @@ def _jobs() -> dict[str, str]:
     return dict(zip(parts[1::2], parts[2::2], strict=True))
 
 
-def _label_step(job: str) -> str:
-    """The first multi-line `run:` of the job: the one that reads the labels."""
-    match = re.search(r"^ {8}run: \|\n((?: {10}.*\n|\n)+)", _jobs()[job], flags=re.MULTILINE)
-    assert match is not None
-    return "\n".join(line[10:] for line in match.group(1).splitlines())
+def _label_step(step: str) -> str:
+    """The `run:` of the named step of `quick-checks`, with its last line (the
+    check the labels are for) replaced by one that records the SKIP_* variables
+    the step set for it."""
+    body = _jobs()["quick-checks"]
+    match = re.search(
+        rf"^ {{6}}- name: {re.escape(step)}\n(?: {{8}}.*\n|\n)*?"
+        r" {8}run: \|\n((?: {10}.*\n|\n)+)",
+        body,
+        flags=re.MULTILINE,
+    )
+    assert match is not None, step
+    lines = [line[10:] for line in match.group(1).splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    names = re.findall(
+        r"[a-z-]+:([A-Z_]+)", next(line for line in lines if line.startswith("for pair in"))
+    )
+    lines[-1] = "env | grep -E '^(" + "|".join(names) + ')=\' | sort >> "$GITHUB_ENV"'
+    return "\n".join(lines)
 
 
 def _read_labels(
-    tmp_path: Path, job: str, labels: str, **extra: str
+    tmp_path: Path, step: str, labels: str, **extra: str
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     github_env = tmp_path / "github_env"
     result = subprocess.run(
-        ["bash", "-e", "-c", _label_step(job)],
+        ["bash", "-e", "-c", _label_step(step)],
         capture_output=True,
         text=True,
         env=_env(
@@ -216,15 +231,16 @@ def test_labels_are_not_triggers_and_the_payload_is_not_read() -> None:
     assert "pull_request.labels" not in text
 
 
-@pytest.mark.parametrize("job", ["changelog", "docs"])
-def test_the_label_jobs_may_read_pull_requests(job: str) -> None:
-    body = _jobs()[job]
+def test_the_label_steps_may_read_pull_requests() -> None:
+    body = _jobs()["quick-checks"]
     assert "pull-requests: read" in body
     assert "contents: read" in body, "a job's permissions replace the workflow's"
-    assert 'gh api "repos/$REPO/issues/$PR/labels"' in body
+    assert body.count('gh api "repos/$REPO/issues/$PR/labels"') == 2
+    # Set for the check's own step, never for the steps after it.
+    assert "GITHUB_ENV" not in body
 
 
-def test_the_changelog_job_sets_skip_changelog_from_the_current_labels(tmp_path: Path) -> None:
+def test_the_changelog_step_sets_skip_changelog_from_the_current_labels(tmp_path: Path) -> None:
     result, env = _read_labels(tmp_path, "changelog", "dependencies\nskip-changelog\n")
     assert result.returncode == 0, result.stderr
     assert env == {"SKIP_CHANGELOG": "true"}
@@ -236,7 +252,7 @@ def test_the_changelog_job_sets_skip_changelog_from_the_current_labels(tmp_path:
     assert env == {"SKIP_CHANGELOG": "false"}
 
 
-def test_the_docs_job_reads_its_two_labels_apart(tmp_path: Path) -> None:
+def test_the_docs_step_reads_its_two_labels_apart(tmp_path: Path) -> None:
     _, env = _read_labels(tmp_path, "docs", "skip-readme\n")
     assert env == {"SKIP_DOCS": "false", "SKIP_README": "true"}
     (tmp_path / "github_env").unlink()
@@ -249,8 +265,10 @@ def test_a_label_that_only_contains_a_skip_label_does_not_skip(tmp_path: Path) -
     assert env == {"SKIP_CHANGELOG": "false"}
 
 
-@pytest.mark.parametrize("job", ["changelog", "docs"])
-def test_an_api_failure_fails_the_job_instead_of_skipping_a_check(tmp_path: Path, job: str) -> None:
-    result, env = _read_labels(tmp_path, job, "skip-changelog\n", GH_FAIL="1")
+@pytest.mark.parametrize("step", ["changelog", "docs"])
+def test_an_api_failure_fails_the_step_instead_of_skipping_a_check(
+    tmp_path: Path, step: str
+) -> None:
+    result, env = _read_labels(tmp_path, step, "skip-changelog\n", GH_FAIL="1")
     assert result.returncode != 0
     assert env == {}

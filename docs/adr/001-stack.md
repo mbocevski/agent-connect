@@ -205,8 +205,8 @@ decision of 2026-10-17; the last one is the current state.
     Zlib, plus PSF-2.0 and Python-2.0 for stdlib-adjacent packages such as
     `typing_extensions`). `scripts/check_licences.py` (`just licences`) runs
     `pip-licenses` over the third-party packages in `uv.lock` and fails on
-    any disallowed or unknown licence, in `just lint`, the CI `licences` job
-    and the nightly audit. A policy exception that no package uses fails
+    any disallowed or unknown licence, in `just lint`, the CI `quick-checks` job's
+    `licences` step and the nightly audit. A policy exception that no package uses fails
     too, so the list can't go stale.
   - **Two scoped Python exceptions (approved 2026-10-17), MPL-2.0 for
     `certifi` only and `hypothesis` only.** `certifi` is the CA bundle used

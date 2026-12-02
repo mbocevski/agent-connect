@@ -56,21 +56,25 @@ A pull request runs only the jobs its changed paths can affect. The first job,
 | ci | `.github/`, `scripts/`, `justfile`, `rust-toolchain.toml`, `coverage-baseline.json`, and the lint and hook configuration in the root |
 
 A change to the ci group, or to a path no rule places, runs everything. So do
-pushes to `main`, manual runs, the nightly and the release workflow. `lint`,
-`changelog`, `docs` and `hygiene` always run.
+pushes to `main`, manual runs, the nightly and the release workflow. `lint`
+and `quick-checks` always run: `quick-checks` is one job of small steps, the
+`licences` and `contract` ones filtered as below and, on a pull request, the
+`changelog`, `docs` and `hygiene` ones. `platforms`, `image` and `integration`
+also wait for `lint` to pass, so a pull request that fails the cheap checks
+doesn't start the heavy jobs.
 
 | Job | Runs when the change touches |
 |---|---|
 | `rust` (deny, tests, coverage) | rust |
 | `python` (ty, tests, coverage) | rust or python: the harness tests drive the native module and the relay binary |
-| `licences` | python |
-| `contract` | rust or python |
+| `quick-checks`, step `licences` | python |
+| `quick-checks`, step `contract` | rust or python |
 | `platforms` (arm64 and macOS) | rust or python |
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
 
-A docs-only pull request therefore runs `changes`, `lint`, `changelog`, `docs`,
-`hygiene` and `ci-ok`, and nothing else. Its `lint` job also skips
+A docs-only pull request therefore runs `changes`, `lint`, `quick-checks` (its
+`changelog`, `docs` and `hygiene` steps) and `ci-ok`, and nothing else. Its `lint` job also skips
 `uv sync` and the hooks for code (ruff, ty, rustfmt, Clippy, rustdoc, cargo
 shear and the provider patch check); the Markdown, spelling, secret and
 tool-reference hooks still run. `lint` classifies the change itself, with the

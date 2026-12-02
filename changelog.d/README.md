@@ -38,7 +38,7 @@ new relay says so at the top of its release notes, not in a fragment.
 
 ## Checks
 
-`scripts/check-changelog.sh` (pre-push hook and the CI `changelog` job)
+`scripts/check-changelog.sh` (pre-push hook and the CI `quick-checks` job's `changelog` step)
 fails a branch with a user-facing commit and no new fragment, and fails on
 any malformed file in this directory. The `skip-changelog` label skips the
 first check, for a change that isn't user-facing.

@@ -184,11 +184,7 @@ def _needs(flags: dict[str, str] | None = None, /, **results: str) -> dict[str, 
         "lint": "success",
         "rust": "success",
         "python": "success",
-        "licences": "success",
-        "contract": "success",
-        "changelog": "success",
-        "docs": "success",
-        "hygiene": "success",
+        "quick-checks": "success",
     }
     base.update(results)
     outputs = {f"run_{job}": "true" for job in JOBS} | {
@@ -243,10 +239,15 @@ def test_gate_refuses_a_failure_even_when_its_flag_is_false() -> None:
     assert ch.gate(needs, "pull_request") == ["rust: failure"]
 
 
-def test_pull_request_only_jobs_may_be_skipped_on_a_push_only() -> None:
-    needs = _needs(changelog="skipped", docs="skipped", hygiene="skipped")
-    assert ch.gate(needs, "push") == []
-    assert len(ch.gate(needs, "pull_request")) == 3
+def test_quick_checks_may_not_be_skipped_or_fail() -> None:
+    """The licences, contract, changelog, docs and hygiene checks are steps of
+    one job that always runs: it can't be excused, and a failed step fails it."""
+    for event in ("push", "pull_request"):
+        assert ch.gate(_needs(), event) == []
+        assert ch.gate(_needs(**{"quick-checks": "failure"}), event) == ["quick-checks: failure"]
+        assert ch.gate(_needs(**{"quick-checks": "skipped"}), event) == [
+            "quick-checks was skipped but nothing excused it (a failed dependency?)"
+        ]
 
 
 def test_always_running_jobs_may_never_be_skipped() -> None:
@@ -274,31 +275,47 @@ def _jobs(text: str) -> dict[str, str]:
     return dict(zip(parts[1::2], parts[2::2], strict=True))
 
 
+# Filtered checks that are steps of the always-running `quick-checks` job.
+FOLDED = {"licences": "quick-checks", "contract": "quick-checks"}
+# Filtered jobs that also wait for `lint` (the heavy, non-required ones).
+AFTER_LINT = {"platforms", "image", "integration"}
+
+
 def test_every_filtered_job_in_ci_yml_uses_its_own_flag() -> None:
     jobs = _jobs((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     for job in JOBS:
+        if job in FOLDED:
+            body = jobs[FOLDED[job]]
+            assert f"needs.changes.outputs.run_{job} == 'true'" in body, job
+            assert "!cancelled()" in body, job
+            continue
         assert job in jobs, f"{job} is classified but not in ci.yml"
-        assert "needs: changes" in jobs[job], job
+        needs = "[changes, lint]" if job in AFTER_LINT else "changes"
+        assert f"needs: {needs}" in jobs[job], job
         assert f"if: needs.changes.outputs.run_{job} == 'true'" in jobs[job], job
     for job, body in jobs.items():
         flags = set(re.findall(r"needs\.changes\.outputs\.run_([a-z]+)", body))
-        if job != "changes":
-            assert flags <= {job}, f"{job} reads another job's flag: {flags}"
-            assert (job in JOBS) == bool(flags), f"{job}: classified and filtered disagree"
+        if job == "changes":
+            continue
+        own = {name for name, host in FOLDED.items() if host == job} or {job}
+        assert flags <= own, f"{job} reads another job's flag: {flags}"
+        expected = job in JOBS or any(host == job for host in FOLDED.values())
+        assert expected == bool(flags), f"{job}: classified and filtered disagree"
 
 
 def test_changes_exports_every_flag_and_ci_ok_waits_for_it() -> None:
     jobs = _jobs((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     exported = set(re.findall(r"^\s+run_([a-z]+):", jobs["changes"], flags=re.M))
     assert exported == set(JOBS)
+    assert "quick-checks" in jobs
     needs = re.search(r"needs: \[([^\]]*)\]", jobs["ci-ok"])
     assert needs is not None
     gated = {name.strip() for name in needs.group(1).split(",")}
     assert "changes" in gated
-    # Every filtered job that is a required one must be gated.
-    assert {"rust", "python", "licences", "contract"} <= gated
-    # The pull-request-only jobs the gate knows about exist.
-    assert set(ch.PR_ONLY) <= set(jobs)
+    # Every filtered job that is a required one must be gated, the folded
+    # checks through the job that runs them.
+    assert {"lint", "rust", "python", "quick-checks"} <= gated
+    assert not set(FOLDED) & gated
 
 
 def test_the_workflow_feeds_the_gate_the_needs_context() -> None:
@@ -495,6 +512,5 @@ def test_ci_ok_fails_when_the_base_branch_is_missing(tmp_path: Path) -> None:
 
 def test_ci_ok_on_a_push_runs_the_gate_on_main(tmp_path: Path) -> None:
     repo = _repo(tmp_path, base_has_script=True, pr="added")
-    skipped = _needs_json(changelog="skipped", docs="skipped", hygiene="skipped")
-    assert _run(repo, "ci-ok", "gate", event="push", needs=skipped).returncode == 0
+    assert _run(repo, "ci-ok", "gate", event="push", needs=_needs_json()).returncode == 0
     assert _run(repo, "ci-ok", "gate", event="push", needs=_needs_json(lint="failure")).returncode

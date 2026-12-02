@@ -96,7 +96,7 @@ ROOT_FILES: dict[str, frozenset[str]] = {
 }
 
 # Jobs that run only when a group they depend on changed. The rest of the
-# workflow (lint, changelog, docs, hygiene) always runs; lint uses this script
+# workflow (lint, quick-checks) always runs; lint uses this script
 # to leave out the code linters when no job below would run. A Rust change
 # reaches the Python tests through the native module and the relay binary, so
 # it runs the Python job too.
@@ -109,9 +109,6 @@ JOB_GROUPS: dict[str, frozenset[str]] = {
     "image": frozenset({"rust", "images"}),
     "integration": frozenset({"rust", "python", "images"}),
 }
-
-# Jobs that only exist on pull requests; on a push they are skipped by `if`.
-PR_ONLY = frozenset({"changelog", "docs", "hygiene"})
 
 # Documents with sections that scripts/gen_reference.py generates from the
 # code. The test that keeps them in sync (scripts/tests/test_gen_reference.py)
@@ -169,8 +166,6 @@ def gate(needs: Mapping[str, Any], event: str) -> list[str]:
             continue
         if result == "skipped":
             if job in JOB_GROUPS and outputs.get(f"run_{job}") == "false":
-                continue
-            if job in PR_ONLY and event != "pull_request":
                 continue
             problems.append(f"{job} was skipped but nothing excused it (a failed dependency?)")
             continue
