@@ -225,10 +225,11 @@ contract.
   existing databases (same schema), the relay client, and the leaf modules:
   limits, the safety policy, backoff, identity, config types.
   Started in `runtime/`: the platform traits, each with a test
-  implementation; backoff, limits and the safety policy's settings and
-  decisions (the held queue stays with the store) ported with their tests;
-  and shared vectors (`testdata/runtime-leaves.json`,
-  `testdata/runtime-policy.json`) that the Python modules write and both
+  implementation; backoff, limits, the schemas of the kinds that carry no
+  content, and the safety policy's settings and decisions (the held queue
+  stays with the store) ported with their tests; and shared vectors
+  (`testdata/runtime-leaves.json`, `testdata/runtime-policy.json`,
+  `testdata/runtime-schemas.json`) that the Python modules write and both
   runtimes check. The crate docs state spike A's conditions as design rules.
   The native storage: `Storage` is a SQL seam (the daemon database is a
   relational schema, and the browser keeps the same one), `SqlCipherStorage`

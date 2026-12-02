@@ -13,6 +13,8 @@
 //!   depth checks (`agentconnect.limits`)
 //! - [`policy`]: the safety policy's settings and decisions (SPEC §10),
 //!   with the store left out (`agentconnect.policy`)
+//! - [`schemas`]: the schemas of the kinds that carry no content: controls,
+//!   Agent Cards and task cancellations (`agentconnect.schemas`)
 //!
 //! And the native storage (phase 1b): [`data_dir`] opens a data directory
 //! the Python runtime made, both databases under the same keys, with no
@@ -58,3 +60,4 @@ pub mod data_dir;
 pub mod limits;
 pub mod platform;
 pub mod policy;
+pub mod schemas;

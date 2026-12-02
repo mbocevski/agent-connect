@@ -21,14 +21,8 @@ fn inner(kind: &str, body: Value) -> Map<String, Value> {
     Map::from_iter([("kind".to_owned(), json!(kind)), ("body".to_owned(), body)])
 }
 
-/// The schemas aren't ported yet (`agentconnect.schemas`): these tests
-/// accept every body, as the Python's schema accepts the ones they use.
-fn any_schema(_kind: &str, _body: &Map<String, Value>) -> bool {
-    true
-}
-
 fn problem(message: &Map<String, Value>, size: usize, limits: &Limits) -> Option<&'static str> {
-    content_problem(message, size, limits, &any_schema)
+    content_problem(message, size, limits)
 }
 
 #[test]
@@ -132,12 +126,13 @@ fn content_problems() {
 
 #[test]
 fn a_body_the_schema_refuses_is_malformed() {
-    let message = inner("control.pause", json!({"reason": "human"}));
-    let refuse = |_: &str, _: &Map<String, Value>| false;
-    assert_eq!(
-        content_problem(&message, 10, &Limits::default(), &refuse),
-        Some("malformed")
-    );
+    let limits = Limits::default();
+    let pause = inner("control.pause", json!({"reason": "human"}));
+    assert_eq!(content_problem(&pause, 10, &limits), None);
+    let smuggled = inner("control.pause", json!({"reason": "human", "text": "x"}));
+    assert_eq!(content_problem(&smuggled, 10, &limits), Some("malformed"));
+    let wrong = inner("control.pause", json!({"reason": 5}));
+    assert_eq!(content_problem(&wrong, 10, &limits), Some("malformed"));
 }
 
 #[test]

@@ -123,12 +123,6 @@ fn task_helpers_and_knocks_answer_as_the_python() {
     }
 }
 
-/// The content kinds' schema takes any body, and the controls here have
-/// bodies their schemas accept (`agentconnect.schemas`).
-fn schema_ok(_kind: &str, _body: &Map<String, Value>) -> bool {
-    true
-}
-
 #[test]
 fn decision_sequences_answer_as_the_python() {
     for sequence in vectors()["decisions"].as_array().unwrap() {
@@ -153,7 +147,6 @@ fn decision_sequences_answer_as_the_python() {
             let mut policy = Policy {
                 settings: &settings,
                 limiter: &mut limiter,
-                schema_ok: &schema_ok,
             };
             let inner = obj(&step["inner"]);
             let size = usize::try_from(num(step, "size")).unwrap();

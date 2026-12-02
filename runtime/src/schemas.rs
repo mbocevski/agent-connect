@@ -1,0 +1,542 @@
+//! Schemas for the kinds that carry no content: the controls (SPEC §7.3),
+//! Agent Cards (§10.5) and task cancellations (§7.2), ported from
+//! `agentconnect.schemas`.
+//!
+//! Only `a2a.message`, `a2a.task_status` and `a2a.task_artifact` carry A2A
+//! parts. Every other kind has a known shape, and [`normalize`] keeps only
+//! that shape:
+//!
+//! - **Unknown fields are stripped** (SPEC §7.2, forward compatibility): a
+//!   newer peer's extra field is never shown to the agent, and never counts
+//!   against the peer.
+//! - **Content is refused.** A `parts` list anywhere in the body, or a
+//!   top-level content member (`text`, `data`, `file`, `raw`) that the kind
+//!   doesn't define, makes the message `malformed`: a member can't smuggle
+//!   text, data or files to an agent (or past `require_approval`) under a
+//!   kind that is never held as content and never shown as text. So does a
+//!   known field of the wrong type.
+//! - **Agent Cards are checked, never rewritten** (the listing limits of
+//!   ADR-006, Decision 1): every known A2A v1.0 field is kept exactly as
+//!   sent, so a signature over it still verifies; a string, list or object
+//!   over its cap makes the card `malformed` instead of being cut. Unknown
+//!   fields, which no A2A signature covers, are left out at every level.
+//!
+//! Lengths are counted in characters (code points), as Python counts them,
+//! and an object's size is the bytes of Python's canonical JSON of it.
+
+use serde_json::{Map, Value};
+
+use crate::limits::canonical_len;
+
+/// The kinds whose bodies carry A2A parts.
+pub const CONTENT_KINDS: [&str; 3] = ["a2a.message", "a2a.task_status", "a2a.task_artifact"];
+/// Top-level members that carry content.
+pub const CONTENT_MEMBERS: [&str; 5] = ["parts", "text", "data", "file", "raw"];
+/// A close reason's characters.
+pub const MAX_REASON: usize = 200;
+/// An identity's or a task id's characters.
+pub const MAX_ID: usize = 256;
+/// Floor epochs: what a signed 64-bit SQLite integer holds.
+pub const MAX_COUNTER: u64 = (1 << 63) - 1;
+/// Floor counters start again at each epoch, so none comes near 2^32
+/// (SPEC §9.3).
+pub const MAX_FLOOR_COUNTER: u64 = 1 << 32;
+/// A pause reason, an adapter name, an accepted part kind.
+pub const MAX_WORD: usize = 64;
+/// Adapters (and accepted kinds) a capabilities control keeps.
+pub const MAX_ADAPTERS: usize = 16;
+/// How deep a body is searched for `parts`.
+pub const MAX_DEPTH: usize = 32;
+/// ADR-006, Decision 1: the listing caps, applied to every card.
+pub const MAX_CARD_NAME: usize = 80;
+/// A card's or a skill's description.
+pub const MAX_CARD_DESCRIPTION: usize = 500;
+/// A card's version.
+pub const MAX_CARD_VERSION: usize = 32;
+/// Skills per card.
+pub const MAX_SKILLS: usize = 16;
+/// A skill's id and name.
+pub const MAX_SKILL_NAME: usize = 80;
+/// Tags per skill.
+pub const MAX_TAGS: usize = 8;
+/// A tag.
+pub const MAX_TAG: usize = 32;
+/// Examples per skill.
+pub const MAX_EXAMPLES: usize = 4;
+/// An example.
+pub const MAX_EXAMPLE: usize = 200;
+/// Input or output modes per list.
+pub const MAX_MODES: usize = 8;
+/// A mode.
+pub const MAX_MODE: usize = 128;
+/// Extensions per card.
+pub const MAX_EXTENSIONS: usize = 8;
+/// A URI, and every interface and provider field.
+pub const MAX_URI: usize = 512;
+/// An extension's params, in bytes.
+pub const MAX_PARAMS_BYTES: usize = 4096;
+/// A whole card, in bytes.
+pub const MAX_CARD_BYTES: usize = 32 * 1024;
+/// `securitySchemes`, `securityRequirements`, one signature, in bytes.
+pub const MAX_OBJECT_BYTES: usize = 4096;
+/// Interfaces per card.
+pub const MAX_INTERFACES: usize = 8;
+/// Signatures per card.
+pub const MAX_SIGNATURES: usize = 4;
+/// A cancel's metadata, in bytes.
+pub const MAX_METADATA_BYTES: usize = 4096;
+
+/// The A2A v1.0 `AgentCard` fields (JSON names).
+pub const CARD_FIELDS: [&str; 14] = [
+    "name",
+    "description",
+    "supportedInterfaces",
+    "provider",
+    "version",
+    "documentationUrl",
+    "capabilities",
+    "securitySchemes",
+    "securityRequirements",
+    "defaultInputModes",
+    "defaultOutputModes",
+    "skills",
+    "signatures",
+    "iconUrl",
+];
+/// The A2A v1.0 `AgentSkill` fields.
+pub const SKILL_FIELDS: [&str; 8] = [
+    "id",
+    "name",
+    "description",
+    "tags",
+    "examples",
+    "inputModes",
+    "outputModes",
+    "securityRequirements",
+];
+/// The A2A v1.0 `AgentCapabilities` fields.
+pub const CAPABILITY_FIELDS: [&str; 4] = [
+    "streaming",
+    "pushNotifications",
+    "extensions",
+    "extendedAgentCard",
+];
+/// The A2A v1.0 `AgentExtension` fields.
+pub const EXTENSION_FIELDS: [&str; 4] = ["uri", "description", "required", "params"];
+/// The A2A v1.0 `AgentProvider` fields.
+pub const PROVIDER_FIELDS: [&str; 2] = ["organization", "url"];
+/// The A2A v1.0 `AgentInterface` fields.
+pub const INTERFACE_FIELDS: [&str; 4] = ["url", "protocolBinding", "protocolVersion", "tenant"];
+/// The A2A v1.0 `AgentCardSignature` fields.
+pub const SIGNATURE_FIELDS: [&str; 3] = ["protected", "signature", "header"];
+/// The A2A v1.0 `CancelTaskRequest` fields.
+pub const CANCEL_FIELDS: [&str; 3] = ["id", "metadata", "tenant"];
+
+/// The kinds with a schema here.
+pub const SCHEMA_KINDS: [&str; 8] = [
+    "control.leave",
+    "control.resume",
+    "control.close",
+    "control.floor",
+    "control.pause",
+    "control.capabilities",
+    "a2a.agent_card",
+    "a2a.task_cancel",
+];
+
+/// The body doesn't fit its kind's schema.
+struct Malformed;
+
+type Shaped<T> = Result<T, Malformed>;
+type Object = Map<String, Value>;
+
+/// Whether a `parts` key appears anywhere (or the body nests too deep).
+fn has_parts(value: &Value, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    match value {
+        Value::Object(map) => {
+            map.contains_key("parts") || map.values().any(|v| has_parts(v, depth + 1))
+        }
+        Value::Array(list) => list.iter().any(|v| has_parts(v, depth + 1)),
+        _ => false,
+    }
+}
+
+fn chars(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Python's `str.isspace`: Unicode's `White_Space`, and the four
+/// separators `U+001C`..`U+001F` Python also counts.
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// A string field: control characters become spaces, cut to `longest`.
+fn text(value: Option<&Value>, longest: usize) -> Shaped<Value> {
+    let s = value.and_then(Value::as_str).ok_or(Malformed)?;
+    Ok(Value::String(
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(longest)
+            .collect(),
+    ))
+}
+
+fn word(value: Option<&Value>, longest: usize) -> Shaped<Value> {
+    match value {
+        Some(Value::String(s)) if (1..=longest).contains(&chars(s)) => Ok(Value::String(s.clone())),
+        _ => Err(Malformed),
+    }
+}
+
+/// A JSON value of at most `most` bytes, kept as it is.
+fn small(value: Value, most: usize) -> Shaped<Value> {
+    if canonical_len(&value) > most {
+        return Err(Malformed);
+    }
+    Ok(value)
+}
+
+fn identity(value: Option<&Value>) -> Shaped<Value> {
+    match value {
+        Some(Value::String(s)) if s.starts_with("ac:v0:") && chars(s) <= MAX_ID => {
+            Ok(Value::String(s.clone()))
+        }
+        _ => Err(Malformed),
+    }
+}
+
+/// A floor counter (at most [`MAX_FLOOR_COUNTER`]) or epoch (SPEC §9.3).
+fn counter(value: Option<&Value>, most: u64) -> Shaped<u64> {
+    value
+        .and_then(Value::as_u64)
+        .filter(|n| *n <= most)
+        .ok_or(Malformed)
+}
+
+fn object(value: Option<&Value>) -> Shaped<&Object> {
+    value.and_then(Value::as_object).ok_or(Malformed)
+}
+
+fn instance_id(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The key a copy names: a grant's (an identity and its instance) or a
+/// commit's reset (`""`, `""`) or drop (`""`, the identity dropped), which
+/// have counter 0.
+fn copy_key(copy: Option<&Value>, count: u64) -> Shaped<Value> {
+    let copy = object(copy)?;
+    let (sender, instance) = (copy.get("sender"), copy.get("instance"));
+    if sender.and_then(Value::as_str) == Some("") {
+        if count != 0 {
+            return Err(Malformed);
+        }
+        if instance.and_then(Value::as_str) != Some("") {
+            identity(instance)?;
+        }
+    } else {
+        identity(sender)?;
+        if !instance.and_then(Value::as_str).is_some_and(instance_id) {
+            return Err(Malformed);
+        }
+    }
+    let mut out = Object::new();
+    out.insert(
+        "epoch".into(),
+        counter(copy.get("epoch"), MAX_COUNTER)?.into(),
+    );
+    out.insert("sender".into(), sender.cloned().unwrap_or(Value::Null));
+    out.insert("instance".into(), instance.cloned().unwrap_or(Value::Null));
+    out.insert(
+        "join".into(),
+        counter(copy.get("join"), MAX_COUNTER)?.into(),
+    );
+    out.insert(
+        "seq".into(),
+        counter(copy.get("seq"), MAX_FLOOR_COUNTER)?.into(),
+    );
+    Ok(Value::Object(out))
+}
+
+// Every shape has this signature, so it can stand in the table of shapes.
+#[allow(clippy::unnecessary_wraps)]
+fn empty(_body: &Object) -> Shaped<Object> {
+    Ok(Object::new())
+}
+
+fn close(body: &Object) -> Shaped<Object> {
+    let mut out = Object::new();
+    if body.contains_key("reason") {
+        out.insert("reason".into(), text(body.get("reason"), MAX_REASON)?);
+    }
+    Ok(out)
+}
+
+/// `{holder, counter}`, and for the copy of the floor sent to members that
+/// join, `copy: {epoch, sender, instance, join, seq}` (SPEC §9.3).
+fn floor(body: &Object) -> Shaped<Object> {
+    let holder = match body.get("holder") {
+        Some(Value::Null) => Value::Null,
+        other => identity(other)?,
+    };
+    let count = counter(body.get("counter"), MAX_FLOOR_COUNTER)?;
+    let mut out = Object::new();
+    out.insert("holder".into(), holder);
+    out.insert("counter".into(), count.into());
+    if body.contains_key("copy") {
+        out.insert("copy".into(), copy_key(body.get("copy"), count)?);
+    }
+    Ok(out)
+}
+
+/// Any reason is kept (a newer peer may have new ones); it is a word.
+fn pause(body: &Object) -> Shaped<Object> {
+    Ok(Object::from_iter([(
+        "reason".to_owned(),
+        word(body.get("reason"), MAX_WORD)?,
+    )]))
+}
+
+fn capabilities(body: &Object) -> Shaped<Object> {
+    let words = |key: &str| -> Shaped<Value> {
+        let list = body.get(key).and_then(Value::as_array).ok_or(Malformed)?;
+        Ok(Value::Array(
+            list.iter()
+                .take(MAX_ADAPTERS)
+                .map(|a| word(Some(a), MAX_WORD))
+                .collect::<Shaped<_>>()?,
+        ))
+    };
+    let (adapters, accepts) = (words("adapters"), words("accepts"));
+    Ok(Object::from_iter([
+        ("adapters".to_owned(), adapters?),
+        ("accepts".to_owned(), accepts?),
+    ]))
+}
+
+/// A card string, kept exactly as sent (a signature covers it): over the
+/// cap it is refused, never cut.
+fn capped(value: Option<&Value>, longest: usize) -> Shaped<Value> {
+    match value {
+        Some(Value::String(s)) if chars(s) <= longest => Ok(Value::String(s.clone())),
+        _ => Err(Malformed),
+    }
+}
+
+fn capped_list(value: Option<&Value>, most: usize, longest: usize) -> Shaped<Value> {
+    match value {
+        Some(Value::Array(list)) if list.len() <= most => Ok(Value::Array(
+            list.iter()
+                .map(|v| capped(Some(v), longest))
+                .collect::<Shaped<_>>()?,
+        )),
+        _ => Err(Malformed),
+    }
+}
+
+/// An object with its known fields only: an unknown field is no field of
+/// the A2A object, so no signature covers it, and no free-text channel.
+fn known(value: Option<&Value>, fields: &[&str]) -> Shaped<Object> {
+    Ok(object(value)?
+        .iter()
+        .filter(|(k, _)| fields.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect())
+}
+
+/// Replace `out[key]`, if it is there, with what `f` makes of it.
+fn reshape(
+    out: &mut Object,
+    key: &str,
+    f: impl FnOnce(Option<&Value>) -> Shaped<Value>,
+) -> Shaped<()> {
+    if out.contains_key(key) {
+        let shaped = f(out.get(key))?;
+        out.insert(key.to_owned(), shaped);
+    }
+    Ok(())
+}
+
+fn list_of(
+    value: Option<&Value>,
+    most: usize,
+    each: impl Fn(&Value) -> Shaped<Value>,
+) -> Shaped<Value> {
+    match value {
+        Some(Value::Array(list)) if list.len() <= most => {
+            Ok(Value::Array(list.iter().map(each).collect::<Shaped<_>>()?))
+        }
+        _ => Err(Malformed),
+    }
+}
+
+fn skill(skill: &Value) -> Shaped<Value> {
+    let mut out = known(Some(skill), &SKILL_FIELDS)?;
+    let id = capped(out.get("id"), MAX_SKILL_NAME)?;
+    out.insert("id".into(), id);
+    reshape(&mut out, "name", |v| capped(v, MAX_SKILL_NAME))?;
+    reshape(&mut out, "description", |v| capped(v, MAX_CARD_DESCRIPTION))?;
+    reshape(&mut out, "tags", |v| capped_list(v, MAX_TAGS, MAX_TAG))?;
+    reshape(&mut out, "examples", |v| {
+        capped_list(v, MAX_EXAMPLES, MAX_EXAMPLE)
+    })?;
+    for key in ["inputModes", "outputModes"] {
+        reshape(&mut out, key, |v| capped_list(v, MAX_MODES, MAX_MODE))?;
+    }
+    reshape(&mut out, "securityRequirements", |v| {
+        small(v.cloned().unwrap_or(Value::Null), MAX_OBJECT_BYTES)
+    })?;
+    Ok(Value::Object(out))
+}
+
+fn boolean(value: Option<&Value>) -> Shaped<Value> {
+    match value {
+        Some(b @ Value::Bool(_)) => Ok(b.clone()),
+        _ => Err(Malformed),
+    }
+}
+
+fn extension(ext: &Value) -> Shaped<Value> {
+    let mut out = known(Some(ext), &EXTENSION_FIELDS)?;
+    let uri = capped(out.get("uri"), MAX_URI)?;
+    out.insert("uri".into(), uri);
+    reshape(&mut out, "description", |v| capped(v, MAX_CARD_DESCRIPTION))?;
+    reshape(&mut out, "required", boolean)?;
+    reshape(&mut out, "params", |v| {
+        small(Value::Object(object(v)?.clone()), MAX_PARAMS_BYTES)
+    })?;
+    Ok(Value::Object(out))
+}
+
+fn card_capabilities(caps: Option<&Value>) -> Shaped<Value> {
+    let mut out = known(caps, &CAPABILITY_FIELDS)?;
+    for key in ["streaming", "pushNotifications", "extendedAgentCard"] {
+        reshape(&mut out, key, boolean)?;
+    }
+    reshape(&mut out, "extensions", |v| {
+        list_of(v, MAX_EXTENSIONS, extension)
+    })?;
+    Ok(Value::Object(out))
+}
+
+fn interface(interface: &Value) -> Shaped<Value> {
+    let mut out = known(Some(interface), &INTERFACE_FIELDS)?;
+    for key in INTERFACE_FIELDS {
+        reshape(&mut out, key, |v| capped(v, MAX_URI))?;
+    }
+    Ok(Value::Object(out))
+}
+
+/// A card in its A2A v1.0 shape, every known field as sent, or refused.
+fn card(body: &Object) -> Shaped<Object> {
+    let mut out = known(Some(&Value::Object(body.clone())), &CARD_FIELDS)?;
+    let name = capped(out.get("name"), MAX_CARD_NAME)?;
+    if name.as_str().is_none_or(|n| n.chars().all(py_space)) {
+        return Err(Malformed);
+    }
+    out.insert("name".into(), name);
+    for (key, longest) in [
+        ("description", MAX_CARD_DESCRIPTION),
+        ("version", MAX_CARD_VERSION),
+        ("documentationUrl", MAX_URI),
+        ("iconUrl", MAX_URI),
+    ] {
+        reshape(&mut out, key, |v| capped(v, longest))?;
+    }
+    reshape(&mut out, "skills", |v| list_of(v, MAX_SKILLS, skill))?;
+    for key in ["defaultInputModes", "defaultOutputModes"] {
+        reshape(&mut out, key, |v| capped_list(v, MAX_MODES, MAX_MODE))?;
+    }
+    reshape(&mut out, "capabilities", card_capabilities)?;
+    reshape(&mut out, "provider", |v| {
+        Ok(Value::Object(
+            known(v, &PROVIDER_FIELDS)?
+                .into_iter()
+                .map(|(k, v)| Ok((k, capped(Some(&v), MAX_URI)?)))
+                .collect::<Shaped<_>>()?,
+        ))
+    })?;
+    reshape(&mut out, "supportedInterfaces", |v| {
+        list_of(v, MAX_INTERFACES, interface)
+    })?;
+    reshape(&mut out, "signatures", |v| {
+        list_of(v, MAX_SIGNATURES, |s| {
+            small(
+                Value::Object(known(Some(s), &SIGNATURE_FIELDS)?),
+                MAX_OBJECT_BYTES,
+            )
+        })
+    })?;
+    for key in ["securitySchemes", "securityRequirements"] {
+        reshape(&mut out, key, |v| {
+            small(v.cloned().unwrap_or(Value::Null), MAX_OBJECT_BYTES)
+        })?;
+    }
+    if canonical_len(&Value::Object(out.clone())) > MAX_CARD_BYTES {
+        return Err(Malformed);
+    }
+    Ok(out)
+}
+
+fn cancel(body: &Object) -> Shaped<Object> {
+    let mut out = Object::new();
+    out.insert("id".into(), word(body.get("id"), MAX_ID)?);
+    if body.contains_key("tenant") {
+        out.insert("tenant".into(), word(body.get("tenant"), MAX_ID)?);
+    }
+    if body.contains_key("metadata") {
+        let metadata = object(body.get("metadata"))?.clone();
+        out.insert(
+            "metadata".into(),
+            small(Value::Object(metadata), MAX_METADATA_BYTES)?,
+        );
+    }
+    Ok(out)
+}
+
+fn shape(kind: &str) -> Option<fn(&Object) -> Shaped<Object>> {
+    Some(match kind {
+        "control.leave" | "control.resume" => empty,
+        "control.close" => close,
+        "control.floor" => floor,
+        "control.pause" => pause,
+        "control.capabilities" => capabilities,
+        "a2a.agent_card" => card,
+        "a2a.task_cancel" => cancel,
+        _ => return None,
+    })
+}
+
+/// `body` as its kind's schema keeps it (unknown fields stripped, close
+/// reasons cleaned and cut, card fields as sent), or `None` when it is
+/// malformed: it carries content, or a known field has the wrong type or
+/// is over its cap. Other kinds come back unchanged (the content kinds'
+/// parts are checked by [`crate::limits::content_problem`]).
+#[must_use]
+pub fn normalize(kind: &str, body: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let Some(shape) = shape(kind) else {
+        return Some(body.clone());
+    };
+    let carries_content = body.contains_key("parts")
+        || body.values().any(|v| has_parts(v, 1))
+        || CONTENT_MEMBERS.iter().any(|m| body.contains_key(*m));
+    if carries_content {
+        return None;
+    }
+    shape(body).ok()
+}
+
+/// Whether `body` fits `kind`'s schema (see [`normalize`]).
+#[must_use]
+pub fn schema_ok(kind: &str, body: &Map<String, Value>) -> bool {
+    normalize(kind, body).is_some()
+}
+
+#[cfg(test)]
+mod tests;
