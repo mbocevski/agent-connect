@@ -738,9 +738,12 @@ who sent it) but counts against its invite, in two counts: at
 `policy.max_failed_joins_per_invite` (16) wrong MACs within 10 minutes the
 daemon raises `invite_flooded` with reason `join_failures`, and at the same
 number of requests from another sender it raises `invite_flooded` with
-reason `join_forged` (human token only; only a holder of the link can forge
-one, so its warning says the link has been shared beyond its intended
-holder). While either goes on, its notices for the invite wait twice as
+reason `join_forged` (human token only; only someone holding the link can
+forge one, so its warning says the link has been shared beyond its intended
+holder), unless the request is a copy of one the daemon already received
+from its own mailbox: a relay can re-deliver those under another sender
+without the link, and that is `join_resent` instead, whose warning says the
+relay did it and the invite still works. While any goes on, its notices for the invite wait twice as
 long as the last, from 10 minutes up to a day, and 10 quiet minutes start
 over; a stranger's flood of wrong MACs doesn't delay a `join_forged` notice. Nothing else is dropped
 for it, so whoever knows the invite id can't lock joiners out; the relay

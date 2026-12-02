@@ -426,6 +426,39 @@ async def test_a_stranger_flood_at_its_longest_backoff_doesnt_delay_a_forged_not
     assert reasons == [*told, "join_forged"]
 
 
+async def test_a_relay_resending_a_genuine_request_isnt_a_forgery(
+    owner: Owner, rng: random.Random
+) -> None:
+    """A malicious relay never sees the link, but it can keep a genuine
+    request's bytes and deliver them again under other senders' mailboxes
+    (the relay asserts the sender). That is told as ``join_resent``, which says
+    the relay did it and the invite still works, never as ``join_forged``,
+    which says the link has leaked."""
+    await owner.restart(policy_max_failed_joins_per_invite=3)
+    url = await owner.invite(max_uses=50)
+    carol = Joiner(rng, owner.now)
+    genuine = carol.request(url)
+    await owner.deliver(genuine, carol.mailbox)  # the request itself, as intended
+    for _ in range(3):
+        await owner.deliver(genuine, Joiner(rng, owner.now).mailbox)  # sender rewritten
+    (flood,) = [e["data"] for e in owner.flooded()]
+    assert (flood["invite_id"], flood["reason"]) == (invite_id(url), "join_resent")
+    assert "relay" in flood["warning"]
+    assert "still works" in flood["warning"]
+    assert "shared beyond" not in flood["warning"]
+    # Its own count: further copies don't raise a forgery.
+    for _ in range(3):
+        await owner.deliver(genuine, Joiner(rng, owner.now).mailbox)
+    assert {e["data"]["reason"] for e in owner.flooded()} == {"join_resent"}
+    # A request nobody received from its own mailbox is still a forgery.
+    dave = Joiner(rng, owner.now)
+    for _ in range(3):
+        await owner.deliver(dave.request(url), carol.mailbox)
+    assert {e["data"]["reason"] for e in owner.flooded()} == {"join_resent", "join_forged"}
+    (forged,) = [e["data"] for e in owner.flooded() if e["data"]["reason"] == "join_forged"]
+    assert "someone holding the link" in forged["warning"]
+
+
 async def test_a_long_flood_is_told_less_and_less_often(owner: Owner, rng: random.Random) -> None:
     """One failed request a minute for three hours: notices 10, 20, 40 and
     80 minutes apart (up to a day), and the daemon keeps only the newest

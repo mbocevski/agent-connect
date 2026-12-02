@@ -163,6 +163,7 @@ MAX_PENDING_PER_IDENTITY = 4
 JOIN_IDENTITY_FULL = "join_identity_full"
 JOIN_FAILURES = "join_failures"
 JOIN_FORGED = "join_forged"
+JOIN_RESENT = "join_resent"
 # An instance id as SPEC 3.3 writes it: the 64-bit id, 16 lowercase hex.
 INSTANCE_ID = re.compile(r"^[0-9a-f]{16}$")
 INSTANCE_ID_RULE = "must be an instance id: 16 lowercase hex characters"
@@ -308,10 +309,20 @@ JOIN_FAILURES_WARNING = (
 # wrong-MAC noise, with a count and a back-off of its own.
 JOIN_FORGED_WARNING = (
     "{limit} join requests for this invite were sent from a mailbox other than the one "
-    "they name, within {minutes} minutes. Only someone who holds the link can send one, "
-    "so the link has been shared beyond its intended holder. They were dropped; requests "
-    "that pass the checks still reach you. Revoke the invite with `agentconnect invite "
-    "revoke <invite_id>` and send a new one to the person you meant."
+    "they name, within {minutes} minutes, and none of them is a copy of a request you "
+    "received. Only someone holding the link can make one, so the link has been shared "
+    "beyond its intended holder. They were dropped; requests that pass the checks still "
+    "reach you. Revoke the invite with `agentconnect invite revoke <invite_id>` and send "
+    "a new one to the person you meant."
+)
+# The same bytes as a request this daemon already took, delivered under another
+# sender's mailbox: the relay re-sent a genuine request, which proves nothing
+# about the link, so it is told apart from a forgery.
+JOIN_RESENT_WARNING = (
+    "{limit} join requests for this invite, within {minutes} minutes, were copies of "
+    "requests you already received, delivered under another mailbox. The relay sent "
+    "them, not the joiner, so this doesn't show the link has leaked: your invite still "
+    "works. They were dropped; requests that pass the checks still reach you."
 )
 # The message of a JoinRequest from another sender (SPEC 6.2 step 3).
 # The core's error for a JoinRequest's ``sig`` that doesn't verify (SPEC 6.1).
@@ -1093,6 +1104,10 @@ class Engine:
         self._join_failures_told: dict[str, tuple[int, int]] = {}
         self._join_forgeries: dict[str, deque[int]] = {}
         self._join_forgeries_told: dict[str, tuple[int, int]] = {}
+        # A relay's copy of a genuine request under another mailbox, counted
+        # apart from both.
+        self._join_resends: dict[str, deque[int]] = {}
+        self._join_resends_told: dict[str, tuple[int, int]] = {}
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -4186,28 +4201,50 @@ class Engine:
                 # unchecked for it: anyone who knows the invite id could
                 # then lock its joiners out, and the relay already caps the
                 # requests an invite gets.
-                await self._count_join_failure(
-                    str(invite["group_id"]),
-                    invite_id,
-                    JOIN_FORGED if str(e) == SENDER_MISMATCH else JOIN_FAILURES,
-                )
+                if str(e) != SENDER_MISMATCH:
+                    counted = JOIN_FAILURES
+                elif self._is_resent_copy(raw, obj, msg_id):
+                    counted = JOIN_RESENT
+                else:
+                    counted = JOIN_FORGED
+                await self._count_join_failure(str(invite["group_id"]), invite_id, counted)
             return None
+
+    def _is_resent_copy(self, raw: bytes, obj: ac.Invite, msg_id: str) -> bool:
+        """Whether a request from another sender is a copy of one this daemon
+        already took from its own mailbox: the same request (valid MAC and
+        signature, read as from the mailbox it names) is in the replay ledger
+        or has an approval. Only a relay can deliver such a copy, and it
+        doesn't need the link to; a request never seen from its own mailbox
+        can only have been made by someone holding the link."""
+        try:
+            claimed = loads(raw, MAX_PAYLOAD_DEPTH)["mailbox_id"]
+            again = self.client.verify_join_request(raw, obj, str(claimed))
+        except (ValueError, KeyError, TypeError, ac.AgentConnectError, ac.CoreError):
+            return False
+        ref = again.key_package_ref
+        key = replay.entry_key("join", msg_id)
+        return (
+            self._join_ledger.seen(key, ref) or self.store.open_approval_for(b64(ref)) is not None
+        )
 
     async def _count_join_failure(
         self, group_id: str, invite_id: str, reason: str = JOIN_FAILURES
     ) -> None:
         """A failed request for ``invite_id``: ``join_failures`` for a wrong
-        MAC, ``join_forged`` for a request from another sender. Each reason has
+        MAC, ``join_forged`` for a request from another sender, or
+        ``join_resent`` for a copy of a genuine request the relay delivered
+        under another sender (it doesn't need the link). Each reason has
         its own count and back-off. At the limit within the window the human
         is told; while the failures go on, the next notice waits twice as long
         as the last (from the window up to a day), and a quiet window starts
         over, so an attack that comes back is told again."""
         now, limit = self.now(), self.config.policy_max_failed_joins_per_invite
-        failures, told_at = (
-            (self._join_forgeries, self._join_forgeries_told)
-            if reason == JOIN_FORGED
-            else (self._join_failures, self._join_failures_told)
-        )
+        failures, told_at = {
+            JOIN_FAILURES: (self._join_failures, self._join_failures_told),
+            JOIN_FORGED: (self._join_forgeries, self._join_forgeries_told),
+            JOIN_RESENT: (self._join_resends, self._join_resends_told),
+        }[reason]
         # Only the newest `limit` times matter: a full deque whose oldest is
         # inside the window is the limit reached.
         times = failures.setdefault(invite_id, deque(maxlen=limit))
@@ -4261,10 +4298,12 @@ class Engine:
             )
             return
         warning, cause = INVITE_FLOOD_WARNING, f"invite_flooded/{invite_id}/{reason}"
-        if reason in (JOIN_FAILURES, JOIN_FORGED):
-            warning = (
-                JOIN_FORGED_WARNING if reason == JOIN_FORGED else JOIN_FAILURES_WARNING
-            ).format(
+        if reason in (JOIN_FAILURES, JOIN_FORGED, JOIN_RESENT):
+            warning = {
+                JOIN_FAILURES: JOIN_FAILURES_WARNING,
+                JOIN_FORGED: JOIN_FORGED_WARNING,
+                JOIN_RESENT: JOIN_RESENT_WARNING,
+            }[reason].format(
                 limit=self.config.policy_max_failed_joins_per_invite,
                 minutes=JOIN_FAILURE_WINDOW_SECS // 60,
             )

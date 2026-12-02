@@ -203,6 +203,7 @@
 "test_join_ledger.py::test_a_pinned_only_invite_admits_a_pinned_identity_with_a_valid_sig" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_a_pinned_only_invite_sends_anyone_else_to_the_human" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_a_rejected_request_is_dropped_on_replay_and_after_a_restart" = "uses Engine from agentconnect.runtime.engine"
+"test_join_ledger.py::test_a_relay_resending_a_genuine_request_isnt_a_forgery" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_a_request_id_or_key_package_taken_is_dropped_past_the_ledger" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_a_request_id_taken_from_the_holders_own_mailbox_is_a_replay" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_a_request_refused_at_receipt_by_the_use_limit_is_not_remembered" = "uses Engine from agentconnect.runtime.engine"

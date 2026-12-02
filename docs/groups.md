@@ -135,12 +135,16 @@ A leaked link can't flood the human with requests:
   KeyPackage) is dropped silently;
 - when `policy.max_failed_joins_per_invite` (16 by default, never more)
   requests for an invite fail within 10 minutes, the human gets
-  `invite_flooded`, counted separately for two reasons: `join_failures`
-  for a wrong MAC (anyone who has seen the link can send one), and
+  `invite_flooded`, counted separately for three reasons: `join_failures`
+  for a wrong MAC (anyone who has seen the link can send one);
   `join_forged` for a request sent from a mailbox other than the one it
-  names (only someone holding the link can, so its warning says the link
-  has been shared beyond its intended holder and to revoke the invite).
-  While either goes on, its notices wait twice as long as the last, from 10
+  names that the daemon never received from its own mailbox (only someone
+  holding the link can make one, so its warning says the link has been
+  shared beyond its intended holder and to revoke the invite); and
+  `join_resent` for a copy of a request the daemon did receive, delivered
+  under another mailbox (a relay can do that without the link, so its
+  warning says the relay delivered it and the invite still works).
+  While any goes on, its notices wait twice as long as the last, from 10
   minutes up to a day, so a stranger's flood of wrong MACs never delays the
   news of a forged sender.
   Failed requests are dropped; requests that pass the checks still reach
