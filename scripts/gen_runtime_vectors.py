@@ -61,6 +61,7 @@ from agentconnect.policy import (
     task_state,
 )
 from agentconnect.relay import b64, unb64
+from agentconnect.relay import b64
 from agentconnect.schemas import INTERFACE_FIELDS, normalize
 
 if TYPE_CHECKING:
@@ -79,6 +80,7 @@ INBOX_OUT = ROOT / "testdata" / "runtime-inbox.json"
 EVENTS_OUT = ROOT / "testdata" / "runtime-events.json"
 QUEUE_OUT = ROOT / "testdata" / "runtime-queue.json"
 INBOUND_OUT = ROOT / "testdata" / "runtime-inbound.json"
+ENVELOPES_OUT = ROOT / "testdata" / "runtime-envelopes.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2382,6 +2384,111 @@ def queue_vectors() -> dict[str, Any]:
     }
 
 
+def _envelope_base(rng: random.Random, kind: str) -> dict[str, Any]:
+    env: dict[str, Any] = {
+        "v": 0,
+        "kind": kind,
+        "msg_id": "m" * rng.choice([1, 8, 64]),
+        "sender": "ac:v0:" + "a" * rng.choice([1, 8]),
+        "ct": "Y3Q",
+    }
+    if kind == "knock":
+        env["door_id"] = b64(bytes(rng.getrandbits(8) for _ in range(16)))
+        return env
+    if kind != "join_request" or rng.random() < 0.5:
+        env["group_id"] = "g" * rng.choice([1, 8, 64])
+    if kind in ("commit", "proposal", "application"):
+        env["epoch"] = rng.randint(0, 2**40)
+    if rng.random() < 0.4:
+        env["to"] = ["t" * rng.choice([1, 64]) for _ in range(rng.randint(0, 2))]
+    if kind == "commit" and rng.random() < 0.5:
+        env["routing"] = {k: ["r"] for k in rng.sample(["add", "remove"], rng.randint(0, 2))}
+    return env
+
+
+ENVELOPE_ODD_VALUES: list[Any] = [
+    None,
+    True,
+    False,
+    0,
+    -1,
+    1,
+    0.0,
+    1.5,
+    "",
+    "x",
+    "x" * 64,
+    "x" * 65,
+    "é" * 64,
+    "é" * 65,
+    [],
+    ["x"],
+    [""],
+    ["x" * 65],
+    [1],
+    {},
+    {"add": ["x"]},
+    {"add": "x"},
+    {"remove": [1]},
+    {"other": 1},
+    2**63,
+    "AAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAB",
+    "AAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAA+A",
+    "AAAAAAAAAAAAAAAAAAAA=A",
+]
+
+
+def envelope_vectors() -> dict[str, Any]:
+    """``Engine._envelope_problem`` on envelopes of each kind, each field
+    swapped for odd values and removed, and random envelopes, for
+    ``testdata/runtime-envelopes.json``."""
+    from agentconnect.runtime.engine import _envelope_problem  # noqa: PLC0415 - the vectors' subject
+
+    rng = random.Random(SEED + 7)  # noqa: S311 - test vectors, not secrets
+    kinds = sorted(
+        ["commit", "proposal", "application", "welcome_wrapped", "join_request", "knock"]
+    )
+    fields = ["v", "kind", "msg_id", "sender", "ct", "door_id", *GROUP_FIELDS_ALL]
+    envs: list[Any] = []
+    for kind in [*kinds, "other"]:
+        base = _envelope_base(rng, kind if kind != "other" else "commit")
+        if kind == "other":
+            base["kind"] = "other"
+        envs.append(base)
+        for f in fields:
+            envs.append({k: v for k, v in base.items() if k != f})
+            envs.extend({**base, f: value} for value in _odd_values(f))
+    for _ in range(150):
+        env = _envelope_base(rng, rng.choice(kinds))
+        for _ in range(rng.randint(0, 2)):
+            f = rng.choice(fields)
+            env[f] = rng.choice(_odd_values(f))
+        envs.append(env)
+    return {
+        "description": (
+            "Engine._envelope_problem, why a delivered envelope is malformed (SPEC 7.1), on "
+            "envelopes of each kind with each field removed or swapped for odd values (types, "
+            "lengths in characters, ids that aren't canonical base64url of 16 bytes) and on "
+            "random envelopes: problem is the reason, or null. The Rust runtime must answer the "
+            "same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "envelopes": [{"env": e, "problem": _envelope_problem(e)} for e in envs],
+    }
+
+
+GROUP_FIELDS_ALL = ["group_id", "epoch", "to", "routing"]
+
+
+def _odd_values(field: str) -> list[Any]:
+    """The odd values a field is swapped for. Not a list or an object for
+    ``kind``: the Python check raises on those rather than answering."""
+    if field == "kind":
+        return [v for v in ENVELOPE_ODD_VALUES if not isinstance(v, list | dict)]
+    return ENVELOPE_ODD_VALUES
+
+
 def inbox_vectors() -> dict[str, Any]:
     """``agentconnect.store``'s inbox calls on a copy of the data-directory
     fixture, for ``testdata/runtime-inbox.json``."""
@@ -2606,6 +2713,7 @@ def outputs() -> dict[Path, str]:
         EVENTS_OUT: render(events_vectors()),
         QUEUE_OUT: render(queue_vectors()),
         INBOUND_OUT: render(inbound_vectors()),
+        ENVELOPES_OUT: render(envelope_vectors()),
     }
 
 
