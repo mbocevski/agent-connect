@@ -85,6 +85,7 @@ BARE_OUT = ROOT / "testdata" / "runtime-bare.json"
 RECEIVE_OUT = ROOT / "testdata" / "runtime-receive.json"
 SETTLE_OUT = ROOT / "testdata" / "runtime-settle.json"
 EFFECTS_OUT = ROOT / "testdata" / "runtime-effects.json"
+MAKE_OUT = ROOT / "testdata" / "runtime-make.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -3129,6 +3130,222 @@ def effects_vectors() -> dict[str, Any]:
     }
 
 
+def _inbound_fields(m: Any) -> str:
+    """The fields of a policy ``Inbound`` the runtime fills, as one string."""
+    fields = (
+        "group_id",
+        "sender",
+        "instance",
+        "size",
+        "owner",
+        "hop",
+        "max_turns",
+        "addressed",
+        "replayed",
+        "requested",
+        "progress",
+        "trigger",
+        "card_changed",
+        "card_problem",
+        "admitted",
+    )
+    return json.dumps({f: getattr(m, f) for f in fields}, sort_keys=True)
+
+
+def _make_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine._make_delivery`` asks and makes for one case, recorded
+    by a stand-in engine answering from the case."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.policy import Decision, Verdict  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+
+    calls: list[str] = []
+    answers = case["answers"]
+
+    def task_facts(_group: Any, identity: str, instance: str, _inner: Any) -> Any:
+        calls.append(f"task_facts:{identity}:{instance}")
+        facts = answers["facts"]
+        if facts is None:
+            raise ValueError("facts")
+        return facts["hop"], facts["addressed"], facts["granting"], facts["state"], facts["trigger"]
+
+    def decision(answer: Any) -> Any:
+        return None if answer is None else Decision(Verdict(answer[0]), answer[1])
+
+    def admit(m: Any) -> Any:
+        calls.append(f"admit:{_inbound_fields(m)}")
+        return decision(answers["admit"])
+
+    def inbound(m: Any) -> Any:
+        calls.append(f"inbound:{_inbound_fields(m)}")
+        return decision(answers["inbound"])
+
+    def ending(_g: str, identity: str, _instance: str) -> Any:
+        calls.append(f"ending:{identity}")
+        return decision(answers["ending"])
+
+    def judge(_g: str, epoch: int, identity: str, _instance: str, _inner: Any) -> Any:
+        calls.append(f"floor:{epoch}:{identity}")
+        return None if answers["floor_ignores"] else object()
+
+    engine = SimpleNamespace(
+        me="ac:v0:me",
+        now=lambda: START,
+        _dropped_hop=lambda _g, _inner: answers["dropped_hop"],
+        _task_facts=task_facts,
+        _ending=ending,
+        _tier_turns=lambda _g: None,
+        _drain_exempt=lambda _g, _i: False,
+        _card_changed=lambda _g, _i, _inner: answers["card_changed"],
+        _card_problem=lambda _inner: answers["card_problem"],
+        safety=SimpleNamespace(
+            admit=admit,
+            inbound=inbound,
+            settings=lambda _g: SimpleNamespace(frame_text=answers["frame_text"]),
+        ),
+        floor=SimpleNamespace(judge=judge),
+        store=SimpleNamespace(
+            record_hop=lambda _g, msg_id, hop, _now: calls.append(f"record_hop:{msg_id}:{hop}"),
+            record_asked=lambda _g, msg_id, *, task_id, sender, now: calls.append(
+                f"record_asked:{msg_id}:{task_id}:{sender}"
+            ),
+            task_entered=lambda _g, granting, identity, state, *, terminal: calls.append(
+                f"task_entered:{granting}:{identity}:{state}:{terminal}"
+            ),
+            members=lambda _g: [SimpleNamespace(identity="ac:v0:p", verified=answers["verified"])],
+        ),
+        _reset_loop_guard=lambda _g: calls.append("reset_loop_guard"),
+        _triggered=lambda _g, hop, msg_id, identity: calls.append(
+            f"triggered:{hop}:{msg_id}:{identity}"
+        ),
+        _display_name=lambda _g, _i: answers["display_name"],
+        groups=SimpleNamespace(trust_of=lambda _g, _i, verified: tuple(answers["trust_of"])),
+        _trust_state=lambda _g: {"verified": "1 of 2"},
+    )
+    group = SimpleNamespace(
+        group_id="g",
+        policy={"owner": "ac:v0:owner", "loop_guard": {"max_agent_turns": answers["max_turns"]}},
+        purpose="Ops",
+    )
+    event = {
+        "plaintext": case["plaintext"].encode(),
+        "epoch": 3,
+        "sender": {"identity": case["identity"], "instance_id_hex": "0a"},
+    }
+    try:
+        delivery, made, kind, hop = Engine._make_delivery(
+            cast("Any", engine), cast("Any", group), "m1", event, replayed=case["replayed"]
+        )
+    except ValueError:
+        return {"calls": calls, "raised": True}
+    return {
+        "calls": calls,
+        "delivery": None if delivery is None else json.dumps(delivery.to_json()),
+        "verdict": str(made.verdict),
+        "reason": made.reason,
+        "kind": kind,
+        "hop": hop,
+    }
+
+
+def make_vectors() -> dict[str, Any]:
+    """``Engine._make_delivery`` across its branches, for
+    ``testdata/runtime-make.json``."""
+    rng = random.Random(SEED + 11)  # noqa: S311 - test vectors, not secrets
+    texts = [
+        json.dumps(
+            {
+                "kind": "a2a.message",
+                "body": {"parts": [{"text": "hé"}], "b": 1, "a": 2},
+                "hop": 2,
+                "to": ["ac:v0:me"],
+                "reply_to": ["x"],
+            }
+        ),
+        json.dumps({"kind": "a2a.message", "origin": "human", "body": {"parts": [{"text": "x"}]}}),
+        json.dumps({"kind": "a2a.task_cancel", "body": {"id": "t1"}, "hop": 1}),
+        json.dumps({"kind": "a2a.message", "body": {"taskId": "t" * 300, "parts": []}, "hop": 1}),
+        json.dumps({"kind": "a2a.task_status", "body": {"taskId": "t1", "status": {}}, "hop": 3}),
+        json.dumps({"kind": "control.floor", "body": {"mode": "open"}, "hop": 0}),
+        json.dumps({"kind": "control.resume", "origin": "human", "body": {"zz": 1}}),
+        json.dumps({"kind": "control.close", "body": {"reason": "done", "extra": 1}}),
+        json.dumps(
+            {
+                "kind": "a2a.agent_card",
+                "body": {
+                    "url": "https://agent.example.org",
+                    "name": "Agent",
+                    "version": "1",
+                    "description": "d",
+                    "skills": [],
+                    "extra": 1,
+                },
+            }
+        ),
+        json.dumps({"kind": "a2a.message", "body": "not an object"}),
+        json.dumps({"kind": "x.unknown", "body": {}}),
+        json.dumps({"kind": 5}),
+        json.dumps({"kind": "a2a.message", "hop": -1}),
+        "not json",
+        "[1]",
+    ]
+    facts_options: list[Any] = [
+        None,
+        {"hop": 2, "addressed": True, "granting": None, "state": None, "trigger": False},
+        {"hop": 3, "addressed": False, "granting": "t1", "state": "completed", "trigger": True},
+        {"hop": 30, "addressed": True, "granting": "t1", "state": "working", "trigger": True},
+    ]
+    verdicts: list[Any] = [
+        ["deliver", ""],
+        ["deliver_as_context", "not_addressed"],
+        ["hold_for_approval", "require_approval"],
+        ["drop", "rate_limited"],
+    ]
+    cases = []
+    for text in texts:
+        for facts in facts_options:
+            for inbound in verdicts:
+                for admit in (None, ["drop", "rate_limited"]):
+                    answers = {
+                        "facts": facts,
+                        "admit": admit,
+                        "inbound": inbound,
+                        "ending": rng.choice([None, None, None, ["drop", "connection_ending"]]),
+                        "floor_ignores": rng.random() < 0.5,
+                        "dropped_hop": rng.choice([None, 4]),
+                        "card_changed": rng.random() < 0.5,
+                        "card_problem": rng.choice(["", "malformed"]),
+                        "frame_text": rng.random() < 0.5,
+                        "verified": rng.random() < 0.5,
+                        "display_name": rng.choice([None, "Pat"]),
+                        "trust_of": rng.choice([["verified", None], ["auto", "anchor-1"]]),
+                        "max_turns": 20,
+                    }
+                    case = {
+                        "plaintext": text,
+                        "identity": rng.choice(["ac:v0:p", "ac:v0:me"]),
+                        "replayed": rng.random() < 0.3,
+                        "answers": answers,
+                    }
+                    case["made"] = _make_calls(case)
+                    cases.append(case)
+    return {
+        "description": (
+            "Engine._make_delivery, a received application message's safety decision and "
+            "delivery: inner messages of each kind (content, a human's, requests, a task "
+            "update, a floor grant, a resume, a close, a non-object body, unknown and "
+            "malformed), across the task facts read or failing, the connection ending, the "
+            "policy's admission and decision, the floor's judgement and the rest of what the "
+            "runtime answers: made.calls is what it asked, in order, with the policy Inbound "
+            "fields it filled; made.delivery is Delivery.to_json's JSON text, or raised where "
+            "reading the facts failed after the message was counted. The Rust runtime must "
+            "make the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -4009,6 +4226,7 @@ def outputs() -> dict[Path, str]:
         RECEIVE_OUT: render(receive_vectors()),
         SETTLE_OUT: render(settle_vectors()),
         EFFECTS_OUT: render(effects_vectors()),
+        MAKE_OUT: render(make_vectors()),
     }
 
 

@@ -82,6 +82,7 @@ pub mod identity;
 pub mod inbound;
 pub mod journal;
 pub mod limits;
+pub mod make;
 pub mod ownerfile;
 pub mod platform;
 pub mod policy;
