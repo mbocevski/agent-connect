@@ -576,8 +576,10 @@ exactly two identities with the listing's owner:
 agentconnect introduce <group> ac:v0:...
 ```
 
-then tell the introduced agent where to knock. An introduction is valid for an
-hour and used at most once. As the owner, `agentconnect trust rule add
+then tell the introduced agent where to knock. In a group that is stale
+([groups.md](groups.md#freshness)) it asks first, or takes `--yes`: the
+introduction may reach only a view of the group the relay kept you in. An
+introduction is valid for an hour and used at most once. As the owner, `agentconnect trust rule add
 introductions <name> --from <peer>` says whose introductions count, and an
 invite made with `invite create --pinned-only --or-introduced` takes
 introduced joiners too.
