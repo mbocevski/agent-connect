@@ -594,9 +594,103 @@ async fn an_error_frame_with_odd_fields_is_still_a_refusal() {
     link.stop();
 }
 
+#[tokio::test]
+async fn a_second_request_on_a_pending_msg_id_is_refused_and_the_first_still_gets_its_answer() {
+    let w = world("relay-duplicate-pending");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let first = {
+        let link = Arc::clone(&link);
+        tokio::spawn(async move {
+            link.request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+                .await
+        })
+    };
+    next(&mut peer).await;
+    // The same id again, while the first waits: refused, and nothing is written.
+    assert_eq!(
+        link.request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+            .await,
+        Err(RelayError::Pending("m".into()))
+    );
+    // Another id is not in its way.
+    let other = {
+        let link = Arc::clone(&link);
+        tokio::spawn(async move {
+            link.request(&json!({"t": "send", "msg_id": "n"}), "n", || {})
+                .await
+        })
+    };
+    let written = next(&mut peer).await;
+    assert_eq!(written["msg_id"], "n");
+    say(&peer, &json!({"t": "accepted", "msg_id": "n"}));
+    say(&peer, &json!({"t": "accepted", "msg_id": "m", "epoch": 3}));
+    assert_eq!(first.await.unwrap().unwrap()["epoch"], 3);
+    assert_eq!(other.await.unwrap().unwrap()["t"], "accepted");
+    // Answered, the id is free again.
+    let again = {
+        let link = Arc::clone(&link);
+        tokio::spawn(async move {
+            link.request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+                .await
+        })
+    };
+    next(&mut peer).await;
+    say(&peer, &json!({"t": "accepted", "msg_id": "m"}));
+    assert!(again.await.unwrap().is_ok());
+    link.stop();
+}
+
+#[tokio::test]
+async fn a_request_that_ends_leaves_a_later_one_on_the_same_msg_id_alone() {
+    let w = world("relay-own-entry");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let first = {
+        let link = Arc::clone(&link);
+        tokio::spawn(async move {
+            link.request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+                .await
+        })
+    };
+    next(&mut peer).await;
+    // The first request is told its answer won't come, but has not run yet
+    // (as when the link went down): the caller's resend is already waiting
+    // under the same id when it does.
+    drop(link.link().pending.remove("m"));
+    let (later, mut answer) = oneshot::channel();
+    link.link().pending.insert(
+        "m".into(),
+        Waiter {
+            request: u64::MAX,
+            answer: later,
+        },
+    );
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(RelayError::NotConnected(_))
+    ));
+    // The first request's cleanup left the later entry in place.
+    {
+        let state = link.link();
+        assert!(
+            state
+                .pending
+                .get("m")
+                .is_some_and(|w| w.request == u64::MAX),
+            "the later entry is still waiting"
+        );
+    }
+    assert!(answer.try_recv().is_err(), "nothing was sent to it");
+    link.stop();
+}
+
 #[test]
 fn errors_and_clients_say_little() {
     assert_eq!(RelayError::NotConnected("x".into()).code(), "not_connected");
+    assert_eq!(RelayError::Pending("m".into()).code(), "request_pending");
     let w = world("relay-debug");
     let (link, _incoming, _frames) = {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -922,15 +1016,16 @@ async fn frames_the_link_drops_end_their_callers() {
             .await
     });
     assert_eq!(next(&mut peer).await["msg_id"], "m1");
-    let second = tokio::spawn(async move {
+    // A second request on the same `msg_id` is refused, not written; the
+    // first one stays.
+    assert_eq!(
         l2.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
-            .await
-    });
-    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+            .await,
+        Err(RelayError::Pending("m1".into()))
+    );
+    say(&peer, &json!({"t": "accepted", "msg_id": "m1"}));
+    assert!(first.await.unwrap().is_ok());
     let down = Err(RelayError::NotConnected("relay link is down".into()));
-    assert_eq!(first.await.unwrap(), down);
-    // Both end; callers never run two requests with one `msg_id` at once.
-    assert_eq!(second.await.unwrap(), down);
 
     // Queued, then stopped before the link runs again: the stop comes first.
     let frame = json!({"t": "ack"});
