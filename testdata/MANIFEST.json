@@ -135,6 +135,10 @@
       "description": "The Python store's in-process adapters' queue (adapter_event_add, queue_rows, adapter_events_withdraw, adapter_event_finish and the rest), its handled ids, and each audience's SSE feed (feed_add, feed_purge, feed_withdraw, feed_since, feed_last) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each answer, and those tables' rows every 25 calls. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust store replays it (runtime/tests/queue_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-receive.json": {
+      "description": "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004) for each kind and malformed ones, with the message recorded or not, the group active, ended or not held, and a join pending or not: the engine calls it made, in order. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/receive_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-schemas.json": {
       "description": "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the bodies of the controls, Agent Cards and task cancellations, and what limits.content_problem says of a message with each: every cap at its edge (characters, list lengths, canonical JSON bytes), counter bounds, instance ids, card-name whitespace, control words accepted and refused (pause reasons, adapter names, accepted part kinds: [a-z0-9._/-]{1,64}), and bodies changed at random from valid ones. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/schemas_vectors.rs).",
       "suites": ["rust", "python"]

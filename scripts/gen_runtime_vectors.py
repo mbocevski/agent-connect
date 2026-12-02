@@ -82,6 +82,7 @@ INBOUND_OUT = ROOT / "testdata" / "runtime-inbound.json"
 ENVELOPES_OUT = ROOT / "testdata" / "runtime-envelopes.json"
 JOURNAL_OUT = ROOT / "testdata" / "runtime-journal.json"
 BARE_OUT = ROOT / "testdata" / "runtime-bare.json"
+RECEIVE_OUT = ROOT / "testdata" / "runtime-receive.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2569,6 +2570,98 @@ def journal_vectors() -> dict[str, Any]:
     }
 
 
+def _receive_calls(
+    env: dict[str, Any], inbox_state: str | None, group_status: str | None, may_join: bool
+) -> list[str]:
+    """The engine calls ``Engine._handle_env_inner`` makes for ``env``, in
+    order, recorded by a stand-in engine answering the three lookups."""
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    calls: list[str] = []
+
+    def call(name: str) -> Any:
+        async def record(*_args: Any) -> None:
+            calls.append(name)
+
+        return record
+
+    async def malformed(_env: dict[str, Any], problem: str) -> None:
+        calls.append(f"malformed:{problem}")
+
+    async def ack_recorded(_s: str, _m: str, _g: Any, state: str) -> None:
+        calls.append(f"ack_recorded:{state}")
+
+    async def ack(_msg_id: str) -> None:
+        calls.append("ack")
+
+    async def on_group(group: Any, _env: dict[str, Any]) -> None:
+        calls.append(f"group:{group.group_id}")
+
+    def record_inbox(_s: str, _m: str, _g: Any, state: str, _now: int) -> None:
+        calls.append(f"record_inbox:{state}")
+
+    def group(gid: str) -> Any:
+        return None if group_status is None else SimpleNamespace(group_id=gid, status=group_status)
+
+    engine = SimpleNamespace(
+        _malformed=malformed,
+        _settle_recorded=lambda _env: calls.append("settle"),
+        _ack_recorded=ack_recorded,
+        _ack=ack,
+        now=lambda: START,
+        knocks=SimpleNamespace(on_knock=call("knock")),
+        _on_join_request=call("join_request"),
+        _on_welcome_env=call("welcome"),
+        _may_join=lambda: may_join,
+        _park=lambda gid, _env: calls.append(f"park:{gid}"),
+        _on_group_message=on_group,
+        store=SimpleNamespace(
+            inbox_state=lambda _s, _m: inbox_state, group=group, record_inbox=record_inbox
+        ),
+    )
+    asyncio.run(Engine._handle_env_inner(cast("Engine", engine), env))
+    return calls
+
+
+def receive_vectors() -> dict[str, Any]:
+    """``Engine._handle_env_inner``'s routing of delivered envelopes, for
+    ``testdata/runtime-receive.json``."""
+    rng = random.Random(SEED + 9)  # noqa: S311 - test vectors, not secrets
+    kinds = ["application", "commit", "proposal", "welcome_wrapped", "join_request", "knock"]
+    envs: list[dict[str, Any]] = [_envelope_base(rng, k) for k in kinds for _ in range(2)]
+    envs += [{**_envelope_base(rng, "application"), "v": 1}, {"v": 0, "kind": "commit"}]
+    cases = []
+    for env in envs:
+        for inbox_state in (None, "done", "pending"):
+            for group_status in (None, "active", "left"):
+                for may_join in (False, True):
+                    calls = _receive_calls(env, inbox_state, group_status, may_join)
+                    cases.append(
+                        {
+                            "env": env,
+                            "inbox_state": inbox_state,
+                            "group_status": group_status,
+                            "may_join": may_join,
+                            "calls": calls,
+                        }
+                    )
+    return {
+        "description": (
+            "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004): "
+            "envelopes of each kind and malformed ones, with the message recorded already or "
+            "not, the group held active, held and ended or not held, and a join pending or "
+            "not; calls is what the engine was asked to do, in order (malformed, settle and "
+            "ack_recorded, knock, join_request then ack, welcome, park, group, or record_inbox "
+            "then ack). The Rust runtime must route them the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
 def _parses(text: str) -> bool:
     try:
         json.loads(text)
@@ -3138,6 +3231,7 @@ def outputs() -> dict[Path, str]:
         ENVELOPES_OUT: render(envelope_vectors()),
         JOURNAL_OUT: render(journal_vectors()),
         BARE_OUT: render(bare_vectors()),
+        RECEIVE_OUT: render(receive_vectors()),
     }
 
 
