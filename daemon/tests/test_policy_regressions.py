@@ -62,6 +62,10 @@ NON_CONTENT = (
 @pytest.fixture
 def store(tmp_path: Path, rng: random.Random) -> Iterator[Store]:
     s = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
+    # These tests write thousands of audit rows and prove nothing about
+    # durability: an fsync per commit made them take seconds, and tens of
+    # seconds on a busy disk.
+    s._db.executescript("PRAGMA synchronous=OFF;")
     yield s
     s.close()
 
