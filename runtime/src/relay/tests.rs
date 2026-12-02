@@ -1105,3 +1105,25 @@ async fn a_write_that_never_finishes_ends_at_the_deadline() {
         Err(RelayError::NotConnected("relay write timed out".into()))
     );
 }
+
+/// A request whose caller gives up (its future dropped: an outer timeout,
+/// a shutdown, an aborted task) leaves no entry behind: a resend of the same
+/// `msg_id` goes out and gets its answer.
+#[tokio::test]
+async fn a_dropped_request_leaves_its_msg_id_free_for_the_resend() {
+    let w = world("relay-dropped-request");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let frame = json!({"t": "send", "msg_id": "m1"});
+    let (l, f) = (Arc::clone(&link), frame.clone());
+    let first = tokio::spawn(async move { l.request(&f, "m1", || {}).await });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let (l, f) = (Arc::clone(&link), frame.clone());
+    let again = tokio::spawn(async move { l.request(&f, "m1", || {}).await });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    say(&peer, &json!({"t": "accepted", "msg_id": "m1"}));
+    assert_eq!(again.await.unwrap().unwrap()["t"], "accepted");
+}

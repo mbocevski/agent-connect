@@ -182,6 +182,31 @@ struct Waiter {
 
 type Pending = HashMap<String, Waiter>;
 
+/// A request's entry in `pending`, removed when the request ends however it
+/// ends: answered, timed out, or its future dropped (an outer timeout, a
+/// shutdown, an aborted task), so that a resend of the same `msg_id` isn't
+/// refused as pending until the link drops. Only its own entry: after a
+/// drop, the same frame may have been sent again, and that entry is not
+/// this one's.
+struct Registered<'a> {
+    link: &'a Mutex<Link>,
+    msg_id: &'a str,
+    request: u64,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        let mut link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
+        if link
+            .pending
+            .get(self.msg_id)
+            .is_some_and(|w| w.request == self.request)
+        {
+            link.pending.remove(self.msg_id);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Link {
     /// The current connection's writer, while it is up.
@@ -578,6 +603,11 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             );
             request
         };
+        let registered = Registered {
+            link: &self.link,
+            msg_id,
+            request,
+        };
         let exchange = async {
             self.write(frame).await?;
             on_sent();
@@ -592,18 +622,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 Err(RelayError::NotConnected("no reply from relay".into()))
             }
         };
-        {
-            // Only this call's own entry: after a drop, the same frame may
-            // have been sent again, and its entry is not this one's to remove.
-            let mut link = self.link();
-            if link
-                .pending
-                .get(msg_id)
-                .is_some_and(|w| w.request == request)
-            {
-                link.pending.remove(msg_id);
-            }
-        }
+        drop(registered);
         let reply = result?;
         if reply.get("t").and_then(Value::as_str) == Some("error") {
             let text = |k: &str| match reply.get(k) {
