@@ -656,10 +656,12 @@ async fn queue_marker(
     {
         return Ok(false);
     }
-    sqlx::query("INSERT INTO overflow (mailbox, bucket, group_id) VALUES (?, ?, ?)")
+    // The episode lasts as long as its marker: the purge ends it then.
+    sqlx::query("INSERT INTO overflow (mailbox, bucket, group_id, expires_at) VALUES (?, ?, ?, ?)")
         .bind(mailbox)
         .bind(bucket.code())
         .bind(info.group_id)
+        .bind(expires)
         .execute(&mut *tx)
         .await?;
     let id = insert_payload(tx, "", info.group_id, &frame).await?;
@@ -1473,6 +1475,13 @@ impl Store for SqliteStore {
             .execute(&self.pool)
             .await?
             .rows_affected();
+        // An overflow episode whose marker expired: the next drop for that
+        // mailbox and group gets a new marker.
+        let overflows = sqlx::query("DELETE FROM overflow WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         // Copy the WAL into the database and truncate it, so the old page
         // images (deleted ciphertext among them) leave the WAL file too. A
         // busy checkpoint is retried at the next purge.
@@ -1485,6 +1494,7 @@ impl Store for SqliteStore {
             invites,
             doors,
             welcomes_due,
+            overflows,
         })
     }
 
@@ -1539,7 +1549,9 @@ impl Store for SqliteStore {
 
     async fn delete_group(&self, group_id: &str, when: DeleteWhen<'_>) -> StoreResult<bool> {
         // Memberships and due Welcomes go with the group (ON DELETE
-        // CASCADE); the condition is checked in the same statement.
+        // CASCADE); the condition is checked in the same statement. Its
+        // overflow episodes go in the same transaction.
+        let mut tx = self.pool.begin().await?;
         let res =
             match when {
                 DeleteWhen::IdleSince(cutoff_ms) => sqlx::query(
@@ -1548,7 +1560,7 @@ impl Store for SqliteStore {
                 .bind(group_id)
                 .bind(i64_of(cutoff_ms))
                 .bind(i64_of(cutoff_ms))
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?,
                 DeleteWhen::SoleMember(mailbox) => {
                     sqlx::query(
@@ -1560,11 +1572,19 @@ impl Store for SqliteStore {
                     .bind(group_id)
                     .bind(mailbox)
                     .bind(group_id)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await?
                 }
             };
-        Ok(res.rows_affected() == 1)
+        let deleted = res.rows_affected() == 1;
+        if deleted {
+            sqlx::query("DELETE FROM overflow WHERE group_id = ?")
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 }
 

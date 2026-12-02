@@ -444,6 +444,8 @@ pub struct PurgeStats {
     pub doors: u64,
     /// Added mailboxes whose Welcome never came.
     pub welcomes_due: u64,
+    /// Overflow episodes whose marker expired.
+    pub overflows: u64,
 }
 
 /// The relay's persistent state. All times are unix milliseconds supplied by
