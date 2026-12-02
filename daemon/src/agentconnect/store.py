@@ -1338,7 +1338,12 @@ class Store:
 
     def delete_group(self, group_id: str) -> None:
         """Forget a group entirely: its row and its data (for a group nobody
-        but this instance was ever in, such as a failed knock approval's)."""
+        but this instance was ever in, such as a failed knock approval's).
+
+        Never for a group another member was in: its row is the record that
+        makes the instance refuse a Welcome for the same id (SPEC 9.1,
+        "Rejoining"), and an anchored group's freshness (SPEC 9.5) trusts
+        that the group held under an id stays the one it was."""
         with self.tx():
             self.delete_group_data(group_id)
             self._delete_group_keys(group_id, self.REJOIN_KEYS)

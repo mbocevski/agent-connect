@@ -308,7 +308,7 @@ _GROUP_INFO: dict[str, Any] = {
         "remove": Opt("str"),
         "max_members": Opt("int"),
         "max_agent_turns": Opt("int"),
-        "freshness": Opt({"interval": "int", "identities": "int"}),
+        "freshness": Opt("object"),
     },
     "floor": {
         "mode": Opt("str"),
@@ -572,7 +572,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "token. `status` is `committing` (then `policy_changed` or `commit_failed`) or "
         "`unchanged`. A change your role doesn't allow is refused at once with "
         "`403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). "
-        "`freshness` takes `{interval, identities}` or `null` to turn it off "
+        "`freshness` takes `{interval, identities}`, `{anchor, identities}` (an anchored "
+        "group: `400 bad_request` for an anchor that is this group or itself anchored, and "
+        "a `warning` when the group would be stale here) or `null` to turn it off "
         "([groups.md](groups.md#freshness)).",
         request={
             "require_verified?": "bool",
@@ -583,9 +585,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "floor_pinned?": "bool",
             "floor_moderator?": Opt("str"),
             "max_agent_turns?": "int",
-            "freshness?": Opt({"interval": "int", "identities": "int"}),
+            "freshness?": Opt("object"),
         },
-        response={"status": "str"},
+        response={"status": "str", "warning?": "str"},
     ),
     RouteSpec(
         "POST",
@@ -1889,7 +1891,9 @@ class ApiServer:
         """The human token changes any field. The agent token only turns
         ``require_verified`` on, which tightens the gate (SPEC 10.4)."""
         if p.get(SCOPE) == "human":
-            return {"status": self.daemon.change_policy(p["gid"], b)}
+            warning = self.daemon.freshness.anchor_warning(p["gid"], b)
+            out: dict[str, Any] = {"status": self.daemon.change_policy(p["gid"], b)}
+            return out | ({"warning": warning} if warning is not None else {})
         if set(b) != {"require_verified"}:
             raise ApiError(
                 403,

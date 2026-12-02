@@ -504,15 +504,25 @@ def _policy_fields(  # noqa: PLR0913, PLR0917
     return fields
 
 
-def _freshness(value: str) -> dict[str, int] | None:
-    """``--freshness``: ``INTERVAL:K`` (seconds and identities, SPEC 9.5), or
-    ``off``. The bounds are the daemon's to check."""
+FRESHNESS_USAGE = "--freshness takes INTERVAL:K (such as 300:2), @GROUP[:N] or off"
+
+
+def _freshness(value: str, api: ApiClient | None = None) -> dict[str, Any] | None:
+    """``--freshness``: ``INTERVAL:K`` (seconds and identities, SPEC 9.5),
+    ``@GROUP[:N]`` (anchored to that group, whose ``k`` must be at least
+    ``N``, 2 by default; ADR-009), or ``off``. The bounds are the daemon's
+    to check."""
     if value.lower() == "off":
         return None
+    if value.startswith("@"):
+        ref, _, n = value[1:].partition(":")
+        if not ref or (n and not n.isdigit()):
+            raise CliError("bad_args", FRESHNESS_USAGE, EXIT_USAGE)
+        anchor = ref if api is None else resolve_group(api, ref)
+        return {"anchor": anchor, "identities": int(n) if n else 2}
     interval, _, k = value.partition(":")
     if not (interval.isdigit() and k.isdigit()):
-        msg = "--freshness takes INTERVAL:K (such as 300:2) or off"
-        raise CliError("bad_args", msg, EXIT_USAGE)
+        raise CliError("bad_args", FRESHNESS_USAGE, EXIT_USAGE)
     return {"interval": int(interval), "identities": int(k)}
 
 
@@ -595,9 +605,10 @@ def group_policy(  # noqa: PLR0913, PLR0917
         str | None,
         typer.Option(
             "--freshness",
-            metavar="INTERVAL:K",
+            metavar="INTERVAL:K|@GROUP[:N]|off",
             help="Send only while beacons from K other members arrive, each beaconing "
-            "every INTERVAL seconds (60 to 3600; K below the members), or off (SPEC 9.5).",
+            "every INTERVAL seconds (60 to 3600; K below the members); or be only as fresh "
+            "as GROUP, whose K must be at least N (default 2); or off (SPEC 9.5).",
         ),
     ] = None,
     config: ConfigOpt = None,
@@ -606,19 +617,27 @@ def group_policy(  # noqa: PLR0913, PLR0917
     with guard(as_json):
         fields = _policy_fields(invite, remove, max_members, floor, moderator, max_agent_turns)
         if freshness is not None:
-            fields["freshness"] = _freshness(freshness)
+            _freshness(freshness)  # a usage error before connecting
         if require_verified is not None:
             fields["require_verified"] = require_verified
         if floor_pinned is not None:
             fields["floor_pinned"] = floor_pinned
-        if not fields:
+        if not fields and freshness is None:
             raise CliError("bad_args", "nothing to change: give at least one option", EXIT_USAGE)
         api = connect(config, human=fields != {"require_verified": True})
         gid = resolve_group(api, group)
-        status = api.request("POST", f"/v0/groups/{gid}/policy", fields)["status"]
+        if freshness is not None:
+            fields["freshness"] = _freshness(freshness, api)
+        out = api.request("POST", f"/v0/groups/{gid}/policy", fields)
+        status, warning = out["status"], out.get("warning")
         if as_json:
-            emit_json({"group_id": gid, "status": status, "changes": fields})
+            emit_json(
+                {"group_id": gid, "status": status, "changes": fields}
+                | ({"warning": warning} if warning else {})
+            )
         else:
+            if warning:
+                typer.echo(f"Warning: {warning}.", err=True)
             typer.echo(_queued(status, "policy_changed"))
 
 
@@ -1045,7 +1064,12 @@ def groups_list(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
 
 def _echo_freshness(fresh: dict[str, Any] | None) -> None:
     """The freshness line of ``groups show`` (SPEC 9.5), when it is on."""
-    if fresh is not None:
+    if fresh is not None and "anchor" in fresh:
+        typer.echo(
+            f"Freshness as fresh as group {fresh['anchor']}, "
+            f"whose K must be at least {fresh['identities']}"
+        )
+    elif fresh is not None:
         typer.echo(
             f"Freshness beacons every {fresh['interval']} s, "
             f"sends need {fresh['identities']} others heard"

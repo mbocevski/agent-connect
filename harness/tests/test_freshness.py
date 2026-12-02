@@ -45,10 +45,15 @@ async def turn_on(cluster: Cluster, owner: Node, gid: str, nodes: list[Node]) ->
 
 
 def unheld(node: Node, gid: str) -> list[Any]:
-    """Queued rows the outbox isn't holding for a stale group."""
-    group = node.daemon.store.group(gid)
-    assert group is not None
-    return [r for r in node.daemon.store.outbox() if not node.daemon.freshness.holds(r, group)]
+    """Queued rows the outbox isn't holding for a stale group (each row by
+    its own group; ``gid`` must exist)."""
+    assert node.daemon.store.group(gid) is not None
+    out = []
+    for row in node.daemon.store.outbox():
+        group = node.daemon.store.group(row.group_id or "")
+        if group is None or not node.daemon.freshness.holds(row, group):
+            out.append(row)
+    return out
 
 
 async def tick(cluster: Cluster, nodes: list[Node], gid: str, seconds: float) -> None:

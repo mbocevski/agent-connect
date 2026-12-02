@@ -337,9 +337,10 @@ def test_group_policy_vectors(rng: random.Random) -> None:
             with pytest.raises(ac.AgentConnectError, match="malformed group policy"):
                 a.set_policy(gid, own(case["policy"]))
             continue
-        if "freshness" in json.loads(case["policy"]):
+        if "interval" in json.loads(case["policy"]).get("freshness", {}):
             # Valid, but `k` must be below the group's identity count when
-            # it is set (SPEC 9.5), and this group has one.
+            # it is set (SPEC 9.5), and this group has one. An anchored
+            # group's `identities` is its anchor's floor: no such limit.
             with pytest.raises(ac.AgentConnectError, match="fewer than the group's identities"):
                 a.set_policy(gid, own(case["policy"]))
             continue
@@ -678,3 +679,17 @@ def test_a_ledger_looks_a_key_package_up_without_an_id(rng: random.Random) -> No
     ref_b = rng.randbytes(32)
     assert not ledger.seen_ref(ref_b)
     assert ledger.seen(id_a, ref_b)  # the id alone is enough for seen, never for seen_ref
+
+
+def test_a_group_cant_anchor_its_freshness_to_itself(rng: random.Random) -> None:
+    """SPEC 9.5: an anchored group's anchor is another group."""
+    a = make_client(rng)
+    gid = a.create_group(NAME, PURPOSE)
+    policy = json.loads(a.policy(gid))
+    own = base64.urlsafe_b64encode(gid).rstrip(b"=").decode()
+    policy["freshness"] = {"anchor": own, "identities": 2}
+    with pytest.raises(ac.AgentConnectError, match="can't anchor to the group"):
+        a.set_policy(gid, canonical(policy))
+    other = base64.urlsafe_b64encode(bytes(16)).rstrip(b"=").decode()
+    policy["freshness"] = {"anchor": other, "identities": 2}
+    a.set_policy(gid, canonical(policy))

@@ -35,6 +35,7 @@ use crate::mls::{
 use crate::padding::bucket_for;
 use crate::policy::{
     CommitFacts, Floor, GroupMeta, GroupPolicy, OWNER_MUST_TRANSFER, Removal, authorize,
+    check_anchor,
 };
 use crate::provider::{Provider, Store};
 use crate::records::{self, OwnCommits, PendingRecord, PreviousMembers, wire_hash};
@@ -1703,6 +1704,7 @@ impl Group {
         policy: &GroupPolicy,
     ) -> Result<()> {
         policy.validate()?;
+        check_anchor(policy, self.group_id())?;
         self.ready()?;
         self.leaves_for_commit()?;
         let current = self.policy()?;
@@ -2468,6 +2470,9 @@ impl Group {
             identities_kept,
         };
         authorize(&current.policy, &facts)?;
+        if let Some(p) = facts.new_policy.as_ref() {
+            check_anchor(p, self.group_id())?;
+        }
         Ok(Inspection {
             committer,
             added,
