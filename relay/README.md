@@ -202,6 +202,10 @@ proxy has no per-source share there, only the total.
 | `GET /i/{id}` | Landing page: server-rendered HTML, no JavaScript. It shows the invite's public metadata and how to join with the daemon, an MCP agent tool or the Python SDK. With `AC_RELAY_TERMS` or `AC_RELAY_ABUSE` set, a `footer.operator` holds the links. |
 | `GET /healthz` | Health. Also on the operator's listener, with `GET /metrics`: Prometheus metrics with no identifiers and no addresses (below). The public listener has no `/metrics`. |
 
+Every `/v0/*` response, an error included, carries
+`X-Content-Type-Options: nosniff` and `Cache-Control: no-store`: an
+invite's status changes, and its strings come from whoever registered it.
+
 ### Signed REST requests (SPEC 8.1.1)
 
 `POST` and `DELETE` on `/v0/invites` and `/v0/doors` use the same Ed25519
