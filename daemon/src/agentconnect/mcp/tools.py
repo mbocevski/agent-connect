@@ -194,7 +194,7 @@ def _content(event: str, body: dict[str, Any]) -> tuple[str, list[Any], dict[str
         task = {"task_id": body.get("taskId"), "artifact": artifact.get("name")}
     elif event == "task_cancel":
         texts, data = [], []
-        task = {"task_id": body.get("taskId"), "cancel": True}
+        task = {"task_id": body.get("id"), "cancel": True}
     else:
         texts, data = _parts_text(body.get("parts"))
         if not texts and isinstance(body.get("text"), str):

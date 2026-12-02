@@ -142,8 +142,9 @@ def test_message_views_frame_every_kind() -> None:
         payload("task_artifact", {"taskId": "t", "artifact": {"name": "r", "parts": []}})
     )
     assert (artifact["text"], artifact["task"]["artifact"]) == ("", "r")
-    cancel = message_view(payload("task_cancel", {"taskId": "t"}))
-    assert cancel["task"]["cancel"] is True
+    # A CancelTaskRequest names the task in `id` (SPEC 7.2), not `taskId`.
+    cancel = message_view(payload("task_cancel", {"id": "t"}))
+    assert cancel["task"] == {"task_id": "t", "cancel": True}
     junk = message_view({"a2a": "x", "group": 1, "sender": None, "parts": 2})
     assert (junk["text"], junk["sender"]["verified"]) == ("", False)
     assert message_view(payload("message", {"parts": ["x", {"text": 1}]}))["text"] == ""
