@@ -223,7 +223,7 @@ fn the_fixtures_identity_loads_from_its_seed() {
     use agentconnect_runtime::identity::{Seeded, load_identity};
 
     let want = expected();
-    let seeded = Seeded(want["seed"].as_u64().unwrap());
+    let seeded = Seeded::new(want["seed"].as_u64().unwrap());
     let keys = MemoryKeyStore::new();
     let identity = load_identity(&keys, Some(seeded)).unwrap();
     assert_eq!(identity.id(), want["identity"].as_str().unwrap());

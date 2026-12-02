@@ -6,6 +6,12 @@
 //! Everything goes through the [`KeyStore`] seam. The secrets stay in
 //! [`Zeroizing`] buffers or the core's own types, and none of them is
 //! logged or shown: the core's types print no key material.
+//!
+//! The caller holds the data directory's lock (`daemon.lock`, as
+//! `agentconnect.keystore.DataDirLock` takes it): one runtime per data
+//! directory. Each secret is also stored create-only
+//! ([`KeyStore::put_new`]), so even two runtimes making one at once end
+//! with the same stored secret, never one each.
 
 use std::path::Path;
 
@@ -46,11 +52,20 @@ pub enum IdentityError {
 
 /// Seeded randomness for tests: guessable keys, never in production. The
 /// same seed makes the same identity and instance as the Python runtime's
-/// `Seeded` (`testdata/runtime-leaves.json`).
+/// `Seeded` (`testdata/runtime-leaves.json`). Only a test build (the
+/// `testing` feature) can make one, so production code can only pass
+/// `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Seeded(pub u64);
+pub struct Seeded(u64);
 
 impl Seeded {
+    /// Seeded randomness from `seed`.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
     /// The seed for `label`: the first 8 bytes, big-endian, of
     /// `SHA-256("<seed>:<label>")`.
     #[must_use]
@@ -73,7 +88,9 @@ fn rng(testing: Option<Seeded>, label: &str) -> Result<Rng, IdentityError> {
     })
 }
 
-/// The secret stored under `name`, or the one `make` makes, stored first.
+/// The secret stored under `name`, or the one `make` makes, stored
+/// create-only first. If another runtime stored one meanwhile, that one is
+/// read and used: never a secret that isn't the stored one.
 fn load_or_create(
     keys: &dyn KeyStore,
     name: &str,
@@ -83,11 +100,18 @@ fn load_or_create(
         return Ok(value);
     }
     let value = make()?;
-    keys.put(name, &value)?;
-    Ok(value)
+    if keys.put_new(name, &value)? {
+        return Ok(value);
+    }
+    keys.get(name)?.ok_or_else(|| {
+        IdentityError::KeyStore(KeyStoreError::Backend(format!(
+            "{name} was stored by another runtime, then removed"
+        )))
+    })
 }
 
 /// The runtime's identity, made and stored on first start.
+/// The caller holds the data directory's lock (module docs).
 ///
 /// # Errors
 ///
@@ -108,6 +132,7 @@ pub fn load_identity(
 }
 
 /// This runtime's instance of `identity`, made and stored on first start.
+/// The caller holds the data directory's lock (module docs).
 ///
 /// # Errors
 ///
@@ -131,6 +156,7 @@ pub fn load_instance(
 }
 
 /// The database key, made and stored on first use.
+/// The caller holds the data directory's lock (module docs).
 ///
 /// `encrypted` lists the files the key protects. If any of them already has
 /// content, a missing key is an error ([`IdentityError::DbKeyMissing`]),

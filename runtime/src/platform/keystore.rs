@@ -31,6 +31,18 @@ pub trait KeyStore: Send + Sync {
     /// [`KeyStoreError::Backend`].
     fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError>;
 
+    /// Keep `secret` under `name` only if there is nothing there yet, in
+    /// one step: `false` if there was, and nothing changes. Two runtimes
+    /// that each make a key at once can't both keep theirs: the one that
+    /// gets `false` reads the stored key instead. A file backend creates the
+    /// entry with `O_EXCL` (or the platform's equivalent), a keyring
+    /// backend with its own create-only call; never a check, then a write.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Backend`].
+    fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError>;
+
     /// Forget the secret named `name`; whether there was one.
     ///
     /// # Errors
@@ -83,6 +95,16 @@ impl KeyStore for MemoryKeyStore {
         Ok(())
     }
 
+    fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
+        // One lock for the check and the insert.
+        let mut secrets = self.secrets()?;
+        if secrets.contains_key(name) {
+            return Ok(false);
+        }
+        secrets.insert(name.to_owned(), Zeroizing::new(secret.to_vec()));
+        Ok(true)
+    }
+
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
         Ok(self.secrets()?.remove(name).is_some())
     }
@@ -110,5 +132,16 @@ mod tests {
         );
         assert!(k.delete("identity").unwrap());
         assert!(!k.delete("identity").unwrap());
+    }
+
+    #[test]
+    fn put_new_stores_only_where_nothing_is() {
+        let k = MemoryKeyStore::new();
+        assert!(k.put_new("db_key", b"first").unwrap());
+        assert!(!k.put_new("db_key", b"second").unwrap());
+        assert_eq!(
+            k.get("db_key").unwrap().map(|s| s.to_vec()),
+            Some(b"first".to_vec())
+        );
     }
 }

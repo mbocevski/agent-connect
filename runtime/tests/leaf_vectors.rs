@@ -193,7 +193,7 @@ fn identities_are_made_from_a_seed_as_the_python_runtime_makes_them() {
     let cases = v["identities"].as_array().unwrap();
     assert!(cases.len() >= 3);
     for case in cases {
-        let seeded = Seeded(case["seed"].as_u64().unwrap());
+        let seeded = Seeded::new(case["seed"].as_u64().unwrap());
         for (label, value) in case["derive"].as_object().unwrap() {
             assert_eq!(Some(seeded.derive(label)), value.as_u64(), "{label}");
         }

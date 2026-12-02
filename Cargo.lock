@@ -130,6 +130,7 @@ name = "agentconnect-runtime"
 version = "0.1.0-alpha.5.dev.0"
 dependencies = [
  "agentconnect-core",
+ "agentconnect-runtime",
  "proptest",
  "rusqlite",
  "serde",
