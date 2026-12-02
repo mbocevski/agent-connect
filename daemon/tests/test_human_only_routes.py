@@ -28,6 +28,11 @@ ROLES_AND_POLICY = ("role", "owner", "transfer", "admin", "policy")
 HUMAN = {
     "POST /v0/groups/{gid}/members/{identity}/role",
     "POST /v0/groups/{gid}/owner",
+    # ADR-008: voting the owner out, withdrawing and the owner's present commit.
+    "GET /v0/groups/{gid}/succession",
+    "POST /v0/groups/{gid}/succession/vote",
+    "POST /v0/groups/{gid}/succession/withdraw",
+    "POST /v0/groups/{gid}/succession/present",
     "GET /v0/approvals/messages/{hid}",
     "POST /v0/approvals/messages/{hid}/approve",
     "POST /v0/approvals/messages/{hid}/reject",

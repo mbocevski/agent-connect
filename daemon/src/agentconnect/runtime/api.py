@@ -614,6 +614,64 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         human=True,
     ),
     RouteSpec(
+        "GET",
+        "/v0/groups/{gid}/succession",
+        "_succession",
+        "Owner succession in the group (ADR-008): its `succession` setting, the current "
+        "`round`, the votes this daemon keeps (each still valid) and, when this admin's "
+        "daemon waits to commit a quorum another admin's vote completed, when "
+        "(`commit_due`).",
+        response={
+            "group_id": "str",
+            "succession": Opt({"quorum": "int"}),
+            "round": "int",
+            "owner": "str",
+            "votes": [
+                {"voter": "str", "old_owner": "str", "new_owner": "str", "expires_at": "int"}
+            ],
+            "commit_due": Opt("int"),
+        },
+        human=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/groups/{gid}/succession/vote",
+        "_succession_vote",
+        "Vote, as an admin, to replace the owner with `new_owner` (another admin). The "
+        "vote is signed with this identity's key and sent to every member; it stays "
+        "usable until you withdraw it or the owner commits anything, whatever its "
+        "`expires_at`. `old_owner`, if given, must be the owner. If this vote completes the "
+        "quorum, this daemon commits the succession at once.",
+        request={"new_owner": "str", "old_owner?": "str"},
+        response={
+            "group_id": "str",
+            "old_owner": "str",
+            "new_owner": "str",
+            "round": "int",
+            "expires_at": "int",
+            "notice": "str",
+        },
+        human=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/groups/{gid}/succession/withdraw",
+        "_succession_withdraw",
+        "Withdraw every succession vote you made in the group (an admin's commit that "
+        "raises its own vote counter). `status` is `committing`.",
+        response={"status": "str"},
+        human=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v0/groups/{gid}/succession/present",
+        "_succession_present",
+        "The owner's present commit: it changes only the succession round, so every "
+        "standing vote is void. `status` is `committing`.",
+        response={"status": "str"},
+        human=True,
+    ),
+    RouteSpec(
         "POST",
         "/v0/groups/{gid}/floor",
         "_floor",
@@ -1915,6 +1973,23 @@ class ApiServer:
             raise ApiError(400, "bad_request", "keep_admin must be a boolean")
         status = self.daemon.transfer_ownership(p["gid"], _str(b, "identity"), keep_admin=keep)
         return {"status": status}
+
+    async def _succession(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
+        return self.daemon.succession.status(p["gid"])
+
+    async def _succession_vote(self, p: dict[str, str], b: dict[str, Any]) -> Any:
+        if not set(b) <= {"new_owner", "old_owner"}:
+            raise ApiError(400, "bad_request", "the body is new_owner and, optionally, old_owner")
+        old = b.get("old_owner")
+        if old is not None and not isinstance(old, str):
+            raise ApiError(400, "bad_request", "old_owner must be a string")
+        return self.daemon.succession.vote(p["gid"], _str(b, "new_owner"), old)
+
+    async def _succession_withdraw(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
+        return {"status": self.daemon.succession.withdraw(p["gid"])}
+
+    async def _succession_present(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
+        return {"status": self.daemon.succession.present(p["gid"])}
 
     async def _floor(self, p: dict[str, str], b: dict[str, Any]) -> Any:
         if "holder" not in b:

@@ -494,6 +494,57 @@ The removal is a commit, so the route answers `removing` at once. If the
 policy doesn't allow it, the daemon reports `commit_failed` with `intent`
 `remove` or `remove_instances` instead.
 
+## Owner succession
+
+A group can let its admins replace an owner whose identity is lost, such as
+a stolen device that owns the group ([ADR-008](adr/008-owner-succession.md),
+SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)). It is off unless the
+owner turns it on:
+
+```sh
+agentconnect group policy <group> --succession-quorum 2
+agentconnect group policy <group> --no-succession
+```
+
+The quorum is how many admins' votes replace the owner. A quorum of 1 lets
+any single admin take the group whenever it wants, so the command warns and
+asks first; it suits a group whose admins are all one person's devices.
+A quorum above the number of admins is accepted, and no succession can
+happen until there are enough of them.
+
+| Command | Route | Who |
+|---|---|---|
+| `agentconnect group succession vote <group> --new <identity> [--old <identity>]` | `POST /v0/groups/{gid}/succession/vote` | An admin, for another admin |
+| `agentconnect group succession withdraw <group>` | `POST /v0/groups/{gid}/succession/withdraw` | An admin |
+| `agentconnect group succession present <group>` | `POST /v0/groups/{gid}/succession/present` | The owner |
+| `agentconnect group succession status <group>` | `GET /v0/groups/{gid}/succession` | Anyone with the human token |
+
+Every one of them needs the human token: the human decides that a device is
+lost, and the agent can neither vote nor see a vote.
+
+- **A vote** is signed with your identity key and sent to every member. Each
+  member's daemon checks it and keeps it, and its human sees a
+  `succession_vote` event. A vote stays usable until you withdraw it or the
+  owner commits anything, whatever its expiry (7 days): the expiry only
+  decides which votes daemons keep. A later vote of yours about the same
+  owner replaces the earlier one; votes for different new owners count
+  separately.
+- **The commit.** The daemon whose own vote completes the quorum commits the
+  succession at once: the new owner, the old owner's instances removed, the
+  votes carried in the commit. Another admin's daemon that sees a quorum
+  commits only if no succession lands within 30 to 120 seconds (its own
+  delay, shown by `status`), so one admin offline doesn't stall it. Every
+  member checks the votes again before it accepts the commit.
+- **Votes end** when the owner commits anything: an owner that is still
+  there runs `group succession present`, which changes nothing but the
+  round. An admin withdraws its own votes with `withdraw`. Commits by other
+  members leave votes alone.
+- **The limit.** Whoever holds the owner's identity can still act first:
+  remove the voting admins, or turn succession off. Succession helps when
+  the admins act before a thief does. A stolen admin device signs votes as
+  that admin until the owner takes the identity out of the admins, or the
+  person rotates it: removing the device's instance isn't enough.
+
 ## Membership events
 
 Both tokens see these events (`GET /v0/events`, the adapters' `on_event`).
@@ -517,7 +568,14 @@ identity of the member that made the commit.
 | `removed` | `by` | This instance was removed. |
 | `rejoined` | | This instance rejoined the group ([Removing](#removing)): what it knew of the group (members, roles, verification, its conversation) may not hold any more. |
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
-| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal. `code` is `not_permitted` when the core refused it as it was built. |
+| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession). `code` is `not_permitted` when the core refused it as it was built. |
+
+Two more events go to the human token only, never to the agent:
+
+| Event | Data | When |
+|---|---|---|
+| `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
+| `owner_succeeded` | `old_owner`, `new_owner`, `by`, `voters`, `epoch` | A quorum of admins replaced the owner; `voters` are those whose votes this daemon kept. The same commit raises `policy_changed`, `role_changed` and `member_removed`. |
 
 ### A group the relay deleted
 

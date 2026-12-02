@@ -128,7 +128,7 @@ def audit_class(group_id: str, decision: str, kind: str, reason: str) -> str:
       capabilities).
     * ``drop``: every other refusal.
     """
-    if decision in ("rule_changed", "auto_approved") or (
+    if decision in ("rule_changed", "auto_approved", "succession_vote") or (
         decision == "hold_for_approval" and group_id
     ):
         return "security"
@@ -180,7 +180,7 @@ def _scrubbed(payload: dict[str, Any]) -> dict[str, Any]:
 # migrate, can refuse a file it doesn't know. Raise it with every schema
 # change; `testdata/store-schema.json` records each version's schema, and
 # `test_store_schema.py` fails a change that doesn't.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class SchemaTooNewError(Exception):
@@ -261,6 +261,18 @@ CREATE TABLE IF NOT EXISTS introductions (
 );
 CREATE INDEX IF NOT EXISTS introductions_introduced ON introductions (introduced, status);
 CREATE INDEX IF NOT EXISTS introductions_introducer ON introductions (introducer, status);
+CREATE TABLE IF NOT EXISTS succession_votes (
+    group_id TEXT NOT NULL,
+    voter TEXT NOT NULL,
+    old_owner TEXT NOT NULL,
+    new_owner TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    vote BLOB NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, voter, old_owner)
+);
 CREATE TABLE IF NOT EXISTS approvals (
     request_id TEXT PRIMARY KEY,
     invite_id TEXT NOT NULL,
@@ -2824,6 +2836,53 @@ class Store:
         return self._db.execute(
             "DELETE FROM introductions WHERE expires_at < ?", (expired_before,)
         ).rowcount
+
+    _VOTE_COLUMNS = (
+        "group_id",
+        "voter",
+        "old_owner",
+        "new_owner",
+        "round",
+        "seq",
+        "expires_at",
+        "vote",
+        "received_at",
+    )
+
+    def put_succession_vote(self, row: dict[str, Any]) -> None:
+        """A checked succession vote (ADR-008): it replaces the voter's earlier
+        vote about the same owner in this group."""
+        self._db.execute(
+            f"INSERT OR REPLACE INTO succession_votes ({', '.join(self._VOTE_COLUMNS)}) "  # noqa: S608
+            f"VALUES ({', '.join('?' for _ in self._VOTE_COLUMNS)})",
+            [row.get(c) for c in self._VOTE_COLUMNS],
+        )
+
+    def succession_votes(self, group_id: str) -> list[dict[str, Any]]:
+        """The votes kept for ``group_id``, oldest first."""
+        rows = self._all(
+            f"SELECT {', '.join(self._VOTE_COLUMNS)} FROM succession_votes "  # noqa: S608
+            "WHERE group_id = ? ORDER BY received_at, voter",
+            group_id,
+        )
+        return [dict(zip(self._VOTE_COLUMNS, r, strict=True)) for r in rows]
+
+    def delete_succession_vote(self, group_id: str, voter: str, old_owner: str) -> None:
+        self._db.execute(
+            "DELETE FROM succession_votes WHERE group_id = ? AND voter = ? AND old_owner = ?",
+            (group_id, voter, old_owner),
+        )
+
+    def purge_succession_votes(self, now: int) -> int:
+        """Forget votes that expired by ``now``: a daemon keeps and commits
+        only unexpired votes."""
+        return self._db.execute(
+            "DELETE FROM succession_votes WHERE expires_at <= ?", (now,)
+        ).rowcount
+
+    def next_succession_expiry(self) -> int | None:
+        row = self._one("SELECT MIN(expires_at) FROM succession_votes")
+        return None if row is None or row[0] is None else int(row[0])
 
     def set_invite_status(self, invite_id: str, status: str) -> None:
         self._db.execute("UPDATE invites SET status = ? WHERE invite_id = ?", (status, invite_id))

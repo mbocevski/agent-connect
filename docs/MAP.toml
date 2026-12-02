@@ -132,6 +132,7 @@ exclude = [
     "daemon/src/agentconnect/runtime/owner_domains.py",
     "daemon/src/agentconnect/runtime/introductions.py",
     "daemon/src/agentconnect/runtime/groups.py",
+    "daemon/src/agentconnect/runtime/succession.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
 ]
@@ -157,6 +158,7 @@ name = "group-mode"
 # floor control in moderated groups; SAS runs.
 code = [
     "daemon/src/agentconnect/runtime/groups.py",
+    "daemon/src/agentconnect/runtime/succession.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
 ]
@@ -295,6 +297,7 @@ doc = "docs/adr/006-discovery.md"
 name = "group-mode"
 paths = [
     "daemon/src/agentconnect/runtime/groups.py",
+    "daemon/src/agentconnect/runtime/succession.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
     "core/src/policy.rs",

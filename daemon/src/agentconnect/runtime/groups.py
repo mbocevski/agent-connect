@@ -126,6 +126,7 @@ POLICY_FIELDS = frozenset(
         "floor_moderator",
         "max_agent_turns",
         "freshness",
+        "succession",
     }
 )
 ROLES = ("admin", "member")  # what a role change sets; the owner changes by transfer
@@ -204,7 +205,11 @@ def planned_policy(
             # could hold is require_verified (the API took nothing else).
             # Never the rest of the policy it cached, such as the owner.
             changes = {"require_verified": legacy["require_verified"]}
-        return _merged(current, changes if isinstance(changes, dict) else {})
+        out = _merged(current, changes if isinstance(changes, dict) else {})
+        if out.get("succession") is None:
+            # Off is written by leaving the field out (SPEC 9.1).
+            out.pop("succession", None)
+        return out
     admins = [a for a in current.get("admins") or [] if isinstance(a, str)]
     if t == "owner":
         new_owner, old = str(intent["identity"]), current.get("owner")
@@ -795,6 +800,7 @@ class GroupService:
             current = json.loads(self._client.policy(gid))
             for kind, data in policy_events(summary, current):
                 await e.emit(group_id, kind, **data)
+        await e.succession.after_commit(group_id, summary)
         await e.floor.after_commit(group_id, summary, joined)
         await e.freshness.after_commit(group_id, summary, joined)
         self._follow_policy(group_id, summary)
@@ -1228,11 +1234,20 @@ class GroupService:
         invites closed meanwhile; when the next is due."""
         revoke_again = await self.revoke_closed_invites()
         times: list[float] = [] if revoke_again is None else [revoke_again]
+        succession = self._engine.succession
+        succession.purge()
+        expiry = succession.next_expiry()
+        if expiry is not None:
+            times.append(expiry)
         for group in self._engine.store.groups():
             if group.status != "active" or group.out_of_sync:
                 continue  # an out-of-sync view decides nothing
             try:
-                due = [self.check_leaves(group.group_id), await self._leave_timeout(group)]
+                due = [
+                    self.check_leaves(group.group_id),
+                    await self._leave_timeout(group),
+                    succession.check(group.group_id),
+                ]
             except (ac.AgentConnectError, ac.CoreError) as err:
                 LOG.info("group_timer_skipped", reason=type(err).__name__)
                 continue

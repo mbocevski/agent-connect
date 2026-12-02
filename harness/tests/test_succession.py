@@ -1,0 +1,343 @@
+"""Owner succession on the real relay (ADR-008, docs/groups.md), on both
+hosts: admins vote a lost owner out, a quorum replaces it in one commit, and
+what voids a vote (the owner's commits, a withdrawal, a returned owner) or
+makes no commit (a short or split quorum, a forged vote) does."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agentconnect.apiclient import ApiClient, ApiClientError
+from agentconnect.runtime.engine import new_msg_id
+from agentconnect.runtime.succession import KIND, VOTES_PER_MINUTE
+from agentconnect_harness.cluster import Node, converged, serve_api
+from agentconnect_harness.proxy import RelayProxy
+
+GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
+Cut = Callable[[Node], Awaitable[None]]
+Advance = Callable[[float], Awaitable[None]]
+Proxy = Callable[[Node], RelayProxy]
+
+
+def raw(gid: str) -> bytes:
+    return base64.urlsafe_b64decode(gid + "=" * (-len(gid) % 4))
+
+
+def policy(node: Node, gid: str) -> dict[str, Any]:
+    return dict(json.loads(node.daemon.client.policy(raw(gid))))
+
+
+def canonical(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def human(node: Node, kind: str) -> list[dict[str, Any]]:
+    """The human's events of ``kind`` (the agent sees none of these)."""
+    return [e["data"] for e in node.daemon.store.events() if e["type"] == kind]
+
+
+def agent(node: Node, kind: str) -> list[dict[str, Any]]:
+    return [e.data for e in node.adapter.unique_events() if e.type == kind]
+
+
+def kept(node: Node, gid: str) -> list[tuple[str, str]]:
+    """The votes ``node`` keeps, as ``(voter, new_owner)``."""
+    return sorted((v["voter"], v["new_owner"]) for v in node.daemon.succession.status(gid)["votes"])
+
+
+def vote_bytes(node: Node, gid: str, voter: str) -> bytes:
+    row = next(v for v in node.daemon.store.succession_votes(gid) if v["voter"] == voter)
+    return bytes(row["vote"])
+
+
+async def succession_group(group: GroupFixture, quorum: int = 2) -> tuple[list[Node], str]:
+    """The owner and three admins, with succession on at ``quorum``."""
+    nodes, gid = await group(4)
+    o = nodes[0]
+    for x in nodes[1:]:
+        assert o.daemon.set_role(gid, x.me, "admin") == "committing"
+        await converged(nodes, gid)
+    assert o.daemon.change_policy(gid, {"succession": {"quorum": quorum}}) == "committing"
+    await converged(nodes, gid)
+    assert policy(o, gid)["succession"] == {"quorum": quorum}
+    return nodes, gid
+
+
+async def test_two_admins_replace_a_lost_owner(
+    group: GroupFixture, partition: Cut, heal: Cut
+) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    await partition(o)  # the lost device
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    # b's vote completes the quorum: b's daemon commits at once.
+    b.daemon.succession.vote(gid, c.me, old_owner=o.me)
+    await converged([a, b, c], gid)
+    for x in (a, b, c):
+        p = policy(x, gid)
+        assert (p["owner"], p["admins"]) == (c.me, [a.me, b.me, c.me])
+        assert "vote_seq" not in p
+        assert o.me not in {m["identity"] for m in x.daemon.group_info(gid)["members"]}
+        (succeeded,) = human(x, "owner_succeeded")
+        assert (succeeded["old_owner"], succeeded["new_owner"]) == (o.me, c.me)
+        assert succeeded["voters"] == sorted([a.me, b.me])
+        # The agent sees the membership that results, never a vote.
+        assert agent(x, "succession_vote") == agent(x, "owner_succeeded") == []
+        assert kept(x, gid) == []
+    assert {d["voter"] for d in human(c, "succession_vote")} == {a.me, b.me}
+    await heal(o)
+    await o.wait(lambda: o.daemon.group_info(gid)["status"] != "active")
+
+
+async def test_other_commits_keep_votes_and_the_owners_end_them(group: GroupFixture) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    # Another admin's commit leaves the round alone.
+    b.daemon._enqueue("commit", gid, {"intent": {"type": "update"}})
+    await converged([o, a, b, c], gid)
+    assert kept(c, gid) == [(a.me, c.me)]
+    # The owner's commit ends the round: the vote is void.
+    o.daemon._enqueue("commit", gid, {"intent": {"type": "update"}})
+    await converged([o, a, b, c], gid)
+    assert kept(c, gid) == []
+    b.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])
+    await converged([o, a, b, c], gid)
+    assert policy(c, gid)["owner"] == o.me
+
+
+async def test_the_owners_present_commit_voids_votes(group: GroupFixture) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    assert o.daemon.succession.present(gid) == "committing"
+    await converged([o, a, b, c], gid)
+    assert kept(c, gid) == []
+    assert policy(c, gid)["succession_round"] == 2  # on (1), then the present commit
+
+
+async def test_a_withdrawn_vote_is_void_and_a_commit_carrying_it_is_rejected(
+    group: GroupFixture,
+) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    withdrawn = vote_bytes(c, gid, a.me)
+    assert a.daemon.succession.withdraw(gid) == "committing"
+    await converged([o, a, b, c], gid)
+    assert policy(c, gid)["vote_seq"] == {a.me: 1}
+    assert kept(c, gid) == []
+    # b's vote alone is no quorum, so nothing commits.
+    b.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])
+    assert policy(c, gid)["owner"] == o.me
+    # b forces a commit with the withdrawn vote: every member rejects it.
+    succeeded = canonical(policy(b, gid) | {"owner": c.me, "succession_round": 2})
+    o_leaves = [m["leaf_index"] for m in b.daemon.client.members(raw(gid)) if m["identity"] == o.me]
+    b.unchecked_succession(gid, [withdrawn, vote_bytes(b, gid, b.me)], o_leaves, succeeded)
+    for honest in (o, a, c):
+        await honest.wait(lambda h=honest: bool(agent(h, "unauthorized_commit")))
+        assert policy(honest, gid)["owner"] == o.me
+
+
+async def test_a_forged_vote_in_a_commit_is_rejected_by_every_member(
+    group: GroupFixture,
+) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
+    real = json.loads(vote_bytes(b, gid, a.me))
+    # c's vote, signed by nobody: a's signature over a's own vote.
+    forged = real | {"voter": c.me}
+    p = policy(b, gid)
+    o_leaves = [m["leaf_index"] for m in b.daemon.client.members(raw(gid)) if m["identity"] == o.me]
+    succeeded = canonical(p | {"owner": c.me, "succession_round": p["succession_round"] + 1})
+    b.unchecked_succession(gid, [canonical(real), canonical(forged)], o_leaves, succeeded)
+    for honest in (o, a, c):
+        await honest.wait(lambda h=honest: bool(agent(h, "unauthorized_commit")))
+        assert policy(honest, gid)["owner"] == o.me
+
+
+async def test_a_short_or_split_quorum_commits_nothing(
+    group: GroupFixture, advance: Advance
+) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    a.daemon.succession.vote(gid, c.me)
+    b.daemon.succession.vote(gid, a.me)  # a split vote: one each
+    await c.wait(lambda: kept(c, gid) == sorted([(a.me, c.me), (b.me, a.me)]))
+    await advance(200)
+    await converged([o, a, b, c], gid)
+    assert policy(c, gid)["owner"] == o.me
+    assert c.daemon.succession.status(gid)["commit_due"] is None
+
+
+async def test_old_votes_dont_apply_after_ownership_returns(group: GroupFixture) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    b.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])
+    # Ownership goes to a and comes back to o: two owner commits.
+    assert o.daemon.transfer_ownership(gid, a.me) == "committing"
+    await converged([o, a, b, c], gid)
+    assert a.daemon.transfer_ownership(gid, o.me) == "committing"
+    await converged([o, a, b, c], gid)
+    assert policy(c, gid)["owner"] == o.me
+    assert kept(c, gid) == []
+    # A vote now and b's old one: no quorum, nothing commits.
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    await converged([o, a, b, c], gid)
+    assert policy(c, gid)["owner"] == o.me
+
+
+async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay(
+    group: GroupFixture, malicious_relay: Proxy, advance: Advance, partition: Cut
+) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    await partition(o)
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    await c.restart()
+    assert kept(c, gid) == [(a.me, c.me)]
+    # b's vote completes the quorum, but its own commit fails: the others
+    # see the quorum and one of them commits after its 30 to 120 seconds.
+    malicious_relay(b).fail_next("send", "not_member", kind="commit")
+    b.daemon.succession.vote(gid, c.me)
+    # b queued its commit: neither its timer nor another look queues another.
+    queued = len(b.daemon.store.outbox())
+    b.daemon.succession._on_quorum_change(gid, own=True)
+    assert b.daemon.succession.check(gid) is None
+    assert len(b.daemon.store.outbox()) == queued
+    await c.wait(lambda: c.daemon.succession.status(gid)["commit_due"] is not None)
+    due = c.daemon.succession.status(gid)["commit_due"]
+    assert 30 <= due - c.daemon.now() <= 120
+    for _ in range(5):
+        if policy(c, gid)["owner"] == c.me:
+            break
+        await advance(30)
+    await converged([a, b, c], gid)
+    assert policy(a, gid)["owner"] == c.me
+
+
+async def test_a_stolen_owner_wins_by_removing_a_voter_first(group: GroupFixture) -> None:
+    """The limit ADR-008 accepts: whoever holds the owner's identity can act
+    first. Here it removes a voting admin, and its commit ends the round:
+    the vote is void, and one more vote is no quorum."""
+    (o, a, b, c), gid = await succession_group(group)
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    o.daemon.remove_member(gid, a.me)
+    await converged([o, b, c], gid)
+    assert kept(c, gid) == []
+    b.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])
+    await converged([o, b, c], gid)
+    assert policy(c, gid)["owner"] == o.me
+
+
+def audit(node: Node) -> list[tuple[str, str]]:
+    return [
+        (r["decision"], r["reason"])
+        for r in node.daemon.store.audit(limit=1000)
+        if r["kind"] == "control.succession_vote"
+    ]
+
+
+async def test_the_human_api_votes_withdraws_and_shows_votes(
+    group: GroupFixture, sockdir: Path
+) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    servers = [await serve_api(x, sockdir) for x in (o, a)]
+    try:
+        human = ApiClient(a.daemon.config, human=True).request
+        agent_token = ApiClient(a.daemon.config).request
+        path = f"/v0/groups/{gid}/succession"
+        with pytest.raises(ApiClientError) as refused:
+            await asyncio.to_thread(agent_token, "POST", f"{path}/vote", {"new_owner": c.me})
+        assert refused.value.code == "human_only"
+        out = await asyncio.to_thread(human, "POST", f"{path}/vote", {"new_owner": c.me})
+        assert (out["old_owner"], out["new_owner"]) == (o.me, c.me)
+        assert "until you withdraw it" in out["notice"]
+        status = await asyncio.to_thread(human, "GET", path)
+        assert status["succession"] == {"quorum": 2}
+        assert [v["voter"] for v in status["votes"]] == [a.me]
+        with pytest.raises(ApiClientError) as e:
+            await asyncio.to_thread(human, "POST", f"{path}/vote", {"new_owner": o.me})
+        assert e.value.code == "not_permitted"
+        for bad in ({"new_owner": c.me, "x": 1}, {"new_owner": c.me, "old_owner": 1}):
+            with pytest.raises(ApiClientError) as e:
+                await asyncio.to_thread(human, "POST", f"{path}/vote", bad)
+            assert e.value.code == "bad_request"
+        with pytest.raises(ApiClientError) as e:
+            await asyncio.to_thread(
+                human, "POST", f"{path}/vote", {"new_owner": b.me, "old_owner": c.me}
+            )
+        assert e.value.code == "not_permitted"
+        with pytest.raises(ApiClientError) as e:
+            await asyncio.to_thread(human, "POST", f"{path}/present")
+        assert e.value.code == "not_permitted"
+        assert await asyncio.to_thread(human, "POST", f"{path}/withdraw") == {
+            "status": "committing"
+        }
+        await converged([o, a, b, c], gid)
+        assert kept(c, gid) == []
+        owner = ApiClient(o.daemon.config, human=True).request
+        with pytest.raises(ApiClientError) as e:
+            await asyncio.to_thread(owner, "POST", f"{path}/withdraw")
+        assert e.value.code == "not_permitted"
+        with pytest.raises(ApiClientError) as e:
+            await asyncio.to_thread(owner, "POST", f"{path}/vote", {"new_owner": c.me})
+        assert e.value.code == "not_permitted"
+        assert await asyncio.to_thread(owner, "POST", f"{path}/present") == {"status": "committing"}
+        await converged([o, a, b, c], gid)
+        # Off, nothing about succession goes.
+        assert o.daemon.change_policy(gid, {"succession": None}) == "committing"
+        await converged([o, a, b, c], gid)
+        assert "succession" not in policy(o, gid)
+        for route in ("vote", "withdraw"):
+            body = {"new_owner": c.me} if route == "vote" else None
+            with pytest.raises(ApiClientError) as e:
+                await asyncio.to_thread(human, "POST", f"{path}/{route}", body)
+            assert e.value.code == "not_permitted"
+    finally:
+        for server in servers:
+            await server.stop()
+
+
+async def test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row(
+    group: GroupFixture, advance: Advance
+) -> None:
+    (_, a, b, c), gid = await succession_group(group)
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
+    real = json.loads(vote_bytes(b, gid, a.me))
+
+    def send(body: dict[str, Any]) -> None:
+        inner = b.daemon.inner(KIND, body, ["*"], origin="human")
+        b.daemon._enqueue("app", gid, {"inner": inner, "msg_id": new_msg_id()})
+
+    send({"vote": real})  # a's vote, sent by b
+    send({"note": "no vote"})
+    send({"vote": real | {"voter": b.me}})  # b's name over a's signature
+    await c.wait(lambda: len(audit(c)) >= 4)
+    drops = sorted(reason for decision, reason in audit(c) if decision == "drop")
+    assert drops == ["succession:malformed", "succession:signature", "succession:voter"]
+    assert ("succession_vote", f"for={c.me}") in audit(c)
+    for _ in range(VOTES_PER_MINUTE):
+        send({"note": "flood"})
+    await c.wait(lambda: ("drop", "succession:rate_limited") in audit(c))
+    assert kept(c, gid) == [(a.me, c.me)]
+    # A minute later b's window is clear again.
+    malformed = audit(c).count(("drop", "succession:malformed"))
+    await advance(61)
+    send({"note": "later"})
+    await c.wait(lambda: audit(c).count(("drop", "succession:malformed")) > malformed)

@@ -29,7 +29,7 @@ pub const DAEMON_DB: &str = "daemon.sqlite3";
 pub use crate::identity::DB_KEY;
 /// The daemon database's schema version this runtime reads and writes:
 /// `agentconnect.store.SCHEMA_VERSION` (`testdata/store-schema.json`).
-pub const DAEMON_SCHEMA_VERSION: i64 = 1;
+pub const DAEMON_SCHEMA_VERSION: i64 = 2;
 
 /// Both databases of a data directory, open.
 pub struct DataDir {
