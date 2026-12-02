@@ -12,6 +12,10 @@ use crate::identity::parse_identity;
 pub const MAX_GROUP_SIZE: u32 = 50;
 /// Maximum `loop_guard.max_agent_turns` (SPEC §9.1).
 pub const MAX_AGENT_TURNS: u32 = 100;
+/// Bounds of `freshness.interval` (`T`, seconds; ADR-009).
+pub const FRESHNESS_INTERVAL: std::ops::RangeInclusive<u32> = 60..=3600;
+/// Bounds of `freshness.identities` (`k`; ADR-009).
+pub const FRESHNESS_IDENTITIES: std::ops::RangeInclusive<u32> = 1..=16;
 /// Maximum `GroupMeta.name` length in characters (SPEC §3.4).
 pub const MAX_NAME_CHARS: usize = 80;
 /// Maximum `GroupMeta.purpose` length in characters (SPEC §3.4).
@@ -124,6 +128,25 @@ pub struct LoopGuard {
     pub max_agent_turns: u32,
 }
 
+/// `freshness` (SPEC §9.5): beacons from `identities` other identities
+/// within twice `interval` keep a member sending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Freshness {
+    /// `T`: each instance beacons at least this often, in seconds.
+    pub interval: u32,
+    /// `k`: the other identities a member must hear from.
+    pub identities: u32,
+}
+
+/// `freshness` is present or absent, never `null`: one encoding per
+/// policy.
+fn present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Freshness>, D::Error> {
+    Freshness::deserialize(d).map(Some)
+}
+
 /// `ac_group_policy` (SPEC §9.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,6 +176,14 @@ pub struct GroupPolicy {
     pub floor_moderator: Option<String>,
     /// Loop guard.
     pub loop_guard: LoopGuard,
+    /// Epoch freshness (SPEC §9.5); absent when off, as in a policy written
+    /// before it existed.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub freshness: Option<Freshness>,
 }
 
 /// A member's role (SPEC §9).
@@ -184,6 +215,7 @@ impl GroupPolicy {
             loop_guard: LoopGuard {
                 max_agent_turns: 20,
             },
+            freshness: None,
         }
     }
 
@@ -213,6 +245,12 @@ impl GroupPolicy {
         }
         if self.loop_guard.max_agent_turns > MAX_AGENT_TURNS {
             return Err(Error::InvalidGroupContext("policy max_agent_turns"));
+        }
+        if self.freshness.is_some_and(|f| {
+            !FRESHNESS_INTERVAL.contains(&f.interval)
+                || !FRESHNESS_IDENTITIES.contains(&f.identities)
+        }) {
+            return Err(Error::InvalidGroupContext("policy freshness"));
         }
         Ok(())
     }
@@ -297,6 +335,10 @@ pub(crate) struct CommitFacts {
     /// doesn't remove: the instances its Adds bring are not counted.
     pub identities_kept: BTreeSet<String>,
 }
+
+/// Why a commit may not set `freshness` (SPEC §9.5).
+pub(crate) const FRESHNESS_TOO_FEW: &str =
+    "freshness identities must be fewer than the group's identities";
 
 /// Why the owner's last instance may not leave (SPEC §9.2).
 pub(crate) const OWNER_MUST_TRANSFER: &str = "the owner must transfer ownership before leaving";
@@ -422,6 +464,15 @@ fn authorize_policy_change(
     }
     if !facts.identities_kept.contains(&new.owner) {
         return Err(Error::Unauthorized("new owner is not a member"));
+    }
+    if new.freshness != old.freshness
+        && new.freshness.is_some_and(|f| {
+            usize::try_from(f.identities).unwrap_or(usize::MAX) >= facts.identities_after.len()
+        })
+    {
+        // Set or changed: `k` must leave someone to hear from. A later
+        // removal may drop below it, which makes the group stale.
+        return Err(Error::Unauthorized(FRESHNESS_TOO_FEW));
     }
     let committer = facts.committer.as_str();
     match old.role_of(committer) {
@@ -1198,5 +1249,135 @@ mod tests {
             GroupPolicy::from_json(bad.as_bytes()),
             Err(Error::Malformed("group policy"))
         );
+    }
+
+    fn fresh(interval: u32, identities: u32) -> Freshness {
+        Freshness {
+            interval,
+            identities,
+        }
+    }
+
+    /// ADR-009: `freshness` is absent when off, so a policy written before
+    /// it existed reads as off and keeps its encoding; `null` is refused,
+    /// so a policy has one encoding.
+    #[test]
+    fn freshness_is_absent_when_off() {
+        let id = ids(1);
+        let p = GroupPolicy::default_for(&id[0]);
+        assert_eq!(p.freshness, None);
+        let json = String::from_utf8(p.to_json().unwrap()).unwrap();
+        assert!(!json.contains("freshness"), "{json}");
+        assert_eq!(GroupPolicy::from_json(json.as_bytes()).unwrap(), p);
+        let on = GroupPolicy {
+            freshness: Some(fresh(300, 2)),
+            ..p.clone()
+        };
+        let json = String::from_utf8(on.to_json().unwrap()).unwrap();
+        assert!(
+            json.contains(r#""freshness":{"identities":2,"interval":300}"#),
+            "{json}"
+        );
+        assert_eq!(GroupPolicy::from_json(json.as_bytes()).unwrap(), on);
+        let null = json.replace(
+            r#""freshness":{"identities":2,"interval":300}"#,
+            r#""freshness":null"#,
+        );
+        assert_eq!(
+            GroupPolicy::from_json(null.as_bytes()),
+            Err(Error::Malformed("group policy"))
+        );
+        let extra = json.replace(r#""interval":300"#, r#""interval":300,"x":1"#);
+        assert_eq!(
+            GroupPolicy::from_json(extra.as_bytes()),
+            Err(Error::Malformed("group policy"))
+        );
+    }
+
+    #[test]
+    fn freshness_bounds() {
+        let id = ids(1);
+        let with = |f| GroupPolicy {
+            freshness: f,
+            ..GroupPolicy::default_for(&id[0])
+        };
+        for (interval, identities) in [(60, 1), (3600, 16), (300, 2)] {
+            with(Some(fresh(interval, identities))).validate().unwrap();
+        }
+        for (interval, identities) in [(59, 2), (3601, 2), (300, 0), (300, 17)] {
+            assert_eq!(
+                with(Some(fresh(interval, identities))).validate(),
+                Err(Error::InvalidGroupContext("policy freshness")),
+                "{interval} {identities}"
+            );
+        }
+    }
+
+    /// `k` must be below the group's identity count when freshness is set or
+    /// changed; a later drop below it (a removal) is allowed, and makes the
+    /// group stale (ADR-009).
+    #[test]
+    fn freshness_needs_more_identities_than_k_when_set() {
+        let id = ids(3);
+        let old = GroupPolicy::default_for(&id[0]);
+        let mut f = facts(&id[0]);
+        f.identities_before = id.iter().cloned().collect();
+        f.identities_after = f.identities_before.clone();
+        f.new_policy = Some(GroupPolicy {
+            freshness: Some(fresh(300, 2)),
+            ..old.clone()
+        });
+        authorize(&old, &f).unwrap();
+        f.new_policy = Some(GroupPolicy {
+            freshness: Some(fresh(300, 3)),
+            ..old.clone()
+        });
+        assert_eq!(
+            authorize(&old, &f),
+            Err(Error::Unauthorized(FRESHNESS_TOO_FEW))
+        );
+        // A change of `interval` alone is a change too.
+        let on = GroupPolicy {
+            freshness: Some(fresh(300, 3)),
+            ..old.clone()
+        };
+        f.new_policy = Some(GroupPolicy {
+            freshness: Some(fresh(600, 3)),
+            ..old.clone()
+        });
+        assert_eq!(
+            authorize(&on, &f),
+            Err(Error::Unauthorized(FRESHNESS_TOO_FEW))
+        );
+        // Unchanged, with a removal that drops the group to k identities: fine.
+        let on = GroupPolicy {
+            freshness: Some(fresh(300, 2)),
+            ..old.clone()
+        };
+        let mut f = facts(&id[0]);
+        f.removes = vec![Removal {
+            identity: id[2].clone(),
+            self_proposed: false,
+        }];
+        f.identities_before = id.iter().cloned().collect();
+        f.identities_after = set(&[&id[0], &id[1]]);
+        authorize(&on, &f).unwrap();
+        // Turning it off needs no count. Admins may not set it.
+        let mut f = facts(&id[0]);
+        f.identities_after = set(&[&id[0]]);
+        f.new_policy = Some(old.clone());
+        authorize(&on, &f).unwrap();
+        let admin = GroupPolicy {
+            admins: vec![id[1].clone()],
+            ..old.clone()
+        };
+        let mut f = facts(&id[1]);
+        f.identities_before = id.iter().cloned().collect();
+        f.identities_after = f.identities_before.clone();
+        f.new_policy = Some(GroupPolicy {
+            freshness: Some(fresh(300, 1)),
+            ..admin.clone()
+        });
+        assert!(authorize(&admin, &f).is_err());
     }
 }

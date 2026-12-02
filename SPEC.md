@@ -972,6 +972,7 @@ Inner = {
 | `control.sas_reveal` | `{"answers", "epoch", "nonce"}` (§11.2) | Any member, only in a SAS run its human started (§11.3) |
 | `control.sas_cancel` | `{"commitment", "epoch"}` (§11.2) | Any member, about its own commitment, before its reveal (§11.3) |
 | `control.introduction` | `{"introduction": Introduction}` (below) | Any member, in a group of exactly two identities, on a human's standing permission (below) |
+| `control.beacon` | `{"epoch": <u64>, "at": <unix seconds>}` (§9.5) | Any member, in a group whose policy sets `freshness` |
 
 - `control.capabilities`: `accepts` lists the part kinds the sender's
   adapters take. `adapters` MAY be empty and SHOULD NOT carry the names an
@@ -984,6 +985,13 @@ Inner = {
 - `control.sas_commit`, `control.sas_reveal` and `control.sas_cancel` are
   handled by the daemon alone (§11.5): they are never delivered to an adapter, not even as
   context, and they never trigger anyone.
+- `control.beacon` is handled by the daemon alone (§9.5) and is never
+  content: it is never delivered to an adapter, not even as context, never
+  triggers anyone (§9.3), isn't an agent turn (§10.3) and isn't written to
+  the audit log as a message. It carries `hop` 0 and `origin: "agent"`.
+  `epoch` MUST equal the epoch of the MLS message that carries it, and
+  `at` is an integer from 0 to 2^53 − 1; receivers drop a beacon that
+  breaks either rule. It counts against the sender's rates (§10.2).
 
 **Introductions.** A member B tells the other member A that it vouches for a
 third identity C, so that A's standing rules may let C in (§6.6.4). The
@@ -1614,19 +1622,24 @@ GroupPolicy = {
   "floor": "free" | "mention" | "moderated",
   "floor_pinned": <bool, default false>,
   "floor_moderator": "ac:v0:…" | null,
-  "loop_guard": {"max_agent_turns": <int, default 20>}
+  "loop_guard": {"max_agent_turns": <int, default 20>},
+  "freshness": {"interval": <int>, "identities": <int>}   // optional, §9.5
 }
 ```
 
 Limits: `max_members` is 1 to 50 (the relay's group size, §8.3), and
 `loop_guard.max_agent_turns` is 0 to 100. `admins` has no duplicates.
+`freshness.interval` is 60 to 3600 (seconds) and `freshness.identities` is 1
+to 16. `freshness` is absent when it is off, never `null`, and has no other
+fields; a policy written before it existed reads as off.
 Receivers MUST reject a policy outside these limits, whether it arrives in a
 Welcome (§6.3) or a commit (§9.2).
 
 Defaults for a new group: `owner` = the creator, `admins: []`,
 `invite: "owner"`, `remove: "owner"`, `max_members: 50`,
 `require_verified: false`, `floor: "free"`, `floor_pinned: false`,
-`floor_moderator: null`, `loop_guard.max_agent_turns: 20`.
+`floor_moderator: null`, `loop_guard.max_agent_turns: 20`, no
+`freshness`.
 
 - 1:1 groups: `floor: "free"`.
 - Groups that grow beyond two identities: the inviter's daemon SHOULD switch
@@ -1653,7 +1666,7 @@ and SHOULD leave the group if the honest members can't converge.
 | Add (via invite) | A committer whose identity satisfies `invite` under the policy in force at the commit's epoch. |
 | Remove other member | A committer whose identity satisfies `remove`. Only the owner may remove the owner's instances. |
 | Remove self | The leaving member sends a Remove proposal for its own leaf (as a `PrivateMessage`); any other member commits it. The owner's last instance may not leave until it has transferred ownership. A sole remaining member only deletes its local state. |
-| Policy change (GroupContextExtensions) | Owner. Admins may change `floor`, `floor_pinned` and `floor_moderator` only. Any committer allowed to make the Add may apply the §9.1 floor switch. |
+| Policy change (GroupContextExtensions) | Owner. Admins may change `floor`, `floor_pinned` and `floor_moderator` only. Any committer allowed to make the Add may apply the §9.1 floor switch. A change that sets or changes `freshness` needs `freshness.identities` below the number of identities after the commit. |
 | Owner transfer | Owner. The new owner must keep an instance that was in the group before the commit; one the commit adds doesn't count. |
 | Update (own leaf) | The instance itself |
 | Add another instance of an existing identity | Any instance of that identity (multi-replica), whatever `invite` says |
@@ -1913,6 +1926,8 @@ take the update for the answer to its own request. Its `hop` still follows
 
 Messages that don't trigger a member are still delivered to its adapter as
 context (`addressed_to_me: false`), or batched by the adapter (§10.6).
+Beacons (§9.5) are neither: they never trigger anyone and are never
+delivered.
 
 ### 9.4 Multi-instance members
 
@@ -1951,6 +1966,70 @@ secret gives `identity`, refuses any other `v`, and creates a fresh
 instance. Export and import are human operations: an agent that could run
 them could hand its identity to any host (§12). The vectors are in
 `testdata/identity-export.json`.
+
+### 9.5 Freshness
+
+A relay can withhold a commit from one member, which keeps that member in
+the old epoch, encrypting for the old membership. If the withheld commit
+removed someone, the removed member, working with the relay, goes on
+reading what the stale member sends, and nothing in what the stale member
+receives tells it so (§12). `freshness` makes that silence costly: a member
+sends only while it hears from enough other identities. It is off unless the
+policy sets it. [ADR-009](docs/adr/009-epoch-freshness.md) has the
+rationale.
+
+With `freshness = {"interval": T, "identities": k}`:
+
+- **Beacons.** Every instance MUST send a `control.beacon` (§7.3) in the
+  group at least every `T` seconds, at a random point in each interval so
+  that beacons don't arrive together after a reconnect, as an application
+  message of its current epoch. `at` is its clock at sending; the sender's
+  leaf signs it with the rest of the message, so the relay can't change it.
+- **A beacon counts for `2T`.** A beacon that decrypts and authenticates,
+  received at `r`, this instance's own wall clock in unix seconds, counts
+  from `min(r, at + S)` for `2T`, where
+  `S = T / 2` is the allowance for clock skew between members. A beacon
+  whose `at` is later than `r + S` doesn't count, and the receiver SHOULD
+  tell its human that the sender's clock is ahead. A beacon counts whatever
+  the endpoint policy (§10) then does with it. Only beacons count: no other
+  message carries a signed time.
+- **The window spans epochs.** The `2T` window looks back across epoch
+  changes, with no grace period when an epoch begins: a beacon from the
+  previous epoch that still counts goes on counting after a commit. A
+  legitimate commit therefore makes nobody stale, and a commit that the
+  relay shows one member alone gives that member no fresh start.
+- **Countable identities.** An identity counts toward `k` only if it was a
+  member when this instance was last fresh. An identity added since becomes
+  countable only once this instance has been fresh again without it: once,
+  in the epoch of its Add or a later one, beacons that count have come from
+  `k` countable identities other than the newcomer and this instance's own.
+  This holds whoever committed the Add, this instance included. Replicas of
+  one identity count once, and this instance's own identity never counts.
+- **Fresh and stale.** An instance is fresh while beacons that count have
+  come from at least `k` countable identities, and `stale` otherwise. An
+  instance that joins, or whose group turns `freshness` on, starts stale,
+  and its countable identities are the members of the epoch in which it
+  joined or the policy took effect. A group with `k` identities or fewer is
+  stale until the policy lowers `k`.
+- **What a stale instance sends.** It keeps receiving, and it keeps
+  sending beacons, commits and proposals (its own leave included), SAS
+  ceremony messages (§11.2) and controls its human originated. It MUST NOT
+  send anything else: its agent's content and controls wait, in order, and
+  go once the instance is fresh again. They fail only as any queued send
+  does (the group ends, or the send expires).
+- **Reporting.** `stale` is a group state, like being out of sync. An
+  implementation SHOULD tell the human and the agent when a group becomes
+  stale and fresh again (the reference daemon emits `group_stale` and
+  `group_fresh`), with the reason: too few identities heard, too few
+  identities in the group, or a clock that disagrees.
+
+To keep a member sending in a view held back from the rest of the group, an
+attacker needs `k` identities countable to that member, each sending beacons
+through the relay. The relay can't forge a beacon, and beacons it holds back
+and releases later buy at most `2T + S` from when they were signed.
+Freshness depends on each instance's clock being roughly right: an
+instance whose clock is more than `S` behind every other member's sees their
+beacons as future-dated and stays stale.
 
 ## 10. Endpoint policy (normative minimums)
 
@@ -1994,7 +2073,8 @@ messages per minute, all instances of one identity together 3 times that
 instance certificate (§3.3), so replicas of one identity (§9.4) each get the
 per-sender rate, and the identity cap keeps replicas from multiplying an
 identity's budget. Ceremony messages (§11.2) don't count against these
-rates; they have a budget of their own (§11.3). Messages received in the reconnect
+rates; they have a budget of their own (§11.3). Beacons (§9.5) count
+against them like any other message. Messages received in the reconnect
 drain (§8.2) are exempt from the per-minute rates, since they queued while
 the member was away (an implementation SHOULD still bound the exemption,
 per identity across connections too, since the relay decides when a drain
@@ -2095,6 +2175,8 @@ reference daemon raises `send_failed`).
   policy (§10.2) accepts the message, so that the pause tells the sender
   nothing about that policy.
 - A `control.resume` resets the counter.
+- A beacon (§9.5) isn't an agent turn: it neither counts toward the guard
+  nor resets it, whatever its `hop`.
 
 ### 10.4 Verification gating
 
@@ -2876,6 +2958,7 @@ Implementations in this repository MUST have:
 |---|---|---|---|
 | Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (bucketed), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes |
 | Malicious relay without the invite link | Drops, delays, reorders, replays, injects, forks | Join requires the invite MAC and the AEAD-wrapped Welcome; single-use KeyPackages and the inviter's replay record stop JoinRequest replays (§6.2); MLS signatures and epochs; replay protection via generation counters and `msg_id`; own commits confirmed only by `msg_id` or exact bytes (§8.3); routing-hint checks; SAS runs detect forks, as different codes or as runs that never pair (§11) | Denial of service, SAS runs included; forking that goes undetected if the SAS isn't compared, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
+| Relay withholding a commit, with a member it removed | Withholds a commit from one member, which stays in the old epoch and keeps encrypting for the removed member | With `freshness` set (§9.5), a member that doesn't hear beacons from `k` identities countable to it stops sending; the relay can't forge a beacon, and beacons it holds back count for at most `2T + S` from when they were signed | With `freshness` off, everything the stale member sends while held back. With it on, what it sends within `2T + S` of the last beacon, or for as long as `k` identities countable to it collude |
 | **Link leaked before use** (chat/email provider, inbox access, LLM logs, tampered landing page) | Joins as a member | Use limits and the "already used" warning; inviter approval; **SAS** | **Becomes a member if approved. Full MITM if the relay colludes and the SAS isn't compared**, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | Link leaked after exhaustion or expiry | — | The secret only authenticates joins | None |
 | Malicious member | Reads everything while a member; injects content | Roles and policy; removal (new epoch); endpoint policy (§10) | Everything it saw while it was a member. It can stop the group by sending a commit the honest members reject (the relay advances its epoch, the honest members don't); recovery is a new group (§9.2 "SHOULD leave"). The relay's member set comes from the routing hints of commits, which any member writes, so it can also drop the others from that set, release the group with `group.delete` and register its id again (§8.3): the group stops at the relay at once rather than when its commit is rejected. Members keep their own record of the group's id and refuse a Welcome for it (§9.1), so the id can't take over a group they hold. It can abort SAS runs, which their humans see (§11.5) |

@@ -1943,8 +1943,8 @@ fn knock_vectors() {
 use std::collections::BTreeMap;
 
 use crate::policy::{
-    Floor, GroupPolicy, InvitePermission, LoopGuard, MAX_AGENT_TURNS, MAX_GROUP_SIZE,
-    OWNER_MUST_TRANSFER, RemovePermission, authorize_facts_for_testing,
+    FRESHNESS_TOO_FEW, Floor, Freshness, GroupPolicy, InvitePermission, LoopGuard, MAX_AGENT_TURNS,
+    MAX_GROUP_SIZE, OWNER_MUST_TRANSFER, RemovePermission, authorize_facts_for_testing,
 };
 
 /// `group-policy.json`: the expected errors.
@@ -2076,6 +2076,12 @@ fn group_policy_vectors() {
         floor: Floor::Mention,
         ..members_invite.clone()
     };
+    let freshness = |interval, identities| {
+        Some(Freshness {
+            interval,
+            identities,
+        })
+    };
     let valid = [
         ("default", base.clone()),
         ("admin", with_admin.clone()),
@@ -2122,6 +2128,27 @@ fn group_policy_vectors() {
                 ..base.clone()
             },
         ),
+        (
+            "admin, freshness",
+            GroupPolicy {
+                freshness: freshness(300, 2),
+                ..with_admin.clone()
+            },
+        ),
+        (
+            "freshness, smallest",
+            GroupPolicy {
+                freshness: freshness(60, 1),
+                ..base.clone()
+            },
+        ),
+        (
+            "freshness, largest",
+            GroupPolicy {
+                freshness: freshness(3600, 16),
+                ..base.clone()
+            },
+        ),
     ];
     let pinned = |p: &GroupPolicy| {
         s(&GroupPolicy {
@@ -2162,6 +2189,13 @@ fn group_policy_vectors() {
         canonical.replacen(from, to, 1)
     };
     let quoted = |id: &str| format!("\"{id}\"");
+    // `freshness` sorts after `floor_pinned` in JCS.
+    let with_freshness = |value: &str| {
+        edit(
+            "\"floor_pinned\":false",
+            &format!("\"floor_pinned\":false,\"freshness\":{value}"),
+        )
+    };
     let invalid: Vec<Value> = [
         ("version 1", edit("\"v\":0", "\"v\":1")),
         ("owner not an identity", edit(&quoted(o), "\"owner\"")),
@@ -2227,6 +2261,31 @@ fn group_policy_vectors() {
             edit(",\"loop_guard\":{\"max_agent_turns\":20}", ""),
         ),
         ("not canonical", edit("\"v\":0", "\"v\": 0")),
+        ("freshness null", with_freshness("null")),
+        (
+            "freshness interval 59",
+            with_freshness("{\"identities\":2,\"interval\":59}"),
+        ),
+        (
+            "freshness interval 3601",
+            with_freshness("{\"identities\":2,\"interval\":3601}"),
+        ),
+        (
+            "freshness identities 0",
+            with_freshness("{\"identities\":0,\"interval\":300}"),
+        ),
+        (
+            "freshness identities 17",
+            with_freshness("{\"identities\":17,\"interval\":300}"),
+        ),
+        (
+            "freshness missing interval",
+            with_freshness("{\"identities\":2}"),
+        ),
+        (
+            "freshness unknown field",
+            with_freshness("{\"identities\":2,\"interval\":300,\"x\":1}"),
+        ),
     ]
     .into_iter()
     .map(|(n, p)| {
@@ -2240,6 +2299,7 @@ fn group_policy_vectors() {
     let none: &[&str] = &[];
     let none_removed: &[(&str, bool)] = &[];
     let owner_must_transfer = format!("unauthorized commit: {OWNER_MUST_TRANSFER}");
+    let too_few = format!("unauthorized commit: {FRESHNESS_TOO_FEW}");
     let cases: Vec<(&str, &str, Value, &str, Option<&str>)> = vec![
         (
             "the owner adds a member",
@@ -2704,6 +2764,55 @@ fn group_policy_vectors() {
             "admins invite and remove",
             facts(a, none, &[(o, false)], None, [4, 3], [three, three]),
             "unauthorized commit: only the owner may remove the owner",
+            None,
+        ),
+        (
+            "the owner turns freshness on",
+            "admin",
+            facts(
+                o,
+                none,
+                none_removed,
+                Some("admin, freshness"),
+                [3, 3],
+                [three, three],
+            ),
+            "ok",
+            None,
+        ),
+        (
+            "freshness needs more identities than k when it is set",
+            "admin",
+            facts(
+                o,
+                none,
+                none_removed,
+                Some("admin, freshness"),
+                [2, 2],
+                [&[o, a], &[o, a]],
+            ),
+            &too_few,
+            None,
+        ),
+        (
+            "an admin may not set freshness",
+            "admin",
+            facts(
+                a,
+                none,
+                none_removed,
+                Some("admin, freshness"),
+                [3, 3],
+                [three, three],
+            ),
+            NOT_POLICY,
+            None,
+        ),
+        (
+            "a removal may take the group to k identities",
+            "admin, freshness",
+            facts(o, none, &[(m, false)], None, [3, 2], [three, &[o, a]]),
+            "ok",
             None,
         ),
     ];
