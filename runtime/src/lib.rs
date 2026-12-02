@@ -102,6 +102,7 @@ pub mod owner_domains;
 pub mod ownerfile;
 pub mod platform;
 pub mod policy;
+pub mod pyb64;
 pub mod pyjson;
 pub mod receive;
 pub mod relay;
