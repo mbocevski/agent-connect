@@ -15,7 +15,7 @@ import subprocess
 import threading
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -66,6 +66,10 @@ async def on_free_port[T](start: Callable[[int], Awaitable[T]], attempts: int = 
 class RelayProcess:
     port: int
     proc: subprocess.Popen[str]
+    # Its database file (the WAL and journal sit next to it), and every line
+    # it has logged: what a test can read of what the relay keeps and says.
+    db: Path
+    output: list[str] = field(default_factory=list)
 
     @property
     def host(self) -> str:
@@ -119,15 +123,18 @@ def run_relay(tmp: Path) -> Generator[RelayProcess]:
             msg = "no relay output pipe"
             raise RuntimeError(msg)
         ready = False
+        output: list[str] = []
         for line in proc.stdout:
+            output.append(line)
             if READY_LINE in line:
                 ready = True
                 break
         if ready:
-            # Keep draining output so the relay never blocks on a full pipe.
-            threading.Thread(target=proc.stdout.read, daemon=True).start()
+            # Keep draining output so the relay never blocks on a full pipe,
+            # and keep it for the tests that read what the relay logs.
+            threading.Thread(target=output.extend, args=(proc.stdout,), daemon=True).start()
             try:
-                yield RelayProcess(port, proc)
+                yield RelayProcess(port, proc, tmp / f"relay-{port}.db", output)
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
