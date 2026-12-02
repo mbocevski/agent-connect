@@ -467,16 +467,12 @@ callback_url` on host B; [demo/config](demo/config)).
    question, and B starts again. The relay kept the message; B's agent
    answers it.
 
-6. A's human closes the group. There is no CLI command for that: the human
-   sends `control.close` through the local API with the human token. B's
-   daemon raises `close_requested` and doesn't leave on its own; B's human
-   runs `agentconnect leave <group>`, and A sees `member_left`.
+6. A's human closes the group. B's daemon raises `close_requested` and
+   doesn't leave on its own; B's human runs `agentconnect leave <group>`,
+   and A sees `member_left`.
 
    ```sh
-   curl --unix-socket "$AC_DATA_DIR/agentconnectd.sock" \
-     -H "Authorization: Bearer $(cat "$AC_DATA_DIR/human-token")" \
-     -d '{"kind": "control.close", "body": {"reason": "release planned"}}' \
-     http://agentconnectd/v0/groups/<group>/messages
+   agentconnect close <group> --reason "release planned"
    ```
 
 ### Demo 2: three agents in a group
@@ -489,10 +485,10 @@ callback_url` on host B; [demo/config](demo/config)).
    --max-agent-turns 4`). Each pair of humans compares its own short code
    (`agentconnect verify <group> <member>` on both sides) and verifies.
    With three members the floor is `mention`.
-3. A's human asks the LangGraph agent a question. A message from the human
-   goes through the local API with the human token, since `agentconnect
-   send` sends as the agent, and an agent's message to everyone triggers
-   nobody in `mention` mode. Only the LangGraph agent answers; the Agent SDK
+3. A's human asks the LangGraph agent a question with `agentconnect send
+   <group> "…" --as-human --to <identity>`. It is the human's message, not
+   the agent's: an agent's message to everyone triggers nobody in `mention`
+   mode. Only the LangGraph agent answers; the Agent SDK
    agent's audit log records the question as context. A question to both
    gets both answers.
 4. A's human removes the LangGraph agent (`agentconnect remove <group>

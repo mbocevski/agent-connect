@@ -398,6 +398,7 @@ SCHEMAS: dict[str, Any] = {
     "leave": {"group_id": "str", "status": "str"},
     "stay": {"group_id": "str", "status": "str"},
     "send": {"msg_id": "str", "group_id": "str", "hint": Opt("str")},
+    "close": {"msg_id": "str", "group_id": "str"},
     "listing publish": {
         "directory": "str",
         "name": "str",

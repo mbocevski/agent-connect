@@ -28,6 +28,7 @@ import dataclasses
 import json
 import math
 import re
+import secrets
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -1744,6 +1745,33 @@ def stay(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None
             typer.echo("Staying in the group.")
 
 
+@app.command(
+    cls=IdArgsCommand,
+    help="Ask every member to leave a group you own (`control.close`, SPEC 7.3): each "
+    "member's human decides whether to leave or stay. It asks first; --yes with --json. "
+    + HUMAN_ONLY_HELP,
+)
+def close(
+    group: str,
+    reason: Annotated[str, typer.Option("--reason", help="Why, shown to the other humans.")] = "",
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        _require_yes(as_json, yes, "close the group")
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        if not _confirm("Ask every member to leave?", yes=yes, as_json=as_json):
+            raise CliError("declined", "the group isn't closed", EXIT_REFUSED)
+        body = {"kind": "control.close", "body": {"reason": reason}, "to": ["*"]}
+        sent = api.request("POST", f"/v0/groups/{gid}/messages", body)
+        if as_json:
+            emit_json({"msg_id": sent["msg_id"], "group_id": gid})
+        else:
+            typer.echo("Asked every member to leave; each member's human decides.")
+
+
 @app.command(cls=IdArgsCommand)
 def send(  # noqa: PLR0913, PLR0917
     group: str,
@@ -1759,17 +1787,50 @@ def send(  # noqa: PLR0913, PLR0917
             "from `groups show`; SPEC 9.4). Every instance still receives the message.",
         ),
     ] = None,
+    as_human: Annotated[
+        bool,
+        typer.Option(
+            "--as-human",
+            help="Send as the human (the HUMAN token; origin human, SPEC 7.2), not as the agent.",
+        ),
+    ] = False,
+    task_id: Annotated[
+        str | None,
+        typer.Option("--task-id", help="Continue this A2A task (its taskId)."),
+    ] = None,
+    context_id: Annotated[
+        str | None,
+        typer.Option(
+            "--context-id", help="The task's contextId, with --task-id (default: the group's id)."
+        ),
+    ] = None,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
-    """Send a text message as the agent (for manual testing).
+    """Send a text message, as the agent unless --as-human.
 
-    The daemon wraps the text as an A2A v1.0 Message (SPEC 7.2).
+    The daemon wraps the text as an A2A v1.0 Message (SPEC 7.2). With
+    --task-id it is a follow-up on that A2A task, such as the answer to an
+    `input-required` status.
     """
     with guard(as_json):
-        api = connect(config)
+        if context_id is not None and task_id is None:
+            raise CliError("bad_args", "--context-id goes with --task-id", EXIT_USAGE)
+        api = connect(config, human=as_human)
         gid = resolve_group(api, group)
-        message: dict[str, Any] = {"text": text, "to": to or ["*"]}
+        message: dict[str, Any] = {"to": to or ["*"]}
+        if task_id is None:
+            message["text"] = text
+        else:
+            # A2A: a message that continues a task carries its taskId and
+            # contextId.
+            message["body"] = {
+                "messageId": secrets.token_hex(16),
+                "contextId": context_id or gid,
+                "role": "ROLE_USER" if as_human else "ROLE_AGENT",
+                "parts": [{"text": text}],
+                "taskId": task_id,
+            }
         if instance is not None:
             message["instance"] = instance
         sent = api.request("POST", f"/v0/groups/{gid}/messages", message)

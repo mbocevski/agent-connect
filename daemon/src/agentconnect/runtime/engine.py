@@ -5999,7 +5999,7 @@ class Engine:
             return Decision(Verdict.DROP, "connection_ending")  # the human's audit only
         return None
 
-    def queue_message(  # noqa: PLR0912, PLR0913
+    def queue_message(  # noqa: PLR0912, PLR0913, PLR0915
         self,
         group_id: str,
         body: dict[str, Any],
@@ -6042,6 +6042,9 @@ class Engine:
         # A leave notice and capabilities still go: they carry nothing of the
         # agent's. Everything else waits, the Agent Card included.
         group = self._refuse_if_ending(group_id, held=not (internal and kind in UNHELD_KINDS))
+        if kind == "control.close" and group.policy.get("owner") != self.me:
+            # SPEC 7.3: every receiver drops another member's close.
+            raise DaemonError("forbidden", "only the group's owner may close it")
         if addressee is not None and not (
             _str_list(addressee) and 0 < len(addressee) <= MAX_ADDRESSEE
         ):

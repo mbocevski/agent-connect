@@ -213,7 +213,8 @@ each requesting instance, so one member can't push another's out. A
 `taskId` from another member, or from another group, starts a new task
 instead. The Python SDK's `Group.reply`
 to the `input-required` status sends such a message
-([sdk.md](../sdk.md#api)).
+([sdk.md](../sdk.md#api)), and so does `agentconnect send <group> "…"
+--task-id <taskId> [--context-id <contextId>]` from the command line.
 
 **Cancel.** The requester cancels a task with an `a2a.task_cancel` whose
 body is an A2A `CancelTaskRequest` (`{"id": "<taskId>"}`), sent to this
