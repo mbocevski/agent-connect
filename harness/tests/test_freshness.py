@@ -457,3 +457,33 @@ async def test_one_groups_failing_step_stops_no_other_group(
     await tick(cluster, nodes, gid, T)
     for n in nodes:
         await n.wait(lambda n=n: not stale(n, gid))
+
+
+async def test_a_timer_step_during_a_merge_doesnt_let_a_newcomer_count(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store holds the new member before the freshness bookkeeping of
+    the commit that added it runs, and the timer may step at an await in
+    between. A reset of the countable there takes the members freshness
+    itself processed, not the store's: the newcomer waits as one."""
+    nodes, gid = await cluster.group(3)
+    a, b, _ = nodes
+    await turn_on(cluster, a, gid, nodes)
+    await tick(cluster, nodes, gid, T)
+    for n in nodes:
+        await n.wait(lambda n=n: not stale(n, gid))
+    real = b.daemon.floor.after_commit
+    ran: list[bool] = []
+
+    async def floor_then_timer(group_id: str, summary: Any, joined: Any) -> None:
+        await real(group_id, summary, joined)
+        if joined:
+            await b.daemon.freshness.step()  # the timer's turn at this await
+            ran.append(True)
+
+    monkeypatch.setattr(b.daemon.floor, "after_commit", floor_then_timer)
+    d = await cluster.node("d")
+    await cluster.invite(a, d, gid, approve=False)
+    await b.wait(lambda: d.me in {m.identity for m in b.daemon.store.members(gid)})
+    await b.wait(lambda: bool(ran))
+    assert d.me not in b.daemon.freshness.countable(gid), "a newcomer, not countable at once"

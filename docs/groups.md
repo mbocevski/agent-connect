@@ -776,5 +776,7 @@ members go offline.
 
 `group_stale` (with `reason`: `too_few_heard` or `too_few_identities`) and
 `group_fresh` (`reason`: `heard`, or `off` when the policy turned it off)
-tell the human and the agent. `stale` is in `agentconnect groups list`,
+tell the human and the agent. The group views are authoritative: the gate
+and `stale` there are decided when asked, while an event may come up to one
+timer step later. `stale` is in `agentconnect groups list`,
 `groups show`, `GET /v0/groups/{gid}` and the SDK's and MCP's group info.

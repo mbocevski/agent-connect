@@ -54,6 +54,10 @@ class _State:
     """One group's freshness, as stored."""
 
     countable: set[str]
+    # The group's identities (but this instance's) as of the last commit this
+    # service processed: never the store's live list, which holds a commit's
+    # newcomers before after_commit has marked them as such.
+    members: set[str] = field(default_factory=set)
     # Newcomer identity -> the epoch of its Add, and the countable
     # identities heard from in that epoch or later.
     newcomers: dict[str, tuple[int, set[str]]] = field(default_factory=dict)
@@ -69,6 +73,7 @@ class _State:
         return json.dumps(
             {
                 "countable": sorted(self.countable),
+                "members": sorted(self.members),
                 "newcomers": {
                     n: [epoch, sorted(heard)] for n, (epoch, heard) in self.newcomers.items()
                 },
@@ -83,8 +88,10 @@ class _State:
     @classmethod
     def from_json(cls, raw: str) -> _State:
         d = json.loads(raw)
+        countable = set(d["countable"])
         return cls(
-            countable=set(d["countable"]),
+            countable=countable,
+            members=set(d.get("members", countable | set(d["newcomers"]))),
             newcomers={n: (int(v[0]), set(v[1])) for n, v in d["newcomers"].items()},
             credits={k: float(v) for k, v in d["credits"].items()},
             stale=bool(d["stale"]),
@@ -144,7 +151,8 @@ class FreshnessService:
         current members (but ``exclude``, just added) countable."""
         state = self._load(group_id)
         if state is None:
-            state = _State(countable=self._identities(group_id) - set(exclude))
+            present = self._identities(group_id)
+            state = _State(countable=present - set(exclude), members=present - set(exclude))
             self._save(group_id, state)
         return state
 
@@ -265,13 +273,20 @@ class FreshnessService:
             return
         started = self._load(group_id) is None
         state = self._state(group_id, exclude=newcomers)
-        # Who left stops counting with the commit that took it out: added
-        # again later, it waits as any newcomer does.
+        # Newcomers are the identities this commit joined that weren't
+        # members before it (a new replica of a member isn't one). A reset
+        # while the commit was being merged may have let one in: it goes
+        # back out, and waits as any newcomer does.
+        newcomers -= state.members
         present = self._identities(group_id)
+        state.members = present
+        # Who left stops counting with the commit that took it out: added
+        # again later, it waits as a newcomer.
         state.countable &= present
+        state.countable -= newcomers
         state.newcomers = {n: v for n, v in state.newcomers.items() if n in present}
         epoch = int(summary["epoch"])
-        for n in newcomers - state.countable:
+        for n in newcomers:
             state.newcomers.setdefault(n, (epoch, set()))
         if started:
             # Turned on now: stale from the start, and told.
@@ -298,7 +313,7 @@ class FreshnessService:
         if not stale:
             # Fresh: the members now are the ones that count, but for the
             # newcomers still waiting to.
-            state.countable = self._identities(group.group_id) - set(state.newcomers)
+            state.countable = state.members - set(state.newcomers)
         self._save(group.group_id, state)
         if changed:
             await self._tell(group, state)
