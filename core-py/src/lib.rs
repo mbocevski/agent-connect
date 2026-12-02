@@ -32,6 +32,7 @@ use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use zeroize::Zeroizing;
 
 mod discovery;
+mod runtime;
 
 create_exception!(
     _native,
@@ -2095,6 +2096,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("LEDGER_GRACE_SECS", core::ledger::LEDGER_GRACE_SECS)?;
     m.add("AgentConnectError", m.py().get_type::<AgentConnectError>())?;
     m.add("CoreError", m.py().get_type::<CoreError>())?;
+    m.add_class::<runtime::Runtime>()?;
     m.add_class::<Identity>()?;
     m.add_class::<Instance>()?;
     m.add_class::<Invite>()?;
