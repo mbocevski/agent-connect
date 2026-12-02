@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::Duration;
 
@@ -132,13 +132,29 @@ struct Boundary {
     live_zero: Notify,
     batches: AtomicU64,
     handed: AtomicU64,
+    /// The dispatcher thread stopped while the runtime was open.
+    lost: AtomicBool,
 }
 
 impl Boundary {
+    /// Hands `job` to the dispatcher. False once closed, or if the
+    /// dispatcher thread has stopped: that is said once, on stderr (no
+    /// Python call from a `tokio` worker, rule 1), and every hand-over
+    /// after it is retried until close.
     fn send(&self, job: Job) -> bool {
-        lock(&self.dispatch)
-            .as_ref()
-            .is_some_and(|d| d.send(job).is_ok())
+        let dispatch = lock(&self.dispatch);
+        let Some(d) = dispatch.as_ref() else {
+            return false;
+        };
+        if d.send(job).is_ok() {
+            return true;
+        }
+        if !self.lost.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "agentconnect: the runtime's dispatcher thread has stopped; deliveries wait until the runtime is closed"
+            );
+        }
+        false
     }
 
     fn finished(&self) {
@@ -167,7 +183,6 @@ fn prepare<'py>(
     d.set_item("payload", &delivery.payload)?;
     let reported = Mutex::new(Some((reported, stopped)));
     let weak = Arc::downgrade(boundary);
-    boundary.live.fetch_add(1, Ordering::SeqCst);
     let done = PyCFunction::new_closure(
         py,
         None,
@@ -206,8 +221,9 @@ fn prepare<'py>(
         py,
         None,
         None,
-        move |_a: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<bool> {
-            Ok(inbox.pending(seq))
+        move |a: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<bool> {
+            // Rule 2: the GIL goes before the inbox lock is taken.
+            Ok(a.py().detach(|| inbox.pending(seq)))
         },
     )?;
     let label = format!("{name}:{}", delivery.seq);
@@ -251,6 +267,9 @@ fn dispatcher(weak: Weak<Boundary>, rx: mpsc::Receiver<Job>) {
                         {
                             Ok(c) => {
                                 if let Ok(start) = c.getattr("start") {
+                                    // Counted once it will start: its
+                                    // report takes it off again.
+                                    boundary.live.fetch_add(1, Ordering::SeqCst);
                                     let _ = starts.append(start);
                                     boundary.handed.fetch_add(1, Ordering::SeqCst);
                                     let _ = call.send(c.unbind());
@@ -440,6 +459,7 @@ impl Runtime {
             live_zero: Notify::new(),
             batches: AtomicU64::new(0),
             handed: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&boundary);
         std::thread::Builder::new()
@@ -631,11 +651,13 @@ impl Runtime {
     }
 
     /// How the dispatcher crossed into Python: `{"batches": n,
-    /// "handed": n}` (one GIL acquisition per batch, rule 1).
+    /// "handed": n, "dispatcher_lost": bool}` (one GIL acquisition per
+    /// batch, rule 1; whether the dispatcher thread stopped early).
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let d = PyDict::new(py);
         d.set_item("batches", self.boundary.batches.load(Ordering::SeqCst))?;
         d.set_item("handed", self.boundary.handed.load(Ordering::SeqCst))?;
+        d.set_item("dispatcher_lost", self.boundary.lost.load(Ordering::SeqCst))?;
         Ok(d.unbind())
     }
 
