@@ -21,6 +21,10 @@
 //! - [`schemas`]: the schemas of the kinds that carry no content: controls,
 //!   Agent Cards and task cancellations (`agentconnect.schemas`)
 //!
+//! The engine's records (phase 2): [`store`] reads and writes the Python
+//! store's tables through the storage seam, typed, one table at a time as
+//! each path is ported.
+//!
 //! And the native storage (phase 1b): [`data_dir`] opens a data directory
 //! the Python runtime made, both databases under the same keys, with no
 //! migration; [`platform::SqlCipherStorage`] is the daemon database behind
@@ -69,3 +73,4 @@ pub mod platform;
 pub mod policy;
 pub mod relay;
 pub mod schemas;
+pub mod store;
