@@ -1,5 +1,8 @@
-"""Merging goes through GitHub's merge queue: the ruleset has the queue, CI runs
-on the queue's `merge_group` event, and the heavy optional jobs don't."""
+"""Merging works with or without a GitHub merge queue. The ruleset has no queue
+rule (GitHub offers merge queues to organisation-owned repositories only, and
+rejects the rule on a personal one) and requires an up-to-date branch; CI still
+runs on the queue's `merge_group` event, with the heavy optional jobs skipped,
+for a repository that has one."""
 
 from __future__ import annotations
 
@@ -11,17 +14,6 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[2]
 RULESET = json.loads((REPO / ".github" / "rulesets" / "main.json").read_text(encoding="utf-8"))
 CI = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-
-# The parameters of the `merge_queue` rule in GitHub's REST API: all are required.
-QUEUE_PARAMETERS = {
-    "check_response_timeout_minutes",
-    "grouping_strategy",
-    "max_entries_to_build",
-    "max_entries_to_merge",
-    "merge_method",
-    "min_entries_to_merge",
-    "min_entries_to_merge_wait_minutes",
-}
 
 
 def _rule(kind: str) -> dict[str, Any]:
@@ -37,21 +29,15 @@ def _jobs() -> dict[str, str]:
     return dict(zip(parts[1::2], parts[2::2], strict=True))
 
 
-def test_the_ruleset_has_a_merge_queue_that_squashes_one_pull_request_at_a_time() -> None:
-    queue = _rule("merge_queue")
-    assert set(queue) == QUEUE_PARAMETERS
-    assert queue["merge_method"] == "SQUASH"
-    assert queue["grouping_strategy"] == "ALLGREEN"
-    assert queue["min_entries_to_merge"] == queue["max_entries_to_merge"] == 1
-    assert queue["min_entries_to_merge_wait_minutes"] == 0
-    # Long enough for the slowest required job and a wait for its runner.
-    assert isinstance(queue["check_response_timeout_minutes"], int)
-    assert 45 <= queue["check_response_timeout_minutes"] <= 360
+def test_the_ruleset_has_no_merge_queue_rule() -> None:
+    """GitHub answers 422 "Invalid rule 'merge_queue'" for a personal repository."""
+    assert "merge_queue" not in {r["type"] for r in RULESET["rules"]}
 
 
-def test_the_queue_replaces_requiring_an_up_to_date_branch() -> None:
+def test_the_ruleset_requires_an_up_to_date_branch() -> None:
+    """With no queue, nothing else keeps main tested against its latest base."""
     checks = _rule("required_status_checks")
-    assert checks["strict_required_status_checks_policy"] is False
+    assert checks["strict_required_status_checks_policy"] is True
     assert checks["required_status_checks"] == [{"context": "ci-ok"}]
 
 
