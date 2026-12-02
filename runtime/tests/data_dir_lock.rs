@@ -129,3 +129,54 @@ fn each_kind_is_named_and_a_path_through_a_file_is_an_error() {
     ));
     assert!(matches!(DataDirLock::probe(&under), Err(LockError::Io(_))));
 }
+
+/// A symlink planted as the lock file, in a data directory that was once
+/// loose, is refused: the note never overwrites the link's target.
+#[test]
+fn a_symlink_planted_as_the_lock_is_refused_and_its_target_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let target = tmp.path().join("notes.txt");
+    std::fs::write(&target, "the user's own file\n").unwrap();
+    std::os::unix::fs::symlink(&target, dir.join(LOCK_FILE)).unwrap();
+
+    let err = DataDirLock::acquire(&dir, Holder::Daemon, true).unwrap_err();
+    assert!(matches!(err, LockError::Io(_)), "{err:?}");
+    assert!(matches!(DataDirLock::probe(&dir), Err(LockError::Io(_))));
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "the user's own file\n"
+    );
+}
+
+/// A lock file left looser than 0600 is tightened when the lock is taken.
+#[test]
+fn a_loose_lock_file_is_tightened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    drop(DataDirLock::acquire(dir, Holder::Daemon, true).unwrap());
+    let lock = dir.join(LOCK_FILE);
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o666)).unwrap();
+    drop(DataDirLock::acquire(dir, Holder::Daemon, true).unwrap());
+    assert_eq!(mode(&lock), 0o600);
+}
+
+/// A lock file that is no regular file (a FIFO here) is refused.
+#[test]
+fn a_lock_that_is_no_regular_file_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.join(LOCK_FILE))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let err = DataDirLock::acquire(dir, Holder::Daemon, true).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("not a regular file this user owns"),
+        "{err}"
+    );
+}

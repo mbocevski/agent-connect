@@ -156,6 +156,35 @@ fn io(e: &std::io::Error) -> LockError {
     LockError::Io(e.to_string())
 }
 
+/// Opens the lock file without following a symlink (`O_NOFOLLOW`), so a
+/// link planted as `daemon.lock` in a directory that was once loose can't
+/// make the note overwrite its target. It must be a regular file. With
+/// `owner` (this user's uid), it must also be that user's, and it is
+/// tightened to 0600.
+fn open_lock(path: &Path, create: bool, owner: Option<u32>) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || owner.is_some_and(|uid| meta.uid() != uid) {
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular file this user owns",
+            path.display()
+        )));
+    }
+    if owner.is_some() && meta.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 /// The holder's note: `(kind, pid)`, or `None` when it's missing or not
 /// one a runtime writes.
 fn note_of(file: &std::fs::File) -> Option<(Holder, String)> {
@@ -186,7 +215,8 @@ pub struct DataDirLock {
 
 impl DataDirLock {
     /// Take the lock on `dir`, creating it (0700) and the lock file (0600)
-    /// if need be. `note` writes this runtime's kind and pid in the file;
+    /// if need be. The lock file must be a regular file this user owns, not
+    /// a symlink; an existing one is tightened to 0600. `note` writes this runtime's kind and pid in the file;
     /// without it (a tool that is no runtime) the last note stays.
     ///
     /// # Errors
@@ -195,7 +225,7 @@ impl DataDirLock {
     /// [`LockError::Io`].
     pub fn acquire(dir: &Path, kind: Holder, note: bool) -> Result<Self, LockError> {
         use std::io::Write as _;
-        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -204,14 +234,10 @@ impl DataDirLock {
             .map_err(|e| io(&e))?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| io(&e))?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join(LOCK_FILE))
-            .map_err(|e| io(&e))?;
+        // Only the directory's owner (or root) could chmod it: its uid is
+        // this user's.
+        let me = std::fs::metadata(dir).map_err(|e| io(&e))?.uid();
+        let file = open_lock(&dir.join(LOCK_FILE), true, Some(me)).map_err(|e| io(&e))?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -245,11 +271,7 @@ impl DataDirLock {
     /// [`LockError::Access`] if this user can't open the lock file, or
     /// [`LockError::Io`].
     pub fn probe(dir: &Path) -> Result<(bool, Option<Holder>), LockError> {
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join(LOCK_FILE))
-        {
+        let file = match open_lock(&dir.join(LOCK_FILE), false, None) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

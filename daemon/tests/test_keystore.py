@@ -181,3 +181,51 @@ def test_the_data_dir_lock_note_is_informational(tmp_path: Path) -> None:
     with pytest.raises(DataDirLockedError, match=r"\(unknown\)"):
         DataDirLock(tmp_path / "data")
     held.release()
+
+
+def test_a_symlink_planted_as_the_lock_is_refused_and_its_target_kept(tmp_path: Path) -> None:
+    """In a data directory that was once loose, a link planted as the lock
+    file must not make the note overwrite its target."""
+    data = tmp_path / "data"
+    data.mkdir(mode=0o777)
+    data.chmod(0o777)
+    target = tmp_path / "notes.txt"
+    target.write_text("the user's own file\n")
+    (data / "daemon.lock").symlink_to(target)
+    with pytest.raises(OSError, match="Too many levels of symbolic links"):
+        DataDirLock(data)
+    with pytest.raises(OSError, match="Too many levels of symbolic links"):
+        DataDirLock.probe(data)
+    assert target.read_text() == "the user's own file\n"
+
+
+def test_a_lock_that_is_no_regular_file_is_refused(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    os.mkfifo(data / "daemon.lock", 0o600)
+    with pytest.raises(OSError, match="not a regular file this user owns"):
+        DataDirLock(data)
+
+
+def test_a_lock_another_user_owns_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    DataDirLock(tmp_path / "data").release()
+    real = os.fstat
+
+    def foreign(fd: int) -> os.stat_result:
+        st = list(real(fd))
+        st[stat.ST_UID] += 1
+        return os.stat_result(st)
+
+    monkeypatch.setattr("os.fstat", foreign)
+    with pytest.raises(OSError, match="not a regular file this user owns"):
+        DataDirLock(tmp_path / "data")
+
+
+def test_a_loose_lock_file_is_tightened(tmp_path: Path) -> None:
+    DataDirLock(tmp_path / "data").release()
+    lock = tmp_path / "data" / "daemon.lock"
+    lock.chmod(0o666)
+    DataDirLock(tmp_path / "data").release()
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
