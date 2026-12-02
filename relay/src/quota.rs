@@ -95,8 +95,9 @@ pub struct ClientIp {
     pub header: Option<HeaderName>,
     /// The proxies whose header is believed.
     pub trusted_proxies: Vec<Cidr>,
-    /// How many proxies append to the header: the client is the entry this
-    /// many places from the right.
+    /// How many proxies append to the header: the client is the first entry
+    /// from the right, within this many, that isn't a trusted proxy's address,
+    /// else the entry this many places from the right.
     pub hops: usize,
 }
 
@@ -131,11 +132,15 @@ pub enum ClientIpWarning {
 impl ClientIp {
     /// The client address, and a warning when the request suggests a
     /// misconfiguration. Without a configured header, or from a peer that
-    /// isn't a trusted proxy, it is the peer. Otherwise it is the entry
-    /// [`ClientIp::hops`] places from the right of the header (each proxy
-    /// appends the address it saw), so entries a client writes itself are
-    /// never used, even by a client inside a trusted block. A header too
-    /// short or unreadable at that place gives the peer.
+    /// isn't a trusted proxy, it is the peer. Otherwise it is picked by
+    /// [`forwarded_client`]: walking from the right through at most
+    /// [`ClientIp::hops`] entries (each proxy appends the address it saw), the
+    /// first that isn't a trusted proxy's, else the entry `hops` places from
+    /// the right. Entries a client writes itself lie further left and are
+    /// never used, even by a client inside a trusted block, and a request that
+    /// came through fewer proxies than `hops` still names its own client.
+    /// A header unreadable at that place, or all trusted proxies and too
+    /// short, gives the peer.
     #[must_use]
     pub fn resolve(
         &self,
@@ -161,7 +166,7 @@ impl ClientIp {
             return (peer, warning);
         }
         let values = headers.get_all(name).iter().filter_map(|v| v.to_str().ok());
-        match forwarded_client(values, name.as_str() == "forwarded", self.hops) {
+        match forwarded_client(values, name.as_str() == "forwarded", self.hops, trusted) {
             Some(ip) => (Some(ip), None),
             None => (peer, Some(ClientIpWarning::Unreadable)),
         }
@@ -413,11 +418,18 @@ mod tests {
 
     /// `testdata/client-entry.json`, which the core and the directory run too.
     #[test]
-    fn the_client_is_the_entry_at_the_hop_count() {
+    fn the_client_is_picked_from_the_right_past_trusted_proxies() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/client-entry.json");
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let peer = Some(ip("127.0.0.1"));
+        let blocks: Vec<String> = raw["trusted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| format!("{}/32", v.as_str().unwrap()))
+            .collect();
+        let blocks: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        let peer = Some(ip("10.0.0.5"));
         for c in raw["cases"].as_array().unwrap() {
             let name = if c["forwarded"].as_bool().unwrap() {
                 "forwarded"
@@ -431,7 +443,7 @@ mod tests {
                 .map(|v| v.as_str().unwrap())
                 .collect();
             let hops = usize::try_from(c["hops"].as_u64().unwrap()).unwrap();
-            let got = behind(name, &["127.0.0.1/32"], hops).resolve(peer, &headers(name, &values));
+            let got = behind(name, &blocks, hops).resolve(peer, &headers(name, &values));
             let want = match c["client"].as_str() {
                 Some(client) => (Some(ip(client)), None),
                 None => (peer, Some(ClientIpWarning::Unreadable)),
@@ -528,12 +540,19 @@ mod tests {
         // Several header lines are one list.
         let h = headers(XFF, &["1.1.1.1", "203.0.113.9"]);
         assert_eq!(one.resolve(peer, &h), (Some(ip("203.0.113.9")), None));
-        // Two proxies (a CDN, then nginx): the second entry from the right.
+        // Two proxies (a CDN, then nginx): the second entry from the right,
+        // past the trusted proxy on the right.
         let two = behind(XFF, &["10.0.0.0/8"], 2);
-        let h = headers(XFF, &["1.1.1.1, 203.0.113.9, 192.0.2.80"]);
+        let h = headers(XFF, &["1.1.1.1, 203.0.113.9, 10.0.0.2"]);
         assert_eq!(two.resolve(peer, &h), (Some(ip("203.0.113.9")), None));
-        // Too short, or junk at that place: the peer, with a warning.
-        let h = headers(XFF, &["203.0.113.9"]);
+        // A request that came through one proxy only (an origin reachable
+        // another way): its entry is the client, and the first entry the
+        // client wrote is not used.
+        let h = headers(XFF, &["1.1.1.1, 203.0.113.9"]);
+        assert_eq!(two.resolve(peer, &h), (Some(ip("203.0.113.9")), None));
+        // Too short with only trusted proxies, or junk at that place: the
+        // peer, with a warning.
+        let h = headers(XFF, &["10.0.0.2"]);
         assert_eq!(
             two.resolve(peer, &h),
             (peer, Some(ClientIpWarning::Unreadable))

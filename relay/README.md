@@ -287,10 +287,13 @@ AC_RELAY_TRUSTED_PROXIES=127.0.0.1/32
 
 The header is believed only on connections from the trusted proxies, so a
 client that reaches the port directly can't choose its own bucket. The
-client is the entry `AC_RELAY_PROXY_HOPS` places from the right (one per
-proxy that appends to the header). Entries a client writes itself are
-further left and never used, even from inside a trusted block. Above 1 the
-relay believes the entry that many places from the right, so every hop's
+client is the first entry from the right, within `AC_RELAY_PROXY_HOPS`
+entries (one per proxy that appends to the header), that isn't in
+`AC_RELAY_TRUSTED_PROXIES`, else the entry that many places from the right.
+Entries a client writes itself are further left and never used, even from
+inside a trusted block, and a request that came through fewer proxies than
+that (an origin reachable another way) still names its own client. Above 1
+the relay believes that entry, so every hop's
 addresses must belong to proxies only you use. Behind a CDN, don't list its
 ranges or raise the hop count: anyone sending from inside them (an edge
 worker, say) could reach your proxy directly and choose that entry. Let
@@ -301,8 +304,9 @@ authenticate the CDN's origin pulls where it offers that, and run the relay
 at `AC_RELAY_PROXY_HOPS=1` trusting only your proxy
 ([docs/relay-operations.md](../docs/relay-operations.md) has an example). `ip:port`, `[v6]` and `[v6]:port` entries are
 read (a port is 0 to 65535, and an IPv6 address needs brackets to carry one; the directory picks and reads the entry the same way, from one shared function and one table of cases), and so are RFC 7239 `for=` values with `AC_RELAY_CLIENT_IP_HEADER=forwarded`.
-A header too short for the hop count, or with no address at that place,
-counts as the proxy's address and logs a warning once. A request that
+A header that is all trusted proxies and shorter than the hop count, or
+with no address where the walk reads, counts as the proxy's address and logs
+a warning once. A request that
 carries the header (or `X-Forwarded-For` or `Forwarded`) from a peer outside
 `AC_RELAY_TRUSTED_PROXIES` is served as that peer and logs a warning once,
 without an address: the usual cause is a proxy listed by the wrong address,

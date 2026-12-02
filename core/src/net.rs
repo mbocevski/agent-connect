@@ -102,31 +102,46 @@ pub fn parse_forwarded_node(s: &str) -> Option<IpAddr> {
     v4.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
 }
 
-/// The client address in a forwarded-address header: the entry exactly `hops`
-/// places from the right, read with [`parse_forwarded_node`]. `values` are
+/// The client address in a forwarded-address header. Each trusted proxy
+/// appends the address it saw, so the walk goes from the right through at
+/// most `hops` entries, and the client is the first entry that isn't a trusted
+/// proxy's address (`is_trusted`). If every entry in that window is a trusted
+/// proxy's, it is the entry `hops` places from the right: a client inside a
+/// trusted block can't choose its entry by prepending, and entries to the left
+/// of the window are never read. A request that came through fewer proxies
+/// than `hops` (an origin reachable another way) still names its client by the
+/// first untrusted entry, never a leftmost one the client wrote. `values` are
 /// the header's lines in order, each a comma-separated list; together they
-/// count as one list. Each trusted proxy appends the address it saw, so
-/// entries a client writes itself lie to the left and are never used, even
-/// by a client inside a trusted block. With `rfc7239` each entry is an
-/// RFC 7239 `Forwarded` element (its `for=` value); otherwise it is a bare
-/// address, as `X-Forwarded-For` has it. `None` when the header has fewer than
-/// `hops` entries (a `hops` of 0 counts as 1) or that entry isn't an address:
-/// the caller falls back to the connecting peer. The relay's and the
-/// directory's rate limits both pick the client with this.
+/// count as one list. With `rfc7239` each entry is an RFC 7239 `Forwarded`
+/// element (its `for=` value); otherwise it is a bare address, as
+/// `X-Forwarded-For` has it. `None` when an entry met in the walk isn't an
+/// address, or the header is shorter than `hops` and all of it is trusted
+/// proxies (a `hops` of 0 counts as 1): the caller falls back to the
+/// connecting peer. The relay's and the directory's rate limits both pick the
+/// client with this.
 #[must_use]
 pub fn forwarded_client<'a>(
     values: impl IntoIterator<Item = &'a str>,
     rfc7239: bool,
     hops: usize,
+    is_trusted: impl Fn(IpAddr) -> bool,
 ) -> Option<IpAddr> {
     let entries: Vec<&str> = values.into_iter().flat_map(|v| v.split(',')).collect();
-    let entry = entries.get(entries.len().checked_sub(hops.max(1))?)?;
-    let node = if rfc7239 {
-        forwarded_for(entry)?
-    } else {
-        entry.trim()
-    };
-    parse_forwarded_node(node)
+    let hops = hops.max(1);
+    let mut last = None;
+    for entry in entries.iter().rev().take(hops) {
+        let node = if rfc7239 {
+            forwarded_for(entry)?
+        } else {
+            entry.trim()
+        };
+        let ip = parse_forwarded_node(node)?;
+        if !is_trusted(ip) {
+            return Some(ip);
+        }
+        last = Some(ip);
+    }
+    if entries.len() >= hops { last } else { None }
 }
 
 /// The `for=` value of one RFC 7239 element (`for=192.0.2.1;proto=https`).
@@ -216,11 +231,17 @@ mod tests {
 
     /// `testdata/client-entry.json`, which the relay and the directory also run.
     #[test]
-    fn the_client_is_the_entry_at_the_hop_count() {
+    fn the_client_is_picked_from_the_right_past_trusted_proxies() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/client-entry.json");
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let trusted: Vec<IpAddr> = raw["trusted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().parse().unwrap())
+            .collect();
         let cases = raw["cases"].as_array().unwrap();
-        assert!(cases.len() > 20);
+        assert!(cases.len() > 25);
         for c in cases {
             let values: Vec<&str> = c["values"]
                 .as_array()
@@ -234,6 +255,7 @@ mod tests {
                 values.iter().copied(),
                 c["forwarded"].as_bool().unwrap(),
                 hops,
+                |ip| trusted.contains(&ip),
             );
             assert_eq!(got, want, "{}", c["why"]);
         }
@@ -243,7 +265,12 @@ mod tests {
     fn zero_hops_counts_as_one() {
         let ip: IpAddr = "198.51.100.1".parse().unwrap();
         assert_eq!(
-            forwarded_client(["192.0.2.1, 198.51.100.1"], false, 0),
+            forwarded_client(["192.0.2.1, 198.51.100.1"], false, 0, |_| false),
+            Some(ip)
+        );
+        // Trusting everything, one hop: the last entry.
+        assert_eq!(
+            forwarded_client(["192.0.2.1, 198.51.100.1"], false, 0, |_| true),
             Some(ip)
         );
     }

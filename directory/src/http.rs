@@ -97,6 +97,9 @@ struct App<S: Store> {
     /// Whether the operator has been told about a forwarded client address
     /// from a peer that isn't a trusted proxy.
     warned_untrusted_proxy: AtomicBool,
+    /// Whether the operator has been told about a trusted proxy's header
+    /// that gave no client address.
+    warned_unreadable_header: AtomicBool,
 }
 
 type Shared<S> = Arc<App<S>>;
@@ -655,40 +658,58 @@ async fn fallback<S: Store>(State(app): State<Shared<S>>, headers: HeaderMap) ->
     )
 }
 
-/// The client address used for rate limiting: from the trusted proxy
-/// header if configured (the entry `trusted_hops` places from the right, as
-/// the relay picks it), else the TCP peer. Also whether the request
-/// names a client (the header, `X-Forwarded-For` or `Forwarded`) while its
-/// peer is outside the trusted proxies, which suggests a proxy that isn't
-/// listed.
-fn client_ip(req: &Request, config: &HttpConfig) -> (Option<IpAddr>, bool) {
+/// What [`client_ip`] noticed that the operator should hear about once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientIpNotice {
+    /// The request names a client (the header, `X-Forwarded-For` or
+    /// `Forwarded`) while its peer is outside the trusted proxies, which
+    /// suggests a proxy that isn't listed.
+    UntrustedPeer,
+    /// The trusted proxy's header was too short, or had an entry that isn't
+    /// an address, so the request counts as the proxy's.
+    Unreadable,
+}
+
+/// The client address used for rate limiting: from the trusted proxy header
+/// if configured, picked as the relay picks it (`forwarded_client`: from the
+/// right, within `trusted_hops` entries, the first that isn't a trusted
+/// proxy's address, else the entry `trusted_hops` from the right), else the TCP
+/// peer.
+fn client_ip(req: &Request, config: &HttpConfig) -> (Option<IpAddr>, Option<ClientIpNotice>) {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
     let trusted = |ip: IpAddr| config.trusted_proxies.iter().any(|c| c.contains(ip));
     let Some(name) = &config.client_ip_header else {
-        return (peer, false);
+        return (peer, None);
     };
     if !peer.is_some_and(trusted) {
         let headers = req.headers();
         let names_a_client = headers.contains_key(name)
             || headers.contains_key("x-forwarded-for")
             || headers.contains_key("forwarded");
-        return (peer, peer.is_some() && names_a_client);
+        let notice = (peer.is_some() && names_a_client).then_some(ClientIpNotice::UntrustedPeer);
+        return (peer, notice);
     }
-    // Each trusted proxy appends the address it saw, so the client is the
-    // entry `trusted_hops` places from the right and entries a client writes
-    // itself are never used, even from inside a trusted block (SR-22). It is
-    // picked and read as the relay does (`agentconnect_core::net`); a header
-    // too short, or an entry that isn't an address, counts against the peer.
+    // Each trusted proxy appends the address it saw: the first entry from the
+    // right that isn't a trusted proxy's is the client, and entries a client
+    // writes itself lie further left and are never used, even from inside a
+    // trusted block (SR-22).
     let values = req
         .headers()
         .get_all(name)
         .iter()
         .filter_map(|v| v.to_str().ok());
-    let key = forwarded_client(values, name.as_str() == "forwarded", config.trusted_hops);
-    (key.or(peer), false)
+    match forwarded_client(
+        values,
+        name.as_str() == "forwarded",
+        config.trusted_hops,
+        trusted,
+    ) {
+        Some(ip) => (Some(ip), None),
+        None => (peer, Some(ClientIpNotice::Unreadable)),
+    }
 }
 
 /// The rate-limit key a request was counted under, for the handlers' own
@@ -738,15 +759,29 @@ async fn guard<S: Store>(State(app): State<Shared<S>>, mut req: Request, next: N
             .map(MatchedPath::as_str),
     );
     let method = method_label(req.method());
-    let (key, from_untrusted_proxy) = client_ip(&req, &app.config);
-    if from_untrusted_proxy && !app.warned_untrusted_proxy.swap(true, Ordering::Relaxed) {
-        // Never with an address: the peer and the client are not logged.
-        tracing::warn!(
-            "a request carries a client-address header (X-Forwarded-For or Forwarded) from a \
-             peer outside AC_DIRECTORY_TRUSTED_PROXIES: the header is ignored, so every client \
-             behind that proxy shares its rate limits and its connection cap; list the proxy's \
-             address as the directory sees it (behind Docker, the bridge gateway, not 127.0.0.1)"
-        );
+    let (key, notice) = client_ip(&req, &app.config);
+    // Never with an address: the peer and the client are not logged.
+    match notice {
+        Some(ClientIpNotice::UntrustedPeer)
+            if !app.warned_untrusted_proxy.swap(true, Ordering::Relaxed) =>
+        {
+            tracing::warn!(
+                "a request carries a client-address header (X-Forwarded-For or Forwarded) from \
+                 a peer outside AC_DIRECTORY_TRUSTED_PROXIES: the header is ignored, so every \
+                 client behind that proxy shares its rate limits and its connection cap; list \
+                 the proxy's address as the directory sees it (behind Docker, the bridge \
+                 gateway, not 127.0.0.1)"
+            );
+        }
+        Some(ClientIpNotice::Unreadable)
+            if !app.warned_unreadable_header.swap(true, Ordering::Relaxed) =>
+        {
+            tracing::warn!(
+                "a trusted proxy's client-address header has no address at \
+                 AC_DIRECTORY_TRUSTED_HOPS from the right; the request counts as the proxy's"
+            );
+        }
+        _ => {}
     }
     req.extensions_mut().insert(ClientKey(key));
     let limited = app.dir.rate_check(key, class_of(route, &req));
@@ -788,6 +823,7 @@ pub fn metrics_app<S: Store>(dir: Arc<Directory<S>>) -> Router {
         dir,
         config: HttpConfig::default(),
         warned_untrusted_proxy: AtomicBool::new(false),
+        warned_unreadable_header: AtomicBool::new(false),
     });
     Router::new()
         .route("/metrics", get(metrics::<S>))
@@ -806,6 +842,7 @@ pub fn app<S: Store>(dir: Arc<Directory<S>>, config: HttpConfig) -> Router {
         dir,
         config,
         warned_untrusted_proxy: AtomicBool::new(false),
+        warned_unreadable_header: AtomicBool::new(false),
     });
     let router = Router::new()
         .route("/", get(home::<S>))
@@ -879,12 +916,19 @@ mod tests {
     }
 
     /// `testdata/client-entry.json`, which the core and the relay also run:
-    /// the same headers and hop counts name the same client here.
+    /// the same headers, trusted proxies and hop counts name the same client
+    /// here.
     #[test]
-    fn the_client_is_the_entry_at_the_hop_count() {
+    fn the_client_is_picked_from_the_right_past_trusted_proxies() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/client-entry.json");
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let trusted: Vec<crate::config::Cidr> = raw["trusted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| crate::config::Cidr::parse(&format!("{}/32", v.as_str().unwrap())).unwrap())
+            .collect();
         let peer: SocketAddr = "10.0.0.5:4000".parse().unwrap();
         for c in raw["cases"].as_array().unwrap() {
             let name = if c["forwarded"].as_bool().unwrap() {
@@ -900,19 +944,15 @@ mod tests {
             req.extensions_mut().insert(ConnectInfo(peer));
             let config = HttpConfig {
                 client_ip_header: Some(HeaderName::from_static(name)),
-                trusted_proxies: vec![crate::config::Cidr::parse("10.0.0.0/8").unwrap()],
+                trusted_proxies: trusted.clone(),
                 trusted_hops: usize::try_from(c["hops"].as_u64().unwrap()).unwrap(),
                 ..HttpConfig::default()
             };
-            let want = c["client"]
-                .as_str()
-                .map_or(peer.ip(), |s| s.parse().unwrap());
-            assert_eq!(
-                client_ip(&req, &config),
-                (Some(want), false),
-                "{}",
-                c["why"]
-            );
+            let want = match c["client"].as_str() {
+                Some(s) => (Some(s.parse().unwrap()), None),
+                None => (Some(peer.ip()), Some(ClientIpNotice::Unreadable)),
+            };
+            assert_eq!(client_ip(&req, &config), want, "{}", c["why"]);
         }
     }
 

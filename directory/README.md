@@ -116,7 +116,7 @@ give the supervisor a longer stop timeout too (`docker stop -t`,
 | `AC_DIRECTORY_TOKEN_KEYS` | required | Comma-separated operator token public keys (`DK.pub`, base64url): one, or two while rotating. Tokens, revocations and the well-known file use them. A stored listing whose token is under a key no longer listed counts as expired (`410 Gone`, out of search and the index), as knockers would refuse it: issue new tokens before you drop the old key. The directory records each listing's token key at publish and leaves out the unlisted ones in its queries; listings stored before it recorded keys are read once by maintenance. |
 | `AC_DIRECTORY_CLIENT_IP_HEADER` | none | A header reverse proxies append the client address to, for rate limiting. Believed only on connections from `AC_DIRECTORY_TRUSTED_PROXIES`, which it requires. |
 | `AC_DIRECTORY_TRUSTED_PROXIES` | none | Comma-separated address blocks (`10.0.0.0/8`, `::1`) of the reverse proxies whose client-address header is believed. Blocks broader than /8 (IPv4) or /32 (IPv6), `/0` included, are refused. Write IPv4 proxies as IPv4 blocks: a peer on an IPv4-mapped IPv6 address is matched as IPv4. List your own proxies, not a CDN's shared ranges: anyone sending from such a range is believed as a proxy. |
-| `AC_DIRECTORY_TRUSTED_HOPS` | `1` | How many proxies append to the client-address header, the connecting one included (1 to 8). The client is the entry exactly this many places from the right, picked as the relay picks it (`AC_RELAY_PROXY_HOPS`); a header with fewer entries, or an entry that isn't an address, counts against the connecting proxy. The entries to its left are never used. Above 1 the entry that many places from the right is believed, so every hop's addresses must belong to proxies only you use. Behind a CDN, keep it at 1 (see "Behind a CDN"). |
+| `AC_DIRECTORY_TRUSTED_HOPS` | `1` | How many proxies append to the client-address header, the connecting one included (1 to 8). Walking the header from the right through at most this many entries, the client is the first one that isn't in `AC_DIRECTORY_TRUSTED_PROXIES`, else the entry this many places from the right; the relay picks it the same way (`AC_RELAY_PROXY_HOPS`). The entries to the left of that window are never used, so a request that came through fewer proxies than this (an origin reachable another way) still names its own client. A header that is all trusted proxies and shorter than this, or an entry in the walk that isn't an address, counts against the connecting proxy (logged once, without an address). Above 1 the entry that many places from the right is believed, so every hop's addresses must belong to proxies only you use. Behind a CDN, keep it at 1 (see "Behind a CDN"). |
 | `AC_DIRECTORY_TRUST_ANY_PROXY` | unset | `1` allows the broad blocks above. |
 | `AC_DIRECTORY_METRICS_ADDR` | `127.0.0.1:9092` | The operator's listener: `/metrics` and `/healthz`, without the public listener's connection caps; `healthcheck` probes it. The public listener has no `/metrics`. In a container, set it to an address only your monitoring network reaches. Two directories on one host collide on the default port, and a directory that can't bind it exits at start: give each its own. |
 | `AC_DIRECTORY_SHUTDOWN_GRACE_SECS` | `8` | After SIGTERM or SIGINT, how long open connections may hold the exit up (1 to 3600 seconds). |
@@ -233,10 +233,11 @@ AC_DIRECTORY_TRUSTED_PROXIES=127.0.0.1/32
 The header is ignored on any other connection, so a client that reaches the
 port directly can't choose its own bucket. Behind a chain of your own
 proxies, list every hop's block and set `AC_DIRECTORY_TRUSTED_HOPS` to how
-many there are: the client is the entry that many places from the right,
-as in the relay. Above 1 it believes that entry, so every hop's addresses
-must belong to proxies only you use: anyone who can send from a listed
-address can write the entries behind it.
+many there are: the client is the first entry from the right, within that
+many, that isn't a trusted proxy's address (else the entry that many places
+from the right), as in the relay. Above 1 it believes that entry, so every
+hop's addresses must belong to proxies only you use: anyone who can send from
+a listed address can write the entries behind it.
 
 #### Behind a CDN
 
