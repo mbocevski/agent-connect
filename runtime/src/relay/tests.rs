@@ -940,3 +940,73 @@ async fn frames_the_link_drops_end_their_callers() {
     link.stop();
     assert_eq!(ack.await, down.map(|_: Value| ()));
 }
+
+/// A connection that writes the handshake, then never finishes a write:
+/// a socket stuck under the relay's backpressure.
+struct Stuck(crate::platform::MemoryConnection, usize);
+
+impl Connection for Stuck {
+    async fn send(&mut self, frame: String) -> Result<(), TransportError> {
+        if self.1 == 0 {
+            return std::future::pending().await;
+        }
+        self.1 -= 1;
+        self.0.send(frame).await
+    }
+
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        self.0.recv().await
+    }
+}
+
+struct StuckTransport(MemoryTransport);
+
+impl Transport for StuckTransport {
+    type Conn = Stuck;
+
+    async fn connect(&self, url: &str) -> Result<Stuck, TransportError> {
+        self.0.connect(url).await.map(|c| Stuck(c, 1))
+    }
+
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.0.request(request).await
+    }
+}
+
+/// A write the connection never finishes ends at the deadline: `send()`
+/// never waits longer than [`REQUEST_TIMEOUT`].
+#[tokio::test]
+async fn a_write_that_never_finishes_ends_at_the_deadline() {
+    let w = world("relay-stuck");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, _frames) = mpsc::channel(FRAME_QUEUE);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(StuckTransport(transport)),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-stuck-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    tokio::spawn(async move { runner.run().await });
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let l = Arc::clone(&link);
+    let sent = tokio::spawn(async move { l.send(&json!({"t": "ack"})).await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!sent.is_finished());
+    w.timer.advance(REQUEST_TIMEOUT);
+    assert_eq!(
+        sent.await.unwrap(),
+        Err(RelayError::NotConnected("relay write timed out".into()))
+    );
+}
