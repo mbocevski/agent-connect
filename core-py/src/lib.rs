@@ -596,6 +596,11 @@ impl ReplayLedger {
         guarded(|| core::ledger::ReplayLedger::seen(&self.inner, id, key_package_ref).map_err(err))
     }
 
+    /// Whether `key_package_ref` is remembered, whatever id it came with.
+    fn seen_ref(&self, key_package_ref: &[u8]) -> PyResult<bool> {
+        guarded(|| core::ledger::ReplayLedger::seen_ref(&self.inner, key_package_ref).map_err(err))
+    }
+
     /// `[(id, key_package_ref, forget_after)]`, for the daemon to persist
     /// in its encrypted store. It MUST persist them.
     fn entries<'py>(

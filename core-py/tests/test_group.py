@@ -666,3 +666,15 @@ def test_an_unchecked_commit_is_rejected_by_honest_members(rng: random.Random) -
     # The owner may hand over ownership; C (still at A's epoch) accepts.
     assert c.process(gid, grab["commit"])["type"] == "commit"
     assert json.loads(c.policy(gid))["owner"] == b.identity
+
+
+def test_a_ledger_looks_a_key_package_up_without_an_id(rng: random.Random) -> None:
+    """`seen_ref` decides by the KeyPackage alone: a request id the sender picked
+    can't make a request look like a copy, which `seen` (id or ref) would."""
+    ledger = ac.ReplayLedger()
+    id_a, ref_a = rng.randbytes(16), rng.randbytes(32)
+    ledger.insert(id_a, ref_a, 100)
+    assert ledger.seen_ref(ref_a)
+    ref_b = rng.randbytes(32)
+    assert not ledger.seen_ref(ref_b)
+    assert ledger.seen(id_a, ref_b)  # the id alone is enough for seen, never for seen_ref

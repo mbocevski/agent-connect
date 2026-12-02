@@ -4226,12 +4226,7 @@ class Engine:
         except (ValueError, KeyError, TypeError, ac.AgentConnectError, ac.CoreError):
             return False
         ref = again.key_package_ref
-        # The ledger matches on the id or the KeyPackage: an id of zeros, which
-        # no entry has (they are hashes), leaves the KeyPackage to decide.
-        no_id = bytes(len(replay.entry_key("join", "")))
-        return (
-            self._join_ledger.seen(no_id, ref) or self.store.open_approval_for(b64(ref)) is not None
-        )
+        return self._join_ledger.seen_ref(ref) or self.store.open_approval_for(b64(ref)) is not None
 
     async def _count_join_failure(
         self, group_id: str, invite_id: str, reason: str = JOIN_FAILURES

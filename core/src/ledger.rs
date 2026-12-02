@@ -44,6 +44,15 @@ pub trait ReplayLedger {
     /// The backing store's error.
     fn seen(&self, id: &[u8], key_package_ref: &[u8]) -> Result<bool>;
 
+    /// Whether `key_package_ref` is remembered, whatever request id it came
+    /// with. For telling a copy of a request already taken from one that
+    /// merely carries an id the sender picked.
+    ///
+    /// # Errors
+    ///
+    /// The backing store's error.
+    fn seen_ref(&self, key_package_ref: &[u8]) -> Result<bool>;
+
     /// Remembers both until `forget_after` (Unix seconds).
     ///
     /// # Errors
@@ -187,6 +196,10 @@ impl ReplayLedger for MemoryLedger {
         Ok(self.ids.contains_key(id) || self.refs.contains_key(key_package_ref))
     }
 
+    fn seen_ref(&self, key_package_ref: &[u8]) -> Result<bool> {
+        Ok(self.refs.contains_key(key_package_ref))
+    }
+
     fn remember(&mut self, id: &[u8], key_package_ref: &[u8], forget_after: u64) -> Result<()> {
         self.insert(id.to_vec(), key_package_ref.to_vec(), forget_after)
     }
@@ -235,6 +248,23 @@ mod tests {
         remember_once(&mut ledger, &r[0].0, &r[0].1, 300).unwrap();
         ledger.purge(301);
         assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn a_ref_is_looked_up_without_an_id() {
+        let r = ids("ledger-seen-ref", 3);
+        let mut ledger = MemoryLedger::default();
+        remember_once(&mut ledger, &r[0].0, &r[0].1, 100).unwrap();
+        assert!(ledger.seen_ref(&r[0].1).unwrap());
+        // Another ref is not seen, and neither is a ref under a remembered id:
+        // an id the sender picked can't make a request look like a copy.
+        assert!(!ledger.seen_ref(&r[1].1).unwrap());
+        assert!(ledger.seen(&r[0].0, &r[1].1).unwrap());
+        assert!(!ledger.seen_ref(&r[2].1).unwrap());
+        // An empty id matches nothing, and a purge forgets the ref.
+        assert!(!ledger.seen(&[], &r[1].1).unwrap());
+        ledger.purge(101);
+        assert!(!ledger.seen_ref(&r[0].1).unwrap());
     }
 
     #[test]
