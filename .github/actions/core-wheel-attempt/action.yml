@@ -38,7 +38,15 @@ runs:
         MANYLINUX: ${{ inputs.manylinux }}
         OUT_DIR: ${{ inputs.out-dir }}
       run: |
-        image="quay.io/pypa/manylinux_${MANYLINUX}_$(uname -m):latest"
+        # The image by its digest (scripts/wheel-build-pins.txt), never by a
+        # tag that moves: a pull checks the content against it.
+        key="manylinux_${MANYLINUX}_$(uname -m)"
+        digest=$(awk -v key="$key" '$1 == key { print $2 }' scripts/wheel-build-pins.txt)
+        if [ -z "$digest" ]; then
+          echo "::error::scripts/wheel-build-pins.txt has no digest for $key"
+          exit 1
+        fi
+        image="quay.io/pypa/${key}@${digest}"
         docker pull "$image"
         home="$GITHUB_WORKSPACE/.container-home"
         status=0

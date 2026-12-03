@@ -128,34 +128,3 @@ def test_the_pinned_version_meets_core_pys_build_requirement() -> None:
     assert m is not None, "core-py's maturin requirement changed shape: update this test"
     pinned = _release_tuple(_pins(PINS)["version"])
     assert _release_tuple(m.group(1)) <= pinned < (int(m.group(2)),)
-
-
-def _workflow_lines() -> list[tuple[str, str]]:
-    workflows = ROOT / ".github" / "workflows"
-    return [
-        (name, line.strip())
-        for name in ("release.yml", "repro.yml")
-        for line in (workflows / name).read_text(encoding="utf-8").splitlines()
-        if not line.strip().startswith("#")
-    ]
-
-
-def test_the_release_builds_run_no_maturin_but_the_pinned_one() -> None:
-    """The core wheel, its sdist and the wheel built from that sdist: no build
-    may fetch maturin itself (a PEP 517 build of the core package resolves it
-    from PyPI, unpinned), so scripts/maturin-pins.txt stays the only pin."""
-    lines = _workflow_lines()
-    for name, line in lines:
-        where = f"{name}: {line}"
-        if line.startswith("for ") and ".tar.gz" in line:
-            # A loop that builds wheels from sdists with `uv build`.
-            assert "agentconnect_core" not in line, where
-        if "uv build" in line or "pip " in line:
-            for named in ("agentconnect-core", "agentconnect_core", "maturin"):
-                assert named not in line, where
-        for call in re.findall(r"(\S*maturin)\s+(?:build|sdist|develop|publish|upload)\b", line):
-            assert call == '"$bin/maturin"', where
-        assert "PyO3/maturin" not in line, where
-    for workflow in ("release.yml", "repro.yml"):
-        installs = [line for name, line in lines if name == workflow]
-        assert 'scripts/install-maturin.sh "$bin"' in installs, workflow
