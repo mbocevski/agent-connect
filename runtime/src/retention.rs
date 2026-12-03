@@ -136,3 +136,36 @@ pub fn trim(
     host.purge_settled(now - HOP_MEMORY_SECS)?;
     Ok(true)
 }
+
+/// The runtime's side of forgetting what only a redelivery needs.
+pub trait Forgetting {
+    /// Forget the hop-memory rows stamped before `before`
+    /// (`store.forget_hops`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn forget_hops(&self, before: i64) -> Result<(), Failure>;
+
+    /// Purge the core journal's tombstones of entries consumed before
+    /// `before` (`client.journal_purge`).
+    ///
+    /// # Errors
+    ///
+    /// The core's failure, which [`forget`] ignores.
+    fn journal_purge(&self, before: i64) -> agentconnect_core::Result<u64>;
+}
+
+/// Forget a message's hop and task rows, and the core journal's tombstones,
+/// once the relay can no longer redeliver it ([`HOP_MEMORY_SECS`];
+/// `Engine._forget_old`). The core failing to purge is ignored, as the
+/// Python suppresses it: the next pass tries again.
+///
+/// # Errors
+///
+/// The store's failure.
+pub fn forget(host: &dyn Forgetting, now: i64) -> Result<(), Failure> {
+    host.forget_hops(now - HOP_MEMORY_SECS)?;
+    let _ = host.journal_purge(now - HOP_MEMORY_SECS);
+    Ok(())
+}
