@@ -115,3 +115,4 @@ pub mod runner;
 pub mod schemas;
 pub mod settle;
 pub mod store;
+pub mod violations;

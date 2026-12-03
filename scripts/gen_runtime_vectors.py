@@ -90,6 +90,7 @@ DELIVER_OUT = ROOT / "testdata" / "runtime-deliver.json"
 EMIT_OUT = ROOT / "testdata" / "runtime-emit.json"
 NOTIFY_OUT = ROOT / "testdata" / "runtime-notify.json"
 RETENTION_OUT = ROOT / "testdata" / "runtime-retention.json"
+VIOLATIONS_OUT = ROOT / "testdata" / "runtime-violations.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -4419,6 +4420,101 @@ def _inbox_purge_vectors(rng: random.Random) -> list[dict[str, Any]]:
     return out
 
 
+class _Retaining(_Overrides):
+    """The policy's settings, and the retention it runs (as no-ops)."""
+
+    def task_states_purge(self, _before: int) -> None:
+        pass
+
+    def audit_purge(self, _before: int, _keep: int) -> None:
+        pass
+
+    def transcript_groups(self) -> list[str]:
+        return []
+
+
+def _violation_state(policy: Any) -> list[list[Any]]:
+    return [
+        [g, s, list(times), policy._alerted.get((g, s))]
+        for (g, s), times in policy._violations.items()
+    ]
+
+
+def violations_vectors() -> dict[str, Any]:
+    """Sequences of ``SafetyPolicy.violation``, ``.violations``,
+    ``.forget_group`` and ``.purge`` on two groups, for
+    ``testdata/runtime-violations.json``."""
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect import policy as policy_module  # noqa: PLC0415
+
+    rng = random.Random(SEED + 16)  # noqa: S311 - test vectors, not secrets
+    reasons = [*sorted(policy_module.VIOLATIONS), "rate", "duplicate", "unknown"]
+    sequences = []
+    for _ in range(40):
+        max_tracked = rng.choice([policy_module.MAX_TRACKED, 2, 3])
+        clock = FakeClock()
+        store = _Retaining()
+        steps: list[dict[str, Any]] = []
+        with mock.patch.object(policy_module, "MAX_TRACKED", max_tracked):
+            policy = SafetyPolicy(Settings(), cast("Store", store), clock)
+            start = policy._now()
+            for group in ("g", "h"):
+                change = {
+                    "violation_threshold": rng.randint(1, 4),
+                    "violation_window_secs": rng.choice([60, 61, 120, 600]),
+                }
+                policy.update(group, change)
+                steps.append({"advance": 0, "op": "update", "group": group, "change": change})
+            for _ in range(60):
+                advance = rng.choice([0, 0, 0, 1, 20, 59, 60, 61, 119, 600])
+                clock.advance(advance)
+                group = rng.choice(["g", "h"])
+                sender = rng.choice(["ac:v0:a", "ac:v0:b", "ac:v0:c", "ac:v0:d"])
+                roll = rng.random()
+                step: dict[str, Any] = {"advance": advance, "group": group, "sender": sender}
+                if roll < 0.65:
+                    reason = rng.choice(reasons)
+                    alert = policy.violation(group, sender, reason)
+                    step |= {"op": "violation", "reason": reason, "alert": alert}
+                elif roll < 0.8:
+                    step |= {"op": "violations", "count": policy.violations(group, sender)}
+                elif roll < 0.85:
+                    policy.forget_group(group)
+                    step |= {"op": "forget_group"}
+                else:
+                    pruned: list[bool] = []
+                    real = policy._prune_violations
+
+                    def prune(now: int, real: Any = real, pruned: list[bool] = pruned) -> None:
+                        pruned.append(True)
+                        real(now)
+
+                    with mock.patch.object(policy, "_prune_violations", prune):
+                        policy.purge()
+                    step |= {"op": "purge", "ran": bool(pruned)}
+                step["state"] = _violation_state(policy)
+                steps.append(step)
+        sequences.append({"max_tracked": max_tracked, "start": start, "steps": steps})
+    return {
+        "description": (
+            "SafetyPolicy's violation counters (SPEC 10.2): sequences of violation, "
+            "violations, forget_group and purge on two groups with their own threshold and "
+            "window, the clock moving between steps, some with MAX_TRACKED lowered so "
+            "counters are evicted. Each step has its answer (the repeated_violations alert, "
+            "the count, whether purge ran its pruning) and state, every counter oldest "
+            "counted first with its times and last alert. violations and max_tracked are the "
+            "Python's VIOLATIONS and MAX_TRACKED, purge_every_secs its PURGE_EVERY_SECS. The "
+            "Rust runtime must count, alert and forget the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "violations": sorted(policy_module.VIOLATIONS),
+        "max_tracked": policy_module.MAX_TRACKED,
+        "purge_every_secs": policy_module.PURGE_EVERY_SECS,
+        "sequences": sequences,
+    }
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -5304,6 +5400,7 @@ def outputs() -> dict[Path, str]:
         EMIT_OUT: render(emit_vectors()),
         NOTIFY_OUT: render(notify_vectors()),
         RETENTION_OUT: render(retention_vectors()),
+        VIOLATIONS_OUT: render(violations_vectors()),
     }
 
 
