@@ -37,6 +37,10 @@ def test_random_seed_when_unset(project: pytest.Pytester, monkeypatch: pytest.Mo
     result.stdout.re_match_lines([r"AC_TEST_SEED=\d+"])
 
 
+# It starts a pytest run with two xdist workers: on a loaded macOS runner that
+# takes more than the 10 s every test gets (it timed out there, with nothing
+# wrong, in three CI runs).
+@pytest.mark.timeout(120)
 def test_xdist_workers_share_the_run_seed(
     project: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
