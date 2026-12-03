@@ -13,13 +13,19 @@ agentconnect-core.workspace = true
 rusqlite.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
+[features]
+# Seeded keys (identity::Seeded): test builds only, never production.
+testing = []
+
 [dev-dependencies]
+# Its own tests (tests/*.rs) build it with the test-only features.
+agentconnect-runtime = { path = ".", features = ["testing"] }
 proptest.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

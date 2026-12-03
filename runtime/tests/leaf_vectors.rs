@@ -182,3 +182,28 @@ fn drain_budget_sequences() {
         }
     }
 }
+
+#[test]
+fn identities_are_made_from_a_seed_as_the_python_runtime_makes_them() {
+    use agentconnect_runtime::identity::{Seeded, load_identity, load_instance};
+    use agentconnect_runtime::platform::MemoryKeyStore;
+
+    let v = vectors();
+    let clock = FakeClock::new(Duration::from_hours(482_136));
+    let cases = v["identities"].as_array().unwrap();
+    assert!(cases.len() >= 3);
+    for case in cases {
+        let seeded = Seeded::new(case["seed"].as_u64().unwrap());
+        for (label, value) in case["derive"].as_object().unwrap() {
+            assert_eq!(Some(seeded.derive(label)), value.as_u64(), "{label}");
+        }
+        let keys = MemoryKeyStore::new();
+        let identity = load_identity(&keys, Some(seeded)).unwrap();
+        assert_eq!(identity.id(), case["identity"].as_str().unwrap());
+        let instance = load_instance(&keys, &identity, Some(seeded), &clock).unwrap();
+        assert_eq!(
+            instance.cert().instance_id_hex(),
+            case["instance_id"].as_str().unwrap()
+        );
+    }
+}

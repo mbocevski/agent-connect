@@ -20,8 +20,10 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import agentconnect_core as ac
 from agentconnect.backoff import Backoff
 from agentconnect.clock import FakeClock
+from agentconnect.identity import Seeded
 from agentconnect.limits import (
     DrainBudget,
     Limits,
@@ -607,11 +609,35 @@ def decisions(rng: random.Random) -> list[dict[str, Any]]:
     return sequences
 
 
+def identities(rng: random.Random) -> list[dict[str, Any]]:
+    """``Seeded.derive`` for each label it is used with, and the test-only
+    identity and instance a runtime started with that seed makes: what the
+    Rust runtime's ``identity`` module must make from the same seed (an
+    instance's certificate carries the time, its id doesn't)."""
+    cases = []
+    for seed in [0, 359, 2**63 - 1, *(rng.getrandbits(63) for _ in range(5))]:
+        seeded = Seeded(seed)
+        identity = ac.Identity._generate_for_testing(seeded.derive("identity"))
+        instance = identity._create_instance_for_testing(seed=seeded.derive("instance"))
+        cases.append(
+            {
+                "seed": seed,
+                "derive": {
+                    label: seeded.derive(label) for label in ("identity", "instance", "client")
+                },
+                "identity": identity.id,
+                "instance_id": instance.instance_id_hex,
+            }
+        )
+    return cases
+
+
 def vectors() -> dict[str, Any]:
     rng = random.Random(SEED)  # noqa: S311 - test vectors, not secrets
     return {
         "description": (
-            "What the Python runtime's leaf modules (agentconnect.backoff, agentconnect.limits) "
+            "What the Python runtime's leaf modules (agentconnect.backoff, agentconnect.limits, "
+            "agentconnect.identity's test seeding) "
             "answer for these inputs; the Rust runtime must answer the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
@@ -623,6 +649,7 @@ def vectors() -> dict[str, Any]:
         "messages": messages(rng),
         "rates": rates(rng),
         "drains": drains(rng),
+        "identities": identities(rng),
     }
 
 

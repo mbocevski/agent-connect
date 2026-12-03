@@ -214,3 +214,20 @@ fn an_mls_store_under_another_key_is_refused() {
         Some(StorageError::WrongKey)
     );
 }
+
+/// The identity a Python runtime stored in this data directory comes back
+/// in Rust from the same test seed, and once stored it is loaded, never made
+/// again (ADR-011, phase 1c).
+#[test]
+fn the_fixtures_identity_loads_from_its_seed() {
+    use agentconnect_runtime::identity::{Seeded, load_identity};
+
+    let want = expected();
+    let seeded = Seeded::new(want["seed"].as_u64().unwrap());
+    let keys = MemoryKeyStore::new();
+    let identity = load_identity(&keys, Some(seeded)).unwrap();
+    assert_eq!(identity.id(), want["identity"].as_str().unwrap());
+    // Stored: a later start loads it, whatever seed (or none) it has.
+    let again = load_identity(&keys, None).unwrap();
+    assert_eq!(again.id(), identity.id());
+}
