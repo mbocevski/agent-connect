@@ -12,7 +12,10 @@
 //!   adapter can take now; the next wake starts another.
 //! - A worker that fails (the store's failure) ends every worker, and the
 //!   supervisor starts again after its backoff, 1 s up to 60 s, as the
-//!   Python's does.
+//!   Python's does. The hand-overs under way end as a timed-out one does
+//!   (below), and the workers end only once they have: a handler that
+//!   ignores its cancellation is kept and reported, never left untracked
+//!   while the restarted worker hands its delivery over again.
 //!
 //! **The boundary** is what the Python adapters do for themselves
 //! (`agentconnect.callback`):
@@ -164,6 +167,9 @@ pub struct Gate<C, T> {
     /// Drop the hand-overs still running (their handlers are cancelled),
     /// and every worker.
     cancel: watch::Sender<bool>,
+    /// The runner is ending its workers after a failure: the hand-overs
+    /// under way end as a timed-out one does, and none starts.
+    ending: watch::Sender<bool>,
     /// Whether close began, and how many hand-overs are under way: one
     /// lock, so a hand-over either sees close or close sees it.
     busy: Mutex<Busy>,
@@ -214,6 +220,7 @@ impl<C: Clock, T: Timer> Gate<C, T> {
             settings,
             stop: watch::Sender::new(false),
             cancel: watch::Sender::new(false),
+            ending: watch::Sender::new(false),
             busy: Mutex::new(Busy::default()),
             quiet: Notify::new(),
         }))
@@ -252,6 +259,12 @@ impl<C: Clock, T: Timer> Gate<C, T> {
     async fn cancelled(&self) {
         let mut cancel = self.cancel.subscribe();
         let _ = cancel.wait_for(|c| *c).await;
+    }
+
+    /// Resolves once the runner ends its workers after a failure.
+    async fn ending(&self) {
+        let mut ending = self.ending.subscribe();
+        let _ = ending.wait_for(|e| *e).await;
     }
 }
 
@@ -294,10 +307,15 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
 
     /// Hand `delivery` of `group` over: [`Handed::Ack`] or
     /// [`Handed::Retry`] as the handler reported; a retry too when it timed
-    /// out, when close began before it started, and when close cancelled
-    /// it.
+    /// out or the runner ended its workers (both cancel the handler, give
+    /// it the cancel grace, and keep or report one that ignores it), when
+    /// close or the runner's ending began before it started, and when
+    /// close cancelled it.
     pub async fn hand_over(&self, group: &str, view: &Value, delivery: &Json) -> Handed {
         let gate = &*self.gate;
+        if *gate.ending.borrow() {
+            return Handed::Retry;
+        }
         let Some(_handing) = gate.begin() else {
             return Handed::Retry;
         };
@@ -309,6 +327,9 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         let outcome = tokio::select! {
             outcome = &mut handler => Some(outcome),
             () = gate.timer.sleep_until(deadline) => None,
+            // The runner's workers end: as a timeout, so a handler that
+            // ignores it is kept and reported, never left untracked.
+            () = gate.ending() => None,
             () = gate.cancelled() => return Handed::Retry,
         };
         match outcome {
@@ -580,6 +601,10 @@ where
             }
         }
     };
+    // The hand-overs under way end as a timed-out one does; then the
+    // workers end, and the next run may hand over again.
+    run.gate.ending.send_replace(true);
+    run.gate.quiet().await;
     table.end.send_replace(true);
     // The table keeps a sender, so this ends once every worker reported.
     while !table.running.is_empty()
@@ -587,6 +612,7 @@ where
     {
         table.running.remove(&key);
     }
+    run.gate.ending.send_replace(false);
     failure
 }
 
