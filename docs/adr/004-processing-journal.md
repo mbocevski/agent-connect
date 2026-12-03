@@ -259,8 +259,13 @@ of 200 runs on four cores). Two changes:
 - **After a (re)connect, queued application messages wait until the relay's
   drain has been handled** (the `_caught_up` marker for the connection),
   for at most 60 seconds. One sealed before that is sealed in the epoch this
-  member had when it went away, which the group may have left. Commits,
-  acknowledgements and everything else go as before.
+  member had when it went away, which the group may have left. The row is
+  chosen once the link is back, so a message queued while offline meets the gate
+  of the connection it is sent on. Commits, acknowledgements and everything else
+  go as before, but a lane keeps its order: a commit in the same group queued
+  behind a held application message waits with it. A relay that withholds
+  `drained` can therefore delay that group's commits by up to 60 seconds per
+  connection, which is bounded and within what a relay can already do.
 
 The relay now also writes an answer only after the messages it stored before
 the request (SPEC section 8.3, "Order on the connection"), so a fan-out copy of

@@ -1953,13 +1953,17 @@ class Engine:
             self._drain_frame = bool(frame.pop(DRAIN_KEY, False))
             # Before the frame and outside its failure handling: a failure
             # here is no message's, so it fails none.
-            await self._housekeeping()
-            await self._process_frame(frame, backoff)
-            while self._followups:
-                await self._process_frame(
-                    {"t": "deliver", "env": self._followups.popleft()}, backoff
-                )
-            self._frames_done += 1
+            try:
+                await self._housekeeping()
+                await self._process_frame(frame, backoff)
+                while self._followups:
+                    await self._process_frame(
+                        {"t": "deliver", "env": self._followups.popleft()}, backoff
+                    )
+            finally:
+                # Counted however it ended, so an own commit's wait for earlier
+                # frames can never wait for one that is no longer being handled.
+                self._frames_done += 1
             self._pulse()
 
     async def _process_frame(self, frame: dict[str, Any], backoff: Backoff) -> None:
@@ -5050,12 +5054,15 @@ class Engine:
 
     async def _outbox(self) -> None:
         while True:
+            # Before the row is chosen: a row picked while the link was down
+            # would otherwise be sent right after the reconnect, past the gate
+            # that holds application messages until the drain is handled.
+            await self.link.wait_connected()
             row = self._next_row()
             if row is None:
                 self._outbox_wake.clear()
                 await self._outbox_idle()
                 continue
-            await self.link.wait_connected()
             try:
                 state = await self._run_row(row)
             except NotConnectedError:
