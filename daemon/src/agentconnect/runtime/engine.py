@@ -2318,16 +2318,32 @@ class Engine:
             # what it parsed, and this was a peer's.
             error=str(getattr(e, "kind", type(e).__name__)),
         )
+        # Once per group and epoch, never per message: the relay chooses
+        # msg_id, and can send a refused commit again under new ones.
+        group = self.store.group(group_id)
+        epoch = group.epoch if group is not None else 0
         if reason == "own_commit_lost":
-            await self.mark_out_of_sync(group_id, "own_commit_lost")
+            await self.mark_out_of_sync(
+                group_id, "own_commit_lost", cause=f"out_of_sync/{group_id}/own_commit_lost/{epoch}"
+            )
             return
         if reason == "unauthorized_commit":
-            await self.emit(group_id, "unauthorized_commit", detail=str(e))
+            await self.emit(
+                group_id,
+                "unauthorized_commit",
+                cause=f"unauthorized_commit/{group_id}/{epoch}",
+                detail=str(e),
+            )
         if env["kind"] == "commit" and int(env["epoch"]) >= self._core_epoch(unb64(group_id)):
             # A commit for the current (or a later) epoch that we can't
             # merge: the group moves on without us. (Replays of older
             # commits are harmless and don't count.)
-            await self.mark_out_of_sync(group_id, "commit_rejected", error=reason)
+            await self.mark_out_of_sync(
+                group_id,
+                "commit_rejected",
+                cause=f"out_of_sync/{group_id}/commit_rejected/{epoch}",
+                error=reason,
+            )
 
     async def _fail_frame(self, frame: dict[str, Any], error: Exception) -> None:
         """A frame whose handling failed for a reason that would repeat
@@ -2583,18 +2599,33 @@ class Engine:
             # would fork us); its epoch mismatch is flagged in _after_commit.
             self.store.record_inbox(sender, msg_id, group_id, "dropped", self.now())
             await self._ack(msg_id)
-            await self.emit(group_id, "relay_misbehaviour", reason=mismatch)
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
+                reason=mismatch,
+            )
             return
         if mismatch == "group_mismatch":
             # A commit of another group: flagged here, rejected by the core.
-            await self.emit(group_id, "relay_misbehaviour", reason=mismatch)
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
+                reason=mismatch,
+            )
         if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch(gid):
             # SPEC 7.1: a proposal is only valid in the current epoch, so an
             # envelope epoch that differs is dropped (commits are merged and
             # flagged instead, see _after_commit).
             self.store.record_inbox(sender, msg_id, group_id, "dropped", self.now())
             await self._ack(msg_id)
-            await self.emit(group_id, "relay_misbehaviour", reason="epoch_mismatch")
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"proposal_epoch/{group_id}/{group.epoch}",
+                reason="epoch_mismatch",
+            )
             return
         self.failpoints.hit("receive.before_core")
         try:

@@ -368,3 +368,46 @@ async def test_a_relay_flooding_malformed_envelopes_raises_one_alert_per_cause(
         cause = f"malformed_envelope/{gid}/{alert['data']['problem']}/{epoch}"
         want = b.daemon._event_id(gid, "relay_misbehaviour", cause, {})
         assert alert["event_id"] == want, "deterministic, from the receiver's own facts"
+
+
+@pytest.mark.parametrize("how", ["header_mismatch", "refused_commit"])
+async def test_a_relay_replaying_under_new_ids_raises_one_alert_per_cause(
+    group: GroupFixture, malicious_relay: Proxy, how: str
+) -> None:
+    """SPEC 7.1: alerts the relay can raise before the core has
+    authenticated a message take their ids from the receiver's own facts.
+    One valid ciphertext sent again under 30 new msg_ids with epochs its
+    header disagrees with, or 30 commits the core refuses claiming the
+    current epoch, raise one alert per cause, not one per envelope."""
+    (a, b), gid = await group(2)
+    flooded: list[int] = []
+    epoch = cached(b, gid).epoch
+
+    def flood(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if flooded or frame.get("t") != "deliver" or env.get("kind") != "application":
+            return [frame]
+        flooded.append(1)
+        copies = []
+        for i in range(30):
+            if how == "header_mismatch":
+                bad = {**env, "msg_id": f"h-{i}", "epoch": int(env["epoch"]) + 1 + i}
+            else:
+                garbage = base64.urlsafe_b64encode(bytes([i]) * 64).rstrip(b"=").decode()
+                bad = {**env, "msg_id": f"c-{i}", "kind": "commit", "epoch": epoch, "ct": garbage}
+                bad["routing"] = {"add": [], "remove": []}
+            copies.append({**frame, "env": bad})
+        return [*copies, frame]
+
+    malicious_relay(b).server_filters.append(flood)
+    a.daemon.send_message(gid, {"parts": [{"text": "hi"}]})
+    await b.adapter.wait_for(lambda: len(b.adapter.deliveries) == 1)
+    await b.idle()
+    alerts = [
+        e
+        for e in b.daemon.store.events(limit=10_000)
+        if e["type"] in ("relay_misbehaviour", "out_of_sync", "unauthorized_commit")
+    ]
+    assert flooded
+    assert 1 <= len(alerts) <= 2, [(e["type"], e["data"]) for e in alerts]
+    assert len({e["event_id"] for e in alerts}) == len(alerts)
