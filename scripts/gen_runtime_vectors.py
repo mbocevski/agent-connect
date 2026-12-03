@@ -88,6 +88,7 @@ EFFECTS_OUT = ROOT / "testdata" / "runtime-effects.json"
 MAKE_OUT = ROOT / "testdata" / "runtime-make.json"
 DELIVER_OUT = ROOT / "testdata" / "runtime-deliver.json"
 EMIT_OUT = ROOT / "testdata" / "runtime-emit.json"
+NOTIFY_OUT = ROOT / "testdata" / "runtime-notify.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -3900,6 +3901,217 @@ def emit_vectors() -> dict[str, Any]:
     }
 
 
+_NOTIFY_FALLIBLE = (
+    "unnotified_groups",
+    "names",
+    "unavailable",
+    "settle",
+    "unnotified_for",
+    "mark_notified",
+    "view",
+    "mark_event",
+    "event_marked",
+)
+
+
+def _notify_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine._notify_group`` (or ``Engine._start_event_workers``)
+    asks of a stand-in engine answering from ``case["answers"]``, in order.
+    A call at index ``fail_at`` raises a store error after it is recorded."""
+    import asyncio  # noqa: PLC0415
+    import copy  # noqa: PLC0415
+    import sqlite3  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+    answers = {k: list(v) for k, v in case["answers"].items()}
+    defaults: dict[str, Any] = {
+        "unnotified_groups": [],
+        "names": case["names"],
+        "unavailable": None,
+        "settle": 0,
+        "unnotified_for": [],
+        "view": {"group_id": "g"},
+        "on_event": "ok",
+        "event_marked": True,
+    }
+
+    def call(line: str, method: str | None = None) -> Any:
+        calls.append(line)
+        if len(calls) - 1 == case.get("fail_at"):
+            raise sqlite3.OperationalError("injected")
+        if method is None:
+            return None
+        queue = answers.get(method)
+        return copy.deepcopy(queue.pop(0) if queue is not None and queue else defaults[method])
+
+    class Tx:
+        def __enter__(self) -> None:
+            calls.append("tx")
+
+        def __exit__(self, exc: Any, *_rest: Any) -> None:
+            if exc is None:
+                calls.append("commit")
+
+    store = SimpleNamespace(
+        tx=Tx,
+        unnotified_groups=lambda: call("unnotified_groups", "unnotified_groups"),
+        settle_events=lambda g, names: call(f"settle:{g}:{json.dumps(list(names))}", "settle"),
+        unnotified_for=lambda g, a: call(f"unnotified_for:{g}:{a}", "unnotified_for"),
+        mark_notified=lambda event_id: call(f"mark_notified:{event_id}"),
+        mark_event=lambda event_id, a: call(f"mark_event:{event_id}:{a}"),
+        event_marked=lambda event_id, a: call(f"event_marked:{event_id}:{a}", "event_marked"),
+    )
+
+    async def on_event(view: Any, event: Any) -> None:
+        shown = "None" if view is None else json.dumps(view, sort_keys=True)
+        data = json.dumps(event.data, sort_keys=True)
+        got = call(
+            f"on_event:a:{shown}:{event.type}:{event.group_id}:{data}:{event.event_id}",
+            "on_event",
+        )
+        if got == "raise":
+            raise RuntimeError("adapter")
+
+    async def sleep(_seconds: float) -> None:
+        call("sleep")
+
+    adapter = SimpleNamespace(name="a", on_event=on_event)
+
+    def start_worker(g: Any, a: Any) -> Any:
+        calls.append(f"start:{g}:{a.name}")
+        return asyncio.sleep(0)
+
+    engine: Any = SimpleNamespace(
+        store=store,
+        options=SimpleNamespace(backoff_rng=random.Random(0)),  # noqa: S311 - jitter only
+        failpoints=SimpleNamespace(hit=lambda _name: None),
+        adapter_names=lambda g: call(f"names:{g}", "names"),
+        unavailable=lambda g: call(f"unavailable:{g}", "unavailable"),
+        _view=lambda g: call(f"view:{g}", "view"),
+        _pulse=lambda: calls.append("pulse"),
+        _sleep=sleep,
+        _settled={("events", g): tuple(n) for g, n in case.get("settled", [])},
+        _notify_group=start_worker,
+        # The hand-over's timeout and kept handlers (_hand_event) are the
+        # adapter boundary's; here it is the adapter's own answer.
+        _hand_event=lambda _g, a, view, event: a.on_event(view, event),
+        adapters={n: SimpleNamespace(name=n) for n in ("a", "b", "c")},
+    )
+
+    async def run() -> None:
+        if case["run"] == "start":
+            workers = {(g, n): asyncio.ensure_future(asyncio.sleep(0)) for g, n in case["running"]}
+            engine_module.Engine._start_event_workers(engine, workers)
+        else:
+            await engine_module.Engine._notify_group(engine, case["group_id"], cast("Any", adapter))
+
+    failed = False
+    with mock.patch.object(engine_module, "LOG"):
+        try:
+            asyncio.run(run())
+        except sqlite3.OperationalError:
+            failed = True
+    out: dict[str, Any] = {"calls": calls, "failed": failed}
+    if case["run"] == "start":
+        out["settled"] = sorted(
+            ([g, list(n)] for (_, g), n in engine._settled.items()), key=lambda x: str(x[0])
+        )
+    return out
+
+
+def _notify_rows(rng: random.Random, group: str | None) -> list[dict[str, Any]]:
+    from agentconnect.runtime.engine import HUMAN_EVENTS  # noqa: PLC0415
+
+    kinds = ["member_joined", "epoch_changed", "floor_changed", sorted(HUMAN_EVENTS)[0]]
+    return [
+        {
+            "event_id": f"e{n}",
+            "type": rng.choice(kinds),
+            "group_id": group,
+            "data": rng.choice([{}, {"epoch": 3}, {"name": "Zoë", "n": [1, 2]}]),
+        }
+        for n in range(rng.randint(1, 3))
+    ]
+
+
+def notify_vectors() -> dict[str, Any]:
+    """``Engine._notify_group`` and ``Engine._start_event_workers``, for
+    ``testdata/runtime-notify.json``."""
+    rng = random.Random(SEED + 14)  # noqa: S311 - test vectors, not secrets
+
+    def some(options: list[Any], n: int = 6) -> list[Any]:
+        return [rng.choice(options) for _ in range(n)]
+
+    cases: list[dict[str, Any]] = []
+    for _ in range(110):
+        group = rng.choice(["g", "g", None])
+        rows = [_notify_rows(rng, group)]
+        if rng.random() < 0.5:
+            rows.append(_notify_rows(rng, group))
+        cases.append(
+            {
+                "run": "notify_group",
+                "group_id": group,
+                "names": ["a", "b"],
+                "answers": {
+                    "unnotified_for": rows,
+                    "names": some([["a", "b"], ["a", "b"], ["a"], ["b"]]),
+                    "view": some([{"group_id": "g"}, {"group_id": "g"}, None]),
+                    "on_event": some(["ok", "ok", "ok", "raise"]),
+                    "event_marked": some([True, True, False], 10),
+                },
+            }
+        )
+    for _ in range(70):
+        cases.append(
+            {
+                "run": "start",
+                "names": ["a"],
+                "running": rng.choice([[], [["g", "a"]], [[None, "b"]]]),
+                "settled": rng.choice([[], [["g", ["a", "b"]]], [[None, ["a"]]]]),
+                "answers": {
+                    "unnotified_groups": [rng.choice([[], ["g"], [None, "g"], ["h", None]])],
+                    "names": some([["a", "b"], ["a"], [], ["c", "a"]]),
+                    "unavailable": some([None, None, ["x"]]),
+                    "settle": some([0, 0, 2]),
+                },
+            }
+        )
+    out = []
+    for case in cases:
+        case["want"] = _notify_calls(case)
+        fallible = [
+            i
+            for i, line in enumerate(case["want"]["calls"])
+            if line.split(":")[0] in _NOTIFY_FALLIBLE
+        ]
+        out.append(case)
+        if fallible and rng.random() < 0.5:
+            failing = {**case, "fail_at": rng.choice(fallible)}
+            del failing["want"]
+            failing["want"] = _notify_calls(failing)
+            out.append(failing)
+    return {
+        "description": (
+            "Engine._notify_group, one group's events to one adapter, and "
+            "Engine._start_event_workers, which group and adapter gets an events worker, run "
+            "against a stand-in engine answering each call from answers (each list in call "
+            "order, then a default): events of a group or of none, human-only ones among them, "
+            "the adapter taken out of the group, an adapter that raises, events every adapter "
+            "has or not, held groups and changed adapter lists. A case with fail_at raises a "
+            "store error at that call: the worker ends there. want.calls is every call in "
+            "order; want.failed whether it ended on an error, and the settled lists it left. "
+            "The Rust runtime must do the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": out,
+    }
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -4783,6 +4995,7 @@ def outputs() -> dict[Path, str]:
         MAKE_OUT: render(make_vectors()),
         DELIVER_OUT: render(deliver_vectors()),
         EMIT_OUT: render(emit_vectors()),
+        NOTIFY_OUT: render(notify_vectors()),
     }
 
 
