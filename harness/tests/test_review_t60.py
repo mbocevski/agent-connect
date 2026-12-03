@@ -48,6 +48,9 @@ async def test_received_messages_count_towards_the_cadence_update(
     a.daemon.send_message(gid, {"text": "after three"})
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
     assert await b.wait_texts(gid, 1) == ["after three"]
+    # b has the text as soon as the relay writes it; a counts its own send once
+    # the relay's answer has reached it, and its outbox is empty then.
+    await a.idle()
     row = a.daemon.store.group(gid)
     assert row is not None
     # The Update started the count again; the send after it is its first.
