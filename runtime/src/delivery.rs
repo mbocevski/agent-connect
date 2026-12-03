@@ -34,8 +34,10 @@
 //!   every handler stopped. A handler that closes the runtime and then
 //!   returns is never cancelled for it.
 //!
-//! [`memory`] is the boundary's stand-in engine until the Rust engine is
-//! assembled: the in-memory inbox the Python hosts drive through core-py.
+//! `delivery::memory` is the boundary's stand-in engine until the Rust
+//! engine is assembled: the in-memory inbox the Python hosts drive through
+//! core-py. It is behind the `stand-in` feature, which only core-py
+//! enables, so no engine picks it up by accident.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -55,6 +57,7 @@ use crate::inbound::Failure;
 use crate::platform::{Spawn, Timer};
 use crate::pyjson::Json;
 
+#[cfg(any(test, feature = "stand-in"))]
 pub mod memory;
 
 /// What an adapter learns about a group (`GroupView`), as JSON.
