@@ -2,8 +2,9 @@
 
 - **Status:** Accepted (2026-10-17). The runtime refactor and the embedded
   SDK host are implemented (2026-10-18), and so are the MCP host and the
-  delivery routes; attach for the embedded SDK (`on_locked="attach"`) is
-  not yet. Replica provisioning (Decision 5) is implemented (2026-10-19).
+  delivery routes; attach for the embedded SDK (`on_locked="attach"`) and
+  the offline warning in `status` are implemented (2026-12-02). Replica
+  provisioning (Decision 5) is implemented (2026-10-19).
 - **Date:** 2026-10-17
 - **Deciders:** Marko Bocevski
 

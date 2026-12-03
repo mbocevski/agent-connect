@@ -425,7 +425,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "Daemon status: identity, relay connection, queue sizes. With the agent token, "
         "`held_messages` counts only the agent's own held sends, and nothing counts a "
         "group hidden from the agent (an approved knock's group before the knocker is "
-        "in).",
+        "in). `offline` says when this instance last read its mailbox (now, while "
+        "connected), with a `warning` from 5 days offline, as it nears the relay's 7-day "
+        "mailbox TTL, and past it, when its groups may be out of sync.",
         response={
             "identity": "str",
             "fingerprint": "str",
@@ -439,6 +441,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "inbox_pending": "int",
             "pending_approvals": "int",
             "held_messages": "int",
+            "offline": {"last_online_at": Opt("int"), "warning": Opt("str")},
         },
     ),
     RouteSpec(

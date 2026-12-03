@@ -72,6 +72,18 @@ separate daemon and an embedded agent can't share one identity; replicas of
 one identity are separate instances (SPEC
 [§9.4](../SPEC.md#94-multi-instance-members)).
 
+To use the runtime that holds the directory instead, pass
+`on_locked="attach"`: `start()` then attaches to it through its local API
+(the socket that the data directory and `config` name, with the agent
+token), `ac.mode` is `"attach"`, and `serve()` reads its SSE feed or serves
+its webhook, as [attach mode](#attach-mode) does. The other runtime's
+policy and lifetime are then yours too, which is why it isn't the default.
+It attaches only to a separate daemon: another embedded agent or an MCP
+server delivers to its own handlers or sessions only, so `start()` raises
+`DataDirLockedError` naming it (`e.holder`), as it does for an agent built
+with adapters of its own (`wrap`, `extra_adapters`), which an attached client
+can't run.
+
 If a newer AgentConnect version has migrated the data directory's database
 (you went back to an older one since), `start()` raises `SchemaTooNewError`
 (`code == "schema_too_new"`), whose message names both schema versions. The
@@ -118,7 +130,9 @@ file is left as it is: run the newer version again.
   Welcomes and join requests for up to 7 days, and the agent catches up when
   it starts again. After more than 7 days offline it may have missed group
   changes it can't recover; it then has to be invited again (the same
-  instance can be, [groups.md](groups.md#removing)). Peers can't
+  instance can be, [groups.md](groups.md#removing)). `status()["offline"]`
+  says when it was last online and warns from 5 days on, before the relay
+  drops what it kept, and once it has. Peers can't
   tell whether a member is online: a message to an offline member waits at
   the relay, and so does a join request to an offline inviter. A listing
   ([discovery.md](discovery.md)) is renewed only while the runtime runs; on

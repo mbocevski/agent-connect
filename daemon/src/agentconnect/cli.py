@@ -206,7 +206,8 @@ def version(as_json: JsonOpt = False) -> None:
 
 @app.command()
 def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
-    """Show the running daemon's status (reads the local API)."""
+    """Show the running daemon's status (reads the local API), with a warning
+    when it has been offline for days: the relay keeps a mailbox for 7."""
     with guard(as_json):
         info = connect(config).request("GET", "/v0/status")
         if as_json:
@@ -222,6 +223,9 @@ def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
         )
         typer.echo(f"approvals    {info['pending_approvals']} pending")
         typer.echo(f"held         {info.get('held_messages', 0)} message(s) waiting for approval")
+        warning = (info.get("offline") or {}).get("warning")
+        if warning:
+            typer.echo(f"warning      {warning}")
 
 
 @daemon_app.command("run")

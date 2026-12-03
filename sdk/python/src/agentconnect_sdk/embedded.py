@@ -202,6 +202,17 @@ class EmbeddedHost:
         self._stopping: asyncio.Task[None] | None = None  # the one shutdown
 
     @property
+    def clock(self) -> Clock:
+        """The runtime's clock: the one its client measures time by."""
+        return self._clock
+
+    @property
+    def customised(self) -> bool:
+        """Whether this host runs adapters of its caller's (``wrap`` or
+        ``extra_adapters``), which a client attached elsewhere can't."""
+        return self._wrap is not None or bool(self._extra)
+
+    @property
     def data_dir(self) -> Path:
         return self.config.data_dir
 
@@ -322,7 +333,7 @@ class EmbeddedHost:
             )
         except DataDirLockedError as e:
             msg = f"{e}. Use another name or data_dir for a second agent."
-            raise LockedError(msg) from None
+            raise LockedError(msg, e.holder) from None
         except SchemaTooNewError as e:
             raise TooNewError(str(e)) from None
         await runtime.start()  # stops it again itself if this fails

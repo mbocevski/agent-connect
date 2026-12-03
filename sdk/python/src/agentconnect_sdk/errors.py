@@ -37,8 +37,10 @@ class DataDirLockedError(AgentConnectError):
     the embedded agent's data directory. One runtime per identity: use
     another ``name`` or ``data_dir``, or stop the other one."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, holder: str | None = None) -> None:
         super().__init__("locked", message)
+        # What holds it: "daemon", "embedded" or "mcp" (None if unknown).
+        self.holder = holder
 
 
 class SchemaTooNewError(AgentConnectError):
