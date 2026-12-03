@@ -739,7 +739,8 @@ async fn a_failing_start_ends_every_worker_and_the_runner_starts_again() {
         1,
         "a's worker ended"
     );
-    s.adapter.stop_gate.notify_waiters();
+    s.adapter.stop_gate.notify_waiters(); // it stops within the cancel grace
+    settle().await;
     s.timer.advance(Duration::from_secs(1));
     settle().await;
     assert_eq!(calls(&s), ["stuck", "stuck"]);
@@ -767,4 +768,37 @@ async fn a_drop_then_the_runners_ack_records_the_adapter_once() {
         "other hasn't"
     );
     assert_eq!(s.inbox.taken(), [("m1".into(), "fake".into(), "drop")]);
+}
+
+/// A worker failure ends the hand-overs under way as a timeout does: a
+/// handler that ignores its cancellation is kept and reported once, and
+/// the restarted worker waits for it rather than piling up handlers for
+/// one message, however often the workers fail.
+#[tokio::test(flavor = "current_thread")]
+async fn worker_failures_dont_pile_up_handlers_that_ignore_cancel() {
+    let s = setup();
+    s.adapter.answer("stuck", &[Answer::Never; 16]);
+    s.add("a", "stuck");
+    s.deliveries.wake();
+    settle().await;
+    for round in 0..4 {
+        s.inbox.failing_reads.store(1, Ordering::SeqCst);
+        s.add("b", &format!("next{round}"));
+        s.deliveries.wake();
+        settle().await;
+        for _ in 0..4 {
+            s.timer.advance(Duration::from_secs(60));
+            settle().await;
+        }
+        let stuck = calls(&s).iter().filter(|m| *m == "stuck").count();
+        let running = s.adapter.running.load(Ordering::SeqCst);
+        assert!(
+            stuck <= 2 && running <= 2,
+            "round {round}: {stuck} hand-overs, {running} running"
+        );
+    }
+    assert_eq!(*lock(&s.adapter.ignored), ["a"], "reported once");
+    s.adapter.stop_gate.notify_waiters();
+    settle().await;
+    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 0);
 }
