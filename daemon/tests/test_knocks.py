@@ -3382,6 +3382,31 @@ async def test_leave_keeps_the_connection_and_tells_the_human(world: World) -> N
     assert len(owner.events("owner_domain_revoked")) == 2
 
 
+async def test_a_revocation_is_told_once_through_a_failed_fetch_and_a_second_revocation(
+    world: World,
+) -> None:
+    """Told, then the file is unreachable, then it revokes again: the failed
+    fetch no longer reads as vouched, so it doesn't clear what was told and
+    the human isn't told a second time."""
+    owner = domain_owner(world, on_revoke="leave")
+    bob, gid = await domain_connected(world, owner)
+    world.clock.advance(6 * 3600)
+    vouches(owner, bob.identity, revoked=(bob.identity,))
+    await owner.knocks.step()
+    assert len(owner.events("owner_domain_revoked")) == 1
+    conn = live(owner, gid, bob.identity)
+    key = (DOMAIN, bob.identity, str(conn["directory"]), str(conn["name"]))
+    assert owner.knocks.owner_domains.history(key)["revoked_told_at"] is not None
+    del owner.owners.files[DOMAIN]  # unreachable
+    world.clock.advance(6 * 3600)
+    await owner.knocks.step()
+    assert owner.knocks.owner_domains.history(key)["revoked_told_at"] is not None
+    vouches(owner, bob.identity, revoked=(bob.identity,))  # revoked again
+    world.clock.advance(6 * 3600)
+    await owner.knocks.step()
+    assert len(owner.events("owner_domain_revoked")) == 1
+
+
 async def test_seven_days_without_a_vouching_fetch_counts_as_revoked(world: World) -> None:
     owner = domain_owner(world, lifetime_secs=None)
     bob, gid = await domain_connected(world, owner)

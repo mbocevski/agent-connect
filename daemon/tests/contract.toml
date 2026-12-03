@@ -317,6 +317,7 @@
 "test_knocks.py::test_a_resend_answered_rate_limited_counts_as_sent" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_restricted_pin_moves_the_connection_but_keeps_its_group_in_the_tier" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_revocation_counts_after_the_knock_row_is_purged" = "uses Engine from agentconnect.runtime.engine"
+"test_knocks.py::test_a_revocation_is_told_once_through_a_failed_fetch_and_a_second_revocation" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_revocation_seen_before_the_add_withdraws_the_approval" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_revoke_after_the_knock_row_is_purged_removes_the_knocks_instance" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_revoked_knock_connection_removes_only_its_own_instances" = "uses Engine from agentconnect.runtime.engine"
