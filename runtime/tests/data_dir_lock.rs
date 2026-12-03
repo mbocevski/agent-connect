@@ -198,3 +198,18 @@ fn a_hard_link_planted_as_the_lock_is_refused() {
         "the user's own file\n"
     );
 }
+
+/// A data directory this user may not chmod (here `/proc/self`, which
+/// exists, so creating it succeeds): refused as another user's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_that_cant_be_tightened_is_refused() {
+    let Err(err) = DataDirLock::acquire(std::path::Path::new("/proc/self"), Holder::Daemon, false)
+    else {
+        panic!("taken")
+    };
+    assert!(
+        matches!(&err, LockError::Io(m) if m.contains("belongs to another user")),
+        "{err:?}"
+    );
+}
