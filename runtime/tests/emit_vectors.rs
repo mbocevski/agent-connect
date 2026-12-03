@@ -1,0 +1,204 @@
+//! Contract vector `testdata/runtime-emit.json`: recording an event asks
+//! the same of the runtime, in the same order, derives the same stable ids
+//! and batches the same events as the Python runtime (`Engine.emit`). The
+//! Python side is `daemon/tests/test_runtime_vectors.py`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use agentconnect_core::rng::Rng;
+use agentconnect_runtime::emit::{Causes, HUMAN_EVENTS, Recording, emit};
+use agentconnect_runtime::inbound::Failure;
+use agentconnect_runtime::pyjson::{self, Json};
+use serde_json::Value;
+
+const START: i64 = 1_735_689_600;
+
+fn json(value: &Value) -> Json {
+    pyjson::loads(value.to_string().as_bytes(), 64).unwrap()
+}
+
+fn py_bool(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
+}
+
+struct Fake {
+    calls: Mutex<Vec<String>>,
+    answers: Mutex<HashMap<String, Vec<bool>>>,
+}
+
+impl Fake {
+    fn ask(&self, line: String, method: &str, default: bool) -> bool {
+        self.calls.lock().unwrap().push(line);
+        let mut answers = self.answers.lock().unwrap();
+        match answers.get_mut(method) {
+            Some(queue) if !queue.is_empty() => queue.remove(0),
+            _ => default,
+        }
+    }
+
+    fn call(&self, line: String) {
+        self.calls.lock().unwrap().push(line);
+    }
+}
+
+impl Recording for Fake {
+    fn now(&self) -> i64 {
+        START
+    }
+
+    fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
+        let group = group_id.unwrap_or("None");
+        Ok(self.ask(format!("hidden:{group}"), "hidden", false))
+    }
+
+    fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
+        Ok(self.ask(format!("restricted:{group_id}"), "restricted", false))
+    }
+
+    fn add_event(
+        &self,
+        group_id: Option<&str>,
+        kind: &str,
+        data: &Json,
+        now: i64,
+        event_id: &str,
+        agent: bool,
+        restricted: bool,
+    ) -> Result<bool, Failure> {
+        let group = group_id.unwrap_or("None");
+        let data = pyjson::dumps_sorted(data);
+        let line = format!(
+            "add:{group}:{kind}:{data}:{now}:{event_id}:{}:{}",
+            py_bool(agent),
+            py_bool(restricted)
+        );
+        Ok(self.ask(line, "new", true))
+    }
+
+    fn event_notified(&self, event_id: &str) -> Result<bool, Failure> {
+        Ok(self.ask(format!("notified:{event_id}"), "notified", false))
+    }
+
+    fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
+        Ok(self.ask(format!("agent_visible:{event_id}"), "agent_visible", true))
+    }
+
+    fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
+        self.call(format!("mark:{event_id}"));
+        Ok(())
+    }
+
+    fn wake_events(&self) {
+        self.call("wake".into());
+    }
+
+    fn pulse(&self) {
+        self.call("pulse".into());
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The ids the Rust runtime made at random (an event without a cause) are
+/// the vectors' `ONE-OFF`.
+fn one_offs(lines: &[String], ids: &[String], want: &str) -> Vec<String> {
+    let mut lines = lines.to_vec();
+    for id in ids {
+        if !want.contains(id.as_str()) {
+            assert_eq!(id.len(), 22, "a one-off's id: {id}");
+            for line in &mut lines {
+                *line = line.replace(id.as_str(), "ONE-OFF");
+            }
+        }
+    }
+    lines
+}
+
+#[test]
+fn events_are_recorded_as_the_python_records_them() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-emit.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(strings(&v["human_events"]), HUMAN_EVENTS);
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() > 200);
+    let rng = Rng::for_test("emit-vectors");
+    let mut one_off = 0;
+    for case in cases {
+        let answers = case["answers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                let queue = v.as_array().unwrap().iter().map(|b| b.as_bool().unwrap());
+                (k.clone(), queue.collect())
+            })
+            .collect();
+        let fake = Fake {
+            calls: Mutex::new(Vec::new()),
+            answers: Mutex::new(answers),
+        };
+        let mut causes = Causes::default();
+        if let Some(scope) = case["scope"].as_str() {
+            causes.enter(scope);
+        }
+        let mut batch = case["batch"].as_bool().unwrap().then(Vec::new);
+        for e in case["emits"].as_array().unwrap() {
+            emit(
+                &fake,
+                e["group_id"].as_str(),
+                e["kind"].as_str().unwrap(),
+                e["cause"].as_str(),
+                &json(&e["data"]),
+                &mut causes,
+                &rng,
+                batch.as_mut(),
+            )
+            .unwrap();
+        }
+        let want = &case["want"];
+        let want_calls = strings(&want["calls"]);
+        let calls = fake.calls.lock().unwrap().clone();
+        let ids: Vec<String> = calls
+            .iter()
+            .filter_map(|l| l.strip_prefix("add:"))
+            .map(|l| l.rsplit(':').nth(2).unwrap().to_owned())
+            .collect();
+        let want_text = want["calls"].to_string();
+        let calls = one_offs(&calls, &ids, &want_text);
+        one_off += usize::from(calls.iter().any(|l| l.contains("ONE-OFF")));
+        assert_eq!(calls, want_calls, "{case}");
+        let batched = batch.map(|b| {
+            let ids: Vec<String> = b.into_iter().map(|e| e.event_id).collect();
+            one_offs(&ids, &ids, &want_text)
+        });
+        let want_batch = (!want["batch"].is_null()).then(|| strings(&want["batch"]));
+        assert_eq!(batched, want_batch, "{case}");
+    }
+    assert!(one_off > 20, "one-offs: {one_off}");
+}
+
+#[test]
+fn a_scope_numbers_its_events_and_restores_what_was_before() {
+    let mut causes = Causes::default();
+    let rng = Rng::for_test("causes");
+    let data = Json::Object(Vec::new());
+    let outer = causes.enter("outer");
+    assert_eq!(outer, None);
+    let a = agentconnect_runtime::emit::event_id(None, "k", None, &data, &mut causes, &rng);
+    let saved = causes.enter("inner");
+    let b = agentconnect_runtime::emit::event_id(None, "k", None, &data, &mut causes, &rng);
+    causes.restore(saved);
+    let c = agentconnect_runtime::emit::event_id(None, "k", None, &data, &mut causes, &rng);
+    let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
+    assert!(a != b && b != c && a != c, "outer#0, inner#0, outer#1");
+    let again =
+        agentconnect_runtime::emit::event_id(None, "k", Some("outer#1"), &data, &mut causes, &rng);
+    assert_eq!(again.unwrap(), c, "a cause given is the scope's");
+}

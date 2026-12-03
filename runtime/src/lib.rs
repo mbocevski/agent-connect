@@ -93,6 +93,7 @@ pub mod deliver;
 pub mod delivery;
 pub mod directory;
 pub mod effects;
+pub mod emit;
 pub mod envelope;
 pub mod errors;
 pub mod identity;
