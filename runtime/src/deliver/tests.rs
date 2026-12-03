@@ -16,6 +16,8 @@ struct Fake {
     sleeps: Mutex<Vec<Duration>>,
     taken: Mutex<Vec<i64>>,
     cursors: Cursors,
+    /// What `flags` answers.
+    stored_flags: Option<Json>,
 }
 
 fn delivery(seq: i64) -> Json {
@@ -43,6 +45,7 @@ impl Fake {
             sleeps: Mutex::new(Vec::new()),
             taken: Mutex::new(Vec::new()),
             cursors: Cursors::default(),
+            stored_flags: None,
         }
     }
 }
@@ -102,7 +105,7 @@ impl Host for Fake {
         ok(true)
     }
     fn flags(&self, _: &str) -> Result<Option<Json>, Failure> {
-        ok(None)
+        ok(self.stored_flags.clone())
     }
     fn set_flags_and_record(
         &self,
@@ -246,4 +249,61 @@ fn a_rewind_leaves_other_groups_cursors() {
     cursors.rewind("g");
     assert_eq!((cursors.after("g", "a"), cursors.after("h", "a")), (0, 7));
     assert_eq!((cursors.generation("g"), cursors.generation("h")), (1, 0));
+}
+
+/// A stored delivery whose fields aren't of the types both runtimes write
+/// is refused, field by field (the module's known difference: the Python
+/// coerces them).
+#[test]
+fn a_stored_delivery_of_another_shape_is_refused() {
+    let good = delivery(1);
+    assert!(Stored::read(&good).is_ok());
+    let Json::Object(members) = good else {
+        panic!("an object")
+    };
+    let with = |key: &str, value: Json| {
+        let mut m = members.clone();
+        put(&mut m, key, value);
+        Json::Object(m)
+    };
+    let sender = |key: &str, value: Json| {
+        let Some(Json::Object(mut s)) = members
+            .iter()
+            .find(|(k, _)| k == "sender")
+            .map(|(_, v)| v.clone())
+        else {
+            panic!("a sender")
+        };
+        put(&mut s, key, value);
+        with("sender", Json::Object(s))
+    };
+    let number = |n: f64| Json::Number(serde_json::Number::from_f64(n).unwrap());
+    for bad in [
+        with("body", Json::Array(Vec::new())),
+        with("msg_id", number(1.0)),
+        with("hop", number(1.5)),
+        with("to", Json::Array(vec![Json::Null])),
+        with("untrusted", Json::Null),
+        with("sender", Json::Null),
+        sender("verified", Json::String("yes".into())),
+        sender("trust", Json::Null),
+        sender("display_name", Json::Bool(true)),
+    ] {
+        assert!(Stored::read(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A row with no group (none a worker reads) is never dropped for an
+/// ending connection; stored flags that aren't an object fail.
+#[test]
+fn a_row_without_a_group_isnt_dropped_and_odd_flags_fail() {
+    let mut fake = Fake::new(1, &[]);
+    let row = Row {
+        group_id: None,
+        ..fake.rows[0].clone()
+    };
+    let stored = Stored::read(row.delivery.as_ref().unwrap()).unwrap();
+    assert!(!drop_if_ending(&fake, &row, &stored).unwrap());
+    fake.stored_flags = Some(Json::Array(Vec::new()));
+    assert!(flags(&fake, STALLED_KEY).is_err());
 }
