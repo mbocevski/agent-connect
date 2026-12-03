@@ -24,3 +24,20 @@ fn envelopes_are_judged_as_the_python_judges_them() {
     // Every reason, and a well-formed envelope, is among the cases.
     assert_eq!(problems.len(), 11, "{problems:?}");
 }
+
+/// A frame's envelope that isn't a JSON object at all is refused at the
+/// first check, as one without a version.
+#[test]
+fn an_envelope_that_isnt_an_object_is_refused_as_without_a_version() {
+    for env in [
+        serde_json::json!([]),
+        serde_json::json!("x"),
+        serde_json::Value::Null,
+    ] {
+        assert_eq!(
+            agentconnect_runtime::envelope::problem(&env),
+            Some("version"),
+            "{env}"
+        );
+    }
+}
