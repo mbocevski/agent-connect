@@ -305,6 +305,91 @@ async def test_a_joined_welcome_settled_bare_through_its_frame_stays_visible(
     assert b.daemon.keystore.get(f"join/{invite_id}") is None
 
 
+async def joined_welcome_pending(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Node, str, str, dict[str, Any]]:
+    """``b`` joined ``a``'s group in the core, its Welcome's journal entry
+    still pending (its replay fails): the node, the group, the invite and
+    the Welcome's envelope."""
+    a = await cluster.node("alice", auto_approve=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("G", "")
+    await a.idle()
+    b.daemon.failpoints.arm("welcome.after_core", "crash")
+    await b.daemon.accept_invite((await a.daemon.create_invite(gid))["url"])
+    (join,) = b.daemon.store.pending_joins()
+    await until(lambda: "welcome.after_core" in b.daemon.failpoints.fired)
+    replay = Engine._replay_entry
+
+    async def failing(self: Engine, entry: dict[str, Any]) -> None:
+        if entry.get("welcome"):
+            msg = "bug"
+            raise ValueError(msg)
+        await replay(self, entry)
+
+    monkeypatch.setattr(Engine, "_replay_entry", failing)
+    await b.restart()
+    (entry,) = b.daemon.client.journal_pending()
+    return b, gid, str(join["invite_id"]), json.loads(entry["context"])["env"]
+
+
+async def test_a_joined_welcome_is_never_consumed_without_its_group(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its last resort writes nothing if making the group visible fails, and
+    settling it later (a redelivery found recorded, a replay) never consumes
+    its entry while the group has no row: either the group is recorded, or
+    the entry stays pending."""
+    b, gid, invite_id, env = await joined_welcome_pending(cluster, monkeypatch)
+    e = b.daemon
+    real = e._joined_out_of_sync
+
+    async def broken(*_args: Any) -> None:
+        msg = "disk"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(e, "_joined_out_of_sync", broken)
+    assert not await e._fail_bare(env)
+    # Nothing written: no inbox row for a redelivery to take as recorded.
+    assert e.store.inbox_state(env["sender"], env["msg_id"]) is None
+    assert len(e.client.journal_pending()) == 1
+    monkeypatch.setattr(e, "_joined_out_of_sync", real)
+    # A row written anyway (a daemon before this fix): settling the
+    # redelivery as recorded makes the group visible, never consumes blind.
+    e.store.record_inbox(env["sender"], env["msg_id"], None, "failed", e.now())
+    real_pending = e.client
+
+    class Unreadable:
+        """The core's client, its journal failing to read."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_pending, name)
+
+        def journal_pending(self) -> list[dict[str, Any]]:
+            raise ac.CoreError("the core panicked")
+
+    e.client = Unreadable()  # ty: ignore[invalid-assignment]
+    await e._settle_recorded(env)  # can't tell: consumes nothing
+    e.client = real_pending
+    assert len(e.client.journal_pending()) == 1
+    await e._settle_recorded(env)
+    assert e.client.journal_pending() == []
+    group = e.store.group(gid)
+    assert group is not None
+    assert (group.out_of_sync, group.out_of_sync_reason) == (True, "welcome_failed")
+    assert e.store.pending_joins() == []
+    assert e.keystore.get(f"join/{invite_id}") is None
+
+
+async def test_a_message_with_no_journal_entry_is_settled_bare(group: GroupFixture) -> None:
+    """One the core never journalled is marked failed and acked, nothing
+    else to settle."""
+    (a, b), gid = await group(2)
+    env = {"sender": a.daemon.mailbox, "msg_id": "no-entry", "group_id": gid, "kind": "application"}
+    assert await b.daemon._fail_bare(env)
+    assert b.daemon.store.inbox_state(a.daemon.mailbox, "no-entry") == "failed"
+
+
 async def test_followups_and_bookkeeping_edges(
     group: GroupFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
