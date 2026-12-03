@@ -911,6 +911,8 @@ def schema_cases(rng: random.Random) -> list[dict[str, Any]]:
         body = json.loads(json.dumps(template))
         for _ in range(rng.randint(1, 3)):
             _mutate(rng, body)
+        if rng.random() < 0.5:
+            body = _shuffled(rng, body)
         cases.append(_schema_case(kind, body))
     # Beacons (SPEC 7.3) from an RNG of their own, after the others: the
     # cases above stay as they were before the kind existed.
@@ -924,14 +926,30 @@ def schema_cases(rng: random.Random) -> list[dict[str, Any]]:
     return cases
 
 
+def _shuffled(rng: random.Random, value: Any) -> Any:
+    """``value`` with every object's keys in a random order: the order a
+    peer sends them in, which the schemas keep where they don't build the
+    body themselves."""
+    if isinstance(value, dict):
+        keys = list(value)
+        rng.shuffle(keys)
+        return {k: _shuffled(rng, value[k]) for k in keys}
+    if isinstance(value, list):
+        return [_shuffled(rng, v) for v in value]
+    return value
+
+
 def _schema_case(kind: str, body: dict[str, Any]) -> dict[str, Any]:
     """The body's normal form, and what ``content_problem`` says of a
     message with it (no size limit)."""
     inner = {"kind": kind, "body": body}
+    normalized = normalize(kind, body)
     return {
         "kind": kind,
         "body": body,
-        "normalized": normalize(kind, body),
+        "normalized": normalized,
+        # As the Python store writes it: its keys in order, byte for byte.
+        "normalized_text": None if normalized is None else json.dumps(normalized),
         "content_problem": content_problem(inner, 0, Limits(max_message_bytes=2**31)),
     }
 
