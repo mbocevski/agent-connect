@@ -386,3 +386,79 @@ fn handlings_are_counted_cleared_and_purged() {
     assert!(store.attempt("m1", 1).is_err());
     assert!(store.clear("m1").is_err());
 }
+
+/// Event marks the Python store wouldn't write are refused: a sequence or a
+/// notified flag that isn't a number. A purge with nothing restricted
+/// leaves that mark alone.
+#[test]
+fn event_numbers_the_python_store_wouldnt_write_are_refused() {
+    let (_dir, store) = open();
+    let data = agentconnect_runtime::pyjson::loads(b"{}", 4).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(events::add(
+                tx, None, "joined", &data, 1, "e-1", true, false
+            )?);
+            assert!(events::add(
+                tx, None, "joined", &data, 1, "e-2", true, false
+            )?);
+            events::purge(tx, 10, 0)
+        })
+        .unwrap();
+    store
+        .transaction(|tx| {
+            tx.execute("UPDATE events SET notified = 'x', agent_seq = 'x'", &[])?;
+            kv::set(tx, "schema/agent_seq", "0")
+        })
+        .unwrap();
+    let notified = store.transaction(|tx| events::notified(tx, "e-2"));
+    assert!(
+        matches!(notified, Err(StorageError::Backend(_))),
+        "{notified:?}"
+    );
+    let numbered = store.transaction(|tx| events::number_agent_events(tx, &[]));
+    assert!(
+        matches!(numbered, Err(StorageError::Backend(_))),
+        "{numbered:?}"
+    );
+}
+
+/// A feed purge with nothing old enough deletes nothing; one through a
+/// sequence below the mark keeps the mark.
+#[test]
+fn a_feed_purge_with_nothing_to_drop_keeps_the_mark() {
+    let (_dir, store) = open();
+    let p = agentconnect_runtime::pyjson::loads(b"{}", 4).unwrap();
+    store
+        .transaction(|tx| {
+            queue::feed_add(tx, Audience::Agent, "k1", None, &p, 5, 10)?;
+            assert_eq!(queue::feed_purge(tx, Audience::Agent, 1)?, 0, "none older");
+            kv::set(tx, "feed_purged", "99")?;
+            assert_eq!(queue::feed_purge(tx, Audience::Agent, 10)?, 1);
+            assert_eq!(queue::feed_purged(tx, Audience::Agent)?, 99, "kept");
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A purge of events only the human sees moves only the overall mark.
+#[test]
+fn a_purge_of_events_the_agent_never_saw_moves_only_the_overall_mark() {
+    let (_dir, store) = open();
+    let data = agentconnect_runtime::pyjson::loads(b"{}", 4).unwrap();
+    let before = store.transaction(|tx| events::purged(tx)).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(events::add(
+                tx, None, "hidden", &data, 1, "h-1", false, false
+            )?);
+            assert!(events::add(
+                tx, None, "hidden", &data, 1, "h-2", false, false
+            )?);
+            events::purge(tx, 10, 0)
+        })
+        .unwrap();
+    let after = store.transaction(|tx| events::purged(tx)).unwrap();
+    assert!(after.0 > before.0, "{before:?} -> {after:?}");
+    assert_eq!(after.1, before.1, "the agent's mark stays");
+}
