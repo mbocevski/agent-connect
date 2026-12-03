@@ -489,7 +489,7 @@ def tasks(rng: random.Random) -> list[dict[str, Any]]:
         "straße",
     ]
     cases = []
-    for _ in range(64):
+    for _ in range(80):
         kind = rng.choice(["a2a.task_status", "a2a.task_artifact", "a2a.message", 7])
         task = rng.choice(["t1", "", "x" * 257, "x" * 256, 3, None])
         body: Any = rng.choice(
