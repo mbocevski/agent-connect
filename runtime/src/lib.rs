@@ -102,6 +102,7 @@ pub mod journal;
 pub mod limits;
 pub mod listing;
 pub mod make;
+pub mod notify;
 pub mod owner_domains;
 pub mod ownerfile;
 pub mod platform;
