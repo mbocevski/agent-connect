@@ -24,8 +24,11 @@
 //!   [`Settings::timeout`] is cancelled (its outcome dropped) and gets
 //!   [`Settings::cancel_grace`] to stop; the delivery is retried. One that
 //!   ignores the cancellation is left running and the adapter told
-//!   ([`Adapter::ignored_cancel`]); a group keeps at most one such handler
-//!   per adapter, and otherwise waits for the handler to stop.
+//!   ([`Adapter::ignored_cancel`]). A group keeps at most one such handler
+//!   per adapter, and otherwise waits for the handler to stop; at most two
+//!   when the runner ends its workers during that wait (the newer one is
+//!   kept and reported too, never left untracked). While a group has two
+//!   still running, its next hand-over waits for one of them to stop.
 //! - **Close waits.** [`Deliveries::close`] stops handing deliveries over
 //!   (a hand-over checks under the lock close sets it under, so none
 //!   starts after close returned), gives the handlers still running the
@@ -276,8 +279,9 @@ impl<C: Clock, T: Timer> Gate<C, T> {
 pub struct Handlers<C, T> {
     adapter: Arc<dyn Adapter>,
     gate: Arc<Gate<C, T>>,
-    /// Each group's handler left running after it ignored its cancellation.
-    abandoned: Mutex<HashMap<String, BoxFuture<()>>>,
+    /// Each group's handlers left running after they ignored their
+    /// cancellation: at most [`MAX_ABANDONED`].
+    abandoned: Mutex<HashMap<String, Vec<BoxFuture<()>>>>,
 }
 
 impl<C, T> std::fmt::Debug for Handlers<C, T> {
@@ -286,10 +290,10 @@ impl<C, T> std::fmt::Debug for Handlers<C, T> {
     }
 }
 
-/// Whether `future` has finished, polling it once.
-async fn finished(future: &mut BoxFuture<()>) -> bool {
-    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_ready())).await
-}
+/// A group's handlers left running that ignored their cancellation: one
+/// after a timeout, two when the runner ended its workers while the group
+/// waited for a second.
+pub const MAX_ABANDONED: usize = 2;
 
 impl<C: Clock, T: Timer> Handlers<C, T> {
     /// `adapter` behind `gate`.
@@ -319,6 +323,15 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         if *gate.ending.borrow() {
             return Handed::Retry;
         }
+        if self.still_running(group).await >= MAX_ABANDONED {
+            // As many left running as a group keeps: none more until one
+            // of them stops.
+            tokio::select! {
+                () = self.one_stops(group) => {}
+                () = gate.ending() => return Handed::Retry,
+                () = gate.cancelled() => return Handed::Retry,
+            }
+        }
         let Some(_handing) = gate.begin() else {
             return Handed::Retry;
         };
@@ -340,41 +353,73 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
             Some(Outcome::Retry) => return Handed::Retry,
             None => drop(handler), // the handler is cancelled
         }
-        let mut held = lock(&self.abandoned).remove(group);
-        if let Some(h) = held.as_mut()
-            && finished(h).await
-        {
-            held = None;
-        }
+        let others = self.still_running(group).await;
         let grace = gate.clock.now() + gate.settings.cancel_grace;
         let stopped_in_time = tokio::select! {
             () = &mut stopped => true,
             () = gate.timer.sleep_until(grace) => false,
-            () = gate.cancelled() => {
-                self.keep(group, held);
-                return Handed::Retry;
-            }
+            () = gate.cancelled() => return Handed::Retry,
         };
         if !stopped_in_time {
-            if held.is_some() {
-                // At most one left running: wait for this one.
-                tokio::select! {
-                    () = stopped => {}
-                    () = gate.cancelled() => {}
-                }
+            let keep = if others == 0 {
+                true
             } else {
+                // One left running already: wait for this one, unless the
+                // runner ends its workers meanwhile; then it is kept too.
+                tokio::select! {
+                    () = &mut stopped => false,
+                    () = gate.ending() => true,
+                    () = gate.cancelled() => false,
+                }
+            };
+            if keep {
                 self.adapter.ignored_cancel(group);
-                held = Some(stopped);
+                lock(&self.abandoned)
+                    .entry(group.to_owned())
+                    .or_default()
+                    .push(stopped);
             }
         }
-        self.keep(group, held);
         Handed::Retry
     }
 
-    fn keep(&self, group: &str, held: Option<BoxFuture<()>>) {
-        if let Some(held) = held {
-            lock(&self.abandoned).insert(group.to_owned(), held);
-        }
+    // The handlers left running stay in `abandoned` throughout, polled in
+    // place under its lock (never across an await): a hand-over dropped
+    // while it waits can't take them with it.
+
+    /// How many of the group's handlers left running haven't stopped yet;
+    /// those that have are forgotten.
+    async fn still_running(&self, group: &str) -> usize {
+        std::future::poll_fn(|cx| {
+            let mut abandoned = lock(&self.abandoned);
+            let left = abandoned.get_mut(group).map_or(0, |held| {
+                held.retain_mut(|h| h.as_mut().poll(cx).is_pending());
+                held.len()
+            });
+            if left == 0 {
+                abandoned.remove(group);
+            }
+            Poll::Ready(left)
+        })
+        .await
+    }
+
+    /// Resolves once one of the group's handlers left running has stopped.
+    async fn one_stops(&self, group: &str) {
+        std::future::poll_fn(|cx| {
+            let mut abandoned = lock(&self.abandoned);
+            let Some(held) = abandoned.get_mut(group) else {
+                return Poll::Ready(());
+            };
+            let before = held.len();
+            held.retain_mut(|h| h.as_mut().poll(cx).is_pending());
+            if held.len() < before {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }
 
