@@ -2023,7 +2023,7 @@ class Engine:
                     if entry is None:
                         await self._fail_alone(frame, e, key, exhausted=True)
                         break
-                    if await self._fail_entry(entry, e):
+                    if await self._fail_entry(entry, e) or await self._fail_entry_bare(entry):
                         self._uncount(failing)
                         attempt = 0
                         continue  # the rest of the replay goes on
@@ -2576,9 +2576,18 @@ class Engine:
         """The last resort for a message whose failure couldn't be recorded
         in :data:`MAX_ENTRY_ATTEMPTS` tries: the inbox marks it failed, its
         journal entry is consumed and the relay is acked, with no audit row
-        or event (building them is what kept failing). Whether it was
-        settled."""
+        or event (building them is what kept failing). A message the core
+        journalled (a Welcome it joined, say) is settled through its entry
+        (:meth:`_fail_entry_bare`), so a joined group stays visible whichever
+        of the replay and the relay's redelivery gets here first. Whether it
+        was settled."""
         msg_id = str(env["msg_id"])
+        entry = self._journal_entry(env)
+        if entry is not None:
+            if not await self._fail_entry_bare(entry):
+                return False
+            await self._ack(msg_id)
+            return True
         try:
             group_id = self._record_failed(env)
             self._settle_recorded(env)

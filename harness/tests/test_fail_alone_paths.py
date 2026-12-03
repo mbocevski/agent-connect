@@ -4,6 +4,7 @@ message is handled, or an adapter can't write a message out."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
@@ -254,6 +255,54 @@ async def test_a_joined_welcome_whose_failure_cant_be_recorded_stays_visible(
     assert b.daemon.store.pending_joins() == []
     assert b.daemon.keystore.get(f"join/{invite_id}") is None
     assert not events(b, "message_failed")
+
+
+async def test_a_joined_welcome_settled_bare_through_its_frame_stays_visible(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The relay's redelivery of a Welcome the core joined can reach the
+    bare record before the journal's replay does (they race after a
+    reconnect): settled through its frame, the membership stays visible
+    and the join ends, as through its journal entry."""
+    a = await cluster.node("alice", auto_approve=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("G", "")
+    await a.idle()
+    b.daemon.failpoints.arm("welcome.after_core", "crash")
+    await b.daemon.accept_invite((await a.daemon.create_invite(gid))["url"])
+    (join,) = b.daemon.store.pending_joins()
+    invite_id = join["invite_id"]
+    await until(lambda: "welcome.after_core" in b.daemon.failpoints.fired)
+    replay = Engine._replay_entry
+
+    async def failing(self: Engine, entry: dict[str, Any]) -> None:
+        if entry.get("welcome"):
+            msg = "bug"
+            raise ValueError(msg)
+        await replay(self, entry)
+
+    monkeypatch.setattr(Engine, "_replay_entry", failing)
+    await b.restart()  # the replay fails; the entry stays pending
+    (entry,) = b.daemon.client.journal_pending()
+    env = json.loads(entry["context"])["env"]
+    assert env["kind"] == "welcome_wrapped"
+    real_bare = b.daemon._fail_entry_bare
+
+    async def unsettled(_entry: dict[str, Any]) -> bool:
+        return False
+
+    # Its entry can't be settled either: nothing goes, the frame stays.
+    monkeypatch.setattr(b.daemon, "_fail_entry_bare", unsettled)
+    assert not await b.daemon._fail_bare(env)
+    assert len(b.daemon.client.journal_pending()) == 1
+    monkeypatch.setattr(b.daemon, "_fail_entry_bare", real_bare)
+    assert await b.daemon._fail_bare(env)
+    assert b.daemon.client.journal_pending() == []
+    group = b.daemon.store.group(gid)
+    assert group is not None
+    assert (group.out_of_sync, group.out_of_sync_reason) == (True, "welcome_failed")
+    assert b.daemon.store.pending_joins() == []
+    assert b.daemon.keystore.get(f"join/{invite_id}") is None
 
 
 async def test_followups_and_bookkeeping_edges(
