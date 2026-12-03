@@ -7,6 +7,10 @@ from pathlib import Path
 import pytest
 from hypothesis import settings
 
+# Every test starts a pytest subprocess (the xdist one, three processes): about
+# 1.5 s on a quiet Linux host, several times that on a busy or macOS runner.
+pytestmark = pytest.mark.timeout(60)
+
 ROOT = Path(__file__).resolve().parents[2]
 CONFTEST = (ROOT / "conftest.py").read_text()
 
