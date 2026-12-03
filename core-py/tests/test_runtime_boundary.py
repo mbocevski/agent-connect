@@ -79,6 +79,35 @@ async def test_a_group_is_handed_over_in_order_through_retries() -> None:
     assert await rt.aclose()
 
 
+async def test_an_adapters_drop_is_recorded_and_never_handed_over_again() -> None:
+    """An adapter's "drop" (refused for good) has no delivery result of its
+    own in the runtime: the boundary records the delivery as handled with
+    "drop" and acks it to the workers. It is no longer pending, so no
+    worker reads it again, and the group's next delivery goes after it."""
+    got: list[str] = []
+    second = asyncio.Event()
+
+    class Refuser:
+        name = "refuser"
+
+        async def deliver(self, d: dict[str, Any]) -> str:
+            got.append(d["msg_id"])
+            if d["msg_id"] == "m2":
+                second.set()
+            return "drop" if d["msg_id"] == "m1" else "ack"
+
+    rt = ac.Runtime([Refuser()], retry=0.01, retry_cap=0.02)
+    rt.receive("g", "ac:v0:peer", "m1", "{}")
+    await asyncio.wait_for(_until(lambda: rt.handled() == [("m1", "refuser", "drop")]), WAIT)
+    rt.receive("g", "ac:v0:peer", "m2", "{}")
+    await asyncio.wait_for(second.wait(), WAIT)
+    await asyncio.wait_for(_until(lambda: len(rt.handled()) == 2), WAIT)
+    assert got == ["m1", "m2"]
+    assert rt.handled() == [("m1", "refuser", "drop"), ("m2", "refuser", "ack")]
+    assert rt.pending() == 0
+    assert await rt.aclose()
+
+
 async def test_a_handler_calling_back_into_the_runtime_doesnt_deadlock() -> None:
     """Condition 2: the GIL before the store lock, everywhere. Handlers
     call back into the runtime (reading and receiving) while hundreds of

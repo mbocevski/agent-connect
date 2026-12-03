@@ -804,7 +804,7 @@ pub async fn release(host: &dyn Host, group: &str) -> Result<(), Failure> {
 pub async fn start(
     host: &dyn Host,
     settled: &mut Settled,
-    workers: &mut dyn Workers,
+    workers: &mut (dyn Workers + Send),
 ) -> Result<(), Failure> {
     let mut events = Vec::new();
     let mut acks = Vec::new();
