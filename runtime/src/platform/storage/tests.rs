@@ -210,3 +210,20 @@ fn it_runs_as_the_python_store_does_and_writes_no_plaintext() {
     assert!(bytes.len() > 4096, "the database and its WAL were written");
     assert!(!bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
 }
+
+/// A file this user can't open isn't refused as a wrong key: the key may
+/// be right, and SQLite never read the file.
+#[test]
+fn a_database_this_user_cant_open_is_a_backend_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("k");
+    let path = made(&dir, &k);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        return; // root reads it anyway: nothing to check
+    }
+    let err = SqlCipherStorage::open(&path, &k).err();
+    assert!(matches!(err, Some(StorageError::Backend(_))), "{err:?}");
+}
