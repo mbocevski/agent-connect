@@ -121,6 +121,20 @@ async def test_a_hop_outside_u32_is_malformed(group: GroupFixture, hop: Any) -> 
     await unwedged(b, a, gid)
 
 
+@pytest.mark.parametrize("kind", [[], ["control.sas_commit"], {}, {"a": 1}, 7, True, None])
+async def test_a_kind_that_isnt_a_string_is_malformed(group: GroupFixture, kind: Any) -> None:
+    """Dropped as malformed like any malformed message, not failed alone:
+    no ``message_failed``, and the messages after it arrive."""
+    (a, b), gid = await group(2)
+    bad = raw_send(a, gid, {"parts": [{"text": "bad kind"}]}, kind=kind)
+    assert await handled(b, a, bad) == "dropped"
+    row = audit_row(b, gid, bad)
+    assert (row["decision"], row["reason"]) == ("drop", "malformed")
+    assert not events(b, "message_failed")
+    assert b.daemon.safety.violations(gid, a.me) == 1
+    await unwedged(b, a, gid)
+
+
 async def test_the_largest_hop_pauses_and_replies_stay_within_u32(group: GroupFixture) -> None:
     (a, b), gid = await group(2)
     top = raw_send(a, gid, {"parts": [{"text": "top"}]}, hop=U32_MAX)

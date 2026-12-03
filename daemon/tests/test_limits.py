@@ -392,6 +392,15 @@ def test_inner_bounds(fields: dict[str, Any], problem: str | None) -> None:
     assert content_problem(message, 10) == problem
 
 
+@pytest.mark.parametrize("kind", [[], ["a2a.message"], {}, {"a": 1}, 7, 1.5, True, None])
+def test_a_kind_that_isnt_a_string_is_malformed(kind: Any) -> None:
+    """Refused before any test of the kind against a set of kinds: a list
+    or an object can't be one's member (it isn't hashable)."""
+    message = {"kind": kind, "body": {"parts": [{"text": "x"}]}}
+    assert inner_problem(message) == "malformed"
+    assert content_problem(message, 10) == "unknown_kind"
+
+
 def test_rates_per_sender_and_group(fake_clock: FakeClock) -> None:
     limiter = RateLimiter(fake_clock)
     assert all(limiter.allow("g", "a") for _ in range(SENDER_PER_MINUTE))

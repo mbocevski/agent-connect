@@ -685,7 +685,7 @@ def _ceremony_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     any other message and never acted on."""
     plaintext = event.get("plaintext")
     inner = parse_inner(plaintext) if isinstance(plaintext, bytes | str) else None
-    if inner is None or inner.get("kind") not in SAS_KINDS or inner_problem(inner) is not None:
+    if inner is None or inner_problem(inner) is not None or inner.get("kind") not in SAS_KINDS:
         return None
     return inner
 
@@ -2391,7 +2391,7 @@ class Engine:
             size = len(event["plaintext"])
             inner = parse_inner(event["plaintext"])
             raw_kind = None if inner is None else inner.get("kind")
-            kind = raw_kind if raw_kind in KNOWN_KINDS else "unknown"
+            kind = raw_kind if isinstance(raw_kind, str) and raw_kind in KNOWN_KINDS else "unknown"
         # The type only: an exception's text may quote what it handled.
         reason = type(error).__name__
         LOG.warning("message_failed", group=log.hid(group_id), kind=kind, error=reason)

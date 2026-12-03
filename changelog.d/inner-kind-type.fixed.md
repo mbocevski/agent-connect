@@ -1,0 +1,1 @@
+- A message from a group member whose `kind` is a list or an object is dropped as malformed. Before, it failed in the receiver's handling and its frame was left unacknowledged.

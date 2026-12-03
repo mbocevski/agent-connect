@@ -291,9 +291,13 @@ def inner_problem(inner: dict[str, Any]) -> str | None:
     :data:`MAX_DEPTH`, a ``hop`` outside a u32, a ``to`` that isn't a list of
     at most :data:`MAX_RECIPIENTS` strings of at most
     :data:`MAX_RECIPIENT_LEN` characters, or an ``addressee`` list longer than
-    that or with a longer string, or a lone surrogate in any string or key
-    (:func:`unsound`). (Any other ``addressee`` shape triggers nobody, SPEC
-    9.3.)"""
+    that or with a longer string, a lone surrogate in any string or key
+    (:func:`unsound`), or a ``kind`` that isn't a string. (Any other
+    ``addressee`` shape triggers nobody, SPEC 9.3.) Callers check this before
+    testing the kind against a set of kinds, which a list or an object, not
+    being hashable, would make raise."""
+    if "kind" in inner and not isinstance(inner["kind"], str):
+        return "malformed"
     if not valid_hop(inner.get("hop", 0)):
         return "malformed"
     to = inner.get("to", ["*"])
@@ -325,7 +329,7 @@ def content_problem(  # noqa: PLR0911
     or cancel outside its strict schema, :mod:`agentconnect.schemas`),
     ``part_kind`` or ``file_too_large``."""
     kind = inner.get("kind")
-    if kind not in KNOWN_KINDS:
+    if not isinstance(kind, str) or kind not in KNOWN_KINDS:
         return "unknown_kind"
     if size > limits.max_message_bytes:
         return "too_large"
