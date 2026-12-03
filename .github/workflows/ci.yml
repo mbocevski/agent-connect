@@ -18,9 +18,14 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch cancels that branch's run. A push to main doesn't:
+# merges follow each other, and each cancelled the run before it, which was
+# mostly done, so main was never fully verified. A run that is waiting is still
+# replaced by a newer one, so at most one run per merge burst waits behind the
+# one in progress.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always

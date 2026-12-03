@@ -100,3 +100,11 @@ def test_the_squash_commit_is_the_pr_title_and_an_empty_body() -> None:
     assert "squash_merge_commit_title=PR_TITLE" in text
     assert "squash_merge_commit_message=BLANK" in text
     assert "delete_branch_on_merge=true" in text
+
+
+def test_a_push_to_main_doesnt_cancel_the_run_in_progress_but_other_refs_do() -> None:
+    """Merges follow each other on main: cancelling the running one each time left
+    main without a finished verification. A waiting run is still replaced by a newer."""
+    block = CI.split("\nconcurrency:\n", 1)[1].split("\n\n", 1)[0]
+    assert "group: ci-${{ github.ref }}" in block
+    assert "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}" in block
