@@ -77,6 +77,7 @@ pub mod backoff;
 pub mod config;
 #[cfg(feature = "native")]
 pub mod data_dir;
+pub mod deliver;
 pub mod delivery;
 pub mod directory;
 pub mod effects;
