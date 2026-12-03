@@ -21,7 +21,7 @@ test-hooks = ["agentconnect-core/test-hooks"]
 
 [dependencies]
 agentconnect-core.workspace = true
-agentconnect-runtime.workspace = true
+agentconnect-runtime = { workspace = true, features = ["stand-in"] }
 pyo3.workspace = true
 pyo3-async-runtimes.workspace = true
 tokio.workspace = true

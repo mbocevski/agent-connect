@@ -30,6 +30,9 @@ zeroize.workspace = true
 [features]
 # Seeded keys (identity::Seeded): test builds only, never production.
 testing = []
+# The adapter boundary's stand-in engine (delivery::memory), for core-py
+# until the Rust engine is assembled. Nothing else enables it.
+stand-in = []
 
 [dev-dependencies]
 # Its own tests (tests/*.rs) build it with the test-only features.
