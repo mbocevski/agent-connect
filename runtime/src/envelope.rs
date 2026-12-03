@@ -1,6 +1,11 @@
 //! A delivered envelope's shape (SPEC §7.1), checked before anything
 //! reaches the core: the relay controls every field here, and a wrong type
 //! must not surface after a commit merged (`Engine._envelope_problem`).
+//!
+//! This is where a `ct` that isn't canonical unpadded base64url is refused,
+//! for every kind: the one point of refusal, so a respelled ciphertext is
+//! the relay's malformed envelope, never a message that fails with its
+//! sender taking the blame.
 
 use agentconnect_core::encoding::b64_decode;
 use serde_json::Value;
@@ -61,8 +66,9 @@ pub fn problem(env: &Value) -> Option<&'static str> {
     if !short_str(env.get("msg_id")) || !short_str(env.get("sender")) {
         return Some("ids");
     }
-    if !matches!(env.get("ct"), Some(Value::String(_))) {
-        return Some("ct");
+    match env.get("ct") {
+        Some(Value::String(ct)) if b64_decode(ct, "ct").is_ok() => {}
+        _ => return Some("ct"),
     }
     if kind == "knock" {
         if !id16(env.get("door_id")) {
