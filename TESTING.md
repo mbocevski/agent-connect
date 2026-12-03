@@ -91,7 +91,10 @@ commit the run is built on, never the pull request's own), so a skipped job
 never lets a stale branch through. The jobs outside `ci-ok` (`platforms`,
 `image`, `integration`) and the pull-request-only steps of `quick-checks` don't
 run in the queue: the pull request ran them, and the push to `main` runs them
-again.
+again. A new push to a
+branch cancels that branch's run in progress, except on `main`: the runs of
+merges that follow each other there finish, and only a run still waiting is
+replaced by a newer one.
 
 A pull request is classified and gated by the base branch's copy of
 `scripts/changes.py`, which both jobs read with `git show`, never by its own,
