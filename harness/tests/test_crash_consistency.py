@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from collections import deque
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -701,6 +703,173 @@ async def _floor_of(node: Node, gid: str) -> dict[str, Any]:
     row = node.daemon.store.floor(gid)
     assert row is not None
     return row[1]
+
+
+class HeldInbound:
+    """Holds a node's inbound worker at the next delivery until released: a
+    frame the relay delivered then waits in the queue, unread."""
+
+    def __init__(self, node: Node) -> None:
+        self.release = asyncio.Event()
+        self.holding = True
+        real = node.daemon._process_frame
+
+        async def process(frame: dict[str, Any], backoff: Any) -> None:
+            if self.holding and frame.get("t") == "deliver":
+                await self.release.wait()
+            await real(frame, backoff)
+
+        node.daemon._process_frame = process
+
+    def let_go(self) -> None:
+        self.holding = False
+        self.release.set()
+
+
+async def two_commits_while_a_message_waits(a: Node, b: Node, gid: str) -> HeldInbound:
+    """b sends a message and a's inbound worker holds it; a then commits, up to
+    twice. Without the wait for earlier frames both commits are merged at the
+    relay's answer, and the message is two epochs old when it is read."""
+    held = HeldInbound(a)
+    b.daemon.send_message(gid, {"text": "m"})
+    await until(lambda: a.daemon._frames_in > a.daemon._frames_done)
+    for turns in (10, 11):
+        assert a.daemon.change_policy(gid, {"max_agent_turns": turns}) == "committing"
+        await until(lambda: a.daemon.store.outbox() == [] or a.daemon.confirms_waiting > 0)
+        if a.daemon.confirms_waiting > 0:
+            break
+    return held
+
+
+@pytest.mark.hosts("daemon")
+async def test_a_message_waiting_in_the_queue_is_read_before_an_own_commit_is_merged(
+    group: GroupFixture,
+) -> None:
+    """ADR-004, changes after acceptance: the relay's answer to a send reaches
+    the sender at once, but the frames it delivered before that answer are in
+    the inbound queue. Merging the own commit first moves the member two epochs
+    on, past what an application message in that queue can be read in."""
+    (a, b, c), gid = await group(3)
+    held = await two_commits_while_a_message_waits(a, b, gid)
+    held.let_go()
+    await settled([a, b, c], gid)
+    await exactly(a, gid, ["m"])
+    await exactly(c, gid, ["m"])
+    assert not a.adapter.of_type("commit_failed")
+
+
+@pytest.mark.hosts("daemon")
+async def test_a_crash_while_an_own_commit_waits_for_earlier_frames_recovers(
+    group: GroupFixture, advance: Advance
+) -> None:
+    (a, b, c), gid = await group(3)
+    epoch = a.epoch(gid)
+    fired = daemon_point(a, "confirm.waiting", "crash")
+    HeldInbound(a)
+    b.daemon.send_message(gid, {"text": "m"})
+    await until(lambda: a.daemon._frames_in > a.daemon._frames_done)
+    assert a.daemon.change_policy(gid, {"max_agent_turns": 10}) == "committing"
+    await recover(a, advance, "crash", fired)
+    await settled([a, b, c], gid)
+    assert a.epoch(gid) == epoch + 1
+    assert [e["epoch"] for e in events(a, "epoch_changed")].count(epoch + 1) == 1
+    await exactly(a, gid, ["m"])
+
+
+@pytest.mark.hosts("daemon")
+async def test_a_commit_that_waits_too_long_for_earlier_frames_is_tried_again(
+    group: GroupFixture, advance: Advance, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the frames aren't all handled in time the row is a transient failure
+    and runs again: nothing is merged out of order, and nothing is lost."""
+    (a, b, c), gid = await group(3)
+    held = HeldInbound(a)
+    b.daemon.send_message(gid, {"text": "m"})
+    await until(lambda: a.daemon._frames_in > a.daemon._frames_done)
+    monkeypatch.setattr(engine_mod, "CONFIRM_WAIT_SECS", 0.05)  # real seconds: the wait's guard
+    assert a.daemon.change_policy(gid, {"max_agent_turns": 10}) == "committing"
+    await until(lambda: a.daemon.confirms_waiting > 0)
+    await until(lambda: a.daemon.confirms_waiting == 0)  # timed out, postponed
+    held.let_go()
+    await until(lambda: a.clock.sleepers > 0)
+    await advance(300)  # the row's backoff
+    await settled([a, b, c], gid)
+    await exactly(a, gid, ["m"])
+
+
+@pytest.mark.hosts("daemon")
+async def test_messages_queued_across_a_reconnect_are_not_lost_to_members_that_commit(
+    group: GroupFixture, partition: Cut, heal: Cut
+) -> None:
+    """b is offline and queues a message; a commits, b reconnects, and a commits
+    twice more right away. The message is sealed once b has caught up, and read
+    by both, whatever a's commits did meanwhile."""
+    (a, b, c), gid = await group(3)
+    await partition(b)
+    b.daemon.send_message(gid, {"text": "from b"})
+    assert a.daemon.change_policy(gid, {"max_agent_turns": 9}) == "committing"
+    await until(lambda: a.daemon.store.outbox() == [])
+    await heal(b)
+    for turns in (10, 11):
+        assert a.daemon.change_policy(gid, {"max_agent_turns": turns}) == "committing"
+        await until(lambda: a.daemon.store.outbox() == [])
+    await settled([a, b, c], gid)
+    await exactly(a, gid, ["from b"])
+    await exactly(c, gid, ["from b"])
+
+
+def _without_drained(frame: dict[str, Any]) -> list[dict[str, Any]]:
+    return [] if frame.get("t") == "drained" else [frame]
+
+
+@pytest.mark.hosts("daemon")
+async def test_a_message_queued_while_offline_waits_for_the_drain_of_the_new_connection(
+    group: GroupFixture, partition: Cut, advance: Advance
+) -> None:
+    """The row is chosen after the link is back, so it meets the gate of the
+    connection it is sent on, not the one it was queued behind: with the relay's
+    `drained` withheld it stays queued, and goes once the hold has run out. The
+    clock moves a second at a time, so the reconnect itself doesn't age the hold."""
+    (b, a), gid = await group(2)
+    b.proxy.server_filters.append(_without_drained)
+    await partition(b)
+    b.daemon.send_message(gid, {"text": "held"})
+    b.proxy.heal()
+    for _ in range(600):
+        if b.daemon.link.connected:
+            break
+        await b.wait(lambda: b.daemon.link.connected or b.clock.sleepers > 0)
+        await advance(1)
+    assert b.daemon.link.connected
+    with pytest.raises(TimeoutError):
+        await a.wait(lambda: any(d.kind == "a2a.message" for d in a.adapter.deliveries), within=1.0)
+    assert [r.kind for r in b.daemon.store.outbox()] == ["app"]
+    await advance(engine_mod.APP_HOLD_SECS)
+    await exactly(a, gid, ["held"])
+
+
+async def test_a_frame_that_fails_still_counts_as_handled_for_an_own_commit() -> None:
+    """An own commit waits for the frames queued before its answer; one whose
+    handling raised is no longer being handled, so it can't be waited for."""
+    engine = object.__new__(engine_mod.Engine)
+    engine.options = SimpleNamespace(backoff_rng=None)  # ty: ignore[invalid-assignment]
+    engine._frames = asyncio.Queue()
+    engine._followups = deque()
+    engine._frames_done = 0
+    engine._pulse = lambda: None
+
+    async def housekeeping() -> None:
+        return None
+
+    async def failing(_frame: dict[str, Any], _backoff: Any) -> None:
+        raise RuntimeError("the frame failed")
+
+    engine._housekeeping = housekeeping
+    engine._process_frame = failing  # ty: ignore[invalid-assignment]
+    engine._frames.put_nowait({"t": "deliver"})
+    with pytest.raises(RuntimeError):
+        await engine._inbound()
+    assert engine._frames_done == 1
 
 
 @pytest.mark.hosts("daemon")

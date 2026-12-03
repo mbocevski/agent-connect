@@ -56,6 +56,7 @@ POINTS = frozenset(
     | {"held_timer.expire", "delivery.after_adapter"}
     | {"door.after_register", "listing.after_sign", "listing.after_post"}
     | {"withdraw.after_close"}
+    | {"confirm.waiting"}
     | {"knock.in_tx", "knock.after_tx", "knock_send.after_core"}
     | {"knock_approve.after_group", "knock_add.after_welcome"}
     | {"join_request.in_tx", "join_request.after_tx"}

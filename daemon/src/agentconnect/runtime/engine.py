@@ -201,6 +201,16 @@ MAX_FAILED_TRACKED = 10_000
 TRANSFER_TIMEOUT_SECS = 10.0  # owner hand-over before a SAS-mismatch exit
 REBUILD_WAIT_SECS = 60.0
 MAX_COMMIT_ATTEMPTS = 8
+# An own commit the relay accepted is merged only after every frame the relay
+# delivered before that answer has been handled (ADR-004, "Changes after
+# acceptance"). How long it waits for them before the row is tried again later;
+# the fan-out copy of the commit, reached in its place in the queue, confirms it
+# meanwhile.
+CONFIRM_WAIT_SECS = 30.0
+# After a (re)connect, queued application messages wait for the reconnect
+# drain to be handled, so they aren't sealed in an epoch the group has left. How
+# long, at most, if the relay's drain never completes.
+APP_HOLD_SECS = 60.0
 DELIVERY_BATCH = 100  # pending rows a group's delivery worker reads at a time
 # Safety-policy events that reveal what the policy did with a peer's message:
 # recorded for the human (GET /v0/events with the human token, the CLI), never
@@ -942,6 +952,17 @@ class Engine:
             on_ts=lambda ts: self.store.kv_set(REST_TS_KEY, str(ts)),
         )
         self._frames: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        # Frames handed to the queue and frames the inbound worker has finished
+        # with, over every connection: an own commit waits until the second
+        # reaches what the first was when the relay accepted it.
+        self._frames_in = 0
+        self._frames_done = 0
+        # Own commits waiting for them now (a test reads it).
+        self.confirms_waiting = 0
+        # The connection whose drain holds application messages, and since when.
+        self._app_gate = (0, 0.0)
+        # When that hold ends if the drain doesn't (0: nothing is held).
+        self._app_gate_ends = 0.0
         self._outbox_wake = asyncio.Event()
         # Outbox rows waiting out a backoff, by seq (_postpone).
         self._postponed: dict[int, Postponed] = {}
@@ -1062,7 +1083,7 @@ class Engine:
         self._notify_soon([e for group_id in held for e in self._check_held(group_id)])
         # First thing the inbound worker does: finish what a crash left in
         # the core's journal.
-        self._frames.put_nowait({"t": REPLAY_JOURNAL})
+        self._queue_frame_nowait({"t": REPLAY_JOURNAL})
         loop = asyncio.get_running_loop()
         workers: dict[str, Callable[[], Awaitable[None]]] = {
             "inbound": self._inbound,
@@ -1241,7 +1262,7 @@ class Engine:
     async def _on_connected(self) -> None:
         self._drain.reset(self.now())
         # Anything a failure in this run left unfinished in the journal.
-        self._frames.put_nowait({"t": REPLAY_JOURNAL})
+        self._queue_frame_nowait({"t": REPLAY_JOURNAL})
         self._outbox_wake.set()
         self._delivery_wake.set()
         # Pending leaves this instance should commit, after a restart too.
@@ -1271,7 +1292,12 @@ class Engine:
             self._forget_secret(f"invite/{invite_id}")
 
     async def _on_frame(self, frame: dict[str, Any]) -> None:
+        self._frames_in += 1
         await self._frames.put(frame)
+
+    def _queue_frame_nowait(self, frame: dict[str, Any]) -> None:
+        self._frames_in += 1
+        self._frames.put_nowait(frame)
 
     # -- events -------------------------------------------------------------
 
@@ -1927,12 +1953,17 @@ class Engine:
             self._drain_frame = bool(frame.pop(DRAIN_KEY, False))
             # Before the frame and outside its failure handling: a failure
             # here is no message's, so it fails none.
-            await self._housekeeping()
-            await self._process_frame(frame, backoff)
-            while self._followups:
-                await self._process_frame(
-                    {"t": "deliver", "env": self._followups.popleft()}, backoff
-                )
+            try:
+                await self._housekeeping()
+                await self._process_frame(frame, backoff)
+                while self._followups:
+                    await self._process_frame(
+                        {"t": "deliver", "env": self._followups.popleft()}, backoff
+                    )
+            finally:
+                # Counted however it ended, so an own commit's wait for earlier
+                # frames can never wait for one that is no longer being handled.
+                self._frames_done += 1
             self._pulse()
 
     async def _process_frame(self, frame: dict[str, Any], backoff: Backoff) -> None:
@@ -2288,6 +2319,7 @@ class Engine:
             connection = int(frame.get("connection") or 0)
             if connection > self._gave_up:  # a drain with no frame given up
                 self._caught_up = connection
+                self._outbox_wake.set()  # application messages held for it may go
             self.groups.wake()
         elif t == "queue_overflow":
             group_id = str(frame.get("group_id", ""))
@@ -4922,7 +4954,8 @@ class Engine:
         now = self.clock.unix_millis() / 1000
         if now < self._throttled_until:
             return None
-        if not self._postponed:
+        held = self._app_messages_held(now)
+        if not self._postponed and not held:
             return self.store.next_outbox()
         lanes = self.store.outbox_lanes()
         queued = {seq for seq, _ in lanes}
@@ -4934,9 +4967,30 @@ class Engine:
                 continue
             seen.add(lane)
             wait = self._postponed.get(seq)
-            if wait is None or wait.at <= now:
-                return self.store.outbox_row(seq)
+            if wait is not None and wait.at > now:
+                continue
+            row = self.store.outbox_row(seq)
+            if held and row is not None and row.kind == "app":
+                # Its lane waits behind it until the drain is handled.
+                self._app_gate_ends = self._app_gate[1] + APP_HOLD_SECS
+                continue
+            return row
         return None
+
+    def _app_messages_held(self, now: float) -> bool:
+        """Whether queued application messages wait now: after a (re)connect,
+        until the inbound worker has handled the relay's drain (the commits this
+        member missed among it). One sealed before that is sealed in an epoch the
+        group may have left, and a member that moved on can no longer read it
+        (SPEC 8.3). Commits and everything else go as before. A drain that never
+        completes holds them at most :data:`APP_HOLD_SECS`."""
+        connections = self.link.connections
+        if self._caught_up == connections:
+            self._app_gate_ends = 0.0
+            return False
+        if self._app_gate[0] != connections:
+            self._app_gate = (connections, now)
+        return now - self._app_gate[1] < APP_HOLD_SECS
 
     def _postpone(self, seq: int) -> None:
         """Run this row again after its own backoff (it stays queued)."""
@@ -4981,8 +5035,11 @@ class Engine:
         or for the first postponed row's time."""
         if self.clock.unix_millis() / 1000 < self._throttled_until:
             due = self._throttled_until
-        elif self._postponed:
-            due = min(w.at for w in self._postponed.values())
+        elif self._postponed or self._app_gate_ends:
+            due = min(
+                [w.at for w in self._postponed.values()]
+                + ([self._app_gate_ends] if self._app_gate_ends else [])
+            )
         else:
             await self._outbox_wake.wait()
             return
@@ -4997,12 +5054,15 @@ class Engine:
 
     async def _outbox(self) -> None:
         while True:
+            # Before the row is chosen: a row picked while the link was down
+            # would otherwise be sent right after the reconnect, past the gate
+            # that holds application messages until the drain is handled.
+            await self.link.wait_connected()
             row = self._next_row()
             if row is None:
                 self._outbox_wake.clear()
                 await self._outbox_idle()
                 continue
-            await self.link.wait_connected()
             try:
                 state = await self._run_row(row)
             except NotConnectedError:
@@ -5377,12 +5437,45 @@ class Engine:
         key = journal_key(self.mailbox, msg_id)
         return any(e["key"] == key for e in self.client.journal_pending())
 
+    async def _await_earlier_frames(self, group_id: str) -> None:
+        """Wait until every frame the relay delivered before this answer has
+        been handled. The relay's answer to a send reaches the request that
+        waits for it directly, but every frame goes through the inbound queue,
+        and merging an own commit now would move this member to an epoch the
+        earlier application messages in that queue can't be read in: it keeps
+        the previous epoch's secrets for exactly one epoch (SPEC 8.3). The count
+        is over every connection, so frames of one the link has since left are
+        included.
+
+        Nothing is held while waiting: this runs in the outbox worker, and the
+        inbound worker never waits on it (it waits on neither the outbox nor a
+        lock). If they aren't all handled in :data:`CONFIRM_WAIT_SECS` the row
+        runs again later (a transient failure), and the commit's fan-out copy,
+        reached in its place in the queue, confirms it meanwhile."""
+        mark = self._frames_in
+        if self._frames_done >= mark:
+            return
+        self.failpoints.hit("confirm.waiting")
+        self.confirms_waiting += 1
+        try:
+            await self.wait_until(lambda: self._frames_done >= mark, CONFIRM_WAIT_SECS)
+        except TimeoutError:
+            LOG.warning("own_commit_waits_for_frames", group=log.hid(group_id))
+            raise TransientError(group_id, "frames_pending") from None
+        finally:
+            self.confirms_waiting -= 1
+
     async def _confirm_own(self, gid: bytes, group_id: str, env: dict[str, Any]) -> None:
         """Merge an own commit the relay accepted, journalled under the key
         its fan-out copy is processed under, so whichever comes first
         confirms it and the other finds it done (ADR-004)."""
         msg_id = str(env["msg_id"])
         if self.store.inbox_state(self.mailbox, msg_id) is not None:
+            self._settle_recorded(env)
+            return
+        await self._await_earlier_frames(group_id)
+        if self.store.inbox_state(self.mailbox, msg_id) is not None:
+            # The fan-out copy was reached while waiting and confirmed it.
             self._settle_recorded(env)
             return
         self.failpoints.hit("confirm.before_core")
