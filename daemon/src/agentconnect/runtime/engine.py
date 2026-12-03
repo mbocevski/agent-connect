@@ -4950,7 +4950,9 @@ class Engine:
         events: list[Event] = []
         acks: list[str] = []
         pending = self.store.pending_groups()
-        for group_id in {*pending, *self._flagged(STALLED_KEY)}:
+        # In a set order: the pending groups oldest first, then the stalled
+        # ones without pending rows (the Rust runtime checks the same order).
+        for group_id in dict.fromkeys([*pending, *self._flagged(STALLED_KEY)]):
             got, ack = self._check_stalled(group_id)
             events += got
             acks += ack

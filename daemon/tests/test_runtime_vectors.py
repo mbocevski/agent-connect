@@ -30,8 +30,8 @@ def test_the_runtime_vectors_are_what_the_python_answers() -> None:
     ``runtime-json.json``, ``base64url.json``, ``runtime-inbox.json``,
     ``runtime-events.json``, ``runtime-queue.json``, ``runtime-inbound.json``,
     ``runtime-envelopes.json``, ``runtime-journal.json``, ``runtime-bare.json``,
-    ``runtime-receive.json``, ``runtime-settle.json``, ``runtime-effects.json`` and
-    ``runtime-make.json``."""
+    ``runtime-receive.json``, ``runtime-settle.json``, ``runtime-effects.json``,
+    ``runtime-make.json`` and ``runtime-deliver.json``."""
     for path, text in gen.outputs().items():
         committed = path.read_text(encoding="utf-8")
         assert committed == text, f"{path.name} is stale: run scripts/gen_runtime_vectors.py"

@@ -74,6 +74,7 @@
 pub mod backoff;
 pub mod config;
 pub mod data_dir;
+pub mod deliver;
 pub mod delivery;
 pub mod directory;
 pub mod effects;
