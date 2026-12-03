@@ -87,6 +87,16 @@ fi
 title="$(field .title)"
 cc='^(feat|fix|docs|test|refactor|perf|build|ci|chore|revert|style)(\([a-z0-9,-]+\))?!?: .+'
 [[ "$title" =~ $cc ]] || fail "PR title is not a Conventional Commit: '$title'"
+# A stacked branch opened with its base's title (`just pr` once took it from the
+# oldest commit); the squash commit would then carry the wrong subject. Another
+# open PR of this repository with the same title is refused, naming both.
+# Only this repository's PRs count: anyone can open a fork PR with a copied title.
+# A listing that is cut off or can't be read is not guessed from.
+open_prs="$(gh pr list --state open --limit 200 --json number,title,isCrossRepository)" || fail "couldn't list the open PRs"
+[[ "$(jq length <<<"$open_prs")" -lt 200 ]] || fail "200 or more open PRs; the listing may be cut off, so duplicate titles can't be ruled out"
+twins="$(jq -r --argjson pr "$pr" --arg title "$title" \
+    '[.[] | select((.isCrossRepository | not) and .title == $title and .number != $pr) | "#" + (.number | tostring)] | join(", ")' <<<"$open_prs")"
+[[ -z "$twins" ]] || fail "PR #$pr has the same title as $twins; retitle one of them ('$title')"
 jq -r '.title + "\n" + (.body // "")' <<<"$pr_json" \
     | uv run --frozen python "$root/scripts/hygiene.py" pr "$(field '.author.login')" \
     || fail "PR title/body contains AI-tool attribution or tooling references"

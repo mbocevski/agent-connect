@@ -45,6 +45,37 @@ if [[ -n "$open_url" ]]; then
     echo "$open_url"
     exit 0
 fi
-# The title and body come from the first commit, so a branch with several
-# commits still gets a Conventional title (--fill would use the branch name).
-gh pr create --fill-first --base main --head "$branch" ${label_args[@]+"${label_args[@]}"}
+# The title and body come from the branch's own first commit, so a branch with
+# several commits still gets a Conventional title (--fill would use the branch
+# name). A branch stacked on another open PR's branch also holds that PR's
+# commits; its own start after the newest one that is another open PR's head.
+# Only this repository's own PRs count: the head of a fork's PR can be any commit
+# of this branch (its commits are public), and must not move the pick. A listing
+# that is cut off or can't be read is not guessed from.
+open_prs="$(gh pr list --state open --limit 200 --json headRefOid,isCrossRepository)" \
+    || { echo "error: couldn't list the open PRs" >&2; exit 1; }
+if [[ "$(jq length <<<"$open_prs")" -ge 200 ]]; then
+    echo "error: 200 or more open PRs; the listing may be cut off, so the title can't be chosen safely" >&2
+    exit 1
+fi
+tips="$(jq -r '.[] | select(.isCrossRepository | not) | .headRefOid' <<<"$open_prs")"
+first=""
+after_tip=0
+while IFS= read -r sha; do
+    [[ -n "$sha" ]] || continue
+    if [[ "$after_tip" == 1 ]]; then
+        first="$sha"
+        after_tip=0
+    elif [[ -z "$first" ]]; then
+        first="$sha"
+    fi
+    if grep -qxF -- "$sha" <<<"$tips"; then
+        # The commits after this one are the branch's own; none yet if it is the head.
+        first=""
+        after_tip=1
+    fi
+done < <(git rev-list --reverse "refs/remotes/origin/main..HEAD")
+[[ -n "$first" ]] || first="$(git rev-parse HEAD)"
+title="$(git log -1 --format=%s "$first")"
+body="$(git log -1 --format=%b "$first")"
+gh pr create --title "$title" --body "$body" --base main --head "$branch" ${label_args[@]+"${label_args[@]}"}

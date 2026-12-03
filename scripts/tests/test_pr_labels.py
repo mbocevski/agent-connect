@@ -8,6 +8,7 @@ the labels from the API instead, and labels are no longer triggers."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,13 @@ FAKE_GIT = """#!/bin/sh
 echo "git $*" >>"$LOG"
 case "$1 $2" in
 "rev-parse --abbrev-ref") echo "${BRANCH:-feat/x}" ;;
+"rev-parse HEAD") echo "${COMMITS:-c1}" | tr ' ' '\\n' | tail -n 1 ;;
+"rev-list --reverse") echo "${COMMITS:-c1}" | tr ' ' '\\n' ;;
+"log -1")
+    case "$3" in
+    --format=%s) echo "subject of $4" ;;
+    --format=%b) echo "body of $4" ;;
+    esac ;;
 "push -u") echo "ssh=${GIT_SSH_COMMAND:-}" >>"$LOG" ;;
 "config --get") if [ -n "${SSH_CONFIGURED:-}" ]; then echo "$SSH_CONFIGURED"; fi ;;
 esac
@@ -34,7 +42,13 @@ FAKE_GH = """#!/bin/sh
 echo "gh $*" >>"$LOG"
 case "$1 $2" in
 "label list") printf 'skip-changelog\\nskip-docs\\nskip-readme\\ndo-not-merge\\n' ;;
-"pr list") if [ -n "${OPEN_URL:-}" ]; then echo "$OPEN_URL"; fi ;;
+"pr list")
+    case "$*" in
+    *headRefOid*)
+        if [ -n "${LIST_FAIL:-}" ]; then echo "HTTP 502" >&2; exit 1; fi
+        echo "${OPEN_PRS_JSON:-[]}" ;;
+    *) if [ -n "${OPEN_URL:-}" ]; then echo "$OPEN_URL"; fi ;;
+    esac ;;
 "pr create") echo "https://example.com/pull/9" ;;
 "api "*)
     if [ -n "${GH_FAIL:-}" ]; then echo "HTTP 500" >&2; exit 1; fi
@@ -106,7 +120,7 @@ def test_a_pull_request_without_labels_is_opened_as_before(tmp_path: Path) -> No
     assert result.returncode == 0, result.stderr
     calls = _calls(tmp_path)
     assert "git push -u origin feat/x" in calls
-    assert "gh pr create --fill-first --base main --head feat/x" in calls
+    assert "gh pr create --title subject of c1 --body body of c1 --base main --head feat/x" in calls
     assert not any(c.startswith("gh label list") for c in calls)
     assert result.stdout.strip() == "https://example.com/pull/9"
 
@@ -115,9 +129,51 @@ def test_every_label_goes_on_the_create_call(tmp_path: Path) -> None:
     result = _pr(tmp_path, "skip-changelog", "skip-docs")
     assert result.returncode == 0, result.stderr
     assert (
-        "gh pr create --fill-first --base main --head feat/x"
+        "gh pr create --title subject of c1 --body body of c1 --base main --head feat/x"
         " --label skip-changelog --label skip-docs"
     ) in _calls(tmp_path)
+
+
+def _open(*heads: str, forks: tuple[str, ...] = ()) -> str:
+    """The open PRs the fake `gh pr list` answers with: this repository's own,
+    then fork PRs."""
+    return json.dumps(
+        [{"headRefOid": h, "isCrossRepository": False} for h in heads]
+        + [{"headRefOid": h, "isCrossRepository": True} for h in forks]
+    )
+
+
+def _create(tmp_path: Path) -> str:
+    (call,) = [c for c in _calls(tmp_path) if c.startswith("gh pr create")]
+    return call
+
+
+def test_a_branch_stacked_on_another_pr_takes_its_title_from_its_own_first_commit(
+    tmp_path: Path,
+) -> None:
+    """c1 and c2 belong to the base PR (c2 is its head), c3 and c4 are this
+    branch's own: the title and body come from c3, not from the base's c1."""
+    result = _pr(tmp_path, COMMITS="c1 c2 c3 c4", OPEN_PRS_JSON=_open("c2"))
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c3 --body body of c3" in _create(tmp_path)
+
+
+def test_a_branch_stacked_two_deep_starts_after_the_newest_base(tmp_path: Path) -> None:
+    result = _pr(tmp_path, COMMITS="c1 c2 c3 c4 c5", OPEN_PRS_JSON=_open("c2", "c4"))
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c5 --body body of c5" in _create(tmp_path)
+
+
+def test_a_branch_with_no_open_base_takes_its_oldest_commit(tmp_path: Path) -> None:
+    result = _pr(tmp_path, COMMITS="c1 c2 c3", OPEN_PRS_JSON=_open("other"))
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c1 --body body of c1" in _create(tmp_path)
+
+
+def test_a_branch_whose_head_is_another_prs_head_falls_back_to_the_head(tmp_path: Path) -> None:
+    result = _pr(tmp_path, COMMITS="c1 c2", OPEN_PRS_JSON=_open("c2"))
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c2 --body body of c2" in _create(tmp_path)
 
 
 def test_an_unknown_label_fails_before_anything_is_pushed(tmp_path: Path) -> None:
@@ -272,3 +328,42 @@ def test_an_api_failure_fails_the_step_instead_of_skipping_a_check(
     result, env = _read_labels(tmp_path, step, "skip-changelog\n", GH_FAIL="1")
     assert result.returncode != 0
     assert env == {}
+
+
+def test_a_fork_pr_headed_at_one_of_the_branches_commits_doesnt_move_the_pick(
+    tmp_path: Path,
+) -> None:
+    """The commits are public, so a fork PR can name any of them as its head."""
+    result = _pr(tmp_path, COMMITS="c1 c2 c3 c4", OPEN_PRS_JSON=_open("c2", forks=("c3",)))
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c3 --body body of c3" in _create(tmp_path)
+    fork_only = tmp_path / "fork-only"
+    fork_only.mkdir()
+    result = _pr(fork_only, COMMITS="c1 c2 c3", OPEN_PRS_JSON=_open(forks=("c2",)))
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c1 --body body of c1" in _create(fork_only)
+
+
+def test_a_base_pr_beyond_the_first_thirty_is_found(tmp_path: Path) -> None:
+    """`gh pr list` returns 30 without --limit; the base is the 40th."""
+    others = [f"x{i}" for i in range(39)]
+    result = _pr(tmp_path, COMMITS="c1 c2 c3", OPEN_PRS_JSON=_open(*others, "c2"))
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c3 --body body of c3" in _create(tmp_path)
+    calls = _calls(tmp_path)
+    assert any("pr list --state open --limit 200" in c for c in calls)
+
+
+def test_a_listing_that_cant_be_read_or_may_be_cut_off_is_not_guessed_from(
+    tmp_path: Path,
+) -> None:
+    broken = _pr(tmp_path, COMMITS="c1 c2", LIST_FAIL="1")
+    assert broken.returncode == 1
+    assert "couldn't list the open PRs" in broken.stderr
+    assert not any(c.startswith("gh pr create") for c in _calls(tmp_path))
+    full = tmp_path / "full"
+    full.mkdir()
+    cut = _pr(full, COMMITS="c1 c2", OPEN_PRS_JSON=_open(*[f"x{i}" for i in range(200)]))
+    assert cut.returncode == 1
+    assert "200 or more open PRs" in cut.stderr
+    assert not any(c.startswith("gh pr create") for c in _calls(full))

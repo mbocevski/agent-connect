@@ -29,7 +29,10 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    `CHANGELOG.md`; the release PR assembles the fragments into it.
 4. `just pr` pushes the branch and opens a PR, titled with the first
    commit's subject. Use a Conventional Commit PR title; it becomes the
-   squash commit. Labels go on the command line: `just pr skip-changelog`.
+   squash commit. Labels go on the command line: `just pr skip-changelog`. For a
+   branch stacked on another open PR's branch, the title and body come from the
+   branch's own first commit (the one after the base PR's head), and
+   `just merge` refuses a PR whose title another open PR also has.
 5. If `main` moved on (the ruleset requires an up-to-date branch; with a merge
    queue it doesn't), or the branch has conflicts, run
    `just update-branch <pr-number>` from the branch's checkout. It rebases
