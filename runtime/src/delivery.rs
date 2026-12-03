@@ -42,7 +42,7 @@
 //! core-py. It is behind the `stand-in` feature, which only core-py
 //! enables, so no engine picks it up by accident.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -52,13 +52,14 @@ use std::time::Duration;
 use agentconnect_core::clock::Clock;
 use agentconnect_core::rng::Rng;
 use serde_json::Value;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, watch};
 
 use crate::backoff::{Backoff, BackoffError};
 use crate::deliver::{self, Handed, Host, Settled, Workers};
-use crate::inbound::Failure;
+use crate::inbound::{BoxFuture as BoxFuture2, Failure};
 use crate::platform::{Spawn, Timer};
 use crate::pyjson::Json;
+use crate::runner::{self, Jobs, Table};
 
 #[cfg(any(test, feature = "stand-in"))]
 pub mod memory;
@@ -152,11 +153,6 @@ impl Settings {
         )
     }
 }
-
-/// The supervisor's backoff after the workers failed, 1 s up to 60 s
-/// (`Engine._supervised`).
-const SUPERVISOR_BASE: f64 = 1.0;
-const SUPERVISOR_CAP: f64 = 60.0;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -423,20 +419,92 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
     }
 }
 
-/// The delivery workers of one runtime over `host`, and their supervisor.
-pub struct Deliveries<H, C, T> {
-    run: Arc<Run<H, C, T>>,
-}
-
-struct Run<H, C, T> {
+/// The delivery work: a worker per (group, adapter) with rows its adapter
+/// can take ([`deliver`]).
+struct DeliverJobs<H, C, T> {
     host: Arc<H>,
     gate: Arc<Gate<C, T>>,
+}
+
+impl<H, C, T> Workers for Table<DeliverJobs<H, C, T>>
+where
+    H: Host + Send + Sync + 'static,
+    C: Clock + Send + Sync + 'static,
+    T: Timer + 'static,
+{
+    fn running(&self, group: &str, adapter: &str) -> bool {
+        Table::running(self, &(group.to_owned(), adapter.to_owned()))
+    }
+
+    fn start(&mut self, group: &str, adapter: &str) {
+        Table::start(self, (group.to_owned(), adapter.to_owned()));
+    }
+}
+
+impl<H, C, T> Jobs for DeliverJobs<H, C, T>
+where
+    H: Host + Send + Sync + 'static,
+    C: Clock + Send + Sync + 'static,
+    T: Timer + 'static,
+{
+    type Key = (String, String);
+    type Settled = Settled;
+
+    fn start<'a>(
+        &'a self,
+        settled: &'a mut Self::Settled,
+        table: &'a mut Table<Self>,
+    ) -> BoxFuture2<'a, Result<(), Failure>> {
+        Box::pin(deliver::start(&*self.host, settled, table))
+    }
+
+    fn work(
+        self: Arc<Self>,
+        key: Self::Key,
+        mut backoff: Backoff,
+    ) -> BoxFuture2<'static, Result<(), Failure>> {
+        Box::pin(
+            async move { deliver::deliver_group(&*self.host, &key.0, &key.1, &mut backoff).await },
+        )
+    }
+
+    fn backoff(&self, rng: Rng) -> Backoff {
+        self.gate
+            .settings
+            .backoff(rng)
+            .expect("checked by Gate::new")
+    }
+
+    fn sleep(&self, delay: Duration) -> BoxFuture2<'_, ()> {
+        self.host.sleep(delay)
+    }
+
+    fn cancelled(&self) -> BoxFuture2<'_, ()> {
+        Box::pin(self.gate.cancelled())
+    }
+
+    /// The hand-overs under way end as a timed-out one does; no new one
+    /// starts until the workers have ended.
+    fn ending(&self) -> BoxFuture2<'_, ()> {
+        self.gate.ending.send_replace(true);
+        Box::pin(self.gate.quiet())
+    }
+
+    /// The next run may hand over again.
+    fn ended(&self) {
+        self.gate.ending.send_replace(false);
+    }
+}
+
+/// The delivery workers of one runtime over `host`, and their supervisor.
+pub struct Deliveries<H, C, T> {
+    jobs: Arc<DeliverJobs<H, C, T>>,
     adapters: Vec<Arc<dyn Adapter>>,
     /// Something new to deliver (`_delivery_wake`): a stored permit, so a
     /// wake while the runner reads still wakes it.
-    wake: Notify,
+    wake: Arc<Notify>,
     /// Seeds each worker's and the supervisor's backoff jitter.
-    rng: Rng,
+    rng: Arc<Rng>,
 }
 
 impl<H, C, T> std::fmt::Debug for Deliveries<H, C, T> {
@@ -461,26 +529,30 @@ where
         rng: Rng,
     ) -> Self {
         Self {
-            run: Arc::new(Run {
-                host,
-                gate,
-                adapters,
-                wake: Notify::new(),
-                rng,
-            }),
+            jobs: Arc::new(DeliverJobs { host, gate }),
+            adapters,
+            wake: Arc::new(Notify::new()),
+            rng: Arc::new(rng),
         }
     }
 
     /// Start the supervisor on `spawn`; the workers it starts run there
     /// too.
     pub fn start(&self, spawn: Arc<dyn Spawn>) {
-        let run = self.run.clone();
-        spawn.clone().spawn(Box::pin(supervise(run, spawn)));
+        let spawner = spawn.clone();
+        let task = runner::supervise(
+            self.jobs.clone(),
+            spawn,
+            self.wake.clone(),
+            self.jobs.gate.stop.subscribe(),
+            self.rng.clone(),
+        );
+        spawner.spawn(Box::pin(task));
     }
 
     /// Something new waits: wake the runner.
     pub fn wake(&self) {
-        self.run.wake.notify_one();
+        self.wake.notify_one();
     }
 
     /// Stop handing deliveries over and give the handlers still running
@@ -489,7 +561,7 @@ where
     /// condition 4. Returns whether every handler stopped; `false` leaves
     /// one running that ignored its cancellation. Every worker ends.
     pub async fn close(&self, grace: Duration) -> bool {
-        let gate = &self.run.gate;
+        let gate = &self.jobs.gate;
         lock(&gate.busy).closing = true;
         gate.stop.send_replace(true);
         let stopped = self.stopped_within(grace).await || {
@@ -504,11 +576,11 @@ where
     /// Whether no hand-over is under way and every adapter is idle,
     /// waiting up to `within` by the timer.
     async fn stopped_within(&self, within: Duration) -> bool {
-        let gate = &self.run.gate;
+        let gate = &self.jobs.gate;
         let deadline = gate.clock.now() + within;
         let stopped = async {
             gate.quiet().await;
-            for adapter in &self.run.adapters {
+            for adapter in &self.adapters {
                 adapter.idle().await;
             }
         };
@@ -518,150 +590,6 @@ where
             () = gate.timer.sleep_until(deadline) => false,
         }
     }
-}
-
-/// Runs the runner until close; after a failure, again after a backoff
-/// (`Engine._supervised`).
-async fn supervise<H, C, T>(run: Arc<Run<H, C, T>>, spawn: Arc<dyn Spawn>)
-where
-    H: Host + Send + Sync + 'static,
-    C: Clock + Send + Sync + 'static,
-    T: Timer + 'static,
-{
-    let mut backoff = Backoff::new(
-        SUPERVISOR_BASE,
-        SUPERVISOR_CAP,
-        Backoff::DEFAULT_FACTOR,
-        worker_rng(&run.rng),
-    )
-    .expect("constant settings");
-    let mut stop = run.gate.stop.subscribe();
-    loop {
-        tokio::select! {
-            _ = runner(&run, &spawn) => {}
-            _ = stop.wait_for(|s| *s) => return,
-        }
-        tokio::select! {
-            () = run.host.sleep(backoff.next_duration()) => {}
-            _ = stop.wait_for(|s| *s) => return,
-        }
-    }
-}
-
-/// A worker's own jitter: seeded from the runtime's random source, or, if
-/// that fails, fixed (the jitter spreads retries; it guards nothing).
-fn worker_rng(rng: &Rng) -> Rng {
-    let mut seed = [0_u8; 32];
-    let _ = rng.fill(&mut seed);
-    Rng::seeded(seed)
-}
-
-type Done = ((String, String), Result<(), Failure>);
-
-/// The runner's workers, one per (group, adapter) (`Engine._delivery`'s
-/// `workers`).
-struct Table<'a, H, C, T> {
-    run: &'a Arc<Run<H, C, T>>,
-    spawn: &'a Arc<dyn Spawn>,
-    running: HashSet<(String, String)>,
-    done: mpsc::UnboundedSender<Done>,
-    /// Ends every worker of this run.
-    end: watch::Sender<bool>,
-}
-
-impl<H, C, T> Workers for Table<'_, H, C, T>
-where
-    H: Host + Send + Sync + 'static,
-    C: Clock + Send + Sync + 'static,
-    T: Timer + 'static,
-{
-    fn running(&self, group: &str, adapter: &str) -> bool {
-        self.running
-            .contains(&(group.to_owned(), adapter.to_owned()))
-    }
-
-    fn start(&mut self, group: &str, adapter: &str) {
-        let key = (group.to_owned(), adapter.to_owned());
-        self.running.insert(key.clone());
-        let host = self.run.host.clone();
-        let gate = self.run.gate.clone();
-        let mut backoff = gate
-            .settings
-            .backoff(worker_rng(&self.run.rng))
-            .expect("checked by Gate::new");
-        let (mut end, done) = (self.end.subscribe(), self.done.clone());
-        self.spawn.spawn(Box::pin(async move {
-            let (group, adapter) = (&key.0, &key.1);
-            let result = tokio::select! {
-                r = deliver::deliver_group(&*host, group, adapter, &mut backoff) => r,
-                // Only when told: the runner's end of the channel goes away
-                // when close stops the runner, and its workers finish what
-                // they hand over within the grace.
-                Ok(_) = end.wait_for(|e| *e) => Ok(()),
-                () = gate.cancelled() => Ok(()),
-            };
-            let _ = done.send((key, result));
-        }));
-    }
-}
-
-/// Start workers on each wake until one fails or [`deliver::start`] does;
-/// then end every worker, and return the failure.
-async fn runner<H, C, T>(run: &Arc<Run<H, C, T>>, spawn: &Arc<dyn Spawn>) -> Failure
-where
-    H: Host + Send + Sync + 'static,
-    C: Clock + Send + Sync + 'static,
-    T: Timer + 'static,
-{
-    let (done, mut finished) = mpsc::unbounded_channel::<Done>();
-    let mut table = Table {
-        run,
-        spawn,
-        running: HashSet::new(),
-        done,
-        end: watch::Sender::new(false),
-    };
-    let mut settled = Settled::new();
-    let mut woken = true;
-    // A worker that ended while the runner waited: reaped with the rest.
-    let mut ended: Option<Done> = None;
-    let failure = loop {
-        // Reap first: a worker that just found its group empty must not
-        // keep a row that arrived since from getting a new worker. A
-        // failed one ends every worker.
-        let mut failed = None;
-        let more = std::iter::from_fn(|| finished.try_recv().ok());
-        for (key, result) in ended.take().into_iter().chain(more) {
-            table.running.remove(&key);
-            failed = failed.or(result.err());
-        }
-        if let Some(failure) = failed {
-            break failure;
-        }
-        if woken && let Err(failure) = deliver::start(&*run.host, &mut settled, &mut table).await {
-            break failure;
-        }
-        tokio::select! {
-            () = run.wake.notified() => woken = true,
-            Some(done) = finished.recv() => {
-                ended = Some(done);
-                woken = false;
-            }
-        }
-    };
-    // The hand-overs under way end as a timed-out one does; then the
-    // workers end, and the next run may hand over again.
-    run.gate.ending.send_replace(true);
-    run.gate.quiet().await;
-    table.end.send_replace(true);
-    // The table keeps a sender, so this ends once every worker reported.
-    while !table.running.is_empty()
-        && let Some((key, _)) = finished.recv().await
-    {
-        table.running.remove(&key);
-    }
-    run.gate.ending.send_replace(false);
-    failure
 }
 
 #[cfg(test)]
