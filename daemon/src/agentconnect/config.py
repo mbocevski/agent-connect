@@ -574,9 +574,10 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "sdk.handler_timeout_secs",
         "sdk_handler_timeout",
         "`120`",
-        "Embedded SDK only: how long a message or event handler may run (1 to 3600). "
-        "A handler still running then is cancelled and the delivery retried with "
-        "backoff, as for a webhook that timed out. Allow for a slow model call.",
+        "How long a handler may run (1 to 3600): the embedded SDK's message and event "
+        "handlers, and every adapter's hand-over of an event. A handler still running "
+        "then is cancelled and the delivery or event retried with backoff, as for a "
+        "webhook that timed out. Allow for a slow model call.",
     ),
     ConfigKey(
         "sse.retention_secs",

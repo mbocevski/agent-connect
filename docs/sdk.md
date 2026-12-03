@@ -487,7 +487,13 @@ your handler sees each message and each event once.
   delivered before it, so a handler that always fails blocks its group.
   Other groups go on. The runtime logs the exception type, never the
   message. An event handler is bounded and retried the same way, without
-  holding up messages.
+  holding up messages. The runtime bounds every adapter's event hand-over
+  the same way too (the timeout, the five seconds' grace, a handler that
+  ignores its cancellation kept and logged), so an adapter whose
+  `on_event` hangs holds up only its own events in that group, and only
+  until the timeout. Events are at least once: a timed-out event is handed over
+  again, so an adapter can get it twice, and one you write yourself should
+  skip an `event_id` it has handled (the SDK's handlers do already).
 - **Ordering.** Messages are delivered in order within a group, and events
   in order within a group. Groups don't wait for each other: handlers for
   different groups can run at the same time, while a group's handlers run
