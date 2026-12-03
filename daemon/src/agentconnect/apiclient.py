@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 
+from agentconnect.backoff import Backoff
 from agentconnect.config import Config
 from agentconnect.sockets import (
     PeerMismatchError,
@@ -14,6 +17,23 @@ from agentconnect.sockets import (
     tcp_base_url,
 )
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
+
+# The daemon answers `503 busy` only before it reads or handles a request
+# (its connection and per-token limits, docs/api.md), so a request it
+# refused that way had no effect: the clients send it again, whatever its
+# method, up to BUSY_ATTEMPTS times in all. Any other answer, a 503 with
+# another code included, is the call's at once.
+BUSY_ATTEMPTS = 4
+
+
+def is_busy(status: int, code: object) -> bool:
+    return status == 503 and code == "busy"  # noqa: PLR2004
+
+
+def busy_backoff() -> Backoff:
+    """The waits between attempts: 0.25 s, 0.5 s, then 1 s, each with
+    jitter, so clients refused together don't come back together."""
+    return Backoff(base=0.25, cap=1.0)
 
 
 class ApiClientError(RuntimeError):
@@ -25,7 +45,15 @@ class ApiClientError(RuntimeError):
 class ApiClient:
     """Talks to a running daemon over its Unix socket (or loopback TCP)."""
 
-    def __init__(self, config: Config, human: bool = False) -> None:
+    def __init__(
+        self,
+        config: Config,
+        human: bool = False,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._sleep = sleep
         token_file = config.data_dir / (HUMAN_TOKEN_FILE if human else API_TOKEN_FILE)
         try:
             self._token = token_file.read_text(encoding="ascii").strip()
@@ -50,8 +78,22 @@ class ApiClient:
         else:
             self._transport = local_transport(config.socket_path, config.data_dir)
             self._base = "http://agentconnectd"
+        if transport is not None:
+            self._transport = transport
 
     def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        delays = busy_backoff()
+        status, data = self._send(method, path, body)
+        for _ in range(BUSY_ATTEMPTS - 1):
+            if not is_busy(status, data.get("code")):
+                break
+            self._sleep(delays.next())
+            status, data = self._send(method, path, body)
+        if status != 200:  # noqa: PLR2004
+            raise ApiClientError(status, data.get("code", "error"), data.get("message", ""))
+        return data
+
+    def _send(self, method: str, path: str, body: dict[str, Any] | None) -> tuple[int, Any]:
         try:
             with httpx.Client(transport=self._transport, base_url=self._base, timeout=30) as c:
                 resp = c.request(
@@ -62,9 +104,4 @@ class ApiClient:
         except httpx.TransportError:
             msg = "cannot reach the daemon"
             raise ApiClientError(0, "not_running", msg) from None
-        data = resp.json()
-        if resp.status_code != 200:  # noqa: PLR2004
-            raise ApiClientError(
-                resp.status_code, data.get("code", "error"), data.get("message", "")
-            )
-        return data
+        return resp.status_code, resp.json()

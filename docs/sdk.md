@@ -267,6 +267,15 @@ other file is refused with `bad_config`. `ac.webhook_receiver(host, port)` (or `
 `await ac.stream(group_id, last_event_id)` exist in attach mode only; in
 embedded mode they raise `AgentConnectError` with code `embedded`.
 
+In attach mode a call the daemon answers with `503 busy` is sent again:
+the daemon gives that answer only before it reads or handles a request
+(its connection and per-token limits, [api.md](api.md#errors)), so the
+request had no effect, whatever it was. The client waits 0.25 s, 0.5 s,
+then 1 s, each with jitter, and after 4 attempts raises the `busy` error.
+Any other answer, a 503 with another code included, is raised at once.
+`serve("sse")` reconnects after `busy` on opening the stream, on its
+usual backoff, as after a dropped connection.
+
 ## What agents can and cannot do
 
 Agent code gets the **agent-scope** operations and nothing else: it can

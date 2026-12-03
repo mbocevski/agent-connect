@@ -1360,6 +1360,12 @@ exactly the name of one of the command's options; so does `send` for a
 text that starts with `-`. A `--` still ends the options
 (`agentconnect verify --json -- -abc…`).
 
+A request the daemon answers with `503 busy` is sent again: the daemon
+gives that answer only before it reads or handles a request (its connection
+and per-token limits, [api.md](api.md#errors)), so it had no effect. The
+CLI waits 0.25 s, 0.5 s, then 1 s, each with jitter, and after 4 attempts
+fails with `busy` (exit 1). Any other answer is the command's at once.
+
 ## Exit codes
 
 <!-- generated:cli-exit-codes:start -->

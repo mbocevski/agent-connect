@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, override
 
 import httpx
 
+from agentconnect.apiclient import BUSY_ATTEMPTS, busy_backoff, is_busy
 from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads
 from agentconnect.sockets import (
     PeerMismatchError,
@@ -571,20 +572,31 @@ class AgentConnect:
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         http = self._attached()
-        try:
-            resp = await http.request(
-                method, path, json=body, headers={"authorization": f"Bearer {self._token}"}
-            )
-        except PeerMismatchError as e:
-            raise AgentConnectError(e.code, str(e)) from None
-        except httpx.TransportError:
-            raise AgentConnectError("not_running", "cannot reach the daemon") from None
+        delays = busy_backoff()
+        resp = await self._send(http, method, path, body)
+        for _ in range(BUSY_ATTEMPTS - 1):
+            if not is_busy(resp.status_code, _json(resp).get("code")):
+                break
+            await self._sleep(delays.next())
+            resp = await self._send(http, method, path, body)
         data = _json(resp)
         if resp.status_code != httpx.codes.OK:
             raise AgentConnectError(
                 str(data.get("code", "error")), str(data.get("message", "")), resp.status_code
             )
         return data
+
+    async def _send(
+        self, http: httpx.AsyncClient, method: str, path: str, body: dict[str, Any] | None
+    ) -> httpx.Response:
+        try:
+            return await http.request(
+                method, path, json=body, headers={"authorization": f"Bearer {self._token}"}
+            )
+        except PeerMismatchError as e:
+            raise AgentConnectError(e.code, str(e)) from None
+        except httpx.TransportError:
+            raise AgentConnectError("not_running", "cannot reach the daemon") from None
 
     # -- operations -------------------------------------------------------------
 
@@ -797,9 +809,9 @@ class AgentConnect:
             try:
                 await self.stream(group)
             except AgentConnectError as e:
-                if e.status != 0:
+                if e.status != 0 and not is_busy(e.status, e.code):
                     raise  # refused (bad token, no SSE adapter): reconnecting won't help
-                _log.LOG.warning("stream_closed")
+                _log.LOG.warning("stream_busy" if e.status else "stream_closed")
             except Exception as e:
                 # The type only: the text of a handler's exception may quote
                 # the message it was handling.
