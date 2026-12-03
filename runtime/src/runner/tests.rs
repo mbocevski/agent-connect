@@ -247,12 +247,8 @@ impl Store {
     }
 
     async fn close(&self, grace: Duration) -> bool {
-        let adapters: Vec<Arc<dyn Adapter>> = self
-            .adapters
-            .iter()
-            .map(|a| Arc::new(a.clone()) as Arc<dyn Adapter>)
-            .collect();
-        self.gate.close(grace, &adapters).await
+        let handlers: Vec<TestHandlers> = self.handlers.values().cloned().collect();
+        self.gate.close(grace, &handlers).await
     }
 }
 
@@ -277,6 +273,9 @@ impl Marks for Store {
 }
 
 impl Notifying for Store {
+    type Clock = Arc<FakeClock>;
+    type Timer = Arc<ManualTimer>;
+
     fn unnotified_groups(&self) -> Result<Vec<Option<String>>, Failure> {
         let notified = self.notified.lock().unwrap();
         let waiting = self
@@ -339,17 +338,8 @@ impl Notifying for Store {
         Ok(None)
     }
 
-    fn on_event<'a>(
-        &'a self,
-        adapter: &'a str,
-        view: Option<&'a Value>,
-        event: &'a Event,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            self.handlers[adapter]
-                .hand_over_event(event.group_id.as_deref(), view, event)
-                .await
-        })
+    fn handlers(&self, adapter: &str) -> Option<&Handlers<Arc<FakeClock>, Arc<ManualTimer>>> {
+        self.handlers.get(adapter).map(|h| &**h)
     }
 
     fn transaction(
@@ -528,4 +518,34 @@ async fn close_cancels_what_runs_and_starts_nothing_more() {
     events.wake();
     advance(&store, 60).await;
     assert!(!store.handed().iter().any(|(_, e)| e == "e2"), "closed");
+}
+
+/// Each gate waits for its own handlers only: an event handler stuck on
+/// the events gate doesn't hold up another gate's close on the same
+/// adapter (the deliveries'), and the events gate's close still reports it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_gate_closes_on_its_own_handlers_not_another_gates_on_the_same_adapter() {
+    let store = Store::new();
+    store.answer("a", "e1", &[Answer::Ignore]);
+    store.add("e1");
+    let _events = events(&store);
+    settle().await;
+    assert_eq!(store.running("a"), 1);
+    let other = Gate::new(store.clock.clone(), store.timer.clone(), SETTINGS).unwrap();
+    let boundary: Arc<dyn Adapter> = Arc::new(store.adapter("a").clone());
+    let theirs = Handlers::new(boundary, other.clone());
+    assert!(
+        other.close(Duration::ZERO, &[theirs]).await,
+        "nothing of its own runs"
+    );
+    let mut closing = Box::pin(store.close(Duration::ZERO));
+    tokio::select! {
+        _ = &mut closing => panic!("closed with its handler running"),
+        () = settle() => {}
+    }
+    store.timer.advance(Duration::from_secs(5));
+    assert!(!closing.await, "its handler ignored the cancellation");
+    store.adapter("a").stop_gate.notify_waiters();
+    settle().await;
+    assert_eq!(store.running("a"), 0);
 }

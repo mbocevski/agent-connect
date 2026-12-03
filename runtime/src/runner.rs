@@ -111,6 +111,10 @@ impl<J: Jobs> Table<J> {
         self.spawn.spawn(Box::pin(async move {
             let work = jobs.clone().work(key.clone(), backoff);
             let result = tokio::select! {
+                // The work first: a hand-over under way sees the cancel
+                // itself and keeps its handler for close to wait on, before
+                // the worker ends.
+                biased;
                 r = work => r,
                 // Only when told: the runner's end of the channel goes away
                 // when close stops the runner, and its workers finish what
