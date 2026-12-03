@@ -193,7 +193,6 @@ impl Host for Fake {
         self.sleeps.lock().unwrap().push(delay);
         Box::pin(async {})
     }
-    fn start_worker(&self, _: &str, _: &str) {}
 }
 
 fn backoff() -> Backoff {
