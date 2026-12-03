@@ -26,7 +26,11 @@ fn envelopes_are_judged_as_the_python_judges_them() {
 }
 
 /// A frame's envelope that isn't a JSON object at all is refused at the
-/// first check, as one without a version.
+/// first check, as one without a version. This answer is the Rust
+/// runtime's own: the Python never asks `_envelope_problem` about a
+/// non-object, because its frame dispatch checks for a dict first and logs
+/// `relay_frame_ignored`. The outcome is the same (nothing handled), and
+/// the frame dispatch's port keeps that dict check first.
 #[test]
 fn an_envelope_that_isnt_an_object_is_refused_as_without_a_version() {
     for env in [
