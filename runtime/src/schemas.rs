@@ -641,10 +641,14 @@ fn received_order(received: Option<&Json>, normalized: &Value) -> Json {
     match (received, normalized) {
         (Some(Json::Object(members)), Value::Object(map)) => {
             let mut out: Vec<(String, Json)> = Vec::with_capacity(map.len());
-            // A received object holds each key once (`pyjson` keeps a
-            // repeated key's first place and last value, as a Python dict).
+            // A received object holds each key once when `pyjson` read it
+            // (a repeated key keeps its first place and last value, as a
+            // Python dict); a hand-built one may repeat a key, which is
+            // laid out once, in its first place.
             for (key, item) in members {
-                if let Some(value) = map.get(key) {
+                if let Some(value) = map.get(key)
+                    && !out.iter().any(|(k, _)| k == key)
+                {
                     out.push((key.clone(), received_order(Some(item), value)));
                 }
             }
