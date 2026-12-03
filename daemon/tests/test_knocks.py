@@ -1130,11 +1130,14 @@ async def test_a_knock_from_this_identity_is_dropped(world: World) -> None:
 
 
 async def test_a_ct_that_isnt_base64_is_dropped(world: World) -> None:
+    """SPEC 7.1: a ct that isn't canonical base64url makes the envelope
+    malformed, refused before the knock is looked at: nothing of it is
+    audited as a knock."""
     owner = world.node("owner")
     door_id = owner.add_door(world.door())
     env = {"v": 0, "kind": "knock", "door_id": door_id, "msg_id": "m", "sender": "s", "ct": "A"}
     await owner.engine._handle_frame({"t": "deliver", "env": env})
-    assert owner.audit() == ["knock_check:malformed"]
+    assert owner.audit() == []
 
 
 async def test_an_approved_knock_that_never_got_its_welcome_fails_at_the_deadline(
