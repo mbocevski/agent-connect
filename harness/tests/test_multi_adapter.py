@@ -887,3 +887,64 @@ async def until_started(adapter: IgnoresCancel, n: int) -> None:
             return
         await asyncio.sleep(0)
     raise AssertionError(adapter.started)
+
+
+class CountsRunning(IgnoresCancel):
+    """:class:`IgnoresCancel`, counting the handlers still running."""
+
+    def __init__(self) -> None:
+        super().__init__("ignores")
+        self.running = 0
+
+    @override
+    async def on_event(self, group: GroupView | None, event: Event) -> None:
+        self.running += 1
+        try:
+            await super().on_event(group, event)
+        finally:
+            self.running -= 1
+
+
+async def test_a_worker_cancelled_mid_call_keeps_a_handler_that_ignores_it(
+    cluster: Cluster,
+) -> None:
+    """The events loop restarting its workers cancels a hand-over before its
+    timeout: a handler that ignores that is kept, never left untracked."""
+    a = await cluster.node("a")
+    e = a.daemon
+    hole = CountsRunning()
+    for n in range(2):
+        w = asyncio.ensure_future(e._hand_event("g", hole, None, Event("x", "g", {}, "e1")))
+        await until_started(hole, n + 1)
+        w.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w
+    assert hole.running == 2
+    kept = e._kept_event_handlers.get(("g", "ignores"), [])
+    assert len([t for t in kept if not t.done()]) == 2
+    hole.release.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert hole.running == 0
+
+
+async def test_no_hand_over_starts_while_two_kept_handlers_run(cluster: Cluster) -> None:
+    """With two kept handlers of a group and adapter still running, the
+    next hand-over waits for one to stop before it starts its handler."""
+    a = await cluster.node("a")
+    e = a.daemon
+    hole = CountsRunning()
+    for n in range(2):
+        w = asyncio.ensure_future(e._hand_event("g", hole, None, Event("x", "g", {}, f"e{n}")))
+        await until_started(hole, n + 1)
+        w.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w
+    third = asyncio.ensure_future(e._hand_event("g", hole, None, Event("x", "g", {}, "e3")))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert (hole.started, hole.running) == (2, 2)
+    assert not third.done()
+    hole.release.set()
+    await third  # started once one stopped, and returned
+    assert hole.started == 3
