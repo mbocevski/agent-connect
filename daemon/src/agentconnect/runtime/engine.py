@@ -5516,7 +5516,7 @@ class Engine:
         await self._await_earlier_frames(group_id)
         if self.store.inbox_state(self.mailbox, msg_id) is not None:
             # The fan-out copy was reached while waiting and confirmed it.
-            self._settle_recorded(env)
+            await self._settle_recorded(env)
             return
         self.failpoints.hit("confirm.before_core")
         try:
