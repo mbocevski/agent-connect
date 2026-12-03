@@ -802,3 +802,16 @@ async def test_a_grant_to_a_departed_admin_that_came_back_sticks(group: GroupFix
     assert changes == [("member", "admin"), ("admin", "member"), ("member", "admin")]
     # Without a departure record, the same grant is just unchanged.
     assert a.daemon.set_role(gid, c.me, "admin") == "unchanged"
+
+
+async def test_only_the_owner_queues_a_close(cluster: Cluster) -> None:
+    """SPEC 7.3: control.close is the owner's. A member that isn't the
+    owner is refused at once, instead of sending one every receiver drops;
+    the owner's reaches the others as close_requested."""
+    (a, b), gid = await cluster.group(2)
+    body = {"reason": "done"}
+    with pytest.raises(DaemonError) as e:
+        b.daemon.queue_message(gid, body, kind="control.close", origin="human")
+    assert e.value.code == "forbidden"
+    a.daemon.queue_message(gid, body, kind="control.close", origin="human")
+    await b.wait(lambda: any(ev["type"] == "close_requested" for ev in b.daemon.store.events()))

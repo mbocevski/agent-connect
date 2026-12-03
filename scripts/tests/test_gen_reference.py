@@ -137,6 +137,7 @@ def test_real_cli_reference_lists_every_command() -> None:
     assert human == [
         "verify",
         "stay",
+        "close",
         "remove",
         "audit",
         "transcript",

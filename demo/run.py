@@ -4,9 +4,10 @@
     python demo/run.py group           # just demo-group
 
 Every step runs the commands a person would run on that host, with
-``docker compose exec``, and prints them. The few things the CLI has no
-command for (a message from the human, closing a group) use the local API
-with the human token, through ``curl`` on the daemon's Unix socket. Each
+``docker compose exec``, and prints them. The one thing the CLI has no
+command for, starting a SAS run without answering it (the fork checks),
+uses the local API with the human token, through ``curl`` on the daemon's
+Unix socket. Each
 step checks what it should have caused and stops with an error if it
 didn't, so the integration suite (``integration/tests``) runs the same
 code.
@@ -373,8 +374,9 @@ def identity(dep: Deployment, service: str) -> str:
 
 
 def human_send(dep: Deployment, service: str, group_id: str, text: str, to: Sequence[str]) -> str:
-    """A message from the human (origin ``human``): the human token sends it."""
-    sent = dep.human_api(service, f"/v0/groups/{group_id}/messages", {"text": text, "to": list(to)})
+    """A message from the human (origin ``human``): ``send --as-human``."""
+    recipients = [arg for who in to for arg in ("--to", who)]
+    sent = dep.cli(service, "send", group_id, text, "--as-human", *recipients)
     return str(sent["msg_id"])
 
 
@@ -462,11 +464,7 @@ def one_to_one(dep: Deployment, run_id: str) -> OneToOne:
     )
 
     say("A's human closes the group: B gets close_requested, and B's human leaves")
-    dep.human_api(
-        "daemon-a",
-        f"/v0/groups/{gid}/messages",
-        {"kind": "control.close", "body": {"reason": f"release planned ({m[3]})"}},
-    )
+    dep.cli("daemon-a", "close", gid, "--reason", f"release planned ({m[3]})", "--yes")
     (close,) = dep.wait_event("daemon-b", "close_requested")
     if not dep.quiet:
         show("[daemon-b] agentconnect events --json", json.dumps(close))

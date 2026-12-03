@@ -254,10 +254,13 @@ async def test_correct_envelopes_still_process(group: GroupFixture) -> None:
 
 async def test_control_close_prompts_the_human_and_never_leaves(group: GroupFixture) -> None:
     (a, b, c), gid = await group(3)
-    # A non-owner's close is ignored (SPEC 7.3).
-    b.daemon.send_message(
-        gid, {"reason": "not mine to close"}, kind="control.close", origin="human"
-    )
+    # A non-owner's close is refused as it is queued, since every receiver
+    # would drop it (SPEC 7.3; the receivers' drop: test_policy.py).
+    with pytest.raises(DaemonError) as refused:
+        b.daemon.send_message(
+            gid, {"reason": "not mine to close"}, kind="control.close", origin="human"
+        )
+    assert refused.value.code == "forbidden"
     a.daemon.send_message(gid, {"reason": "done here"}, kind="control.close", origin="human")
     # The prompt is the human's (SR-34): the agent gets the close itself,
     # through the delivery gates, never the event.

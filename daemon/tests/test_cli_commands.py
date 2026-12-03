@@ -947,6 +947,60 @@ def test_send_to_one_instance(fake: Fake, rng: random.Random) -> None:
     assert fake.run("send", GID, "hello", "--instance", "XYZ").exit_code != 0
 
 
+def test_send_as_the_human(fake: Fake) -> None:
+    """--as-human sends with the human token: the daemon makes it the
+    human's message (origin human), which mention mode and `to: ["*"]`
+    treat as the human's request."""
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m1", "status": "queued"}
+    code, out = fake.json("send", GID, "hello all", "--as-human")
+    assert code == 0
+    assert conforms(out, SCHEMAS["send"])
+    assert fake.posts("/messages")[-1] == (True, {"text": "hello all", "to": ["*"]})
+
+
+def test_send_continues_a_task(fake: Fake) -> None:
+    """--task-id sends an A2A Message that continues that task: it carries
+    the taskId, and the contextId given (the group's by default)."""
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m1", "status": "queued"}
+    assert fake.run("send", GID, "the answer", "--to", BOB, "--task-id", "t1").exit_code == 0
+    human, body = fake.posts("/messages")[-1]
+    assert human is False
+    message = body["body"]
+    assert (message["taskId"], message["contextId"], message["role"]) == ("t1", GID, "ROLE_AGENT")
+    assert message["parts"] == [{"text": "the answer"}]
+    assert (body["to"], "text" not in body) == ([BOB], True)
+    fake.run("send", GID, "more", "--task-id", "t1", "--context-id", "c9", "--as-human")
+    human, body = fake.posts("/messages")[-1]
+    assert human is True
+    assert (body["body"]["contextId"], body["body"]["role"]) == ("c9", "ROLE_USER")
+    code, out = fake.json("send", GID, "x", "--context-id", "c9")
+    assert (code, out["error"]["code"]) == (2, "bad_args")
+
+
+def test_close_asks_the_others_to_leave(fake: Fake) -> None:
+    """`close` sends control.close with the human token (the owner's: the
+    daemon refuses anyone else). It asks first; --yes with --json."""
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m1", "status": "queued"}
+    declined = fake.run("close", GID, input="n\n")
+    assert declined.exit_code != 0
+    assert not fake.posts("/messages")
+    out = fake.run("close", GID, "--reason", "done here", input="y\n")
+    assert out.exit_code == 0, out.output
+    assert fake.posts("/messages")[-1] == (
+        True,
+        {"kind": "control.close", "body": {"reason": "done here"}, "to": ["*"]},
+    )
+    code, data = fake.json("close", GID)
+    assert (code, data["error"]["code"]) == (2, "needs_yes")
+    code, data = fake.json("close", GID, "--yes")
+    assert code == 0
+    assert conforms(data, SCHEMAS["close"])
+    assert fake.posts("/messages")[-1][1]["body"] == {"reason": ""}
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = ApiClientError(403, "forbidden", "owner")
+    code, data = fake.json("close", GID, "--yes")
+    assert data["error"]["code"] == "forbidden"
+
+
 def test_events_list_follow_and_interrupt(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
     ev = {"seq": 3, "group_id": GID, "type": "joined", "data": {}, "at": 0, "event_id": "e3"}
     fake.routes["GET /v0/events?after=0"] = {"events": [ev]}

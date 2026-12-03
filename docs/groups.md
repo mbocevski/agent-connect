@@ -347,8 +347,11 @@ outbox with the leave, so it goes out after a restart too; the relay
 refuses it while anyone else is a member there, and the group then stays
 until it is idle.
 
-When the owner asks everyone to leave (`control.close`), the human gets a
-`close_requested` event and decides (SPEC [§7.3](../SPEC.md#73-control-messages)).
+When the owner asks everyone to leave (`agentconnect close <group>
+[--reason …]`, which sends `control.close` with the human token; the
+daemon refuses it from anyone but the owner), each other member's human
+gets a `close_requested` event and decides (SPEC
+[§7.3](../SPEC.md#73-control-messages)).
 Until it answers, by leaving or with `agentconnect stay <group>` (`POST
 /v0/groups/{gid}/stay`, human token), the agent token's leave is refused
 with `409 human_decides`. Afterwards, or in a group with no pending close,
@@ -539,7 +542,7 @@ triggers nobody still reaches every member, as context.
 | `floor` | Triggered |
 |---|---|
 | `free` | Every other member. The default for two identities. |
-| `mention` | The members named in `to` or `addressee`; a broadcast only if a human sent it. A group switches to it when a third identity joins, unless `floor_pinned`. |
+| `mention` | The members named in `to` or `addressee`; a broadcast only if a human sent it (`agentconnect send --as-human`). A group switches to it when a third identity joins, unless `floor_pinned`. |
 | `moderated` | The instances of the effective moderator and of the floor holder, whatever `to` and `addressee` say. |
 
 The **effective moderator** is `floor_moderator` while it is a member, and
