@@ -40,6 +40,7 @@ after that transaction commits.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
@@ -635,6 +636,24 @@ def _id16(value: Any) -> bool:
         return b64(unb64(value)) == value
     except ValueError:
         return False
+
+
+#: A malformed join request or Welcome is reported at most once per kind,
+#: invite and window of this many seconds (a relay could send them in a loop).
+MALFORMED_JOIN_WINDOW = 3600
+
+
+def _lenient_b64(value: Any) -> bytes | None:
+    """``value`` decoded as base64url however it is spelled (padding,
+    whitespace, stray characters), or ``None``: only to tell the human which
+    invite a malformed envelope was for, never to process it."""
+    if not isinstance(value, str):
+        return None
+    text = "".join(c for c in value if c.isalnum() or c in "-_")
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except ValueError:
+        return None
 
 
 def _canonical_b64(value: str) -> bool:
@@ -2355,8 +2374,56 @@ class Engine:
                     "commit_dropped",
                     cause=f"out_of_sync/{group.group_id}/commit_dropped/{group.epoch}",
                 )
+        elif env.get("kind") in ("join_request", "welcome_wrapped"):
+            # No group to report it in: a join request has none, and a
+            # Welcome's joiner holds none yet. The join would stall unseen.
+            await self._malformed_join(env, str(env["kind"]), problem)
         if isinstance(env.get("msg_id"), str):
             await self._ack(str(env["msg_id"]))
+
+    async def _malformed_join(self, env: dict[str, Any], kind: str, problem: str) -> None:
+        """Tell the human the relay sent a malformed join request or
+        Welcome: ``relay_misbehaviour`` with no group, naming the invite
+        when it can be matched to one of this instance's (an open invite's,
+        or a pending join's). At most once per kind, invite and
+        :data:`MALFORMED_JOIN_WINDOW`; the relay picks every other field, so
+        nothing else it sends makes another event."""
+        invite_id = None
+        with contextlib.suppress(Exception):
+            invite_id = self._malformed_invite(kind, _lenient_b64(env.get("ct")))
+        window = self.now() // MALFORMED_JOIN_WINDOW
+        data: dict[str, Any] = {
+            "reason": "malformed_envelope",
+            "problem": problem,
+            "message_kind": kind,
+        }
+        if invite_id is not None:
+            data["invite_id"] = invite_id
+        cause = f"malformed/{kind}/{invite_id or '-'}/{window}"
+        await self.emit(None, "relay_misbehaviour", cause=cause, **data)
+
+    def _malformed_invite(self, kind: str, raw: bytes | None) -> str | None:
+        """The invite a malformed join request or Welcome was for, if it is
+        this instance's: a join request names it (an invite this instance
+        created); a Welcome opens with a pending join's secret (as
+        :meth:`_on_welcome` matches it, without joining)."""
+        if raw is None:
+            return None
+        if kind == "join_request":
+            invite_id = _join_request_invite(raw)
+            if invite_id is None or self.store.invite(invite_id) is None:
+                return None
+            return invite_id
+        for pending in self.store.pending_joins():
+            invite_id = str(pending["invite_id"])
+            url = self.keystore.get(f"join/{invite_id}")
+            if url is None:
+                continue
+            link = ac.parse_invite_url(url.decode())
+            with contextlib.suppress(ac.AgentConnectError, ac.CoreError, ValueError):
+                ac.unwrap_welcome(link.invite_id, link.secret_bytes(), raw)
+                return invite_id
+        return None
 
     async def _handle_env(self, env: dict[str, Any]) -> None:
         if _envelope_problem(env) is not None:

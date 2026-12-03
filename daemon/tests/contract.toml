@@ -449,6 +449,8 @@
 "test_knocks.py::test_without_a_restricted_endpoint_an_agents_introduction_waits" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_without_a_restricted_endpoint_an_open_rule_approves_nothing" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_without_withdraw_a_disabled_rules_knock_goes_to_the_human" = "uses Engine from agentconnect.runtime.engine"
+"test_lenient_b64.py::test_any_spelling_of_the_same_bytes_decodes" = "uses b64 from agentconnect.relay"
+"test_lenient_b64.py::test_what_isnt_base64url_is_no_bytes" = "uses _lenient_b64 from agentconnect.runtime.engine"
 "test_limits.py::test_a_kind_that_isnt_a_string_is_malformed" = "uses inner_problem from agentconnect.limits"
 "test_limits.py::test_a_lone_surrogate_anywhere_is_malformed" = "uses too_deep from agentconnect.limits"
 "test_limits.py::test_a_new_connection_forgets_senders_whose_window_has_passed" = "uses DrainBudget from agentconnect.limits"

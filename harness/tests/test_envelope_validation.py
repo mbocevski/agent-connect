@@ -485,3 +485,99 @@ async def test_a_respelled_join_ciphertext_is_the_relays_not_the_senders(
     events = [e["type"] for e in target.daemon.store.events(limit=10_000)]
     assert "message_failed" not in events
     assert not [r for r in target.daemon.store.audit(gid) if r["msg_id"] in respelled]
+
+
+def padded(ct: str) -> str:
+    return ct + "=" * (-len(ct) % 4 or 4)
+
+
+@pytest.mark.parametrize("kind", ["join_request", "welcome_wrapped"])
+async def test_a_respelled_join_ciphertext_tells_the_human(
+    cluster: Cluster, malicious_relay: Proxy, kind: str
+) -> None:
+    """A join request has no group and a Welcome's joiner holds none yet,
+    so the human hears of a malformed one with no group: one
+    ``relay_misbehaviour`` naming the invite (the inviter's, or the joiner's
+    pending join), and no ``message_failed``."""
+    a = await cluster.node("alice", auto_approve=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("G", "")
+    await a.idle()
+    target = a if kind == "join_request" else b
+    respelled: list[str] = []
+
+    def mangle(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if not respelled and frame.get("t") == "deliver" and env.get("kind") == kind:
+            respelled.append(str(env["msg_id"]))
+            env["ct"] = padded(str(env["ct"]))
+        return [frame]
+
+    malicious_relay(target).server_filters.append(mangle)
+    invite = await a.daemon.create_invite(gid)
+    await b.daemon.accept_invite(invite["url"])
+    await target.adapter.wait_for(lambda: bool(target.adapter.of_type("relay_misbehaviour")))
+    (alert,) = human_events(target, "relay_misbehaviour")
+    assert alert == {
+        "reason": "malformed_envelope",
+        "problem": "ct",
+        "message_kind": kind,
+        "invite_id": invite["invite_id"],
+    }
+    (event,) = target.adapter.of_type("relay_misbehaviour")
+    assert event.group_id is None
+    assert not human_events(target, "message_failed")
+
+
+async def test_a_flood_of_malformed_join_requests_tells_the_human_once(
+    cluster: Cluster, malicious_relay: Proxy
+) -> None:
+    """A relay that sends malformed join requests over and over, naming the
+    invite or not, can't flood the human: one event per invite (or per
+    unreadable invite) per window."""
+    a = await cluster.node("alice", auto_approve=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("G", "")
+    await a.idle()
+    copies: list[str] = []
+
+    def flood(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "deliver" or env.get("kind") != "join_request" or copies:
+            return [frame]
+        out = []
+        for i in range(30):
+            ct = padded(str(env["ct"])) if i % 2 else "!" * (i + 1)
+            msg_id = base64.urlsafe_b64encode(bytes([i]) * 16).rstrip(b"=").decode()
+            copies.append(msg_id)
+            out.append({**frame, "env": {**env, "msg_id": msg_id, "ct": ct}})
+        return out
+
+    relay = malicious_relay(a)
+    relay.server_filters.append(flood)
+    invite = await a.daemon.create_invite(gid)
+    invite_id = invite["invite_id"]
+    await b.daemon.accept_invite(invite["url"])
+    await a.wait(lambda: len(human_events(a, "relay_misbehaviour")) >= 2)
+    await a.idle()
+    assert len(copies) == 30
+    # One naming the invite, one for those whose invite can't be read.
+    alerts = human_events(a, "relay_misbehaviour")
+    assert sorted(str(x.get("invite_id")) for x in alerts) == sorted([invite_id, "None"])
+
+
+async def test_a_malformed_welcome_names_only_a_join_it_opens_with(cluster: Cluster) -> None:
+    """A Welcome is matched to a pending join only by opening with that
+    join's secret: no ciphertext, one no join opens, or a join whose secret
+    is gone names nothing."""
+    a = await cluster.node("alice")
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("G", "")
+    await a.idle()
+    await b.daemon.accept_invite((await a.daemon.create_invite(gid))["url"])
+    (join,) = b.daemon.store.pending_joins()
+    assert b.daemon._malformed_invite("welcome_wrapped", None) is None
+    assert b.daemon._malformed_invite("welcome_wrapped", b"not a welcome") is None
+    assert b.daemon._malformed_invite("join_request", b"{}") is None
+    b.daemon.keystore.delete(f"join/{join['invite_id']}")
+    assert b.daemon._malformed_invite("welcome_wrapped", b"not a welcome") is None

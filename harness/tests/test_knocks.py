@@ -338,7 +338,12 @@ async def test_a_malicious_relay_cant_get_a_knock_through(
     assert "knock_check:malformed" in reasons
     assert "knock_check:authentication" in reasons
     # A knock has no group: nothing is raised to anyone, nothing sent back.
-    assert not events(owner, "relay_misbehaviour")
+    # The frame relabelled as a join request is the relay's malformed join
+    # request, which the human hears of (with no invite of theirs named).
+    alerts = [e["data"] for e in events(owner, "relay_misbehaviour")]
+    assert alerts == [
+        {"reason": "malformed_envelope", "problem": "door_id", "message_kind": "join_request"}
+    ]
 
 
 async def test_a_welcome_for_the_wrong_group_ends_the_knock(
