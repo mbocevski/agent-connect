@@ -158,6 +158,7 @@ type StandIn = MemoryHost<Arc<FakeClock>, Arc<ManualTimer>>;
 struct Setup {
     inbox: Arc<Inbox>,
     adapter: Arc<FakeAdapter>,
+    handlers: Arc<Handlers<Arc<FakeClock>, Arc<ManualTimer>>>,
     timer: Arc<ManualTimer>,
     deliveries: Arc<Deliveries<StandIn, Arc<FakeClock>, Arc<ManualTimer>>>,
 }
@@ -179,7 +180,11 @@ fn setup_with(inbox: Arc<Inbox>, settings: Settings) -> Setup {
     let gate = Gate::new(clock, timer.clone(), settings).unwrap();
     let boundary: Arc<dyn Adapter> = Arc::new(adapter.clone());
     let handlers = Handlers::new(boundary.clone(), gate.clone());
-    let host = Arc::new(MemoryHost::new(inbox.clone(), vec![handlers], gate.clone()));
+    let host = Arc::new(MemoryHost::new(
+        inbox.clone(),
+        vec![handlers.clone()],
+        gate.clone(),
+    ));
     let deliveries = Arc::new(Deliveries::new(
         host,
         gate,
@@ -190,6 +195,7 @@ fn setup_with(inbox: Arc<Inbox>, settings: Settings) -> Setup {
     Setup {
         inbox,
         adapter,
+        handlers,
         timer,
         deliveries,
     }
@@ -771,9 +777,9 @@ async fn a_drop_then_the_runners_ack_records_the_adapter_once() {
 }
 
 /// A worker failure ends the hand-overs under way as a timeout does: a
-/// handler that ignores its cancellation is kept and reported once, and
-/// the restarted worker waits for it rather than piling up handlers for
-/// one message, however often the workers fail.
+/// handler that ignores its cancellation is kept and reported, at most two
+/// per group, and the restarted worker waits for one to stop rather than
+/// piling up handlers for one message, however often the workers fail.
 #[tokio::test(flavor = "current_thread")]
 async fn worker_failures_dont_pile_up_handlers_that_ignore_cancel() {
     let s = setup();
@@ -797,8 +803,69 @@ async fn worker_failures_dont_pile_up_handlers_that_ignore_cancel() {
             "round {round}: {stuck} hand-overs, {running} running"
         );
     }
-    assert_eq!(*lock(&s.adapter.ignored), ["a"], "reported once");
+    // The first left running after the first failure; the second, which
+    // the group waited for, kept when the next failure ended the workers.
+    // Each reported once, and no third.
+    assert_eq!(*lock(&s.adapter.ignored), ["a", "a"], "each reported once");
+    assert_group_goes_on_once_its_handlers_stop(&s).await;
+}
+
+/// Once the group's handlers left running stop, its waiting hand-over goes
+/// on: one more hand-over, and only its handler runs.
+async fn assert_group_goes_on_once_its_handlers_stop(s: &Setup) {
+    let stuck = |s: &Setup| calls(s).iter().filter(|m| *m == "stuck").count();
+    let before = stuck(s);
     s.adapter.stop_gate.notify_waiters();
     settle().await;
-    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 0);
+    s.timer.advance(Duration::from_secs(60));
+    s.deliveries.wake();
+    settle().await;
+    assert_eq!(stuck(s), before + 1);
+    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 1);
+}
+
+/// A group whose hand-over waits for a second handler that ignored its
+/// cancellation (one is left running already) holds up no other group when
+/// a worker fails: that handler is kept too, the runner ends its workers
+/// and starts again, and the other groups are delivered. Every handler
+/// still running is one the boundary keeps, two at most.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_fails() {
+    let s = setup();
+    s.adapter.answer("stuck", &[Answer::Never; 16]);
+    s.add("a", "stuck");
+    s.deliveries.wake();
+    settle().await;
+    // Timeout, grace (left running), backoff, the second hand-over, its
+    // timeout and grace: now it waits for that handler.
+    for step in [10, 5, 4, 10, 5] {
+        s.timer.advance(Duration::from_secs(step));
+        settle().await;
+    }
+    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 2);
+    s.inbox.failing_reads.store(1, Ordering::SeqCst);
+    s.add("b", "fails");
+    s.deliveries.wake();
+    settle().await;
+    s.add("c", "other");
+    for _ in 0..20 {
+        s.timer.advance(Duration::from_secs(60));
+        s.deliveries.wake();
+        settle().await;
+    }
+    let taken: Vec<String> = s.taken().into_iter().map(|(m, _)| m).collect();
+    assert!(
+        taken.contains(&"other".to_owned()),
+        "c delivered: {taken:?}"
+    );
+    assert!(
+        taken.contains(&"fails".to_owned()),
+        "b delivered: {taken:?}"
+    );
+    let running = s.adapter.running.load(Ordering::SeqCst);
+    let kept = lock(&s.handlers.abandoned).get("a").map_or(0, Vec::len);
+    assert_eq!((running, kept), (2, 2), "every handler running is kept");
+    assert_eq!(calls(&s).iter().filter(|m| *m == "stuck").count(), 2);
+    assert_eq!(*lock(&s.adapter.ignored), ["a", "a"]);
+    assert_group_goes_on_once_its_handlers_stop(&s).await;
 }
