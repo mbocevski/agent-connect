@@ -1,57 +1,37 @@
-use std::collections::{HashMap, VecDeque};
+//! The runner and the boundary over the stand-in engine ([`memory`]):
+//! order, retries, timeouts, the cancellation spike A tested, close, and
+//! the supervisor after a failure.
+
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentconnect_core::clock::FakeClock;
 use tokio::sync::oneshot;
 
+use super::memory::{Inbox, MemoryHost, parts};
 use super::*;
 use crate::platform::{ManualTimer, TokioSpawn};
-use agentconnect_core::rng::Rng;
 
-/// An inbox in memory: the deliveries, and what each adapter handled.
-#[derive(Default)]
-struct FakeInbox {
-    rows: Mutex<Vec<Delivery>>,
-    handled: Mutex<Vec<(u64, String, Outcome)>>,
-}
-
-impl FakeInbox {
-    fn add(&self, seq: u64, group: &str, msg_id: &str) {
-        lock(&self.rows).push(Delivery {
-            seq,
-            group: group.into(),
-            sender: "ac:v0:peer".into(),
-            msg_id: msg_id.into(),
-            payload: "{}".into(),
-        });
-    }
-}
-
-impl Inbox for Arc<FakeInbox> {
-    fn next(&self, group: &str, adapter: &str, after: u64) -> Option<Delivery> {
-        let done = lock(&self.handled);
-        lock(&self.rows)
-            .iter()
-            .find(|d| {
-                d.group == group
-                    && d.seq > after
-                    && !done.iter().any(|(s, a, _)| *s == d.seq && a == adapter)
-            })
-            .cloned()
-    }
-
-    fn handled(&self, seq: u64, adapter: &str, outcome: Outcome) {
-        lock(&self.handled).push((seq, adapter.into(), outcome));
-    }
+/// What the test's handler does with a delivery.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    Ack,
+    Retry,
+    /// Refused for good: recorded as `drop`, then acked (core-py's
+    /// mapping of an adapter's "drop").
+    Drop,
+    /// Never answers; once cancelled it stops only when the test lets it.
+    Never,
 }
 
 /// A handler the test steers: each call takes the next scripted answer
-/// for its message (`None`: it never answers), runs as a task of its own,
-/// and once cancelled stops only when the test lets it (a Python handler
-/// still unwinding after its task was cancelled).
+/// for its message (then acks), runs as a task of its own, and once
+/// cancelled stops only when the test lets it (a Python handler still
+/// unwinding after its task was cancelled).
 #[derive(Default)]
 struct FakeAdapter {
-    script: Mutex<HashMap<String, VecDeque<Option<Outcome>>>>,
+    inbox: Arc<Inbox>,
+    script: Mutex<HashMap<String, VecDeque<Answer>>>,
     calls: Mutex<Vec<String>>,
     running: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
@@ -61,12 +41,12 @@ struct FakeAdapter {
     /// Messages whose handler acks only once the test releases `hold_gate`.
     held: Mutex<Vec<String>>,
     hold_gate: Arc<Notify>,
-    /// Groups the workers reported a handler ignoring its cancellation for.
+    /// Groups the boundary reported a handler ignoring its cancellation for.
     ignored: Mutex<Vec<String>>,
 }
 
 impl FakeAdapter {
-    fn answer(&self, msg_id: &str, answers: &[Option<Outcome>]) {
+    fn answer(&self, msg_id: &str, answers: &[Answer]) {
         lock(&self.script).insert(msg_id.into(), answers.iter().copied().collect());
     }
 }
@@ -93,12 +73,13 @@ impl Adapter for Arc<FakeAdapter> {
         "fake"
     }
 
-    fn deliver(&self, delivery: Delivery) -> Handover {
-        lock(&self.calls).push(delivery.msg_id.clone());
+    fn deliver(&self, _: &Value, delivery: &Json) -> Handover {
+        let (seq, _, _, msg_id, _) = parts(delivery).expect("a stand-in delivery");
+        lock(&self.calls).push(msg_id.to_owned());
         let answer = lock(&self.script)
-            .get_mut(&delivery.msg_id)
+            .get_mut(msg_id)
             .and_then(VecDeque::pop_front)
-            .unwrap_or(Some(Outcome::Ack));
+            .unwrap_or(Answer::Ack);
         let (done_tx, done_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let (running, cancelled, stopped, gate) = (
@@ -108,20 +89,34 @@ impl Adapter for Arc<FakeAdapter> {
             self.stop_gate.clone(),
         );
         let hold = lock(&self.held)
-            .contains(&delivery.msg_id)
+            .iter()
+            .any(|m| m == msg_id)
             .then(|| self.hold_gate.clone());
         let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
+        let inbox = self.inbox.clone();
         running.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             if let Some(hold) = hold {
                 hold.notified().await;
                 let _ = done_tx.send(Outcome::Ack);
-            } else if let Some(outcome) = answer {
-                let _ = done_tx.send(outcome);
             } else {
-                let _ = cancel_rx.await;
-                cancelled.fetch_add(1, Ordering::SeqCst);
-                gate.notified().await;
+                match answer {
+                    Answer::Ack => {
+                        let _ = done_tx.send(Outcome::Ack);
+                    }
+                    Answer::Retry => {
+                        let _ = done_tx.send(Outcome::Retry);
+                    }
+                    Answer::Drop => {
+                        inbox.record_drop(seq, "fake");
+                        let _ = done_tx.send(Outcome::Ack);
+                    }
+                    Answer::Never => {
+                        let _ = cancel_rx.await;
+                        cancelled.fetch_add(1, Ordering::SeqCst);
+                        gate.notified().await;
+                    }
+                }
             }
             running.fetch_sub(1, Ordering::SeqCst);
             stopped.notify_waiters();
@@ -158,38 +153,63 @@ impl Adapter for Arc<FakeAdapter> {
     }
 }
 
+type StandIn = MemoryHost<Arc<FakeClock>, Arc<ManualTimer>>;
+
 struct Setup {
-    inbox: Arc<FakeInbox>,
+    inbox: Arc<Inbox>,
     adapter: Arc<FakeAdapter>,
     timer: Arc<ManualTimer>,
-    deliveries: Deliveries<Arc<FakeInbox>, Arc<FakeClock>, Arc<ManualTimer>>,
+    deliveries: Arc<Deliveries<StandIn, Arc<FakeClock>, Arc<ManualTimer>>>,
 }
 
-fn setup() -> Setup {
+const SETTINGS: Settings = Settings {
+    timeout: Duration::from_secs(10),
+    retry_base: Duration::from_secs(1),
+    retry_cap: Duration::from_secs(4),
+    cancel_grace: Duration::from_secs(5),
+};
+
+fn setup_with(inbox: Arc<Inbox>, settings: Settings) -> Setup {
     let clock = Arc::new(FakeClock::default());
     let timer = Arc::new(ManualTimer::new(clock.clone()));
-    let inbox = Arc::new(FakeInbox::default());
-    let adapter = Arc::new(FakeAdapter::default());
-    let settings = Settings {
-        timeout: Duration::from_secs(10),
-        retry_base: Duration::from_secs(1),
-        retry_cap: Duration::from_secs(4),
-        cancel_grace: Duration::from_secs(5),
-    };
-    let deliveries = Deliveries::new(
-        inbox.clone(),
-        vec![Arc::new(adapter.clone()) as Arc<dyn Adapter>],
-        clock,
-        timer.clone(),
-        settings,
+    let adapter = Arc::new(FakeAdapter {
+        inbox: inbox.clone(),
+        ..FakeAdapter::default()
+    });
+    let gate = Gate::new(clock, timer.clone(), settings).unwrap();
+    let boundary: Arc<dyn Adapter> = Arc::new(adapter.clone());
+    let handlers = Handlers::new(boundary.clone(), gate.clone());
+    let host = Arc::new(MemoryHost::new(inbox.clone(), vec![handlers], gate.clone()));
+    let deliveries = Arc::new(Deliveries::new(
+        host,
+        gate,
+        vec![boundary],
         Rng::for_test("delivery-workers"),
-    )
-    .unwrap();
+    ));
+    deliveries.start(Arc::new(spawn()));
     Setup {
         inbox,
         adapter,
         timer,
         deliveries,
+    }
+}
+
+fn setup() -> Setup {
+    setup_with(Arc::new(Inbox::default()), SETTINGS)
+}
+
+impl Setup {
+    fn add(&self, group: &str, msg_id: &str) {
+        self.inbox.receive(group, "ac:v0:peer", msg_id, "{}");
+    }
+
+    fn taken(&self) -> Vec<(String, &'static str)> {
+        self.inbox
+            .taken()
+            .into_iter()
+            .map(|(m, _, what)| (m, what))
+            .collect()
     }
 }
 
@@ -211,57 +231,55 @@ fn spawn() -> TokioSpawn {
 #[tokio::test(flavor = "current_thread")]
 async fn a_group_is_handed_over_in_order_and_a_retry_holds_the_ones_after() {
     let s = setup();
-    s.adapter
-        .answer("m1", &[Some(Outcome::Retry), Some(Outcome::Ack)]);
-    s.inbox.add(1, "g", "m1");
-    s.inbox.add(2, "g", "m2");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.adapter.answer("m1", &[Answer::Retry, Answer::Ack]);
+    s.add("g", "m1");
+    s.add("g", "m2");
+    s.deliveries.wake();
     settle().await;
     // m1 asked for a retry: m2 waits behind it, through the backoff.
     assert_eq!(calls(&s), ["m1"]);
     s.timer.advance(Duration::from_secs(1));
     settle().await;
     assert_eq!(calls(&s), ["m1", "m1", "m2"]);
-    let handled: Vec<_> = lock(&s.inbox.handled)
-        .iter()
-        .map(|(seq, _, o)| (*seq, *o))
-        .collect();
-    assert_eq!(handled, [(1, Outcome::Ack), (2, Outcome::Ack)]);
+    assert_eq!(s.taken(), [("m1".into(), "ack"), ("m2".into(), "ack")]);
 }
 
+/// core-py maps an adapter's "drop" to an ack at the boundary, the row
+/// recorded as taken with `drop`: it isn't handed over again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_dropped_delivery_is_recorded_and_not_handed_over_again() {
     let s = setup();
-    s.adapter.answer("m1", &[Some(Outcome::Dropped)]);
-    s.inbox.add(1, "g", "m1");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.adapter.answer("m1", &[Answer::Drop]);
+    s.add("g", "m1");
+    s.deliveries.wake();
     settle().await;
     s.timer.advance(Duration::from_secs(5));
+    s.deliveries.wake();
     settle().await;
     assert_eq!(calls(&s), ["m1"]);
-    assert_eq!(lock(&s.inbox.handled)[0].2, Outcome::Dropped);
+    assert_eq!(s.taken(), [("m1".into(), "drop")]);
+    assert_eq!(s.inbox.pending_count(1), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stuck_group_holds_up_only_itself() {
     let s = setup();
-    s.adapter.answer("stuck", &[None]);
-    s.inbox.add(1, "a", "stuck");
-    s.inbox.add(2, "b", "free");
-    s.deliveries.start_group(&spawn(), "a").unwrap();
-    s.deliveries.start_group(&spawn(), "b").unwrap();
+    s.adapter.answer("stuck", &[Answer::Never]);
+    s.add("a", "stuck");
+    s.add("b", "free");
+    s.deliveries.wake();
     settle().await;
     let seen = calls(&s);
     assert!(seen.contains(&"free".to_owned()) && seen.contains(&"stuck".to_owned()));
-    assert_eq!(lock(&s.inbox.handled).len(), 1, "only b's");
+    assert_eq!(s.taken(), [("free".into(), "ack")], "only b's");
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_handler_past_its_timeout_is_cancelled_and_retried() {
     let s = setup();
-    s.adapter.answer("m1", &[None, Some(Outcome::Ack)]);
-    s.inbox.add(1, "g", "m1");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.adapter.answer("m1", &[Answer::Never, Answer::Ack]);
+    s.add("g", "m1");
+    s.deliveries.wake();
     settle().await;
     s.timer.advance(Duration::from_secs(10));
     settle().await;
@@ -271,18 +289,19 @@ async fn a_handler_past_its_timeout_is_cancelled_and_retried() {
     s.timer.advance(Duration::from_secs(1));
     settle().await;
     assert_eq!(calls(&s), ["m1", "m1"]);
-    assert_eq!(lock(&s.inbox.handled).len(), 1);
+    assert_eq!(s.taken().len(), 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_new_delivery_wakes_its_group() {
+async fn a_new_delivery_wakes_the_runner() {
     let s = setup();
     assert_eq!(format!("{:?}", s.deliveries), "Deliveries");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
     settle().await;
     assert_eq!(calls(&s), Vec::<String>::new());
-    s.inbox.add(1, "g", "late");
-    s.deliveries.wake("g");
+    s.add("g", "late");
+    settle().await;
+    assert_eq!(calls(&s), Vec::<String>::new(), "not until woken");
+    s.deliveries.wake();
     settle().await;
     assert_eq!(calls(&s), ["late"]);
 }
@@ -293,9 +312,9 @@ async fn a_new_delivery_wakes_its_group() {
 #[tokio::test(flavor = "current_thread")]
 async fn close_cancels_after_the_grace_and_waits_for_the_handler_to_stop() {
     let s = setup();
-    s.adapter.answer("m1", &[None]);
-    s.inbox.add(1, "g", "m1");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.adapter.answer("m1", &[Answer::Never]);
+    s.add("g", "m1");
+    s.deliveries.wake();
     settle().await;
     let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
     tokio::select! {
@@ -315,14 +334,14 @@ async fn close_cancels_after_the_grace_and_waits_for_the_handler_to_stop() {
 }
 
 /// A handler that finishes within the grace (one that closed the runtime
-/// and then returns, say) is never cancelled, and its delivery is handled.
+/// and then returns, say) is never cancelled, and its delivery is taken.
 #[tokio::test(flavor = "current_thread")]
 async fn close_lets_a_handler_that_finishes_within_the_grace_finish() {
     let s = setup();
     lock(&s.adapter.held).push("m1".into());
-    s.inbox.add(1, "g", "m1");
-    s.inbox.add(2, "g", "m2");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.add("g", "m1");
+    s.add("g", "m2");
+    s.deliveries.wake();
     settle().await;
     let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
     tokio::select! {
@@ -331,68 +350,28 @@ async fn close_lets_a_handler_that_finishes_within_the_grace_finish() {
     }
     s.adapter.hold_gate.notify_waiters();
     assert!(closing.await, "every handler stopped");
+    settle().await;
     assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 0);
-    assert_eq!(lock(&s.inbox.handled).len(), 1, "m1 handled");
+    assert_eq!(s.taken(), [("m1".into(), "ack")], "m1 taken");
     assert_eq!(calls(&s), ["m1"], "m2 never started: closing");
 }
 
-type CloseFn = Box<dyn Fn() + Send + Sync>;
-
-/// [`FakeInbox`], but the first `next()` that finds a delivery first runs
-/// a close to the end, from another thread: close lands after the worker
-/// looked for work and before it hands the delivery over.
-struct RacyInbox {
-    inner: Arc<FakeInbox>,
-    close: std::sync::OnceLock<CloseFn>,
-    fired: std::sync::atomic::AtomicBool,
-}
-
-impl Inbox for Arc<RacyInbox> {
-    fn next(&self, group: &str, adapter: &str, after: u64) -> Option<Delivery> {
-        let d = self.inner.next(group, adapter, after);
-        if d.is_some()
-            && !self.fired.swap(true, Ordering::SeqCst)
-            && let Some(close) = self.close.get()
-        {
-            close();
-        }
-        d
-    }
-
-    fn handled(&self, seq: u64, adapter: &str, outcome: Outcome) {
-        self.inner.handled(seq, adapter, outcome);
-    }
-}
-
-/// Spike A, condition 4: a close between the worker's look for work and
-/// its hand-over is never missed. Once close has returned, no handler
+/// Spike A, condition 4: a close between the worker's read of the inbox
+/// and its hand-over is never missed. Once close has returned, no handler
 /// starts.
 #[tokio::test(flavor = "current_thread")]
 async fn no_handler_starts_after_close_returned() {
-    let clock = Arc::new(FakeClock::default());
-    let timer = Arc::new(ManualTimer::new(clock.clone()));
-    let adapter = Arc::new(FakeAdapter::default());
-    adapter.answer("m1", &[None]);
-    let inbox = Arc::new(RacyInbox {
-        inner: Arc::new(FakeInbox::default()),
-        close: std::sync::OnceLock::new(),
-        fired: std::sync::atomic::AtomicBool::new(false),
-    });
-    inbox.inner.add(1, "g", "m1");
-    let deliveries = Arc::new(
-        Deliveries::new(
-            inbox.clone(),
-            vec![Arc::new(adapter.clone()) as Arc<dyn Adapter>],
-            clock,
-            timer,
-            Settings::default(),
-            Rng::for_test("close-race"),
-        )
-        .unwrap(),
-    );
+    let inbox = Arc::new(Inbox::default());
+    inbox.receive("g", "ac:v0:peer", "m1", "{}");
+    let s = setup_with(inbox.clone(), Settings::default());
+    s.adapter.answer("m1", &[Answer::Never]);
     let calls_at_close = Arc::new(AtomicUsize::new(usize::MAX));
-    let (d, a, at) = (deliveries.clone(), adapter.clone(), calls_at_close.clone());
-    let _ = inbox.close.set(Box::new(move || {
+    let (d, a, at) = (
+        s.deliveries.clone(),
+        s.adapter.clone(),
+        calls_at_close.clone(),
+    );
+    let _ = inbox.on_read.set(Box::new(move || {
         let (d, a, at) = (d.clone(), a.clone(), at.clone());
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -405,14 +384,16 @@ async fn no_handler_starts_after_close_returned() {
         .join()
         .unwrap();
     }));
-    deliveries.start_group(&spawn(), "g").unwrap();
+    s.deliveries.wake();
     settle().await;
+    assert!(inbox.fired.load(Ordering::SeqCst), "the race ran");
     assert_eq!(calls_at_close.load(Ordering::SeqCst), 0);
-    assert!(
-        lock(&adapter.calls).is_empty(),
+    assert_eq!(
+        calls(&s),
+        Vec::<String>::new(),
         "nothing handed over after close"
     );
-    assert_eq!(adapter.running.load(Ordering::SeqCst), 0);
+    assert_eq!(s.adapter.running.load(Ordering::SeqCst), 0);
 }
 
 /// A handler that ignores its cancellation after a timeout is left
@@ -421,9 +402,9 @@ async fn no_handler_starts_after_close_returned() {
 #[tokio::test(flavor = "current_thread")]
 async fn handlers_that_ignore_cancel_dont_pile_up() {
     let s = setup();
-    s.adapter.answer("m1", &[None; 8]);
-    s.inbox.add(1, "g", "m1");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.adapter.answer("m1", &[Answer::Never; 8]);
+    s.add("g", "m1");
+    s.deliveries.wake();
     settle().await;
     for _ in 0..5 {
         for step in [10, 5, 4] {
@@ -447,9 +428,9 @@ async fn handlers_that_ignore_cancel_dont_pile_up() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_handler_that_stops_in_time_isnt_reported() {
     let s = setup();
-    s.adapter.answer("m1", &[None, Some(Outcome::Ack)]);
-    s.inbox.add(1, "g", "m1");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.adapter.answer("m1", &[Answer::Never, Answer::Ack]);
+    s.add("g", "m1");
+    s.deliveries.wake();
     settle().await;
     s.timer.advance(Duration::from_secs(10));
     settle().await;
@@ -459,7 +440,7 @@ async fn a_cancelled_handler_that_stops_in_time_isnt_reported() {
     settle().await;
     assert_eq!(calls(&s), ["m1", "m1"]);
     assert!(lock(&s.adapter.ignored).is_empty());
-    assert_eq!(lock(&s.inbox.handled).len(), 1);
+    assert_eq!(s.taken().len(), 1);
 }
 
 /// Close tells its caller when a handler ignored its cancellation: it
@@ -467,9 +448,9 @@ async fn a_cancelled_handler_that_stops_in_time_isnt_reported() {
 #[tokio::test(flavor = "current_thread")]
 async fn close_returns_false_when_a_handler_ignores_its_cancellation() {
     let s = setup();
-    s.adapter.answer("m1", &[None]);
-    s.inbox.add(1, "g", "m1");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.adapter.answer("m1", &[Answer::Never]);
+    s.add("g", "m1");
+    s.deliveries.wake();
     settle().await;
     let mut closing = Box::pin(s.deliveries.close(Duration::from_secs(30)));
     for step in [30, 5] {
@@ -488,9 +469,9 @@ async fn close_returns_false_when_a_handler_ignores_its_cancellation() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stopped_abandoned_handler_makes_room_for_the_next() {
     let s = setup();
-    s.adapter.answer("m1", &[None; 4]);
-    s.inbox.add(1, "g", "m1");
-    s.deliveries.start_group(&spawn(), "g").unwrap();
+    s.adapter.answer("m1", &[Answer::Never; 4]);
+    s.add("g", "m1");
+    s.deliveries.wake();
     settle().await;
     for step in [10, 5] {
         s.timer.advance(Duration::from_secs(step));
@@ -505,16 +486,16 @@ async fn a_stopped_abandoned_handler_makes_room_for_the_next() {
     assert_eq!(*lock(&s.adapter.ignored), ["g", "g"]);
 }
 
-/// Close while a worker waits for a cancelled handler to stop (in the
-/// cancel grace, or for a second one that ignored it): the worker stops at
+/// Close while a hand-over waits for a cancelled handler to stop (in the
+/// cancel grace, or for a second one that ignored it): the wait ends at
 /// the cancellation, and close reports the handlers still running.
 #[tokio::test(flavor = "current_thread")]
 async fn close_ends_a_worker_waiting_for_a_cancelled_handler() {
     for steps in [&[10][..], &[10, 5, 4, 10, 5][..]] {
         let s = setup();
-        s.adapter.answer("m1", &[None; 4]);
-        s.inbox.add(1, "g", "m1");
-        s.deliveries.start_group(&spawn(), "g").unwrap();
+        s.adapter.answer("m1", &[Answer::Never; 4]);
+        s.add("g", "m1");
+        s.deliveries.wake();
         settle().await;
         for step in steps {
             s.timer.advance(Duration::from_secs(*step));
@@ -533,6 +514,56 @@ async fn close_ends_a_worker_waiting_for_a_cancelled_handler() {
     }
 }
 
+/// A worker that fails (the store's failure) ends every worker, its
+/// handlers cancelled, and the supervisor starts again after its backoff
+/// (`Engine._delivery`, `Engine._supervised`): then every group is
+/// delivered.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failing_worker_ends_every_worker_and_the_runner_starts_again() {
+    let s = setup();
+    s.adapter.answer("stuck", &[Answer::Never, Answer::Ack]);
+    s.add("a", "stuck");
+    s.deliveries.wake();
+    settle().await;
+    assert_eq!(calls(&s), ["stuck"]);
+    s.inbox.failing_reads.store(1, Ordering::SeqCst);
+    s.add("b", "next");
+    s.deliveries.wake();
+    settle().await;
+    assert_eq!(
+        s.adapter.cancelled.load(Ordering::SeqCst),
+        1,
+        "a's worker ended too"
+    );
+    s.adapter.stop_gate.notify_waiters();
+    settle().await;
+    assert_eq!(
+        calls(&s),
+        ["stuck"],
+        "nothing until the supervisor's backoff"
+    );
+    s.timer.advance(Duration::from_secs(1));
+    settle().await;
+    let mut seen = calls(&s);
+    seen.sort();
+    assert_eq!(seen, ["next", "stuck", "stuck"]);
+    assert_eq!(s.inbox.pending_count(1), 0);
+}
+
+/// A row whose sender's connection ended before its hand-over isn't handed
+/// over.
+#[tokio::test(flavor = "current_thread")]
+async fn a_row_dropped_at_the_end_of_its_connection_isnt_handed_over() {
+    let s = setup();
+    s.add("g", "m1");
+    assert_eq!(s.inbox.end_connection("g", "ac:v0:peer"), ["m1"]);
+    assert!(!s.inbox.still_pending(1));
+    s.deliveries.wake();
+    settle().await;
+    assert_eq!(calls(&s), Vec::<String>::new());
+    assert_eq!(s.inbox.pending_count(1), 0);
+}
+
 /// The trait's defaults: a hand-over prints without its futures, and an
 /// adapter that doesn't watch for handlers ignoring their cancellation
 /// needn't.
@@ -543,7 +574,7 @@ async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
         fn name(&self) -> &'static str {
             "quiet"
         }
-        fn deliver(&self, _: Delivery) -> Handover {
+        fn deliver(&self, _: &Value, _: &Json) -> Handover {
             Handover {
                 outcome: Box::pin(async { Outcome::Ack }),
                 stopped: Box::pin(async {}),
@@ -553,13 +584,7 @@ async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
             Box::pin(async {})
         }
     }
-    let handover = Quiet.deliver(Delivery {
-        seq: 1,
-        group: "g".into(),
-        sender: "ac:v0:peer".into(),
-        msg_id: "m1".into(),
-        payload: "{}".into(),
-    });
+    let handover = Quiet.deliver(&Value::Null, &Json::Null);
     assert_eq!(format!("{handover:?}"), "Handover");
     Quiet.ignored_cancel("g");
     assert_eq!(handover.outcome.await, Outcome::Ack);
@@ -584,13 +609,99 @@ fn the_defaults_are_the_python_runtimes_and_bad_settings_are_refused() {
         retry_base: Duration::ZERO,
         ..d
     };
-    let made = Deliveries::new(
-        Arc::new(FakeInbox::default()),
-        vec![],
-        clock.clone(),
-        Arc::new(ManualTimer::new(clock)),
-        bad,
-        Rng::for_test("bad"),
+    let made = Gate::new(clock.clone(), Arc::new(ManualTimer::new(clock)), bad);
+    assert_eq!(made.map(|g| format!("{g:?}")), Err(BackoffError));
+}
+
+/// The stand-in's fixed answers, each pinned: the real engine replaces
+/// exactly these.
+#[tokio::test(flavor = "current_thread")]
+async fn the_stand_in_answers_as_its_docs_say() {
+    let s = setup();
+    let clock = Arc::new(FakeClock::default());
+    let gate = Gate::new(clock.clone(), Arc::new(ManualTimer::new(clock)), SETTINGS).unwrap();
+    let boundary: Arc<dyn Adapter> = Arc::new(s.adapter.clone());
+    let handlers = Handlers::new(boundary, gate.clone());
+    assert_eq!(format!("{handlers:?} {gate:?}"), "Handlers Gate");
+    let host = MemoryHost::new(s.inbox.clone(), vec![handlers], gate);
+    assert_eq!(format!("{host:?} {:?}", s.inbox), "MemoryHost Inbox");
+    let seq = s.inbox.receive("g", "p", "m1", "x");
+    let names = ["fake".to_owned()];
+    assert_eq!(host.me(), "");
+    assert!(host.now() > 0);
+    assert_eq!(host.adapter_names("g").unwrap(), names);
+    assert_eq!(host.unavailable("g").unwrap(), None);
+    assert!(!host.gated("g").unwrap() && !host.restricted("g").unwrap());
+    assert!(!host.ending("g", "p", "").unwrap());
+    assert_eq!(host.member("g", "p").unwrap(), None);
+    assert_eq!(
+        host.trust_of("g", "p", false).unwrap(),
+        ("unverified".into(), None)
     );
-    assert_eq!(made.map(|m| format!("{m:?}")), Err(BackoffError));
+    assert_eq!(host.trust_state("g").unwrap(), Json::Object(Vec::new()));
+    assert_eq!(host.triggered_adapter("g", &Json::Null).unwrap(), None);
+    assert_eq!(
+        host.view("g").unwrap(),
+        Some(serde_json::json!({"group_id": "g"}))
+    );
+    assert_eq!(host.pending_load("g").unwrap(), (0, None));
+    assert_eq!(host.take_unacked("g", true).unwrap(), Vec::<String>::new());
+    assert_eq!(host.settle("g", &names).unwrap(), 0);
+    assert_eq!(host.flags(deliver::STALLED_KEY).unwrap(), None);
+    let set = host.set_flags_and_record("k", "{}", "g", "kind", "c", &Json::Null);
+    assert_eq!(set.unwrap(), None);
+    host.drop_ending(seq, "g", "p", "m1", "k", 0).unwrap();
+    host.put_card("g", "p", &Json::Null).unwrap();
+    host.set_display_name("g", "p", "n").unwrap();
+    assert_eq!(host.failed_report("g", "p"), None);
+    host.failed_counted("g", "p", true);
+    host.emit("g", "k", "c", Value::Null).await.unwrap();
+    host.ack("m1").await.unwrap();
+    host.notify(Vec::new());
+    host.pulse();
+    assert_eq!(host.pending_groups().unwrap(), ["g"]);
+    assert_eq!(host.row_state(seq).unwrap().as_deref(), Some("pending"));
+    assert_eq!(host.row_state(seq + 9).unwrap(), None);
+    assert!(!host.delivered_to(seq, "fake").unwrap());
+    let rows = host.pending("g", 10, Some("fake"), 0).unwrap();
+    let delivery = rows[0].delivery.as_ref().unwrap();
+    assert_eq!(parts(delivery), Some((seq, "g", "p", "m1", "x")));
+    assert_eq!(parts(&Json::Null), None);
+    let other = host.hand_over("other", &Value::Null, delivery).await;
+    assert_eq!(other, Handed::Retry, "no such adapter");
+    assert!(host.mark_delivered(seq, "fake", &names).unwrap());
+    assert!(host.delivered_to(seq, "fake").unwrap());
+    assert_eq!(host.row_state(seq).unwrap().as_deref(), Some("done"));
+    assert!(
+        !host.mark_delivered(seq, "fake", &names).unwrap(),
+        "done already"
+    );
+    assert!(
+        !host.mark_delivered(seq + 9, "fake", &names).unwrap(),
+        "no such row"
+    );
+    assert_eq!(
+        s.inbox.end_connection("g", "p"),
+        Vec::<String>::new(),
+        "taken"
+    );
+    let dropped = s.inbox.receive("g", "q", "m2", "x");
+    s.inbox.end_connection("g", "q");
+    assert_eq!(host.row_state(dropped).unwrap().as_deref(), Some("dropped"));
+    host.sleep(Duration::ZERO).await;
+}
+
+/// Close while the supervisor waits out its backoff after a failure ends
+/// it there.
+#[tokio::test(flavor = "current_thread")]
+async fn close_ends_the_supervisors_backoff() {
+    let s = setup();
+    s.inbox.failing_reads.store(1, Ordering::SeqCst);
+    s.add("g", "m1");
+    s.deliveries.wake();
+    settle().await;
+    assert!(s.deliveries.close(Duration::ZERO).await);
+    s.timer.advance(Duration::from_secs(60));
+    settle().await;
+    assert_eq!(calls(&s), Vec::<String>::new(), "never started again");
 }

@@ -18,10 +18,17 @@
 //! 4. **`aclose()` waits for the handlers it cancelled to stop**
 //!    ([`Deliveries::close`]).
 //!
-//! The inbox here is in memory: phase 2a replaces it with the durable one
-//! (ADR-004), behind the same `Inbox` trait.
+//! The workers are the runtime's (`agentconnect_runtime::delivery`), over
+//! the boundary's stand-in engine (`delivery::memory`): an inbox in memory
+//! and fixed engine answers, which the Rust engine replaces once it is
+//! assembled.
+//!
+//! **An adapter's `"drop"`.** A Python adapter here may answer `"drop"`
+//! (refused for good), which the runtime's delivery results don't have
+//! (`DeliveryResult` is `ACK` or `RETRY`). The boundary records the row as
+//! taken by that adapter with `drop`, which `handled()` reports, and acks
+//! it to the workers: it is never handed to that adapter again.
 
-use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
@@ -29,10 +36,12 @@ use std::time::Duration;
 
 use agentconnect_core::clock::SystemClock;
 use agentconnect_core::rng::Rng;
+use agentconnect_runtime::delivery::memory::{Inbox, MemoryHost, parts};
 use agentconnect_runtime::delivery::{
-    Adapter, BoxFuture, Deliveries, Delivery, Handover, Inbox, Outcome, Settings,
+    Adapter, BoxFuture, Deliveries, Gate, Handlers, Handover, Outcome, Settings, View,
 };
 use agentconnect_runtime::platform::{TokioSpawn, TokioTimer};
+use agentconnect_runtime::pyjson::Json;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyDict, PyList, PyTuple};
@@ -52,47 +61,13 @@ fn err(e: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
 
-/// One row of the in-memory inbox.
-struct Row {
-    delivery: Delivery,
-    /// Dropped (its sender's connection ended): never handed over.
-    dropped: bool,
-    /// The adapters that acked or dropped it.
-    handled: HashMap<String, Outcome>,
-}
-
-/// The inbox until phase 2a: in memory, in arrival order. Clones share it.
-#[derive(Clone, Default)]
-struct MemoryInbox {
-    rows: Arc<Mutex<Vec<Row>>>,
-}
-
-impl MemoryInbox {
-    fn pending(&self, seq: u64) -> bool {
-        lock(&self.rows)
-            .iter()
-            .any(|r| r.delivery.seq == seq && !r.dropped)
-    }
-}
-
-impl Inbox for MemoryInbox {
-    fn next(&self, group: &str, adapter: &str, after: u64) -> Option<Delivery> {
-        lock(&self.rows)
-            .iter()
-            .find(|r| {
-                r.delivery.group == group
-                    && r.delivery.seq > after
-                    && !r.dropped
-                    && !r.handled.contains_key(adapter)
-            })
-            .map(|r| r.delivery.clone())
-    }
-
-    fn handled(&self, seq: u64, adapter: &str, outcome: Outcome) {
-        if let Some(row) = lock(&self.rows).iter_mut().find(|r| r.delivery.seq == seq) {
-            row.handled.insert(adapter.to_owned(), outcome);
-        }
-    }
+/// A delivery as the Python adapter gets it.
+struct Parts {
+    seq: i64,
+    group: String,
+    sender: String,
+    msg_id: String,
+    payload: String,
 }
 
 /// What a handler reported: `ok` with its result, `dropped` (the start
@@ -105,7 +80,7 @@ enum Job {
     Hand {
         adapter: Arc<Py<PyAny>>,
         name: String,
-        delivery: Delivery,
+        delivery: Parts,
         reported: oneshot::Sender<Reported>,
         /// Sent (or dropped) once the handler's task has ended.
         stopped: oneshot::Sender<()>,
@@ -125,7 +100,7 @@ enum Job {
 struct Boundary {
     event_loop: Py<PyAny>,
     bridge: Py<PyModule>,
-    inbox: MemoryInbox,
+    inbox: Arc<Inbox>,
     dispatch: Mutex<Option<mpsc::Sender<Job>>>,
     /// Handlers started and not yet reported (cancelled ones included).
     live: AtomicU64,
@@ -171,7 +146,7 @@ fn prepare<'py>(
     boundary: &Arc<Boundary>,
     adapter: &Py<PyAny>,
     name: &str,
-    delivery: &Delivery,
+    delivery: &Parts,
     reported: oneshot::Sender<Reported>,
     stopped: oneshot::Sender<()>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -223,7 +198,7 @@ fn prepare<'py>(
         None,
         move |a: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<bool> {
             // Rule 2: the GIL goes before the inbox lock is taken.
-            Ok(a.py().detach(|| inbox.pending(seq)))
+            Ok(a.py().detach(|| inbox.still_pending(seq)))
         },
     )?;
     let label = format!("{name}:{}", delivery.seq);
@@ -319,7 +294,8 @@ impl Drop for CancelOnDrop {
 
 /// A Python adapter: an object with `async deliver(delivery) -> "ack" |
 /// "retry" | "drop"` (an exception is a retry), and optionally
-/// `withdraw(group, identity) -> list[msg_id]`.
+/// `withdraw(group, identity) -> list[msg_id]`. Its `"drop"` is recorded
+/// as taken with `drop` and acked to the workers (the module's docs).
 struct PyAdapter {
     name: String,
     /// Shared, so a worker hands it over without taking the GIL (rule 1).
@@ -332,7 +308,21 @@ impl Adapter for PyAdapter {
         &self.name
     }
 
-    fn deliver(&self, delivery: Delivery) -> Handover {
+    fn deliver(&self, _: &View, delivery: &Json) -> Handover {
+        let Some((seq, group, sender, msg_id, payload)) = parts(delivery) else {
+            // Not the stand-in's delivery: nothing to hand over.
+            return Handover {
+                outcome: Box::pin(async { Outcome::Retry }),
+                stopped: Box::pin(async {}),
+            };
+        };
+        let delivery = Parts {
+            seq,
+            group: group.to_owned(),
+            sender: sender.to_owned(),
+            msg_id: msg_id.to_owned(),
+            payload: payload.to_owned(),
+        };
         let (reported_tx, reported_rx) = oneshot::channel();
         let (stopped_tx, stopped_rx) = oneshot::channel();
         let (call_tx, call_rx) = oneshot::channel();
@@ -345,6 +335,7 @@ impl Adapter for PyAdapter {
             call: call_tx,
         });
         let boundary = self.boundary.clone();
+        let name = self.name.clone();
         let outcome = Box::pin(async move {
             if !sent {
                 return Outcome::Retry;
@@ -361,7 +352,13 @@ impl Adapter for PyAdapter {
             match reported {
                 Ok((kind, value)) => match (kind.as_str(), value.as_deref()) {
                     ("ok", Some("ack")) => Outcome::Ack,
-                    ("ok", Some("drop")) | ("dropped", _) => Outcome::Dropped,
+                    ("ok", Some("drop")) => {
+                        // Refused for good: taken, as `drop`.
+                        guard.boundary.inbox.record_drop(seq, &name);
+                        Outcome::Ack
+                    }
+                    // The start check refused it: its row was dropped.
+                    ("dropped", _) => Outcome::Ack,
                     _ => Outcome::Retry,
                 },
                 Err(_) => Outcome::Retry,
@@ -396,7 +393,7 @@ impl Adapter for PyAdapter {
     }
 }
 
-type Workers = Deliveries<MemoryInbox, SystemClock, TokioTimer>;
+type Workers = Deliveries<MemoryHost<SystemClock, TokioTimer>, SystemClock, TokioTimer>;
 
 /// The Rust runtime, as the Python hosts drive it.
 #[pyclass(module = "agentconnect_core._native")]
@@ -404,8 +401,6 @@ pub struct Runtime {
     boundary: Arc<Boundary>,
     deliveries: Arc<Workers>,
     adapters: Vec<(String, Py<PyAny>, bool)>,
-    started: Mutex<HashSet<String>>,
-    next_seq: AtomicU64,
 }
 
 impl Runtime {
@@ -453,7 +448,7 @@ impl Runtime {
         let boundary = Arc::new(Boundary {
             event_loop,
             bridge,
-            inbox: MemoryInbox::default(),
+            inbox: Arc::new(Inbox::default()),
             dispatch: Mutex::new(Some(tx)),
             live: AtomicU64::new(0),
             live_zero: Notify::new(),
@@ -488,21 +483,21 @@ impl Runtime {
             retry_cap: Duration::try_from_secs_f64(retry_cap).map_err(err)?,
             cancel_grace: Duration::try_from_secs_f64(cancel_grace).map_err(err)?,
         };
-        let deliveries = Deliveries::new(
-            boundary.inbox.clone(),
-            workers,
-            SystemClock,
-            TokioTimer,
-            settings,
-            Rng::os().map_err(err)?,
-        )
-        .map_err(err)?;
+        let gate = Gate::new(SystemClock, TokioTimer, settings).map_err(err)?;
+        let handlers = workers
+            .iter()
+            .map(|a| Handlers::new(a.clone(), gate.clone()))
+            .collect();
+        let host = MemoryHost::new(boundary.inbox.clone(), handlers, gate.clone());
+        let deliveries = Deliveries::new(Arc::new(host), gate, workers, Rng::os().map_err(err)?);
+        {
+            let _guard = rt().enter();
+            deliveries.start(Arc::new(TokioSpawn::new(rt().handle().clone())));
+        }
         Ok(Self {
             boundary,
             deliveries: Arc::new(deliveries),
             adapters: refs,
-            started: Mutex::new(HashSet::new()),
-            next_seq: AtomicU64::new(1),
         })
     }
 
@@ -516,63 +511,25 @@ impl Runtime {
         msg_id: &str,
         payload: &str,
     ) -> PyResult<u64> {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
-        let delivery = Delivery {
-            seq,
-            group: group.to_owned(),
-            sender: sender.to_owned(),
-            msg_id: msg_id.to_owned(),
-            payload: payload.to_owned(),
-        };
         // Rule 2: the GIL goes before the inbox lock is taken.
-        py.detach(|| {
-            lock(&self.boundary.inbox.rows).push(Row {
-                delivery,
-                dropped: false,
-                handled: HashMap::new(),
-            });
-            let new = lock(&self.started).insert(group.to_owned());
-            if new {
-                let _guard = rt().enter();
-                let spawn = TokioSpawn::new(rt().handle().clone());
-                self.deliveries.start_group(&spawn, group).map_err(err)?;
-            }
-            self.deliveries.wake(group);
-            Ok::<_, PyErr>(())
-        })?;
-        Ok(seq)
+        let seq = py.detach(|| {
+            let seq = self.boundary.inbox.receive(group, sender, msg_id, payload);
+            self.deliveries.wake();
+            seq
+        });
+        u64::try_from(seq).map_err(err)
     }
 
     /// Deliveries not yet handled by every adapter, nor dropped.
     fn pending(&self, py: Python<'_>) -> usize {
         let adapters = self.adapters.len();
-        py.detach(|| {
-            lock(&self.boundary.inbox.rows)
-                .iter()
-                .filter(|r| !r.dropped && r.handled.len() < adapters)
-                .count()
-        })
+        py.detach(|| self.boundary.inbox.pending_count(adapters))
     }
 
     /// What each adapter made of each delivery: `(msg_id, adapter, "ack" |
     /// "drop")`, in the inbox's order.
     fn handled(&self, py: Python<'_>) -> Vec<(String, String, &'static str)> {
-        py.detach(|| {
-            let mut out = Vec::new();
-            for row in lock(&self.boundary.inbox.rows).iter() {
-                let mut by: Vec<_> = row.handled.iter().collect();
-                by.sort_by(|a, b| a.0.cmp(b.0));
-                for (adapter, outcome) in by {
-                    let what = if *outcome == Outcome::Ack {
-                        "ack"
-                    } else {
-                        "drop"
-                    };
-                    out.push((row.delivery.msg_id.clone(), adapter.clone(), what));
-                }
-            }
-            out
-        })
+        py.detach(|| self.boundary.inbox.taken())
     }
 
     /// The end of `identity`'s connection to `group` (rule 3): as one loop
@@ -603,21 +560,7 @@ impl Runtime {
             None,
             move |args: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<()> {
                 let py = args.py();
-                let mut gone: Vec<String> = py.detach(|| {
-                    let mut rows = lock(&inbox.rows);
-                    rows.iter_mut()
-                        .filter(|r| {
-                            r.delivery.group == group
-                                && r.delivery.sender == identity
-                                && !r.dropped
-                                && r.handled.is_empty()
-                        })
-                        .map(|r| {
-                            r.dropped = true;
-                            r.delivery.msg_id.clone()
-                        })
-                        .collect()
-                });
+                let mut gone: Vec<String> = py.detach(|| inbox.end_connection(&group, &identity));
                 for (adapter, withdraws) in &adapters {
                     if *withdraws {
                         let back = adapter
