@@ -1690,9 +1690,11 @@ class Engine:
             if failed:
                 await self._sleep(backoff.next())
 
-    async def mark_out_of_sync(self, group_id: str, reason: str, **data: Any) -> None:
+    async def mark_out_of_sync(
+        self, group_id: str, reason: str, *, cause: str | None = None, **data: Any
+    ) -> None:
         self.store.update_group(group_id, out_of_sync=True, out_of_sync_reason=reason)
-        await self.emit(group_id, "out_of_sync", reason=reason, **data)
+        await self.emit(group_id, "out_of_sync", cause=cause, reason=reason, **data)
 
     async def on_group_refused(self, group_id: str, code: str) -> None:
         """The relay refused a send to a group this instance is in.
@@ -2143,16 +2145,36 @@ class Engine:
         envelope is dropped before the core sees it."""
         LOG.info("envelope_malformed", problem=problem)
         group_id = env.get("group_id")
-        if isinstance(group_id, str) and self.store.group(group_id) is not None:
-            await self.emit(group_id, "relay_misbehaviour", reason="malformed_envelope")
+        group = self.store.group(group_id) if isinstance(group_id, str) else None
+        if group is not None:
+            # Once per group, problem and epoch: a stable id from what this
+            # instance knows, never from the relay's ids, so a relay sending
+            # many malformed envelopes raises one alert, not one each.
+            await self.emit(
+                group.group_id,
+                "relay_misbehaviour",
+                cause=f"malformed_envelope/{group.group_id}/{problem}/{group.epoch}",
+                reason="malformed_envelope",
+                problem=problem,
+            )
             if env.get("kind") == "commit":
                 # A commit we can't process leaves us behind the group.
-                await self.mark_out_of_sync(group_id, "commit_dropped")
+                await self.mark_out_of_sync(
+                    group.group_id,
+                    "commit_dropped",
+                    cause=f"out_of_sync/{group.group_id}/commit_dropped/{group.epoch}",
+                )
         if isinstance(env.get("msg_id"), str):
             await self._ack(str(env["msg_id"]))
 
     async def _handle_env(self, env: dict[str, Any]) -> None:
-        with self._causing(journal_key(str(env.get("sender")), str(env.get("msg_id"))) + "/env"):
+        if _envelope_problem(env) is not None:
+            # No message scope: its sender and msg_id are the relay's,
+            # unchecked. Its events take causes of their own (_malformed).
+            await self._handle_env_inner(env)
+            return
+        # Checked: the sender and msg_id are strings.
+        with self._causing(journal_key(str(env["sender"]), str(env["msg_id"])) + "/env"):
             await self._handle_env_inner(env)
 
     async def _handle_env_inner(self, env: dict[str, Any]) -> None:

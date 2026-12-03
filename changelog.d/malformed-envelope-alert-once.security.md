@@ -1,0 +1,1 @@
+- A relay sending many malformed envelopes for a group raises one `relay_misbehaviour` alert per group, failing field and epoch, not one per envelope; the alert now names the field that failed (`problem`). Before, each envelope had its own event id, taken from its relay-sent `msg_id`.
