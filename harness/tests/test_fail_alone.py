@@ -392,9 +392,16 @@ async def test_a_failure_whose_report_raises_still_settles(
         # Handlings whose record failed (and a bare record that failed
         # once), then the bare record.
         reasons = [e["reason"] for e in events(b, "processing_failed")]
-        # A bare record that failed leaves the journal entry, which the
-        # next replay settles (it is past the bound too).
-        assert reasons == ["failure_unrecorded"] * 2
+        assert set(reasons) == {"failure_unrecorded"}
+        if how == "bug":
+            assert len(reasons) == 2
+        else:
+            # After a reconnect the journal replay and the relay's
+            # redelivery race to the bare record. If the redelivery gets
+            # there first, its bare record fails (once) and says so, and the
+            # replay then settles the entry; if the replay does, it settles
+            # it at once. Either way the message settles once (below).
+            assert len(reasons) in (2, 3)
     if how == "bare_record_fails_once":
         assert failed_once == [bad]
     # Settled without its report: no audit row, no event.
