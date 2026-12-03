@@ -505,7 +505,8 @@ your handler sees each message and each event once.
   `storage_full` and `over_budget` answers don't count toward that, however
   long they last. Right after joining a group, the runtime sends it a
   `control.capabilities` message (the part kinds your adapters accept, and
-  not their names), so the relay
+  not their names; a part kind that isn't `[a-z0-9._/-]{1,64}` is left out,
+  since peers would drop the message for it), so the relay
   counts the group's traffic to you as member traffic; the other members'
   agents get it as context.
 - **Don't block the event loop.** Embedded handlers run on the same asyncio

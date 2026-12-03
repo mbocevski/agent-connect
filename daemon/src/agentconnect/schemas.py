@@ -40,6 +40,10 @@ MAX_BEACON_AT = 2**53 - 1  # SPEC 7.3: a beacon's `at`, in unix seconds
 MAX_FLOOR_COUNTER = 2**32
 INSTANCE_ID = re.compile(r"[0-9a-f]{16}")
 MAX_WORD = 64  # a pause reason, an adapter name, an accepted part kind
+#: A control word: a pause reason, an adapter name or an accepted part kind.
+#: The Rust runtime checks the same (runtime/src/schemas.rs); a body with any
+#: other word is malformed, and receivers drop it.
+CONTROL_WORD = re.compile(rf"[a-z0-9._/-]{{1,{MAX_WORD}}}")
 MAX_ADAPTERS = 16
 MAX_DEPTH = 32
 # ADR-006, Decision 1: the listing caps, applied to every card.
@@ -130,6 +134,12 @@ def _word(value: Any, longest: int = MAX_WORD) -> str:
     return value
 
 
+def _control_word(value: Any) -> str:
+    if not isinstance(value, str) or not CONTROL_WORD.fullmatch(value):
+        raise MalformedError
+    return value
+
+
 def _small(value: Any, most: int) -> Any:
     """A JSON value of at most ``most`` bytes, kept as it is."""
     if len(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()) > most:
@@ -197,8 +207,8 @@ def _floor(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def _pause(body: dict[str, Any]) -> dict[str, Any]:
-    # Any reason is kept (a newer peer may have new ones); it is a word.
-    return {"reason": _word(body.get("reason"))}
+    # Any reason is kept (a newer peer may have new ones); it is a control word.
+    return {"reason": _control_word(body.get("reason"))}
 
 
 def _beacon(body: dict[str, Any]) -> dict[str, Any]:
@@ -212,8 +222,8 @@ def _capabilities(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(adapters, list) or not isinstance(accepts, list):
         raise MalformedError
     return {
-        "adapters": [_word(a) for a in adapters[:MAX_ADAPTERS]],
-        "accepts": [_word(a) for a in accepts[:MAX_ADAPTERS]],
+        "adapters": [_control_word(a) for a in adapters[:MAX_ADAPTERS]],
+        "accepts": [_control_word(a) for a in accepts[:MAX_ADAPTERS]],
     }
 
 

@@ -195,6 +195,25 @@ fn word(value: Option<&Value>, longest: usize) -> Shaped<Value> {
     }
 }
 
+/// A control word (a pause reason, an adapter name or an accepted part
+/// kind): `[a-z0-9._/-]{1,64}`, as the Python runtime's `CONTROL_WORD`.
+/// Any other makes the body malformed, and receivers drop it.
+fn control_word(value: Option<&Value>) -> Shaped<Value> {
+    match value {
+        Some(Value::String(s))
+            if (1..=MAX_WORD).contains(&s.len())
+                && s.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'.' | b'_' | b'/' | b'-')
+                }) =>
+        {
+            Ok(Value::String(s.clone()))
+        }
+        _ => Err(Malformed),
+    }
+}
+
 /// A JSON value of at most `most` bytes, kept as it is.
 fn small(value: Value, most: usize) -> Shaped<Value> {
     if canonical_len(&value) > most {
@@ -298,11 +317,11 @@ fn floor(body: &Object) -> Shaped<Object> {
     Ok(out)
 }
 
-/// Any reason is kept (a newer peer may have new ones); it is a word.
+/// Any reason is kept (a newer peer may have new ones); it is a control word.
 fn pause(body: &Object) -> Shaped<Object> {
     Ok(Object::from_iter([(
         "reason".to_owned(),
-        word(body.get("reason"), MAX_WORD)?,
+        control_word(body.get("reason"))?,
     )]))
 }
 
@@ -312,7 +331,7 @@ fn capabilities(body: &Object) -> Shaped<Object> {
         Ok(Value::Array(
             list.iter()
                 .take(MAX_ADAPTERS)
-                .map(|a| word(Some(a), MAX_WORD))
+                .map(|a| control_word(Some(a)))
                 .collect::<Shaped<_>>()?,
         ))
     };

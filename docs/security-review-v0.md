@@ -614,7 +614,7 @@ store written the old way.
 
 | ID | Component | Note | Status |
 |---|---|---|---|
-| SR-41 | relay | Envelope validation is lenient: `to` is accepted unchecked on `application`, `commit`, `proposal` and `join_request`, and `epoch` and `group_id` on kinds that SPEC §7.1 doesn't give them (`proto.rs:229-258`). Receivers check what they act on. | Open (T-41) |
+| SR-41 | relay | Envelope validation is lenient: `to` is accepted unchecked on `application`, `commit`, `proposal` and `join_request`, and `epoch` and `group_id` on kinds that SPEC §7.1 doesn't give them (`proto.rs:229-258`). Receivers check what they act on. | Fixed in #294: each field only on the kinds §7.1 gives it, and a `join_request`'s `to` checked for shape. |
 | SR-42 | relay, directory | `/metrics` is on the public listener (the relay always, the directory unless `AC_DIRECTORY_METRICS_ADDR` is set). No identifiers and only fixed labels; on a quiet relay the counters can be matched to one user's actions. | Fixed: the relay's `/metrics` moved to the operator's listener earlier; the directory's in #285, which serves them only there, `127.0.0.1:9092` by default. |
 | SR-43 | relay | Group rows and memberships are kept indefinitely, which gives a mailbox social graph over time; `overflow` rows are never purged. SPEC §12 doesn't state the retention. | Partly fixed in #71: idle groups and their memberships are deleted after 30 days (SPEC §8.3, §12). `overflow` rows are still kept. |
 | SR-44 | relay | The replay check reads the clock twice (`rest.rs:103`, `relay.rs:429`); a request at exactly `ts = now - 300` could be replayed in the microseconds between the reads. | Fixed in #71: the cache checks the timestamp and records the request in one step, at its own forward-only time. |
@@ -626,7 +626,7 @@ store written the old way.
 | SR-50 | relay, directory | Neither sends HSTS; `frame-ancestors 'none'` covers framing. | Accepted: HSTS belongs to the TLS proxy in front. |
 | SR-51 | daemon | `a2a.local_agent_url` allows plain `http` to a non-loopback host, unlike `webhook.callback_url` (`config.py:753-758`). | Open (T-51) |
 | SR-52 | daemon | In the same-user modes the agent process can read `human-token`; in separate-OS-user mode all agent users share `webhook-secret`. | Accepted: documented in ADR-005 and `docs/isolation.md`. |
-| SR-53 | daemon | Small free-text fields in controls (`control.pause.reason`, `control.capabilities` words, `control.close.reason`) are never held for approval and reach webhook and SSE consumers as context (`schemas.py:126-130`). | Open (T-53) |
+| SR-53 | daemon | Small free-text fields in controls (`control.pause.reason`, `control.capabilities` words, `control.close.reason`) are never held for approval and reach webhook and SSE consumers as context (`schemas.py:126-130`). | Partly fixed in #294: pause reasons and capability words are control words, `[a-z0-9._/-]{1,64}`, in both runtimes; `control.close.reason` stays text (200 characters, control characters cleaned). |
 | SR-54 | daemon | Inbound `addressee` over 50 entries still triggers the listed members, and `to` is bounded only by the message size (`engine.py:410-413`). | Fixed in #87: both are malformed past 50 entries or 128 characters an entry (SPEC §7.2) |
 | SR-55 | daemon | Approving a peer task's first update lets its later updates through unseen for up to 600 s. | Accepted: documented in `docs/safety.md`. |
 | SR-56 | daemon | A modified peer daemon can send `origin: "human"`, hop 0 or `control.resume` and reset the receiver's loop guard. | Accepted: SPEC §12 residual, documented in `docs/safety.md`. |
@@ -1317,7 +1317,7 @@ What it stores, and for how long:
   canonical unpadded base64url; `epoch` strictly a u64; id and mailbox
   formats; at most 50 routing hints each and 1 to 50 Welcome recipients;
   knock `ct` at most 16 KiB, checked before decoding; binary frames
-  refused. SR-41 lists the lenient fields.
+  refused. SR-41 (fixed in #294) listed the lenient fields.
 - **Delivery Service rules.** Commit check-and-increment is atomic (five
   concurrent commits at one epoch gave one `accepted` and four
   `epoch_conflict`); fan-out uses the membership before the hints; Welcomes
@@ -1599,7 +1599,7 @@ One line per open item, ready to file.
   publishing.
 - **T-40 (Low, SR-40, fixed in #147):** CI: run every fuzz target for a bounded time in
   the nightly workflow.
-- **T-41 (Info, SR-41):** Relay: reject envelope fields SPEC §7.1 doesn't
+- **T-41 (Info, SR-41):** (done in #294) Relay: reject envelope fields SPEC §7.1 doesn't
   give the kind.
 - **T-42 (Info, SR-42):** (done in #285) Relay and directory: serve `/metrics` on a
   separate listener by default.
@@ -1614,7 +1614,7 @@ One line per open item, ready to file.
   the secret.
 - **T-51 (Info, SR-51):** Daemon: apply the `callback_url` rule to
   `a2a.local_agent_url`.
-- **T-53 (Info, SR-53):** Daemon: restrict control words to
+- **T-53 (Info, SR-53):** (done in #294) Daemon: restrict control words to
   `[a-z0-9._/-]`.
 - **T-59 (Info, SR-59):** SPEC: correct the seven §12 statements listed
   under [SPEC claims that don't match](#spec-claims-that-dont-match).

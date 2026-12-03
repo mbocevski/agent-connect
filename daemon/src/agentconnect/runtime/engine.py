@@ -134,7 +134,7 @@ from agentconnect.runtime.sas import (
     SasService,
 )
 from agentconnect.runtime.tier import restricted_limits
-from agentconnect.schemas import normalize
+from agentconnect.schemas import CONTROL_WORD, normalize
 from agentconnect.store import (
     GROUP_ADAPTERS_KEY,
     SAS_RESET_NOTICE,
@@ -5425,7 +5425,11 @@ class Engine:
         accepts: list[str] = []
         for name in self.adapter_names(group_id):
             for kind in self.adapters[name].capabilities().accepts:
-                if kind not in accepts:
+                if not CONTROL_WORD.fullmatch(kind):
+                    # A peer would drop the whole message for it, and never
+                    # learn the rest: a custom adapter's word stays here.
+                    LOG.warning("capability_word_dropped", adapter=name)
+                elif kind not in accepts:
                     accepts.append(kind)
         try:
             self.send_message(

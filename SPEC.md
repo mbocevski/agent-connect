@@ -860,6 +860,12 @@ Envelope = {
   so a dropped message consumes no key. An envelope `group_id` that differs
   from the header's raises `relay_misbehaviour` (`group_mismatch`); the
   message is not processed in the envelope's group.
+- The relay MUST refuse (`bad_request`) an envelope that carries a field
+  its kind doesn't have above: `to` on `commit`, `proposal` or
+  `application`, `epoch` on `welcome_wrapped` or `join_request`, `group_id`
+  on `join_request`. A `join_request`'s `to`, if present, holds at most 50
+  mailbox ids; it is only checked for that shape, and never used for
+  routing: the relay delivers a join request to the invite's inviter.
 - A receiver MUST drop, before any MLS processing, an envelope whose fields
   don't have the types above (for example an `epoch` that isn't an
   integer, `routing` that isn't an object of mailbox lists, or a `door_id`
@@ -983,6 +989,11 @@ Inner = {
 | `control.introduction` | `{"introduction": Introduction}` (below) | Any member, in a group of exactly two identities, on a human's standing permission (below) |
 | `control.beacon` | `{"epoch": <u64>, "at": <unix seconds>}` (§9.5) | Any member, in a group whose policy sets `freshness` |
 
+- **Control words.** `control.pause`'s `reason`, and each entry of
+  `control.capabilities`' `adapters` and `accepts`, is a control word:
+  `[a-z0-9._/-]{1,64}`. A receiver MUST drop a body with any other value as
+  malformed, and a sender MUST NOT send one (the reference daemon leaves out
+  an adapter's part kind that isn't a control word).
 - `control.capabilities`: `accepts` lists the part kinds the sender's
   adapters take. `adapters` MAY be empty and SHOULD NOT carry the names an
   operator gave its adapters: the reference daemon sends it empty, once,
