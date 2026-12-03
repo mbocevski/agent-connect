@@ -1215,6 +1215,7 @@
 "test_mcp.py::test_every_schema_is_closed_and_described" = ""
 "test_mcp.py::test_failed_acks_are_bounded" = ""
 "test_mcp.py::test_ids_have_no_colon" = ""
+"test_mcp.py::test_knock_inspect_marks_the_listing_untrusted" = ""
 "test_mcp.py::test_message_views_frame_every_kind" = ""
 "test_mcp.py::test_names_and_ids_are_strict" = ""
 "test_mcp.py::test_nothing_to_ack_or_release_sends_nothing" = ""
