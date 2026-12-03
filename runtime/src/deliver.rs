@@ -398,9 +398,16 @@ pub trait Host: Sync {
 
     /// Wait out `delay` (`_sleep`).
     fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()>;
+}
+
+/// The running workers, one per (group, adapter), as [`start`] sees them:
+/// the runner's.
+pub trait Workers {
+    /// Whether `adapter` has a worker in `group`.
+    fn running(&self, group: &str, adapter: &str) -> bool;
 
     /// Start a worker for `adapter` in `group` ([`deliver_group`]).
-    fn start_worker(&self, group: &str, adapter: &str);
+    fn start(&mut self, group: &str, adapter: &str);
 }
 
 /// What [`start`] keeps between wakes: each group's adapter list when its
@@ -786,7 +793,7 @@ pub async fn release(host: &dyn Host, group: &str) -> Result<(), Failure> {
 }
 
 /// A worker for every group and adapter with rows it can take that has
-/// none yet (`running` says which have one), and where each group's
+/// none yet, and where each group's
 /// deliveries stand: held for its adapters, stalled past its limits
 /// (`_start_deliveries`).
 ///
@@ -797,7 +804,7 @@ pub async fn release(host: &dyn Host, group: &str) -> Result<(), Failure> {
 pub async fn start(
     host: &dyn Host,
     settled: &mut Settled,
-    running: &dyn Fn(&str, &str) -> bool,
+    workers: &mut dyn Workers,
 ) -> Result<(), Failure> {
     let mut events = Vec::new();
     let mut acks = Vec::new();
@@ -832,8 +839,8 @@ pub async fn start(
             continue;
         }
         for name in &names {
-            if !running(group, name) {
-                host.start_worker(group, name);
+            if !workers.running(group, name) {
+                workers.start(group, name);
             }
         }
     }
