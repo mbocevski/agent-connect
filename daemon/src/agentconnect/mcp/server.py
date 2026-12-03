@@ -19,7 +19,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import signal
 import tomllib
 from collections.abc import AsyncIterator, Mapping
@@ -33,6 +32,7 @@ from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 
 from agentconnect import __version__, log
+from agentconnect.config import AGENT_NAME, named_data_dir
 from agentconnect.mcp.backend import ToolError
 from agentconnect.mcp.session import Session, current_request
 from agentconnect.mcp.tools import BY_NAME, HUMAN_ONLY_NOTE, INSTRUCTIONS, TOOLS, Tool, call
@@ -53,15 +53,13 @@ SERVER_NAME = "agentconnect"
 DEFAULT_AGENT = "mcp"
 MAX_LINE = 4 << 20  # bytes of one JSON-RPC message from the client
 SIGNALS = (signal.SIGINT, signal.SIGTERM)
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")  # fullmatch: no newline
 UNENCODABLE = "the result holds text that can't be written as UTF-8"
 
 
 def default_data_dir(agent: str, environ: Mapping[str, str]) -> Path:
-    """``$XDG_DATA_HOME/agentconnect-<agent>`` (``~/.local/share`` without it)."""
-    raw = environ.get("XDG_DATA_HOME", "").strip()
-    base = Path(raw) if raw else Path(environ.get("HOME", str(Path.home()))) / ".local/share"
-    return base / f"agentconnect-{agent}"
+    """``$XDG_DATA_HOME/agentconnect-<agent>`` (``~/.local/share`` without it):
+    :func:`agentconnect.config.named_data_dir`, the CLI's and the SDK's."""
+    return named_data_dir(agent, environ)
 
 
 def _file_data_dir(config: Path | None) -> Path | None:
@@ -102,7 +100,7 @@ def configure(  # noqa: PLR0913
     agent's identity. Only the TOML file ``config`` is read, never the
     separate daemon's default file; ``AC_*`` variables apply on top."""
     name = DEFAULT_AGENT if agent is None else agent
-    if not _NAME.fullmatch(name):
+    if not AGENT_NAME.fullmatch(name):
         msg = "--agent: 1 to 64 of A-Z a-z 0-9 . _ -, starting with a letter or digit"
         raise ConfigError(msg)
     env_dir = environ.get("AC_DATA_DIR", "")

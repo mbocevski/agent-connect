@@ -2275,3 +2275,36 @@ def test_introduction_cli_edges(fake: Fake) -> None:
     out = fake.run("trust", "revoke", "--introduced-by", BOB, input="n\n")
     assert out.exit_code != 0
     assert not fake.posts("/revoke-introduced")
+
+
+def test_agent_names_the_embedded_agents_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--agent NAME``: ``$XDG_DATA_HOME/agentconnect-<name>``, no config
+    file, and the SDK's name rule; ``--config`` or another ``AC_DATA_DIR``
+    with it is a usage error."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.delenv("AC_DATA_DIR", raising=False)
+    config = tmp_path / "config.toml"
+    config.write_text("[api]\ntcp_port = 1\n", encoding="utf-8")
+    monkeypatch.setenv("AC_CONFIG", str(config))
+    cli_support.select_agent("my-agent")
+    try:
+        loaded = cli_support.load(None)
+        assert loaded.data_dir == tmp_path / "agentconnect-my-agent"
+        assert loaded.api_tcp_port == 0
+        with pytest.raises(cli_support.CliError) as e:
+            cli_support.load(config)
+        assert e.value.code == "bad_args"
+        monkeypatch.setenv("AC_DATA_DIR", str(tmp_path / "other"))
+        with pytest.raises(cli_support.CliError) as e:
+            cli_support.load(None)
+        assert e.value.code == "bad_args"
+        monkeypatch.setenv("AC_DATA_DIR", str(tmp_path / "agentconnect-my-agent"))
+        assert cli_support.load(None).data_dir == tmp_path / "agentconnect-my-agent"
+    finally:
+        cli_support.select_agent(None)
+    for bad in ("", "-x", "a b", "a/b", "x" * 65, "ok\n", ".."):
+        result = runner.invoke(cli.app, ["--agent", bad, "status", "--json"])
+        assert result.exit_code == 2, bad
+        assert json.loads(result.stdout.splitlines()[-1])["error"]["code"] == "bad_args", bad

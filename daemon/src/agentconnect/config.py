@@ -75,6 +75,7 @@ import binascii
 import errno
 import ipaddress
 import os
+import re
 import stat
 import tomllib
 from collections.abc import Mapping
@@ -164,6 +165,21 @@ def default_config_path(environ: Mapping[str, str] = os.environ) -> Path:
 def default_data_dir(environ: Mapping[str, str] = os.environ) -> Path:
     """``$XDG_DATA_HOME/agentconnect``."""
     return _xdg(environ, "XDG_DATA_HOME", ".local/share")
+
+
+# An agent's name, as the embedded SDK and the MCP host take it: one data
+# directory each. fullmatch, so a trailing newline isn't one.
+AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def named_data_dir(name: str, environ: Mapping[str, str] = os.environ) -> Path:
+    """``$XDG_DATA_HOME/agentconnect-<name>``: an embedded or MCP-spawned
+    agent's data directory (ADR-005 Decision 2). :class:`ConfigError` for
+    a name the SDK would refuse."""
+    if not AGENT_NAME.fullmatch(name):
+        msg = "agent name: 1 to 64 of A-Z a-z 0-9 . _ -, starting with a letter or digit"
+        raise ConfigError(msg)
+    return default_data_dir(environ).with_name(f"agentconnect-{name}")
 
 
 @dataclass(frozen=True)

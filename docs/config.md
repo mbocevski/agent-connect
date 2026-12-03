@@ -10,7 +10,11 @@ never picks up the separate daemon's settings by accident. The file has this
 format; the embedded runtime always delivers in-process, whatever
 `daemon.adapters` or `daemon.default_adapter` say, and refuses
 `isolation.enabled`. So does the MCP-spawned runtime, which delivers to its
-sessions' queue.
+sessions' queue. Such an agent's data directory is
+`$XDG_DATA_HOME/agentconnect-<name>`, where the name is 1 to 64 of
+`A-Z a-z 0-9 . _ -` starting with a letter or digit; the CLI reaches it with
+`agentconnect --agent <name>`, which reads no config file either
+([cli.md](cli.md#against-an-embedded-agent)).
 
 A path in the file (`data_dir`, `api.socket`, the A2A, webhook, isolation and
 listing paths) may start with `~`. A relative path is taken from the

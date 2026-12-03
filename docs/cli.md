@@ -61,20 +61,25 @@ it waits, after an abort, and after two warnings.
 
 An agent that embeds the runtime through the SDK ([sdk.md](sdk.md)) serves
 the same local API, in its own data directory
-(`~/.local/share/agentconnect-<name>`), while its process runs. Point the
-CLI at that directory, and at no config file (`AC_CONFIG=/dev/null`, so a
-separate daemon's `config.toml` with an `api.tcp_port` or `api.socket`
-doesn't redirect it), and run the same commands; there is no `daemon run`.
-Set the variables per command rather than exporting them, so a second
-agent started from the same shell isn't pointed at this one's directory:
+(`~/.local/share/agentconnect-<name>`), while its process runs. Name it with
+`--agent`, before the command, and run the same commands; there is no
+`daemon run`. The CLI finds the agent's data directory and socket as the SDK
+does (the same name rule), and reads no config file, so a separate daemon's
+`config.toml` with an `api.tcp_port` or `api.socket` doesn't redirect it.
+`--agent` with `--config`, or with an `AC_DATA_DIR` naming another
+directory, is a usage error:
 
 ```sh
-AGENT="AC_CONFIG=/dev/null AC_DATA_DIR=$HOME/.local/share/agentconnect-my-agent"
-env $AGENT agentconnect approvals
-env $AGENT agentconnect approvals approve <request_id>
-env $AGENT agentconnect verify <group>
-env $AGENT agentconnect safety set <group> require_approval=inbound
+agentconnect --agent my-agent approvals
+agentconnect --agent my-agent approvals approve <request_id>
+agentconnect --agent my-agent verify <group>
+agentconnect --agent my-agent safety set <group> require_approval=inbound
 ```
+
+For an agent started with `data_dir=` rather than a name, set
+`AC_DATA_DIR=<dir>` and `AC_CONFIG=/dev/null` for each command instead of
+exporting them, so a second agent started from the same shell isn't pointed
+at this one's directory.
 
 A socket path longer than a Unix socket allows (103 bytes, the macOS limit)
 is bound at `/tmp/agentconnect-<uid>/<hash>.sock` instead, in a 0700
