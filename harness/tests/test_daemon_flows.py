@@ -29,6 +29,8 @@ async def test_update_cadence_by_time_and_count(group: GroupFixture, advance: Ad
     a.daemon.store.update_group(gid, msgs_since_commit=UPDATE_AFTER_MESSAGES)
     a.daemon.send_message(gid, {"text": "after many"})
     await b.wait_texts(gid, 2)
+    # b has the message from the relay; a counts it once the relay has answered.
+    await a.idle()
     assert a.epoch(gid) == epoch + 2
     g = a.daemon.store.group(gid)
     assert g is not None
