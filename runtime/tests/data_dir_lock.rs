@@ -213,3 +213,32 @@ fn a_directory_that_cant_be_tightened_is_refused() {
         "{err:?}"
     );
 }
+
+/// The lock's I/O failures, injected: taking the lock, writing the
+/// holder's note and probing it each fail as an I/O error, never as a lock
+/// held or free.
+#[test]
+fn the_locks_io_failures_are_errors() {
+    use agentconnect_runtime::data_dir::LockFault;
+    use agentconnect_runtime::data_dir::lock_faults::arm;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (point, what) in [(LockFault::Lock, "Lock"), (LockFault::Note, "Note")] {
+        arm(point);
+        let Err(err) = DataDirLock::acquire(dir.path(), Holder::Daemon, true) else {
+            panic!("taken")
+        };
+        assert!(
+            matches!(&err, LockError::Io(m) if m.contains(&format!("injected {what}"))),
+            "{err:?}"
+        );
+    }
+    arm(LockFault::Probe);
+    let err = DataDirLock::probe(dir.path()).unwrap_err();
+    assert!(
+        matches!(&err, LockError::Io(m) if m.contains("injected Probe")),
+        "{err:?}"
+    );
+    // Nothing armed: it works again.
+    assert!(DataDirLock::acquire(dir.path(), Holder::Daemon, true).is_ok());
+}

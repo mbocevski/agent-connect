@@ -156,6 +156,75 @@ fn io(e: &std::io::Error) -> LockError {
     LockError::Io(e.to_string())
 }
 
+/// Where the lock touches its file: a point a test can make fail
+/// (`lock_faults`, in test builds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFault {
+    /// [`DataDirLock::acquire`]'s `flock`.
+    Lock,
+    /// [`DataDirLock::acquire`]'s write of the holder's note.
+    Note,
+    /// [`DataDirLock::probe`]'s `flock`.
+    Probe,
+}
+
+/// Injected I/O failures of the lock, compiled into tests only (as
+/// `platform::failpoints`): the next call at a [`LockFault`] point on this
+/// thread fails with an I/O error instead of reaching the file.
+#[cfg(any(test, feature = "testing"))]
+pub mod lock_faults {
+    use std::cell::RefCell;
+
+    use super::LockFault;
+
+    thread_local! {
+        static ARMED: RefCell<Vec<LockFault>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Fail the next call at `point` on this thread.
+    pub fn arm(point: LockFault) {
+        ARMED.with(|armed| armed.borrow_mut().push(point));
+    }
+
+    pub(super) fn take(point: LockFault) -> Option<std::io::Error> {
+        ARMED.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            let at = armed.iter().position(|p| *p == point)?;
+            armed.remove(at);
+            Some(std::io::Error::other(format!("injected {point:?} failure")))
+        })
+    }
+}
+
+/// The failure injected at `point`, if a test armed one.
+fn injected(point: LockFault) -> Option<std::io::Error> {
+    #[cfg(any(test, feature = "testing"))]
+    return lock_faults::take(point);
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        let _ = point;
+        None
+    }
+}
+
+/// `file.try_lock()`, unless a test injected a failure at `point`.
+fn try_lock(file: &std::fs::File, point: LockFault) -> Result<(), std::fs::TryLockError> {
+    if let Some(e) = injected(point) {
+        return Err(std::fs::TryLockError::Error(e));
+    }
+    file.try_lock()
+}
+
+/// The holder's note written to `file`, unless a test injected a failure.
+fn write_note(mut file: &std::fs::File, note: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    if let Some(e) = injected(LockFault::Note) {
+        return Err(e);
+    }
+    file.write_all(note)
+}
+
 /// Opens the lock file without following a symlink (`O_NOFOLLOW`), so a
 /// link planted as `daemon.lock` in a directory that was once loose can't
 /// make the note overwrite its target. It must be a regular file. With
@@ -245,7 +314,6 @@ impl DataDirLock {
     /// [`LockError::Locked`] if another runtime holds it, or
     /// [`LockError::Io`].
     pub fn acquire(dir: &Path, kind: Holder, note: bool) -> Result<Self, LockError> {
-        use std::io::Write as _;
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
         std::fs::DirBuilder::new()
@@ -259,7 +327,7 @@ impl DataDirLock {
         // this user's.
         let me = std::fs::metadata(dir).map_err(|e| io(&e))?.uid();
         let file = open_lock(&dir.join(LOCK_FILE), true, Some(me)).map_err(|e| io(&e))?;
-        match file.try_lock() {
+        match try_lock(&file, LockFault::Lock) {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
                 let held = note_of(&file);
@@ -276,9 +344,11 @@ impl DataDirLock {
         }
         if note {
             file.set_len(0).map_err(|e| io(&e))?;
-            (&file)
-                .write_all(format!("{} {}\n", kind.word(), std::process::id()).as_bytes())
-                .map_err(|e| io(&e))?;
+            write_note(
+                &file,
+                format!("{} {}\n", kind.word(), std::process::id()).as_bytes(),
+            )
+            .map_err(|e| io(&e))?;
         }
         Ok(Self { file: Some(file) })
     }
@@ -301,7 +371,7 @@ impl DataDirLock {
             Err(e) => return Err(io(&e)),
         };
         let kind = note_of(&file).map(|(k, _)| k);
-        match file.try_lock() {
+        match try_lock(&file, LockFault::Probe) {
             Ok(()) => {
                 file.unlock().map_err(|e| io(&e))?;
                 Ok((false, kind))
