@@ -869,3 +869,14 @@ async fn a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_f
     assert_eq!(*lock(&s.adapter.ignored), ["a", "a"]);
     assert_group_goes_on_once_its_handlers_stop(&s).await;
 }
+
+/// While the runner ends its workers, no hand-over starts: it is a retry,
+/// and the adapter never hears of it.
+#[tokio::test(flavor = "current_thread")]
+async fn no_hand_over_starts_while_the_workers_end() {
+    let s = setup();
+    s.handlers.gate.ending.send_replace(true);
+    let handed = s.handlers.hand_over("g", &Value::Null, &Json::Null).await;
+    assert_eq!(handed, Handed::Retry);
+    assert_eq!(calls(&s), Vec::<String>::new());
+}
