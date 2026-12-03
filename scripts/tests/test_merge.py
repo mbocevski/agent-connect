@@ -356,9 +356,9 @@ def test_with_a_queue_nothing_is_merged_directly(tmp_path: Path) -> None:
 def test_a_pr_with_another_open_prs_title_is_refused(tmp_path: Path) -> None:
     others = json.dumps(
         [
-            {"number": 7, "title": "fix(core): a title"},
-            {"number": 12, "title": "fix(core): a title"},
-            {"number": 13, "title": "fix(core): another"},
+            {"number": 7, "title": "fix(core): a title", "isCrossRepository": False},
+            {"number": 12, "title": "fix(core): a title", "isCrossRepository": False},
+            {"number": 13, "title": "fix(core): another", "isCrossRepository": False},
         ]
     )
     result = _run(
@@ -375,7 +375,7 @@ def test_a_pr_with_another_open_prs_title_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_title_no_other_open_pr_has_is_not_refused(tmp_path: Path) -> None:
-    others = json.dumps([{"number": 7, "title": "fix(core): a title"}])
+    others = json.dumps([{"number": 7, "title": "fix(core): a title", "isCrossRepository": False}])
     result = _run(
         tmp_path,
         _pr_with_ids(),
@@ -385,3 +385,41 @@ def test_a_title_no_other_open_pr_has_is_not_refused(tmp_path: Path) -> None:
         FAKE_ENQUEUE_JSON=QUEUED,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_a_fork_prs_copied_title_doesnt_block_a_merge(tmp_path: Path) -> None:
+    others = json.dumps(
+        [
+            {"number": 7, "title": "fix(core): a title", "isCrossRepository": False},
+            {"number": 99, "title": "fix(core): a title", "isCrossRepository": True},
+        ]
+    )
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_OPEN_PRS=others,
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_listing_that_may_be_cut_off_refuses_the_merge(tmp_path: Path) -> None:
+    many = json.dumps(
+        [
+            {"number": n, "title": f"fix(core): t{n}", "isCrossRepository": False}
+            for n in range(100, 300)
+        ]
+    )
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_OPEN_PRS=many,
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode != 0
+    assert "200 or more open PRs" in result.stderr
+    assert "enqueue " not in _calls(tmp_path)

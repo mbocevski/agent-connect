@@ -49,7 +49,16 @@ fi
 # several commits still gets a Conventional title (--fill would use the branch
 # name). A branch stacked on another open PR's branch also holds that PR's
 # commits; its own start after the newest one that is another open PR's head.
-tips="$(gh pr list --state open --json headRefOid --jq '.[].headRefOid')"
+# Only this repository's own PRs count: the head of a fork's PR can be any commit
+# of this branch (its commits are public), and must not move the pick. A listing
+# that is cut off or can't be read is not guessed from.
+open_prs="$(gh pr list --state open --limit 200 --json headRefOid,isCrossRepository)" \
+    || { echo "error: couldn't list the open PRs" >&2; exit 1; }
+if [[ "$(jq length <<<"$open_prs")" -ge 200 ]]; then
+    echo "error: 200 or more open PRs; the listing may be cut off, so the title can't be chosen safely" >&2
+    exit 1
+fi
+tips="$(jq -r '.[] | select(.isCrossRepository | not) | .headRefOid' <<<"$open_prs")"
 first=""
 after_tip=0
 while IFS= read -r sha; do
