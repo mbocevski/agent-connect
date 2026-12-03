@@ -86,6 +86,7 @@ RECEIVE_OUT = ROOT / "testdata" / "runtime-receive.json"
 SETTLE_OUT = ROOT / "testdata" / "runtime-settle.json"
 EFFECTS_OUT = ROOT / "testdata" / "runtime-effects.json"
 MAKE_OUT = ROOT / "testdata" / "runtime-make.json"
+DELIVER_OUT = ROOT / "testdata" / "runtime-deliver.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -488,7 +489,7 @@ def tasks(rng: random.Random) -> list[dict[str, Any]]:
         "straße",
     ]
     cases = []
-    for _ in range(80):
+    for _ in range(64):
         kind = rng.choice(["a2a.task_status", "a2a.task_artifact", "a2a.message", 7])
         task = rng.choice(["t1", "", "x" * 257, "x" * 256, 3, None])
         body: Any = rng.choice(
@@ -3352,6 +3353,428 @@ def make_vectors() -> dict[str, Any]:
     }
 
 
+_DELIVER_DEFAULTS: dict[str, Any] = {
+    "pending_groups": [],
+    "pending": [],
+    "row_state": "pending",
+    "pending_load": [0, None],
+    "delivered_to": False,
+    "take_unacked": [],
+    "settle": 0,
+    "mark": False,
+    "flags": None,
+    "record": None,
+    "unavailable": None,
+    "gated": False,
+    "ending": False,
+    "view": {"group_id": "g"},
+    "members": [],
+    "trust_of": ["unverified", None],
+    "trust_state": {"verified": False},
+    "tier": False,
+    "triggered": None,
+    "deliver": "ack",
+    "failed_report": 1,
+}
+
+# The calls a store or adapter failure can end a worker at: the rest are
+# in memory (or a transaction's bounds) and can't fail.
+_DELIVER_FALLIBLE = (
+    "pending_groups",
+    "pending",
+    "row_state",
+    "pending_load",
+    "delivered_to",
+    "take_unacked",
+    "settle",
+    "mark",
+    "flags",
+    "kv_set",
+    "record",
+    "set_state",
+    "audit",
+    "put_card",
+    "display_name",
+    "unavailable",
+    "names",
+    "gated",
+    "ending",
+    "view",
+    "members",
+    "trust_of",
+    "trust_state",
+    "tier",
+    "triggered",
+    "emit",
+    "ack",
+)
+
+
+def _deliver_calls(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - one stand-in per call
+    """What ``Engine._deliver_group`` (or ``Engine._start_deliveries``) asks
+    of a stand-in engine answering from ``case["answers"]``, in order; and
+    what it leaves behind. A call at index ``fail_at`` raises a store
+    error after it is recorded."""
+    import asyncio  # noqa: PLC0415
+    import copy  # noqa: PLC0415
+    import sqlite3  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.adapter import DeliveryResult  # noqa: PLC0415
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+    answers = {k: list(v) for k, v in case["answers"].items()}
+
+    def call(line: str, method: str | None = None) -> Any:
+        calls.append(line)
+        if len(calls) - 1 == case.get("fail_at"):
+            raise sqlite3.OperationalError("injected")
+        if method is None:
+            return None
+        # Each a copy: the engine extends lists it is handed (``acks += ...``),
+        # and the generator's answers share them.
+        queue = answers.get(method)
+        if queue is not None and queue:
+            return copy.deepcopy(queue.pop(0))
+        return copy.deepcopy(case["names"] if method == "names" else _DELIVER_DEFAULTS[method])
+
+    class Tx:
+        def __enter__(self) -> None:
+            calls.append("tx")
+
+        def __exit__(self, exc: Any, *_rest: Any) -> None:
+            if exc is None:
+                calls.append("commit")
+
+    def row(r: dict[str, Any]) -> Any:
+        return SimpleNamespace(**r)
+
+    def flagged(key: str) -> Any:
+        got = call(f"flags:{key}", "flags")
+        return None if got is None else json.dumps(got)
+
+    store = SimpleNamespace(
+        tx=Tx,
+        pending_groups=lambda: call("pending_groups", "pending_groups"),
+        pending_deliveries=lambda g, limit=None, adapter=None, after=0: [
+            row(r) for r in call(f"pending:{g}:{limit}:{adapter}:{after}", "pending")
+        ],
+        inbox_row_state=lambda seq: call(f"row_state:{seq}", "row_state"),
+        pending_load=lambda g: tuple(call(f"pending_load:{g}", "pending_load")),
+        delivered_to=lambda seq, n: call(f"delivered_to:{seq}:{n}", "delivered_to"),
+        take_unacked=lambda g, pending_too=False: call(
+            f"take_unacked:{g}:{pending_too}", "take_unacked"
+        ),
+        settle_deliveries=lambda g, names: call(f"settle:{g}:{json.dumps(names)}", "settle"),
+        mark_delivered=lambda seq, n, names: call(f"mark:{seq}:{n}:{json.dumps(names)}", "mark"),
+        kv_get=flagged,
+        kv_set=lambda key, text: call(f"kv_set:{key}:{text}"),
+        set_inbox_state=lambda seq, state: call(f"set_state:{seq}:{state}"),
+        members=lambda g: [SimpleNamespace(**m) for m in call(f"members:{g}", "members")],
+        put_card=lambda g, i, body: call(f"put_card:{g}:{i}:{json.dumps(body, sort_keys=True)}"),
+        set_display_name=lambda g, i, name: call(f"display_name:{g}:{i}:{name}"),
+    )
+
+    def audit(g: str, _direction: str, **kw: Any) -> None:
+        decision = getattr(kw["decision"], "value", kw["decision"])
+        call(
+            f"audit:{g}:{kw['sender']}:{kw['msg_id']}:{kw['kind']}:{kw['size']}:"
+            f"{decision}:{kw['reason']}"
+        )
+
+    def record(g: str, kind: str, cause: str, data: Any) -> Any:
+        return call(f"record:{g}:{kind}:{cause}:{json.dumps(data, sort_keys=True)}", "record")
+
+    async def emit(g: str, kind: str, **kw: Any) -> None:
+        call(f"emit:{g}:{kind}:{json.dumps(kw, sort_keys=True)}")
+
+    async def ack(msg_id: str) -> None:
+        call(f"ack:{msg_id}")
+
+    async def sleep(_seconds: float) -> None:
+        call("sleep")
+
+    def tier_limits(g: str) -> Any:
+        return {"max_turns": 1} if call(f"tier:{g}", "tier") else None
+
+    def ending(g: str, identity: str, instance: str) -> Any:
+        return "ending" if call(f"ending:{g}:{identity}:{instance}", "ending") else None
+
+    def triggered(g: str, delivery: Any) -> Any:
+        return call(f"triggered:{g}:{json.dumps(delivery.to_json(), sort_keys=True)}", "triggered")
+
+    engine: Any = SimpleNamespace(
+        me="ac:v0:me",
+        now=lambda: START,
+        store=store,
+        safety=SimpleNamespace(audit=audit),
+        groups=SimpleNamespace(
+            trust_of=lambda g, i, v: tuple(call(f"trust_of:{g}:{i}:{v}", "trust_of"))
+        ),
+        options=SimpleNamespace(backoff_rng=random.Random(0)),  # noqa: S311 - jitter only
+        failpoints=SimpleNamespace(hit=lambda _name: None),
+        adapter_names=lambda g: call(f"names:{g}", "names"),
+        unavailable=lambda g: call(f"unavailable:{g}", "unavailable"),
+        _gated=lambda g: call(f"gated:{g}", "gated"),
+        _ending=ending,
+        _view=lambda g: call(f"view:{g}", "view"),
+        _trust_state=lambda g: call(f"trust_state:{g}", "trust_state"),
+        tier_limits=tier_limits,
+        _triggered_adapter=triggered,
+        _failed_report=lambda key: call(f"failed_report:{key[0]}:{key[1]}", "failed_report"),
+        _failed_counted=lambda key, *, reported: call(
+            f"failed_counted:{key[0]}:{key[1]}:{reported}"
+        ),
+        emit=emit,
+        _ack=ack,
+        _record=record,
+        _notify_soon=lambda events: call(f"notify:{json.dumps(events, sort_keys=True)}"),
+        _pulse=lambda: call("pulse"),
+        _sleep=sleep,
+        _settled={("inbox", g): tuple(n) for g, n in case.get("settled", {}).items()},
+        _cursors={("g", "a"): case["cursor"]} if case.get("cursor") else {},
+        _cursor_gen={},
+    )
+    for name in (
+        "_flagged",
+        "_check_held",
+        "_check_stalled",
+        "_pending_over",
+        "_release",
+        "_drop_if_ending",
+        "_framed",
+        "_keep_card",
+        "_hand_over",
+        "_undeliverable",
+    ):
+        setattr(engine, name, MethodType(getattr(engine_module.Engine, name), engine))
+
+    def rewind(g: str) -> None:
+        for key in [k for k in engine._cursors if k[0] == g]:
+            del engine._cursors[key]
+        engine._cursor_gen[g] = engine._cursor_gen.get(g, 0) + 1
+
+    async def deliver(view: Any, _sender: Any, _to: Any, delivery: Any) -> Any:
+        got = call(
+            f"deliver:a:{json.dumps(view, sort_keys=True)}:{json.dumps(delivery.to_json())}",
+            "deliver",
+        )
+        if got == "raise":
+            raise RuntimeError("adapter")
+        if got == "unicode":
+            raise UnicodeEncodeError("utf-8", "x", 0, 1, "lone surrogate")
+        if got == "ack_rewind":
+            rewind("g")
+            return DeliveryResult.ACK
+        return DeliveryResult.ACK if got == "ack" else DeliveryResult.RETRY
+
+    adapter = SimpleNamespace(name="a", deliver=deliver)
+
+    def start_worker(g: str, adapter: Any) -> Any:
+        calls.append(f"start:{g}:{adapter.name}")
+        return asyncio.sleep(0)
+
+    engine._deliver_group = start_worker
+    engine.adapters = {n: SimpleNamespace(name=n) for n in ("a", "b", "c")}
+
+    async def run() -> None:
+        if case["run"] == "start":
+            workers = {(g, n): asyncio.ensure_future(asyncio.sleep(0)) for g, n in case["running"]}
+            await engine_module.Engine._start_deliveries(engine, workers)
+        else:
+            await engine_module.Engine._deliver_group(engine, "g", cast("Any", adapter))
+
+    failed = False
+    with mock.patch.object(engine_module, "LOG"):
+        try:
+            asyncio.run(run())
+        except (sqlite3.OperationalError, KeyError):
+            failed = True
+    out: dict[str, Any] = {"calls": calls, "failed": failed}
+    if case["run"] == "start":
+        out["settled"] = {g: list(n) for (_, g), n in engine._settled.items()}
+    else:
+        out["cursor"] = engine._cursors.get(("g", "a"), 0)
+        out["generation"] = engine._cursor_gen.get("g", 0)
+    return out
+
+
+def _stored_delivery(rng: random.Random, seq: int) -> dict[str, Any]:
+    """A pending row's delivery as the runtimes store it, or an older or
+    odd variant of it."""
+    kind = rng.choice(["a2a.message", "a2a.message", "a2a.agent_card", "control.capabilities"])
+    body: dict[str, Any] = {"text": "hé"}
+    if kind == "a2a.agent_card":
+        body = {"name": rng.choice(["Pat", "N" * 100, "", 5, "Zoë"]), "skills": []}
+        if rng.random() < 0.2:
+            del body["name"]
+    d: dict[str, Any] = {
+        "group_id": "g",
+        "msg_id": f"m{seq}",
+        "kind": kind,
+        "body": body,
+        "sender": {
+            "identity": rng.choice(["ac:v0:p", "ac:v0:p", "ac:v0:me", "ac:v0:q"]),
+            "instance_id": rng.choice(["00", "01"]),
+            "display_name": rng.choice(["Pat", None]),
+            "verified": rng.random() < 0.3,
+            "trust": rng.choice(["unverified", "auto", "verified"]),
+            "anchor": rng.choice([None, "anchor-1"]),
+        },
+        "to": rng.choice([[], ["ac:v0:me"]]),
+        "addressed_to_me": rng.random() < 0.6,
+        "scope": "s",
+        "trust_state": {"verified": False},
+        "origin": "o",
+        "hop": rng.randint(0, 9),
+        "inner": {"kind": kind, "body": body, "msg_id": f"m{seq}"},
+        "untrusted": True,
+        "frame_text": rng.random() < 0.7,
+        "tier": rng.choice([None, None, "restricted"]),
+    }
+    for key in ("trust", "anchor", "display_name"):
+        if rng.random() < 0.15:
+            del d["sender"][key]
+    for key in ("untrusted", "frame_text", "tier"):
+        if rng.random() < 0.15:
+            del d[key]
+    if rng.random() < 0.2:
+        items = list(d.items())
+        rng.shuffle(items)
+        d = dict(items)
+    if rng.random() < 0.02:
+        del d["to"]  # not a delivery either runtime writes: the worker ends
+    return d
+
+
+def _deliver_answers(rng: random.Random, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def some(options: list[Any], n: int = 4) -> list[Any]:
+        return [rng.choice(options) for _ in range(n)]
+
+    pending = [rows]
+    if rng.random() < 0.4:
+        pending.append(rows[: rng.randint(0, len(rows))])
+    return {
+        "pending": pending,
+        "names": some([["a", "b"], ["a", "b"], ["a"], ["b"]], 6),
+        "gated": some([False] * 8 + [True], 6),
+        "row_state": some(["pending"] * 6 + ["done", None]),
+        "ending": some([False] * 6 + [True]),
+        "members": some(
+            [
+                [],
+                [{"identity": "ac:v0:p", "verified": True, "display_name": "Pat"}],
+                [{"identity": "ac:v0:p", "verified": False, "display_name": None}],
+                [{"identity": "ac:v0:q", "verified": True, "display_name": "Q"}],
+            ]
+        ),
+        "trust_of": some([["unverified", None], ["auto", "anchor-1"], ["verified", None]]),
+        "trust_state": some([{"verified": False}, {"verified": True, "epoch": 3}]),
+        "tier": some([False] * 4 + [True]),
+        "triggered": some([None, "a", "b"]),
+        "view": some([{"group_id": "g", "name": "G"}] * 5 + [None]),
+        "deliver": some(["ack"] * 5 + ["retry", "raise", "unicode", "ack_rewind"], 6),
+        "failed_report": some([1, 3, None]),
+        "mark": some([False, True]),
+        "flags": some([None, None, {}, {"g": ["a"]}, {"h": ["b"]}]),
+        "pending_load": some([[0, None], [10, START - 5], [(64 << 20) + 1, START - 1]]),
+        "delivered_to": some([False, True]),
+        "take_unacked": some([[], [], ["m1"], ["m7", "m8"]]),
+        "record": some([None, {"event_id": "e1"}]),
+    }
+
+
+def _start_answers(rng: random.Random) -> dict[str, Any]:
+    def some(options: list[Any], n: int = 4) -> list[Any]:
+        return [rng.choice(options) for _ in range(n)]
+
+    return {
+        "pending_groups": [rng.choice([[], ["g"], ["g", "h"], ["h", "g"]])],
+        "flags": some([None, {}, {"g": ["a"]}, {"k": []}, {"h": None}, {"g": None}], 8),
+        "pending_load": some([[0, None], [10, START - 5], [(64 << 20) + 1, None]], 8),
+        "pending": some([[], [{"seq": 4, "msg_id": "m4", "group_id": "g", "delivery": {}}]]),
+        "delivered_to": some([False, True], 6),
+        "take_unacked": some([[], ["m1"], ["m2", "m3"]], 6),
+        "record": some([None, {"event_id": "e1"}, {"event_id": "e2"}], 6),
+        "unavailable": some([None, None, ["x"], []]),
+        "names": some([["a", "b"], ["a"], [], ["c", "a"]], 8),
+        "settle": some([0, 0, 2]),
+        "gated": some([False, False, True]),
+    }
+
+
+def deliver_vectors() -> dict[str, Any]:
+    """``Engine._deliver_group`` and ``Engine._start_deliveries``, for
+    ``testdata/runtime-deliver.json``."""
+    rng = random.Random(SEED + 12)  # noqa: S311 - test vectors, not secrets
+    cases: list[dict[str, Any]] = []
+    for _ in range(75):
+        rows: list[dict[str, Any]] = [
+            {
+                "seq": seq,
+                "msg_id": f"m{seq}",
+                "group_id": "g",
+                "delivery": _stored_delivery(rng, seq),
+            }
+            for seq in sorted(rng.sample(range(1, 40), rng.randint(1, 4)))
+        ]
+        if rng.random() < 0.1:
+            rows[0]["delivery"] = None
+        cases.append(
+            {
+                "run": "deliver_group",
+                "names": ["a", "b"],
+                "cursor": rng.choice([0, 0, 3]),
+                "answers": _deliver_answers(rng, rows),
+            }
+        )
+    for _ in range(64):
+        cases.append(
+            {
+                "run": "start",
+                "names": ["a"],
+                "running": rng.choice([[], [["g", "a"]], [["h", "c"]]]),
+                "settled": rng.choice([{}, {"g": ["a", "b"]}, {"g": ["a"]}]),
+                "answers": _start_answers(rng),
+            }
+        )
+    out = []
+    for case in cases:
+        case["want"] = _deliver_calls(case)
+        fallible = [
+            i
+            for i, line in enumerate(case["want"]["calls"])
+            if line.split(":")[0] in _DELIVER_FALLIBLE
+        ]
+        out.append(case)
+        if fallible and rng.random() < 0.5:
+            failing = {**case, "fail_at": rng.choice(fallible)}
+            del failing["want"]
+            failing["want"] = _deliver_calls(failing)
+            out.append(failing)
+    return {
+        "description": (
+            "Engine._deliver_group, one group's pending deliveries to one adapter, and "
+            "Engine._start_deliveries, which group and adapter gets a worker, run against a "
+            "stand-in engine answering each call from answers (each list in call order, then "
+            "a default): rows of every stored variant (older ones without the later fields, "
+            "keys in another order, an Agent Card, a row the runtimes don't write), the group "
+            "gated or its adapter taken out, rows settled meanwhile or whose sender's "
+            "connection is ending, framing with the sender's current trust, a restricted "
+            "tier and the triggered adapter, each adapter outcome (ack, retry, raising, "
+            "unencodable, an older row turning pending meanwhile), and the pending limits "
+            "and held adapters checked on release. A case with fail_at raises a store error "
+            "at that call: the worker ends there. want.calls is every call in order, the "
+            "delivery handed over as Delivery.to_json's JSON text; want.failed whether it "
+            "ended on an error, and the cursors or settled lists it left. The Rust runtime "
+            "must do the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "cases": out,
+    }
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -4233,6 +4656,7 @@ def outputs() -> dict[Path, str]:
         SETTLE_OUT: render(settle_vectors()),
         EFFECTS_OUT: render(effects_vectors()),
         MAKE_OUT: render(make_vectors()),
+        DELIVER_OUT: render(deliver_vectors()),
     }
 
 

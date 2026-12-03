@@ -42,6 +42,7 @@ extend-exclude = [
     "testdata/runtime-listings.json",
     "testdata/runtime-effects.json",
     "testdata/runtime-make.json",
+    "testdata/runtime-deliver.json",
     "testdata/data-dir/",
     "testdata/identity-export.json",
     "core/fuzz/Cargo.lock",

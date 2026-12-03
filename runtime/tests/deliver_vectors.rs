@@ -1,0 +1,487 @@
+//! Contract vector `testdata/runtime-deliver.json`: a delivery worker and
+//! the start of the workers ask the same of the runtime, in the same order,
+//! hand over the same delivery text, and leave the same cursors and settled
+//! lists, as the Python runtime's (`Engine._deliver_group`,
+//! `Engine._start_deliveries`). The Python side is
+//! `daemon/tests/test_runtime_vectors.py`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use agentconnect_core::rng::Rng;
+use agentconnect_runtime::backoff::Backoff;
+use agentconnect_runtime::deliver::{
+    Cursors, Handed, Host, Member, Row, Settled, deliver_group, start,
+};
+use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::pyjson::{self, Json};
+use serde_json::Value;
+
+const START: i64 = 1_735_689_600;
+
+fn json(value: &Value) -> Json {
+    pyjson::loads(value.to_string().as_bytes(), 64).unwrap()
+}
+
+/// `json.dumps(value, sort_keys=True)`.
+fn sorted(value: &Value) -> String {
+    pyjson::dumps_sorted(&json(value))
+}
+
+/// `json.dumps(names)`.
+fn names(names: &[String]) -> String {
+    pyjson::dumps(&Json::Array(
+        names.iter().map(|n| Json::String(n.clone())).collect(),
+    ))
+}
+
+fn py_bool(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
+}
+
+fn py_opt<T: ToString>(v: Option<T>) -> String {
+    v.map_or_else(|| "None".to_owned(), |v| v.to_string())
+}
+
+fn injected() -> Failure {
+    Failure {
+        kind: Kind::Transient,
+        group_id: None,
+        reason: "injected".into(),
+    }
+}
+
+/// A stand-in runtime answering from the case, recording every call.
+struct Fake<'a> {
+    case: &'a Value,
+    calls: Mutex<Vec<String>>,
+    /// Kept as JSON text orders it: a stored delivery's keys, and the
+    /// flags written back, are compared in order.
+    answers: Mutex<HashMap<String, Vec<Json>>>,
+    cursors: Cursors,
+}
+
+impl<'a> Fake<'a> {
+    fn new(case: &'a Value, ordered: &Json) -> Self {
+        let Some(Json::Object(answers)) = ordered.get("answers") else {
+            panic!("answers");
+        };
+        let answers = answers
+            .iter()
+            .map(|(k, v)| {
+                let Json::Array(queue) = v else { panic!("{k}") };
+                (k.clone(), queue.clone())
+            })
+            .collect();
+        let cursors = Cursors::default();
+        if let Some(after) = case["cursor"].as_i64().filter(|a| *a != 0) {
+            cursors.advance("g", "a", after);
+        }
+        Self {
+            case,
+            calls: Mutex::new(Vec::new()),
+            answers: Mutex::new(answers),
+            cursors,
+        }
+    }
+
+    /// Record `line`; fail if it is the case's failing call.
+    fn call(&self, line: String) -> Result<(), Failure> {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(line);
+        if self.case["fail_at"].as_u64() == Some(calls.len() as u64 - 1) {
+            return Err(injected());
+        }
+        Ok(())
+    }
+
+    fn answer_json(&self, method: &str) -> Json {
+        let mut answers = self.answers.lock().unwrap();
+        match answers.get_mut(method) {
+            Some(queue) if !queue.is_empty() => queue.remove(0),
+            _ if method == "names" => json(&self.case["names"]),
+            _ => json(&DEFAULTS(method)),
+        }
+    }
+
+    fn answer(&self, method: &str) -> Value {
+        Value::from(&self.answer_json(method))
+    }
+
+    fn ask(&self, line: String, method: &str) -> Result<Value, Failure> {
+        self.call(line)?;
+        Ok(self.answer(method))
+    }
+
+    fn ask_json(&self, line: String, method: &str) -> Result<Json, Failure> {
+        self.call(line)?;
+        Ok(self.answer_json(method))
+    }
+
+    fn strings(v: &Value) -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+#[allow(non_snake_case)]
+fn DEFAULTS(method: &str) -> Value {
+    use serde_json::json;
+    match method {
+        "pending_groups" | "pending" | "take_unacked" | "members" => json!([]),
+        "row_state" => json!("pending"),
+        "pending_load" => json!([0, null]),
+        "delivered_to" | "mark" | "gated" | "ending" | "tier" => json!(false),
+        "settle" => json!(0),
+        "view" => json!({"group_id": "g"}),
+        "trust_of" => json!(["unverified", null]),
+        "trust_state" => json!({"verified": false}),
+        "deliver" => json!("ack"),
+        "failed_report" => json!(1),
+        _ => Value::Null,
+    }
+}
+
+impl Host for Fake<'_> {
+    fn now(&self) -> i64 {
+        START
+    }
+
+    fn me(&self) -> &str {
+        "ac:v0:me"
+    }
+
+    fn cursors(&self) -> &Cursors {
+        &self.cursors
+    }
+
+    fn pending_groups(&self) -> Result<Vec<String>, Failure> {
+        Ok(Self::strings(
+            &self.ask("pending_groups".into(), "pending_groups")?,
+        ))
+    }
+
+    fn pending(
+        &self,
+        group: &str,
+        limit: i64,
+        adapter: Option<&str>,
+        after: i64,
+    ) -> Result<Vec<Row>, Failure> {
+        let line = format!("pending:{group}:{limit}:{}:{after}", py_opt(adapter));
+        let Json::Array(rows) = self.ask_json(line, "pending")? else {
+            panic!("rows");
+        };
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let v = Value::from(r);
+                Row {
+                    seq: v["seq"].as_i64().unwrap(),
+                    msg_id: v["msg_id"].as_str().unwrap().into(),
+                    group_id: v["group_id"].as_str().map(Into::into),
+                    delivery: r.get("delivery").filter(|d| **d != Json::Null).cloned(),
+                }
+            })
+            .collect())
+    }
+
+    fn row_state(&self, seq: i64) -> Result<Option<String>, Failure> {
+        let got = self.ask(format!("row_state:{seq}"), "row_state")?;
+        Ok(got.as_str().map(Into::into))
+    }
+
+    fn pending_load(&self, group: &str) -> Result<(i64, Option<i64>), Failure> {
+        let got = self.ask(format!("pending_load:{group}"), "pending_load")?;
+        Ok((got[0].as_i64().unwrap(), got[1].as_i64()))
+    }
+
+    fn delivered_to(&self, seq: i64, adapter: &str) -> Result<bool, Failure> {
+        let got = self.ask(format!("delivered_to:{seq}:{adapter}"), "delivered_to")?;
+        Ok(got.as_bool().unwrap())
+    }
+
+    fn take_unacked(&self, group: &str, pending_too: bool) -> Result<Vec<String>, Failure> {
+        let line = format!("take_unacked:{group}:{}", py_bool(pending_too));
+        Ok(Self::strings(&self.ask(line, "take_unacked")?))
+    }
+
+    fn settle(&self, group: &str, list: &[String]) -> Result<i64, Failure> {
+        let got = self.ask(format!("settle:{group}:{}", names(list)), "settle")?;
+        Ok(got.as_i64().unwrap())
+    }
+
+    fn mark_delivered(&self, seq: i64, adapter: &str, list: &[String]) -> Result<bool, Failure> {
+        let line = format!("mark:{seq}:{adapter}:{}", names(list));
+        Ok(self.ask(line, "mark")?.as_bool().unwrap())
+    }
+
+    fn flags(&self, key: &str) -> Result<Option<Json>, Failure> {
+        let got = self.ask_json(format!("flags:{key}"), "flags")?;
+        Ok(Some(got).filter(|g| *g != Json::Null))
+    }
+
+    fn set_flags_and_record(
+        &self,
+        key: &str,
+        text: &str,
+        group: &str,
+        kind: &str,
+        cause: &str,
+        data: &Json,
+    ) -> Result<Option<Value>, Failure> {
+        self.calls.lock().unwrap().push("tx".into());
+        self.call(format!("kv_set:{key}:{text}"))?;
+        let data = pyjson::dumps_sorted(data);
+        let event = self.ask(format!("record:{group}:{kind}:{cause}:{data}"), "record")?;
+        self.calls.lock().unwrap().push("commit".into());
+        Ok(Some(event).filter(|e| !e.is_null()))
+    }
+
+    fn drop_ending(
+        &self,
+        seq: i64,
+        group: &str,
+        sender: &str,
+        msg_id: &str,
+        kind: &str,
+        size: usize,
+    ) -> Result<(), Failure> {
+        self.calls.lock().unwrap().push("tx".into());
+        self.call(format!("set_state:{seq}:dropped"))?;
+        self.call(format!(
+            "audit:{group}:{sender}:{msg_id}:{kind}:{size}:drop:connection_ending"
+        ))?;
+        self.calls.lock().unwrap().push("commit".into());
+        Ok(())
+    }
+
+    fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure> {
+        let body = pyjson::dumps_sorted(body);
+        self.call(format!("put_card:{group}:{identity}:{body}"))
+    }
+
+    fn set_display_name(&self, group: &str, identity: &str, name: &str) -> Result<(), Failure> {
+        self.call(format!("display_name:{group}:{identity}:{name}"))
+    }
+
+    fn adapter_names(&self, group: &str) -> Result<Vec<String>, Failure> {
+        Ok(Self::strings(&self.ask(format!("names:{group}"), "names")?))
+    }
+
+    fn unavailable(&self, group: &str) -> Result<Option<Vec<String>>, Failure> {
+        let got = self.ask(format!("unavailable:{group}"), "unavailable")?;
+        Ok(Some(&got).filter(|g| !g.is_null()).map(Self::strings))
+    }
+
+    fn gated(&self, group: &str) -> Result<bool, Failure> {
+        Ok(self
+            .ask(format!("gated:{group}"), "gated")?
+            .as_bool()
+            .unwrap())
+    }
+
+    fn ending(&self, group: &str, identity: &str, instance: &str) -> Result<bool, Failure> {
+        let line = format!("ending:{group}:{identity}:{instance}");
+        Ok(self.ask(line, "ending")?.as_bool().unwrap())
+    }
+
+    fn view(&self, group: &str) -> Result<Option<Value>, Failure> {
+        let got = self.ask(format!("view:{group}"), "view")?;
+        Ok(Some(got).filter(|g| !g.is_null()))
+    }
+
+    fn member(&self, group: &str, identity: &str) -> Result<Option<Member>, Failure> {
+        let got = self.ask(format!("members:{group}"), "members")?;
+        Ok(got
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|m| m["identity"] == identity)
+            .map(|m| Member {
+                verified: m["verified"].as_bool().unwrap(),
+                display_name: m["display_name"].as_str().map(Into::into),
+            }))
+    }
+
+    fn trust_of(
+        &self,
+        group: &str,
+        identity: &str,
+        verified: bool,
+    ) -> Result<(String, Option<String>), Failure> {
+        let line = format!("trust_of:{group}:{identity}:{}", py_bool(verified));
+        let got = self.ask(line, "trust_of")?;
+        Ok((
+            got[0].as_str().unwrap().into(),
+            got[1].as_str().map(Into::into),
+        ))
+    }
+
+    fn trust_state(&self, group: &str) -> Result<Json, Failure> {
+        self.ask_json(format!("trust_state:{group}"), "trust_state")
+    }
+
+    fn restricted(&self, group: &str) -> Result<bool, Failure> {
+        Ok(self
+            .ask(format!("tier:{group}"), "tier")?
+            .as_bool()
+            .unwrap())
+    }
+
+    fn triggered_adapter(&self, group: &str, delivery: &Json) -> Result<Option<String>, Failure> {
+        let line = format!("triggered:{group}:{}", pyjson::dumps_sorted(delivery));
+        Ok(self.ask(line, "triggered")?.as_str().map(Into::into))
+    }
+
+    fn hand_over<'a>(
+        &'a self,
+        adapter: &'a str,
+        view: &'a Value,
+        delivery: &'a Json,
+    ) -> BoxFuture<'a, Handed> {
+        Box::pin(async move {
+            let line = format!(
+                "deliver:{adapter}:{}:{}",
+                sorted(view),
+                pyjson::dumps(delivery)
+            );
+            self.calls.lock().unwrap().push(line);
+            match self.answer("deliver").as_str().unwrap() {
+                "ack" => Handed::Ack,
+                "ack_rewind" => {
+                    self.cursors.rewind("g");
+                    Handed::Ack
+                }
+                "raise" => Handed::Raised,
+                "unicode" => Handed::Unencodable,
+                _ => Handed::Retry,
+            }
+        })
+    }
+
+    fn failed_report(&self, group: &str, identity: &str) -> Option<i64> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("failed_report:{group}:{identity}"));
+        self.answer("failed_report").as_i64()
+    }
+
+    fn failed_counted(&self, group: &str, identity: &str, reported: bool) {
+        self.calls.lock().unwrap().push(format!(
+            "failed_counted:{group}:{identity}:{}",
+            py_bool(reported)
+        ));
+    }
+
+    fn emit<'a>(
+        &'a self,
+        group: &'a str,
+        kind: &'a str,
+        cause: &'a str,
+        mut data: Value,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        data["cause"] = cause.into();
+        Box::pin(async move { self.call(format!("emit:{group}:{kind}:{}", sorted(&data))) })
+    }
+
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move { self.call(format!("ack:{msg_id}")) })
+    }
+
+    fn notify(&self, events: Vec<Value>) {
+        let line = format!("notify:{}", sorted(&Value::Array(events)));
+        self.calls.lock().unwrap().push(line);
+    }
+
+    fn pulse(&self) {
+        self.calls.lock().unwrap().push("pulse".into());
+    }
+
+    fn sleep(&self, _: Duration) -> BoxFuture<'_, ()> {
+        self.calls.lock().unwrap().push("sleep".into());
+        Box::pin(async {})
+    }
+
+    fn start_worker(&self, group: &str, adapter: &str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("start:{group}:{adapter}"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivering_asks_what_the_python_asks() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/runtime-deliver.json"
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let ordered = pyjson::loads(text.as_bytes(), 64).unwrap();
+    let Some(Json::Array(ordered)) = ordered.get("cases") else {
+        panic!("cases");
+    };
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() > 200);
+    let (mut failed, mut workers) = (0, 0);
+    for (case, ordered) in cases.iter().zip(ordered) {
+        let fake = Fake::new(case, ordered);
+        let want = &case["want"];
+        let result = if case["run"] == "start" {
+            let mut settled: Settled = case["settled"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(g, n)| (g.clone(), Fake::strings(n)))
+                .collect();
+            let running: Vec<(String, String)> = case["running"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into()))
+                .collect();
+            let is_running = |g: &str, n: &str| running.iter().any(|(rg, rn)| rg == g && rn == n);
+            let result = start(&fake, &mut settled, &is_running).await;
+            let want_settled: Settled = want["settled"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(g, n)| (g.clone(), Fake::strings(n)))
+                .collect();
+            assert_eq!(settled, want_settled, "{case}");
+            result
+        } else {
+            workers += 1;
+            let mut backoff = Backoff::new(1.0, 300.0, 2.0, Rng::seeded([7; 32])).unwrap();
+            let result = deliver_group(&fake, "g", "a", &mut backoff).await;
+            assert_eq!(
+                fake.cursors.after("g", "a"),
+                want["cursor"].as_i64().unwrap(),
+                "{case}"
+            );
+            assert_eq!(
+                fake.cursors.generation("g"),
+                want["generation"].as_u64().unwrap(),
+                "{case}"
+            );
+            result
+        };
+        let want_calls: Vec<String> = want["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(*fake.calls.lock().unwrap(), want_calls, "{case}");
+        assert_eq!(result.is_err(), want["failed"].as_bool().unwrap(), "{case}");
+        failed += usize::from(result.is_err());
+    }
+    assert!(failed > 40 && workers > 70);
+}
