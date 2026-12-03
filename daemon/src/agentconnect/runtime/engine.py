@@ -2215,6 +2215,12 @@ class Engine:
             cutoff = now - self.config.event_retention_days * DAY_SECS
             self.store.events_purge(before=cutoff, keep=MAX_EVENT_ROWS)
             self.store.attempts_purge(before=now - HOP_MEMORY_SECS)
+            # So are its settled inbox rows (dedupe), except one a pending
+            # journal entry's replay reads (ADR-004).
+            pending: list[str] = []
+            with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
+                pending = [str(e["key"]) for e in self.client.journal_pending()]
+            self.store.purge_settled_inbox(now - HOP_MEMORY_SECS, keep=pending)
 
     def hidden_from_agent(self, group_id: str | None) -> bool:
         """Whether the agent can't see this group: an approved knock's group

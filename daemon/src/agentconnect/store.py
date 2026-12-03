@@ -3460,6 +3460,31 @@ class Store:
                 out.append(int(row[0]))
         return out
 
+    def purge_settled_inbox(self, before: int, keep: Sequence[str] = ()) -> int:
+        """Delete the inbox rows that are done, dropped or failed and were
+        received before ``before``, with their adapter acks: a message is
+        deduplicated by its row only while the relay can redeliver it. A
+        row still to be acked at the relay (``unacked``) is kept, and so is
+        one whose journal key (``sender/msg_id``) is in ``keep``: a pending
+        journal entry's replay reads it. Pending and held rows are never
+        purged here. Returns the rows deleted."""
+        settled = (
+            "SELECT seq FROM inbox WHERE state IN ('done', 'dropped', 'failed') "
+            "AND received_at < ? AND unacked = 0 "
+            "AND sender || '/' || msg_id NOT IN (SELECT value FROM json_each(?))"
+        )
+        keys = json.dumps(list(keep))
+        with self.tx():
+            self._db.execute(
+                f"DELETE FROM inbox_acks WHERE inbox_seq IN ({settled})",  # noqa: S608 - fixed text
+                (before, keys),
+            )
+            cur = self._db.execute(
+                f"DELETE FROM inbox WHERE seq IN ({settled})",  # noqa: S608 - fixed text
+                (before, keys),
+            )
+        return int(cur.rowcount)
+
     def forget_hops(self, before: int) -> None:
         self._db.execute("DELETE FROM hops WHERE at < ?", (before,))
         self._db.execute("DELETE FROM sent_via WHERE at < ?", (before,))

@@ -439,6 +439,12 @@ asking for events that are gone is told: `GET /v0/events` answers
 `gap: true` with `oldest_available`, and `agentconnect events` prints a
 warning.
 
+The daemon keeps a row for each message it received, to recognise the
+relay delivering it again. Once a message is delivered, dropped or failed,
+its row is kept 7 days, the relay's queue TTL: past that the relay can't
+send it again, and the row goes. Messages still waiting for an adapter or
+held for the human are never trimmed this way.
+
 The limits can only be made stricter. SPEC [§10.2](../SPEC.md#102-limits)
 makes its values maximums, so a value above one (31 messages a minute, say)
 is a config error, and the API refuses it with `400 bad_request`.
