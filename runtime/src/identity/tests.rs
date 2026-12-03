@@ -154,3 +154,30 @@ fn two_first_starts_at_once_end_with_the_stored_key() {
     let stored: &[u8; 32] = stored.as_slice().try_into().unwrap();
     assert_eq!(Identity::from_secret_bytes(stored).id(), a);
 }
+
+/// Another runtime stored the key between this one's look and its own
+/// create-only store, then removed it before this one read it: an error,
+/// never a key this runtime made but didn't store.
+#[test]
+fn a_key_stored_then_removed_by_another_runtime_is_an_error() {
+    struct Vanishing;
+    impl KeyStore for Vanishing {
+        fn get(&self, _name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+            Ok(None)
+        }
+        fn put(&self, _name: &str, _secret: &[u8]) -> Result<(), KeyStoreError> {
+            Ok(())
+        }
+        fn put_new(&self, _name: &str, _secret: &[u8]) -> Result<bool, KeyStoreError> {
+            Ok(false)
+        }
+        fn delete(&self, _name: &str) -> Result<bool, KeyStoreError> {
+            Ok(false)
+        }
+    }
+    let err = load_identity(&Vanishing, Some(Seeded::new(7))).unwrap_err();
+    assert!(
+        matches!(&err, IdentityError::KeyStore(KeyStoreError::Backend(m)) if m.contains("then removed")),
+        "{err:?}"
+    );
+}
