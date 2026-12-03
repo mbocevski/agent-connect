@@ -1,0 +1,1 @@
+- A message whose failure couldn't be recorded no longer stays unacknowledged at the relay. Each such handling counts as a try, and after the last the message is recorded as failed and acknowledged.

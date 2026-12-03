@@ -12,13 +12,16 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.adapter import DeliveryResult
+from agentconnect.failpoints import FailpointError, Failpoints
 from agentconnect.runtime import engine as engine_module
 from agentconnect.runtime.engine import Engine, journal_key
-from agentconnect_harness.cluster import Node
+from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.proxy import RelayProxy
 
-from .test_poison_messages import audit_row, events, handled, raw_send, unwedged
+from .test_poison_messages import audit_row, events, handled, raw_send, until, unwedged
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
+Proxy = Callable[[Node], RelayProxy]
 
 
 async def test_a_message_counted_out_before_it_arrives_fails_alone(
@@ -79,6 +82,10 @@ async def test_failing_alone_survives_its_own_failures(
     await e._fail_frame({"t": "deliver", "env": env}, ValueError("x"))  # logged
     assert e.store.inbox_state(a.daemon.mailbox, "m-1") is None
     monkeypatch.undo()
+    # The last resort can fail too: the frame stays unsettled.
+    monkeypatch.setattr(e, "_record_failed", lambda _env: _raises_core())
+    assert not await e._fail_bare(env)
+    monkeypatch.undo()
     # A message recorded already isn't recorded again.
     done = raw_send(a, gid, {"parts": [{"text": "ok"}]})
     assert await handled(b, a, done) == "done"
@@ -103,6 +110,17 @@ async def test_journal_entries_that_cant_fail_alone_stay(
     monkeypatch.setattr(e, "client", SimpleNamespace(journal_consume=lambda *_a: None))
     assert await e._fail_entry(entry, ValueError())
     monkeypatch.undo()
+    # The last resort: an entry with no message is consumed; one the core
+    # can't consume stays. (A Welcome's: the test after this one.)
+    consumed: list[str] = []
+    monkeypatch.setattr(
+        e, "client", SimpleNamespace(journal_consume=lambda k, *_a: consumed.append(k))
+    )
+    assert await e._fail_entry_bare({"key": "k3", "context": b"{", "group_id": b"g"})
+    assert consumed == ["k3"]
+    monkeypatch.setattr(e, "client", SimpleNamespace(journal_consume=lambda *_a: _raises_core()))
+    assert not await e._fail_entry_bare({"key": "k5", "context": b"{", "group_id": b"g"})
+    monkeypatch.undo()
     # One that can't fail alone stays, and the replay goes on.
     monkeypatch.setattr(engine_module, "MAX_ENTRY_ATTEMPTS", 0)
 
@@ -115,11 +133,16 @@ async def test_journal_entries_that_cant_fail_alone_stay(
         replayed.append(entry["key"])
 
     entries = [{"key": "a"}, {"key": "b"}]
+
+    async def bare_stays(_entry: dict[str, Any]) -> bool:
+        return False
+
     fake = SimpleNamespace(
         client=SimpleNamespace(journal_pending=lambda: entries),
         _count=lambda _key: 1,
         _uncount=lambda _key: None,
         _fail_entry=stays,
+        _fail_entry_bare=bare_stays,
         _replay_entry=replay,
     )
     await Engine._replay_journal(fake)  # ty: ignore[invalid-argument-type]
@@ -131,6 +154,106 @@ async def test_journal_entries_that_cant_fail_alone_stay(
 
     fake._replay_entry = broken
     await Engine._replay_journal(fake)  # ty: ignore[invalid-argument-type]
+
+
+async def test_a_journal_entry_whose_failure_cant_be_recorded_settles(
+    group: GroupFixture, monkeypatch: pytest.MonkeyPatch, malicious_relay: Proxy
+) -> None:
+    """An entry with no relay copy (its redeliveries never arrive, as for a
+    frame acked already) whose replay fails for good and whose failure
+    report raises every time: each replay counts, and past the bound it is
+    consumed without its report, so the runtime catches up instead of
+    replaying it for good."""
+    monkeypatch.setattr(engine_module, "MAX_ENTRY_ATTEMPTS", 2)
+    (a, b), gid = await group(2)
+    b.daemon.failpoints.arm("receive.after_core", "crash")
+    msg_id = raw_send(a, gid, {"parts": [{"text": "x"}]})
+    await a.idle()
+    await until(lambda: "receive.after_core" in b.daemon.failpoints.fired)
+    key = journal_key(a.daemon.mailbox, msg_id)
+    assert [e["key"] for e in b.daemon.client.journal_pending()] == [key]
+    malicious_relay(b).drop_deliveries(lambda env: env.get("msg_id") == msg_id)
+    replay = Engine._replay_entry
+
+    async def failing(self: Engine, entry: dict[str, Any]) -> None:
+        if entry["key"] == key:
+            msg = "bug"
+            raise ValueError(msg)
+        await replay(self, entry)
+
+    monkeypatch.setattr(Engine, "_replay_entry", failing)
+    # Armed on every daemon the restarts start: each failure report raises.
+    hit = Failpoints.hit
+    reports: list[str] = []
+
+    def report_fails(self: Failpoints, name: str) -> None:
+        if name == "poison.report":
+            reports.append(name)
+            raise FailpointError(name)
+        hit(self, name)
+
+    monkeypatch.setattr(Failpoints, "hit", report_fails)
+    for _ in range(engine_module.MAX_ENTRY_ATTEMPTS + 2):
+        await b.restart()
+        if not b.daemon.client.journal_pending():
+            break
+    assert b.daemon.client.journal_pending() == []
+    # A replay that failed and couldn't record it, then the bound: once
+    # more without, and the bare record.
+    assert len(reports) == 2
+    assert b.daemon.store.inbox_state(a.daemon.mailbox, msg_id) == "failed"
+    assert not events(b, "message_failed")
+    monkeypatch.setattr(Failpoints, "hit", hit)
+    await b.wait(b.daemon.caught_up)
+
+
+async def test_a_joined_welcome_whose_failure_cant_be_recorded_stays_visible(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Welcome the core joined, whose replay fails for good and whose
+    failure report raises every time: past the bound its entry is consumed,
+    and the membership stays visible (the group recorded out of sync, for
+    the human to see and leave) and the join ends, so its secret goes."""
+    monkeypatch.setattr(engine_module, "MAX_ENTRY_ATTEMPTS", 2)
+    a = await cluster.node("alice", auto_approve=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("G", "")
+    await a.idle()
+    b.daemon.failpoints.arm("welcome.after_core", "crash")
+    await b.daemon.accept_invite((await a.daemon.create_invite(gid))["url"])
+    (join,) = b.daemon.store.pending_joins()
+    invite_id = join["invite_id"]
+    await until(lambda: "welcome.after_core" in b.daemon.failpoints.fired)
+    assert [bool(e["welcome"]) for e in b.daemon.client.journal_pending()] == [True]
+    replay = Engine._replay_entry
+
+    async def failing(self: Engine, entry: dict[str, Any]) -> None:
+        if entry.get("welcome"):
+            msg = "bug"
+            raise ValueError(msg)
+        await replay(self, entry)
+
+    monkeypatch.setattr(Engine, "_replay_entry", failing)
+    hit = Failpoints.hit
+
+    def report_fails(self: Failpoints, name: str) -> None:
+        if name == "poison.report":
+            raise FailpointError(name)
+        hit(self, name)
+
+    monkeypatch.setattr(Failpoints, "hit", report_fails)
+    for _ in range(engine_module.MAX_ENTRY_ATTEMPTS + 4):
+        await b.restart()
+        if not b.daemon.client.journal_pending():
+            break
+    assert b.daemon.client.journal_pending() == []
+    group = b.daemon.store.group(gid)
+    assert group is not None
+    assert (group.out_of_sync, group.out_of_sync_reason) == (True, "welcome_failed")
+    assert [e["reason"] for e in events(b, "out_of_sync")] == ["welcome_failed"]
+    assert b.daemon.store.pending_joins() == []
+    assert b.daemon.keystore.get(f"join/{invite_id}") is None
+    assert not events(b, "message_failed")
 
 
 async def test_followups_and_bookkeeping_edges(
