@@ -69,6 +69,7 @@ from agentconnect.adapter import (
     Withdraws,
 )
 from agentconnect.backoff import Backoff
+from agentconnect.callback import GRACE_SECS, STOP_GRACE_SECS
 from agentconnect.clock import Clock, SystemClock, unix_seconds
 from agentconnect.config import JOIN_FAILURE_WINDOW_SECS, Config
 from agentconnect.failpoints import FailpointError, Failpoints, SimulatedCrash
@@ -839,6 +840,9 @@ class Engine:
     ) -> None:
         self.config = config
         self.clock: Clock = clock or SystemClock()
+        # Event handlers that ignored their cancellation, per group and
+        # adapter, until they stop (_hand_event).
+        self._kept_event_handlers: dict[tuple[str | None, str], list[asyncio.Future[None]]] = {}
         self.adapters = (
             adapters if isinstance(adapters, AdapterRegistry) else AdapterRegistry(adapters)
         )
@@ -1678,7 +1682,7 @@ class Engine:
                 view = None if group_id is None else self._view(group_id)
                 try:
                     self.failpoints.hit("event.after_record")
-                    await adapter.on_event(view, event)
+                    await self._hand_event(group_id, adapter, view, event)
                     self.failpoints.hit("event.after_notify")
                 except Exception:
                     LOG.warning("adapter_event_failed", type=event.type, adapter=adapter.name)
@@ -1692,6 +1696,80 @@ class Engine:
                 self._pulse()
             if failed:
                 await self._sleep(backoff.next())
+
+    async def _hand_event(
+        self, group_id: str | None, adapter: Adapter, view: GroupView | None, event: Event
+    ) -> None:
+        """Hand ``event`` to ``adapter`` under the delivery handler's rules
+        (``agentconnect.callback``, and the Rust runtime's boundary), so a
+        slow or hung ``on_event`` holds up only its own group's events for
+        that adapter, and for a bounded time:
+
+        * It returns: done. It raises: that error, and the caller retries
+          after its backoff.
+        * Past the handler timeout (``sdk.handler_timeout_secs``) it is
+          cancelled and gets :data:`GRACE_SECS` to stop, then
+          ``TimeoutError`` (retried, as a raising handler is). One that
+          ignores the cancellation is left running and kept (logged
+          ``handler_ignored_cancel``): at most one per group and adapter, and
+          while one is, the next waits for its own to stop; a second is kept
+          too only if the worker ends during that wait.
+        * If the worker is cancelled (the runtime stops), the handler is
+          cancelled too and waited for, at most :data:`STOP_GRACE_SECS`.
+        """
+        key = (group_id, adapter.name)
+        task: asyncio.Future[None] = asyncio.ensure_future(adapter.on_event(view, event))
+        timer = asyncio.ensure_future(
+            self.clock.sleep(self.config.sdk_handler_timeout, deadline=True)
+        )
+        settled = False
+        try:
+            done, _ = await asyncio.wait({task, timer}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                settled = True
+                task.result()
+                return
+            task.cancel()
+            grace = asyncio.ensure_future(self.clock.sleep(GRACE_SECS, deadline=True))
+            try:
+                await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                grace.cancel()
+            if not task.done():
+                kept = [t for t in self._kept_event_handlers.get(key, []) if not t.done()]
+                if kept:
+                    LOG.warning(
+                        "handler_ignores_cancel", group=log.hid(group_id), adapter=adapter.name
+                    )
+                    try:
+                        await asyncio.wait({task})
+                    except asyncio.CancelledError:
+                        # The worker ends meanwhile: kept too, never untracked.
+                        self._keep_event_handler(key, kept, task)
+                        settled = True
+                        raise
+                else:
+                    self._keep_event_handler(key, kept, task)
+            settled = True
+            msg = f"{adapter.name} on_event timed out"
+            raise TimeoutError(msg)
+        finally:
+            timer.cancel()
+            if not settled and not task.done():
+                # The worker is cancelled: the handler goes too.
+                task.cancel()
+                await asyncio.wait({task}, timeout=STOP_GRACE_SECS)
+
+    def _keep_event_handler(
+        self,
+        key: tuple[str | None, str],
+        kept: list[asyncio.Future[None]],
+        task: asyncio.Future[None],
+    ) -> None:
+        """Keep a handler that ignored its cancellation until it stops."""
+        LOG.warning("handler_ignored_cancel", group=log.hid(key[0]), adapter=key[1])
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        self._kept_event_handlers[key] = [*kept, task]
 
     async def mark_out_of_sync(
         self, group_id: str, reason: str, *, cause: str | None = None, **data: Any
