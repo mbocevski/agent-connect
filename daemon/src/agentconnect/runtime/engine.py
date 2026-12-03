@@ -468,6 +468,34 @@ def _retry_reason(e: BaseException) -> tuple[str | None, str]:
     return None, type(e).__name__
 
 
+def _failure_labels(env: dict[str, Any], event: Any) -> tuple[str, str, int, dict[str, Any] | None]:
+    """What a failed message is reported with: the sender's identity, the
+    message kind, its size and its inner message (``None`` if there is
+    none). Never raises, whatever the message holds: a field that can't be
+    read, or isn't of the expected type, gets a placeholder (the mailbox for
+    the identity, ``unknown`` for the kind, 0 for the size), so a report
+    can't fail on the input that failed the message."""
+    sender = env.get("sender")
+    identity = f"mailbox:{sender}" if isinstance(sender, str) else "unknown"
+    outer = env.get("kind")
+    kind = outer if isinstance(outer, str) and outer in ENVELOPE_KINDS else "unknown"
+    ct = env.get("ct")
+    size = len(ct) if isinstance(ct, str) else 0
+    inner = None
+    if isinstance(event, dict) and event.get("type") == "application":
+        who = event.get("sender")
+        named = who.get("identity") if isinstance(who, dict) else None
+        if isinstance(named, str):
+            identity = named
+        plaintext = event.get("plaintext")
+        if isinstance(plaintext, bytes | str):
+            size = len(plaintext)
+            inner = parse_inner(plaintext)  # None for anything but a sound object
+        raw_kind = None if inner is None else inner.get("kind")
+        kind = raw_kind if isinstance(raw_kind, str) and raw_kind in KNOWN_KINDS else "unknown"
+    return identity, kind, size, inner
+
+
 class RetriesExhausted(Exception):  # noqa: N818 - the reason a human reads
     """A message whose handling never finished in
     :data:`MAX_ENTRY_ATTEMPTS` tries (each crashed the process, or gave up):
@@ -1922,8 +1950,7 @@ class Engine:
         self._counted = set()
         key = self._frame_key(frame)
         if key is not None and self._count(key) > MAX_ENTRY_ATTEMPTS:
-            await self._fail_frame(frame, RetriesExhausted())
-            self._uncount(key)
+            await self._fail_alone(frame, RetriesExhausted(), key, exhausted=True)
             backoff.reset()
             return
         attempt = 0
@@ -1935,9 +1962,10 @@ class Engine:
             except Exception as e:
                 if not self._retried(frame, e):
                     # It would fail the same way every time: it fails alone,
-                    # and the frames after it go on (SPEC 7.2).
-                    await self._fail_frame(frame, e)
-                    self._uncount(key)
+                    # and the frames after it go on (SPEC 7.2). If even that
+                    # can't be recorded, the handling stays counted, so the
+                    # attempts run out and a bare record settles it.
+                    await self._fail_alone(frame, e, key)
                     break
                 # Nothing was acked: retry the same frame, in order. If the
                 # core already processed it, the retry gets the journalled
@@ -1962,23 +1990,36 @@ class Engine:
                     # Tried on every reconnect and restart, and it never
                     # passed: whatever the cause, it fails alone now.
                     if entry is None:
-                        await self._fail_frame(frame, e)
-                        self._uncount(key)
+                        await self._fail_alone(frame, e, key, exhausted=True)
                         break
                     if await self._fail_entry(entry, e):
                         self._uncount(failing)
                         attempt = 0
                         continue  # the rest of the replay goes on
-                # Give up for now; unacked, the relay redelivers it after
-                # the next reconnect, which this asks for. Until a later
-                # drain completes, the view misses it: not caught up.
-                self._caught_up, self._gave_up = 0, self.link.connections
-                await self.emit(group_id, "processing_failed", reason=reason)
-                await self.link.kick()
+                await self._unsettled(group_id, reason)
             else:
                 self._uncount(key)
             break
         backoff.reset()
+
+    async def _fail_alone(
+        self, frame: dict[str, Any], error: Exception, key: str | None, *, exhausted: bool = False
+    ) -> None:
+        """Fail ``frame``'s message alone (:meth:`_fail_frame`) and clear its
+        count; if that couldn't be recorded, the handling stays counted and
+        the frame is given up for now (:meth:`_unsettled`)."""
+        if await self._fail_frame(frame, error, exhausted=exhausted):
+            self._uncount(key)
+        else:
+            await self._unsettled(None, "failure_unrecorded")
+
+    async def _unsettled(self, group_id: str | None, reason: str) -> None:
+        """Give a frame up for now; unacked, the relay redelivers it after
+        the next reconnect, which this asks for. Until a later drain
+        completes, the view misses it: not caught up."""
+        self._caught_up, self._gave_up = 0, self.link.connections
+        await self.emit(group_id, "processing_failed", reason=reason)
+        await self.link.kick()
 
     def _retried(self, frame: dict[str, Any], error: Exception) -> bool:
         """Whether a failure handling ``frame`` is retried rather than failed
@@ -2463,13 +2504,20 @@ class Engine:
                 error=reason,
             )
 
-    async def _fail_frame(self, frame: dict[str, Any], error: Exception) -> None:
+    async def _fail_frame(
+        self, frame: dict[str, Any], error: Exception, *, exhausted: bool = False
+    ) -> bool:
         """A frame whose handling failed for a reason that would repeat
         (:meth:`_retried` says no), or that was retried
         :data:`MAX_ENTRY_ATTEMPTS` times: its message fails alone
         (:meth:`_fail_message`), its journal entry is consumed and the relay
-        is acked, so the frames after it go on and it is never retried. If
-        even that fails, the frame stays unacked, as before."""
+        is acked, so the frames after it go on and it is never retried.
+
+        Whether the frame was settled. If recording the failure raises, it
+        isn't, and the caller counts the handling as an attempt; once the
+        attempts are ``exhausted``, the message is recorded failed without
+        the rest of its report (:meth:`_fail_bare`), so no input can keep a
+        frame from settling."""
         env = frame.get("env") if frame.get("t") == "deliver" else None
         if (
             not isinstance(env, dict)
@@ -2477,7 +2525,7 @@ class Engine:
             or not isinstance(env.get("msg_id"), str)
         ):
             LOG.error("inbound_failed", t=frame.get("t"), error=type(error).__name__)
-            return
+            return True  # nothing to record or ack: a frame of no message
         try:
             entry = self._journal_entry(env)
             joined = self._joined(entry)
@@ -2489,6 +2537,28 @@ class Engine:
             )
         except Exception as e:
             LOG.error("inbound_failed", t=frame.get("t"), error=type(e).__name__)
+            return exhausted and await self._fail_bare(env)
+        return True
+
+    async def _fail_bare(self, env: dict[str, Any]) -> bool:
+        """The last resort for a message whose failure couldn't be recorded
+        in :data:`MAX_ENTRY_ATTEMPTS` tries: the inbox marks it failed, its
+        journal entry is consumed and the relay is acked, with no audit row
+        or event (building them is what kept failing). Whether it was
+        settled."""
+        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        group_id = env.get("group_id") if isinstance(env.get("group_id"), str) else None
+        try:
+            if self.store.inbox_state(sender, msg_id) is None:
+                with self.store.tx():
+                    self.store.record_inbox(sender, msg_id, group_id, "failed", self.now())
+            self._settle_recorded(env)
+            await self._ack(msg_id)
+        except Exception as e:
+            LOG.error("inbound_unsettled", error=type(e).__name__)
+            return False
+        LOG.error("message_failed_unreported", group=log.hid(group_id))
+        return True
 
     def _joined(self, entry: dict[str, Any] | None) -> tuple[str, str | None] | None:
         """For a Welcome's journal entry (the core joined the group): the
@@ -2540,14 +2610,8 @@ class Engine:
             group_id = joined[0]
         group = None if group_id is None else self.store.group(group_id)
         etype = event.get("type") if isinstance(event, dict) else None
-        identity, kind, size = f"mailbox:{sender}", str(env.get("kind")), len(str(env.get("ct")))
-        inner = None
-        if etype == "application" and isinstance(event, dict):
-            identity = str(event["sender"]["identity"])
-            size = len(event["plaintext"])
-            inner = parse_inner(event["plaintext"])
-            raw_kind = None if inner is None else inner.get("kind")
-            kind = raw_kind if isinstance(raw_kind, str) and raw_kind in KNOWN_KINDS else "unknown"
+        self.failpoints.hit("poison.report")
+        identity, kind, size, inner = _failure_labels(env, event)
         # The type only: an exception's text may quote what it handled.
         reason = type(error).__name__
         LOG.warning("message_failed", group=log.hid(group_id), kind=kind, error=reason)

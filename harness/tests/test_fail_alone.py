@@ -346,6 +346,66 @@ async def test_a_welcome_that_never_records_fails_alone_out_of_sync(
 # -- a failure that never clears fails alone after a bounded number of tries ---------
 
 
+@pytest.mark.parametrize("how", ["failpoint", "bug", "bare_record_fails_once"])
+async def test_a_failure_whose_report_raises_still_settles(
+    group: GroupFixture, advance: Advance, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """If recording a failed message raises on every try, each handling
+    counts as an attempt; after the last, the message is recorded failed and
+    acked without its report, and the receiver is caught up again. The
+    failpoint is a transient failure (retried, then given up); a bug in the
+    report is not (the handling fails alone, and its record fails). If even
+    the bare record fails, the next handling tries it again."""
+    monkeypatch.setattr(engine_module, "MAX_ENTRY_ATTEMPTS", 3)
+    (a, b), gid = await group(2)
+    poison: set[str] = set()
+    monkeypatch.setattr(SafetyPolicy, "transcribe", raising_for(poison, ValueError("bug")))
+    if how == "failpoint":
+        b.daemon.failpoints.arm("poison.report", times=10_000)
+    else:
+
+        def broken(*_: Any) -> Any:
+            msg = "report"
+            raise ValueError(msg)
+
+        monkeypatch.setattr(engine_module, "_failure_labels", broken)
+    bad = raw_send(a, gid, {"parts": [{"text": "x"}]})
+    failed_once: list[str] = []
+    if how == "bare_record_fails_once":
+        record = b.daemon.store.record_inbox
+
+        def flaky(sender: str, msg_id: str, *args: Any, **kw: Any) -> None:
+            # args: group_id, state, now; only the record as failed.
+            if msg_id == bad and args[1] == "failed" and not failed_once:
+                failed_once.append(msg_id)
+                msg = "disk"
+                raise ValueError(msg)
+            record(sender, msg_id, *args, **kw)
+
+        monkeypatch.setattr(b.daemon.store, "record_inbox", flaky)
+    poison.add(bad)
+    await a.idle()
+    mailbox = a.daemon.mailbox
+    await through_retries(b, advance, lambda: b.daemon.store.inbox_state(mailbox, bad) is not None)
+    assert b.daemon.store.inbox_state(mailbox, bad) == "failed"
+    if how != "failpoint":
+        # Handlings whose record failed (and a bare record that failed
+        # once), then the bare record.
+        reasons = [e["reason"] for e in events(b, "processing_failed")]
+        # One more when the first bare record failed too.
+        tries = 2 if how == "bug" else 3
+        assert reasons == ["failure_unrecorded"] * tries
+    if how == "bare_record_fails_once":
+        assert failed_once == [bad]
+    # Settled without its report: no audit row, no event.
+    assert not events(b, "message_failed")
+    assert not [r for r in b.daemon.store.audit(gid) if r["msg_id"] == bad]
+    b.daemon.failpoints.clear()
+    await through_retries(b, advance, b.daemon.caught_up)
+    assert b.daemon.client.journal_pending() == []
+    await unwedged(b, a, gid)
+
+
 async def test_a_core_panic_on_one_message_fails_alone_after_the_bound(
     group: GroupFixture, advance: Advance, monkeypatch: pytest.MonkeyPatch
 ) -> None:

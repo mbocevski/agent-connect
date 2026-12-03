@@ -45,8 +45,9 @@ Action = Literal["raise", "crash"]
 #: timed-out leave's deletion of the group and its ``left`` event.
 #: A sole member's leave: ``leave.in_tx`` and ``leave.after_tx`` around its
 #: deletion of the group, its ``left`` event and its release at the relay.
-#: A message that fails alone: ``poison.in_tx`` and ``poison.after_tx``
-#: around recording it as failed (inbox, audit row, ``message_failed``).
+#: A message that fails alone: ``poison.report`` as its failure report is
+#: built, ``poison.in_tx`` and ``poison.after_tx`` around recording it as
+#: failed (inbox, audit row, ``message_failed``).
 PATHS = ("receive", "confirm", "welcome", "knock_welcome")
 STEPS = ("before_core", "after_core", "in_tx", "after_tx", "after_consume")
 POINTS = frozenset(
@@ -60,7 +61,7 @@ POINTS = frozenset(
     | {"join_request.in_tx", "join_request.after_tx"}
     | {"leave_timeout.in_tx", "leave_timeout.after_tx"}
     | {"leave.in_tx", "leave.after_tx"}
-    | {"poison.in_tx", "poison.after_tx"}
+    | {"poison.report", "poison.in_tx", "poison.after_tx"}
 )
 
 

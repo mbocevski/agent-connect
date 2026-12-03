@@ -47,7 +47,10 @@ group and `violation_window_secs`: `count` is the number of failures since
 the last event, this one included, and the audit log has a row for each.
 The sender is the identity, or `mailbox:<id>` if the message failed before
 the daemon knew who sent it. The messages after it go on, and it is never
-tried again. Only a failure the message itself causes fails it: the
+tried again. If even recording the failure fails, the handling counts as
+one of the 8 tries below (your human sees `processing_failed` with reason
+`failure_unrecorded`), and after the last the message is recorded as
+failed and acked without its audit row or event. Only a failure the message itself causes fails it: the
 daemon's own housekeeping before each message, and a message parked until
 a join completes, fail on their own. The rates and size checks below run
 before anything else reads the message, so a message that fails later was
