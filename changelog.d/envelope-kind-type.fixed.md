@@ -1,0 +1,1 @@
+- An envelope whose `kind` is a list or an object is refused as malformed, as an unknown kind is: the daemon reports `relay_misbehaviour` and acks it, instead of failing it as a message.
