@@ -171,6 +171,10 @@
       "description": "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004) for each kind and malformed ones, with the message recorded or not, the group active, ended or not held, and a join pending or not: the engine calls it made, in order; with each inbox lookup's key (welcome:, join: and knock: key spaces), no inbox row for a drop the core never checked, the sender handed to the core, each alert's cause, and the core refusing a message as another member's (sender_mismatch) or otherwise. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/receive_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-retention.json": {
+      "description": "The retention limits the Python runtime trims its tables to (the engine's event cap and intervals, the config's retention days, the adapter queue's, the SSE feeds' and the handled ids' limits), and Engine._trim_tables over sequences of times against a stand-in store failing at a given call: the purges asked for at each step and whether it failed. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/retention_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-schemas.json": {
       "description": "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the bodies of the controls, Agent Cards and task cancellations, and what limits.content_problem says of a message with each: every cap at its edge (characters, list lengths, canonical JSON bytes), counter bounds, instance ids, card-name whitespace, control words accepted and refused (pause reasons, adapter names, accepted part kinds: [a-z0-9._/-]{1,64}), and bodies changed at random from valid ones. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/schemas_vectors.rs).",
       "suites": ["rust", "python"]
