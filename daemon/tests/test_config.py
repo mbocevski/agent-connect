@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+import agentconnect.config as config_module
 from agentconnect.a2a_adapter import A2AOptions
 from agentconnect.config import (
     ConfigError,
@@ -91,6 +92,127 @@ callback_url = "http://127.0.0.1:8808/"
     assert cfg.with_overrides(relay_rest_url="http://x/").relay_http == "http://x"
     # AC_CONFIG names the file when no path is given.
     assert load_config(environ={**env, "AC_CONFIG": str(path)}).api_tcp_port == 7787
+
+
+RELATIVE = """
+[daemon]
+data_dir = "state"
+
+[api]
+socket = "run/api.sock"
+
+[a2a]
+local_agent_token_file = "secrets/agent-token"
+card_keys_file = "../keys/cards.json"
+
+[isolation]
+agent_dir = "agent"
+
+[listing]
+card_file = "listing/card.json"
+token_file = "listing/token.json"
+
+[webhook]
+callback_url = "http://127.0.0.1:8808/"
+callback_socket = "run/callback.sock"
+"""
+
+
+def _relative_paths(path: Path, env: dict[str, str]) -> dict[str, Path | None]:
+    cfg = load_config(path, environ=env)
+    return {
+        "data_dir": cfg.data_dir,
+        "api_socket": cfg.api_socket,
+        "token": cfg.a2a_local_agent_token_file,
+        "keys": cfg.a2a_card_keys_file,
+        "agent_dir": cfg.isolation_agent_dir,
+        "card": cfg.listing_card_file,
+        "listing_token": cfg.listing_token_file,
+        "callback": cfg.webhook_socket,
+    }
+
+
+@pytest.mark.parametrize("cwd", ["elsewhere", "/"])
+def test_a_relative_path_in_the_file_is_next_to_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: str
+) -> None:
+    """From any working directory, the CLI's move to ``/`` (macOS, when the
+    user can't search its working directory) included, a relative path in
+    ``config.toml`` means the same file."""
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    path = write(conf, RELATIVE)
+    here = tmp_path / cwd if cwd != "/" else Path("/")
+    here.mkdir(exist_ok=True)
+    monkeypatch.chdir(here)
+    got = _relative_paths(path, {"HOME": str(tmp_path)})
+    assert got == {
+        "data_dir": conf / "state",
+        "api_socket": conf / "run" / "api.sock",
+        "token": conf / "secrets" / "agent-token",
+        "keys": conf / ".." / "keys" / "cards.json",
+        "agent_dir": conf / "agent",
+        "card": conf / "listing" / "card.json",
+        "listing_token": conf / "listing" / "token.json",
+        "callback": conf / "run" / "callback.sock",
+    }
+
+
+@pytest.mark.parametrize(
+    ("table", "key"),
+    [
+        ("daemon", "data_dir"),
+        ("api", "socket"),
+        ("a2a", "local_agent_token_file"),
+        ("a2a", "card_keys_file"),
+        ("isolation", "agent_dir"),
+        ("isolation", "restricted_dir"),
+        ("listing", "token_file"),
+    ],
+)
+def test_a_root_owned_file_takes_no_relative_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: str, key: str
+) -> None:
+    """A root-owned ``config.toml`` (the locked mode) may sit in a directory
+    the agent can write: a relative path taken from there would name a file
+    the agent can swap, so it is refused. An absolute one loads."""
+    monkeypatch.setattr(config_module, "_root_owned", lambda _fd: True)
+    path = write(tmp_path, f'[{table}]\n{key} = "rel/x"\n')
+    with pytest.raises(ConfigError, match=f"^{key}: .*absolute"):
+        load_config(path, environ={"HOME": str(tmp_path)})
+    write(tmp_path, f'[{table}]\n{key} = "{tmp_path / "x"}"\n')
+    assert load_config(path, environ={"HOME": str(tmp_path)}).config_root_owned
+
+
+def test_a_relative_config_path_is_taken_from_where_it_was_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    write(conf, '[daemon]\ndata_dir = "state"\n')
+    monkeypatch.chdir(tmp_path)
+    cfg = load_config(Path("conf/config.toml"), environ={"HOME": str(tmp_path)})
+    assert cfg.data_dir == conf / "state"
+
+
+def test_absolute_and_home_paths_in_the_file_are_as_written(tmp_path: Path) -> None:
+    path = write(tmp_path, '[daemon]\ndata_dir = "~/ac"\n\n[api]\nsocket = "/run/ac/api.sock"\n')
+    cfg = load_config(path, environ={"HOME": str(tmp_path)})
+    assert cfg.data_dir == Path("~/ac").expanduser()
+    assert cfg.api_socket == Path("/run/ac/api.sock")
+
+
+def test_a_path_from_the_environment_is_not_moved_next_to_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the file's values are its own: ``AC_DATA_DIR`` keeps its meaning
+    (relative to where the command runs)."""
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    path = write(conf, RELATIVE)
+    monkeypatch.chdir(tmp_path)
+    cfg = load_config(path, environ={"HOME": str(tmp_path), "AC_DATA_DIR": "from-env"})
+    assert cfg.data_dir == Path("from-env")
 
 
 @pytest.mark.parametrize(

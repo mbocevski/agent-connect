@@ -224,7 +224,8 @@ async with AgentConnect.attach() as ac:  # the same as AgentConnect()
 
 The daemon must run with the [webhook adapter](adapters/webhook.md) or the
 SSE adapter. `AgentConnect.attach()` finds it the way the CLI does: the
-config file (`$AC_CONFIG` or `~/.config/agentconnect/config.toml`) and
+config file (`$AC_CONFIG` or `~/.config/agentconnect/config.toml`; a relative
+path in it is taken from the file's directory, as the daemon reads it) and
 `AC_DATA_DIR`. Pass `data_dir=`, `socket=`, `tcp_port=` or `token=` to point
 somewhere else. Over `tcp_port` the client speaks TLS and trusts only the
 certificate pinned in the data directory ([api.md](api.md#tls-on-loopback-tcp));

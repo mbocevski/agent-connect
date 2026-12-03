@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agentconnect.sockets import bind_path
 from agentconnect_sdk import AgentConnectError
 from agentconnect_sdk.settings import load_settings
 
@@ -39,3 +40,27 @@ def test_the_callback_socket_comes_from_the_config(tmp_path: Path) -> None:
     settings = load_settings(config_path=config, environ={"HOME": str(tmp_path)})
     assert settings.callback_socket == Path("~/hook.sock").expanduser()
     assert settings.callback_url is None
+
+
+def test_relative_paths_in_the_config_are_next_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As the daemon reads them (``agentconnect.config``): a relative path in
+    ``config.toml`` is taken from the file's directory, wherever the agent
+    runs, so it finds the daemon's socket where the daemon put it."""
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    config = conf / "config.toml"
+    config.write_text(
+        '[daemon]\ndata_dir = "state"\n\n[api]\nsocket = "run/api.sock"\n\n'
+        '[webhook]\ncallback_socket = "run/hook.sock"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir("/")
+    settings = load_settings(config_path=config, environ={"HOME": str(tmp_path)})
+    assert settings.data_dir == conf / "state"
+    assert settings.socket == bind_path(conf / "run" / "api.sock")
+    assert settings.callback_socket == conf / "run" / "hook.sock"
+    # The environment's AC_DATA_DIR keeps its own meaning.
+    env = {"HOME": str(tmp_path), "AC_DATA_DIR": "from-env"}
+    assert load_settings(config_path=config, environ=env).data_dir == Path("from-env")

@@ -12,6 +12,17 @@ format; the embedded runtime always delivers in-process, whatever
 `isolation.enabled`. So does the MCP-spawned runtime, which delivers to its
 sessions' queue.
 
+A path in the file (`data_dir`, `api.socket`, the A2A, webhook, isolation and
+listing paths) may start with `~`. A relative path is taken from the
+directory that holds the file, not from where the command runs, so it names
+the same file however the daemon, the CLI, an attached SDK or the MCP host
+is started, the CLI's move to `/` included (it moves there when its user
+can't search the directory it was started in). A path from
+the environment (`AC_DATA_DIR`) or the command line keeps its own meaning. A
+root-owned file (the [separate-user mode](isolation.md)) takes absolute
+paths only: its directory may be one the agent can write, so a relative path
+is a configuration error there.
+
 ```toml
 [relay]
 url = "wss://relay.example.org"
