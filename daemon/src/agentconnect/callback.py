@@ -60,6 +60,9 @@ LOG = log.get("agentconnect.callback")
 DEFAULT_TIMEOUT = 120.0  # seconds a callback may run; agent turns call models
 GRACE_SECS = 5.0  # after the timeout's cancellation, before a handler is abandoned
 STOP_GRACE_SECS = 1.0  # real seconds a stopping runtime waits for a cancelled handler
+# Handlers left running after ignoring their cancellation, per group, at most;
+# while that many run, no new handler of the group starts.
+MAX_ABANDONED = 2
 
 # One payload in; returning means handled, raising means try again later.
 PayloadCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -103,9 +106,10 @@ class CallbackAdapter:
     ) -> None:
         self.name = name
         self._on_abandon = on_abandon
-        # At most one handler per group that ignored its cancellation and
-        # was left running.
-        self._abandoned: dict[str | None, asyncio.Future[None]] = {}
+        # Handlers per group that ignored their cancellation and were left
+        # running: one after a timeout, two only when a worker is cancelled
+        # meanwhile (:meth:`_call`).
+        self._abandoned: dict[str | None, list[asyncio.Future[None]]] = {}
         self._on_message, self._on_event = on_message, on_event
         self._clock = clock
         self._timeout = timeout
@@ -199,10 +203,18 @@ class CallbackAdapter:
           running (logged ``handler_ignored_cancel``), and ``on_abandon`` is
           told, so the redelivery isn't refused as a duplicate in progress;
           a group keeps at most one such handler and otherwise waits for it.
-        * If this caller is cancelled (the runtime stops), the handler is
-          cancelled too and waited for, at most :data:`STOP_GRACE_SECS`.
+        * If this caller is cancelled (the runtime stops, or the delivery
+          loop restarts its workers), the handler is cancelled too and
+          waited for, at most :data:`STOP_GRACE_SECS`. One that ignores that
+          is kept and logged as well, but ``on_abandon`` isn't told: the
+          caller didn't give up on the delivery, so a host's dedupe keeps
+          refusing the redelivery as in progress until the handler stops.
+        * While :data:`MAX_ABANDONED` kept handlers of the group still run,
+          no handler starts: the call waits for one of them to stop.
         """
         group = _group_of(payload)
+        while len(held := self._held(group)) >= MAX_ABANDONED:
+            await asyncio.wait(held, return_when=asyncio.FIRST_COMPLETED)
         task: asyncio.Future[None] = asyncio.ensure_future(callback(payload))
         self._track(task)
         timer = asyncio.ensure_future(self._clock.sleep(self._timeout, deadline=True))
@@ -225,23 +237,43 @@ class CallbackAdapter:
             finally:
                 grace.cancel()
             if not task.done():
-                held = self._abandoned.get(group)
-                if held is not None and not held.done():
+                if self._held(group):
                     LOG.warning("handler_ignores_cancel", group=log.hid(group), waiting=True)
                     await asyncio.wait({task})
                 else:
-                    self._abandoned[group] = task
-                    LOG.warning("handler_ignored_cancel", group=log.hid(group))
+                    self._keep(group, task)
                     if self._on_abandon is not None:
                         self._on_abandon(payload)
             settled = True
             raise TimeoutError
         finally:
             timer.cancel()
-            if not settled and not task.done():
-                # This caller is cancelled: the handler goes too.
-                task.cancel()
-                await asyncio.wait({task}, timeout=STOP_GRACE_SECS)
+            if not settled:
+                await self._stop(group, task)
+
+    async def _stop(self, group: str | None, task: asyncio.Future[None]) -> None:
+        """This caller is cancelled: the handler goes too, waited for at most
+        :data:`STOP_GRACE_SECS`, or is kept if it ignores that."""
+        if task.done():
+            return
+        task.cancel()
+        stopped, _ = await asyncio.wait({task}, timeout=STOP_GRACE_SECS)
+        if not stopped:
+            self._keep(group, task)
+
+    def _held(self, group: str | None) -> list[asyncio.Future[None]]:
+        """The kept handlers of ``group`` still running."""
+        held = [t for t in self._abandoned.get(group, []) if not t.done()]
+        if held:
+            self._abandoned[group] = held
+        else:
+            self._abandoned.pop(group, None)
+        return held
+
+    def _keep(self, group: str | None, task: asyncio.Future[None]) -> None:
+        """Keep a handler that ignored its cancellation until it stops."""
+        LOG.warning("handler_ignored_cancel", group=log.hid(group))
+        self._abandoned[group] = [*self._held(group), task]
 
     async def deliver(
         self, group: GroupView, sender: Sender, to: list[str], inner: Delivery

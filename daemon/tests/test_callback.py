@@ -11,10 +11,12 @@ from typing import Any
 
 import pytest
 
+from agentconnect import callback
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
 from agentconnect.callback import GRACE_SECS, CallbackAdapter
 from agentconnect.clock import FakeClock
 from agentconnect.store import Store
+from agentconnect_sdk.dedupe import Deduper
 
 GROUP = GroupView("g1", "Ops", "Deploys", 3, "free")
 SENDER = Sender("ac:v0:peer", "i1", "peer-bot", False)
@@ -317,3 +319,125 @@ async def test_handler_tasks_are_known_while_they_run(
     assert await a.deliver(GROUP, SENDER, ["*"], delivery()) is DeliveryResult.ACK
     assert inside == [True]
     assert await a.drain(1.0)  # nothing in flight
+
+
+class Stubborn:
+    """A handler that ignores every cancellation until ``release`` is set."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.started = 0
+        self.running = 0
+
+    async def __call__(self, _payload: dict[str, Any]) -> None:
+        self.started += 1
+        self.running += 1
+        try:
+            while not self.release.is_set():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.release.wait()
+        finally:
+            self.running -= 1
+
+
+async def cancel_mid_call(a: CallbackAdapter, msg_id: str, started: Callable[[], bool]) -> None:
+    """A delivery worker cancelled while its handler runs (the delivery loop
+    restarting its workers)."""
+    pending = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery(msg_id)))
+    await until(started)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+
+async def test_a_handler_a_cancelled_worker_leaves_running_is_kept_and_logged(
+    fake_clock: FakeClock,
+    rng: random.Random,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each one kept and logged once, the host not told (its redelivery
+    stays refused while it runs); at most two kept per group, and no handler
+    starts while two run."""
+    monkeypatch.setattr(callback, "STOP_GRACE_SECS", 0.01)
+    handler = Stubborn()
+    abandoned: list[str] = []
+    a = CallbackAdapter(
+        handler,
+        handler,
+        fake_clock,
+        timeout=3600,
+        rng=rng,
+        on_abandon=lambda p: abandoned.append(p["msg_id"]),
+    )
+    a.open()
+    for n in (1, 2):
+        await cancel_mid_call(a, "m1", lambda n=n: handler.started == n)
+    assert (handler.started, handler.running) == (2, 2)
+    third = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m1")))
+    for _ in range(20):  # loop turns, not a poll: it waits before starting one
+        await asyncio.sleep(0)
+    assert handler.started == 2
+    third.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await third
+    assert abandoned == []
+    assert capfd.readouterr().err.count("handler_ignored_cancel") == 2
+    handler.release.set()
+    await until(lambda: not a.busy())
+
+
+async def test_with_the_sdks_dedupe_a_kept_handler_holds_its_message_busy(
+    fake_clock: FakeClock,
+    rng: random.Random,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The SDK answers a redelivery busy while the first handler runs: no
+    second one starts, the kept one is logged once, and the group goes on
+    once it stops."""
+    monkeypatch.setattr(callback, "STOP_GRACE_SECS", 0.01)
+    handler = Stubborn()
+    dedupe = Deduper()
+
+    async def dispatch(payload: dict[str, Any]) -> None:
+        key = payload["msg_id"]
+        if not dedupe.claim(key):
+            if dedupe.in_flight(key):
+                msg = "busy"
+                raise RuntimeError(msg)
+            return
+        try:
+            await handler(payload)
+        except BaseException:
+            dedupe.release(key)
+            raise
+        dedupe.done(key)
+
+    a = CallbackAdapter(dispatch, dispatch, fake_clock, timeout=3600, rng=rng)
+    a.open()
+    await cancel_mid_call(a, "m1", lambda: handler.started == 1)
+    # The redelivery is refused as in progress: retried, nothing started.
+    again = await a.deliver(GROUP, SENDER, ["*"], delivery("m1"))
+    assert again is DeliveryResult.RETRY
+    assert (handler.started, handler.running) == (1, 1)
+    assert capfd.readouterr().err.count("handler_ignored_cancel") == 1
+    handler.release.set()
+    await until(lambda: not a.busy())
+    # Once it stopped, the message was done: the next one goes through.
+    assert await a.deliver(GROUP, SENDER, ["*"], delivery("m2")) is DeliveryResult.ACK
+
+
+async def test_stopping_a_handler_that_already_ended_keeps_nothing(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    handler = Stubborn()
+    a = CallbackAdapter(handler, handler, fake_clock, timeout=30, rng=rng)
+
+    async def nothing() -> None:
+        return None
+
+    ended = asyncio.ensure_future(nothing())
+    await ended
+    await a._stop("g", ended)
+    assert a._abandoned == {}
