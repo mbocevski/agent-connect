@@ -12,7 +12,7 @@ use std::time::Duration;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::backoff::Backoff;
 use agentconnect_runtime::deliver::{
-    Cursors, Handed, Host, Member, Row, Settled, deliver_group, start,
+    Cursors, Handed, Host, Member, Row, Settled, Workers, deliver_group, start,
 };
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
 use agentconnect_runtime::pyjson::{self, Json};
@@ -407,9 +407,23 @@ impl Host for Fake<'_> {
         self.calls.lock().unwrap().push("sleep".into());
         Box::pin(async {})
     }
+}
 
-    fn start_worker(&self, group: &str, adapter: &str) {
-        self.calls
+/// The runner's workers: those the case says run, and each start recorded
+/// in the fake's calls.
+struct Running<'a> {
+    fake: &'a Fake<'a>,
+    running: Vec<(String, String)>,
+}
+
+impl Workers for Running<'_> {
+    fn running(&self, group: &str, adapter: &str) -> bool {
+        self.running.iter().any(|(g, a)| g == group && a == adapter)
+    }
+
+    fn start(&mut self, group: &str, adapter: &str) {
+        self.fake
+            .calls
             .lock()
             .unwrap()
             .push(format!("start:{group}:{adapter}"));
@@ -447,8 +461,11 @@ async fn delivering_asks_what_the_python_asks() {
                 .iter()
                 .map(|r| (r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into()))
                 .collect();
-            let is_running = |g: &str, n: &str| running.iter().any(|(rg, rn)| rg == g && rn == n);
-            let result = start(&fake, &mut settled, &is_running).await;
+            let mut workers = Running {
+                fake: &fake,
+                running,
+            };
+            let result = start(&fake, &mut settled, &mut workers).await;
             let want_settled: Settled = want["settled"]
                 .as_object()
                 .unwrap()
