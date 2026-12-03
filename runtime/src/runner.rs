@@ -19,13 +19,15 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentconnect_core::clock::Clock;
 use agentconnect_core::rng::Rng;
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::backoff::Backoff;
+use crate::delivery::Gate;
 use crate::inbound::{BoxFuture, Failure};
 use crate::notify::{self, Notifying};
-use crate::platform::Spawn;
+use crate::platform::{Spawn, Timer};
 
 /// The supervisor's backoff after the workers failed, 1 s up to 60 s
 /// (`Engine._supervised`).
@@ -64,14 +66,12 @@ pub trait Jobs: Send + Sync + Sized + 'static {
     /// Resolves once close cancels every worker.
     fn cancelled(&self) -> BoxFuture<'_, ()>;
 
-    /// The workers are about to end after a failure: let what they do end
-    /// first.
-    fn ending(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
-    }
+    /// The workers are about to end after a failure: let the hand-overs
+    /// they have under way end the timeout's way first.
+    fn ending(&self) -> BoxFuture<'_, ()>;
 
     /// The workers have ended after a failure.
-    fn ended(&self) {}
+    fn ended(&self);
 }
 
 /// A worker's own jitter: seeded from the runtime's random source, or, if
@@ -209,14 +209,18 @@ async fn runner<J: Jobs>(
 }
 
 /// The events work: a worker per (group, adapter) with events it hasn't
-/// accepted ([`notify`]).
-struct EventJobs<H> {
+/// accepted ([`notify`]), its hand-overs behind `gate`.
+struct EventJobs<H, C, T> {
     host: Arc<H>,
-    /// Close cancels every worker.
-    cancel: watch::Sender<bool>,
+    gate: Arc<Gate<C, T>>,
 }
 
-impl<H: Notifying + Send + 'static> notify::Workers for Table<EventJobs<H>> {
+impl<H, C, T> notify::Workers for Table<EventJobs<H, C, T>>
+where
+    H: Notifying + Send + 'static,
+    C: Clock + Send + Sync + 'static,
+    T: Timer + 'static,
+{
     fn running(&self, group_id: Option<&str>, adapter: &str) -> bool {
         Table::running(self, &(group_id.map(str::to_owned), adapter.to_owned()))
     }
@@ -226,7 +230,12 @@ impl<H: Notifying + Send + 'static> notify::Workers for Table<EventJobs<H>> {
     }
 }
 
-impl<H: Notifying + Send + 'static> Jobs for EventJobs<H> {
+impl<H, C, T> Jobs for EventJobs<H, C, T>
+where
+    H: Notifying + Send + 'static,
+    C: Clock + Send + Sync + 'static,
+    T: Timer + 'static,
+{
     type Key = (Option<String>, String);
     type Settled = notify::Settled;
 
@@ -258,46 +267,56 @@ impl<H: Notifying + Send + 'static> Jobs for EventJobs<H> {
     }
 
     fn cancelled(&self) -> BoxFuture<'_, ()> {
-        let mut cancel = self.cancel.subscribe();
-        Box::pin(async move {
-            let _ = cancel.wait_for(|c| *c).await;
-        })
+        self.gate.cancelled_boxed()
+    }
+
+    fn ending(&self) -> BoxFuture<'_, ()> {
+        self.gate.begin_ending()
+    }
+
+    fn ended(&self) {
+        self.gate.end_ending();
     }
 }
 
 /// The events workers of one runtime over `host`, and their supervisor
 /// (`Engine._events`).
 ///
-/// The Python runtime awaits an adapter's `on_event` directly, with no
-/// handler timeout, and cancels it when the events loop ends; so does this.
-/// An adapter behind the Python boundary that gets events goes through the
-/// delivery boundary's cancellation rules ([`crate::delivery::Handlers`])
-/// when it is wired.
-pub struct Events<H> {
-    jobs: Arc<EventJobs<H>>,
+/// Every event reaches an adapter through `gate`'s [`Handlers`]
+/// ([`Handlers::hand_over_event`]), the host's `on_event`, by the same
+/// rules as a delivery: the handler timeout, the cancel grace, at most two
+/// handlers left running per group, each reported. A failure ends the
+/// hand-overs under way the timeout's way before the workers end, and
+/// [`Gate::close`] closes the events as it closes the deliveries. The events
+/// have a gate of their own, so the two runners end and restart apart.
+///
+/// [`Handlers`]: crate::delivery::Handlers
+/// [`Handlers::hand_over_event`]: crate::delivery::Handlers::hand_over_event
+pub struct Events<H, C, T> {
+    jobs: Arc<EventJobs<H, C, T>>,
     wake: Arc<Notify>,
-    stop: watch::Sender<bool>,
     rng: Arc<Rng>,
 }
 
-impl<H> std::fmt::Debug for Events<H> {
+impl<H, C, T> std::fmt::Debug for Events<H, C, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Events")
     }
 }
 
-impl<H: Notifying + Send + 'static> Events<H> {
-    /// The events workers over `host`; their backoff jitter is seeded from
-    /// `rng`.
+impl<H, C, T> Events<H, C, T>
+where
+    H: Notifying + Send + 'static,
+    C: Clock + Send + Sync + 'static,
+    T: Timer + 'static,
+{
+    /// The events workers over `host`, behind `gate`; their backoff jitter
+    /// is seeded from `rng`.
     #[must_use]
-    pub fn new(host: Arc<H>, rng: Rng) -> Self {
+    pub fn new(host: Arc<H>, gate: Arc<Gate<C, T>>, rng: Rng) -> Self {
         Self {
-            jobs: Arc::new(EventJobs {
-                host,
-                cancel: watch::Sender::new(false),
-            }),
+            jobs: Arc::new(EventJobs { host, gate }),
             wake: Arc::new(Notify::new()),
-            stop: watch::Sender::new(false),
             rng: Arc::new(rng),
         }
     }
@@ -310,7 +329,7 @@ impl<H: Notifying + Send + 'static> Events<H> {
             self.jobs.clone(),
             spawn,
             self.wake.clone(),
-            self.stop.subscribe(),
+            self.jobs.gate.stopping(),
             self.rng.clone(),
         );
         spawner.spawn(Box::pin(task));
@@ -319,13 +338,6 @@ impl<H: Notifying + Send + 'static> Events<H> {
     /// A recorded event waits: wake the runner (`_event_wake.set`).
     pub fn wake(&self) {
         self.wake.notify_one();
-    }
-
-    /// Stop starting workers, and end every worker: an adapter's
-    /// `on_event` under way is cancelled, as the Python's are.
-    pub fn close(&self) {
-        self.stop.send_replace(true);
-        self.jobs.cancel.send_replace(true);
     }
 }
 

@@ -40,6 +40,7 @@ use agentconnect_runtime::delivery::memory::{Inbox, MemoryHost, parts};
 use agentconnect_runtime::delivery::{
     Adapter, BoxFuture, Deliveries, Gate, Handlers, Handover, Outcome, Settings, View,
 };
+use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::platform::{TokioSpawn, TokioTimer};
 use agentconnect_runtime::pyjson::Json;
 use pyo3::exceptions::PyRuntimeError;
@@ -377,6 +378,15 @@ impl Adapter for PyAdapter {
             adapter: self.obj.clone(),
             group: group.to_owned(),
         });
+    }
+
+    /// The boundary's Python adapters take no events yet: core-py runs no
+    /// events loop, so nothing hands them one. Accepted, should one come.
+    fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        Handover {
+            outcome: Box::pin(async { Outcome::Ack }),
+            stopped: Box::pin(async {}),
+        }
     }
 
     fn idle(&self) -> BoxFuture<()> {
