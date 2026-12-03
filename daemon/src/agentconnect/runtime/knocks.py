@@ -76,7 +76,7 @@ from agentconnect.runtime.engine import (
 )
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.evaluation import DAY, Decision, decide, still_approves
-from agentconnect.runtime.owner_domains import OwnerDomainChecks
+from agentconnect.runtime.owner_domains import HISTORY_RETENTION_SECS, OwnerDomainChecks
 from agentconnect.runtime.trust import OPEN, Request
 from agentconnect.store import GroupRow, Store
 
@@ -1703,6 +1703,7 @@ class KnockService:
             store.purge_auto_connections(now - self._engine.safety.audit_retention_days * DAY)
             store.purge_knock_requests(self._now() - RETENTION_SECS)
             store.purge_knocks(self._now() - RETENTION_SECS)
+            store.purge_owner_domain_history(now - HISTORY_RETENTION_SECS)
 
     async def step(self) -> float | None:
         """One pass: lapse what is due, purge, and say when next."""

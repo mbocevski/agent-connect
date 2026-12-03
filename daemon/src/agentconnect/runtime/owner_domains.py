@@ -41,6 +41,12 @@ CHECK_TTL_SECS = 300
 RECHECK_SECS = 6 * 3600
 #: With no fetch vouching for this long, a connection counts as revoked.
 FAILURE_GRACE_SECS = 7 * 86_400
+#: History rows are kept this long after the identity's last activity (a
+#: verdict, a vouch, a negative or a told revocation): the longest anything
+#: reads one is the grace after the last vouch, :data:`FAILURE_GRACE_SECS`, and
+#: a day more is slack for the purge's own interval. Rows of an open
+#: connection or a knock still being decided are kept whatever their age.
+HISTORY_RETENTION_SECS = FAILURE_GRACE_SECS + 86_400
 #: Fetches in flight at once.
 MAX_FETCHES = 4
 #: The verdicts of a fetch that parsed and doesn't vouch for the identity.

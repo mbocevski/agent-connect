@@ -2399,6 +2399,29 @@ class Store:
         )
         return None if row is None else dict(zip(self._DOMAIN_HISTORY, row, strict=True))
 
+    def purge_owner_domain_history(self, before: int) -> None:
+        """Forget history rows whose last activity is older than ``before``,
+        except those an open connection or a knock still being decided rests on.
+        A knock evaluates its identity whether or not the domain vouches for
+        it, and identities are free to make, so rows would otherwise only grow."""
+        self._db.execute(
+            "DELETE FROM owner_domain_history WHERE "
+            "MAX(COALESCE(last_vouched_at, 0), COALESCE(last_negative_at, 0), "
+            "COALESCE(latest_at, 0), COALESCE(revoked_told_at, 0)) < ? "
+            "AND NOT EXISTS (SELECT 1 FROM auto_connections c WHERE c.ended_at IS NULL "
+            "AND c.owner_domain = owner_domain_history.domain "
+            "AND c.identity = owner_domain_history.identity "
+            "AND c.directory = owner_domain_history.directory "
+            "AND c.name = owner_domain_history.name) "
+            "AND NOT EXISTS (SELECT 1 FROM knock_requests r "
+            "WHERE r.status IN ('pending', 'auto', 'approving', 'checking') "
+            "AND r.owner_domain = owner_domain_history.domain "
+            "AND r.identity = owner_domain_history.identity "
+            "AND r.directory = owner_domain_history.directory "
+            "AND r.name = owner_domain_history.name)",
+            (before,),
+        )
+
     def put_owner_domain_history(
         self, key: tuple[str, str, str, str], history: dict[str, Any]
     ) -> None:

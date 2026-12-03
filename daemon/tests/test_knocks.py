@@ -42,6 +42,7 @@ from agentconnect.runtime.knocks import (
     KnockService,
     knock_request_id,
 )
+from agentconnect.runtime.owner_domains import HISTORY_RETENTION_SECS
 from agentconnect.runtime.trust import (
     DAILY_CONNECTIONS_CEILING,
     KINDS,
@@ -4695,3 +4696,48 @@ async def test_a_restricted_pin_moves_the_connection_but_keeps_its_group_in_the_
     moved = owner.engine.store.auto_connections(gid)[bob.identity]
     assert (moved["rule"], moved["anchor"]) == ("pinned", "pinned")
     assert (await owner.rt.agent.list_groups())["groups"] == []
+
+
+def _history_identities(owner: Node) -> set[str]:
+    rows = owner.engine.store._all("SELECT identity FROM owner_domain_history")
+    return {str(r[0]) for r in rows}
+
+
+async def test_history_rows_of_strangers_the_domain_doesnt_vouch_for_are_purged(
+    world: World, open_kind: None
+) -> None:
+    """A knock claiming the domain is evaluated whoever sends it, and identities
+    are free: 60 unvouched knockers leave 60 rows that nothing used to purge."""
+    owner = domain_owner(world)
+    vouches(owner)  # the domain vouches for nobody
+    for i in range(60):
+        await claimed(world, owner, world.knocker_client())
+        if i % 20 == 19:
+            world.clock.advance(61)
+    assert len(_history_identities(owner)) == 60
+    # Not before the longest anything reads one has passed.
+    world.clock.advance(HISTORY_RETENTION_SECS - 3_600)
+    await owner.knocks.step()
+    assert len(_history_identities(owner)) == 60
+    world.clock.advance(2 * 3_600)
+    await owner.knocks.step()
+    assert _history_identities(owner) == set()
+
+
+async def test_history_a_connection_rests_on_is_kept_however_old_it_is(
+    world: World, open_kind: None
+) -> None:
+    owner = domain_owner(world)
+    bob = world.knocker_client()
+    vouches(owner, bob.identity)
+    row = await claimed(world, owner, bob)
+    assert row["owner_check"] == "vouches"
+    await after_add(owner, row, None, added=True, approved=str(row["group_id"]))
+    stranger = world.knocker_client()
+    await claimed(world, owner, stranger)
+    assert {bob.identity, stranger.identity} <= _history_identities(owner)
+    world.clock.advance(HISTORY_RETENTION_SECS + 86_400)
+    await owner.knocks.step()
+    # The stranger's goes; the open connection's stays, and so does its verdict.
+    assert _history_identities(owner) == {bob.identity}
+    assert owner.engine.store.live_auto_connection("partners", bob.identity)
