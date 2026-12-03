@@ -2351,14 +2351,20 @@ class Engine:
             self._parked.clear()
         # Hops are needed only while a reply can still arrive (relay TTL);
         # so are the journal's tombstones of consumed entries.
-        self.store.forget_hops(now - HOP_MEMORY_SECS)
-        with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
-            self.client.journal_purge(now - HOP_MEMORY_SECS)
+        self._forget_old(now)
         # After the invites above: an entry outlives its invite's expiry.
         replay.purge(self.store, "join", self._join_ledger, now)
         await self.expire_held()
         self.safety.purge()
         self._trim_tables(now)
+
+    def _forget_old(self, now: int) -> None:
+        """A message's hop and task rows, and the core journal's tombstones,
+        are kept only while the relay could still redeliver it. The core
+        failing to purge is suppressed: the next pass tries again."""
+        self.store.forget_hops(now - HOP_MEMORY_SECS)
+        with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
+            self.client.journal_purge(now - HOP_MEMORY_SECS)
 
     def _trim_tables(self, now: int) -> None:
         """At most every :data:`RETENTION_EVERY_SECS`: events have a

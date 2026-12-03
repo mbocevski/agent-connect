@@ -499,3 +499,32 @@ pub fn hops(tx: &dyn Tx, group_id: &str, msg_ids: &[&str]) -> Result<Vec<i64>, S
     }
     Ok(out)
 }
+
+/// The tables a message's hop-memory rows are in: its hop, the adapter it
+/// went out through, and the task requests and answers it took part in.
+/// Each is kept only while a reply can still arrive (`HOP_MEMORY_SECS`).
+pub const HOP_MEMORY_TABLES: [&str; 7] = [
+    "hops",
+    "sent_via",
+    "task_requests",
+    "answered_tasks",
+    "asked_requests",
+    "request_tasks",
+    "a2a_agent_tasks",
+];
+
+/// Forget the hop-memory rows stamped before `before`
+/// (`Store.forget_hops`): [`HOP_MEMORY_TABLES`], in the Python's order.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget_hops(tx: &mut dyn Tx, before: i64) -> Result<(), StorageError> {
+    for table in HOP_MEMORY_TABLES {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE at < ?"),
+            &[SqlValue::Integer(before)],
+        )?;
+    }
+    Ok(())
+}

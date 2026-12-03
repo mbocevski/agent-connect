@@ -91,6 +91,7 @@ EMIT_OUT = ROOT / "testdata" / "runtime-emit.json"
 NOTIFY_OUT = ROOT / "testdata" / "runtime-notify.json"
 RETENTION_OUT = ROOT / "testdata" / "runtime-retention.json"
 VIOLATIONS_OUT = ROOT / "testdata" / "runtime-violations.json"
+FORGET_OUT = ROOT / "testdata" / "runtime-forget.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -4515,6 +4516,141 @@ def violations_vectors() -> dict[str, Any]:
     }
 
 
+#: The hop-memory tables, each with its columns and the order to read it in.
+HOP_MEMORY_TABLES: dict[str, tuple[list[str], str]] = {
+    "hops": (["group_id", "msg_id", "hop", "at"], "group_id, msg_id"),
+    "sent_via": (["group_id", "msg_id", "adapter", "at"], "group_id, msg_id"),
+    "task_requests": (
+        ["group_id", "msg_id", "task_id", "asked", "instance", "at"],
+        "group_id, msg_id",
+    ),
+    "answered_tasks": (["group_id", "task_id", "msg_id", "at"], "group_id, task_id"),
+    "asked_requests": (
+        ["group_id", "msg_id", "task_id", "sender", "sent", "ended", "at"],
+        "group_id, msg_id",
+    ),
+    "request_tasks": (
+        ["group_id", "msg_id", "responder", "instance", "task_id", "triggered", "ended", "at"],
+        "group_id, msg_id, responder",
+    ),
+    "a2a_agent_tasks": (
+        ["task_id", "group_id", "requester", "instance", "msg_id", "at"],
+        "task_id",
+    ),
+}
+
+
+def _hop_rows(rng: random.Random, before: int) -> dict[str, list[list[Any]]]:
+    rows: dict[str, list[list[Any]]] = {}
+    for table, (columns, _) in HOP_MEMORY_TABLES.items():
+        rows[table] = []
+        for n in range(rng.randint(1, 4)):
+            at = rng.choice([before - 1, before, before + 1, before - 86_400, before + 60])
+            row: list[Any] = []
+            for column in columns:
+                if column == "at":
+                    row.append(at)
+                elif column in ("hop", "ended"):
+                    row.append(rng.randint(0, 3))
+                elif column in ("sent", "triggered"):
+                    row.append("[]")
+                else:
+                    row.append(f"{column}-{n}")
+            rows[table].append(row)
+    return rows
+
+
+def _hop_tables(store: Any) -> dict[str, list[list[Any]]]:
+    tables = {}
+    for table, (cols, order) in HOP_MEMORY_TABLES.items():
+        query = f"SELECT {', '.join(cols)} FROM {table} ORDER BY {order}"  # noqa: S608 - fixed names
+        tables[table] = [list(r) for r in store._all(query)]
+    return tables
+
+
+def _forget_old_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine._forget_old`` asks of a stand-in store and core."""
+    import sqlite3  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    def forget_hops(before: int) -> None:
+        calls.append(f"forget_hops:{before}")
+        if case["store_fails"]:
+            raise sqlite3.OperationalError("injected")
+
+    def journal_purge(before: int) -> int:
+        calls.append(f"journal_purge:{before}")
+        if case["core_fails"]:
+            raise engine_module.ac.CoreError("injected")
+        return 0
+
+    engine: Any = SimpleNamespace(
+        store=SimpleNamespace(forget_hops=forget_hops),
+        client=SimpleNamespace(journal_purge=journal_purge),
+    )
+    try:
+        engine_module.Engine._forget_old(engine, case["now"])
+        failed = False
+    except sqlite3.OperationalError:
+        failed = True
+    return {"calls": calls, "failed": failed}
+
+
+def forget_vectors() -> dict[str, Any]:
+    """``Store.forget_hops`` on the data-directory fixture, and
+    ``Engine._forget_old``, for ``testdata/runtime-forget.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 17)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    stores = []
+    for _ in range(8):
+        before = START + rng.randint(0, 10_000)
+        rows = _hop_rows(rng, before)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                for table, table_rows in rows.items():
+                    columns = HOP_MEMORY_TABLES[table][0]
+                    marks = ", ".join("?" for _ in columns)
+                    for row in table_rows:
+                        store._db.execute(
+                            f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({marks})",  # noqa: S608 - fixed names
+                            row,
+                        )
+                store.forget_hops(before)
+                kept = _hop_tables(store)
+            finally:
+                store.close()
+        stores.append({"before": before, "rows": rows, "kept": kept})
+    steps = []
+    for store_fails in (False, True):
+        for core_fails in (False, True):
+            case = {"now": START, "store_fails": store_fails, "core_fails": core_fails}
+            case["want"] = _forget_old_calls(case)
+            steps.append(case)
+    return {
+        "description": (
+            "Store.forget_hops on copies of testdata/data-dir/daemon.sqlite3: rows put in each "
+            "hop-memory table (hops, sent_via, task_requests, answered_tasks, asked_requests, "
+            "request_tasks, a2a_agent_tasks) stamped around before, and the rows kept after "
+            "(tables lists each table's columns and order). And Engine._forget_old against a "
+            "stand-in store and core, either failing: the calls made and whether it failed "
+            "(a core failure is suppressed). The Rust runtime must forget the same (ADR-011). "
+            "Written by scripts/gen_runtime_vectors.py."
+        ),
+        "tables": {t: {"columns": c, "order": o} for t, (c, o) in HOP_MEMORY_TABLES.items()},
+        "stores": stores,
+        "forget_old": steps,
+    }
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -5401,6 +5537,7 @@ def outputs() -> dict[Path, str]:
         NOTIFY_OUT: render(notify_vectors()),
         RETENTION_OUT: render(retention_vectors()),
         VIOLATIONS_OUT: render(violations_vectors()),
+        FORGET_OUT: render(forget_vectors()),
     }
 
 
