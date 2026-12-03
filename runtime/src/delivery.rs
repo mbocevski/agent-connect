@@ -56,6 +56,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::backoff::{Backoff, BackoffError};
 use crate::deliver::{self, Handed, Host, Settled, Workers};
+use crate::emit::Event;
 use crate::inbound::{BoxFuture as BoxFuture2, Failure};
 use crate::platform::{Spawn, Timer};
 use crate::pyjson::Json;
@@ -102,6 +103,13 @@ pub trait Adapter: Send + Sync + 'static {
     /// Hand `delivery` (framed, `Delivery.to_json`'s shape) in the group
     /// `view` describes over to a new handler.
     fn deliver(&self, view: &View, delivery: &Json) -> Handover;
+
+    /// Hand `event` (about the group `view` describes, if any) over to a
+    /// new handler: [`Outcome::Ack`] once the adapter accepted it,
+    /// [`Outcome::Retry`] if it raised (`Adapter.on_event`). It reaches the
+    /// adapter only through [`Handlers::hand_over_event`], with the same
+    /// timeout and cancellation as a delivery.
+    fn on_event(&self, view: Option<&View>, event: &Event) -> Handover;
 
     /// Resolves when no handler of this adapter is running (one cancelled
     /// included, until it has stopped).
@@ -252,6 +260,65 @@ impl<C: Clock, T: Timer> Gate<C, T> {
         }
     }
 
+    /// Stop handing over and give the handlers still running `grace` (by
+    /// the timer) to finish; cancel those that haven't, and wait up to
+    /// [`Settings::cancel_grace`] for them to stop: spike A's condition 4.
+    /// Returns whether every handler stopped; `false` leaves one running
+    /// that ignored its cancellation. The runner on this gate stops, and
+    /// every worker ends. `adapters` are those whose handlers it waits for.
+    pub async fn close(&self, grace: Duration, adapters: &[Arc<dyn Adapter>]) -> bool {
+        lock(&self.busy).closing = true;
+        self.stop.send_replace(true);
+        let stopped = self.stopped_within(grace, adapters).await || {
+            self.cancel.send_replace(true);
+            self.stopped_within(self.settings.cancel_grace, adapters)
+                .await
+        };
+        // Workers waiting out a backoff end too.
+        self.cancel.send_replace(true);
+        stopped
+    }
+
+    /// Whether no hand-over is under way and every adapter is idle,
+    /// waiting up to `within` by the timer.
+    async fn stopped_within(&self, within: Duration, adapters: &[Arc<dyn Adapter>]) -> bool {
+        let deadline = self.clock.now() + within;
+        let stopped = async {
+            self.quiet().await;
+            for adapter in adapters {
+                adapter.idle().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = stopped => true,
+            () = self.timer.sleep_until(deadline) => false,
+        }
+    }
+
+    /// The runner on this gate is ending its workers after a failure: the
+    /// hand-overs under way end as a timed-out one does, and none starts
+    /// until the workers have ended.
+    pub(crate) fn begin_ending(&self) -> BoxFuture2<'_, ()> {
+        self.ending.send_replace(true);
+        Box::pin(self.quiet())
+    }
+
+    /// The workers have ended: the next run may hand over again.
+    pub(crate) fn end_ending(&self) {
+        self.ending.send_replace(false);
+    }
+
+    /// Resolves once close cancels what is still running.
+    pub(crate) fn cancelled_boxed(&self) -> BoxFuture2<'_, ()> {
+        Box::pin(self.cancelled())
+    }
+
+    /// The runner on this gate stops (close began).
+    pub(crate) fn stopping(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
     /// Wait out `delay` by the timer.
     pub async fn sleep(&self, delay: Duration) {
         self.timer.sleep_until(self.clock.now() + delay).await;
@@ -315,6 +382,30 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
     /// close or the runner's ending began before it started, and when
     /// close cancelled it.
     pub async fn hand_over(&self, group: &str, view: &Value, delivery: &Json) -> Handed {
+        self.handled(group, || self.adapter.deliver(view, delivery))
+            .await
+    }
+
+    /// Hand `event` of `group` (none: an event of no group) over, by
+    /// [`Handlers::hand_over`]'s rules: whether the adapter accepted it.
+    pub async fn hand_over_event(
+        &self,
+        group: Option<&str>,
+        view: Option<&View>,
+        event: &Event,
+    ) -> bool {
+        // An event of no group keeps its handlers left running under a key
+        // no group has.
+        let key = group.unwrap_or("");
+        self.handled(key, || self.adapter.on_event(view, event))
+            .await
+            == Handed::Ack
+    }
+
+    /// One handler for `group`, which `handover` starts: the timeout, the
+    /// cancellation and the handlers left running, for a delivery and an
+    /// event alike.
+    async fn handled(&self, group: &str, handover: impl FnOnce() -> Handover) -> Handed {
         let gate = &*self.gate;
         if *gate.ending.borrow() {
             return Handed::Retry;
@@ -335,7 +426,7 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         let Handover {
             outcome: mut handler,
             mut stopped,
-        } = self.adapter.deliver(view, delivery);
+        } = handover();
         let outcome = tokio::select! {
             outcome = &mut handler => Some(outcome),
             () = gate.timer.sleep_until(deadline) => None,
@@ -480,19 +571,15 @@ where
     }
 
     fn cancelled(&self) -> BoxFuture2<'_, ()> {
-        Box::pin(self.gate.cancelled())
+        self.gate.cancelled_boxed()
     }
 
-    /// The hand-overs under way end as a timed-out one does; no new one
-    /// starts until the workers have ended.
     fn ending(&self) -> BoxFuture2<'_, ()> {
-        self.gate.ending.send_replace(true);
-        Box::pin(self.gate.quiet())
+        self.gate.begin_ending()
     }
 
-    /// The next run may hand over again.
     fn ended(&self) {
-        self.gate.ending.send_replace(false);
+        self.gate.end_ending();
     }
 }
 
@@ -544,7 +631,7 @@ where
             self.jobs.clone(),
             spawn,
             self.wake.clone(),
-            self.jobs.gate.stop.subscribe(),
+            self.jobs.gate.stopping(),
             self.rng.clone(),
         );
         spawner.spawn(Box::pin(task));
@@ -559,36 +646,10 @@ where
     /// `grace` (by the timer) to finish; cancel those that haven't, and
     /// wait up to [`Settings::cancel_grace`] for them to stop: spike A's
     /// condition 4. Returns whether every handler stopped; `false` leaves
-    /// one running that ignored its cancellation. Every worker ends.
+    /// one running that ignored its cancellation. Every worker ends
+    /// ([`Gate::close`]).
     pub async fn close(&self, grace: Duration) -> bool {
-        let gate = &self.jobs.gate;
-        lock(&gate.busy).closing = true;
-        gate.stop.send_replace(true);
-        let stopped = self.stopped_within(grace).await || {
-            gate.cancel.send_replace(true);
-            self.stopped_within(gate.settings.cancel_grace).await
-        };
-        // Workers waiting out a backoff end too.
-        gate.cancel.send_replace(true);
-        stopped
-    }
-
-    /// Whether no hand-over is under way and every adapter is idle,
-    /// waiting up to `within` by the timer.
-    async fn stopped_within(&self, within: Duration) -> bool {
-        let gate = &self.jobs.gate;
-        let deadline = gate.clock.now() + within;
-        let stopped = async {
-            gate.quiet().await;
-            for adapter in &self.adapters {
-                adapter.idle().await;
-            }
-        };
-        tokio::select! {
-            biased;
-            () = stopped => true,
-            () = gate.timer.sleep_until(deadline) => false,
-        }
+        self.jobs.gate.close(grace, &self.adapters).await
     }
 }
 
