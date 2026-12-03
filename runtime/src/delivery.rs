@@ -554,11 +554,15 @@ where
     };
     let mut settled = Settled::new();
     let mut woken = true;
+    // A worker that ended while the runner waited: reaped with the rest.
+    let mut ended: Option<Done> = None;
     let failure = loop {
         // Reap first: a worker that just found its group empty must not
-        // keep a row that arrived since from getting a new worker.
+        // keep a row that arrived since from getting a new worker. A
+        // failed one ends every worker.
         let mut failed = None;
-        while let Ok((key, result)) = finished.try_recv() {
+        let more = std::iter::from_fn(|| finished.try_recv().ok());
+        for (key, result) in ended.take().into_iter().chain(more) {
             table.running.remove(&key);
             failed = failed.or(result.err());
         }
@@ -570,20 +574,17 @@ where
         }
         tokio::select! {
             () = run.wake.notified() => woken = true,
-            Some((key, result)) = finished.recv() => {
-                table.running.remove(&key);
-                if let Err(failure) = result {
-                    break failure;
-                }
+            Some(done) = finished.recv() => {
+                ended = Some(done);
                 woken = false;
             }
         }
     };
     table.end.send_replace(true);
-    while !table.running.is_empty() {
-        let Some((key, _)) = finished.recv().await else {
-            break;
-        };
+    // The table keeps a sender, so this ends once every worker reported.
+    while !table.running.is_empty()
+        && let Some((key, _)) = finished.recv().await
+    {
         table.running.remove(&key);
     }
     failure

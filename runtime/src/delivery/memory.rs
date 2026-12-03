@@ -64,6 +64,9 @@ pub struct Inbox {
     /// failure).
     #[cfg(test)]
     pub(crate) failing_reads: std::sync::atomic::AtomicUsize,
+    /// Reads of the pending groups that fail first (tests only).
+    #[cfg(test)]
+    pub(crate) failing_group_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Inbox {
@@ -257,6 +260,23 @@ impl<C: Clock, T: Timer> MemoryHost<C, T> {
     }
 }
 
+/// One of the failures the test asked for, if any are left.
+#[cfg(test)]
+fn take_one(failing: &std::sync::atomic::AtomicUsize) -> bool {
+    failing
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+#[cfg(test)]
+fn store_failed() -> Failure {
+    Failure {
+        kind: crate::inbound::Kind::Transient,
+        group_id: None,
+        reason: "the store failed".into(),
+    }
+}
+
 #[allow(clippy::unnecessary_wraps)] // the trait's answers
 fn ok<V>(v: V) -> Result<V, Failure> {
     Ok(v)
@@ -280,6 +300,10 @@ where
     }
 
     fn pending_groups(&self) -> Result<Vec<String>, Failure> {
+        #[cfg(test)]
+        if take_one(&self.inbox.failing_group_reads) {
+            return Err(store_failed());
+        }
         let adapters = self.handlers.len();
         let mut groups: Vec<String> = Vec::new();
         for row in lock(&self.inbox.rows)
@@ -301,17 +325,8 @@ where
         after: i64,
     ) -> Result<Vec<Row>, Failure> {
         #[cfg(test)]
-        if self
-            .inbox
-            .failing_reads
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Err(Failure {
-                kind: crate::inbound::Kind::Transient,
-                group_id: None,
-                reason: "the store failed".into(),
-            });
+        if take_one(&self.inbox.failing_reads) {
+            return Err(store_failed());
         }
         let adapters = self.handlers.len();
         let rows: Vec<Row> = lock(&self.inbox.rows)
