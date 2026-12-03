@@ -392,9 +392,9 @@ async def test_a_failure_whose_report_raises_still_settles(
         # Handlings whose record failed (and a bare record that failed
         # once), then the bare record.
         reasons = [e["reason"] for e in events(b, "processing_failed")]
-        # One more when the first bare record failed too.
-        tries = 2 if how == "bug" else 3
-        assert reasons == ["failure_unrecorded"] * tries
+        # A bare record that failed leaves the journal entry, which the
+        # next replay settles (it is past the bound too).
+        assert reasons == ["failure_unrecorded"] * 2
     if how == "bare_record_fails_once":
         assert failed_once == [bad]
     # Settled without its report: no audit row, no event.

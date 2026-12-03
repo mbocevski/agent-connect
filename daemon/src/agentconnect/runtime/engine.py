@@ -2517,7 +2517,7 @@ class Engine:
         isn't, and the caller counts the handling as an attempt; once the
         attempts are ``exhausted``, the message is recorded failed without
         the rest of its report (:meth:`_fail_bare`), so no input can keep a
-        frame from settling."""
+        frame or journal entry from settling (:meth:`_fail_entry_bare`)."""
         env = frame.get("env") if frame.get("t") == "deliver" else None
         if (
             not isinstance(env, dict)
@@ -2546,12 +2546,9 @@ class Engine:
         journal entry is consumed and the relay is acked, with no audit row
         or event (building them is what kept failing). Whether it was
         settled."""
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
-        group_id = env.get("group_id") if isinstance(env.get("group_id"), str) else None
+        msg_id = str(env["msg_id"])
         try:
-            if self.store.inbox_state(sender, msg_id) is None:
-                with self.store.tx():
-                    self.store.record_inbox(sender, msg_id, group_id, "failed", self.now())
+            group_id = self._record_failed(env)
             self._settle_recorded(env)
             await self._ack(msg_id)
         except Exception as e:
@@ -2559,6 +2556,51 @@ class Engine:
             return False
         LOG.error("message_failed_unreported", group=log.hid(group_id))
         return True
+
+    async def _fail_entry_bare(self, entry: dict[str, Any]) -> bool:
+        """The last resort for a journal entry whose failure couldn't be
+        recorded in :data:`MAX_ENTRY_ATTEMPTS` replays (:meth:`_fail_entry`):
+        its message, if the entry names one, is marked failed in the inbox,
+        and the entry is consumed, with no audit row or event. An entry with
+        no relay copy (an own commit's confirmation, a Welcome, a knock, a
+        frame acked already) would otherwise be replayed for good. Whether
+        it went."""
+        env: Any = None
+        with contextlib.suppress(Exception):
+            ctx = loads(entry["context"], MAX_PAYLOAD_DEPTH)
+            env = ctx.get("env") if isinstance(ctx, dict) else None
+        group_id = None
+        try:
+            if (
+                isinstance(env, dict)
+                and isinstance(env.get("sender"), str)
+                and isinstance(env.get("msg_id"), str)
+            ):
+                group_id = self._record_failed(env)
+            welcome = bool(entry.get("welcome"))
+            self.client.journal_consume(str(entry["key"]), None if welcome else entry["group_id"])
+            if welcome:
+                self._forget_join_secrets()
+        except Exception as e:
+            LOG.error(
+                "journal_entry_unsettled",
+                error=type(e).__name__,
+                entry=log.hid(str(entry.get("key"))),
+            )
+            return False
+        LOG.error("message_failed_unreported", group=log.hid(group_id))
+        return True
+
+    def _record_failed(self, env: dict[str, Any]) -> str | None:
+        """Mark ``env``'s message failed in the inbox, unless it is recorded
+        already; its group, if it names one."""
+        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        named = env.get("group_id")
+        group_id = named if isinstance(named, str) else None
+        if self.store.inbox_state(sender, msg_id) is None:
+            with self.store.tx():
+                self.store.record_inbox(sender, msg_id, group_id, "failed", self.now())
+        return group_id
 
     def _joined(self, entry: dict[str, Any] | None) -> tuple[str, str | None] | None:
         """For a Welcome's journal entry (the core joined the group): the
@@ -3017,8 +3059,11 @@ class Engine:
             key = str(entry["key"])
             if self._count(key) > MAX_ENTRY_ATTEMPTS:
                 # Its handlings never finished (each crashed, or gave up):
-                # it fails alone, unreplayed.
-                if await self._fail_entry(entry, RetriesExhausted()):
+                # it fails alone, unreplayed; if even that can't be
+                # recorded, without its report.
+                if await self._fail_entry(entry, RetriesExhausted()) or await self._fail_entry_bare(
+                    entry
+                ):
                     self._uncount(key)
                 continue
             try:
