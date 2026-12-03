@@ -342,6 +342,8 @@ fn queue_and_feed_rows_the_python_store_wouldnt_write_are_refused() {
         .unwrap();
     let read = store.transaction(|tx| queue::of(tx, "a", None, 10));
     assert!(matches!(read, Err(StorageError::Backend(_))), "{read:?}");
+    let rows = store.transaction(|tx| queue::rows(tx, "a", None, &[], 10, false, None));
+    assert!(matches!(rows, Err(StorageError::Backend(_))), "{rows:?}");
     let fed = store.transaction(|tx| queue::feed_since(tx, Audience::Agent, 0, None, 10));
     assert!(matches!(fed, Err(StorageError::Backend(_))), "{fed:?}");
     let mark = store.transaction(|tx| queue::feed_purged(tx, Audience::Restricted));
@@ -387,9 +389,9 @@ fn handlings_are_counted_cleared_and_purged() {
     assert!(store.clear("m1").is_err());
 }
 
-/// Event marks the Python store wouldn't write are refused: a sequence or a
-/// notified flag that isn't a number. A purge with nothing restricted
-/// leaves that mark alone.
+/// Event marks the Python store wouldn't write are refused: a sequence
+/// that isn't a number, and a notified flag that isn't one either (refused,
+/// where the Python's `bool()` would read `'x'` as notified).
 #[test]
 fn event_numbers_the_python_store_wouldnt_write_are_refused() {
     let (_dir, store) = open();
