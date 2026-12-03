@@ -3382,6 +3382,31 @@ async def test_leave_keeps_the_connection_and_tells_the_human(world: World) -> N
     assert len(owner.events("owner_domain_revoked")) == 2
 
 
+async def test_a_revocation_is_told_once_through_a_failed_fetch_and_a_second_revocation(
+    world: World,
+) -> None:
+    """Told, then the file is unreachable, then it revokes again: the failed
+    fetch no longer reads as vouched, so it doesn't clear what was told and
+    the human isn't told a second time."""
+    owner = domain_owner(world, on_revoke="leave")
+    bob, gid = await domain_connected(world, owner)
+    world.clock.advance(6 * 3600)
+    vouches(owner, bob.identity, revoked=(bob.identity,))
+    await owner.knocks.step()
+    assert len(owner.events("owner_domain_revoked")) == 1
+    conn = live(owner, gid, bob.identity)
+    key = (DOMAIN, bob.identity, str(conn["directory"]), str(conn["name"]))
+    assert owner.knocks.owner_domains.history(key)["revoked_told_at"] is not None
+    del owner.owners.files[DOMAIN]  # unreachable
+    world.clock.advance(6 * 3600)
+    await owner.knocks.step()
+    assert owner.knocks.owner_domains.history(key)["revoked_told_at"] is not None
+    vouches(owner, bob.identity, revoked=(bob.identity,))  # revoked again
+    world.clock.advance(6 * 3600)
+    await owner.knocks.step()
+    assert len(owner.events("owner_domain_revoked")) == 1
+
+
 async def test_seven_days_without_a_vouching_fetch_counts_as_revoked(world: World) -> None:
     owner = domain_owner(world, lifetime_secs=None)
     bob, gid = await domain_connected(world, owner)
@@ -3407,6 +3432,95 @@ async def test_a_revocation_seen_before_the_add_withdraws_the_approval(world: Wo
     vouches(owner, bob.identity, revoked=(bob.identity,))
     await claimed(world, owner, world.knocker_client())
     assert not owner.knocks._rule_stands(done)
+
+
+@pytest.mark.parametrize("negative", ["revoked", "does_not_vouch"])
+async def test_a_negative_verdict_stays_through_a_failed_fetch_until_a_vouch(
+    world: World, negative: str
+) -> None:
+    """As in the core (`owner_state`): after a fetch that revokes the identity
+    or stops vouching for it, failed fetches change nothing, and only a later
+    fetch that vouches clears it. Within the week's grace on the last vouch a
+    failed fetch used to read as vouched again."""
+    owner = domain_owner(world)
+    checks = owner.engine.knocks.owner_domains
+    store = owner.engine.store
+    bob = world.knocker_client()
+    key = (DOMAIN, bob.identity, DIR, NAME)
+    at = owner.engine.now()
+
+    def fetch(offset: int, doc: dict[str, Any] | None) -> int:
+        when = at + offset
+        data = None if doc is None else json.dumps(doc).encode()
+        store.put_owner_domain_fetch(DOMAIN, when, data, "unreachable" if doc is None else None)
+        return when
+
+    vouching = {"v": 0, "identities": [{"identity": bob.identity}]}
+    revoking = {
+        "v": 0,
+        "identities": [],
+        "revoked": [{"identity": bob.identity, "revoked_at": at, "reason": "x"}],
+    }
+    now = fetch(0, vouching)
+    assert checks.check(*key, now) == "vouches"
+    assert not checks.revoked(key, now)
+    now = fetch(60, revoking if negative == "revoked" else {"v": 0, "identities": []})
+    assert checks.check(*key, now) == negative
+    for later in (120, 3600, 86_400):
+        now = fetch(later, None)
+        assert checks.check(*key, now) == "failed"
+        assert checks.standing(*key, now) == negative
+        assert checks.revoked(key, now)
+    now = fetch(2 * 86_400, vouching)
+    assert checks.check(*key, now) == "vouches"
+    assert not checks.revoked(key, now)
+    now = fetch(2 * 86_400 + 60, None)
+    assert checks.standing(*key, now) == "vouches"  # the grace applies again
+
+
+async def test_an_approval_isnt_carried_out_after_a_revocation_and_a_failed_fetch(
+    world: World,
+) -> None:
+    owner = domain_owner(world)
+    bob = world.knocker_client()
+    vouches(owner, bob.identity)
+    done = await claimed(world, owner, bob)
+    assert done["status"] == "approving"
+    world.clock.advance(300)
+    vouches(owner, bob.identity, revoked=(bob.identity,))
+    await claimed(world, owner, world.knocker_client())
+    world.clock.advance(300)
+    del owner.owners.files[DOMAIN]  # then unreachable
+    await claimed(world, owner, world.knocker_client())
+    assert not owner.knocks._rule_stands(done)
+    world.clock.advance(300)
+    vouches(owner, bob.identity)  # a later vouch clears it
+    await claimed(world, owner, world.knocker_client())
+    assert owner.knocks._rule_stands(done)
+
+
+async def test_a_connection_is_revoked_after_a_revocation_and_a_failed_fetch(
+    world: World,
+) -> None:
+    """The revoking fetch is folded into the history, then the file is
+    unreachable before the connection's next re-check reads it."""
+    owner = domain_owner(world)
+    bob, gid = await domain_connected(world, owner)
+    conn = live(owner, gid, bob.identity)
+    key = (DOMAIN, bob.identity, str(conn["directory"]), str(conn["name"]))
+    now = owner.engine.now() + 3600
+    doc = {
+        "v": 0,
+        "identities": [],
+        "revoked": [{"identity": bob.identity, "revoked_at": now - 1, "reason": "x"}],
+    }
+    owner.engine.store.put_owner_domain_fetch(DOMAIN, now, json.dumps(doc).encode(), None)
+    owner.knocks.owner_domains.check(*key, now)
+    assert live(owner, gid, bob.identity)["ending"] is None
+    del owner.owners.files[DOMAIN]  # unreachable from now on
+    world.clock.advance(8 * 3600)  # past the fetch's 6 hours
+    await owner.knocks.step()
+    assert live(owner, gid, bob.identity)["ending"] == "owner_domain_revoked"
 
 
 async def test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_is_blocked(

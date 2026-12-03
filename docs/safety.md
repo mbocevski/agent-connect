@@ -834,7 +834,9 @@ happens when a domain stops vouching: `remove` (the default) or `leave`.
   file that parses and no longer vouches, applies `on_revoke` and raises
   `owner_domain_revoked` once (`rule`, `domain`, `group_id`, `identity`,
   `result`, `on_revoke`). A fetch that fails has no effect until no fetch has
-  vouched for 7 days; then `on_revoke` applies too. `remove` ends the
+  vouched for 7 days; then `on_revoke` applies too. It never undoes a
+  revocation, or a file that stopped vouching: that stays decisive, through any
+  number of failed fetches, until a fetch vouches again. `remove` ends the
   connection as a revoked one ends (`auto_connection_ended`, reason
   `owner_domain_revoked`), a verified member's included. `leave` keeps it. A failed fetch raises
   `owner_domain_check_failed` (`domain`, `reason`), at most once a day per

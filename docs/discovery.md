@@ -632,7 +632,11 @@ record (the listing, the owner domain that vouched, and the mailbox of the
 instance the knock added), so revoking or ending it works for as long as it
 lasts. A restricted tier's daily budgets
 ([safety.md](safety.md#the-restricted-profile)) are kept there too, and
-forgotten once their day is over.
+forgotten once their day is over. A revocation, or a file that stops
+vouching for an identity in a listing, stays in force through any number of
+failed fetches until a later fetch vouches again, as in the core's owner state,
+so a failed fetch within the week's grace after the last vouch never reads as a
+vouch for an identity the file revoked.
 
 Every step is recorded before the next one starts, so a crash anywhere
 resumes from the database without a second approval, Welcome or group: a

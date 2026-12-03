@@ -43,6 +43,8 @@ RECHECK_SECS = 6 * 3600
 FAILURE_GRACE_SECS = 7 * 86_400
 #: Fetches in flight at once.
 MAX_FETCHES = 4
+#: The verdicts of a fetch that parsed and doesn't vouch for the identity.
+NEGATIVES = ("does_not_vouch", "revoked")
 #: A domain's failed check is told to the human at most this often.
 FAILURE_NOTICE_SECS = 86_400
 
@@ -99,6 +101,11 @@ class OwnerDomainChecks:
         if result != "failed":
             return result
         key = (domain, identity, directory, name)
+        # A revocation, or a file that stopped vouching, stays decisive through
+        # failed fetches until a later fetch vouches again (as in the core).
+        negative = self.negative(self.history(key))
+        if negative is not None:
+            return negative
         vouched = self.history(key).get("last_vouched_at")
         return "failed" if vouched is None or self.revoked(key, now) else "vouches"
 
@@ -209,6 +216,20 @@ class OwnerDomainChecks:
             reason=failure,
         )
 
+    @staticmethod
+    def negative(history: Mapping[str, Any]) -> str | None:
+        """The negative verdict (``does_not_vouch`` or ``revoked``) a listing's
+        history stands on, or ``None``. A negative is sticky, as in the core
+        (``owner_state``): a fetch that fails doesn't clear it, only a later
+        fetch that vouches does (that fetch clears ``last_negative``)."""
+        latest = history.get("latest")
+        if latest in NEGATIVES:
+            return str(latest)
+        if latest == "vouches":
+            return None
+        last = history.get("last_negative")
+        return str(last) if last in NEGATIVES else None
+
     def history(self, key: Key) -> dict[str, Any]:
         return self._store.owner_domain_history(*key) or {}
 
@@ -225,7 +246,7 @@ class OwnerDomainChecks:
         :data:`FAILURE_GRACE_SECS`."""
         history = self.history(key)
         latest = history.get("latest")
-        if latest in ("does_not_vouch", "revoked"):
+        if self.negative(history) is not None:
             return True
         vouched = history["last_vouched_at"]
         lapsed = vouched is None or now - int(vouched) >= FAILURE_GRACE_SECS

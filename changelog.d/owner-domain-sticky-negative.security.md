@@ -1,0 +1,1 @@
+- An owner-domain revocation, or a file that stops vouching for an identity, now stays in force through failed fetches until a fetch vouches again. Before, a fetch that failed within a week of the last vouch counted as a vouch, so a revoked identity could be connected or kept.
