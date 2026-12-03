@@ -327,3 +327,87 @@ async def test_the_agent_cant_leave_while_a_close_waits_for_the_human(
     await a.idle()
     with pytest.raises(DaemonError):
         c.daemon.stay(other)
+
+
+async def test_a_relay_flooding_malformed_envelopes_raises_one_alert_per_cause(
+    group: GroupFixture, malicious_relay: Proxy
+) -> None:
+    """SPEC 7.1: a malformed envelope's relay_misbehaviour has a stable id
+    from what the receiver knows (group, problem, its epoch), never from
+    the relay-sent msg_id or sender: 30 envelopes with a bad epoch and 5
+    with a msg_id that isn't a string, each a different message, raise one
+    alert per problem, not one per envelope."""
+    (a, b), gid = await group(2)
+    flooded: list[int] = []
+
+    def flood(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if flooded or frame.get("t") != "deliver" or env.get("kind") != "application":
+            return [frame]
+        flooded.append(1)
+        copies = []
+        for i in range(30):
+            copies.append({**frame, "env": {**env, "msg_id": f"bad-epoch-{i}", "epoch": "1"}})
+        for i in range(5):
+            copies.append({**frame, "env": {**env, "msg_id": 1000 + i}})
+        return [*copies, frame]
+
+    malicious_relay(b).server_filters.append(flood)
+    a.daemon.send_message(gid, {"parts": [{"text": "hi"}]})
+    await b.adapter.wait_for(lambda: len(b.adapter.deliveries) == 1)
+    await b.idle()
+    alerts = [
+        e
+        for e in b.daemon.store.events(limit=10_000)
+        if e["type"] == "relay_misbehaviour" and e["data"].get("reason") == "malformed_envelope"
+    ]
+    assert len(alerts) == 2, [a["data"] for a in alerts]
+    assert {a["data"]["problem"] for a in alerts} == {"epoch", "ids"}
+    epoch = cached(b, gid).epoch
+    for alert in alerts:
+        cause = f"malformed_envelope/{gid}/{alert['data']['problem']}/{epoch}"
+        want = b.daemon._event_id(gid, "relay_misbehaviour", cause, {})
+        assert alert["event_id"] == want, "deterministic, from the receiver's own facts"
+
+
+@pytest.mark.parametrize("how", ["header_mismatch", "refused_commit"])
+async def test_a_relay_replaying_under_new_ids_raises_one_alert_per_cause(
+    group: GroupFixture, malicious_relay: Proxy, how: str
+) -> None:
+    """SPEC 7.1: alerts the relay can raise before the core has
+    authenticated a message take their ids from the receiver's own facts.
+    One valid ciphertext sent again under 30 new msg_ids with epochs its
+    header disagrees with, or 30 commits the core refuses claiming the
+    current epoch, raise one alert per cause, not one per envelope."""
+    (a, b), gid = await group(2)
+    flooded: list[int] = []
+    epoch = cached(b, gid).epoch
+
+    def flood(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if flooded or frame.get("t") != "deliver" or env.get("kind") != "application":
+            return [frame]
+        flooded.append(1)
+        copies = []
+        for i in range(30):
+            if how == "header_mismatch":
+                bad = {**env, "msg_id": f"h-{i}", "epoch": int(env["epoch"]) + 1 + i}
+            else:
+                garbage = base64.urlsafe_b64encode(bytes([i]) * 64).rstrip(b"=").decode()
+                bad = {**env, "msg_id": f"c-{i}", "kind": "commit", "epoch": epoch, "ct": garbage}
+                bad["routing"] = {"add": [], "remove": []}
+            copies.append({**frame, "env": bad})
+        return [*copies, frame]
+
+    malicious_relay(b).server_filters.append(flood)
+    a.daemon.send_message(gid, {"parts": [{"text": "hi"}]})
+    await b.adapter.wait_for(lambda: len(b.adapter.deliveries) == 1)
+    await b.idle()
+    alerts = [
+        e
+        for e in b.daemon.store.events(limit=10_000)
+        if e["type"] in ("relay_misbehaviour", "out_of_sync", "unauthorized_commit")
+    ]
+    assert flooded
+    assert 1 <= len(alerts) <= 2, [(e["type"], e["data"]) for e in alerts]
+    assert len({e["event_id"] for e in alerts}) == len(alerts)

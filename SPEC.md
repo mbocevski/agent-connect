@@ -864,7 +864,16 @@ Envelope = {
   don't have the types above (for example an `epoch` that isn't an
   integer, `routing` that isn't an object of mailbox lists, or a `door_id`
   that isn't canonical base64url of 16 bytes). The relay controls every one
-  of them.
+  of them. For an envelope of a group it holds, the receiver raises
+  `relay_misbehaviour` (`malformed_envelope`, with the field that failed)
+  at most once per group, field and epoch: the event's id comes from those,
+  never from the relay-sent `sender` or `msg_id`, so a relay sending many
+  malformed envelopes raises one alert. The same holds for every alert a
+  relay can raise before a message is authenticated: an envelope whose
+  epoch or group disagrees with its MLS header, a proposal for another
+  epoch, and a commit the core refuses (`unauthorized_commit`, or
+  `out_of_sync` for a commit it can't merge) are each raised at most once
+  per group, reason and epoch.
 - After processing a commit, members MUST check its `routing` hints against
   the commit's actual Add and Remove proposals. A mismatch MUST raise a
   `relay_misbehaviour` alert. The relay could be dropping or misrouting

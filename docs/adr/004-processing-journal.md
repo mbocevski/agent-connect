@@ -164,7 +164,10 @@ check (daemon) per point.
     epoch), so an event regenerated after a crash has the same id and is
     recorded once. Security alerts (`relay_misbehaviour`,
     `unauthorized_commit`, `out_of_sync`, `sas_mismatch`) follow the same
-    rule, so a crash can't lose one.
+    rule, so a crash can't lose one. A malformed envelope has no message
+    scope: its `sender` and `msg_id` are the relay's, unchecked. Its alerts
+    take their cause from the group, the field that failed and the group's
+    epoch, so a relay can't raise one per envelope.
   - The local API's event log (`GET /v0/events`) carries the same
     `event_id`.
 - The delegating storage provider has to follow `openmls_sqlite_storage`'s

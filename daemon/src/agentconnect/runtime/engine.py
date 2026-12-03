@@ -1690,9 +1690,11 @@ class Engine:
             if failed:
                 await self._sleep(backoff.next())
 
-    async def mark_out_of_sync(self, group_id: str, reason: str, **data: Any) -> None:
+    async def mark_out_of_sync(
+        self, group_id: str, reason: str, *, cause: str | None = None, **data: Any
+    ) -> None:
         self.store.update_group(group_id, out_of_sync=True, out_of_sync_reason=reason)
-        await self.emit(group_id, "out_of_sync", reason=reason, **data)
+        await self.emit(group_id, "out_of_sync", cause=cause, reason=reason, **data)
 
     async def on_group_refused(self, group_id: str, code: str) -> None:
         """The relay refused a send to a group this instance is in.
@@ -2143,16 +2145,36 @@ class Engine:
         envelope is dropped before the core sees it."""
         LOG.info("envelope_malformed", problem=problem)
         group_id = env.get("group_id")
-        if isinstance(group_id, str) and self.store.group(group_id) is not None:
-            await self.emit(group_id, "relay_misbehaviour", reason="malformed_envelope")
+        group = self.store.group(group_id) if isinstance(group_id, str) else None
+        if group is not None:
+            # Once per group, problem and epoch: a stable id from what this
+            # instance knows, never from the relay's ids, so a relay sending
+            # many malformed envelopes raises one alert, not one each.
+            await self.emit(
+                group.group_id,
+                "relay_misbehaviour",
+                cause=f"malformed_envelope/{group.group_id}/{problem}/{group.epoch}",
+                reason="malformed_envelope",
+                problem=problem,
+            )
             if env.get("kind") == "commit":
                 # A commit we can't process leaves us behind the group.
-                await self.mark_out_of_sync(group_id, "commit_dropped")
+                await self.mark_out_of_sync(
+                    group.group_id,
+                    "commit_dropped",
+                    cause=f"out_of_sync/{group.group_id}/commit_dropped/{group.epoch}",
+                )
         if isinstance(env.get("msg_id"), str):
             await self._ack(str(env["msg_id"]))
 
     async def _handle_env(self, env: dict[str, Any]) -> None:
-        with self._causing(journal_key(str(env.get("sender")), str(env.get("msg_id"))) + "/env"):
+        if _envelope_problem(env) is not None:
+            # No message scope: its sender and msg_id are the relay's,
+            # unchecked. Its events take causes of their own (_malformed).
+            await self._handle_env_inner(env)
+            return
+        # Checked: the sender and msg_id are strings.
+        with self._causing(journal_key(str(env["sender"]), str(env["msg_id"])) + "/env"):
             await self._handle_env_inner(env)
 
     async def _handle_env_inner(self, env: dict[str, Any]) -> None:
@@ -2296,16 +2318,32 @@ class Engine:
             # what it parsed, and this was a peer's.
             error=str(getattr(e, "kind", type(e).__name__)),
         )
+        # Once per group and epoch, never per message: the relay chooses
+        # msg_id, and can send a refused commit again under new ones.
+        group = self.store.group(group_id)
+        epoch = group.epoch if group is not None else 0
         if reason == "own_commit_lost":
-            await self.mark_out_of_sync(group_id, "own_commit_lost")
+            await self.mark_out_of_sync(
+                group_id, "own_commit_lost", cause=f"out_of_sync/{group_id}/own_commit_lost/{epoch}"
+            )
             return
         if reason == "unauthorized_commit":
-            await self.emit(group_id, "unauthorized_commit", detail=str(e))
+            await self.emit(
+                group_id,
+                "unauthorized_commit",
+                cause=f"unauthorized_commit/{group_id}/{epoch}",
+                detail=str(e),
+            )
         if env["kind"] == "commit" and int(env["epoch"]) >= self._core_epoch(unb64(group_id)):
             # A commit for the current (or a later) epoch that we can't
             # merge: the group moves on without us. (Replays of older
             # commits are harmless and don't count.)
-            await self.mark_out_of_sync(group_id, "commit_rejected", error=reason)
+            await self.mark_out_of_sync(
+                group_id,
+                "commit_rejected",
+                cause=f"out_of_sync/{group_id}/commit_rejected/{epoch}",
+                error=reason,
+            )
 
     async def _fail_frame(self, frame: dict[str, Any], error: Exception) -> None:
         """A frame whose handling failed for a reason that would repeat
@@ -2561,18 +2599,33 @@ class Engine:
             # would fork us); its epoch mismatch is flagged in _after_commit.
             self.store.record_inbox(sender, msg_id, group_id, "dropped", self.now())
             await self._ack(msg_id)
-            await self.emit(group_id, "relay_misbehaviour", reason=mismatch)
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
+                reason=mismatch,
+            )
             return
         if mismatch == "group_mismatch":
             # A commit of another group: flagged here, rejected by the core.
-            await self.emit(group_id, "relay_misbehaviour", reason=mismatch)
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
+                reason=mismatch,
+            )
         if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch(gid):
             # SPEC 7.1: a proposal is only valid in the current epoch, so an
             # envelope epoch that differs is dropped (commits are merged and
             # flagged instead, see _after_commit).
             self.store.record_inbox(sender, msg_id, group_id, "dropped", self.now())
             await self._ack(msg_id)
-            await self.emit(group_id, "relay_misbehaviour", reason="epoch_mismatch")
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"proposal_epoch/{group_id}/{group.epoch}",
+                reason="epoch_mismatch",
+            )
             return
         self.failpoints.hit("receive.before_core")
         try:
