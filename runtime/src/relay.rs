@@ -1,0 +1,848 @@
+//! The relay client (`agentconnect.relay`): the WebSocket session to the
+//! relay (SPEC §8.2) and its signed REST calls (SPEC §8.1), over the
+//! [`Transport`] seam.
+//!
+//! [`RelayLink`] keeps one authenticated WebSocket up until it is stopped,
+//! reconnecting on the [`Backoff`] through the [`Timer`] seam. Frames it
+//! receives go to the engine over a bounded channel, in order. While the
+//! channel is full the link stops reading the socket until the engine takes
+//! a frame, so a slow engine slows the relay's delivery instead of growing
+//! memory (the relay keeps what it hasn't delivered); answers to requests
+//! wait with it. Each frame carries
+//! [`DRAIN_KEY`] (was it queued at the relay before this connection), and
+//! the relay's `drained` becomes a [`CAUGHT_UP`] frame after the drain.
+//! `accepted` and `error` answers go to the [`RelayLink::request`] waiting
+//! for their `msg_id` instead. Nothing here crosses into Python or holds the
+//! store (spike A's rules 1 and 2): the engine takes the frames.
+//!
+//! [`RelayRest`] signs each REST request with a fresh, strictly increasing
+//! `ts`, and signs again once when a restarting relay says how long to wait.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, UNIX_EPOCH};
+
+use agentconnect_core::Instance;
+use agentconnect_core::clock::Clock;
+use agentconnect_core::encoding::{b64, b64_decode};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::backoff::Backoff;
+use crate::limits::{MAX_PAYLOAD_DEPTH, loads};
+use crate::platform::{Connection, HttpRequest, Timer, Transport};
+
+/// The longest frame the relay sends or takes (`relay::store::DEFAULT_FRAME_MAX`).
+pub const MAX_FRAME: usize = 4 << 20;
+/// How long to wait for the relay to answer a request, or a step of the
+/// handshake.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a connection may take to open.
+pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// A good size for the channel of frames to the engine.
+pub const FRAME_QUEUE: usize = 256;
+/// The challenge nonce's length (SPEC §8.2).
+pub const NONCE_LEN: usize = 32;
+/// How far ahead of the clock a REST `ts` may run before it is reset.
+pub const REST_TS_LEAD_SECS: u64 = 60;
+/// The longest wait a restarting relay may ask for before one signed retry.
+pub const RESTART_RETRY_MAX_SECS: u64 = 310;
+/// Set on every frame handed to the engine: was it queued before this
+/// connection (the reconnect drain)?
+pub const DRAIN_KEY: &str = "_drain";
+/// The frame that follows the drain, once the relay says `drained`; never
+/// the relay's own.
+pub const CAUGHT_UP: &str = "_caught_up";
+
+/// What a relay call ends with, other than an answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RelayError {
+    /// The link is down, or dropped before the answer came: send the same
+    /// frame again once it is back.
+    #[error("not connected: {0}")]
+    NotConnected(String),
+    /// The relay's `error` frame, or a REST error (SPEC §8.4).
+    #[error("{code}: {detail}")]
+    Refused {
+        /// The error code.
+        code: String,
+        /// The relay's detail, possibly empty.
+        detail: String,
+        /// The group's epoch now, on an epoch conflict.
+        current_epoch: Option<u64>,
+        /// Seconds until a retry, when the relay says (REST).
+        retry_after: Option<u64>,
+    },
+}
+
+/// Whether `host` is this machine, as the Python runtime's config decides
+/// it for a plain `ws://` relay.
+fn loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// `url` is `secure://host…`, or `plain://host…` with a loopback host (as
+/// `agentconnect.config` requires of a relay URL): never plain text to a
+/// relay off this machine.
+///
+/// # Errors
+///
+/// [`RelayError::Refused`] with `bad_relay_url`.
+pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), RelayError> {
+    // The URL's userinfo, path and query never go into the error: only its
+    // scheme, host and port.
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(RelayError::refused("bad_relay_url", "not a URL"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let bad = |why: &str| {
+        Err(RelayError::refused(
+            "bad_relay_url",
+            format!("{why}: {scheme}://{host_port}"),
+        ))
+    };
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    if host.is_empty() {
+        return bad("no host");
+    }
+    if scheme == secure || (scheme == plain && loopback(host)) {
+        Ok(())
+    } else if scheme == plain {
+        bad(&format!(
+            "plain {plain}:// is only allowed for a loopback relay"
+        ))
+    } else {
+        bad(&format!("must be {secure}:// (or {plain}:// on loopback)"))
+    }
+}
+
+impl RelayError {
+    fn refused(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::Refused {
+            code: code.into(),
+            detail: detail.into(),
+            current_epoch: None,
+            retry_after: None,
+        }
+    }
+
+    /// The error code: the relay's, or `not_connected`.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        match self {
+            Self::NotConnected(_) => "not_connected",
+            Self::Refused { code, .. } => code,
+        }
+    }
+}
+
+fn unix_seconds(clock: &dyn Clock) -> u64 {
+    clock
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Resolves after `by` on `timer` (on the runtime's clock).
+async fn after<M: Timer>(timer: &M, clock: &dyn Clock, by: Duration) {
+    timer.sleep_until(clock.now() + by).await;
+}
+
+/// Resolves once the link is stopped (the guard `wait_for` returns is
+/// dropped here, so the future stays `Send`).
+async fn until_stopped(stopped: &mut watch::Receiver<bool>) {
+    let _ = stopped.wait_for(|s| *s).await;
+}
+
+/// A frame to write, and who to tell once it is written.
+struct Outbound {
+    frame: String,
+    written: oneshot::Sender<Result<(), RelayError>>,
+}
+
+type Pending = HashMap<String, oneshot::Sender<Result<Value, RelayError>>>;
+
+#[derive(Default)]
+struct Link {
+    /// The current connection's writer, while it is up.
+    outbound: Option<mpsc::UnboundedSender<Outbound>>,
+    /// Requests waiting for their answer, by `msg_id`.
+    pending: Pending,
+    /// Connections made so far.
+    connections: u64,
+    /// Until the relay's `drained`: the reconnect drain.
+    draining: bool,
+}
+
+/// Where a frame from the relay goes.
+enum Route {
+    /// To the engine.
+    Engine(Value),
+    /// To the request waiting for this answer.
+    Answer(oneshot::Sender<Result<Value, RelayError>>, Value),
+    /// Nowhere.
+    Dropped,
+}
+
+/// Why a handshake or a connection ended.
+#[derive(Debug)]
+enum Down {
+    Stopped,
+    Kicked,
+    Broken,
+}
+
+/// One authenticated WebSocket to the relay, kept up until [`RelayLink::stop`].
+pub struct RelayLink<T: Transport, M: Timer> {
+    url: String,
+    host: String,
+    instance: Arc<Instance>,
+    clock: Arc<dyn Clock>,
+    timer: Arc<M>,
+    transport: Arc<T>,
+    frames: mpsc::Sender<Value>,
+    backoff: Mutex<Backoff>,
+    link: Mutex<Link>,
+    connected: watch::Sender<bool>,
+    stop: watch::Sender<bool>,
+    kick: watch::Sender<u64>,
+}
+
+impl<T: Transport, M: Timer> std::fmt::Debug for RelayLink<T, M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayLink")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
+    /// A link to the relay at `url` (`wss://host/v0/ws`) for `instance`,
+    /// whose relay host (SPEC §8.1.1) is `host`. Frames go to `frames`, a
+    /// bounded channel (see the module docs; [`FRAME_QUEUE`] is a good size).
+    ///
+    /// # Errors
+    ///
+    /// `bad_relay_url` unless `url` is `wss://`, or `ws://` on loopback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        url: impl Into<String>,
+        host: impl Into<String>,
+        instance: Arc<Instance>,
+        clock: Arc<dyn Clock>,
+        timer: Arc<M>,
+        transport: Arc<T>,
+        backoff: Backoff,
+        frames: mpsc::Sender<Value>,
+    ) -> Result<Self, RelayError> {
+        let url = url.into();
+        check_relay_url(&url, "wss", "ws")?;
+        Ok(Self {
+            url,
+            host: host.into(),
+            instance,
+            clock,
+            timer,
+            transport,
+            frames,
+            backoff: Mutex::new(backoff),
+            link: Mutex::new(Link::default()),
+            connected: watch::Sender::new(false),
+            stop: watch::Sender::new(false),
+            kick: watch::Sender::new(0),
+        })
+    }
+
+    fn link(&self) -> std::sync::MutexGuard<'_, Link> {
+        self.link.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the link is up (authenticated).
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        *self.connected.borrow()
+    }
+
+    /// How many connections the link has made.
+    #[must_use]
+    pub fn connections(&self) -> u64 {
+        self.link().connections
+    }
+
+    /// Whether the current connection is still in its reconnect drain.
+    #[must_use]
+    pub fn draining(&self) -> bool {
+        self.link().draining
+    }
+
+    /// Resolves once the link is up.
+    pub async fn wait_connected(&self) {
+        let mut up = self.connected.subscribe();
+        let _ = up.wait_for(|c| *c).await;
+    }
+
+    /// Connect, serve and reconnect until [`RelayLink::stop`].
+    pub async fn run(&self) {
+        let mut stopped = self.stop.subscribe();
+        while !*stopped.borrow() {
+            let _ = self.connect_and_serve().await;
+            self.down();
+            if *stopped.borrow() {
+                break;
+            }
+            let delay = self
+                .backoff
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .next_duration();
+            tokio::select! {
+                () = after(self.timer.as_ref(), self.clock.as_ref(), delay) => {}
+                () = until_stopped(&mut stopped) => break,
+            }
+        }
+        self.down();
+    }
+
+    async fn connect_and_serve(&self) -> Down {
+        let mut stopped = self.stop.subscribe();
+        let opened = tokio::select! {
+            r = self.transport.connect(&self.url) => r,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), OPEN_TIMEOUT) => return Down::Broken,
+            () = until_stopped(&mut stopped) => return Down::Stopped,
+        };
+        let Ok(mut conn) = opened else {
+            return Down::Broken;
+        };
+        let authed = tokio::select! {
+            r = self.authenticate(&mut conn) => r,
+            () = until_stopped(&mut stopped) => return Down::Stopped,
+        };
+        if authed.is_err() {
+            return Down::Broken;
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut kicked = self.kick.subscribe();
+        kicked.mark_unchanged();
+        {
+            let mut link = self.link();
+            link.outbound = Some(tx);
+            link.draining = true;
+            link.connections += 1;
+        }
+        self.backoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
+        self.connected.send_replace(true);
+        // A slot in the engine's channel, reserved before the socket is read:
+        // while the engine is full only the read waits, and writes go on.
+        let mut slot: Option<mpsc::Permit<'_, Value>> = None;
+        // The engine dropped its end: its frames are dropped from then on.
+        let mut engine_gone = false;
+        loop {
+            // A connection reads and writes with `&mut`: each turn waits for
+            // either, and a read cut short by a write is read again next turn
+            // (`Connection::recv` must be cancel-safe; so is `reserve`).
+            let can_read = slot.is_some() || engine_gone;
+            tokio::select! {
+                biased;
+                () = until_stopped(&mut stopped) => return Down::Stopped,
+                _ = kicked.changed() => return Down::Kicked,
+                out = rx.recv() => {
+                    let Some(Outbound { frame, written }) = out else { return Down::Broken };
+                    let sent = conn.send(frame).await.map_err(|e| RelayError::NotConnected(e.to_string()));
+                    let failed = sent.is_err();
+                    let _ = written.send(sent);
+                    if failed {
+                        return Down::Broken;
+                    }
+                }
+                reserved = self.frames.reserve(), if !can_read => match reserved {
+                    Ok(permit) => slot = Some(permit),
+                    Err(_) => engine_gone = true,
+                },
+                got = conn.recv(), if can_read => match got {
+                    Ok(Some(raw)) => match self.route(&raw) {
+                        Route::Engine(frame) => {
+                            if let Some(permit) = slot.take() {
+                                permit.send(frame);
+                            }
+                        }
+                        Route::Answer(waiter, frame) => {
+                            let _ = waiter.send(Ok(frame));
+                        }
+                        Route::Dropped => {}
+                    },
+                    Ok(None) | Err(_) => return Down::Broken,
+                },
+            }
+        }
+    }
+
+    /// SPEC §8.2: the challenge, the signed answer and `ready` for this
+    /// mailbox. Anything else ends the connection (it reconnects).
+    async fn authenticate(&self, conn: &mut T::Conn) -> Result<(), RelayError> {
+        let bad = |what: &str| RelayError::NotConnected(what.to_owned());
+        let challenge = self.handshake_frame(conn).await?;
+        if challenge.get("t").and_then(Value::as_str) != Some("challenge") {
+            return Err(bad("expected a challenge"));
+        }
+        let nonce = challenge
+            .get("nonce")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("challenge without a nonce"))?;
+        let nonce =
+            b64_decode(nonce, "nonce").map_err(|_| bad("challenge nonce is not base64url"))?;
+        if nonce.len() != NONCE_LEN {
+            return Err(bad("challenge nonce is not 32 bytes"));
+        }
+        let sig = self
+            .instance
+            .sign_relay_challenge(&nonce, &self.host)
+            .map_err(|e| bad(&e.to_string()))?;
+        let auth = json!({
+            "t": "auth",
+            "sig_key": b64(&self.instance.public_key()),
+            "sig": b64(&sig),
+        });
+        conn.send(auth.to_string())
+            .await
+            .map_err(|e| RelayError::NotConnected(e.to_string()))?;
+        let ready = self.handshake_frame(conn).await?;
+        let mailbox = self.instance.mailbox_id();
+        if ready.get("t").and_then(Value::as_str) != Some("ready")
+            || ready.get("mailbox_id").and_then(Value::as_str) != Some(mailbox.as_str())
+        {
+            return Err(bad("relay authentication failed"));
+        }
+        Ok(())
+    }
+
+    async fn handshake_frame(&self, conn: &mut T::Conn) -> Result<Value, RelayError> {
+        let raw = tokio::select! {
+            r = conn.recv() => r.map_err(|e| RelayError::NotConnected(e.to_string()))?,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
+                return Err(RelayError::NotConnected("no answer from the relay".into()));
+            }
+        };
+        let raw = raw.ok_or_else(|| RelayError::NotConnected("closed".into()))?;
+        let frame = loads(raw.as_bytes(), MAX_PAYLOAD_DEPTH)
+            .map_err(|_| RelayError::NotConnected("unparsable frame".into()))?;
+        if frame.is_object() {
+            Ok(frame)
+        } else {
+            Err(RelayError::NotConnected("not a JSON object".into()))
+        }
+    }
+
+    /// Where a frame goes: decided under the link's lock, which is released
+    /// before anything waits.
+    fn route(&self, raw: &str) -> Route {
+        // Not UTF-8 JSON, nested too deep, or not an object: dropped.
+        let Ok(Value::Object(mut frame)) = loads(raw.as_bytes(), MAX_PAYLOAD_DEPTH) else {
+            return Route::Dropped;
+        };
+        let mut link = self.link();
+        match frame.get("t").and_then(Value::as_str) {
+            // In order after the drain's frames: once the engine has handled
+            // it, it has seen all the relay held.
+            Some("drained") => {
+                link.draining = false;
+                return Route::Engine(json!({"t": CAUGHT_UP, "connection": link.connections}));
+            }
+            Some(CAUGHT_UP) => return Route::Dropped, // never the relay's
+            Some("accepted" | "error") => {
+                let msg_id = frame
+                    .get("msg_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(waiter) = link.pending.remove(msg_id) {
+                    return Route::Answer(waiter, Value::Object(frame));
+                }
+            }
+            _ => {}
+        }
+        frame.insert(DRAIN_KEY.into(), Value::Bool(link.draining));
+        Route::Engine(Value::Object(frame))
+    }
+
+    /// The link went down: nothing more is written, and every request
+    /// waiting for an answer fails (the caller sends it again).
+    fn down(&self) {
+        let pending = {
+            let mut link = self.link();
+            link.outbound = None;
+            std::mem::take(&mut link.pending)
+        };
+        self.connected.send_replace(false);
+        for (_, waiter) in pending {
+            let _ = waiter.send(Err(RelayError::NotConnected(
+                "relay connection lost".into(),
+            )));
+        }
+    }
+
+    /// Send `frame` without waiting for an answer (acks). Resolves once it
+    /// is written, or after [`REQUEST_TIMEOUT`] (the frame may still be
+    /// written later).
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::NotConnected`] if the link is down, the write fails or
+    /// doesn't happen in time.
+    pub async fn send(&self, frame: &Value) -> Result<(), RelayError> {
+        tokio::select! {
+            sent = self.write(frame) => sent,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
+                Err(RelayError::NotConnected("relay write timed out".into()))
+            }
+        }
+    }
+
+    async fn write(&self, frame: &Value) -> Result<(), RelayError> {
+        let outbound = self
+            .link()
+            .outbound
+            .clone()
+            .ok_or_else(|| RelayError::NotConnected("relay link is down".into()))?;
+        let (written, done) = oneshot::channel();
+        // If the connection went down meanwhile, the frame (and `written`
+        // with it) is dropped, and `done` says so.
+        let _ = outbound.send(Outbound {
+            frame: frame.to_string(),
+            written,
+        });
+        done.await
+            .unwrap_or_else(|_| Err(RelayError::NotConnected("relay link is down".into())))
+    }
+
+    /// Send `frame` and wait for the `accepted` or `error` with `msg_id`.
+    /// `on_sent` runs once the frame is written: from then on the relay may
+    /// have it, whatever happens to the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::NotConnected`] if the link is down, drops, or the frame
+    /// isn't written and answered within [`REQUEST_TIMEOUT`] of the call
+    /// (send the same frame again); [`RelayError::Refused`] for an `error`
+    /// answer.
+    pub async fn request(
+        &self,
+        frame: &Value,
+        msg_id: &str,
+        on_sent: impl FnOnce(),
+    ) -> Result<Value, RelayError> {
+        let (tx, answer) = oneshot::channel();
+        {
+            let mut link = self.link();
+            if link.outbound.is_none() {
+                return Err(RelayError::NotConnected("relay link is down".into()));
+            }
+            link.pending.insert(msg_id.to_owned(), tx);
+        }
+        let exchange = async {
+            self.write(frame).await?;
+            on_sent();
+            answer
+                .await
+                .unwrap_or_else(|_| Err(RelayError::NotConnected("relay link is down".into())))
+        };
+        // One deadline for the write and the answer together.
+        let result = tokio::select! {
+            got = exchange => got,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
+                Err(RelayError::NotConnected("no reply from relay".into()))
+            }
+        };
+        self.link().pending.remove(msg_id);
+        let reply = result?;
+        if reply.get("t").and_then(Value::as_str) == Some("error") {
+            let text = |k: &str| match reply.get(k) {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) if !other.is_null() => other.to_string(),
+                _ => String::new(),
+            };
+            return Err(RelayError::Refused {
+                code: text("code"),
+                detail: text("detail"),
+                current_epoch: reply.get("current_epoch").and_then(Value::as_u64),
+                retry_after: None,
+            });
+        }
+        Ok(reply)
+    }
+
+    /// Drop the current connection; the link reconnects.
+    pub fn kick(&self) {
+        self.kick.send_modify(|n| *n += 1);
+    }
+
+    /// Go down for good: nothing new is sent, and waiting requests fail.
+    pub fn stop(&self) {
+        self.stop.send_replace(true);
+        self.down();
+    }
+}
+
+/// Stores each REST `ts` before its request goes out.
+type OnTs = dyn Fn(u64) + Send + Sync;
+
+/// Signed REST calls to the relay (SPEC §8.1.1): a fresh `ts` for every one.
+pub struct RelayRest<T: Transport, M: Timer> {
+    base: String,
+    host: String,
+    instance: Arc<Instance>,
+    clock: Arc<dyn Clock>,
+    timer: Arc<M>,
+    transport: Arc<T>,
+    last_ts: Mutex<u64>,
+    on_ts: Option<Box<OnTs>>,
+}
+
+impl<T: Transport, M: Timer> std::fmt::Debug for RelayRest<T, M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayRest")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Transport, M: Timer> RelayRest<T, M> {
+    /// REST calls to the relay at `base` (`https://host`) for `instance`.
+    /// `last_ts` is the last `ts` a request used (stored by `on_ts`), so a
+    /// restart in the same second doesn't sign the same input again.
+    ///
+    /// # Errors
+    ///
+    /// `bad_relay_url` unless `base` is `https://`, or `http://` on
+    /// loopback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        base: &str,
+        host: impl Into<String>,
+        instance: Arc<Instance>,
+        clock: Arc<dyn Clock>,
+        timer: Arc<M>,
+        transport: Arc<T>,
+        last_ts: u64,
+        on_ts: Option<Box<OnTs>>,
+    ) -> Result<Self, RelayError> {
+        check_relay_url(base, "https", "http")?;
+        Ok(Self {
+            base: base.trim_end_matches('/').to_owned(),
+            host: host.into(),
+            instance,
+            clock,
+            timer,
+            transport,
+            last_ts: Mutex::new(last_ts),
+            on_ts,
+        })
+    }
+
+    /// The next `ts`: strictly increasing, so two requests never share a
+    /// signature, and stored (`on_ts`) before the request goes out. One far
+    /// ahead of the clock (it was wrong once, then put right) is dropped:
+    /// the relay refuses a `ts` more than 300 s off.
+    pub fn next_ts(&self) -> u64 {
+        let now = unix_seconds(self.clock.as_ref());
+        let mut last = self.last_ts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut following = *last + 1;
+        if following > now + REST_TS_LEAD_SECS {
+            following = now;
+        }
+        let ts = now.max(following);
+        *last = ts;
+        drop(last);
+        if let Some(on_ts) = &self.on_ts {
+            on_ts(ts);
+        }
+        ts
+    }
+
+    /// The `authorization` header for a request (SPEC §8.1.1).
+    ///
+    /// # Errors
+    ///
+    /// The core refuses the relay host.
+    pub fn authorization(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<String, RelayError> {
+        let ts = self.next_ts();
+        let sig = self
+            .instance
+            .sign_relay_request(method, path, ts, body, &self.host)
+            .map_err(|e| RelayError::refused("bad_request", e.to_string()))?;
+        Ok(format!(
+            "AgentConnect-Ed25519 {}.{ts}.{}",
+            b64(&self.instance.public_key()),
+            b64(&sig)
+        ))
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        signed: bool,
+    ) -> Result<Value, RelayError> {
+        match self.call_once(method, path, body, signed).await {
+            // A relay that just restarted refuses signed requests for a
+            // moment and says for how long (SPEC §8.1.1): sign again, once,
+            // when it ends.
+            Err(RelayError::Refused {
+                ref code,
+                retry_after: Some(wait),
+                ..
+            }) if signed && code == "rate_limited" && wait <= RESTART_RETRY_MAX_SECS => {
+                after(
+                    self.timer.as_ref(),
+                    self.clock.as_ref(),
+                    Duration::from_secs(wait),
+                )
+                .await;
+                self.call_once(method, path, body, signed).await
+            }
+            other => other,
+        }
+    }
+
+    async fn call_once(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        signed: bool,
+    ) -> Result<Value, RelayError> {
+        let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+        if signed {
+            headers.push((
+                "authorization".into(),
+                self.authorization(method, path, body)?,
+            ));
+        }
+        let request = HttpRequest {
+            method: method.to_owned(),
+            url: format!("{}{path}", self.base),
+            headers,
+            body: body.to_vec(),
+        };
+        let response = tokio::select! {
+            r = self.transport.request(request) => r,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
+                return Err(RelayError::refused("relay_unreachable", "timeout"));
+            }
+        }
+        // Connection refused, DNS, timeouts: all "relay unreachable".
+        .map_err(|e| RelayError::refused("relay_unreachable", e.to_string()))?;
+        let data = if response.body.is_empty() {
+            Some(Value::Object(Map::new()))
+        } else {
+            loads(&response.body, MAX_PAYLOAD_DEPTH).ok()
+        };
+        let Some(Value::Object(data)) = data else {
+            // A proxy's HTML error page, or a body that isn't an object.
+            let code = if response.status >= 400 {
+                "internal"
+            } else {
+                "bad_response"
+            };
+            return Err(RelayError::refused(
+                code,
+                format!("HTTP {} without a JSON object", response.status),
+            ));
+        };
+        if response.status >= 400 {
+            let text = |k: &str| data.get(k).and_then(Value::as_str).map(str::to_owned);
+            return Err(RelayError::Refused {
+                code: text("code").unwrap_or_else(|| "internal".into()),
+                detail: text("detail").unwrap_or_default(),
+                current_epoch: None,
+                retry_after: data
+                    .get("retry_after")
+                    .and_then(Value::as_u64)
+                    .map(|s| s.max(1)),
+            });
+        }
+        Ok(Value::Object(data))
+    }
+
+    /// Register an invite (`POST /v0/invites`) with this instance's mailbox
+    /// as the inviter's.
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::Refused`].
+    pub async fn create_invite(&self, meta: Map<String, Value>) -> Result<Value, RelayError> {
+        let mut body = meta;
+        body.insert(
+            "inviter_mailbox".into(),
+            Value::String(self.instance.mailbox_id()),
+        );
+        self.call(
+            "POST",
+            "/v0/invites",
+            Value::Object(body).to_string().as_bytes(),
+            true,
+        )
+        .await
+    }
+
+    /// Revoke an invite (`DELETE /v0/invites/{id}`).
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::Refused`].
+    pub async fn revoke_invite(&self, invite_id: &str) -> Result<(), RelayError> {
+        self.call("DELETE", &format!("/v0/invites/{invite_id}"), b"", true)
+            .await
+            .map(drop)
+    }
+
+    /// An invite's public metadata (`GET /v0/invites/{id}`, unsigned).
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::Refused`].
+    pub async fn invite_meta(&self, invite_id: &str) -> Result<Value, RelayError> {
+        self.call("GET", &format!("/v0/invites/{invite_id}"), b"", false)
+            .await
+    }
+
+    /// Register a door for this instance's mailbox (SPEC §6.6.1, §8.1).
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::Refused`].
+    pub async fn create_door(&self, door_id: &str, expires_at: u64) -> Result<Value, RelayError> {
+        let body = json!({
+            "door_id": door_id,
+            "expires_at": expires_at,
+            "owner_mailbox": self.instance.mailbox_id(),
+        });
+        self.call("POST", "/v0/doors", body.to_string().as_bytes(), true)
+            .await
+    }
+
+    /// Close a door at once: from then on a knock gets `door_not_open`.
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::Refused`].
+    pub async fn close_door(&self, door_id: &str) -> Result<(), RelayError> {
+        self.call("DELETE", &format!("/v0/doors/{door_id}"), b"", true)
+            .await
+            .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests;

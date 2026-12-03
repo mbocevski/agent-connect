@@ -247,6 +247,14 @@ contract.
   has content. The test seeding agrees with Python's
   (`testdata/runtime-leaves.json`), and the identity of `testdata/data-dir/`
   comes back from its seed.
+  The relay client: `RelayLink` keeps the WebSocket
+  session (authentication, the drain and its `caught_up`, answers matched
+  by `msg_id`, reconnects on the backoff, frames to the engine over a
+  bounded channel) and `RelayRest` signs the REST calls, over `Transport`;
+  plain `ws://` and `http://` reach only a relay on this machine. `NativeTransport` is `tokio-tungstenite` and
+  `hyper` over rustls with the OS's roots; it doesn't yet take an HTTP proxy
+  from the environment, as the Python runtime does off loopback. A test runs
+  it against the relay's own server.
 - **Phase 2: the engine, by path.** Receive and the processing journal;
   send and the outbox; groups (create, invite, join, commit, leave,
   remove); the SAS run; floor control; knocks and listings; **trust and

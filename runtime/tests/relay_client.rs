@@ -1,0 +1,314 @@
+//! The relay client against the real relay (ADR-011, phase 1c): the relay's
+//! own server on a loopback port, in this process, and the runtime's
+//! [`NativeTransport`] over a real WebSocket and real HTTP. It authenticates,
+//! has a frame accepted and another refused, and registers and reads an
+//! invite.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentconnect_core::Identity;
+use agentconnect_core::clock::{Clock, FakeClock};
+use agentconnect_core::encoding::b64;
+use agentconnect_core::rng::Rng;
+use agentconnect_relay::{Limits, Quotas, Relay, Server, ServerLimits, SqliteStore};
+use agentconnect_runtime::backoff::Backoff;
+use agentconnect_runtime::platform::{NativeTransport, TokioTimer};
+use agentconnect_runtime::relay::{RelayLink, RelayRest};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+/// The relay's host, as both sides sign it (SPEC §8.1.1).
+const HOST: &str = "relay.test";
+
+fn id16(rng: &Rng) -> String {
+    let mut raw = [0u8; 16];
+    rng.fill(&mut raw).unwrap();
+    b64(&raw)
+}
+
+#[tokio::test]
+async fn the_relay_client_talks_to_the_real_relay() {
+    // Both sides on one clock near now: the relay checks REST `ts` against it.
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let clock = Arc::new(FakeClock::new(since_epoch));
+    let store = SqliteStore::in_memory().await.unwrap();
+    let relay =
+        Relay::new(store, clock.clone(), HOST, Limits::default()).with_quotas(Quotas::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new(Arc::new(relay), ServerLimits::default());
+    tokio::spawn(server.serve(listener, std::future::pending()));
+
+    let rng = Rng::for_test("relay-client-real");
+    let instance = Arc::new(
+        Identity::generate(&rng)
+            .unwrap()
+            .create_instance(&rng, clock.as_ref())
+            .unwrap(),
+    );
+    let transport = Arc::new(NativeTransport::new().unwrap());
+    let timer = Arc::new(TokioTimer);
+    let (frames_tx, mut frames) = mpsc::channel(agentconnect_runtime::relay::FRAME_QUEUE);
+    let link = Arc::new(
+        RelayLink::new(
+            format!("ws://{addr}/v0/ws"),
+            HOST,
+            Arc::clone(&instance),
+            clock.clone() as Arc<dyn Clock>,
+            Arc::clone(&timer),
+            Arc::clone(&transport),
+            Backoff::new(0.1, 1.0, 2.0, Rng::for_test("relay-client-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    let running = tokio::spawn(async move { runner.run().await });
+    tokio::time::timeout(Duration::from_secs(20), link.wait_connected())
+        .await
+        .expect("the link authenticates");
+
+    // A fresh mailbox's drain is empty: the relay says so at once.
+    let caught_up = tokio::time::timeout(Duration::from_secs(20), frames.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(caught_up, json!({"t": "_caught_up", "connection": 1}));
+    assert!(!link.draining());
+
+    // A frame the relay accepts, matched to its answer by msg_id.
+    let group_id = id16(&rng);
+    let msg_id = id16(&rng);
+    let create = json!({"t": "group.create", "group_id": group_id, "epoch": 0, "msg_id": msg_id});
+    let accepted = link.request(&create, &msg_id, || {}).await.unwrap();
+    assert_eq!(accepted["t"], "accepted");
+    // An unknown group can't be deleted: the relay's error, as a refusal.
+    let again = id16(&rng);
+    let delete = json!({"t": "group.delete", "group_id": id16(&rng), "msg_id": again});
+    let refused = link.request(&delete, &again, || {}).await.unwrap_err();
+    assert_eq!(refused.code(), "unknown_group", "{refused:?}");
+
+    // REST: a signed invite registration, then its public metadata.
+    let rest = RelayRest::new(
+        &format!("http://{addr}"),
+        HOST,
+        Arc::clone(&instance),
+        clock.clone() as Arc<dyn Clock>,
+        timer,
+        transport,
+        0,
+        None,
+    )
+    .unwrap();
+    let invite_id = id16(&rng);
+    let expires = since_epoch.as_secs() + 3600;
+    let meta = json!({
+        "invite_id": invite_id,
+        "group_name": "Ops",
+        "inviter_name": "Alice",
+        "purpose": "Coordinate deploys",
+        "expires_at": expires,
+        "max_uses": 2,
+        "protocol": 0,
+    });
+    let Value::Object(meta) = meta else {
+        unreachable!()
+    };
+    let created = rest.create_invite(meta).await.unwrap();
+    assert_eq!(created["status"], "open");
+    let read = rest.invite_meta(&invite_id).await.unwrap();
+    assert_eq!(read["uses_left"], 2);
+    assert_eq!(
+        rest.invite_meta(&id16(&rng)).await.unwrap_err().code(),
+        "invite_not_open"
+    );
+
+    link.stop();
+    running.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_native_transport_reports_what_fails_and_skips_what_isnt_text() {
+    use agentconnect_runtime::platform::{Connection, HttpRequest, Transport, TransportError};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let transport = NativeTransport::new().unwrap();
+    // Nobody listens on a port just released.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    assert!(matches!(
+        transport.connect(&format!("ws://{closed}/v0/ws")).await,
+        Err(TransportError::Connection(_))
+    ));
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: format!("http://{closed}/healthz"),
+        headers: vec![],
+        body: vec![],
+    };
+    assert!(matches!(
+        transport.request(request).await,
+        Err(TransportError::Request(_))
+    ));
+
+    // A server that pings, sends a binary frame, one text frame, then closes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        ws.send(Message::Ping(vec![1].into())).await.unwrap();
+        ws.send(Message::Binary(vec![2].into())).await.unwrap();
+        ws.send(Message::text("hello")).await.unwrap();
+        ws.close(None).await.unwrap();
+        while ws.next().await.is_some() {}
+    });
+    let mut conn = transport.connect(&format!("ws://{addr}/")).await.unwrap();
+    assert_eq!(conn.recv().await.unwrap().as_deref(), Some("hello"));
+    assert_eq!(conn.recv().await.unwrap(), None);
+    assert!(conn.send("late".into()).await.is_err());
+}
+
+#[tokio::test]
+async fn the_native_transport_refuses_a_bad_request_a_huge_body_and_a_broken_stream() {
+    use agentconnect_runtime::platform::{
+        Connection, HttpRequest, MAX_BODY, Transport, TransportError,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let transport = NativeTransport::new().unwrap();
+    // A header name the request builder refuses.
+    let bad = HttpRequest {
+        method: "GET".into(),
+        url: "http://127.0.0.1:1/".into(),
+        headers: vec![("bad header".into(), "x".into())],
+        body: vec![],
+    };
+    assert!(matches!(
+        transport.request(bad).await,
+        Err(TransportError::Request(_))
+    ));
+
+    // A body past the cap is refused, not read into memory.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+            MAX_BODY + 1
+        );
+        let _ = tcp.write_all(head.as_bytes()).await;
+        let _ = tcp.write_all(&vec![b'x'; MAX_BODY + 1]).await;
+    });
+    let huge = HttpRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}/"),
+        headers: vec![],
+        body: vec![],
+    };
+    assert!(matches!(
+        transport.request(huge).await,
+        Err(TransportError::Request(_))
+    ));
+
+    // Bytes that are no WebSocket frame, after the handshake.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _ = ws.get_mut().write_all(&[0xff; 16]).await;
+        let _ = ws.get_mut().flush().await;
+        std::future::pending::<()>().await;
+    });
+    let mut conn = transport.connect(&format!("ws://{addr}/")).await.unwrap();
+    assert!(matches!(
+        conn.recv().await,
+        Err(TransportError::Connection(_))
+    ));
+}
+
+/// A message past the relay's frame cap is refused, as the Python link
+/// refuses one (websockets `max_size`): an error, not 4 MiB read into a string.
+#[tokio::test]
+async fn the_native_transport_refuses_a_frame_past_the_cap() {
+    use agentconnect_runtime::platform::{Connection, MAX_BODY, Transport, TransportError};
+    use futures_util::SinkExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let big = tokio_tungstenite::tungstenite::Message::text("x".repeat(MAX_BODY + 1));
+        let _ = ws.send(big).await;
+        std::future::pending::<()>().await;
+    });
+    let transport = NativeTransport::new().unwrap();
+    let mut conn = transport.connect(&format!("ws://{addr}/")).await.unwrap();
+    assert!(matches!(
+        conn.recv().await,
+        Err(TransportError::Connection(_))
+    ));
+}
+
+/// A failure says why, not only that it failed: the transport carries the
+/// whole chain of causes, a TLS one included (both clients on ring).
+#[tokio::test]
+async fn the_native_transport_says_why_a_connection_failed() {
+    use agentconnect_runtime::platform::{HttpRequest, Transport, TransportError};
+    use tokio::io::AsyncWriteExt;
+
+    let transport = NativeTransport::new().unwrap();
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let get = |url: String| HttpRequest {
+        method: "GET".into(),
+        url,
+        headers: vec![],
+        body: vec![],
+    };
+    let Err(TransportError::Request(refused)) =
+        transport.request(get(format!("http://{closed}/"))).await
+    else {
+        panic!("connected to a closed port");
+    };
+    assert!(refused.to_lowercase().contains("refused"), "{refused}");
+
+    // A server that answers TLS with plain text: a TLS error, with its cause.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        }
+    });
+    let Err(TransportError::Request(tls)) =
+        transport.request(get(format!("https://{addr}/"))).await
+    else {
+        panic!("TLS to a plain server succeeded");
+    };
+    assert!(
+        tls.matches(": ").count() >= 1 && tls.len() > "client error (Connect)".len(),
+        "{tls}"
+    );
+    let Err(TransportError::Connection(ws)) = transport.connect(&format!("wss://{addr}/")).await
+    else {
+        panic!("wss to a plain server succeeded");
+    };
+    assert!(ws.contains("InvalidContentType"), "{ws}");
+}

@@ -1,0 +1,183 @@
+//! The native [`Transport`]: `tokio-tungstenite` for the relay's WebSocket
+//! and `hyper` for HTTP, both over rustls with the OS's root certificates.
+//!
+//! Trust: the Python runtime's WebSocket (`websockets`) trusts the OS's
+//! store too; its REST client (`httpx`) trusts certifi's copy of Mozilla's
+//! list. Here both use the OS's store, which a host can extend for a relay
+//! behind a private CA; the Rust copy of Mozilla's list (`webpki-roots`) is
+//! under a licence the workspace doesn't take. Frames and bodies stop at
+//! [`MAX_BODY`], as the Python link's `max_size` does. Plain `ws://` and
+//! `http://` reach only a relay on this machine
+//! ([`crate::relay::check_relay_url`]).
+//!
+//! Not here yet: the HTTP proxy the Python runtime takes from the
+//! environment off loopback.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+
+use super::transport::{Connection, HttpRequest, HttpResponse, Transport, TransportError};
+
+/// The largest frame or HTTP body read: the relay's frame cap (4 MiB).
+pub const MAX_BODY: usize = 4 << 20;
+/// How long a TCP connection may take to open.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Https = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// The network through the host's own sockets.
+#[derive(Debug, Clone)]
+pub struct NativeTransport {
+    http: Https,
+    /// The one TLS configuration, on the ring provider, for the WebSocket
+    /// and HTTP alike: never the process's default provider, which another
+    /// crate linking aws-lc would make ambiguous.
+    tls: Arc<rustls::ClientConfig>,
+}
+
+/// `e` and every error under it, so a failure says why ("client error
+/// (Connect): … certificate …"), not only that it failed.
+fn chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let more = cause.to_string();
+        if !text.contains(&more) {
+            text.push_str(": ");
+            text.push_str(&more);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+impl NativeTransport {
+    /// A transport with the OS's root certificates.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Connection`] if no root certificate can be loaded.
+    pub fn new() -> Result<Self, TransportError> {
+        use hyper_rustls::ConfigBuilderExt as _;
+
+        let failed = |e: &(dyn std::error::Error + 'static)| TransportError::Connection(chain(e));
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| failed(&e))?
+            .with_native_roots()
+            .map_err(|e| failed(&e))?
+            .with_no_client_auth(),
+        );
+        let mut tcp = HttpConnector::new();
+        tcp.enforce_http(false);
+        tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config((*tls).clone())
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(tcp);
+        Ok(Self {
+            http: Client::builder(TokioExecutor::new()).build(https),
+            tls,
+        })
+    }
+}
+
+/// A WebSocket the native transport opened.
+#[derive(Debug)]
+pub struct NativeConnection {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl Connection for NativeConnection {
+    async fn send(&mut self, frame: String) -> Result<(), TransportError> {
+        self.ws
+            .send(Message::text(frame))
+            .await
+            .map_err(|e| TransportError::Connection(chain(&e)))
+    }
+
+    /// Cancel-safe: `next` takes nothing from the stream until it yields.
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        loop {
+            match self.ws.next().await {
+                None | Some(Ok(Message::Close(_))) => return Ok(None),
+                Some(Ok(Message::Text(text))) => return Ok(Some(text.as_str().to_owned())),
+                // Pings are answered by the library; the relay sends no
+                // binary frames (SPEC §8.2).
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(TransportError::Connection(chain(&e))),
+            }
+        }
+    }
+}
+
+impl Transport for NativeTransport {
+    type Conn = NativeConnection;
+
+    fn connect(
+        &self,
+        url: &str,
+    ) -> impl Future<Output = Result<Self::Conn, TransportError>> + Send {
+        let url = url.to_owned();
+        let tls = Connector::Rustls(Arc::clone(&self.tls));
+        async move {
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MAX_BODY))
+                .max_frame_size(Some(MAX_BODY));
+            let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+                url,
+                Some(config),
+                true,
+                Some(tls),
+            )
+            .await
+            .map_err(|e| TransportError::Connection(chain(&e)))?;
+            Ok(NativeConnection { ws })
+        }
+    }
+
+    fn request(
+        &self,
+        request: HttpRequest,
+    ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
+        let http = self.http.clone();
+        async move {
+            let failed = |e: &(dyn std::error::Error + 'static)| TransportError::Request(chain(e));
+            let mut builder = hyper::Request::builder()
+                .method(request.method.as_str())
+                .uri(request.url.as_str());
+            for (name, value) in &request.headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            let req = builder
+                .body(Full::new(Bytes::from(request.body)))
+                .map_err(|e| failed(&e))?;
+            let response = http.request(req).await.map_err(|e| failed(&e))?;
+            let status = response.status().as_u16();
+            let body = Limited::new(response.into_body(), MAX_BODY)
+                .collect()
+                .await
+                .map_err(|e| failed(&*e))?
+                .to_bytes()
+                .to_vec();
+            Ok(HttpResponse { status, body })
+        }
+    }
+}

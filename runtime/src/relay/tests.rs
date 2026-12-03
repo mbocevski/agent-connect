@@ -1,0 +1,1012 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use agentconnect_core::Identity;
+use agentconnect_core::clock::FakeClock;
+use agentconnect_core::rng::Rng;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
+
+use super::*;
+use crate::platform::{HttpResponse, ManualTimer, MemoryTransport, Peer, TransportError};
+
+const URL: &str = "wss://relay.example.org/v0/ws";
+const HOST: &str = "relay.example.org";
+
+struct World {
+    clock: Arc<FakeClock>,
+    timer: Arc<ManualTimer>,
+    instance: Arc<Instance>,
+    rng: Rng,
+}
+
+fn world(label: &str) -> World {
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let rng = Rng::for_test(label);
+    let instance = Identity::generate(&rng)
+        .unwrap()
+        .create_instance(&rng, clock.as_ref())
+        .unwrap();
+    World {
+        timer: Arc::new(ManualTimer::new(Arc::clone(&clock))),
+        clock,
+        instance: Arc::new(instance),
+        rng,
+    }
+}
+
+type Link = RelayLink<MemoryTransport, ManualTimer>;
+
+/// A link on a memory transport, running; the connections it opens and the
+/// frames it hands over.
+fn running(
+    w: &World,
+) -> (
+    Arc<Link>,
+    UnboundedReceiver<(String, Peer)>,
+    Receiver<Value>,
+) {
+    running_for(w, HOST)
+}
+
+/// [`running`], for a relay host the link signs with.
+fn running_for(
+    w: &World,
+    host: &str,
+) -> (
+    Arc<Link>,
+    UnboundedReceiver<(String, Peer)>,
+    Receiver<Value>,
+) {
+    let (transport, incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, frames) = mpsc::channel(FRAME_QUEUE);
+    let backoff = Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-backoff")).unwrap();
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            host,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            backoff,
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    tokio::spawn(async move { runner.run().await });
+    (link, incoming, frames)
+}
+
+fn nonce(rng: &Rng) -> String {
+    let mut n = [0u8; NONCE_LEN];
+    rng.fill(&mut n).unwrap();
+    b64(&n)
+}
+
+async fn next(peer: &mut Peer) -> Value {
+    serde_json::from_str(&peer.from_runtime.recv().await.unwrap()).unwrap()
+}
+
+fn say(peer: &Peer, frame: &Value) {
+    peer.to_runtime.send(frame.to_string()).unwrap();
+}
+
+/// Accept the next connection and run the handshake to `ready`.
+async fn accept(w: &World, incoming: &mut UnboundedReceiver<(String, Peer)>) -> Peer {
+    let (url, mut peer) = incoming.recv().await.unwrap();
+    assert_eq!(url, URL);
+    say(&peer, &json!({"t": "challenge", "nonce": nonce(&w.rng)}));
+    let auth = next(&mut peer).await;
+    assert_eq!(auth["t"], "auth");
+    assert_eq!(auth["sig_key"], b64(&w.instance.public_key()));
+    assert_eq!(
+        b64_decode(auth["sig"].as_str().unwrap(), "sig")
+            .unwrap()
+            .len(),
+        64
+    );
+    say(
+        &peer,
+        &json!({"t": "ready", "mailbox_id": w.instance.mailbox_id()}),
+    );
+    peer
+}
+
+#[tokio::test]
+async fn it_authenticates_then_hands_frames_over_with_the_drain_flag() {
+    let w = world("relay-auth");
+    let (link, mut incoming, mut frames) = running(&w);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    assert!(link.connected() && link.draining());
+    assert_eq!(link.connections(), 1);
+
+    say(&peer, &json!({"t": "deliver", "seq": 1}));
+    say(&peer, &json!({"t": "drained"}));
+    say(&peer, &json!({"t": "deliver", "seq": 2}));
+    // Frames the relay can't send: dropped, not passed on.
+    peer.to_runtime.send("[1]".into()).unwrap();
+    peer.to_runtime.send("not json".into()).unwrap();
+    say(&peer, &json!({"t": CAUGHT_UP}));
+    say(&peer, &json!({"t": "deliver", "seq": 3}));
+
+    assert_eq!(
+        frames.recv().await.unwrap(),
+        json!({"t": "deliver", "seq": 1, DRAIN_KEY: true})
+    );
+    assert_eq!(
+        frames.recv().await.unwrap(),
+        json!({"t": CAUGHT_UP, "connection": 1})
+    );
+    assert_eq!(
+        frames.recv().await.unwrap(),
+        json!({"t": "deliver", "seq": 2, DRAIN_KEY: false})
+    );
+    assert_eq!(
+        frames.recv().await.unwrap(),
+        json!({"t": "deliver", "seq": 3, DRAIN_KEY: false})
+    );
+    assert!(!link.draining());
+    link.stop();
+}
+
+#[tokio::test]
+async fn a_request_gets_its_own_answer_and_others_pass_on() {
+    let w = world("relay-request");
+    let (link, mut incoming, mut frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+
+    let sent = Arc::new(AtomicU64::new(0));
+    let asking = Arc::clone(&link);
+    let counter = Arc::clone(&sent);
+    let ok = tokio::spawn(async move {
+        asking
+            .request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    // An answer for nobody waiting goes to the engine.
+    say(&peer, &json!({"t": "accepted", "msg_id": "other"}));
+    say(&peer, &json!({"t": "accepted", "msg_id": "m1"}));
+    assert_eq!(ok.await.unwrap().unwrap()["msg_id"], "m1");
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    assert_eq!(frames.recv().await.unwrap()["msg_id"], "other");
+
+    let asking = Arc::clone(&link);
+    let refused = tokio::spawn(async move {
+        asking
+            .request(&json!({"t": "send", "msg_id": "m2"}), "m2", || {})
+            .await
+    });
+    next(&mut peer).await;
+    say(
+        &peer,
+        &json!({"t": "error", "msg_id": "m2", "code": "epoch_conflict", "detail": "behind", "current_epoch": 7}),
+    );
+    assert_eq!(
+        refused.await.unwrap(),
+        Err(RelayError::Refused {
+            code: "epoch_conflict".into(),
+            detail: "behind".into(),
+            current_epoch: Some(7),
+            retry_after: None,
+        })
+    );
+    link.stop();
+}
+
+#[tokio::test]
+async fn a_dropped_link_fails_what_waits_then_reconnects_after_the_backoff() {
+    let w = world("relay-drop");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+
+    let asking = Arc::clone(&link);
+    let waiting = tokio::spawn(async move {
+        asking
+            .request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+            .await
+    });
+    next(&mut peer).await;
+    drop(peer); // the relay goes away
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(RelayError::NotConnected(_))
+    ));
+    assert!(!link.connected());
+    assert!(matches!(
+        link.send(&json!({"t": "ack"})).await,
+        Err(RelayError::NotConnected(_))
+    ));
+
+    // Nothing reconnects before the backoff's delay.
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert!(incoming.try_recv().is_err());
+    w.timer.advance(Duration::from_secs(1));
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    assert_eq!(link.connections(), 2);
+    assert!(link.draining(), "a new drain on every connection");
+    link.stop();
+}
+
+#[tokio::test]
+async fn a_bad_handshake_is_never_up_and_tries_again() {
+    for bad in [
+        json!({"t": "ready"}),
+        json!({"t": "challenge"}),
+        json!({"t": "challenge", "nonce": "***"}),
+        json!({"t": "challenge", "nonce": b64(&[1, 2, 3])}),
+    ] {
+        let w = world("relay-bad-handshake");
+        let (link, mut incoming, _frames) = running(&w);
+        let (_, peer) = incoming.recv().await.unwrap();
+        say(&peer, &bad);
+        reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+        assert!(!link.connected(), "{bad}");
+        assert_eq!(link.connections(), 0);
+        link.stop();
+    }
+
+    // A `ready` for another mailbox is a failed authentication.
+    let w = world("relay-wrong-mailbox");
+    let (link, mut incoming, _frames) = running(&w);
+    let (_, mut peer) = incoming.recv().await.unwrap();
+    say(&peer, &json!({"t": "challenge", "nonce": nonce(&w.rng)}));
+    next(&mut peer).await;
+    say(&peer, &json!({"t": "ready", "mailbox_id": "someone-else"}));
+    reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+    assert!(!link.connected());
+    assert_eq!(link.connections(), 0);
+    link.stop();
+}
+
+/// The link opens a new connection within the backoff's cap: the refusal
+/// ended the handshake, not [`REQUEST_TIMEOUT`] running out.
+async fn reconnects_before_the_answer_timeout(
+    w: &World,
+    incoming: &mut UnboundedReceiver<(String, Peer)>,
+) {
+    for _ in 0..9 {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        if incoming.try_recv().is_ok() {
+            return;
+        }
+        w.timer.advance(Duration::from_secs(1));
+    }
+    panic!("no new connection within the backoff's cap");
+}
+
+#[tokio::test]
+async fn a_request_with_no_answer_times_out_as_not_connected() {
+    let w = world("relay-timeout");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let asking = Arc::clone(&link);
+    let waiting = tokio::spawn(async move {
+        asking
+            .request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+            .await
+    });
+    next(&mut peer).await;
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    w.timer.advance(REQUEST_TIMEOUT);
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(RelayError::NotConnected(_))
+    ));
+    link.stop();
+}
+
+#[tokio::test]
+async fn kick_drops_the_connection_and_stop_ends_the_link() {
+    let w = world("relay-kick");
+    let (link, mut incoming, _frames) = running(&w);
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    link.kick();
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!link.connected());
+    link.stop();
+    w.timer.advance(Duration::from_secs(8));
+    tokio::task::yield_now().await;
+    assert!(incoming.try_recv().is_err(), "stopped: no new connection");
+}
+
+// -- REST -----------------------------------------------------------------
+
+type Rest = RelayRest<MemoryTransport, ManualTimer>;
+
+fn rest(
+    w: &World,
+    last_ts: u64,
+    answer: impl Fn(&HttpRequest) -> Result<HttpResponse, TransportError> + Send + Sync + 'static,
+) -> (Rest, Arc<Mutex<Vec<u64>>>) {
+    let stored = Arc::new(Mutex::new(Vec::new()));
+    let keep = Arc::clone(&stored);
+    let (transport, _incoming) = MemoryTransport::new(answer);
+    let r = RelayRest::new(
+        "https://relay.example.org/",
+        HOST,
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        Arc::new(transport),
+        last_ts,
+        Some(Box::new(move |ts| keep.lock().unwrap().push(ts))),
+    )
+    .unwrap();
+    (r, stored)
+}
+
+// A responder's answer: every responder returns a `Result`.
+#[allow(clippy::unnecessary_wraps)]
+fn json_answer(status: u16, body: &Value) -> Result<HttpResponse, TransportError> {
+    Ok(HttpResponse {
+        status,
+        body: body.to_string().into_bytes(),
+    })
+}
+
+#[test]
+fn rest_ts_is_strictly_increasing_stored_and_reset_when_far_ahead() {
+    let w = world("rest-ts");
+    let now = unix_seconds(w.clock.as_ref());
+    let (r, stored) = rest(&w, 0, |_| json_answer(200, &json!({})));
+    assert_eq!(r.next_ts(), now);
+    assert_eq!(r.next_ts(), now + 1, "never the same ts twice");
+    assert_eq!(*stored.lock().unwrap(), [now, now + 1]);
+
+    // A restart in the same second starts above the last one stored.
+    let (r, _) = rest(&w, now + 5, |_| json_answer(200, &json!({})));
+    assert_eq!(r.next_ts(), now + 6);
+    // One far ahead of the clock (it was wrong once) is dropped.
+    let (r, _) = rest(&w, now + REST_TS_LEAD_SECS + 10, |_| {
+        json_answer(200, &json!({}))
+    });
+    assert_eq!(r.next_ts(), now);
+}
+
+#[tokio::test]
+async fn rest_calls_are_signed_and_their_errors_mapped() {
+    let w = world("rest-calls");
+    let (r, _) = rest(&w, 0, |req| match req.method.as_str() {
+        "POST" => json_answer(201, &json!({"status": "open"})),
+        "GET" => json_answer(404, &json!({"code": "invite_not_open", "detail": "gone"})),
+        _ => Ok(HttpResponse {
+            status: 502,
+            body: b"<html>".to_vec(),
+        }),
+    });
+    let meta = Map::from_iter([("invite_id".to_owned(), json!("i"))]);
+    assert_eq!(r.create_invite(meta).await.unwrap()["status"], "open");
+    assert_eq!(
+        r.invite_meta("i").await,
+        Err(RelayError::refused("invite_not_open", "gone"))
+    );
+    assert_eq!(r.close_door("d").await.unwrap_err().code(), "internal");
+
+    let sent = r.transport.requests();
+    let posted = &sent[0];
+    assert_eq!(posted.url, "https://relay.example.org/v0/invites");
+    let auth = &posted
+        .headers
+        .iter()
+        .find(|(k, _)| k == "authorization")
+        .unwrap()
+        .1;
+    let parts: Vec<&str> = auth
+        .strip_prefix("AgentConnect-Ed25519 ")
+        .unwrap()
+        .split('.')
+        .collect();
+    assert_eq!(parts[0], b64(&w.instance.public_key()));
+    assert_eq!(b64_decode(parts[2], "sig").unwrap().len(), 64);
+    let body: Value = serde_json::from_slice(&posted.body).unwrap();
+    assert_eq!(body["inviter_mailbox"], w.instance.mailbox_id());
+    // GET is unsigned.
+    assert!(sent[1].headers.iter().all(|(k, _)| k != "authorization"));
+
+    let (r, _) = rest(&w, 0, |_| Err(TransportError::Request("refused".into())));
+    assert_eq!(
+        r.revoke_invite("i").await.unwrap_err().code(),
+        "relay_unreachable"
+    );
+    let (r, _) = rest(&w, 0, |_| {
+        Ok(HttpResponse {
+            status: 200,
+            body: b"[]".to_vec(),
+        })
+    });
+    assert_eq!(
+        r.revoke_invite("i").await.unwrap_err().code(),
+        "bad_response"
+    );
+}
+
+#[tokio::test]
+async fn a_restarting_relay_is_signed_again_once_after_its_wait() {
+    let w = world("rest-restart");
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&calls);
+    let (r, stored) = rest(&w, 0, move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            json_answer(429, &json!({"code": "rate_limited", "retry_after": 5}))
+        } else {
+            json_answer(201, &json!({"door_id": "d"}))
+        }
+    });
+    let r = Arc::new(r);
+    let calling = Arc::clone(&r);
+    let door = tokio::spawn(async move { calling.create_door("d", 9).await });
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "waits before signing again"
+    );
+    w.timer.advance(Duration::from_secs(5));
+    assert_eq!(door.await.unwrap().unwrap()["door_id"], "d");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let ts = stored.lock().unwrap().clone();
+    assert!(ts[1] > ts[0], "a fresh signature");
+
+    // Too long a wait, or another code: no retry.
+    for answer in [
+        json!({"code": "rate_limited", "retry_after": RESTART_RETRY_MAX_SECS + 1}),
+        json!({"code": "quota_exceeded", "retry_after": 5}),
+    ] {
+        let (r, _) = rest(&w, 0, move |_| json_answer(429, &answer));
+        assert!(r.close_door("d").await.is_err());
+        assert_eq!(r.transport.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_handshake_that_goes_wrong_ends_the_connection() {
+    // The relay says nothing: the handshake gives up after the timeout.
+    let w = world("relay-silent");
+    let (link, mut incoming, _frames) = running(&w);
+    let (_, _silent) = incoming.recv().await.unwrap();
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    w.timer.advance(REQUEST_TIMEOUT);
+    reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+    assert_eq!(link.connections(), 0);
+    link.stop();
+
+    // A first frame that isn't JSON, or isn't an object.
+    for raw in ["not json", "[1]"] {
+        let w = world("relay-unparsable");
+        let (link, mut incoming, _frames) = running(&w);
+        let (_, peer) = incoming.recv().await.unwrap();
+        peer.to_runtime.send(raw.into()).unwrap();
+        reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+        link.stop();
+    }
+
+    // The relay closes before the answer to its challenge.
+    let w = world("relay-closed");
+    let (link, mut incoming, _frames) = running(&w);
+    let (
+        _,
+        Peer {
+            to_runtime,
+            from_runtime,
+        },
+    ) = incoming.recv().await.unwrap();
+    drop(from_runtime);
+    to_runtime
+        .send(json!({"t": "challenge", "nonce": nonce(&w.rng)}).to_string())
+        .unwrap();
+    reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+    link.stop();
+
+    // A relay host the core can't sign for.
+    let w = world("relay-bad-host");
+    let (link, mut incoming, _frames) = running_for(&w, "");
+    let (_, peer) = incoming.recv().await.unwrap();
+    say(&peer, &json!({"t": "challenge", "nonce": nonce(&w.rng)}));
+    reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+    assert_eq!(link.connections(), 0);
+    link.stop();
+}
+
+#[tokio::test]
+async fn nobody_to_connect_to_is_a_broken_link_that_tries_again() {
+    let w = world("relay-nobody");
+    let (link, incoming, _frames) = running(&w);
+    drop(incoming); // the memory transport now refuses every connect
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!link.connected());
+    assert!(matches!(
+        link.request(&json!({"t": "send"}), "m", || {}).await,
+        Err(RelayError::NotConnected(_))
+    ));
+    link.stop();
+}
+
+#[tokio::test]
+async fn a_write_that_fails_takes_the_link_down() {
+    let w = world("relay-write");
+    let (link, mut incoming, _frames) = running(&w);
+    let Peer {
+        to_runtime,
+        mut from_runtime,
+    } = incoming.recv().await.unwrap().1;
+    to_runtime
+        .send(json!({"t": "challenge", "nonce": nonce(&w.rng)}).to_string())
+        .unwrap();
+    from_runtime.recv().await.unwrap();
+    to_runtime
+        .send(json!({"t": "ready", "mailbox_id": w.instance.mailbox_id()}).to_string())
+        .unwrap();
+    link.wait_connected().await;
+    drop(from_runtime); // the relay's end stops reading
+    assert!(matches!(
+        link.send(&json!({"t": "ack"})).await,
+        Err(RelayError::NotConnected(_))
+    ));
+    while link.connected() {
+        tokio::task::yield_now().await;
+    }
+    link.stop();
+}
+
+#[tokio::test]
+async fn an_error_frame_with_odd_fields_is_still_a_refusal() {
+    let w = world("relay-odd-error");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let asking = Arc::clone(&link);
+    let refused = tokio::spawn(async move {
+        asking
+            .request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+            .await
+    });
+    next(&mut peer).await;
+    say(
+        &peer,
+        &json!({"t": "error", "msg_id": "m", "code": 5, "detail": null}),
+    );
+    assert_eq!(refused.await.unwrap(), Err(RelayError::refused("5", "")));
+    link.stop();
+}
+
+#[test]
+fn errors_and_clients_say_little() {
+    assert_eq!(RelayError::NotConnected("x".into()).code(), "not_connected");
+    let w = world("relay-debug");
+    let (link, _incoming, _frames) = {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        running(&w)
+    };
+    let shown = format!("{link:?}");
+    assert!(
+        shown.contains(URL) && !shown.contains(&w.instance.mailbox_id()),
+        "{shown}"
+    );
+    let (r, _) = rest(&w, 0, |_| json_answer(200, &json!({})));
+    let shown = format!("{r:?}");
+    assert!(
+        shown.contains("https://relay.example.org") && !shown.contains("Ed25519"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn rest_edges_an_empty_body_a_host_it_cant_sign_for_and_no_answer() {
+    let w = world("rest-edges");
+    let (r, _) = rest(&w, 0, |_| {
+        Ok(HttpResponse {
+            status: 204,
+            body: Vec::new(),
+        })
+    });
+    assert_eq!(r.revoke_invite("i").await, Ok(()));
+
+    let (transport, _incoming) = MemoryTransport::new(|_| json_answer(200, &json!({})));
+    let unsignable = RelayRest::new(
+        "https://relay.example.org",
+        "",
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        Arc::new(transport),
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        unsignable.close_door("d").await.unwrap_err().code(),
+        "bad_request"
+    );
+
+    let hanging = RelayRest::new(
+        "https://relay.example.org",
+        HOST,
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        Arc::new(Hanging),
+        0,
+        None,
+    )
+    .unwrap();
+    let hanging = Arc::new(hanging);
+    let calling = Arc::clone(&hanging);
+    let call = tokio::spawn(async move { calling.invite_meta("i").await });
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    w.timer.advance(REQUEST_TIMEOUT);
+    assert_eq!(
+        call.await.unwrap(),
+        Err(RelayError::refused("relay_unreachable", "timeout"))
+    );
+}
+
+/// A transport whose requests are never answered.
+struct Hanging;
+
+impl crate::platform::Transport for Hanging {
+    type Conn = crate::platform::MemoryConnection;
+
+    fn connect(
+        &self,
+        _url: &str,
+    ) -> impl std::future::Future<Output = Result<Self::Conn, TransportError>> + Send {
+        std::future::pending()
+    }
+
+    fn request(
+        &self,
+        _request: HttpRequest,
+    ) -> impl std::future::Future<Output = Result<HttpResponse, TransportError>> + Send {
+        std::future::pending()
+    }
+}
+
+#[test]
+fn a_relay_url_is_secure_unless_the_relay_is_this_machine() {
+    for ok in [
+        "wss://relay.example.org/v0/ws",
+        "wss://user@relay.example.org:8443/v0/ws",
+        "ws://localhost:8080/v0/ws",
+        "ws://127.0.0.1:8080/v0/ws",
+        "ws://[::1]:8080/v0/ws",
+    ] {
+        assert_eq!(check_relay_url(ok, "wss", "ws"), Ok(()), "{ok}");
+    }
+    for bad in [
+        "ws://relay.example.org/v0/ws",
+        "ws://10.0.0.1/v0/ws",
+        "ws://127.0.0.2/v0/ws",
+        "ws://localhost.example.org/v0/ws",
+        "https://relay.example.org/v0/ws",
+        "wss:///v0/ws",
+        "relay.example.org",
+    ] {
+        assert_eq!(
+            check_relay_url(bad, "wss", "ws").unwrap_err().code(),
+            "bad_relay_url",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        check_relay_url("http://127.0.0.1:8080", "https", "http"),
+        Ok(())
+    );
+    assert!(check_relay_url("http://relay.example.org", "https", "http").is_err());
+
+    // Neither client can be made for one.
+    let w = world("relay-url");
+    let (transport, _incoming) = MemoryTransport::new(|_| json_answer(200, &json!({})));
+    let transport = Arc::new(transport);
+    let (frames, _rx) = mpsc::channel(1);
+    let link = RelayLink::new(
+        "ws://relay.example.org/v0/ws",
+        HOST,
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        Arc::clone(&transport),
+        Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-url-backoff")).unwrap(),
+        frames,
+    );
+    assert_eq!(link.unwrap_err().code(), "bad_relay_url");
+    let rest = RelayRest::new(
+        "http://relay.example.org",
+        HOST,
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        transport,
+        0,
+        None,
+    );
+    assert_eq!(rest.unwrap_err().code(), "bad_relay_url");
+}
+
+#[tokio::test]
+async fn a_full_channel_holds_the_link_and_loses_nothing() {
+    let w = world("relay-full");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, mut frames) = mpsc::channel(2);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-full-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    let running = tokio::spawn(async move { runner.run().await });
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for seq in 0..10 {
+        say(&peer, &json!({"t": "deliver", "seq": seq}));
+    }
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    // Two wait in the channel; the link holds the third and reads no more.
+    assert_eq!(frames.len(), 2);
+    for seq in 0..10 {
+        assert_eq!(frames.recv().await.unwrap()["seq"], seq);
+    }
+    // And a link held by a full channel still stops.
+    for seq in 0..5 {
+        say(&peer, &json!({"t": "deliver", "seq": seq}));
+    }
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    link.stop();
+    running.await.unwrap();
+}
+
+/// While the engine is full only the socket read waits: frames still go
+/// out, and a request ends within [`REQUEST_TIMEOUT`] even when its answer
+/// is stuck behind the full channel.
+#[tokio::test]
+async fn a_full_engine_holds_only_the_read() {
+    let w = world("relay-full-writes");
+    let (link, mut incoming, frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for n in 0..FRAME_QUEUE + 50 {
+        say(&peer, &json!({"t": "deliver", "n": n}));
+    }
+    for _ in 0..2000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(frames.len(), FRAME_QUEUE);
+
+    // An ack is written at once.
+    link.send(&json!({"t": "ack", "n": 0})).await.unwrap();
+    assert_eq!(next(&mut peer).await["t"], "ack");
+
+    // A request is written, and its answer waits behind the full channel:
+    // it ends at the deadline all the same.
+    let l = Arc::clone(&link);
+    let req = tokio::spawn(async move {
+        l.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    say(&peer, &json!({"t": "accepted", "msg_id": "m1"}));
+    for _ in 0..2000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!req.is_finished());
+    w.timer.advance(REQUEST_TIMEOUT);
+    let got = req.await.unwrap();
+    assert_eq!(
+        got,
+        Err(RelayError::NotConnected("no reply from relay".into()))
+    );
+    drop(frames);
+    link.stop();
+}
+
+/// An engine that acks each frame it takes, through a drain larger than
+/// the channel: every frame is handled and every ack reaches the relay.
+#[tokio::test]
+async fn an_engine_that_acks_each_frame_handles_a_large_drain() {
+    let w = world("relay-acking");
+    let (link, mut incoming, mut frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let l = Arc::clone(&link);
+    let handled = Arc::new(AtomicU64::new(0));
+    let h = Arc::clone(&handled);
+    let engine = tokio::spawn(async move {
+        while let Some(f) = frames.recv().await {
+            l.send(&json!({"t": "ack", "n": f["n"]})).await.unwrap();
+            h.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    for n in 0..1000 {
+        say(&peer, &json!({"t": "deliver", "n": n}));
+    }
+    for n in 0..1000 {
+        assert_eq!(next(&mut peer).await["n"], n);
+    }
+    assert_eq!(handled.load(Ordering::SeqCst), 1000);
+    link.stop();
+    engine.abort();
+}
+
+#[test]
+fn a_refused_relay_url_shows_no_userinfo_path_or_query() {
+    let err = check_relay_url("ws://user:pw@relay.example.org:8080/v0/ws?t=x", "wss", "ws")
+        .unwrap_err()
+        .to_string();
+    assert!(err.ends_with(": ws://relay.example.org:8080"), "{err}");
+    for hidden in ["user", "pw", "/v0", "t=x"] {
+        assert!(!err.contains(hidden), "{err}");
+    }
+    let err = check_relay_url("user:pw@relay.example.org", "wss", "ws").unwrap_err();
+    assert_eq!(err.to_string(), "bad_relay_url: not a URL");
+}
+
+/// An engine that dropped its end: its frames are dropped, and answers
+/// still reach their requests.
+#[tokio::test]
+async fn a_gone_engine_drops_its_frames_and_answers_still_arrive() {
+    let w = world("relay-engine-gone");
+    let (link, mut incoming, frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    drop(frames);
+    // The first fills the slot the link already held; the second finds the
+    // engine gone.
+    say(&peer, &json!({"t": "deliver", "n": 0}));
+    say(&peer, &json!({"t": "deliver", "n": 1}));
+    let l = Arc::clone(&link);
+    let req = tokio::spawn(async move {
+        l.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    say(&peer, &json!({"t": "accepted", "msg_id": "m1"}));
+    assert_eq!(req.await.unwrap().unwrap()["t"], "accepted");
+    link.stop();
+}
+
+/// A frame queued as the link stops is never written, and says so; a
+/// request whose waiter another request for its `msg_id` replaced ends.
+#[tokio::test]
+async fn frames_the_link_drops_end_their_callers() {
+    let w = world("relay-dropped");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+
+    let (l1, l2) = (Arc::clone(&link), Arc::clone(&link));
+    let first = tokio::spawn(async move {
+        l1.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    let second = tokio::spawn(async move {
+        l2.request(&json!({"t": "send", "msg_id": "m1"}), "m1", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m1");
+    let down = Err(RelayError::NotConnected("relay link is down".into()));
+    assert_eq!(first.await.unwrap(), down);
+    // Both end; callers never run two requests with one `msg_id` at once.
+    assert_eq!(second.await.unwrap(), down);
+
+    // Queued, then stopped before the link runs again: the stop comes first.
+    let frame = json!({"t": "ack"});
+    let mut ack = Box::pin(link.send(&frame));
+    let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(ack.as_mut().poll(cx))).await;
+    assert!(polled.is_pending());
+    link.stop();
+    assert_eq!(ack.await, down.map(|_: Value| ()));
+}
+
+/// A connection that writes the handshake, then never finishes a write:
+/// a socket stuck under the relay's backpressure.
+struct Stuck(crate::platform::MemoryConnection, usize);
+
+impl Connection for Stuck {
+    async fn send(&mut self, frame: String) -> Result<(), TransportError> {
+        if self.1 == 0 {
+            return std::future::pending().await;
+        }
+        self.1 -= 1;
+        self.0.send(frame).await
+    }
+
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        self.0.recv().await
+    }
+}
+
+struct StuckTransport(MemoryTransport);
+
+impl Transport for StuckTransport {
+    type Conn = Stuck;
+
+    async fn connect(&self, url: &str) -> Result<Stuck, TransportError> {
+        self.0.connect(url).await.map(|c| Stuck(c, 1))
+    }
+
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.0.request(request).await
+    }
+}
+
+/// A write the connection never finishes ends at the deadline: `send()`
+/// never waits longer than [`REQUEST_TIMEOUT`].
+#[tokio::test]
+async fn a_write_that_never_finishes_ends_at_the_deadline() {
+    let w = world("relay-stuck");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, _frames) = mpsc::channel(FRAME_QUEUE);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(StuckTransport(transport)),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-stuck-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    tokio::spawn(async move { runner.run().await });
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let l = Arc::clone(&link);
+    let sent = tokio::spawn(async move { l.send(&json!({"t": "ack"})).await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!sent.is_finished());
+    w.timer.advance(REQUEST_TIMEOUT);
+    assert_eq!(
+        sent.await.unwrap(),
+        Err(RelayError::NotConnected("relay write timed out".into()))
+    );
+}
