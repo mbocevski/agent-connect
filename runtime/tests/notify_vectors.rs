@@ -5,14 +5,19 @@
 //! is `daemon/tests/test_runtime_vectors.py`.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agentconnect_core::clock::FakeClock;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::backoff::Backoff;
+use agentconnect_runtime::delivery::{
+    Adapter, BoxFuture as Handing, Gate, Handlers, Handover, Outcome, Settings, View,
+};
 use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
 use agentconnect_runtime::notify::{Marks, Notifying, Row, Settled, Workers, notify_group, start};
+use agentconnect_runtime::platform::ManualTimer;
 use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::Value;
 
@@ -40,8 +45,54 @@ fn strings(v: &Value) -> Vec<String> {
 /// A stand-in runtime answering from the case, recording every call.
 struct Fake<'a> {
     case: &'a Value,
-    calls: Mutex<Vec<String>>,
-    answers: Mutex<HashMap<String, Vec<Value>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+    answers: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    handlers: Arc<Handlers<Arc<FakeClock>, Arc<ManualTimer>>>,
+}
+
+/// The adapter "a", recording each event handed to it in the fake's calls
+/// and answering from its `on_event` answers ("raise": it raised).
+struct Recorder {
+    calls: Arc<Mutex<Vec<String>>>,
+    answers: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+}
+
+impl Adapter for Recorder {
+    fn name(&self) -> &'static str {
+        "a"
+    }
+
+    fn deliver(&self, _: &View, _: &Json) -> Handover {
+        unreachable!("no deliveries here")
+    }
+
+    fn on_event(&self, view: Option<&View>, event: &Event) -> Handover {
+        let shown = view.map_or_else(|| "None".to_owned(), sorted);
+        let data = pyjson::dumps_sorted(&event.data);
+        let line = format!(
+            "on_event:a:{shown}:{}:{}:{data}:{}",
+            event.kind,
+            py(event.group_id.as_deref()),
+            event.event_id
+        );
+        self.calls.lock().unwrap().push(line);
+        let raised = {
+            let mut answers = self.answers.lock().unwrap();
+            match answers.get_mut("on_event") {
+                Some(queue) if !queue.is_empty() => queue.remove(0) == "raise",
+                _ => false,
+            }
+        };
+        let outcome = if raised { Outcome::Retry } else { Outcome::Ack };
+        Handover {
+            outcome: Box::pin(async move { outcome }),
+            stopped: Box::pin(async {}),
+        }
+    }
+
+    fn idle(&self) -> Handing<()> {
+        Box::pin(async {})
+    }
 }
 
 impl<'a> Fake<'a> {
@@ -52,10 +103,20 @@ impl<'a> Fake<'a> {
             .iter()
             .map(|(k, v)| (k.clone(), v.as_array().unwrap().clone()))
             .collect();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::new(Mutex::new(answers));
+        let recorder: Arc<dyn Adapter> = Arc::new(Recorder {
+            calls: calls.clone(),
+            answers: answers.clone(),
+        });
+        let clock = Arc::new(FakeClock::default());
+        let timer = Arc::new(ManualTimer::new(clock.clone()));
+        let gate = Gate::new(clock, timer, Settings::default()).unwrap();
         Self {
             case,
-            calls: Mutex::new(Vec::new()),
-            answers: Mutex::new(answers),
+            calls,
+            answers,
+            handlers: Handlers::new(recorder, gate),
         }
     }
 
@@ -110,6 +171,9 @@ impl Marks for Fake<'_> {
 }
 
 impl Notifying for Fake<'_> {
+    type Clock = Arc<FakeClock>;
+    type Timer = Arc<ManualTimer>;
+
     fn unnotified_groups(&self) -> Result<Vec<Option<String>>, Failure> {
         let got = self.ask("unnotified_groups".into(), "unnotified_groups")?;
         Ok(got
@@ -160,24 +224,9 @@ impl Notifying for Fake<'_> {
         Ok(Some(got).filter(|g| !g.is_null()))
     }
 
-    fn on_event<'a>(
-        &'a self,
-        adapter: &'a str,
-        view: Option<&'a Value>,
-        event: &'a Event,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let shown = view.map_or_else(|| "None".to_owned(), sorted);
-            let data = pyjson::dumps_sorted(&event.data);
-            let line = format!(
-                "on_event:{adapter}:{shown}:{}:{}:{data}:{}",
-                event.kind,
-                py(event.group_id.as_deref()),
-                event.event_id
-            );
-            self.calls.lock().unwrap().push(line);
-            self.answer("on_event") != "raise"
-        })
+    fn handlers(&self, adapter: &str) -> Option<&Handlers<Arc<FakeClock>, Arc<ManualTimer>>> {
+        assert_eq!(adapter, "a");
+        Some(&self.handlers)
     }
 
     fn transaction(

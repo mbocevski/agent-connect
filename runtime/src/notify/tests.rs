@@ -4,14 +4,51 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use std::sync::Arc;
+
+use agentconnect_core::clock::FakeClock;
 use agentconnect_core::rng::Rng;
 
 use super::*;
+use crate::delivery::{Adapter, BoxFuture as Handing, Gate, Handover, Outcome, Settings, View};
+use crate::platform::ManualTimer;
+
+/// An adapter accepting events as `answers` says (`true`: accepted), then
+/// accepting.
+struct Scripted {
+    answers: Mutex<VecDeque<bool>>,
+}
+
+impl Adapter for Scripted {
+    fn name(&self) -> &'static str {
+        "a"
+    }
+    fn deliver(&self, _: &View, _: &Json) -> Handover {
+        unreachable!("no deliveries here")
+    }
+    fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        let accepted = self.answers.lock().unwrap().pop_front().unwrap_or(true);
+        let outcome = if accepted {
+            Outcome::Ack
+        } else {
+            Outcome::Retry
+        };
+        Handover {
+            outcome: Box::pin(async move { outcome }),
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn idle(&self) -> Handing<()> {
+        Box::pin(async {})
+    }
+}
+
+type FakeHandlers = Arc<Handlers<Arc<FakeClock>, Arc<ManualTimer>>>;
 
 /// Group "g"'s events e1 and e2 for adapter "a", which answers from
 /// `answers` (`true`: accepted), then accepts.
 struct Fake {
-    answers: Mutex<VecDeque<bool>>,
+    handlers: FakeHandlers,
     accepted: Mutex<Vec<String>>,
     sleeps: Mutex<Vec<Duration>>,
 }
@@ -35,6 +72,9 @@ impl Marks for Fake {
 }
 
 impl Notifying for Fake {
+    type Clock = Arc<FakeClock>;
+    type Timer = Arc<ManualTimer>;
+
     fn unnotified_groups(&self) -> Result<Vec<Option<String>>, Failure> {
         ok(vec![Some("g".into())])
     }
@@ -63,14 +103,8 @@ impl Notifying for Fake {
     fn view(&self, _: &str) -> Result<Option<Value>, Failure> {
         ok(None)
     }
-    fn on_event<'a>(
-        &'a self,
-        _: &'a str,
-        _: Option<&'a Value>,
-        _: &'a Event,
-    ) -> BoxFuture<'a, bool> {
-        let accepted = self.answers.lock().unwrap().pop_front().unwrap_or(true);
-        Box::pin(async move { accepted })
+    fn handlers(&self, _: &str) -> Option<&Handlers<Arc<FakeClock>, Arc<ManualTimer>>> {
+        Some(&self.handlers)
     }
     fn transaction(
         &self,
@@ -87,8 +121,14 @@ impl Notifying for Fake {
 
 #[tokio::test(flavor = "current_thread")]
 async fn failures_back_off_and_an_accepted_event_resets_the_backoff() {
-    let fake = Fake {
+    let clock = Arc::new(FakeClock::default());
+    let timer = Arc::new(ManualTimer::new(clock.clone()));
+    let gate = Gate::new(clock, timer, Settings::default()).unwrap();
+    let adapter: Arc<dyn Adapter> = Arc::new(Scripted {
         answers: Mutex::new([false, false, false, true, false].into()),
+    });
+    let fake = Fake {
+        handlers: Handlers::new(adapter, gate),
         accepted: Mutex::new(Vec::new()),
         sleeps: Mutex::new(Vec::new()),
     };
