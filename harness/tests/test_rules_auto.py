@@ -660,6 +660,11 @@ async def test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connect
         cluster, monkeypatch, default_adapter="sse", make_adapters=_with(hub)
     )
     live = hub.subscribe(gid, None)
+    # The adapter refuses a delivery while nobody listens (a message of the
+    # join, if it came before the subscription), and the daemon then waits out
+    # a backoff on the fake clock, which holds up the messages behind it in the
+    # group: move the clock past it.
+    await cluster.advance(300)
     msg_id = b.daemon.send_message(gid, {"text": "from bob, in the feed"})
     await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "done")
     await a.daemon.rules.revoke(gid)
