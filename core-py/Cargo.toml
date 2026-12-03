@@ -21,7 +21,7 @@ test-hooks = ["agentconnect-core/test-hooks"]
 
 [dependencies]
 agentconnect-core = { workspace = true, features = ["sqlite"] }
-agentconnect-runtime = { workspace = true, features = ["native"] }
+agentconnect-runtime = { workspace = true, features = ["native", "stand-in"] }
 pyo3.workspace = true
 pyo3-async-runtimes.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal", "time"] }
