@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use agentconnect_relay::SqliteStore;
 use agentconnect_relay::proto::Kind;
 use agentconnect_relay::store::{
-    DirectOutcome, GroupOutcome, GroupSend, Limits, NewMessage, PurgeStats, Store,
+    DeleteWhen, DirectOutcome, GroupOutcome, GroupSend, Limits, NewMessage, PurgeStats, Store,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed};
@@ -492,6 +492,77 @@ async fn a_strangers_flood_leaves_room_and_a_marker_for_a_group_the_member_has_n
     assert!(markers.iter().any(|m| m.contains(GID)));
     assert!(markers.iter().any(|m| m.contains(OTHER)));
     assert_counters(&inspect(&d.path).await).await;
+}
+
+/// The victim's queue for `group` fills until the relay starts an overflow
+/// episode for it (a marker queued, a row in `overflow`).
+async fn overflow(s: &SqliteStore, group_id: &str, adder: &str, victim: &str, limits: &Limits) {
+    let epoch = group(s, group_id, adder, &[victim.to_owned()]).await;
+    let send = Send::new(Kind::Application, group_id, adder, epoch);
+    for i in 0..20 {
+        let id = format!("{group_id}-{i}");
+        if let GroupOutcome::Delivered { overflowed, .. } =
+            send.go(s, &msg(adder, &id, 1000), limits, NOW).await
+            && overflowed == [victim.to_owned()]
+        {
+            return;
+        }
+    }
+    panic!("no overflow episode in {group_id}");
+}
+
+async fn overflow_rows(path: &Path) -> Vec<String> {
+    inspect(path)
+        .await
+        .fetch_all("SELECT group_id FROM overflow ORDER BY group_id")
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+fn small_queues() -> Limits {
+    Limits {
+        non_member_queue_max_bytes: 5_000,
+        ..Limits::default()
+    }
+}
+
+/// T-43: an overflow episode's row goes with its group (the idle sweep here,
+/// and `group.delete` the same way); another group's stays.
+#[tokio::test]
+async fn overflow_rows_go_with_their_group() {
+    let d = db().await;
+    let s = &d.store;
+    let limits = small_queues();
+    let (adder, victim) = (mb(1), mb(2));
+    overflow(s, GID, &adder, &victim, &limits).await;
+    overflow(s, OTHER, &mb(3), &victim, &limits).await;
+    assert_eq!(overflow_rows(&d.path).await, [GID, OTHER]);
+    assert!(
+        s.delete_group(GID, DeleteWhen::IdleSince(NOW))
+            .await
+            .unwrap()
+    );
+    assert_eq!(overflow_rows(&d.path).await, [OTHER]);
+    assert_counters(&inspect(&d.path).await).await;
+}
+
+/// T-43: an overflow episode's row lasts as long as its marker, the queue
+/// TTL, and the purge removes it then, whatever became of the group.
+#[tokio::test]
+async fn overflow_rows_expire_with_the_queue_ttl() {
+    let d = db().await;
+    let s = &d.store;
+    let limits = small_queues();
+    overflow(s, GID, &mb(1), &mb(2), &limits).await;
+    let ttl = u64::try_from(limits.message_ttl.as_millis()).unwrap();
+    let kept = s.purge_expired(NOW + ttl - 1).await.unwrap();
+    assert_eq!((kept.overflows, overflow_rows(&d.path).await.len()), (0, 1));
+    let purged = s.purge_expired(NOW + ttl).await.unwrap();
+    assert_eq!(purged.overflows, 1);
+    assert!(overflow_rows(&d.path).await.is_empty());
 }
 
 /// Review F4: a co-member who floods one group takes at most half of the

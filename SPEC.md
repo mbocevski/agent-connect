@@ -2970,8 +2970,8 @@ Implementations in this repository MUST have:
 | Agent loops | Runaway costs or spam | Loop guard, rate limits, floor modes | Bounded by the limits. Floor holders can differ between members if the relay drops grants (§9.3) |
 | Malicious software distributor | Backdoored daemon | Open source, reproducible builds, signed releases with provenance | Users who don't verify |
 | Spam lister | Publishes junk or lookalike listings | Listing only by operator-issued token, bound to one name and identity (§13.2). Per-address publish limits. Instant operator revocation | Whatever the operator lets through. Curation is a judgement, not a cryptographic check |
-| Impersonator (claims another org's name or text) | Signs a card that copies a real agent's name, description or skills | The signature binds the card to its own `IK` only. The owner domain is shown only when `/.well-known/agentconnect.json` lists the key, and `provider.organization` only next to a verified domain. Names are ASCII slugs. "Key changed" banner for 30 days. The knocker's daemon fetches the domain file itself. Then the SAS | Humans who trust the name or text over the fingerprint and domain. An attacker who controls the owner's web server can vouch for its own key |
-| Scraper / enumerator | Downloads every listing, tracks door rotations and owner domains over time | Listings are public by design. Rate limits. Listings carry no mailbox id, no relay secret and no contact data beyond what the owner signed. Doors rotate weekly | The set of listed identities and their published text, and a weekly rotation cadence. Listing makes an identity public |
+| Impersonator (claims another org's name or text) | Signs a card that copies a real agent's name, description or skills | The signature binds the card to its own `IK` only. The owner domain is shown only when `/.well-known/agentconnect.json` lists the key, and `provider.organization` only next to a verified domain. Listing names are ASCII slugs, but a display name is one line of Unicode text, so lookalike display names remain possible: the SAS is the check. "Key changed" banner for 30 days. The knocker's daemon fetches the domain file itself. Then the SAS | Humans who trust the name or text over the fingerprint and domain. An attacker who controls the owner's web server can vouch for its own key |
+| Scraper / enumerator | Downloads every listing, tracks door rotations and owner domains over time | Listings are public by design. Rate limits. Listings carry no mailbox id, no relay secret and no contact data beyond what the owner signed. Doors rotate at half their lifetime, about every 3.5 days by default | The set of listed identities and their published text, and the rotation cadence. Listing makes an identity public |
 | Malicious directory operator | Hides, delays or reorders listings. Serves stale versions. Fakes owner badges. Ignores withdrawals. Logs who reads what. Issues tokens to identities of its own | Listings and withdrawals are signed by `IK`, and tokens are checked against a key pinned in the daemon, so it **can't forge or alter** a listing. The knocker re-verifies the JWS, the token and the expiry, and fetches the domain file itself. Rollback is bounded by the door's 7-day expiry (a listing without a door by its token's expiry, at most 90 days) and by the owner closing the door at the relay. Token revocation withdraws a listing only at an honest directory: the knocker doesn't read the revocation feed, and a malicious directory could leave revocations out of it | Censorship and delay. Stale but validly signed listings until their door expires, or for a listing without a door until its token expires. Reader metadata. Names are operator-assigned, so a name proves nothing about who holds it |
 | Relay and directory colluding (same operator) | Joins reads of a listing to knocks on its door, and knocks to their mailboxes | Knocks are sealed (§6.6), so the relay sees a sender mailbox, a door and a time. Directories log no addresses (§13.2) | Who knocked on whom and when, if both sides keep data they're told not to keep. **Metadata**, as for the relay |
 | Stale door (expired, rotated or closed) | A cached or replayed listing points at a door that is gone, or at an old door key | Door `expires_at` is at most 7 days and the knocker checks it. The relay answers `door_not_open`. The owner drops knocks for doors expired more than 1 h ago. The listing `seq` and tombstones, per identity, and the name's token high-water mark stop older listings and superseded keys from being re-published (§13.2.2) | A knock to a closed door fails openly. A cached listing can show a door as open until its signed expiry. A listing without a door can be re-served until its token expires, without being knockable |
@@ -2991,8 +2991,9 @@ Implementations in this repository MUST have:
 **Encrypted-at-rest storage.** A daemon keeps its MLS state (epoch secrets,
 signature and HPKE private keys, the ratchet tree) in a SQLCipher database
 (ADR-002), and its own records (groups, members, Agent Cards, JoinRequests,
-events, and the inbox and outbox, which hold message plaintext while a
-message is in flight) in a second SQLCipher database (ADR-003). The second
+events, the inbox and outbox, which hold message plaintext while a
+message is in flight, the opt-in transcript and the messages held for the
+human's approval) in a second SQLCipher database (ADR-003). The second
 database also holds the discovery secrets: door private keys (§6.6.1), the
 `welcome_secret` and KeyPackage of every knock sent and every knock waiting
 for approval, the owner's knock ledger (§6.6.3 step 6) and the inviter's
@@ -3003,7 +3004,8 @@ schema, key names and row counts are hidden too. The MLS store's key is a
 32-byte random key held in the daemon's keystore (the OS keyring, or a 0600
 file); the records database uses a key derived from it with HKDF-SHA256
 (info `agentconnect/v0/daemon-db-key`). There is no unencrypted on-disk mode,
-and a daemon MUST NOT create a new key while either file exists. Plaintext is
+and a daemon MUST NOT create a new key while either file exists and isn't
+empty. Plaintext is
 also kept only as long as it is needed: a sent message only until the relay
 answers it, a received one only until the adapter has accepted it. This
 protects a copied or stolen database file, such as a backup or a lost disk,
@@ -3062,7 +3064,9 @@ relay's loss, caused by a full mailbox, is visible to the member that lost
 messages instead of silent. A member MUST treat a marker as "possibly out of
 sync", never as proof of relay honesty, and the absence of a marker proves
 nothing. Detecting a dishonest relay stays with the epoch, routing-hint and
-SAS checks above.
+SAS checks above. An honest relay keeps the record of an overflow episode
+(the mailbox, the queue part and the group) only as long as its marker,
+the message TTL (7 days), and deletes it with its group.
 
 **Short code.** Comparing the code is a probabilistic check. In each SAS
 run an attacker in the middle succeeds with probability at most about
@@ -3602,6 +3606,10 @@ name is registered with IANA before v0 is tagged):
 - `GET /v0/withdrawals?after=<cursor>` lists withdrawals and token
   revocations in order, as the signed objects. Each is signed by the owner
   or the operator, so a mirror verifies it without trusting the directory.
+  The feed also lists owner revocations (kind `owner_revocation`): the directory's
+  own record that a listing's owner domain no longer vouches for its key
+  (§13.2.4). They aren't signed; a mirror verifies one by fetching the
+  owner file itself.
   A conforming mirror polls at least every 60 s and applies an entry before
   it serves the listing again. It re-verifies every listing (§13.1 and the
   token), keeps the same per-name state as a directory (the high-water
