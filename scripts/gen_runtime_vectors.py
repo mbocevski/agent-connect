@@ -87,6 +87,7 @@ SETTLE_OUT = ROOT / "testdata" / "runtime-settle.json"
 EFFECTS_OUT = ROOT / "testdata" / "runtime-effects.json"
 MAKE_OUT = ROOT / "testdata" / "runtime-make.json"
 DELIVER_OUT = ROOT / "testdata" / "runtime-deliver.json"
+EMIT_OUT = ROOT / "testdata" / "runtime-emit.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -3691,6 +3692,130 @@ def deliver_vectors() -> dict[str, Any]:
     }
 
 
+def _emit_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine.emit`` asks of a stand-in engine for a case's emits, in
+    order, inside the case's scope (``_causing``) and batch, if any."""
+    import asyncio  # noqa: PLC0415
+    import copy  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+    answers = {k: list(v) for k, v in case["answers"].items()}
+
+    def answer(method: str, default: Any) -> Any:
+        queue = answers.get(method)
+        return copy.deepcopy(queue.pop(0)) if queue is not None and queue else default
+
+    def ask(line: str, method: str, default: Any) -> Any:
+        calls.append(line)
+        return answer(method, default)
+
+    def add_event(  # noqa: PLR0913 - the store's signature
+        g: Any, kind: str, data: Any, now: int, event_id: str, *, agent: bool, restricted: bool
+    ) -> bool:
+        line = f"add:{g}:{kind}:{json.dumps(data, sort_keys=True)}:{now}:{event_id}"
+        return bool(ask(f"{line}:{agent}:{restricted}", "new", True))
+
+    store = SimpleNamespace(
+        add_event=add_event,
+        event_notified=lambda event_id: ask(f"notified:{event_id}", "notified", False),
+        agent_visible=lambda event_id: ask(f"agent_visible:{event_id}", "agent_visible", True),
+        mark_notified=lambda event_id: calls.append(f"mark:{event_id}"),
+    )
+    engine: Any = SimpleNamespace(
+        now=lambda: START,
+        store=store,
+        hidden_from_agent=lambda g: ask(f"hidden:{g}", "hidden", False),
+        visible_to_restricted=lambda g: ask(f"restricted:{g}", "restricted", False),
+        _event_wake=SimpleNamespace(set=lambda: calls.append("wake")),
+        _pulse=lambda: calls.append("pulse"),
+        _cause=None,
+        _batch=[] if case["batch"] else None,
+    )
+    for name in ("_record", "_event_id", "_causing", "_notify", "_queue_event"):
+        setattr(engine, name, MethodType(getattr(engine_module.Engine, name), engine))
+
+    async def run() -> None:
+        for e in case["emits"]:
+            await engine_module.Engine.emit(
+                engine, e["group_id"], e["kind"], cause=e["cause"], **e["data"]
+            )
+
+    with (
+        mock.patch.object(engine_module, "LOG"),
+        mock.patch.object(engine_module, "new_msg_id", return_value="ONE-OFF"),
+    ):
+        if case["scope"] is None:
+            asyncio.run(run())
+        else:
+            with engine._causing(case["scope"]):
+                asyncio.run(run())
+    batch = None if engine._batch is None else [e.event_id for e in engine._batch]
+    return {"calls": calls, "batch": batch}
+
+
+def _emit_value(rng: random.Random) -> Any:
+    return rng.choice(["m1", "réq", "", 0, 7, -3, True, False, 1.5, None])
+
+
+def emit_vectors() -> dict[str, Any]:
+    """``Engine.emit`` and the ids it derives, for ``testdata/runtime-emit.json``."""
+    rng = random.Random(SEED + 13)  # noqa: S311 - test vectors, not secrets
+    from agentconnect.runtime.engine import HUMAN_EVENTS  # noqa: PLC0415
+
+    kinds = [*sorted(HUMAN_EVENTS)[:4], "member_joined", "epoch_changed", "joined", "sené"]
+    fields = ["msg_id", "request_id", "invite_id", "knock_id", "epoch", "reason", "count"]
+    cases = []
+    for _ in range(220):
+        emits = []
+        for _ in range(rng.randint(1, 3)):
+            data = {f: _emit_value(rng) for f in rng.sample(fields, rng.randint(0, 3))}
+            emits.append(
+                {
+                    "group_id": rng.choice([None, "g", "gé"]),
+                    "kind": rng.choice(kinds),
+                    "cause": rng.choice([None, None, "c1", "kné/9"]),
+                    "data": data,
+                }
+            )
+
+        def some(options: list[Any]) -> list[Any]:
+            return [rng.choice(options) for _ in range(6)]
+
+        case = {
+            "scope": rng.choice([None, None, "s:m1/env"]),
+            "batch": rng.random() < 0.3,
+            "emits": emits,
+            "answers": {
+                "hidden": some([False, False, True]),
+                "restricted": some([False, True]),
+                "new": some([True, True, False]),
+                "notified": some([False, True]),
+                "agent_visible": some([True, True, False]),
+            },
+        }
+        case["want"] = _emit_calls(case)
+        cases.append(case)
+    return {
+        "description": (
+            "Engine.emit, recording an event and telling the events worker, run against a "
+            "stand-in engine answering each call from answers (each list in call order, then "
+            "a default): sequences of emits inside a message's scope or not, in a transaction's "
+            "batch or not, with a cause given or read from the data's fields, for human-only "
+            "and other kinds, groups hidden from the agent or the restricted tier's, events "
+            "recorded already and notified or not. want.calls is every call in order, with "
+            "each event's stable id (ONE-OFF where it has no cause and its id is random); "
+            "want.batch the ids batched. human_events is the Python's HUMAN_EVENTS. The Rust "
+            "runtime must do the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "human_events": sorted(HUMAN_EVENTS),
+        "cases": cases,
+    }
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -4564,6 +4689,7 @@ def outputs() -> dict[Path, str]:
         EFFECTS_OUT: render(effects_vectors()),
         MAKE_OUT: render(make_vectors()),
         DELIVER_OUT: render(deliver_vectors()),
+        EMIT_OUT: render(emit_vectors()),
     }
 
 

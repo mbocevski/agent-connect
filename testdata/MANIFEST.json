@@ -107,6 +107,10 @@
       "description": "Engine._deliver_group, one group's pending deliveries to one adapter, and Engine._start_deliveries, which group and adapter gets a worker, against a stand-in engine: stored delivery variants, gating, settled rows, an ending connection, framing with current trust and the triggered adapter, each adapter outcome, the pending limits and held adapters, and a store error at each call that can fail: every call in order, the delivery handed over as Delivery.to_json's JSON text, whether it ended on an error, and the cursors or settled lists left. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/deliver_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-emit.json": {
+      "description": "Engine.emit, recording an event and telling the events worker, against a stand-in engine: sequences of emits inside a message's scope or not, batched or not, with a cause given or read from the data, for human-only and other kinds, hidden and restricted-tier groups, and events recorded already: every call in order with each event's stable id, the ids batched, and the Python's HUMAN_EVENTS. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/emit_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-envelopes.json": {
       "description": "Engine._envelope_problem (SPEC 7.1) on envelopes of each kind with each field removed or swapped for odd values, and on random envelopes: the reason, or null. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/envelope_vectors.rs).",
       "suites": ["rust", "python"]
