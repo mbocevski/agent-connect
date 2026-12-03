@@ -1,0 +1,1 @@
+- Updated `pin-project-lite` to 0.2.19 in every lockfile: crates.io yanked 0.2.14 to 0.2.18, which made `cargo deny` fail on the yanked crate.
