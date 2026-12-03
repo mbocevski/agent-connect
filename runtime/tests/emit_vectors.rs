@@ -202,3 +202,38 @@ fn a_scope_numbers_its_events_and_restores_what_was_before() {
         agentconnect_runtime::emit::event_id(None, "k", Some("outer#1"), &data, &mut causes, &rng);
     assert_eq!(again.unwrap(), c, "a cause given is the scope's");
 }
+
+/// A cause field holding a list or an object, which no caller passes, is
+/// refused rather than given an id the Python wouldn't make; a debug build
+/// stops at it.
+#[test]
+fn a_list_or_object_cause_is_refused_loudly() {
+    let debug = std::hint::black_box(cfg!(debug_assertions));
+    for data in [r#"{"msg_id": [1]}"#, r#"{"epoch": {"n": 1}}"#] {
+        let data = pyjson::loads(data.as_bytes(), 8).unwrap();
+        let refused = std::panic::catch_unwind(|| {
+            agentconnect_runtime::emit::event_id(
+                None,
+                "k",
+                None,
+                &data,
+                &mut Causes::default(),
+                &Rng::for_test("refused"),
+            )
+        });
+        match refused {
+            Err(_) => assert!(debug, "debug builds only panic"),
+            Ok(id) => assert!(!debug && id.is_err(), "{id:?}"),
+        }
+    }
+    let given = pyjson::loads(br#"{"msg_id": [1]}"#, 8).unwrap();
+    let id = agentconnect_runtime::emit::event_id(
+        None,
+        "k",
+        Some("c"),
+        &given,
+        &mut Causes::default(),
+        &Rng::for_test("given"),
+    );
+    assert!(id.is_ok(), "a cause given isn't read from the data");
+}

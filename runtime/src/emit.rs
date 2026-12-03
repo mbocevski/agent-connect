@@ -16,10 +16,13 @@
 //!   way, if any) before the events worker hands it to the adapters; one the
 //!   human alone sees, or the agent can't, is marked notified at once.
 //!
-//! A known difference: a cause read from a field of the data is that
-//! field's `str()` in the Python. For a list or an object that is Python's
-//! `repr`, which this doesn't reproduce: the runtime's own code puts only
-//! ids and epochs in those fields.
+//! A cause read from a field of the data is that field's `str()` in the
+//! Python. Every caller puts a string, an int or a bool there: ids this
+//! runtime makes, the core's epochs, and an envelope's `msg_id` and
+//! `epoch`, which the envelope check typed before (SPEC §7.1). A list or an
+//! object there would be Python's `repr`, which this doesn't reproduce, so
+//! it is refused (and a debug build stops): a caller passing one fails
+//! loudly, never with an id the Python wouldn't make.
 //!
 //! The store and the engine's answers are the [`Recording`] trait.
 
@@ -122,16 +125,31 @@ impl Causes {
     }
 }
 
-/// `str()` of a data field's value, as a cause.
-fn py_str(value: &Json) -> String {
+/// `str()` of a data field's value, as a cause; `None` for a list or an
+/// object (the module's docs).
+fn py_str(value: &Json) -> Option<String> {
     match value {
-        Json::String(s) => s.clone(),
-        Json::Bool(true) => "True".into(),
-        Json::Bool(false) => "False".into(),
-        // An int's digits, a float's repr; for a list or an object this is
-        // its JSON text, where the Python's is its repr (the module's docs).
-        other => pyjson::dumps(other),
+        Json::String(s) => Some(s.clone()),
+        Json::Bool(true) => Some("True".into()),
+        Json::Bool(false) => Some("False".into()),
+        // An int's digits, a float's repr.
+        Json::Number(_) => Some(pyjson::dumps(value)),
+        Json::Null | Json::Array(_) | Json::Object(_) => None,
     }
+}
+
+/// The cause in the first of [`CAUSE_FIELDS`] the data holds.
+fn from_data(data: &Json) -> Result<Option<String>, Failure> {
+    for field in CAUSE_FIELDS {
+        match data.get(field) {
+            None | Some(Json::Null) => {}
+            Some(value) => {
+                let value = py_str(value).ok_or_else(|| not_a_cause(field))?;
+                return Ok(Some(format!("{field}={value}")));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// `canonical([group_id, kind, cause])`: compact JSON, non-ASCII as is.
@@ -139,6 +157,15 @@ fn canonical(group_id: Option<&str>, kind: &str, cause: &str) -> String {
     let s = |v: &str| serde_json::to_string(v).unwrap_or_default();
     let group = group_id.map_or_else(|| "null".to_owned(), s);
     format!("[{group},{},{}]", s(kind), s(cause))
+}
+
+fn not_a_cause(field: &str) -> Failure {
+    debug_assert!(false, "an event's {field} is a list or an object");
+    Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: format!("an event's {field} is a list or an object"),
+    }
 }
 
 fn no_randomness() -> Failure {
@@ -153,7 +180,9 @@ fn no_randomness() -> Failure {
 ///
 /// # Errors
 ///
-/// A [`Failure`] if the random source fails for a one-off's id.
+/// A [`Failure`] if the random source fails for a one-off's id, or if the
+/// field the cause is read from holds a list or an object (a debug build
+/// panics).
 pub fn event_id(
     group_id: Option<&str>,
     kind: &str,
@@ -164,12 +193,10 @@ pub fn event_id(
 ) -> Result<String, Failure> {
     let cause = match cause {
         Some(cause) => Some(cause.to_owned()),
-        None => causes.next().or_else(|| {
-            CAUSE_FIELDS.iter().find_map(|field| match data.get(field) {
-                None | Some(Json::Null) => None,
-                Some(value) => Some(format!("{field}={}", py_str(value))),
-            })
-        }),
+        None => match causes.next() {
+            Some(cause) => Some(cause),
+            None => from_data(data)?,
+        },
     };
     let Some(cause) = cause else {
         // No cause to derive from: a one-off event (`new_msg_id`).
