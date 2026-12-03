@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use agentconnect_core::net::parse_forwarded_node;
+use agentconnect_core::net::forwarded_client;
 use axum::http::{HeaderMap, HeaderName};
 
 use crate::store::Window;
@@ -95,8 +95,9 @@ pub struct ClientIp {
     pub header: Option<HeaderName>,
     /// The proxies whose header is believed.
     pub trusted_proxies: Vec<Cidr>,
-    /// How many proxies append to the header: the client is the entry this
-    /// many places from the right.
+    /// How many proxies append to the header: the client is the first entry
+    /// from the right, within this many, that isn't a trusted proxy's address,
+    /// else the entry this many places from the right.
     pub hops: usize,
 }
 
@@ -126,16 +127,26 @@ pub enum ClientIpWarning {
     /// header is ignored and the peer is the client. Behind a proxy whose
     /// address isn't listed, every client shares that proxy's buckets.
     UntrustedPeer,
+    /// With more than one hop configured, the walk stopped at an untrusted
+    /// entry that many places from the right, before the hop count. Either
+    /// the request came through fewer proxies than configured, or the
+    /// trusted proxies don't list every hop and the inner proxy's address is
+    /// taken for the client, so every client shares its limits.
+    ShortWalk(usize),
 }
 
 impl ClientIp {
     /// The client address, and a warning when the request suggests a
     /// misconfiguration. Without a configured header, or from a peer that
-    /// isn't a trusted proxy, it is the peer. Otherwise it is the entry
-    /// [`ClientIp::hops`] places from the right of the header (each proxy
-    /// appends the address it saw), so entries a client writes itself are
-    /// never used, even by a client inside a trusted block. A header too
-    /// short or unreadable at that place gives the peer.
+    /// isn't a trusted proxy, it is the peer. Otherwise it is picked by
+    /// [`forwarded_client`]: walking from the right through at most
+    /// [`ClientIp::hops`] entries (each proxy appends the address it saw), the
+    /// first that isn't a trusted proxy's, else the entry `hops` places from
+    /// the right. Entries a client writes itself lie further left and are
+    /// never used, even by a client inside a trusted block, and a request that
+    /// came through fewer proxies than `hops` still names its own client.
+    /// A header unreadable at that place, or all trusted proxies and too
+    /// short, gives the peer.
     #[must_use]
     pub fn resolve(
         &self,
@@ -160,38 +171,12 @@ impl ClientIp {
             let warning = (forwarded && peer.is_some()).then_some(ClientIpWarning::UntrustedPeer);
             return (peer, warning);
         }
-        let rfc7239 = name.as_str() == "forwarded";
-        let entries: Vec<&str> = headers
-            .get_all(name)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .collect();
-        let Some(entry) = entries
-            .len()
-            .checked_sub(self.hops)
-            .and_then(|i| entries.get(i))
-        else {
-            return (peer, Some(ClientIpWarning::Unreadable));
-        };
-        let address = if rfc7239 {
-            forwarded_for(entry)
-        } else {
-            Some(entry.trim())
-        };
-        match address.and_then(parse_forwarded_node) {
-            Some(ip) => (Some(ip), None),
+        let values = headers.get_all(name).iter().filter_map(|v| v.to_str().ok());
+        match forwarded_client(values, name.as_str() == "forwarded", self.hops, trusted) {
+            Some(c) => (Some(c.ip), c.short_walk.map(ClientIpWarning::ShortWalk)),
             None => (peer, Some(ClientIpWarning::Unreadable)),
         }
     }
-}
-
-/// The `for=` value of one RFC 7239 element (`for=192.0.2.1;proto=https`).
-fn forwarded_for(element: &str) -> Option<&str> {
-    element.split(';').find_map(|pair| {
-        let (k, v) = pair.trim().split_once('=')?;
-        k.trim().eq_ignore_ascii_case("for").then(|| v.trim())
-    })
 }
 
 /// The key an address is limited under: the address for IPv4 (and IPv4
@@ -437,6 +422,77 @@ mod tests {
 
     const XFF: &str = "x-forwarded-for";
 
+    /// Review R1 (the probe of #292): two hops, a chain client, P1, P2, relay,
+    /// and the operator lists only the connecting proxy P2. The walk stops at
+    /// P1, which is not listed, so every client is keyed as P1 (as the
+    /// README says it must be listed): the relay says so, once, instead of
+    /// quietly sharing one bucket.
+    #[test]
+    fn a_hop_missing_from_the_trusted_proxies_is_warned_about() {
+        let p2 = ip("10.0.0.2");
+        let c = behind(XFF, &["10.0.0.2/32"], 2);
+        for client in ["198.51.100.1", "198.51.100.2"] {
+            let h = headers(XFF, &[&format!("{client}, 10.0.0.9")]);
+            assert_eq!(
+                c.resolve(Some(p2), &h),
+                (Some(ip("10.0.0.9")), Some(ClientIpWarning::ShortWalk(1))),
+                "{client}"
+            );
+        }
+        // Listing every hop keys each client on its own, with no warning.
+        let listed = behind(XFF, &["10.0.0.2/32", "10.0.0.9/32"], 2);
+        let h = headers(XFF, &["198.51.100.1, 10.0.0.9"]);
+        assert_eq!(
+            listed.resolve(Some(p2), &h),
+            (Some(ip("198.51.100.1")), None)
+        );
+        // At one hop the last entry is the client: nothing to warn about.
+        let one = behind(XFF, &["10.0.0.2/32"], 1);
+        let h = headers(XFF, &["198.51.100.1"]);
+        assert_eq!(one.resolve(Some(p2), &h), (Some(ip("198.51.100.1")), None));
+    }
+
+    /// `testdata/client-entry.json`, which the core and the directory run too.
+    #[test]
+    fn the_client_is_picked_from_the_right_past_trusted_proxies() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/client-entry.json");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let blocks: Vec<String> = raw["trusted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| format!("{}/32", v.as_str().unwrap()))
+            .collect();
+        let blocks: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        let peer = Some(ip("10.0.0.5"));
+        for c in raw["cases"].as_array().unwrap() {
+            let name = if c["forwarded"].as_bool().unwrap() {
+                "forwarded"
+            } else {
+                XFF
+            };
+            let values: Vec<&str> = c["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let hops = usize::try_from(c["hops"].as_u64().unwrap()).unwrap();
+            let got = behind(name, &blocks, hops).resolve(peer, &headers(name, &values));
+            let want = match c["client"].as_str() {
+                Some(client) => (
+                    Some(ip(client)),
+                    c["short_walk"]
+                        .as_u64()
+                        .map(|n| ClientIpWarning::ShortWalk(usize::try_from(n).unwrap())),
+                ),
+                None => (peer, Some(ClientIpWarning::Unreadable)),
+            };
+            assert_eq!(got, want, "{}", c["why"]);
+        }
+    }
+
     #[test]
     fn without_a_header_the_peer_is_the_client_and_a_forwarded_request_warns() {
         let c = ClientIp::default();
@@ -525,12 +581,22 @@ mod tests {
         // Several header lines are one list.
         let h = headers(XFF, &["1.1.1.1", "203.0.113.9"]);
         assert_eq!(one.resolve(peer, &h), (Some(ip("203.0.113.9")), None));
-        // Two proxies (a CDN, then nginx): the second entry from the right.
+        // Two proxies (a CDN, then nginx): the second entry from the right,
+        // past the trusted proxy on the right.
         let two = behind(XFF, &["10.0.0.0/8"], 2);
-        let h = headers(XFF, &["1.1.1.1, 203.0.113.9, 192.0.2.80"]);
+        let h = headers(XFF, &["1.1.1.1, 203.0.113.9, 10.0.0.2"]);
         assert_eq!(two.resolve(peer, &h), (Some(ip("203.0.113.9")), None));
-        // Too short, or junk at that place: the peer, with a warning.
-        let h = headers(XFF, &["203.0.113.9"]);
+        // A request that came through one proxy only (an origin reachable
+        // another way): its entry is the client, and the first entry the
+        // client wrote is not used; the walk stopped short, which is logged.
+        let h = headers(XFF, &["1.1.1.1, 203.0.113.9"]);
+        assert_eq!(
+            two.resolve(peer, &h),
+            (Some(ip("203.0.113.9")), Some(ClientIpWarning::ShortWalk(1)))
+        );
+        // Too short with only trusted proxies, or junk at that place: the
+        // peer, with a warning.
+        let h = headers(XFF, &["10.0.0.2"]);
         assert_eq!(
             two.resolve(peer, &h),
             (peer, Some(ClientIpWarning::Unreadable))

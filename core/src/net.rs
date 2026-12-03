@@ -2,7 +2,7 @@
 //! attacker-controlled text: the directory's owner-file check and the
 //! daemon's (SPEC §13.2.4: only public addresses after DNS resolution). And
 //! the reading of a forwarded client address, shared by the relay's and the
-//! directory's rate limits ([`parse_forwarded_node`]).
+//! directory's rate limits ([`parse_forwarded_node`], [`forwarded_client`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -102,6 +102,80 @@ pub fn parse_forwarded_node(s: &str) -> Option<IpAddr> {
     v4.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
 }
 
+/// The client address in a forwarded-address header. Each trusted proxy
+/// appends the address it saw, so the walk goes from the right through at
+/// most `hops` entries, and the client is the first entry that isn't a trusted
+/// proxy's address (`is_trusted`). If every entry in that window is a trusted
+/// proxy's, it is the entry `hops` places from the right: a client inside a
+/// trusted block can't choose its entry by prepending, and entries to the left
+/// of the window are never read. A request that came through fewer proxies
+/// than `hops` (an origin reachable another way) still names its client by the
+/// first untrusted entry, never a leftmost one the client wrote. `values` are
+/// the header's lines in order, each a comma-separated list; together they
+/// count as one list. With `rfc7239` each entry is an RFC 7239 `Forwarded`
+/// element (its `for=` value); otherwise it is a bare address, as
+/// `X-Forwarded-For` has it. `None` when an entry met in the walk isn't an
+/// address, or the header is shorter than `hops` and all of it is trusted
+/// proxies (a `hops` of 0 counts as 1): the caller falls back to the
+/// connecting peer. The relay's and the directory's rate limits both pick the
+/// client with this; [`ForwardedClient::short_walk`] tells them when to warn.
+#[must_use]
+pub fn forwarded_client<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    rfc7239: bool,
+    hops: usize,
+    is_trusted: impl Fn(IpAddr) -> bool,
+) -> Option<ForwardedClient> {
+    let entries: Vec<&str> = values.into_iter().flat_map(|v| v.split(',')).collect();
+    let hops = hops.max(1);
+    let mut last = None;
+    for (i, entry) in entries.iter().rev().take(hops).enumerate() {
+        let node = if rfc7239 {
+            forwarded_for(entry)?
+        } else {
+            entry.trim()
+        };
+        let ip = parse_forwarded_node(node)?;
+        if !is_trusted(ip) {
+            return Some(ForwardedClient {
+                ip,
+                short_walk: (i + 1 < hops).then_some(i + 1),
+            });
+        }
+        last = Some(ip);
+    }
+    if entries.len() >= hops {
+        last.map(|ip| ForwardedClient {
+            ip,
+            short_walk: None,
+        })
+    } else {
+        None
+    }
+}
+
+/// The client [`forwarded_client`] picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardedClient {
+    /// The client's address.
+    pub ip: IpAddr,
+    /// With more than one hop configured, the walk stopped at an untrusted
+    /// entry this many places from the right, before reaching the hop count.
+    /// That is how a request that came through fewer proxies than configured
+    /// looks, and also how a configuration that lists only some of its hops
+    /// does: the inner proxy's address is then taken for the client, and every
+    /// client shares its bucket. Callers log it once, without an address.
+    pub short_walk: Option<usize>,
+}
+
+/// The `for=` value of one RFC 7239 element (`for=192.0.2.1;proto=https`).
+fn forwarded_for(element: &str) -> Option<&str> {
+    element.split(';').find_map(|pair| {
+        let (k, v) = pair.trim().split_once('=')?;
+        k.trim().eq_ignore_ascii_case("for").then(|| v.trim())
+    })
+}
+
 /// A TCP port in decimal: 0 to 65535, digits only.
 fn is_port(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok()
@@ -177,6 +251,53 @@ mod tests {
         // IPv6 address needs the brackets (RFC 7239, RFC 3986).
         let ip: IpAddr = "2001:db8::1:443".parse().unwrap();
         assert_eq!(parse_forwarded_node("2001:db8::1:443"), Some(ip));
+    }
+
+    /// `testdata/client-entry.json`, which the relay and the directory also run.
+    #[test]
+    fn the_client_is_picked_from_the_right_past_trusted_proxies() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/client-entry.json");
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let trusted: Vec<IpAddr> = raw["trusted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().parse().unwrap())
+            .collect();
+        let cases = raw["cases"].as_array().unwrap();
+        assert!(cases.len() > 25);
+        for c in cases {
+            let values: Vec<&str> = c["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let want: Option<IpAddr> = c["client"].as_str().map(|s| s.parse().unwrap());
+            let hops = usize::try_from(c["hops"].as_u64().unwrap()).unwrap();
+            let got = forwarded_client(
+                values.iter().copied(),
+                c["forwarded"].as_bool().unwrap(),
+                hops,
+                |ip| trusted.contains(&ip),
+            );
+            assert_eq!(got.map(|c| c.ip), want, "{}", c["why"]);
+            let short = c["short_walk"]
+                .as_u64()
+                .map(|n| usize::try_from(n).unwrap());
+            assert_eq!(got.and_then(|c| c.short_walk), short, "{}", c["why"]);
+        }
+    }
+
+    #[test]
+    fn zero_hops_counts_as_one() {
+        let ip: IpAddr = "198.51.100.1".parse().unwrap();
+        let pick = |trusted: bool| {
+            forwarded_client(["192.0.2.1, 198.51.100.1"], false, 0, move |_| trusted).map(|c| c.ip)
+        };
+        assert_eq!(pick(false), Some(ip));
+        // Trusting everything, one hop: the last entry.
+        assert_eq!(pick(true), Some(ip));
     }
 
     fn cases(key: &str) -> Vec<(IpAddr, String)> {

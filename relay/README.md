@@ -53,7 +53,7 @@ argument is refused (exit 2).
 | `AC_RELAY_GROUP_IDLE_DAYS` | `30` | Days without an accepted send, and with no member connected, after which a group is deleted (one hour later, for the coarse activity time). 8 to 36500. |
 | `AC_RELAY_CLIENT_IP_HEADER` | none | The header the reverse proxy writes the client address to: `x-forwarded-for`, or `forwarded` (RFC 7239). Needs `AC_RELAY_TRUSTED_PROXIES`. Required behind a proxy (below). |
 | `AC_RELAY_TRUSTED_PROXIES` | none | Comma-separated address blocks (`127.0.0.1/32`, `::1`) of the reverse proxies whose header is believed. Blocks broader than /8 (IPv4) or /32 (IPv6) are refused. Needs `AC_RELAY_CLIENT_IP_HEADER`. |
-| `AC_RELAY_PROXY_HOPS` | `1` | How many proxies append to the header: the client is the entry this many places from the right. Needs `AC_RELAY_CLIENT_IP_HEADER`. |
+| `AC_RELAY_PROXY_HOPS` | `1` | How many proxies append to the header. Walking from the right through at most this many entries, the client is the first one that isn't in `AC_RELAY_TRUSTED_PROXIES`, else the entry this many places from the right. Above 1, list every hop's address in `AC_RELAY_TRUSTED_PROXIES`, not just the connecting proxy: an unlisted hop is taken for the client and every client behind it shares its limits (the relay logs a warning once). Needs `AC_RELAY_CLIENT_IP_HEADER`. |
 | `AC_RELAY_NON_MEMBER_QUEUE_BYTES` | `16777216` (16 MiB) | Per-mailbox queue for traffic from non-members, kept apart from the 64 MiB queue for group traffic (below). |
 | `AC_RELAY_SENDER_BUDGET_BYTES` | `134217728` (128 MiB) | Bytes of undelivered messages one sender may have stored, and half of it in one group. Each payload counts once, however many mailboxes it goes to, until the last of them acks it, is removed from the group, or it expires. |
 | `AC_RELAY_STORAGE_HIGH_WATER_BYTES` | `4294967296` (4 GiB) | Storage high-water mark, in bytes of database pages in use. Set it below the free space of the database's volume, less the 64 MiB reserve for commits that add nobody and room for the WAL and a migration. |
@@ -287,10 +287,13 @@ AC_RELAY_TRUSTED_PROXIES=127.0.0.1/32
 
 The header is believed only on connections from the trusted proxies, so a
 client that reaches the port directly can't choose its own bucket. The
-client is the entry `AC_RELAY_PROXY_HOPS` places from the right (one per
-proxy that appends to the header). Entries a client writes itself are
-further left and never used, even from inside a trusted block. Above 1 the
-relay believes the entry that many places from the right, so every hop's
+client is the first entry from the right, within `AC_RELAY_PROXY_HOPS`
+entries (one per proxy that appends to the header), that isn't in
+`AC_RELAY_TRUSTED_PROXIES`, else the entry that many places from the right.
+Entries a client writes itself are further left and never used, even from
+inside a trusted block, and a request that came through fewer proxies than
+that (an origin reachable another way) still names its own client. Above 1
+the relay believes that entry, so every hop's
 addresses must belong to proxies only you use. Behind a CDN, don't list its
 ranges or raise the hop count: anyone sending from inside them (an edge
 worker, say) could reach your proxy directly and choose that entry. Let
@@ -300,9 +303,10 @@ the CDN's published ranges (nginx `set_real_ip_from` and `real_ip_header`),
 authenticate the CDN's origin pulls where it offers that, and run the relay
 at `AC_RELAY_PROXY_HOPS=1` trusting only your proxy
 ([docs/relay-operations.md](../docs/relay-operations.md) has an example). `ip:port`, `[v6]` and `[v6]:port` entries are
-read (a port is 0 to 65535, and an IPv6 address needs brackets to carry one; the directory reads them the same way), and so are RFC 7239 `for=` values with `AC_RELAY_CLIENT_IP_HEADER=forwarded`.
-A header too short for the hop count, or with no address at that place,
-counts as the proxy's address and logs a warning once. A request that
+read (a port is 0 to 65535, and an IPv6 address needs brackets to carry one; the directory picks and reads the entry the same way, from one shared function and one table of cases), and so are RFC 7239 `for=` values with `AC_RELAY_CLIENT_IP_HEADER=forwarded`.
+A header that is all trusted proxies and shorter than the hop count, or
+with no address where the walk reads, counts as the proxy's address and logs
+a warning once. A request that
 carries the header (or `X-Forwarded-For` or `Forwarded`) from a peer outside
 `AC_RELAY_TRUSTED_PROXIES` is served as that peer and logs a warning once,
 without an address: the usual cause is a proxy listed by the wrong address,

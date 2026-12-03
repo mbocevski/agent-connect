@@ -105,6 +105,88 @@ async fn a_forwarded_header_from_an_untrusted_peer_is_logged_once() {
     );
 }
 
+/// Review R1: with `AC_DIRECTORY_TRUSTED_HOPS` above 1 and a hop missing from
+/// the trusted proxies, the walk stops at the unlisted hop and every client is
+/// keyed as it. The operator is told once, without an address.
+#[tokio::test]
+async fn a_hop_missing_from_the_trusted_proxies_is_logged_once() {
+    let mut h = Harness::with(|d| d);
+    h.http.client_ip_header = Some(HeaderName::from_static("x-forwarded-for"));
+    // Only the connecting proxy is listed; the inner one (10.0.0.9) is not.
+    h.http.trusted_proxies = vec![Cidr::parse("10.0.0.5/32").unwrap()];
+    h.http.trusted_hops = 2;
+    let logs = Captured::default();
+    let _log =
+        tracing::subscriber::set_default(logging::subscriber(Some("warn"), false, logs.clone()));
+    let router = app(h.dir.clone(), h.http.clone());
+    for client in ["198.51.100.1", "198.51.100.2", "198.51.100.3"] {
+        router
+            .clone()
+            .oneshot(request("10.0.0.5", Some(&format!("{client}, 10.0.0.9"))))
+            .await
+            .unwrap();
+    }
+    let text = logs.text();
+    assert_eq!(
+        text.matches("list every hop's address").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text.contains("10.0.0.9") && !text.contains("198.51.100"),
+        "an address was logged: {text}"
+    );
+    // Every hop listed: nothing more is logged for it.
+    let mut listed = h.http.clone();
+    listed.trusted_proxies = vec![Cidr::parse("10.0.0.0/8").unwrap()];
+    let before = logs.text().len();
+    let router = app(h.dir.clone(), listed);
+    router
+        .oneshot(request("10.0.0.5", Some("198.51.100.1, 10.0.0.9")))
+        .await
+        .unwrap();
+    assert_eq!(logs.text().len(), before);
+}
+
+/// A trusted proxy's header that names no client (too short for the hop count,
+/// or an entry that isn't an address) counts as the proxy's, and the operator
+/// is told once, without an address.
+#[tokio::test]
+async fn a_header_that_names_no_client_is_logged_once() {
+    let mut h = Harness::with(|d| d);
+    h.http.client_ip_header = Some(HeaderName::from_static("x-forwarded-for"));
+    h.http.trusted_proxies = vec![Cidr::parse("10.0.0.0/8").unwrap()];
+    h.http.trusted_hops = 2;
+    let logs = Captured::default();
+    let _log =
+        tracing::subscriber::set_default(logging::subscriber(Some("warn"), false, logs.clone()));
+    let router = app(h.dir.clone(), h.http.clone());
+    // Readable headers say nothing: one that names a client, and a shorter
+    // path (one proxy) whose entry is the client.
+    for xff in ["198.51.100.1, 10.0.0.9", "198.51.100.1"] {
+        router
+            .clone()
+            .oneshot(request("10.0.0.5", Some(xff)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(logs.text().matches("has no address at").count(), 0);
+    // Only trusted proxies and too short, then junk in the window: the peer.
+    for xff in ["10.0.0.9", "junk, 10.0.0.9", "10.0.0.9"] {
+        router
+            .clone()
+            .oneshot(request("10.0.0.5", Some(xff)))
+            .await
+            .unwrap();
+    }
+    let text = logs.text();
+    assert_eq!(text.matches("has no address at").count(), 1, "{text}");
+    assert!(
+        !text.contains("10.0.0.5") && !text.contains("10.0.0.9") && !text.contains("junk"),
+        "an address was logged: {text}"
+    );
+}
+
 #[tokio::test]
 async fn nothing_is_logged_without_a_configured_header() {
     let h = Harness::with(|d| d);
