@@ -89,6 +89,7 @@ MAKE_OUT = ROOT / "testdata" / "runtime-make.json"
 DELIVER_OUT = ROOT / "testdata" / "runtime-deliver.json"
 EMIT_OUT = ROOT / "testdata" / "runtime-emit.json"
 NOTIFY_OUT = ROOT / "testdata" / "runtime-notify.json"
+RETENTION_OUT = ROOT / "testdata" / "runtime-retention.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -4130,6 +4131,87 @@ def notify_vectors() -> dict[str, Any]:
     }
 
 
+def _trim_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine._trim_tables`` asks of a stand-in store over the case's
+    steps (a time each), the store failing at call ``fail_at``."""
+    import sqlite3  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    def call(line: str) -> None:
+        calls.append(line)
+        if len(calls) - 1 == case.get("fail_at"):
+            raise sqlite3.OperationalError("injected")
+
+    engine: Any = SimpleNamespace(
+        _trimmed_at=-engine_module.RETENTION_EVERY_SECS,
+        config=SimpleNamespace(event_retention_days=case["days"]),
+        store=SimpleNamespace(
+            events_purge=lambda *, before, keep: call(f"events_purge:{before}:{keep}"),
+            attempts_purge=lambda *, before: call(f"attempts_purge:{before}"),
+        ),
+    )
+    steps = []
+    for now in case["steps"]:
+        before = len(calls)
+        try:
+            engine_module.Engine._trim_tables(engine, now)
+            failed = False
+        except sqlite3.OperationalError:
+            failed = True
+        steps.append({"calls": calls[before:], "failed": failed})
+    return {"steps": steps}
+
+
+def retention_vectors() -> dict[str, Any]:
+    """The retention limits and ``Engine._trim_tables``, for
+    ``testdata/runtime-retention.json``."""
+    from agentconnect import config, deliveries, sse, store  # noqa: PLC0415
+    from agentconnect.runtime import engine  # noqa: PLC0415
+
+    rng = random.Random(SEED + 15)  # noqa: S311 - test vectors, not secrets
+    limits = {
+        "MAX_EVENT_ROWS": engine.MAX_EVENT_ROWS,
+        "RETENTION_EVERY_SECS": engine.RETENTION_EVERY_SECS,
+        "HOP_MEMORY_SECS": engine.HOP_MEMORY_SECS,
+        "DAY_SECS": engine.DAY_SECS,
+        "DEFAULT_EVENT_RETENTION_DAYS": config.DEFAULT_EVENT_RETENTION_DAYS,
+        "MAX_EVENT_RETENTION_DAYS": config.MAX_EVENT_RETENTION_DAYS,
+        "QUEUE_KEEP": deliveries.QUEUE_KEEP,
+        "FEED_KEEP": sse.FEED_KEEP,
+        "FEED_RETENTION_SECS": sse.RETENTION_SECS,
+        "HANDLED_KEEP": store.HANDLED_KEEP,
+    }
+    cases = []
+    for _ in range(80):
+        # Near zero, the first trim depends on the time it was "last" done.
+        now = rng.choice([START + rng.randint(0, 10_000), rng.randint(0, 90)])
+        steps = []
+        for _ in range(rng.randint(1, 5)):
+            steps.append(now)
+            now += rng.choice([0, 1, 59, 60, 61, 3600])
+        case: dict[str, Any] = {"days": rng.choice([1, 30, 365]), "steps": steps}
+        if rng.random() < 0.4:
+            case["fail_at"] = rng.randint(0, 3)
+        case["want"] = _trim_calls(case)
+        cases.append(case)
+    return {
+        "description": (
+            "The retention limits the Python runtime trims its tables to (the engine's, the "
+            "config's, the adapter queue's, the SSE feeds' and the handled ids'), and "
+            "Engine._trim_tables over a sequence of times against a stand-in store, the store "
+            "failing at call fail_at: for each step, the purges it asked for and whether it "
+            "failed. The Rust runtime must keep the same limits and trim the same way "
+            "(ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "limits": limits,
+        "cases": cases,
+    }
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -5014,6 +5096,7 @@ def outputs() -> dict[Path, str]:
         DELIVER_OUT: render(deliver_vectors()),
         EMIT_OUT: render(emit_vectors()),
         NOTIFY_OUT: render(notify_vectors()),
+        RETENTION_OUT: render(retention_vectors()),
     }
 
 

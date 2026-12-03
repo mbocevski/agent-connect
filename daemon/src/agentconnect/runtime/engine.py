@@ -2358,11 +2358,16 @@ class Engine:
         replay.purge(self.store, "join", self._join_ledger, now)
         await self.expire_held()
         self.safety.purge()
+        self._trim_tables(now)
+
+    def _trim_tables(self, now: int) -> None:
+        """At most every :data:`RETENTION_EVERY_SECS`: events have a
+        retention (``daemon.event_retention_days``) and a cap; a message's
+        give-ups are forgotten once the relay could no longer redeliver it.
+        The time is taken first, so a failing store is tried again only at
+        the next interval."""
         if now - self._trimmed_at >= RETENTION_EVERY_SECS:
             self._trimmed_at = now
-            # Events have a retention (daemon.event_retention_days) and a
-            # cap; a message's give-ups are forgotten once the relay could no
-            # longer redeliver it.
             cutoff = now - self.config.event_retention_days * DAY_SECS
             self.store.events_purge(before=cutoff, keep=MAX_EVENT_ROWS)
             self.store.attempts_purge(before=now - HOP_MEMORY_SECS)
