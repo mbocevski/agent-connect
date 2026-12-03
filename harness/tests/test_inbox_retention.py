@@ -10,6 +10,7 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import agentconnect_core as ac
 from agentconnect.runtime.engine import HOP_MEMORY_SECS
 from agentconnect_harness.cluster import Node
 
@@ -105,3 +106,33 @@ async def test_a_row_a_pending_journal_entry_relies_on_is_kept(
     b.daemon.client = real
     await trim(b)
     assert b.daemon.store.inbox_state(sender, msg_id) is None
+
+
+async def test_nothing_is_purged_when_the_journal_cant_be_read(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """Which rows a pending journal entry needs comes from the journal: if
+    it can't be read, the pass purges no inbox row rather than all of them."""
+    (a, b), gid = await group(2)
+    a.daemon.send_message(gid, {"text": "x"})
+    assert await b.wait_texts(gid, 1) == ["x"]
+    env = b.proxy.last_delivered("application")["env"]
+    real = b.daemon.client
+
+    class Unreadable:
+        """The core's client, its journal failing to read."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def journal_pending(self) -> list[dict[str, Any]]:
+            msg = "the core panicked"
+            raise ac.CoreError(msg)
+
+    b.daemon.client = Unreadable()  # ty: ignore[invalid-assignment]
+    await advance(HOP_MEMORY_SECS + 60)
+    await trim(b)
+    assert b.daemon.store.inbox_state(env["sender"], env["msg_id"]) == "done"
+    b.daemon.client = real
+    await trim(b)
+    assert b.daemon.store.inbox_state(env["sender"], env["msg_id"]) is None
