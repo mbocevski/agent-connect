@@ -340,8 +340,11 @@ pub fn make<M: Making + ?Sized>(
         Some(b @ Json::Object(_)) => b.clone(),
         _ => Json::Object(Vec::new()),
     };
-    if let Some(shaped) = schemas::normalize(raw_kind, body)
-        && &shaped != body
+    // Every schema kind's body is the shaped one, even when it equals what
+    // was received (the Python tests `shaped is not body`, and a schema
+    // always shapes a new dict): a missing body is added last.
+    if schemas::has_schema(raw_kind)
+        && let Some(shaped) = schemas::normalize(raw_kind, body)
     {
         body_json = json_of(&Value::Object(shaped));
         if let Json::Object(members) = &mut ordered {

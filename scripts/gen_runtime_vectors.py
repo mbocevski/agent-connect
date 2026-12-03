@@ -3270,6 +3270,9 @@ def make_vectors() -> dict[str, Any]:
         json.dumps({"kind": "control.floor", "body": {"mode": "open"}, "hop": 0}),
         json.dumps({"kind": "control.resume", "origin": "human", "body": {"zz": 1}}),
         json.dumps({"kind": "control.close", "body": {"reason": "done", "extra": 1}}),
+        json.dumps({"kind": "control.close", "hop": 0}),
+        json.dumps({"kind": "a2a.task_cancel", "body": {"id": "t1"}, "hop": 1}),
+        json.dumps({"kind": "a2a.task_cancel", "hop": 1}),
         json.dumps(
             {
                 "kind": "a2a.agent_card",
