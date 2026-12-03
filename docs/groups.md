@@ -141,6 +141,15 @@ A leaked link can't flood the human with requests:
   Failed requests are dropped; requests that pass the checks still reach
   the human.
 
+A join request or a Welcome that the relay delivers malformed (a
+ciphertext not in canonical base64url, say) is dropped before anything
+reads it, and the human gets `relay_misbehaviour` with no group
+(`reason: malformed_envelope`, the `problem` field, `message_kind`). It names the invite in
+`invite_id` when it can be matched: for a join request, one of your open
+invites; for a Welcome, your pending join. The join otherwise stalls with
+no other sign. At most one such event comes per kind and invite (or
+unmatched) each hour, however many the relay sends.
+
 A request is accepted only from the mailbox it names (SPEC §6.2 step 3):
 anyone with the link can wrap a KeyPackage they saw, in a join request or a
 knock sent to them, in a request of their own, so one from another mailbox
