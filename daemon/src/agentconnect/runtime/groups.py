@@ -967,9 +967,9 @@ class GroupService:
 
     def _end_leave(self, group_id: str) -> None:
         store = self._engine.store
-        store.kv_set(f"leaving/{group_id}", "0")
-        for key in ("leaving_since", "leave_blocked", "leave_seen"):
-            store.kv_set(f"{key}/{group_id}", "")
+        # Absent reads as not leaving: nothing kept once the group's gone.
+        for key in ("leaving", "leaving_since", "leave_blocked", "leave_seen"):
+            store.kv_delete(f"{key}/{group_id}")
 
     def recover(self, group: GroupRow) -> None:
         """After a restart: a leave recorded before its start time was kept
