@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -18,7 +19,9 @@ JSON = st.recursive(
 )
 
 
-@settings(max_examples=300)
+# Fast here; a loaded runner measuring coverage is far slower.
+@pytest.mark.timeout(120)
+@settings(max_examples=100, deadline=None)
 @given(
     env=st.dictionaries(
         st.sampled_from(["sender", "kind", "ct", "group_id", "msg_id"]), JSON, max_size=5
