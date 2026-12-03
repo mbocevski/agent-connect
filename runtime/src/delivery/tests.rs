@@ -192,7 +192,7 @@ fn setup_with(inbox: Arc<Inbox>, settings: Settings) -> Setup {
     let deliveries = Arc::new(Deliveries::new(
         host,
         gate,
-        vec![boundary],
+        vec![handlers.clone()],
         Rng::for_test("delivery-workers"),
     ));
     deliveries.start(Arc::new(spawn()));

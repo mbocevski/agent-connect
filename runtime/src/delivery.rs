@@ -265,13 +265,14 @@ impl<C: Clock, T: Timer> Gate<C, T> {
     /// [`Settings::cancel_grace`] for them to stop: spike A's condition 4.
     /// Returns whether every handler stopped; `false` leaves one running
     /// that ignored its cancellation. The runner on this gate stops, and
-    /// every worker ends. `adapters` are those whose handlers it waits for.
-    pub async fn close(&self, grace: Duration, adapters: &[Arc<dyn Adapter>]) -> bool {
+    /// every worker ends. `handlers` are this gate's: their handlers are
+    /// the ones it waits for, not another gate's on the same adapters.
+    pub async fn close(&self, grace: Duration, handlers: &[Arc<Handlers<C, T>>]) -> bool {
         lock(&self.busy).closing = true;
         self.stop.send_replace(true);
-        let stopped = self.stopped_within(grace, adapters).await || {
+        let stopped = self.stopped_within(grace, handlers).await || {
             self.cancel.send_replace(true);
-            self.stopped_within(self.settings.cancel_grace, adapters)
+            self.stopped_within(self.settings.cancel_grace, handlers)
                 .await
         };
         // Workers waiting out a backoff end too.
@@ -279,14 +280,15 @@ impl<C: Clock, T: Timer> Gate<C, T> {
         stopped
     }
 
-    /// Whether no hand-over is under way and every adapter is idle,
+    /// Whether no hand-over is under way and every handler of `handlers`
+    /// has stopped,
     /// waiting up to `within` by the timer.
-    async fn stopped_within(&self, within: Duration, adapters: &[Arc<dyn Adapter>]) -> bool {
+    async fn stopped_within(&self, within: Duration, handlers: &[Arc<Handlers<C, T>>]) -> bool {
         let deadline = self.clock.now() + within;
         let stopped = async {
             self.quiet().await;
-            for adapter in adapters {
-                adapter.idle().await;
+            for h in handlers {
+                h.idle().await;
             }
         };
         tokio::select! {
@@ -433,7 +435,12 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
             // The runner's workers end: as a timeout, so a handler that
             // ignores it is kept and reported, never left untracked.
             () = gate.ending() => None,
-            () = gate.cancelled() => return Handed::Retry,
+            () = gate.cancelled() => {
+                // Close cancels it: kept until it stops, for close to wait.
+                drop(handler);
+                self.keep(group, stopped);
+                return Handed::Retry;
+            }
         };
         match outcome {
             Some(Outcome::Ack) => return Handed::Ack,
@@ -445,7 +452,10 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         let stopped_in_time = tokio::select! {
             () = &mut stopped => true,
             () = gate.timer.sleep_until(grace) => false,
-            () = gate.cancelled() => return Handed::Retry,
+            () = gate.cancelled() => {
+                self.keep(group, stopped);
+                return Handed::Retry;
+            }
         };
         if !stopped_in_time {
             let keep = if others == 0 {
@@ -456,18 +466,48 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
                 tokio::select! {
                     () = &mut stopped => false,
                     () = gate.ending() => true,
-                    () = gate.cancelled() => false,
+                    () = gate.cancelled() => {
+                        // Close: kept until it stops, for close to wait.
+                        self.keep(group, stopped);
+                        return Handed::Retry;
+                    }
                 }
             };
             if keep {
                 self.adapter.ignored_cancel(group);
-                lock(&self.abandoned)
-                    .entry(group.to_owned())
-                    .or_default()
-                    .push(stopped);
+                self.keep(group, stopped);
             }
         }
         Handed::Retry
+    }
+
+    /// Keep a handler left running until it stops.
+    fn keep(&self, group: &str, stopped: BoxFuture<()>) {
+        lock(&self.abandoned)
+            .entry(group.to_owned())
+            .or_default()
+            .push(stopped);
+    }
+
+    /// Resolves once no handler this boundary started is left running: the
+    /// gate is quiet, and every handler kept has stopped. It counts only
+    /// this boundary's handlers, so an adapter shared by the deliveries and
+    /// the events is waited for by each gate apart.
+    pub async fn idle(&self) {
+        self.gate.quiet().await;
+        std::future::poll_fn(|cx| {
+            let mut abandoned = lock(&self.abandoned);
+            abandoned.retain(|_, held| {
+                held.retain_mut(|h| h.as_mut().poll(cx).is_pending());
+                !held.is_empty()
+            });
+            if abandoned.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     // The handlers left running stay in `abandoned` throughout, polled in
@@ -586,7 +626,7 @@ where
 /// The delivery workers of one runtime over `host`, and their supervisor.
 pub struct Deliveries<H, C, T> {
     jobs: Arc<DeliverJobs<H, C, T>>,
-    adapters: Vec<Arc<dyn Adapter>>,
+    handlers: Vec<Arc<Handlers<C, T>>>,
     /// Something new to deliver (`_delivery_wake`): a stored permit, so a
     /// wake while the runner reads still wakes it.
     wake: Arc<Notify>,
@@ -606,18 +646,19 @@ where
     C: Clock + Send + Sync + 'static,
     T: Timer + 'static,
 {
-    /// The workers over `host`, behind `gate`; close waits for `adapters`'
-    /// handlers. Their backoff jitter is seeded from `rng`.
+    /// The workers over `host`, behind `gate`; close waits for the
+    /// handlers `handlers` (the adapters' boundaries on this gate) started.
+    /// Their backoff jitter is seeded from `rng`.
     #[must_use]
     pub fn new(
         host: Arc<H>,
         gate: Arc<Gate<C, T>>,
-        adapters: Vec<Arc<dyn Adapter>>,
+        handlers: Vec<Arc<Handlers<C, T>>>,
         rng: Rng,
     ) -> Self {
         Self {
             jobs: Arc::new(DeliverJobs { host, gate }),
-            adapters,
+            handlers,
             wake: Arc::new(Notify::new()),
             rng: Arc::new(rng),
         }
@@ -649,7 +690,7 @@ where
     /// one running that ignored its cancellation. Every worker ends
     /// ([`Gate::close`]).
     pub async fn close(&self, grace: Duration) -> bool {
-        self.jobs.gate.close(grace, &self.adapters).await
+        self.jobs.gate.close(grace, &self.handlers).await
     }
 }
 
