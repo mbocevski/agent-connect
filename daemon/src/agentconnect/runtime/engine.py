@@ -2023,7 +2023,7 @@ class Engine:
                     if entry is None:
                         await self._fail_alone(frame, e, key, exhausted=True)
                         break
-                    if await self._fail_entry(entry, e):
+                    if await self._fail_entry(entry, e) or await self._fail_entry_bare(entry):
                         self._uncount(failing)
                         attempt = 0
                         continue  # the rest of the replay goes on
@@ -2381,7 +2381,7 @@ class Engine:
             # those to each adapter. A failure after its effects were
             # recorded may have left the rest undone: the journal entry, the
             # secret, the wake-up.
-            self._settle_recorded(env)
+            await self._settle_recorded(env)
             await self._ack_recorded(sender, msg_id, env.get("group_id"), state)
             LOG.debug("duplicate_ignored", msg=log.hid(msg_id))
             return
@@ -2411,11 +2411,17 @@ class Engine:
             self.store.record_inbox(sender, msg_id, group_id, "dropped", now)
         await self._ack(msg_id)
 
-    def _settle_recorded(self, env: dict[str, Any]) -> None:
+    async def _settle_recorded(self, env: dict[str, Any]) -> None:
         """Finish what follows an entry's recorded effects (ADR-004); all
-        of it is idempotent."""
+        of it is idempotent. A Welcome the core joined is never consumed
+        while its group has no row here: it is settled through
+        :meth:`_fail_entry_bare`, which records the group, and if the journal
+        can't be read, nothing is consumed."""
         key = journal_key(str(env.get("sender")), str(env.get("msg_id")))
         group_id = env.get("group_id")
+        if env.get("kind") == "welcome_wrapped" and await self._unrecorded_join(key):
+            self._delivery_wake.set()
+            return
         with contextlib.suppress(ac.AgentConnectError, ac.CoreError, ValueError):
             if env.get("kind") == "welcome_wrapped":
                 self.client.journal_consume(key)
@@ -2426,6 +2432,23 @@ class Engine:
                 if group is not None and group.status != "active":
                     self.client.delete_group(unb64(group_id))
         self._delivery_wake.set()
+
+    async def _unrecorded_join(self, key: str) -> bool:
+        """Whether the Welcome entry ``key`` must not be consumed now: the
+        journal can't be read (it may be a joined group's), or the core
+        joined a group with no row here, which is then settled through
+        :meth:`_fail_entry_bare` (or, if that fails, left pending)."""
+        try:
+            pending = self.client.journal_pending()
+        except (ac.AgentConnectError, ac.CoreError) as e:
+            LOG.warning("welcome_settle_deferred", error=type(e).__name__)
+            return True
+        entry = next((p for p in pending if str(p["key"]) == key), None)
+        joined = self._joined(entry)
+        if joined is None or self.store.group(joined[0]) is not None:
+            return False
+        await self._fail_entry_bare(entry or {})
+        return True
 
     def _forget_join_secrets(self) -> None:
         """Delete the secrets of joins that ended (SPEC §6.3)."""
@@ -2563,7 +2586,7 @@ class Engine:
             joined = self._joined(entry)
             event = None if entry is None or joined is not None else entry["event"]
             state = await self._fail_message(env, error, event, joined=joined)
-            self._settle_recorded(env)
+            await self._settle_recorded(env)
             await self._ack_recorded(
                 str(env["sender"]), str(env["msg_id"]), env.get("group_id"), state
             )
@@ -2576,12 +2599,21 @@ class Engine:
         """The last resort for a message whose failure couldn't be recorded
         in :data:`MAX_ENTRY_ATTEMPTS` tries: the inbox marks it failed, its
         journal entry is consumed and the relay is acked, with no audit row
-        or event (building them is what kept failing). Whether it was
-        settled."""
+        or event (building them is what kept failing). A message the core
+        journalled (a Welcome it joined, say) is settled through its entry
+        (:meth:`_fail_entry_bare`), so a joined group stays visible whichever
+        of the replay and the relay's redelivery gets here first. Whether it
+        was settled."""
         msg_id = str(env["msg_id"])
+        entry = self._journal_entry(env)
+        if entry is not None:
+            if not await self._fail_entry_bare(entry):
+                return False
+            await self._ack(msg_id)
+            return True
         try:
             group_id = self._record_failed(env)
-            self._settle_recorded(env)
+            await self._settle_recorded(env)
             await self._ack(msg_id)
         except Exception as e:
             LOG.error("inbound_unsettled", error=type(e).__name__)
@@ -2605,23 +2637,31 @@ class Engine:
             ctx = loads(entry["context"], MAX_PAYLOAD_DEPTH)
             env = ctx.get("env") if isinstance(ctx, dict) else None
         group_id = None
+        named: dict[str, Any] | None = (
+            env
+            if isinstance(env, dict)
+            and isinstance(env.get("sender"), str)
+            and isinstance(env.get("msg_id"), str)
+            else None
+        )
         try:
-            if (
-                isinstance(env, dict)
-                and isinstance(env.get("sender"), str)
-                and isinstance(env.get("msg_id"), str)
-            ):
-                group_id = self._record_failed(env)
             welcome = bool(entry.get("welcome"))
             joined = self._joined(entry)
             if joined is not None:
+                # One transaction: if the group can't be recorded, no inbox
+                # row is either, or a later sight of the message would take
+                # it as recorded and consume the entry with no group.
 
                 async def visible() -> str:
+                    if named is not None:
+                        self._record_failed(named)
                     await self._joined_out_of_sync(*joined)
                     return "failed"
 
                 await self._apply("poison", visible)
                 group_id = joined[0]
+            elif named is not None:
+                group_id = self._record_failed(named)
             self.client.journal_consume(str(entry["key"]), None if welcome else entry["group_id"])
             if welcome:
                 self._forget_join_secrets()
@@ -2926,7 +2966,7 @@ class Engine:
         state = self.store.inbox_state(sender, msg_id)
         scope = journal_key(sender, msg_id) + "/apply"
         if state is not None:
-            self._settle_recorded(env)
+            await self._settle_recorded(env)
         else:
             group = self.store.group(group_id)
             if group is None or group.status != "active":
@@ -5471,12 +5511,12 @@ class Engine:
         confirms it and the other finds it done (ADR-004)."""
         msg_id = str(env["msg_id"])
         if self.store.inbox_state(self.mailbox, msg_id) is not None:
-            self._settle_recorded(env)
+            await self._settle_recorded(env)
             return
         await self._await_earlier_frames(group_id)
         if self.store.inbox_state(self.mailbox, msg_id) is not None:
             # The fan-out copy was reached while waiting and confirmed it.
-            self._settle_recorded(env)
+            await self._settle_recorded(env)
             return
         self.failpoints.hit("confirm.before_core")
         try:
