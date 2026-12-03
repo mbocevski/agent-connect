@@ -80,9 +80,10 @@ pub enum Outcome {
     Retry,
 }
 
-/// One handler started for a delivery.
+/// One handler started for a delivery or an event.
 pub struct Handover {
-    /// The handler's outcome. Dropping it cancels the handler.
+    /// The handler's outcome, once it has stopped (the [`Adapter`]
+    /// contract: never before). Dropping it cancels the handler.
     pub outcome: BoxFuture<Outcome>,
     /// Resolves once the handler has stopped, whether it reported or was
     /// cancelled.
@@ -95,7 +96,17 @@ impl std::fmt::Debug for Handover {
     }
 }
 
-/// What runs the agent's handler for a delivery.
+/// What runs the agent's handler for a delivery or an event.
+///
+/// **The contract.** A [`Handover`]'s outcome means its handler has
+/// stopped: an implementer reports [`Outcome::Ack`] or [`Outcome::Retry`]
+/// only once the handler is done, never early while it goes on running.
+/// The boundary relies on it: a gate's close waits only for the handlers
+/// under way or kept after a cancellation ([`Handlers::idle`]), so a handler
+/// that reported and kept running would outlive the close unseen. One
+/// cancelled (its outcome dropped) resolves `stopped` once it has stopped.
+/// core-py's adapter reports from its task's done callback, so it keeps the
+/// contract.
 pub trait Adapter: Send + Sync + 'static {
     /// Its name, as the group's adapter list names it.
     fn name(&self) -> &str;
