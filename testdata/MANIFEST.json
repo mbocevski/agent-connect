@@ -123,6 +123,10 @@
       "description": "The Python store's event calls (add_event, the agent's and restricted tier's sequences, release_agent_events, notification and per-adapter acks, events_purge and its marks, the three readers) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each answer, and the events, event_acks and events' kv rows every 25 calls. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust store replays it (runtime/tests/events_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-forget.json": {
+      "description": "Store.forget_hops on copies of the data-directory fixture, with rows stamped around the cutoff in each hop-memory table and the rows kept after, and Engine._forget_old against a stand-in store and core, either failing: the calls made and whether it failed. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/forget_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-inbound.json": {
       "description": "The Python runtime's inbound worker (Engine._process_frame with its _fail_alone, _count, _uncount and _stopped_at) on one frame against a stand-in engine, for a delivered message or a journal replay that stops at an entry: what each handling meets, the handlings counted before, and whether recording a failure's report, its bare record, and failing the entry (plainly or bare) succeed; every call the worker makes, in order, and the counts after. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust worker replays it (runtime/tests/inbound_vectors.rs).",
       "suites": ["rust", "python"]
