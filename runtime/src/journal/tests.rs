@@ -170,6 +170,22 @@ fn an_entry_that_cant_be_failed_stays_counted() {
     assert_eq!(attempts.0.borrow()["e1"], MAX_ENTRY_ATTEMPTS + 1);
 }
 
+/// An entry whose failure can't be recorded (the store refused) stays
+/// counted, and the replay goes on to the next.
+#[test]
+fn an_entry_that_fails_alone_but_cant_be_failed_stays_counted() {
+    let journal = FakeJournal {
+        entries: vec![entry("e1", Err(Kind::Fails)), entry("e2", Ok(()))],
+        entry_goes: false,
+        ..FakeJournal::default()
+    };
+    let attempts = FakeAttempts::default();
+    assert!(run(&journal, &attempts).is_ok());
+    assert_eq!(journal.failed.lock().unwrap().len(), 1);
+    assert_eq!(*journal.finished.lock().unwrap(), ["e1", "e2"]);
+    assert_eq!(attempts.0.borrow()["e1"], 1, "still counted");
+}
+
 #[test]
 fn an_entry_past_its_handlings_whose_failure_cant_be_recorded_is_settled_bare() {
     let journal = FakeJournal {
