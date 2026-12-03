@@ -2561,10 +2561,13 @@ class Engine:
         """The last resort for a journal entry whose failure couldn't be
         recorded in :data:`MAX_ENTRY_ATTEMPTS` replays (:meth:`_fail_entry`):
         its message, if the entry names one, is marked failed in the inbox,
-        and the entry is consumed, with no audit row or event. An entry with
-        no relay copy (an own commit's confirmation, a Welcome, a knock, a
-        frame acked already) would otherwise be replayed for good. Whether
-        it went."""
+        and the entry is consumed, with no audit row or ``message_failed``.
+        An entry with no relay copy (an own commit's confirmation, a
+        Welcome, a knock, a frame acked already) would otherwise be replayed
+        for good. A Welcome the core joined keeps its membership visible:
+        the group is recorded out of sync, so the human can see and leave
+        it, and its join ends, so the join's secret goes
+        (:meth:`_joined_out_of_sync`). Whether it went."""
         env: Any = None
         with contextlib.suppress(Exception):
             ctx = loads(entry["context"], MAX_PAYLOAD_DEPTH)
@@ -2578,6 +2581,15 @@ class Engine:
             ):
                 group_id = self._record_failed(env)
             welcome = bool(entry.get("welcome"))
+            joined = self._joined(entry)
+            if joined is not None:
+
+                async def visible() -> str:
+                    await self._joined_out_of_sync(*joined)
+                    return "failed"
+
+                await self._apply("poison", visible)
+                group_id = joined[0]
             self.client.journal_consume(str(entry["key"]), None if welcome else entry["group_id"])
             if welcome:
                 self._forget_join_secrets()

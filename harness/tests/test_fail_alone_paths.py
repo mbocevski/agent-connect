@@ -15,7 +15,7 @@ from agentconnect.adapter import DeliveryResult
 from agentconnect.failpoints import FailpointError, Failpoints
 from agentconnect.runtime import engine as engine_module
 from agentconnect.runtime.engine import Engine, journal_key
-from agentconnect_harness.cluster import Node
+from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import RelayProxy
 
 from .test_poison_messages import audit_row, events, handled, raw_send, until, unwedged
@@ -110,15 +110,14 @@ async def test_journal_entries_that_cant_fail_alone_stay(
     monkeypatch.setattr(e, "client", SimpleNamespace(journal_consume=lambda *_a: None))
     assert await e._fail_entry(entry, ValueError())
     monkeypatch.undo()
-    # The last resort: an entry with no message is consumed; a Welcome's
-    # secrets go with it; one the core can't consume stays.
+    # The last resort: an entry with no message is consumed; one the core
+    # can't consume stays. (A Welcome's: the test after this one.)
     consumed: list[str] = []
     monkeypatch.setattr(
         e, "client", SimpleNamespace(journal_consume=lambda k, *_a: consumed.append(k))
     )
     assert await e._fail_entry_bare({"key": "k3", "context": b"{", "group_id": b"g"})
-    assert await e._fail_entry_bare({"key": "k4", "context": b"{}", "welcome": True})
-    assert consumed == ["k3", "k4"]
+    assert consumed == ["k3"]
     monkeypatch.setattr(e, "client", SimpleNamespace(journal_consume=lambda *_a: _raises_core()))
     assert not await e._fail_entry_bare({"key": "k5", "context": b"{", "group_id": b"g"})
     monkeypatch.undo()
@@ -206,6 +205,55 @@ async def test_a_journal_entry_whose_failure_cant_be_recorded_settles(
     assert not events(b, "message_failed")
     monkeypatch.setattr(Failpoints, "hit", hit)
     await b.wait(b.daemon.caught_up)
+
+
+async def test_a_joined_welcome_whose_failure_cant_be_recorded_stays_visible(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Welcome the core joined, whose replay fails for good and whose
+    failure report raises every time: past the bound its entry is consumed,
+    and the membership stays visible (the group recorded out of sync, for
+    the human to see and leave) and the join ends, so its secret goes."""
+    monkeypatch.setattr(engine_module, "MAX_ENTRY_ATTEMPTS", 2)
+    a = await cluster.node("alice", auto_approve=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("G", "")
+    await a.idle()
+    b.daemon.failpoints.arm("welcome.after_core", "crash")
+    await b.daemon.accept_invite((await a.daemon.create_invite(gid))["url"])
+    (join,) = b.daemon.store.pending_joins()
+    invite_id = join["invite_id"]
+    await until(lambda: "welcome.after_core" in b.daemon.failpoints.fired)
+    assert [bool(e["welcome"]) for e in b.daemon.client.journal_pending()] == [True]
+    replay = Engine._replay_entry
+
+    async def failing(self: Engine, entry: dict[str, Any]) -> None:
+        if entry.get("welcome"):
+            msg = "bug"
+            raise ValueError(msg)
+        await replay(self, entry)
+
+    monkeypatch.setattr(Engine, "_replay_entry", failing)
+    hit = Failpoints.hit
+
+    def report_fails(self: Failpoints, name: str) -> None:
+        if name == "poison.report":
+            raise FailpointError(name)
+        hit(self, name)
+
+    monkeypatch.setattr(Failpoints, "hit", report_fails)
+    for _ in range(engine_module.MAX_ENTRY_ATTEMPTS + 4):
+        await b.restart()
+        if not b.daemon.client.journal_pending():
+            break
+    assert b.daemon.client.journal_pending() == []
+    group = b.daemon.store.group(gid)
+    assert group is not None
+    assert (group.out_of_sync, group.out_of_sync_reason) == (True, "welcome_failed")
+    assert [e["reason"] for e in events(b, "out_of_sync")] == ["welcome_failed"]
+    assert b.daemon.store.pending_joins() == []
+    assert b.daemon.keystore.get(f"join/{invite_id}") is None
+    assert not events(b, "message_failed")
 
 
 async def test_followups_and_bookkeeping_edges(
