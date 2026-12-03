@@ -545,3 +545,17 @@ fn what_the_received_body_lacks_is_laid_out_sorted() {
     );
     assert_eq!(crate::pyjson::dumps(&in_order(&json!(5), COPY_ORDER)), "5");
 }
+
+#[test]
+fn a_key_repeated_in_a_hand_built_body_is_laid_out_once() {
+    let repeated = Json::Object(vec![
+        ("name".to_owned(), Json::String("B".to_owned())),
+        ("version".to_owned(), Json::String("1".to_owned())),
+        ("name".to_owned(), Json::String("B".to_owned())),
+    ]);
+    let normalized = normalize_ordered("a2a.agent_card", &repeated).unwrap();
+    assert_eq!(
+        crate::pyjson::dumps(&normalized),
+        r#"{"name": "B", "version": "1"}"#
+    );
+}
