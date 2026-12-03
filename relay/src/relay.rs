@@ -1459,6 +1459,18 @@ impl<S: Store> Relay<S> {
             .map_err(|e| internal(&e))
     }
 
+    /// The `seq` of the newest message stored for `mailbox` (0 if none).
+    ///
+    /// # Errors
+    ///
+    /// Storage failures.
+    pub async fn newest_seq(&self, mailbox: &str) -> Result<i64, RelayError> {
+        self.store
+            .newest_seq(mailbox, self.now_ms())
+            .await
+            .map_err(|e| internal(&e))
+    }
+
     fn rate_check(&self, key: &str, max: usize, window_ms: u64) -> bool {
         lock(&self.rates).allow(key, max, window_ms, self.now_ms())
     }

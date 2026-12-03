@@ -255,7 +255,8 @@ async def test_a_leaver_is_never_the_one_to_commit_leaves(
     await advance(LEAVE_COMMIT_GRACE_SECS)
     await a.wait(lambda: status(a, gid) == "left" and status(c, gid) == "left")
     assert data(a, "commit_failed") == []
-    assert {"identity": c.me, "by": a.me} in data(a2, "member_left")
+    # a's replica hears of the leave from the relay, on its own connection.
+    await a2.wait(lambda: {"identity": c.me, "by": a.me} in data(a2, "member_left"))
 
 
 async def until_owner(node: Node, gid: str, advance: Advance) -> None:

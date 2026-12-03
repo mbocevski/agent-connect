@@ -660,6 +660,11 @@ async def test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connect
         cluster, monkeypatch, default_adapter="sse", make_adapters=_with(hub)
     )
     live = hub.subscribe(gid, None)
+    # The adapter refuses a delivery while nobody listens (a message of the
+    # join, if it came before the subscription), and the daemon then waits out
+    # a backoff on the fake clock, which holds up the messages behind it in the
+    # group: move the clock past it.
+    await cluster.advance(300)
     msg_id = b.daemon.send_message(gid, {"text": "from bob, in the feed"})
     await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "done")
     await a.daemon.rules.revoke(gid)
@@ -1066,6 +1071,10 @@ async def _knocked(
     gid = await joined(k, sent["knock_id"])
     await cluster.settle(gid, 1)
     k.daemon.send_message(gid, {"text": "from the knocker"})
+    # The owner answers only once the knocker has read the relay's answer to
+    # its own send, so the relay's order of the two is the same in every run
+    # (SPEC 8.3, "Order on the connection").
+    await k.idle()
     await owner.wait(lambda: any(d.sender.identity == k.me for d in owner.adapter.deliveries))
     owner.daemon.send_message(gid, {"text": "from the owner"})
     assert await k.wait_texts(gid, 1) == ["from the owner"]

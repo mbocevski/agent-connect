@@ -1396,6 +1396,17 @@ impl Store for SqliteStore {
             .collect()
     }
 
+    async fn newest_seq(&self, mailbox: &str, now_ms: u64) -> StoreResult<i64> {
+        let newest: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(seq) FROM messages WHERE mailbox = ?1 AND expires_at > ?2",
+        )
+        .bind(mailbox)
+        .bind(i64_of(now_ms))
+        .fetch_one(&self.reader)
+        .await?;
+        Ok(newest.unwrap_or(0))
+    }
+
     async fn ack(&self, mailbox: &str, msg_id: &str) -> StoreResult<bool> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(

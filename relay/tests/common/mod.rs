@@ -88,6 +88,11 @@ impl Harness {
         .await
     }
 
+    /// A relay with these limits and WebSocket limits.
+    pub async fn with_limits_and_ws(limits: Limits, ws: WsLimits) -> Self {
+        Self::build(limits, roomy_quotas(), ws).await
+    }
+
     /// A relay with these quotas and WebSocket limits (and a high send rate).
     pub async fn with_quotas_and_ws(quotas: Quotas, ws: WsLimits) -> Self {
         Self::build(
@@ -258,6 +263,8 @@ pub struct Client {
     /// `delivers.len()` when each `drained` frame arrived.
     pub drained_after: Vec<usize>,
     seen_delivers: usize,
+    /// `seen_delivers` when each reply arrived, in the replies' order.
+    reply_marks: VecDeque<usize>,
 }
 
 impl Client {
@@ -280,6 +287,7 @@ impl Client {
             markers: VecDeque::new(),
             drained_after: Vec::new(),
             seen_delivers: 0,
+            reply_marks: VecDeque::new(),
         }
     }
 
@@ -297,15 +305,29 @@ impl Client {
         } else if v["t"] == "queue_overflow" {
             self.markers.push_back(v);
         } else {
+            self.reply_marks.push_back(self.seen_delivers);
             self.replies.push_back(v);
         }
     }
 
     /// The next `accepted` or `error` frame.
+    /// The next reply, and how many `deliver` frames had come before it on the
+    /// wire (counted over the connection's life).
+    pub async fn reply_after_delivers(&mut self) -> (Value, usize) {
+        while self.replies.is_empty() {
+            self.pump().await;
+        }
+        (
+            self.replies.pop_front().unwrap(),
+            self.reply_marks.pop_front().unwrap(),
+        )
+    }
+
     pub async fn reply(&mut self) -> Value {
         while self.replies.is_empty() {
             self.pump().await;
         }
+        self.reply_marks.pop_front();
         self.replies.pop_front().unwrap()
     }
 
