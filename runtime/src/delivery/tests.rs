@@ -667,6 +667,12 @@ async fn the_stand_in_answers_as_its_docs_say() {
     let delivery = rows[0].delivery.as_ref().unwrap();
     assert_eq!(parts(delivery), Some((seq, "g", "p", "m1", "x")));
     assert_eq!(parts(&Json::Null), None);
+    let odd = |body: &str| crate::pyjson::loads(body.as_bytes(), 8).unwrap();
+    let no_seq = odd(r#"{"body": {"seq": "1"}}"#);
+    let numbered = odd(r#"{"group_id": 7, "body": {"seq": 1}}"#);
+    assert_eq!((parts(&no_seq), parts(&numbered)), (None, None));
+    let anywhere = host.hand_over("other", &Value::Null, &Json::Null).await;
+    assert_eq!(anywhere, Handed::Retry, "no group, no such adapter");
     let other = host.hand_over("other", &Value::Null, delivery).await;
     assert_eq!(other, Handed::Retry, "no such adapter");
     assert!(host.mark_delivered(seq, "fake", &names).unwrap());
@@ -680,6 +686,12 @@ async fn the_stand_in_answers_as_its_docs_say() {
         !host.mark_delivered(seq + 9, "fake", &names).unwrap(),
         "no such row"
     );
+    s.inbox.record_drop(seq, "fake");
+    assert_eq!(
+        s.inbox.taken(),
+        [("m1".into(), "fake".into(), "ack")],
+        "taken once"
+    );
     assert_eq!(
         s.inbox.end_connection("g", "p"),
         Vec::<String>::new(),
@@ -688,6 +700,10 @@ async fn the_stand_in_answers_as_its_docs_say() {
     let dropped = s.inbox.receive("g", "q", "m2", "x");
     s.inbox.end_connection("g", "q");
     assert_eq!(host.row_state(dropped).unwrap().as_deref(), Some("dropped"));
+    assert!(
+        !host.mark_delivered(dropped, "fake", &names).unwrap(),
+        "dropped"
+    );
     host.sleep(Duration::ZERO).await;
 }
 
@@ -704,4 +720,51 @@ async fn close_ends_the_supervisors_backoff() {
     s.timer.advance(Duration::from_secs(60));
     settle().await;
     assert_eq!(calls(&s), Vec::<String>::new(), "never started again");
+}
+
+/// The start of the workers failing (the store's failure) ends every
+/// worker too, and the supervisor starts again after its backoff.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failing_start_ends_every_worker_and_the_runner_starts_again() {
+    let s = setup();
+    s.adapter.answer("stuck", &[Answer::Never, Answer::Ack]);
+    s.add("a", "stuck");
+    s.deliveries.wake();
+    settle().await;
+    s.inbox.failing_group_reads.store(1, Ordering::SeqCst);
+    s.deliveries.wake();
+    settle().await;
+    assert_eq!(
+        s.adapter.cancelled.load(Ordering::SeqCst),
+        1,
+        "a's worker ended"
+    );
+    s.adapter.stop_gate.notify_waiters();
+    s.timer.advance(Duration::from_secs(1));
+    settle().await;
+    assert_eq!(calls(&s), ["stuck", "stuck"]);
+    assert_eq!(s.inbox.pending_count(1), 0);
+}
+
+/// With two adapters, one's "drop" and the runner's ack after it record
+/// the row once for that adapter; it waits for the other.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drop_then_the_runners_ack_records_the_adapter_once() {
+    let s = setup();
+    let clock = Arc::new(FakeClock::default());
+    let gate = Gate::new(clock.clone(), Arc::new(ManualTimer::new(clock)), SETTINGS).unwrap();
+    let boundary: Arc<dyn Adapter> = Arc::new(s.adapter.clone());
+    let handlers = vec![
+        Handlers::new(boundary.clone(), gate.clone()),
+        Handlers::new(boundary, gate.clone()),
+    ];
+    let host = MemoryHost::new(s.inbox.clone(), handlers, gate);
+    let seq = s.inbox.receive("g", "p", "m1", "x");
+    s.inbox.record_drop(seq, "fake");
+    let names = ["fake".to_owned(), "other".to_owned()];
+    assert!(
+        !host.mark_delivered(seq, "fake", &names).unwrap(),
+        "other hasn't"
+    );
+    assert_eq!(s.inbox.taken(), [("m1".into(), "fake".into(), "drop")]);
 }
