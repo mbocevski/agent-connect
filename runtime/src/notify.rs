@@ -25,9 +25,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use agentconnect_core::clock::Clock;
+
 use crate::backoff::Backoff;
+use crate::delivery::Handlers;
 use crate::emit::{Event, human_only};
 use crate::inbound::{BoxFuture, Failure};
+use crate::platform::Timer;
 use crate::pyjson::Json;
 
 /// An event an adapter hasn't accepted (`store.unnotified_for`'s rows).
@@ -69,6 +73,11 @@ pub trait Marks {
 
 /// The runtime's side of telling the adapters.
 pub trait Notifying: Marks + Sync {
+    /// The clock the adapters' handlers are timed by.
+    type Clock: Clock + Send + Sync + 'static;
+    /// The timer they wait on.
+    type Timer: Timer + 'static;
+
     /// The groups (`None`: events of no group) with events not every
     /// adapter has yet (`store.unnotified_groups`).
     ///
@@ -115,15 +124,10 @@ pub trait Notifying: Marks + Sync {
     /// The store's failure.
     fn view(&self, group_id: &str) -> Result<Option<Value>, Failure>;
 
-    /// Hand `event` to `adapter` (`_hand_event`, under the handler
-    /// timeout the runner applies); `false` if the adapter raised or
-    /// timed out.
-    fn on_event<'a>(
-        &'a self,
-        adapter: &'a str,
-        view: Option<&'a Value>,
-        event: &'a Event,
-    ) -> BoxFuture<'a, bool>;
+    /// The boundary to `adapter`, if this runtime runs it: an event reaches
+    /// an adapter only through it ([`Handlers::hand_over_event`], with the
+    /// handler timeout and the cancellation).
+    fn handlers(&self, adapter: &str) -> Option<&Handlers<Self::Clock, Self::Timer>>;
 
     /// Run `body` in one transaction of the store.
     ///
@@ -163,8 +167,8 @@ pub type Settled = HashMap<Option<String>, Vec<String>>;
 /// # Errors
 ///
 /// The store's failure: the runner ends every worker then.
-pub fn start(
-    host: &dyn Notifying,
+pub fn start<H: Notifying>(
+    host: &H,
     settled: &mut Settled,
     workers: &mut (dyn Workers + Send),
 ) -> Result<(), Failure> {
@@ -212,8 +216,8 @@ fn accepted(
 /// # Errors
 ///
 /// The store's failure: the worker ends.
-pub async fn notify_group(
-    host: &dyn Notifying,
+pub async fn notify_group<H: Notifying>(
+    host: &H,
     group_id: Option<&str>,
     adapter: &str,
     backoff: &mut Backoff,
@@ -244,7 +248,17 @@ pub async fn notify_group(
                 Some(group) => host.view(group)?,
                 None => None,
             };
-            if !host.on_event(adapter, view.as_ref(), &event).await {
+            // Through the boundary only; an adapter this runtime doesn't run
+            // takes nothing, and is tried again after the backoff.
+            let took = match host.handlers(adapter) {
+                Some(handlers) => {
+                    handlers
+                        .hand_over_event(group_id, view.as_ref(), &event)
+                        .await
+                }
+                None => false,
+            };
+            if !took {
                 failed = true;
                 break;
             }

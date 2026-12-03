@@ -381,10 +381,15 @@ impl Adapter for PyAdapter {
     }
 
     /// The boundary's Python adapters take no events yet: core-py runs no
-    /// events loop, so nothing hands them one. Accepted, should one come.
+    /// events loop, so nothing hands them one. Should one come, it is
+    /// refused (a retry, never a silent ack that would drop it), loudly: a
+    /// debug build stops, and a release build says so on stderr (no Python
+    /// call from a `tokio` worker, rule 1).
     fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        debug_assert!(false, "core-py runs no events loop");
+        eprintln!("agentconnect: an event reached a Python adapter, which takes none yet");
         Handover {
-            outcome: Box::pin(async { Outcome::Ack }),
+            outcome: Box::pin(async { Outcome::Retry }),
             stopped: Box::pin(async {}),
         }
     }
@@ -494,12 +499,12 @@ impl Runtime {
             cancel_grace: Duration::try_from_secs_f64(cancel_grace).map_err(err)?,
         };
         let gate = Gate::new(SystemClock, TokioTimer, settings).map_err(err)?;
-        let handlers = workers
+        let handlers: Vec<_> = workers
             .iter()
             .map(|a| Handlers::new(a.clone(), gate.clone()))
             .collect();
-        let host = MemoryHost::new(boundary.inbox.clone(), handlers, gate.clone());
-        let deliveries = Deliveries::new(Arc::new(host), gate, workers, Rng::os().map_err(err)?);
+        let host = MemoryHost::new(boundary.inbox.clone(), handlers.clone(), gate.clone());
+        let deliveries = Deliveries::new(Arc::new(host), gate, handlers, Rng::os().map_err(err)?);
         {
             let _guard = rt().enter();
             deliveries.start(Arc::new(TokioSpawn::new(rt().handle().clone())));
