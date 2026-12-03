@@ -45,6 +45,28 @@ if [[ -n "$open_url" ]]; then
     echo "$open_url"
     exit 0
 fi
-# The title and body come from the first commit, so a branch with several
-# commits still gets a Conventional title (--fill would use the branch name).
-gh pr create --fill-first --base main --head "$branch" ${label_args[@]+"${label_args[@]}"}
+# The title and body come from the branch's own first commit, so a branch with
+# several commits still gets a Conventional title (--fill would use the branch
+# name). A branch stacked on another open PR's branch also holds that PR's
+# commits; its own start after the newest one that is another open PR's head.
+tips="$(gh pr list --state open --json headRefOid --jq '.[].headRefOid')"
+first=""
+after_tip=0
+while IFS= read -r sha; do
+    [[ -n "$sha" ]] || continue
+    if [[ "$after_tip" == 1 ]]; then
+        first="$sha"
+        after_tip=0
+    elif [[ -z "$first" ]]; then
+        first="$sha"
+    fi
+    if grep -qxF -- "$sha" <<<"$tips"; then
+        # The commits after this one are the branch's own; none yet if it is the head.
+        first=""
+        after_tip=1
+    fi
+done < <(git rev-list --reverse "refs/remotes/origin/main..HEAD")
+[[ -n "$first" ]] || first="$(git rev-parse HEAD)"
+title="$(git log -1 --format=%s "$first")"
+body="$(git log -1 --format=%b "$first")"
+gh pr create --title "$title" --body "$body" --base main --head "$branch" ${label_args[@]+"${label_args[@]}"}

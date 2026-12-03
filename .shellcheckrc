@@ -1,0 +1,3 @@
+# Follow `source` directives when a script is checked on its own (the pre-commit
+# hook passes only the staged files, so the sourced file is not an input).
+external-sources=true

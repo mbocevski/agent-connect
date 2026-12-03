@@ -25,6 +25,13 @@ FAKE_GIT = """#!/bin/sh
 echo "git $*" >>"$LOG"
 case "$1 $2" in
 "rev-parse --abbrev-ref") echo "${BRANCH:-feat/x}" ;;
+"rev-parse HEAD") echo "${COMMITS:-c1}" | tr ' ' '\\n' | tail -n 1 ;;
+"rev-list --reverse") echo "${COMMITS:-c1}" | tr ' ' '\\n' ;;
+"log -1")
+    case "$3" in
+    --format=%s) echo "subject of $4" ;;
+    --format=%b) echo "body of $4" ;;
+    esac ;;
 "push -u") echo "ssh=${GIT_SSH_COMMAND:-}" >>"$LOG" ;;
 "config --get") if [ -n "${SSH_CONFIGURED:-}" ]; then echo "$SSH_CONFIGURED"; fi ;;
 esac
@@ -34,7 +41,11 @@ FAKE_GH = """#!/bin/sh
 echo "gh $*" >>"$LOG"
 case "$1 $2" in
 "label list") printf 'skip-changelog\\nskip-docs\\nskip-readme\\ndo-not-merge\\n' ;;
-"pr list") if [ -n "${OPEN_URL:-}" ]; then echo "$OPEN_URL"; fi ;;
+"pr list")
+    case "$*" in
+    *headRefOid*) echo "${OPEN_TIPS:-}" | tr ' ' '\\n' ;;
+    *) if [ -n "${OPEN_URL:-}" ]; then echo "$OPEN_URL"; fi ;;
+    esac ;;
 "pr create") echo "https://example.com/pull/9" ;;
 "api "*)
     if [ -n "${GH_FAIL:-}" ]; then echo "HTTP 500" >&2; exit 1; fi
@@ -106,7 +117,7 @@ def test_a_pull_request_without_labels_is_opened_as_before(tmp_path: Path) -> No
     assert result.returncode == 0, result.stderr
     calls = _calls(tmp_path)
     assert "git push -u origin feat/x" in calls
-    assert "gh pr create --fill-first --base main --head feat/x" in calls
+    assert "gh pr create --title subject of c1 --body body of c1 --base main --head feat/x" in calls
     assert not any(c.startswith("gh label list") for c in calls)
     assert result.stdout.strip() == "https://example.com/pull/9"
 
@@ -115,9 +126,42 @@ def test_every_label_goes_on_the_create_call(tmp_path: Path) -> None:
     result = _pr(tmp_path, "skip-changelog", "skip-docs")
     assert result.returncode == 0, result.stderr
     assert (
-        "gh pr create --fill-first --base main --head feat/x"
+        "gh pr create --title subject of c1 --body body of c1 --base main --head feat/x"
         " --label skip-changelog --label skip-docs"
     ) in _calls(tmp_path)
+
+
+def _create(tmp_path: Path) -> str:
+    (call,) = [c for c in _calls(tmp_path) if c.startswith("gh pr create")]
+    return call
+
+
+def test_a_branch_stacked_on_another_pr_takes_its_title_from_its_own_first_commit(
+    tmp_path: Path,
+) -> None:
+    """c1 and c2 belong to the base PR (c2 is its head), c3 and c4 are this
+    branch's own: the title and body come from c3, not from the base's c1."""
+    result = _pr(tmp_path, COMMITS="c1 c2 c3 c4", OPEN_TIPS="c2")
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c3 --body body of c3" in _create(tmp_path)
+
+
+def test_a_branch_stacked_two_deep_starts_after_the_newest_base(tmp_path: Path) -> None:
+    result = _pr(tmp_path, COMMITS="c1 c2 c3 c4 c5", OPEN_TIPS="c2 c4")
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c5 --body body of c5" in _create(tmp_path)
+
+
+def test_a_branch_with_no_open_base_takes_its_oldest_commit(tmp_path: Path) -> None:
+    result = _pr(tmp_path, COMMITS="c1 c2 c3", OPEN_TIPS="other")
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c1 --body body of c1" in _create(tmp_path)
+
+
+def test_a_branch_whose_head_is_another_prs_head_falls_back_to_the_head(tmp_path: Path) -> None:
+    result = _pr(tmp_path, COMMITS="c1 c2", OPEN_TIPS="c2")
+    assert result.returncode == 0, result.stderr
+    assert "--title subject of c2 --body body of c2" in _create(tmp_path)
 
 
 def test_an_unknown_label_fails_before_anything_is_pushed(tmp_path: Path) -> None:

@@ -28,6 +28,7 @@ case "$1 $2" in
     "pr view") printf '%s\\n' "$FAKE_PR_JSON" ;;
     "repo view") echo "octo/repo" ;;
     "pr checks") printf '%s\\n' "${FAKE_CHECKS_JSON:-[]}" ;;
+    "pr list") printf '%s\\n' "${FAKE_OPEN_PRS:-[]}" ;;
     "pr merge")
         echo "merge $*" >>"$FAKE_LOG"
         if [ -n "${FAKE_MERGE_FAIL:-}" ]; then
@@ -350,3 +351,37 @@ def test_with_a_queue_nothing_is_merged_directly(tmp_path: Path) -> None:
     assert "merge " not in "\n".join(
         line for line in _calls(tmp_path).splitlines() if not line.startswith("enqueue")
     )
+
+
+def test_a_pr_with_another_open_prs_title_is_refused(tmp_path: Path) -> None:
+    others = json.dumps(
+        [
+            {"number": 7, "title": "fix(core): a title"},
+            {"number": 12, "title": "fix(core): a title"},
+            {"number": 13, "title": "fix(core): another"},
+        ]
+    )
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_OPEN_PRS=others,
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode != 0
+    assert "PR #7 has the same title as #12" in result.stderr
+    assert "enqueue " not in _calls(tmp_path)
+
+
+def test_a_title_no_other_open_pr_has_is_not_refused(tmp_path: Path) -> None:
+    others = json.dumps([{"number": 7, "title": "fix(core): a title"}])
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_OPEN_PRS=others,
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode == 0, result.stderr

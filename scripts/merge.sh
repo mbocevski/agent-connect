@@ -87,6 +87,13 @@ fi
 title="$(field .title)"
 cc='^(feat|fix|docs|test|refactor|perf|build|ci|chore|revert|style)(\([a-z0-9,-]+\))?!?: .+'
 [[ "$title" =~ $cc ]] || fail "PR title is not a Conventional Commit: '$title'"
+# A stacked branch opened with its base's title (`just pr` once took it from the
+# oldest commit); the squash commit would then carry the wrong subject. Another
+# open PR with the same title is refused, naming both.
+open_prs="$(gh pr list --state open --limit 200 --json number,title)" || fail "couldn't list the open PRs"
+twins="$(jq -r --argjson pr "$pr" --arg title "$title" \
+    '[.[] | select(.title == $title and .number != $pr) | "#" + (.number | tostring)] | join(", ")' <<<"$open_prs")"
+[[ -z "$twins" ]] || fail "PR #$pr has the same title as $twins; retitle one of them ('$title')"
 jq -r '.title + "\n" + (.body // "")' <<<"$pr_json" \
     | uv run --frozen python "$root/scripts/hygiene.py" pr "$(field '.author.login')" \
     || fail "PR title/body contains AI-tool attribution or tooling references"
