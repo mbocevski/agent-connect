@@ -599,6 +599,15 @@ def _id16(value: Any) -> bool:
         return False
 
 
+def _canonical_b64(value: str) -> bool:
+    """SPEC 7.1: canonical unpadded base64url."""
+    try:
+        unb64(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -623,7 +632,10 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
         return "kind"  # a list or object isn't hashable: test the type first
     if not _short_str(env.get("msg_id")) or not _short_str(env.get("sender")):
         return "ids"
-    if not isinstance(env.get("ct"), str):
+    if not isinstance(env.get("ct"), str) or not _canonical_b64(env["ct"]):
+        # SPEC 7.1: one spelling. Refused here, for every kind, so a
+        # respelled ciphertext is the relay's malformed envelope, never a
+        # message that fails (whose sender would take the blame).
         return "ct"
     if kind == "knock":
         # SPEC 7.1: {v, kind, door_id, msg_id, sender, ct} and nothing of a group's.

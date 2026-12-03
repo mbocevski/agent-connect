@@ -813,8 +813,12 @@ offline owner, a dropped knock or a failed check.
 
 ### 7.1 Outer envelope (visible to the relay)
 
-All relay traffic uses JSON text frames. Binary fields are base64url without
-padding.
+All relay traffic uses JSON text frames. Binary fields are canonical
+base64url without padding: only the characters `A`–`Z`, `a`–`z`, `0`–`9`,
+`-` and `_`, no `=`, and the unused bits of the last character zero, so
+each value has one spelling. A receiver MUST treat a `ct` or `door_id` in
+any other spelling as malformed (`testdata/base64url.json`); a `group_id` in
+another spelling names no group the receiver holds.
 
 ```text
 Envelope = {
@@ -868,9 +872,10 @@ Envelope = {
   routing: the relay delivers a join request to the invite's inviter.
 - A receiver MUST drop, before any MLS processing, an envelope whose fields
   don't have the types above (for example an `epoch` that isn't an
-  integer, `routing` that isn't an object of mailbox lists, or a `door_id`
-  that isn't canonical base64url of 16 bytes). The relay controls every one
-  of them. For an envelope of a group it holds, the receiver raises
+  integer, `routing` that isn't an object of mailbox lists, a `door_id`
+  that isn't canonical base64url of 16 bytes, or a `ct` that isn't
+  canonical base64url). The relay controls every one of them. For an
+  envelope of a group it holds, the receiver raises
   `relay_misbehaviour` (`malformed_envelope`, with the field that failed)
   at most once per group, field and epoch: the event's id comes from those,
   never from the relay-sent `sender` or `msg_id`, so a relay sending many

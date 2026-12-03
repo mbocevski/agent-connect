@@ -4,6 +4,7 @@ merge, even if later bookkeeping fails (SPEC §7.1, §10.4)."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable
@@ -411,3 +412,76 @@ async def test_a_relay_replaying_under_new_ids_raises_one_alert_per_cause(
     assert flooded
     assert 1 <= len(alerts) <= 2, [(e["type"], e["data"]) for e in alerts]
     assert len({e["event_id"] for e in alerts}) == len(alerts)
+
+
+@pytest.mark.parametrize(
+    "respell",
+    [
+        pytest.param(lambda ct: ct + "=" * (-len(ct) % 4 or 4), id="padded"),
+        pytest.param(lambda ct: ct[:8] + " " + ct[8:], id="whitespace"),
+        pytest.param(lambda ct: ct[:8] + "." + ct[8:], id="stray-character"),
+    ],
+)
+async def test_a_ciphertext_not_in_canonical_base64url_is_dropped_as_malformed(
+    group: GroupFixture, malicious_relay: Proxy, respell: Callable[[str], str]
+) -> None:
+    """SPEC §7.1: a lenient decoder reads each of these as the same bytes;
+    a receiver refuses them, reports the relay, and the next message, sent
+    canonically, still arrives."""
+    (a, b), gid = await group(2)
+    respelled = False
+
+    def mangle(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal respelled
+        env = frame.get("env") or {}
+        if not respelled and frame.get("t") == "deliver" and env.get("kind") == "application":
+            respelled = True
+            env["ct"] = respell(str(env["ct"]))
+        return [frame]
+
+    malicious_relay(b).server_filters.append(mangle)
+    a.daemon.send_message(gid, {"text": "respelled"})
+    await b.adapter.wait_for(lambda: bool(b.adapter.of_type("relay_misbehaviour")))
+    (alert,) = b.adapter.of_type("relay_misbehaviour")
+    assert alert.data["reason"] == "malformed_envelope"
+    a.daemon.send_message(gid, {"text": "canonical"})
+    assert await b.wait_texts(gid, 1) == ["canonical"]
+
+
+@pytest.mark.parametrize("kind", ["join_request", "welcome_wrapped"])
+async def test_a_respelled_join_ciphertext_is_the_relays_not_the_senders(
+    cluster: Cluster, malicious_relay: Proxy, kind: str
+) -> None:
+    """SPEC §7.1: a join request's or a Welcome's ciphertext in another
+    spelling is refused as a malformed envelope before anything handles
+    it: acked, and never a failed message blamed on its honest sender (the
+    joiner, or the inviter)."""
+    a = await cluster.node("alice", auto_approve=True)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("G", "")
+    await a.idle()
+    target = a if kind == "join_request" else b
+    respelled: list[str] = []
+    acked = asyncio.Event()
+
+    def mangle(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if not respelled and frame.get("t") == "deliver" and env.get("kind") == kind:
+            respelled.append(str(env["msg_id"]))
+            env["ct"] = str(env["ct"]) + "=" * (-len(str(env["ct"])) % 4 or 4)
+        return [frame]
+
+    def ack(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "ack" and frame.get("msg_id") in respelled:
+            acked.set()
+        return [frame]
+
+    relay = malicious_relay(target)
+    relay.server_filters.append(mangle)
+    relay.client_filters.append(ack)
+    url = (await a.daemon.create_invite(gid))["url"]
+    await b.daemon.accept_invite(url)
+    await asyncio.wait_for(acked.wait(), 8)
+    events = [e["type"] for e in target.daemon.store.events(limit=10_000)]
+    assert "message_failed" not in events
+    assert not [r for r in target.daemon.store.audit(gid) if r["msg_id"] in respelled]
