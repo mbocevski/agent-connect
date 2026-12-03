@@ -346,7 +346,9 @@ works like this (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)):
    whose group is out of sync: its commits can't land.
 4. Every member reports `member_left` (or `instance_left` if the identity
    keeps another instance), and the leaver reports `left` with
-   `confirmed: true` and deletes its state.
+   `confirmed: true` and deletes its state: its members, its held messages
+   and join requests, and its per-group bookkeeping. It keeps the group's
+   creator and member list, which a rejoin is checked against.
 
 A sole member deletes its state at once (`status` is `left`). The daemon
 also leaves on its own a group a standing rule made for a knock, once the
