@@ -387,6 +387,9 @@ BENIGN = "benign"  # a failed outbox row nobody needs to hear about
 POLICY_INTENTS = frozenset({"policy", "owner", "role", "drop_roles"})
 UNCHANGED = "unchanged"  # a policy change the policy already has
 GROUP_FULL = "group_full"  # an approval whose Add would pass max_members
+#: An approval whose group is full in this instance's view while a removal it
+#: queued isn't merged yet: retried, it may pass once the removal is.
+REMOVAL_PENDING = "removal_pending"
 OUTBOUND_PROBLEMS = {
     "unknown_kind": ("bad_request", "unknown message kind"),
     "too_large": ("too_large", "message too large (SPEC 10.2: 256 KiB, or the group's limit)"),
@@ -5904,6 +5907,16 @@ class Engine:
         self.store.set_approval_status(request_id, "rejected")
         return {"status": "rejected"}
 
+    def _removal_pending(self, group_id: str) -> bool:
+        """Whether this instance queued a removal from ``group_id`` that
+        isn't merged yet (its commit is still in the outbox)."""
+        return any(
+            row.kind == "commit"
+            and row.group_id == group_id
+            and (row.payload.get("intent") or {}).get("type") in ("remove", "remove_instances")
+            for row in self.store.outbox()
+        )
+
     def _approve_join(self, request_id: str) -> None:
         """Human-gated (or ``policy.auto_approve``): commit the Add for a
         verified JoinRequest.
@@ -5925,10 +5938,14 @@ class Engine:
         if invite is None or self._invite_closed(invite):
             self.store.set_approval_status(request_id, "rejected")
             raise DaemonError("invite_not_open", "the invite has no uses left or expired")
-        room = self.groups.room(str(approval["group_id"]))
+        group_id = str(approval["group_id"])
+        room = self.groups.room(group_id)
         if room is not None and room < 1:
             # The core would refuse the Add (SPEC 9.2). The request stays
             # pending: removing a member makes room before it lapses.
+            if self._removal_pending(group_id):
+                msg = "a removal from the group isn't merged yet: approve again once it is"
+                raise DaemonError(REMOVAL_PENDING, msg)
             msg = "the group is full (its policy's max_members): remove someone first"
             raise DaemonError(GROUP_FULL, msg)
         self.store.set_approval_status(request_id, "approving")

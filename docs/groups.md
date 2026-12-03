@@ -173,7 +173,10 @@ refused with `409 group_full` and stays pending, auto-approve or not. A
 restricted tier's group has room for two at most, whatever its policy says
 ([safety.md](safety.md#the-restricted-profile)).
 Remove a member, then approve it before it lapses (an hour after it
-arrived).
+arrived). Until this daemon has merged the removal, the group is still
+full in its view, and an approval is refused with `409 removal_pending`
+instead: the request stays pending, and approving again once the removal
+is merged succeeds.
 
 A group made by approving a knock is the agent's only once the knocker is
 in ([discovery.md](discovery.md)). Until then the agent token can't tell it

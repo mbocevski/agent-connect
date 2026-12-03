@@ -17,6 +17,7 @@ ERROR_STATUS = {
     "not_permitted": 403,
     "not_found": 404,
     "group_full": 409,
+    "removal_pending": 409,
     "expired": 409,
     "stale_epoch": 409,
     "invite_not_open": 409,

@@ -1,0 +1,1 @@
+- Approving a join in a full group right after removing a member answers `409 removal_pending` until this daemon has merged the removal, instead of `group_full`.

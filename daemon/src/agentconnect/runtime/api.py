@@ -1529,6 +1529,12 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     ),
     (
         409,
+        "removal_pending",
+        "Approve: the group is full, but a removal this daemon queued isn't merged yet. "
+        "The request stays pending; approve again once the removal is.",
+    ),
+    (
+        409,
         "too_many_invites",
         "Create invite: the open invites already reserve the whole join ledger (each "
         "its share plus its uses, SPEC 6.2); revoke the ones you no longer need.",

@@ -117,7 +117,14 @@ async def test_a_full_group_keeps_a_join_waiting_for_the_human(cluster: Cluster)
     assert e.value.code == "group_full"
     assert a.daemon.join_approvals() == [waiting]
     a.daemon.remove_member(gid, b.me)
+    # Until a has merged the removal, its view is still full: the answer
+    # says a removal is on its way, not that the group is full.
+    with pytest.raises(DaemonError) as e:
+        a.daemon.approve(waiting["request_id"])
+    assert e.value.code == "removal_pending"
+    assert a.daemon.join_approvals() == [waiting]
     await b.wait(lambda: status(b, gid) == "removed")
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
     assert a.daemon.approve(waiting["request_id"]) == {"status": "approving"}
     await c.wait(lambda: c.daemon.store.group(gid) is not None)
     await converged([a, c], gid)
