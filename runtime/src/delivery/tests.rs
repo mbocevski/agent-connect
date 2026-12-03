@@ -139,6 +139,10 @@ impl Adapter for Arc<FakeAdapter> {
         lock(&self.ignored).push(group.into());
     }
 
+    fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        unreachable!("the delivery tests hand over no events")
+    }
+
     fn idle(&self) -> BoxFuture<()> {
         let (running, stopped) = (self.running.clone(), self.stopped.clone());
         Box::pin(async move {
@@ -586,6 +590,9 @@ async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
                 stopped: Box::pin(async {}),
             }
         }
+        fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+            self.deliver(&Value::Null, &Json::Null)
+        }
         fn idle(&self) -> BoxFuture<()> {
             Box::pin(async {})
         }
@@ -593,6 +600,13 @@ async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
     let handover = Quiet.deliver(&Value::Null, &Json::Null);
     assert_eq!(format!("{handover:?}"), "Handover");
     Quiet.ignored_cancel("g");
+    let event = Event {
+        kind: "joined".into(),
+        group_id: None,
+        data: Json::Null,
+        event_id: "e".into(),
+    };
+    assert_eq!(Quiet.on_event(None, &event).outcome.await, Outcome::Ack);
     assert_eq!(handover.outcome.await, Outcome::Ack);
     handover.stopped.await;
     Quiet.idle().await;
