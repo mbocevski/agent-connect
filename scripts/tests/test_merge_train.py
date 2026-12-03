@@ -74,6 +74,14 @@ elif tool == "just":
         sys.exit(99)
 elif args[:2] == ["repo", "view"]:
     print("octo/repo")
+elif args[:2] == ["api", "graphql"] and "mergeQueue(branch" in " ".join(args):
+    log("gh api graphql mergeQueue")
+    mode = os.environ.get("FAKE_QUEUE", "queue")
+    if mode == "unreadable":
+        print("HTTP 502", file=sys.stderr)
+        sys.exit(1)
+    queue = None if mode == "none" else {"id": "MQ_1"}
+    print(json.dumps({"data": {"repository": {"mergeQueue": queue}}}))
 elif args[:2] == ["api", "graphql"]:
     n = [a.split("=", 1)[1] for a in args if a.startswith("pr=")][0]
     pr = state[n]
@@ -925,6 +933,17 @@ def test_bad_arguments_are_refused_before_anything_runs(
     assert train.calls() == []
 
 
+def test_a_queue_that_cant_be_read_about_stops_the_train_before_any_pr(train: Train) -> None:
+    """Neither the queue's flow nor the direct one is guessed."""
+    train.prs(p1={})
+    train.env["FAKE_QUEUE"] = "unreadable"
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "couldn't find out whether main has a merge queue" in result.stderr
+    assert train.recipes() == []
+    assert not any(call.startswith("gh pr ") for call in train.calls())
+
+
 def test_a_pr_named_twice_is_refused(train: Train) -> None:
     train.prs(p1={})
     result = train.run("1", "1")
@@ -936,14 +955,15 @@ def test_the_script_never_calls_a_merge_or_a_bypass_itself() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     assert "just merge" in code
-    # Only `just merge` puts a PR in the queue, and nothing here rebases one.
+    # Only `just merge` puts a PR in the queue or merges it; the rebase of a PR
+    # in a repository without a queue goes through `just update-branch`, never
+    # GitHub's.
     for banned in (
         "gh pr merge",
         "enqueuePullRequest",
         "--admin",
         "--no-verify",
         "update-branch --rebase",
-        'just update-branch "',
         "git push",
     ):
         assert banned not in code

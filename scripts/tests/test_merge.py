@@ -1,8 +1,10 @@
 """Tests for the early refusals in scripts/merge.sh, with a fake `gh` on PATH.
 
-The gates before the title/hygiene/checks stages are covered (being behind
-main is not refused; the signature-verification gate is), and the last step:
-the PR is put in the merge queue, never merged by the script.
+The gates before the title/hygiene/checks stages are covered (with a merge
+queue, being behind main is not refused; without one it is; the
+signature-verification gate is, either way), and the last step: with a queue the
+PR is put in it and never merged by the script; without one it is squash-merged
+bound to the head that was checked, with an empty body.
 """
 
 from __future__ import annotations
@@ -26,8 +28,24 @@ case "$1 $2" in
     "pr view") printf '%s\\n' "$FAKE_PR_JSON" ;;
     "repo view") echo "octo/repo" ;;
     "pr checks") printf '%s\\n' "${FAKE_CHECKS_JSON:-[]}" ;;
+    "pr merge")
+        echo "merge $*" >>"$FAKE_LOG"
+        if [ -n "${FAKE_MERGE_FAIL:-}" ]; then
+            echo "Head branch was modified" >&2
+            exit 1
+        fi ;;
     "api graphql")
         case "$*" in
+            *"mergeQueue(branch"*)
+                if [ -n "${FAKE_QUEUE_UNREADABLE:-}" ]; then
+                    echo "HTTP 502" >&2
+                    exit 1
+                fi
+                if [ -z "${FAKE_QUEUE_JSON:-}" ]; then
+                    echo '{"data":{"repository":{"mergeQueue":{"id":"MQ_1"}}}}'
+                else
+                    printf '%s\\n' "$FAKE_QUEUE_JSON"
+                fi ;;
             *enqueuePullRequest*)
                 echo "enqueue $*" >>"$FAKE_LOG"
                 if [ -n "${FAKE_ENQUEUE_FAIL:-}" ]; then
@@ -218,3 +236,117 @@ def test_required_checks_must_have_passed_on_the_pr_before_it_is_queued(tmp_path
     assert result.returncode != 0
     assert "required check 'ci-ok': pending" in result.stderr
     assert not (tmp_path / "calls.log").exists()
+
+
+# -- without a merge queue: the repository belongs to a personal account --------------
+
+NO_QUEUE = json.dumps({"data": {"repository": {"mergeQueue": None}}})
+
+
+def _calls(tmp_path: Path) -> str:
+    log = tmp_path / "calls.log"
+    return log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+def test_without_a_queue_a_green_pr_is_squash_merged_bound_to_its_head(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_QUEUE_JSON=NO_QUEUE,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "squash-merging #7" in result.stdout
+    calls = _calls(tmp_path)
+    assert "enqueue " not in calls
+    (merge,) = [line for line in calls.splitlines() if line.startswith("merge ")]
+    assert "--squash" in merge
+    assert "--delete-branch" in merge
+    # The title with the PR number, and an empty body.
+    assert "--subject fix(core): a title (#7)" in merge
+    assert "--body  " in merge or merge.rstrip().endswith("--body")
+    # Bound to the head that was checked, so a push in between is refused.
+    assert "--match-head-commit abc123" in merge
+
+
+def test_without_a_queue_a_branch_behind_main_is_refused(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_QUEUE_JSON=NO_QUEUE,
+    )
+    assert result.returncode == 0  # not behind: the control for the next one
+    behind = json.loads(_pr_with_ids())
+    behind["mergeStateStatus"] = "BEHIND"
+    second = tmp_path / "second"
+    second.mkdir()
+    result = _run(
+        second,
+        json.dumps(behind),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_QUEUE_JSON=NO_QUEUE,
+    )
+    assert result.returncode != 0
+    assert "behind main" in result.stderr
+    assert "just update-branch 7" in result.stderr
+    assert "merge " not in _calls(second)
+
+
+def test_without_a_queue_the_other_gates_still_hold(tmp_path: Path) -> None:
+    pending = json.dumps([{"name": "ci-ok", "bucket": "pending"}])
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=pending,
+        FAKE_QUEUE_JSON=NO_QUEUE,
+    )
+    assert result.returncode != 0
+    assert "required check 'ci-ok': pending" in result.stderr
+    assert "merge " not in _calls(tmp_path)
+
+
+def test_a_direct_merge_that_github_refuses_is_reported(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_QUEUE_JSON=NO_QUEUE,
+        FAKE_MERGE_FAIL="1",
+    )
+    assert result.returncode != 0
+    assert "Head branch was modified" in result.stderr
+
+
+def test_a_queue_that_cant_be_read_about_is_not_guessed(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_QUEUE_UNREADABLE="1",
+    )
+    assert result.returncode != 0
+    assert "couldn't find out whether main has a merge queue" in result.stderr
+    calls = _calls(tmp_path)
+    assert "enqueue " not in calls
+    assert "merge " not in calls
+
+
+def test_with_a_queue_nothing_is_merged_directly(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "merge " not in "\n".join(
+        line for line in _calls(tmp_path).splitlines() if not line.startswith("enqueue")
+    )

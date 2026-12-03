@@ -7,16 +7,23 @@
 # a Conventional Commit title, and every check listed in
 # .github/required-checks.txt has passed on the PR.
 #
-# Then it puts the PR in GitHub's merge queue, which tests it on top of main in
-# a run of its own and squash-merges it when that passes (the title and an empty
-# body, from the repository's squash settings). Being behind main is not
-# refused: the queue is what keeps main's history tested. It doesn't wait; the
-# train (`just merge-train`) does.
+# Then, if main has a merge queue (scripts/has-merge-queue.sh; GitHub offers
+# them to organisation-owned repositories only), it puts the PR in the queue,
+# which tests it on top of main in a run of its own and squash-merges it when
+# that passes (the title and an empty body, from the repository's squash
+# settings). Being behind main is not refused then: the queue is what keeps
+# main's history tested. It doesn't wait; the train (`just merge-train`) does.
+#
+# Without a queue it merges directly, and refuses a branch that is behind main
+# (the ruleset requires an up-to-date branch): it squash-merges with the title
+# and an empty body, bound to the head that was checked.
 #
 # usage: scripts/merge.sh <pr-number>
 set -euo pipefail
 
 pr="${1:?usage: just merge <pr-number>}"
+# Resolved now: where this script is, which may not be the repository it works on.
+here="$(cd "$(dirname "$0")" && pwd)"
 root="$(git rev-parse --show-toplevel)"
 fail() { echo "merge refused: $*" >&2; exit 1; }
 
@@ -30,9 +37,27 @@ if jq -e '.labels[].name | select(. == "do-not-merge")' <<<"$pr_json" >/dev/null
     fail "PR #$pr has the do-not-merge label"
 fi
 
-# Behind main is for the queue to handle. Conflicts are for a signed local
-# rebase (GitHub's Update branch drops the signatures).
-[[ "$(field .mergeStateStatus)" != DIRTY ]] || fail "branch has merge conflicts; run 'just update-branch $pr' to resolve them"
+# Whether main has a merge queue decides who keeps it tested against the latest
+# base. Not being able to tell is not an answer: nothing here guesses.
+set +e
+"$here/has-merge-queue.sh"
+queue_status=$?
+set -e
+case "$queue_status" in
+    0) queue=1 ;;
+    1) queue=0 ;;
+    *) fail "couldn't find out whether main has a merge queue" ;;
+esac
+
+# Conflicts are for a signed local rebase (GitHub's Update branch drops the
+# signatures). Behind main is for the queue to handle, or for the same rebase
+# when there is no queue.
+case "$(field .mergeStateStatus)" in
+    DIRTY) fail "branch has merge conflicts; run 'just update-branch $pr' to resolve them" ;;
+    BEHIND)
+        [[ "$queue" == 1 ]] || fail "branch is behind main; run 'just update-branch $pr' (a signed local rebase; GitHub's Update branch drops the signatures and the ruleset then blocks the merge)"
+        ;;
+esac
 
 # The ruleset requires verified signatures. GitHub's own rebase/update-branch
 # strips them, so check here rather than failing at the merge API.
@@ -77,6 +102,16 @@ while IFS= read -r check; do
     fi
 done <"$root/.github/required-checks.txt"
 [[ "$missing" -eq 0 ]] || fail "required checks are not all green"
+
+if [[ "$queue" == 0 ]]; then
+    echo "all gates passed; squash-merging #$pr"
+    # Empty body: GitHub's default squash body would concatenate every branch
+    # commit message. Bound to the head that was checked, so a push in between
+    # is refused by GitHub.
+    gh pr merge "$pr" --squash --delete-branch --subject "$title (#$pr)" --body "" \
+        --match-head-commit "$(field .headRefOid)"
+    exit 0
+fi
 
 echo "all gates passed; adding #$pr to the merge queue"
 # The squash commit is the title and an empty body: the repository's squash

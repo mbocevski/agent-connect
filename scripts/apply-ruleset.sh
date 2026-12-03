@@ -8,8 +8,9 @@ root="$(git rev-parse --show-toplevel)"
 repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 checks="$(grep -Ev '^\s*(#|$)' "$root/.github/required-checks.txt" | jq -R '{context: .}' | jq -s .)"
 
-# The merge queue builds the squash commit from these: the PR title (with its
-# number) and an empty body, and the branch goes once it has merged.
+# A merge queue (if the repository has one) builds the squash commit from these:
+# the PR title (with its number) and an empty body, and the branch goes once it
+# has merged. A direct merge passes the same title and body itself.
 gh api -X PATCH "repos/$repo" \
     -f squash_merge_commit_title=PR_TITLE -f squash_merge_commit_message=BLANK \
     -F allow_squash_merge=true -F delete_branch_on_merge=true >/dev/null
