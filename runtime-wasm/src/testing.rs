@@ -39,14 +39,15 @@ async fn within<T>(secs: u64, what: &str, f: impl Future<Output = T>) -> Result<
 }
 
 /// The relay client over the browser transport against the relay at
-/// `ws_url` and `http_base`, whose relay host is `host`: the link
-/// authenticates, drains an empty mailbox, has a frame accepted and one
-/// refused, and REST registers an invite and reads it back. Returns what it
+/// `ws_url`, whose relay host is `host`: the link authenticates, drains an
+/// empty mailbox, has a frame accepted and one refused; with `http_base`,
+/// REST registers an invite and reads it back (not yet in a browser page:
+/// the relay answers no CORS preflight before phase 4g). Returns what it
 /// saw, as JSON.
 #[wasm_bindgen(js_name = relayRoundTrip)]
 pub async fn relay_round_trip(
     ws_url: String,
-    http_base: String,
+    http_base: Option<String>,
     host: String,
 ) -> Result<String, JsError> {
     let clock: Arc<dyn Clock> = Arc::new(DateClock);
@@ -95,18 +96,37 @@ pub async fn relay_round_trip(
         .await
         .map_err(|e| e.code().to_owned());
 
-    let rest = RelayRest::new(
-        &http_base,
-        host,
-        Arc::clone(&instance),
-        clock,
-        timer,
-        transport,
-        0,
-        None,
-    )
-    .map_err(js)?;
-    let invite_id = id16(&rng)?;
+    let mut seen = json!({
+        "caught_up": caught_up.get("t"),
+        "accepted": accepted.get("t"),
+        "refused": refused.err(),
+    });
+    if let Some(base) = http_base {
+        let rest = RelayRest::new(
+            &base,
+            host,
+            Arc::clone(&instance),
+            clock,
+            timer,
+            transport,
+            0,
+            None,
+        )
+        .map_err(js)?;
+        seen["rest"] = rest_round_trip(&rest, &rng).await?;
+    }
+    link.stop();
+    within(20, "the link stops", done).await?.map_err(js)?;
+    Ok(seen.to_string())
+}
+
+/// REST over the browser transport: an invite registered, read back, and an
+/// unknown one refused.
+async fn rest_round_trip(
+    rest: &RelayRest<BrowserTransport, BrowserTimer>,
+    rng: &Rng,
+) -> Result<Value, JsError> {
+    let invite_id = id16(rng)?;
     let expires = DateClock
         .now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -127,21 +147,14 @@ pub async fn relay_round_trip(
     let created = rest.create_invite(meta).await.map_err(js)?;
     let read = rest.invite_meta(&invite_id).await.map_err(js)?;
     let missing = rest
-        .invite_meta(&id16(&rng)?)
+        .invite_meta(&id16(rng)?)
         .await
         .map_err(|e| e.code().to_owned());
-
-    link.stop();
-    within(20, "the link stops", done).await?.map_err(js)?;
     Ok(json!({
-        "caught_up": caught_up.get("t"),
-        "accepted": accepted.get("t"),
-        "refused": refused.err(),
         "invite_status": created.get("status"),
         "uses_left": read.get("uses_left"),
         "missing": missing.err(),
-    })
-    .to_string())
+    }))
 }
 
 /// Connect to `url` with the browser transport, then read until the end:

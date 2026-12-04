@@ -62,7 +62,7 @@ deny:
 # Python dependency licences vs licences-py.toml (a throwaway venv, no Rust build)
 licences:
     mkdir -p target/licences
-    uv export --all-packages --no-emit-workspace --no-hashes --frozen --quiet --format requirements-txt --output-file target/licences/requirements.txt
+    uv export --all-packages --group browser --no-emit-workspace --no-hashes --frozen --quiet --format requirements-txt --output-file target/licences/requirements.txt
     uv venv --quiet --clear target/licences/venv
     uv pip install --quiet --python target/licences/venv -r target/licences/requirements.txt
     uvx pip-licenses==5.5.5 --python target/licences/venv/bin/python --from=mixed --format=json --output-file target/licences/report.json
@@ -236,6 +236,14 @@ build-relay-dev:
 wasm:
     rustup target add wasm32-unknown-unknown
     scripts/wasm.sh
+
+# The browser member's headless-browser set (ADR-011 phase 4): runtime-wasm in
+# headless Chromium against the harness relay (scripts/browser-tests.sh; needs
+# the wasm32 target and wasm-bindgen; installs the `browser` dependency group
+# and Playwright's Chromium). The nightly workflow runs it.
+test-browser: build-relay-dev
+    rustup target add wasm32-unknown-unknown
+    scripts/browser-tests.sh
 
 _cov-py-run: build-relay-dev
     mkdir -p target/cov
