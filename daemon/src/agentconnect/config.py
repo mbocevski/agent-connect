@@ -760,7 +760,9 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "directories",
         "`https://<host>`",
         "Where the daemon sends the directory's requests. `https://`, or `http://` "
-        "for a loopback directory only. It is never taken from a listing.",
+        "for a loopback directory only. An `https://` host must be one the daemon may "
+        "dial: not `localhost`, nor a loopback, private, link-local or zoned IPv6 "
+        "address. It is never taken from a listing.",
         kind="string",
     ),
     ConfigKey(
@@ -1206,7 +1208,10 @@ def _never_dialled(hostname: str) -> bool:
         ipaddress.ip_address(hostname)
     except ValueError:
         return False
-    return not ac.is_public_address(hostname)
+    try:
+        return not ac.is_public_address(hostname)
+    except ac.AgentConnectError:  # e.g. an IPv6 address with a zone: never dialled
+        return True
 
 
 def _directories(data: Mapping[str, Any]) -> tuple[DirectoryConfig, ...]:
