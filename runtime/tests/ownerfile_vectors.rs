@@ -1,15 +1,31 @@
 //! Contract vector `testdata/runtime-ownerfile.json`: the Rust runtime
-//! picks the addresses a host named by untrusted text may be dialled at as
-//! the Python runtime does (`agentconnect.ownerfile.public_addresses`):
-//! what it looks up, which answers it keeps, in which order (ADR-011; the
-//! Python side is `daemon/tests/test_discovery_vectors.py`).
+//! picks the addresses a host named by untrusted text may be dialled at,
+//! fetches owner files and sends a directory's requests as the Python
+//! runtime does (`agentconnect.ownerfile`, `agentconnect.directory_client`):
+//! what it looks up, which address it dials, what it sends and what it
+//! makes of the answer (ADR-011; the Python side is
+//! `daemon/tests/test_discovery_vectors.py`).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
-use agentconnect_runtime::ownerfile::public_addresses;
-use agentconnect_runtime::platform::{MemoryPinnedTransport, TransportError};
+use agentconnect_core::clock::{Clock, FakeClock};
+use agentconnect_core::encoding::{b64_decode, hex};
+use agentconnect_core::listing::{MAX_LISTING_BYTES, MAX_OWNER_FILE_BYTES};
+use agentconnect_runtime::directory::{
+    DirectoryClient, DirectoryError, MAX_ANSWER_BYTES, REQUEST_TIMEOUT,
+};
+use agentconnect_runtime::ownerfile::{
+    FETCH_TIMEOUT, HTTPS_PORT, OwnerFetch, fetch_owner_file, public_addresses,
+};
+use agentconnect_runtime::platform::{
+    HttpRequest, HttpResponse, ManualTimer, MemoryPinnedTransport, PinnedTransport, TransportError,
+};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 fn vectors() -> Value {
     let path = concat!(
@@ -17,6 +33,22 @@ fn vectors() -> Value {
         "/../testdata/runtime-ownerfile.json"
     );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn the_limits_are_the_pythons() {
+    let v = vectors();
+    let limits = &v["limits"];
+    assert_eq!(
+        FETCH_TIMEOUT.as_secs_f64(),
+        limits["fetch_timeout_secs"].as_f64().unwrap()
+    );
+    assert_eq!(
+        REQUEST_TIMEOUT.as_secs_f64(),
+        limits["request_timeout_secs"].as_f64().unwrap()
+    );
+    assert_eq!(limits["https_port"], HTTPS_PORT);
+    assert_eq!(limits["max_owner_file_bytes"], MAX_OWNER_FILE_BYTES);
 }
 
 #[tokio::test]
@@ -68,4 +100,306 @@ async fn the_addresses_kept_are_the_pythons() {
             .is_some_and(|a| a.len() > kept.as_array().map_or(0, Vec::len))
             && kept.as_array().is_some_and(|k| !k.is_empty())
     }));
+}
+
+/// The names a case's resolver knows, and an answer from its server (or a
+/// refused connection when it has none), as a memory transport.
+fn pinned(case: &Value) -> MemoryPinnedTransport {
+    let names = case["names"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter_map(|(name, found)| {
+            let found: Vec<IpAddr> = found
+                .as_array()?
+                .iter()
+                .map(|a| a.as_str().unwrap().parse().unwrap())
+                .collect();
+            Some((name.clone(), found))
+        })
+        .collect();
+    let answer = case.get("answer").cloned();
+    MemoryPinnedTransport::new(names, move |_, _| match &answer {
+        None => Err(TransportError::Request("connection refused".into())),
+        Some(a) => {
+            let mut body = b64_decode(a["body"].as_str().unwrap(), "body").unwrap();
+            let pad = usize::try_from(a["pad"].as_u64().unwrap()).unwrap();
+            body.extend(std::iter::repeat_n(b' ', pad));
+            Ok(HttpResponse {
+                status: u16::try_from(a["status"].as_u64().unwrap()).unwrap(),
+                headers: a["headers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|h| (h[0].as_str().unwrap().into(), h[1].as_str().unwrap().into()))
+                    .collect(),
+                body,
+            })
+        }
+    })
+}
+
+/// What a case's transport saw: the lookups, the address dialled and the
+/// request sent, as the vectors write them.
+fn seen(net: &MemoryPinnedTransport, case: &Value) {
+    let lookups: Vec<Value> = net
+        .lookups()
+        .into_iter()
+        .map(|(name, port)| json!([name, port]))
+        .collect();
+    assert_eq!(Value::Array(lookups), case["lookups"], "{case}");
+    let requests = net.requests();
+    let dialled = requests.first().map(|r| r.address.to_string());
+    assert_eq!(json!(dialled), case["dialled"], "{case}");
+    if !case["request"].is_null() {
+        let r = &requests[0].request;
+        let want = json!({
+            "method": r.method,
+            "url": r.url,
+            "headers": r.headers.iter().map(|(k, v)| [k, v]).collect::<Vec<_>>(),
+        });
+        assert_eq!(want, case["request"], "{case}");
+    }
+}
+
+fn clock() -> (Arc<FakeClock>, ManualTimer) {
+    let clock = Arc::new(FakeClock::new(Duration::from_secs(1_735_689_600)));
+    let timer = ManualTimer::new(Arc::clone(&clock));
+    (clock, timer)
+}
+
+#[tokio::test]
+async fn owner_files_are_fetched_as_the_python_fetches_them() {
+    let v = vectors();
+    let cases = v["fetch"].as_array().unwrap();
+    for case in cases {
+        let net = pinned(case);
+        let (clock, timer) = clock();
+        let got = fetch_owner_file(
+            &net,
+            &timer,
+            clock.as_ref(),
+            case["domain"].as_str().unwrap(),
+        )
+        .await;
+        let data = got.data.as_ref().map(|d| hex(&Sha256::digest(d)));
+        assert_eq!(json!(data), case["data"], "{case}");
+        assert_eq!(json!(got.failure), case["failure"], "{case}");
+        seen(&net, case);
+        for r in net.requests() {
+            assert_eq!(r.max_body, MAX_OWNER_FILE_BYTES, "{case}");
+        }
+    }
+    for failure in [
+        "bad_domain",
+        "blocked",
+        "unreachable",
+        "redirect",
+        "status",
+        "content_type",
+    ] {
+        assert!(cases.iter().any(|c| c["failure"] == failure), "{failure}");
+    }
+    for failure in ["encoding", "too_large"] {
+        assert!(cases.iter().any(|c| c["failure"] == failure), "{failure}");
+    }
+    assert!(cases.iter().any(|c| c["failure"].is_null()));
+}
+
+fn error_json(e: &DirectoryError) -> Value {
+    json!({
+        "code": e.code,
+        "status": e.status,
+        "detail": e.detail,
+        "kind": e.kind,
+        "transient": e.transient(),
+        "maybe_accepted": e.maybe_accepted(),
+        "text": e.to_string(),
+    })
+}
+
+#[tokio::test]
+async fn a_directory_is_dialled_as_the_python_dials_it() {
+    let v = vectors();
+    for case in v["directory"].as_array().unwrap() {
+        let net = Arc::new(pinned(case));
+        let (clock, timer) = clock();
+        let client = DirectoryClient::new(
+            "https://directory.example.org",
+            Arc::clone(&net),
+            Arc::new(timer),
+            clock as Arc<dyn Clock>,
+        );
+        let listing = br#"{"listing": 1}"#;
+        let got = match case["call"].as_str().unwrap() {
+            "publish" => client.publish(listing).await.map(Value::Object),
+            "withdraw" => client.withdraw(listing).await.map(Value::Object),
+            _ => client
+                .fetch_listing("alice")
+                .await
+                .map(|b| json!(hex(&Sha256::digest(b)))),
+        };
+        match got {
+            Ok(answer) => assert_eq!(answer, case["ok"], "{case}"),
+            Err(e) => {
+                let mut want = case["error"].clone();
+                if e.code == "unreachable" {
+                    // Python's detail is the exception's class name, which
+                    // names nothing this runtime has: left empty here.
+                    assert_eq!(
+                        (e.detail.as_str(), e.to_string()),
+                        ("", "unreachable".into())
+                    );
+                    let want = want.as_object_mut().unwrap();
+                    want.insert("detail".into(), json!(""));
+                    want.insert("text".into(), json!("unreachable"));
+                }
+                assert_eq!(error_json(&e), want, "{case}");
+            }
+        }
+        seen(&net, case);
+        let cap = if case["call"] == "fetch_listing" {
+            MAX_LISTING_BYTES
+        } else {
+            MAX_ANSWER_BYTES
+        };
+        for r in net.requests() {
+            assert_eq!(r.max_body, cap, "{case}");
+        }
+    }
+}
+
+/// A transport whose every call waits forever.
+struct Hanging;
+
+impl PinnedTransport for Hanging {
+    fn resolve(
+        &self,
+        _host: &str,
+        _port: u16,
+    ) -> impl Future<Output = Result<Vec<IpAddr>, TransportError>> + Send {
+        std::future::pending()
+    }
+
+    fn request_to(
+        &self,
+        _request: HttpRequest,
+        _address: IpAddr,
+        _max_body: usize,
+    ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
+        std::future::pending()
+    }
+}
+
+/// The whole exchange, resolution included, has its deadline: an owner
+/// file's 5 seconds, a directory request's 10, on the runtime's timer.
+#[tokio::test]
+async fn a_fetch_or_a_request_that_takes_too_long_times_out() {
+    let (clock, timer) = clock();
+    let timer = Arc::new(timer);
+    let fetch = {
+        let (clock, timer) = (Arc::clone(&clock), Arc::clone(&timer));
+        tokio::spawn(async move {
+            fetch_owner_file(&Hanging, &timer, clock.as_ref(), "example.org").await
+        })
+    };
+    let client = DirectoryClient::new(
+        "http://localhost:8471",
+        Arc::new(Hanging),
+        Arc::clone(&timer),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    let request = tokio::spawn(async move { client.publish(b"{}").await });
+    // Bounded, so code that never sleeps fails here instead of hanging.
+    for _ in 0..10_000 {
+        if timer.waiting() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(timer.waiting(), 2);
+    timer.advance(FETCH_TIMEOUT - Duration::from_secs(1));
+    tokio::task::yield_now().await;
+    assert!(!fetch.is_finished());
+    timer.advance(Duration::from_secs(1));
+    assert_eq!(
+        fetch.await.unwrap(),
+        OwnerFetch {
+            data: None,
+            failure: Some("timeout")
+        }
+    );
+    timer.advance(REQUEST_TIMEOUT - FETCH_TIMEOUT - Duration::from_secs(1));
+    tokio::task::yield_now().await;
+    assert!(!request.is_finished());
+    timer.advance(Duration::from_secs(1));
+    let e = request.await.unwrap().unwrap_err();
+    assert_eq!((e.code.as_str(), e.status), ("timeout", 0));
+}
+
+/// A loopback `http://` directory is dialled where it resolves to, or at
+/// its literal; one that resolves to nothing is unreachable, not blocked.
+#[tokio::test]
+async fn a_loopback_directory_is_dialled_where_it_resolves() {
+    let ok = |_: &HttpRequest, _: IpAddr| {
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: b"{}".to_vec(),
+        })
+    };
+    let local: IpAddr = "127.0.0.1".parse().unwrap();
+    let names = HashMap::from([
+        ("localhost".to_owned(), vec![local]),
+        ("nothing.test".to_owned(), vec![]),
+    ]);
+    let net = Arc::new(MemoryPinnedTransport::new(names, ok));
+    let (clock, timer) = clock();
+    let (timer, clock) = (Arc::new(timer), clock as Arc<dyn Clock>);
+    let client = |url: &str| {
+        DirectoryClient::new(
+            url,
+            Arc::clone(&net),
+            Arc::clone(&timer),
+            Arc::clone(&clock),
+        )
+    };
+    assert!(client("http://localhost:8471").publish(b"{}").await.is_ok());
+    assert!(client("http://[::1]:8471").publish(b"{}").await.is_ok());
+    let e = client("http://nothing.test:8471")
+        .publish(b"{}")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "unreachable");
+    let e = client("http://unknown.test")
+        .publish(b"{}")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "unreachable");
+    let e = client("not a url").publish(b"{}").await.unwrap_err();
+    assert_eq!(e.code, "unreachable");
+    let dialled: Vec<(String, IpAddr)> = net
+        .requests()
+        .into_iter()
+        .map(|r| (r.request.url, r.address))
+        .collect();
+    assert_eq!(
+        dialled,
+        vec![
+            ("http://localhost:8471/v0/listings".into(), local),
+            (
+                "http://[::1]:8471/v0/listings".into(),
+                "::1".parse().unwrap()
+            ),
+        ]
+    );
+    assert_eq!(
+        net.lookups(),
+        vec![
+            ("localhost".into(), 8471),
+            ("nothing.test".into(), 8471),
+            ("unknown.test".into(), 80)
+        ]
+    );
+    assert!(format!("{:?}", client("http://localhost:8471")).contains("localhost:8471"));
 }
