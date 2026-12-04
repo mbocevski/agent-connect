@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import websockets
@@ -125,11 +125,14 @@ class RelayProxy:
 
         self.server_filters.append(f)
 
-    def lose_next_commit_confirmation(self) -> None:
+    def lose_next_commit_confirmation(self) -> Callable[[], Awaitable[None]]:
         """Forward the daemon's next commit, but answer it with a forged
-        ``epoch_conflict`` and hold the fan-out copy until after the forged
-        reply, so the daemon discards a commit the relay really accepted."""
-        state: dict[str, Any] = {"msg_id": None, "replied": False, "held": []}
+        ``epoch_conflict`` and hold its fan-out copy. Awaiting the returned
+        function delivers that copy (waiting for it if need be): the test
+        chooses when the daemon sees it. Delivered once the daemon has acted
+        on the refusal, it has discarded a commit the relay really accepted."""
+        state: dict[str, Any] = {"msg_id": None, "released": False}
+        held: asyncio.Queue[Frame] = asyncio.Queue()
 
         def client(frame: Frame) -> list[Frame]:
             env = frame.get("env") or {}
@@ -143,11 +146,14 @@ class RelayProxy:
             if target is None:
                 return [frame]
             env = frame.get("env") or {}
-            if frame.get("t") == "deliver" and env.get("msg_id") == target and not state["replied"]:
-                state["held"].append(frame)
+            if (
+                frame.get("t") == "deliver"
+                and env.get("msg_id") == target
+                and not state["released"]
+            ):
+                held.put_nowait(frame)
                 return []
             if frame.get("t") == "accepted" and frame.get("msg_id") == target:
-                state["replied"] = True
                 forged = {
                     "t": "error",
                     "msg_id": target,
@@ -155,11 +161,18 @@ class RelayProxy:
                     "detail": "forged",
                     "current_epoch": state["epoch"] + 1,
                 }
-                return [forged, *state["held"]]
+                return [forged]
             return [frame]
 
         self.client_filters.append(client)
         self.server_filters.append(server)
+
+        async def deliver() -> None:
+            frame = await held.get()
+            state["released"] = True
+            await self.replay(frame)
+
+        return deliver
 
     def fail_next(self, t: str, code: str, kind: str | None = None, times: int = 1) -> None:
         """Answer the daemon's next ``times`` frames of type ``t`` (and
