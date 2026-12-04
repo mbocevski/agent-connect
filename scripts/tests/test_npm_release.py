@@ -137,29 +137,67 @@ def test_a_tag_without_a_package_packs_nothing(tmp_path: Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
-@needs_npm
-def test_a_package_is_packed_without_running_its_scripts(tmp_path: Path) -> None:
+def _web(tmp_path: Path, scripts: dict[str, str]) -> tuple[Path, Path]:
     root = tmp_path / "root"
     web = root / "sdk" / "web"
     web.mkdir(parents=True)
-    manifest = _manifest(
-        files=["index.js"], scripts={"prepack": "touch RAN", "prepare": "touch RAN"}
-    )
+    manifest = _manifest(files=["index.js"], scripts=scripts)
     (web / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
     (web / "index.js").write_text("export {};\n", encoding="utf-8")
+    return root, web
+
+
+@needs_npm
+def test_a_package_is_packed_without_running_its_scripts(tmp_path: Path) -> None:
+    root, web = _web(tmp_path, {"prepack": "touch RAN", "postpack": "touch RAN"})
     result = _dist(tmp_path, root, "0.1.0", publish=True)
     assert result.returncode == 0, result.stderr
     out = _outputs(tmp_path)
     assert (out["present"], out["tag"], out["name"]) == ("true", "latest", "@agentconnect/web")
     assert not (web / "RAN").exists()
-    (root / "sdk/web/package.json").write_text(
-        json.dumps(_manifest(version="9.9.9")), encoding="utf-8"
-    )
+    (web / "package.json").write_text(json.dumps(_manifest(version="9.9.9")), encoding="utf-8")
     second = tmp_path / "second"
     second.mkdir()
     wrong = _dist(second, root, "0.1.0", publish=True)
     assert wrong.returncode == 1
     assert "the release is '0.1.0'" in wrong.stderr
+
+
+@needs_npm
+def test_a_prepare_script_never_runs_whichever_npm_packs(tmp_path: Path) -> None:
+    root, web = _web(tmp_path, {"prepare": "touch RAN"})
+    version = subprocess.run(["npm", "--version"], capture_output=True, text=True, check=True)
+    old = int(version.stdout.split(".")[0]) < npm_dist.HONOURS_IGNORE_SCRIPTS
+    result = _dist(tmp_path, root, "0.1.0", publish=True)
+    assert result.returncode == (1 if old else 0), result.stderr
+    assert not (web / "RAN").exists()
+
+
+# An npm of a given version that would run `prepare` if asked to pack.
+FAKE_OLD_NPM = """#!/bin/sh
+if [ "$1" = --version ]; then echo "$FAKE_NPM_VERSION"; exit 0; fi
+touch RAN
+echo '[{"name":"@agentconnect/web","filename":"web.tgz"}]'
+"""
+
+
+@pytest.mark.parametrize(("version", "packs"), [("10.9.4", False), ("11.5.1", True)])
+def test_an_npm_that_would_run_prepare_is_refused_before_it_packs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, packs: bool
+) -> None:
+    root, web = _web(tmp_path, {"prepare": "touch RAN"})
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    tool = bin_dir / "npm"
+    tool.write_text(FAKE_OLD_NPM, encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_NPM_VERSION", version)
+    result = _dist(tmp_path, root, "0.1.0", publish=True)
+    assert result.returncode == (0 if packs else 1), result.stderr
+    assert (web / "RAN").exists() is packs  # only a pack touches it
+    if not packs:
+        assert "npm 10 runs a `prepare` script" in result.stderr
 
 
 # -- release-verify --------------------------------------------------------------------

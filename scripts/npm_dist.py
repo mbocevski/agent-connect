@@ -31,6 +31,9 @@ PACKAGE = "sdk/web"
 PLACEHOLDER = "packaging/npm-placeholder"
 RELEASE = re.compile(r"^(\d+\.\d+\.\d+)(?:(a|b|rc)(\d+))?$")
 STAGE = {"a": "alpha", "b": "beta", "rc": "rc"}
+# Older npm runs a directory's `prepare` script when packing it, even with
+# --ignore-scripts (npm 10 does; 11 doesn't).
+HONOURS_IGNORE_SCRIPTS = 11
 
 
 def semver(version: str) -> str:
@@ -75,9 +78,30 @@ def check(manifest: dict[str, object], want: str, repository: str | None) -> Non
             raise ValueError(msg)
 
 
+def _npm_major(source: Path) -> int:
+    result = subprocess.run(
+        ["npm", "--version"],  # noqa: S607 - npm from PATH
+        cwd=source,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return int(result.stdout.strip().split(".", 1)[0])
+
+
 def pack(source: Path, out: Path) -> tuple[str, str]:
     """``npm pack`` ``source`` into ``out``, running none of its scripts.
-    Returns the packed name and file."""
+    Returns the packed name and file. Refuses a package with a `prepare`
+    script under an npm that would run it anyway."""
+    manifest = json.loads((source / "package.json").read_text(encoding="utf-8"))
+    if "prepare" in manifest.get("scripts", {}):
+        major = _npm_major(source)
+        if major < HONOURS_IGNORE_SCRIPTS:
+            msg = (
+                f"npm {major} runs a `prepare` script despite --ignore-scripts; "
+                f"pack with npm {HONOURS_IGNORE_SCRIPTS} or later"
+            )
+            raise ValueError(msg)
     out.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(  # noqa: S603 - fixed command, our own paths
         ["npm", "pack", "--ignore-scripts", "--json", "--pack-destination", str(out.resolve())],  # noqa: S607
