@@ -179,9 +179,16 @@ root. A release always runs it, on the commit being released.
   set): e.g. `SHA-256(seed || n)`. Fixed bytes belong only in `testdata/`
   vectors, whose inputs are published test values.
 - **Hypothesis profiles** (`conftest.py`): `dev` (default locally), `ci`
-  (derandomized, no example database; selected automatically when `CI` is set)
-  and `nightly` (2000 examples, no deadline). Override with
-  `HYPOTHESIS_PROFILE`.
+  (derandomized; selected automatically when `CI` is set) and `nightly` (2000
+  examples, no deadline). Override with `HYPOTHESIS_PROFILE`. None keeps an
+  example database, so no saved failure replays in a later run or checkout.
+- **Reproducing a property failure.** In `dev` and `nightly`, Hypothesis draws
+  from the run's `AC_TEST_SEED`: run the failing test again with the printed
+  seed, in any checkout of the same code. In `ci` the draws depend on neither,
+  so run with `HYPOTHESIS_PROFILE=ci`. If the output has a
+  `@reproduce_failure(...)` line, adding it to the test for a moment runs
+  exactly that case, whatever the seed (same Hypothesis version only). Keep a
+  case worth keeping as an `@example`.
 - **Timeouts.** pytest: 10 s per test (`pytest-timeout`), and 30 s for tests
   under `harness/`, whose setup and teardown start and stop a real relay and
   several daemons (set in the harness plugin; an explicit
