@@ -1200,7 +1200,8 @@ async def test_an_unmatched_welcome_is_ignored(world: World) -> None:
         "ct": b64(world.rng.randbytes(200)),
     }
     await k.engine._handle_frame({"t": "deliver", "env": env})
-    assert k.engine.store.inbox_state("s", "m1") == "done"
+    assert k.engine.store.inbox_state("welcome:s", "m1") == "done"
+    assert k.engine.store.inbox_state("s", "m1") is None
     assert k.knocks.knocks()[0]["status"] == "queued"
 
 

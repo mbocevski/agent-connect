@@ -116,6 +116,12 @@ undo ADR-003's separation of keys.
   row, members, policy, epoch, events, queued sends) in **one** daemon
   transaction. The inbox row `(sender, msg_id)` is the marker that the entry
   was applied, so a replay after that transaction only consumes the entry.
+  A member's group message is recorded and journalled under its envelope
+  sender only once the core has checked that sender (SPEC §7.1); a
+  Welcome, join request or knock under its sender prefixed with its kind's
+  key space (`welcome:`, `join:`, `knock:`), and a frame dropped before any
+  check not at all. Entries an older daemon journalled under the bare
+  sender are still finished under that key.
   Events are recorded in the transaction, each with a stable `event_id`;
   adapters are told after it commits, and an event is marked notified once
   the adapter accepted it. Effects outside SQLite (deleting the core's group state, the

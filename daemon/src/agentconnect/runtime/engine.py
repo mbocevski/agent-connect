@@ -625,13 +625,43 @@ class Postponed:
 
 
 def journal_key(sender: str, msg_id: str) -> str:
-    """The core journal key of a relay message (ADR-004)."""
+    """The core journal key of a relay message (ADR-004); ``sender`` as
+    :func:`inbox_sender` gives it."""
     return f"{sender}/{msg_id}"
 
 
 def _own_confirmed_key(group_id: str) -> str:
     """Where the ``msg_id`` of the group's last confirmed own commit is kept."""
     return f"own-commit-confirmed/{group_id}"
+
+
+# The envelope kinds that aren't a member's group message, and the key space
+# their inbox rows and journal keys take (SPEC 7.1). Nothing ties their
+# envelope's sender to the MLS sender before they are recorded, so their keys
+# are kept apart from members' messages: a mailbox id is base64url, so a key
+# with a colon is never one a member's message needs.
+KEY_SPACES = {"welcome_wrapped": "welcome", "join_request": "join", "knock": "knock"}
+
+
+def inbox_sender(env: dict[str, Any]) -> str:
+    """The sender ``env``'s inbox row and journal key are recorded under:
+    its envelope's sender, in its kind's key space (:data:`KEY_SPACES`)."""
+    sender, kind = str(env.get("sender")), env.get("kind")
+    space = KEY_SPACES.get(kind) if isinstance(kind, str) else None
+    return sender if space is None else f"{space}:{sender}"
+
+
+def entry_sender(entry: dict[str, Any], env: dict[str, Any]) -> str:
+    """The sender a Welcome's journal entry for ``env`` is keyed by: an
+    older daemon journalled it, and recorded its row, under the envelope's
+    sender alone. Every other entry is keyed by :func:`inbox_sender`."""
+    sender = inbox_sender(env)
+    legacy = str(env.get("sender"))
+    if entry.get("key") != journal_key(sender, str(env.get("msg_id"))) and entry.get(
+        "key"
+    ) == journal_key(legacy, str(env.get("msg_id"))):
+        return legacy
+    return sender
 
 
 def journal_context(
@@ -2177,7 +2207,7 @@ class Engine:
             or not isinstance(env.get("msg_id"), str)
         ):
             return None
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        sender, msg_id = inbox_sender(env), str(env["msg_id"])
         with contextlib.suppress(Exception):
             if self.store.inbox_state(sender, msg_id) is not None:
                 return None
@@ -2185,7 +2215,7 @@ class Engine:
 
     def _journal_entry(self, env: dict[str, Any]) -> dict[str, Any] | None:
         """The core's pending journal entry for the message ``env`` carries."""
-        key = journal_key(str(env.get("sender")), str(env.get("msg_id")))
+        key = journal_key(inbox_sender(env), str(env.get("msg_id")))
         with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
             return next((e for e in self.client.journal_pending() if e["key"] == key), None)
         return None
@@ -2496,11 +2526,11 @@ class Engine:
             await self._handle_env_inner(env)
             return
         # Checked: the sender and msg_id are strings.
-        with self._causing(journal_key(str(env["sender"]), str(env["msg_id"])) + "/env"):
+        with self._causing(journal_key(inbox_sender(env), str(env["msg_id"])) + "/env"):
             await self._handle_env_inner(env)
 
     async def _handle_env_inner(self, env: dict[str, Any]) -> None:
-        sender, msg_id, kind = str(env.get("sender")), str(env.get("msg_id")), env.get("kind")
+        sender, msg_id, kind = inbox_sender(env), str(env.get("msg_id")), env.get("kind")
         problem = _envelope_problem(env)
         if problem is not None:
             await self._malformed(env, problem)
@@ -2546,7 +2576,7 @@ class Engine:
         while its group has no row here: it is settled through
         :meth:`_fail_entry_bare`, which records the group, and if the journal
         can't be read, nothing is consumed."""
-        key = journal_key(str(env.get("sender")), str(env.get("msg_id")))
+        key = journal_key(inbox_sender(env), str(env.get("msg_id")))
         group_id = env.get("group_id")
         if env.get("kind") == "welcome_wrapped" and await self._unrecorded_join(key):
             self._delivery_wake.set()
@@ -2628,7 +2658,7 @@ class Engine:
             self.store.kv_set(WELCOME_WAITING, "")
 
     async def _on_welcome_env(self, env: dict[str, Any]) -> None:
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        sender, msg_id = inbox_sender(env), str(env["msg_id"])
         joined = await self._on_welcome(env)
         self._welcome_done()
         if joined is None:
@@ -2718,7 +2748,7 @@ class Engine:
             state = await self._fail_message(env, error, event, joined=joined)
             await self._settle_recorded(env)
             await self._ack_recorded(
-                str(env["sender"]), str(env["msg_id"]), env.get("group_id"), state
+                inbox_sender(env), str(env["msg_id"]), env.get("group_id"), state
             )
         except Exception as e:
             LOG.error("inbound_failed", t=frame.get("t"), error=type(e).__name__)
@@ -2808,7 +2838,7 @@ class Engine:
     def _record_failed(self, env: dict[str, Any]) -> str | None:
         """Mark ``env``'s message failed in the inbox, unless it is recorded
         already; its group, if it names one."""
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        sender, msg_id = inbox_sender(env), str(env["msg_id"])
         named = env.get("group_id")
         group_id = named if isinstance(named, str) else None
         if self.store.inbox_state(sender, msg_id) is None:
@@ -2858,7 +2888,8 @@ class Engine:
         sender's identity and the inner kind come from it, else the sender
         is its mailbox and the kind the envelope's."""
         sender, msg_id = str(env["sender"]), str(env["msg_id"])
-        state = self.store.inbox_state(sender, msg_id)
+        row = inbox_sender(env)
+        state = self.store.inbox_state(row, msg_id)
         if state is not None:
             return state
         group_id = env.get("group_id") if isinstance(env.get("group_id"), str) else None
@@ -2871,7 +2902,7 @@ class Engine:
         # The type only: an exception's text may quote what it handled.
         reason = type(error).__name__
         LOG.warning("message_failed", group=log.hid(group_id), kind=kind, error=reason)
-        cause = journal_key(sender, msg_id) + "/failed"
+        cause = journal_key(row, msg_id) + "/failed"
         active = group is not None and group.status == "active"
         behind = (
             active
@@ -2885,7 +2916,7 @@ class Engine:
         count = self._failed_report(report_key)
 
         async def failed() -> str:
-            self.store.record_inbox(sender, msg_id, group_id, "failed", self.now())
+            self.store.record_inbox(row, msg_id, group_id, "failed", self.now())
             self.safety.audit(
                 group_id or "",
                 "in",
@@ -3368,10 +3399,13 @@ class Engine:
             )
             return
         LOG.info("journal_replay", kind=env.get("kind"), msg=log.hid(str(env.get("msg_id"))))
+        sender = entry_sender(entry, env)
         if entry["welcome"] and isinstance(ctx.get("knock_id"), str):
-            await self.knocks.finish_welcome(env, ctx["knock_id"], entry["group_id"])
+            await self.knocks.finish_welcome(env, ctx["knock_id"], entry["group_id"], sender=sender)
         elif entry["welcome"]:
-            await self._finish_welcome(env, str(ctx.get("invite_id")), entry["group_id"])
+            await self._finish_welcome(
+                env, str(ctx.get("invite_id")), entry["group_id"], sender=sender
+            )
         else:
             event = {**entry["event"], "replayed": True}
             path = "receive" if ctx.get("from_relay", True) else "confirm"
@@ -3879,11 +3913,11 @@ class Engine:
         dropped silently: no approval, no event, nothing to the joiner, one
         audit row with the reason code. The ledger row, the approval, its
         event and the inbox row are one transaction."""
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        sender, msg_id, row = str(env["sender"]), str(env["msg_id"]), inbox_sender(env)
 
         def ignore(event: str, **fields: Any) -> None:
             LOG.info(event, **fields)
-            self.store.record_inbox(sender, msg_id, None, "done", self.now())
+            self.store.record_inbox(row, msg_id, None, "done", self.now())
 
         if not _id16(msg_id):
             # A join's request id is its msg_id, which the joiner (or the
@@ -3923,7 +3957,7 @@ class Engine:
                 decision=Verdict.DROP,
                 reason=reason,
             )
-            self.store.record_inbox(sender, msg_id, None, "dropped", self.now())
+            self.store.record_inbox(row, msg_id, None, "dropped", self.now())
             LOG.info("join_request_dropped", invite=log.hid(invite_id), reason=reason)
             return "dropped"
 
@@ -3970,7 +4004,7 @@ class Engine:
             if waiting >= self.config.policy_max_pending_joins_per_invite:
                 return await flooded("join_invite_full")
             # Before any approval: it checks the request's sender by this row.
-            self.store.record_inbox(sender, msg_id, None, "done", self.now())
+            self.store.record_inbox(row, msg_id, None, "done", self.now())
             self.store.add_approval(
                 {
                     "request_id": request_id,
@@ -4427,7 +4461,7 @@ class Engine:
         acked), or ``None`` if it matched no pending join (the caller records
         and acks it)."""
         wrapped = unb64(str(env.get("ct", "")))
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        sender, msg_id = inbox_sender(env), str(env["msg_id"])
         for pending in self.store.pending_joins():
             invite_id = pending["invite_id"]
             try:
@@ -4498,9 +4532,13 @@ class Engine:
             group.status == "active" and group.out_of_sync
         )
 
-    async def _finish_welcome(self, env: dict[str, Any], invite_id: str, gid: bytes) -> str:
-        """Record a journalled join once, consume the entry, ack (ADR-004)."""
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+    async def _finish_welcome(
+        self, env: dict[str, Any], invite_id: str, gid: bytes, *, sender: str | None = None
+    ) -> str:
+        """Record a journalled join once, consume the entry, ack (ADR-004).
+        ``sender`` keys its row and entry, if not :func:`inbox_sender`'s: an
+        entry journalled by an older daemon (:func:`entry_sender`)."""
+        sender, msg_id = sender or inbox_sender(env), str(env["msg_id"])
         group_id = gid_b64(gid)
 
         async def body() -> str:
@@ -6652,8 +6690,16 @@ class Engine:
         approvals without it, so one built by a link holder from someone
         else's KeyPackage has its row under the holder's mailbox: it expires
         instead of being added."""
-        sender, request_id = str(approval["mailbox_id"]), str(approval["request_id"])
+        mailbox, request_id = str(approval["mailbox_id"]), str(approval["request_id"])
+        sender = inbox_sender({"kind": "join_request", "sender": mailbox})
         if self.store.inbox_state(sender, request_id) is not None:
+            return
+        # Recorded by a daemon before join requests had a key space of their
+        # own, under the mailbox alone. Only a member message whose sender was
+        # checked is recorded there now, so a link holder alone can't put one
+        # there (a relay working with one could always deliver the request
+        # under the mailbox it names).
+        if self.store.inbox_state(mailbox, request_id) is not None:
             return
         self.store.set_approval_status(request_id, "expired")
         msg = "the request didn't come from the mailbox it names"

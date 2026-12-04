@@ -70,6 +70,7 @@ from agentconnect.runtime.engine import (
     TransientError,
     _same_relay,
     ac_identity_key,
+    inbox_sender,
     journal_context,
     journal_key,
     new_msg_id,
@@ -400,7 +401,7 @@ class KnockService:
             self._engine.safety.audit_knock(
                 sender=sender, msg_id=msg_id, size=size, decision="drop", reason=reason
             )
-            self._store.record_inbox(str(env["sender"]), msg_id, None, "dropped", self._now())
+            self._store.record_inbox(inbox_sender(env), msg_id, None, "dropped", self._now())
         self.dropped += 1
         LOG.info("knock_dropped", reason=reason.split(":", 1)[0])
         await self._engine._ack(msg_id)
@@ -413,6 +414,7 @@ class KnockService:
         rebuilt from the database (it has no remove)."""
         engine, store = self._engine, self._store
         sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        row = inbox_sender(env)
         identity = verified.identity
         request_id = knock_request_id(verified.knock_id)
         door = next((d for d in store.doors() if d["door_id"] == door_id), None)
@@ -429,7 +431,7 @@ class KnockService:
             engine.safety.audit_knock(
                 sender=identity, msg_id=msg_id, size=size, decision="drop", reason=reason
             )
-            store.record_inbox(sender, msg_id, None, "dropped", self._now())
+            store.record_inbox(row, msg_id, None, "dropped", self._now())
             LOG.info("knock_dropped", reason=reason)
             return "dropped"
 
@@ -507,7 +509,7 @@ class KnockService:
                 # domain's fetch, from the timer's pass.
                 nonlocal auto, checking
                 auto, checking = approval is not None, ruled.pending
-                store.record_inbox(sender, msg_id, None, "done", now)
+                store.record_inbox(row, msg_id, None, "done", now)
                 return "auto" if auto else "checking"
             engine.safety.audit_knock(
                 sender=identity,
@@ -528,11 +530,11 @@ class KnockService:
                 lapses_at=verified.lapses_at,
                 **_claim(verified.owner_domain, check),
             )
-            store.record_inbox(sender, msg_id, None, "done", now)
+            store.record_inbox(row, msg_id, None, "done", now)
             return "done"
 
         try:
-            with engine._causing(journal_key(sender, msg_id) + "/apply"):
+            with engine._causing(journal_key(row, msg_id) + "/apply"):
                 await engine._apply("knock", body)
         except BaseException:
             self._load_ledger()
@@ -1611,7 +1613,7 @@ class KnockService:
         knock (SPEC 6.6.5). Returns the joined group, or None (the caller
         records and acks it)."""
         engine, store = self._engine, self._store
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        msg_id = str(env["msg_id"])
         now = self._now()
         # Every waiting knock: knock() keeps them to knock.max_outgoing (at most 8).
         for k in store.knocks("queued", "sent"):
@@ -1632,7 +1634,7 @@ class KnockService:
                         str(k["identity"]),
                         str(k["name"]),
                         wrapped,
-                        key=journal_key(sender, msg_id),
+                        key=journal_key(inbox_sender(env), msg_id),
                         context=journal_context(env, from_relay=True, knock_id=knock_id),
                         # A knock makes a new group: a Welcome for a group id
                         # this daemon knows is another group reusing it.
@@ -1668,11 +1670,15 @@ class KnockService:
         )
         await self._fail(k, "welcome_invalid")
 
-    async def finish_welcome(self, env: dict[str, Any], knock_id: str, gid: bytes) -> str:
+    async def finish_welcome(
+        self, env: dict[str, Any], knock_id: str, gid: bytes, *, sender: str | None = None
+    ) -> str:
         """Record a journalled knock join once, consume the entry, ack
-        (ADR-004; also from the journal replay after a crash)."""
+        (ADR-004; also from the journal replay after a crash). ``sender``
+        keys its row and entry, if not :func:`inbox_sender`'s: an entry
+        journalled by an older daemon."""
         engine, store = self._engine, self._store
-        sender, msg_id = str(env["sender"]), str(env["msg_id"])
+        sender, msg_id = sender or inbox_sender(env), str(env["msg_id"])
         group_id = b64(gid)
 
         async def body() -> str:

@@ -76,19 +76,38 @@ def _plant(env: dict[str, Any], how: str) -> dict[str, Any]:
     if how == "epoch":
         return {**env, "epoch": env["epoch"] + 1}
     if how == "group":
-        return {**env, "group_id": base64.urlsafe_b64encode(bytes(32)).rstrip(b"=").decode()}
-    # A ct that isn't an MLS message: the core refuses it.
-    return {**env, "ct": base64.urlsafe_b64encode(b"\x00" * 64).rstrip(b"=").decode()}
+        return {**env, "group_id": b64(bytes(32))}
+    if how == "ct":
+        # A ct that isn't an MLS message: the core refuses it.
+        return {**env, "ct": b64(bytes(64))}
+    # Another kind under the same key, which nothing checks the sender of
+    # before it is recorded: its row is in its kind's own key space.
+    same = {"v": 0, "msg_id": env["msg_id"], "sender": env["sender"]}
+    if how == "welcome":
+        return {
+            **same,
+            "kind": "welcome_wrapped",
+            "group_id": env["group_id"],
+            "ct": b64(bytes(64)),
+        }
+    if how == "join":
+        return {**same, "kind": "join_request", "ct": b64(b"not json")}
+    return {**same, "kind": "knock", "door_id": b64(bytes(16)), "ct": b64(bytes(64))}
 
 
-@pytest.mark.parametrize("how", ["epoch", "group", "ct"])
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+@pytest.mark.parametrize("how", ["epoch", "group", "ct", "welcome", "join", "knock"])
 async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
     group: GroupFixture, malicious_relay: Proxy, how: str
 ) -> None:
-    """The occupancy attack: the relay delivers a copy of B's message that
-    the receiver drops before checking its sender (another epoch, a group
-    it isn't in, bytes the core refuses), then B's real message under the
-    same key. The drop records nothing, so the real message is delivered."""
+    """The occupancy attack: the relay delivers a frame under the key of
+    B's message that the receiver drops before checking its sender (another
+    epoch, a group it isn't in, bytes the core refuses, or another kind:
+    a Welcome, a join request or a knock), then B's real message. Nothing
+    is recorded under the member's key, so the real message is delivered."""
     (a, b), gid = await group(2)
     planted: list[str] = []
 

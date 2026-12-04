@@ -154,7 +154,7 @@ async def test_a_join_msg_id_that_starts_like_a_knock_id_still_joins(
     await b.daemon.accept_invite(url)
     monkeypatch.setattr(engine_mod, "new_msg_id", real)
     await b.wait(lambda: b.daemon.store.group(gid) is not None)
-    assert a.daemon.store.inbox_state(b.daemon.mailbox, unlucky) == "done"
+    assert a.daemon.store.inbox_state(f"join:{b.daemon.mailbox}", unlucky) == "done"
 
 
 async def test_expired_approvals_disappear_from_the_list(

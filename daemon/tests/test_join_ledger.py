@@ -241,7 +241,7 @@ async def test_the_request_id_is_a_16_byte_msg_id(
     await owner.deliver(request, bob.mailbox, msg_id=msg_id)
     approvals = [a["request_id"] for a in owner.engine.join_approvals()]
     assert approvals == ([msg_id] if shape == "kn-prefixed" else [])
-    assert owner.engine.store.inbox_state(bob.mailbox, msg_id) is not None
+    assert owner.engine.store.inbox_state(f"join:{bob.mailbox}", msg_id) is not None
 
 
 async def test_a_request_id_or_key_package_taken_is_dropped_past_the_ledger(

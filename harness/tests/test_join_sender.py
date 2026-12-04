@@ -69,13 +69,15 @@ async def test_a_request_carrying_someone_elses_key_package_is_dropped(
     if "to" in env:
         env["to"] = c.daemon.mailbox
     await c_relay.inject(attack)
-    await c.wait(lambda: c.daemon.store.inbox_state(env["sender"], env["msg_id"]) is not None)
+    await c.wait(
+        lambda: c.daemon.store.inbox_state(f"join:{env['sender']}", env["msg_id"]) is not None
+    )
     await c.idle()
 
     # Dropped as a failed MAC is: the inbox row is only the "done" marker
     # that deduplicates the envelope; nothing is stored, remembered, used,
     # audited or shown.
-    assert c.daemon.store.inbox_state(env["sender"], env["msg_id"]) == "done"
+    assert c.daemon.store.inbox_state(f"join:{env['sender']}", env["msg_id"]) == "done"
     assert c.daemon.store.join_ledger_count(c_invite["invite_id"]) == 0
     stored = c.daemon.store.invite(c_invite["invite_id"])
     assert stored is not None

@@ -526,7 +526,9 @@ async def lifecycle(  # noqa: PLR0915
         {"frame": {"t": "join", "invite_id": link.invite_id_b64, "env": env}, "msg_id": msg_id},
     )
     await a.node.wait(
-        lambda: a.node.daemon.store.inbox_state(mallory.daemon.mailbox, msg_id) is not None
+        lambda: (
+            a.node.daemon.store.inbox_state(f"join:{mallory.daemon.mailbox}", msg_id) is not None
+        )
     )
     listed = (await a.cli("approvals", "list"))["approvals"]
     claims = {x["display_name"]: x for x in listed}

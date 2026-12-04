@@ -881,6 +881,10 @@ Envelope = {
   header, a proposal for another epoch, a group it isn't in, bytes MLS
   refuses) leaves no record, so a relay can't take the key a member's real
   message needs. The frame is acked, and a redelivery is checked again.
+  A `welcome_wrapped`, `join_request` or `knock` is recorded under its
+  `(sender, msg_id)` in a key space of its kind, apart from members' group
+  messages, so neither its record nor its journal entry can take a
+  member's key.
 - The relay MUST refuse (`bad_request`) an envelope that carries a field
   its kind doesn't have above: `to` on `commit`, `proposal` or
   `application`, `epoch` on `welcome_wrapped` or `join_request`, `group_id`
