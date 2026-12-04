@@ -4161,6 +4161,7 @@ def _trim_calls(case: dict[str, Any]) -> dict[str, Any]:
         store=SimpleNamespace(
             events_purge=lambda *, before, keep: call(f"events_purge:{before}:{keep}"),
             attempts_purge=lambda *, before: call(f"attempts_purge:{before}"),
+            purge_settled=lambda before: call(f"purge_settled:{before}"),
             purge_settled_inbox=lambda before, keep=(): call(
                 f"purge_settled_inbox:{before}:{json.dumps(list(keep))}"
             ),
@@ -4214,7 +4215,7 @@ def retention_vectors() -> dict[str, Any]:
         if rng.random() < 0.2:
             case["journal_fails"] = True
         if rng.random() < 0.4:
-            case["fail_at"] = rng.randint(0, 5)
+            case["fail_at"] = rng.randint(0, 6)
         case["want"] = _trim_calls(case)
         cases.append(case)
     return {
@@ -4226,14 +4227,122 @@ def retention_vectors() -> dict[str, Any]:
             "journal_fails: for each step, the purges it asked for and whether it failed. "
             "inbox_purge: Store.purge_settled_inbox on copies of testdata/data-dir/daemon.sqlite3 "
             "after recording inbox rows of each state around the cutoff, some unacked and some "
-            "with adapter acks: the rows purged and the inbox and inbox_acks rows left. The "
+            "with adapter acks: the rows purged and the inbox and inbox_acks rows left. "
+            "settled_purge: Store.purge_settled on copies of the fixture after setting up held "
+            "messages, join approvals and outbox rows around the cutoff (setup: SQL and its "
+            "arguments, run as is): the rows left. The "
             "Rust runtime must keep the same limits and trim the same way (ADR-011). Written "
             "by scripts/gen_runtime_vectors.py."
         ),
         "limits": limits,
         "cases": cases,
         "inbox_purge": _inbox_purge_vectors(rng),
+        "settled_purge": _settled_purge_vectors(rng),
+        "settled_dumps": SETTLED_DUMPS,
     }
+
+
+def _settled_purge_vectors(rng: random.Random) -> list[dict[str, Any]]:
+    """``Store.purge_settled`` on copies of the data-directory fixture:
+    held messages, join approvals and outbox rows of each state around the
+    cutoff, with open and closed invites, a connection naming one request
+    and a floor grant waiting on one send. Each case's setup (SQL and its
+    arguments, run as is by both runtimes) and the rows left."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    cutoff = START + 1000
+    out = []
+    for _ in range(10):
+        ats = [cutoff - 3600, cutoff - 1, cutoff, cutoff + 1]
+        setup: list[list[Any]] = [
+            [
+                "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, "
+                "status) "
+                "VALUES (?, 'g', 0, 1, 0, ?)",
+                [name, status],
+            ]
+            for name, status in (("inv-open", "open"), ("inv-closed", "closed"))
+        ]
+        for i in range(rng.randint(3, 8)):
+            setup.append(
+                [
+                    "INSERT INTO held (hold_id, group_id, direction, sender, msg_id, kind, size, "
+                    "created_at, expires_at, status) "
+                    "VALUES (?, 'g', 'in', 's', ?, 'k', 1, ?, 0, ?)",
+                    [
+                        f"h{i}",
+                        f"m{i}",
+                        rng.choice(ats),
+                        rng.choice(["pending", "delivered", "expired", "dropped"]),
+                    ],
+                ]
+            )
+        requests = [f"r{i}" for i in range(rng.randint(3, 8))]
+        for request in requests:
+            setup.append(
+                [
+                    "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, "
+                    "display_name, mailbox_id, received_at, status) "
+                    "VALUES (?, ?, 'g', '{}', 'i', 'n', 'mb', ?, ?)",
+                    [
+                        request,
+                        rng.choice(["inv-open", "inv-closed", "inv-gone"]),
+                        rng.choice(ats),
+                        rng.choice(["pending", "approved", "rejected", "expired", "failed"]),
+                    ],
+                ]
+            )
+        setup.append(
+            [
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
+                "rule_hash, approved_at) VALUES ('g', 'i', 'r', 'a', 'v', ?, 'h', 0)",
+                [rng.choice(requests)],
+            ]
+        )
+        setup.append(
+            [
+                "INSERT INTO floor_state (group_id, holder, state) VALUES ('g', NULL, ?)",
+                [json.dumps({"pending": {"f1": {}}})],
+            ]
+        )
+        for _ in range(rng.randint(3, 8)):
+            msg = rng.choice(["f1", "o2", None])
+            payload = json.dumps({} if msg is None else {"msg_id": msg})
+            setup.append(
+                [
+                    "INSERT INTO outbox (kind, group_id, payload, state, created_at) "
+                    "VALUES ('k', 'g', ?, ?, ?)",
+                    [payload, rng.choice(["queued", "sent", "failed"]), rng.choice(ats)],
+                ]
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                with store.tx():
+                    for sql, args in setup:
+                        store._db.execute(sql, args)
+                store.purge_settled(cutoff)
+                left = {
+                    table: [list(r) for r in store._db.execute(sql).fetchall()]
+                    for table, sql in SETTLED_DUMPS.items()
+                }
+            finally:
+                store.close()
+        out.append({"setup": setup, "before": cutoff, "left": left})
+    return out
+
+
+#: What the settled-purge vectors read back, per table.
+SETTLED_DUMPS = {
+    "held": "SELECT hold_id, status, created_at FROM held ORDER BY hold_id",
+    "approvals": (
+        "SELECT request_id, invite_id, status, received_at FROM approvals ORDER BY request_id"
+    ),
+    "outbox": "SELECT seq, payload, state, created_at FROM outbox ORDER BY seq",
+}
 
 
 def _inbox_purge_vectors(rng: random.Random) -> list[dict[str, Any]]:
