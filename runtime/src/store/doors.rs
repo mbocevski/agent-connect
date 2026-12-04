@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{bad, int, t, text};
 use crate::platform::{SqlValue, StorageError, Tx};
@@ -83,19 +83,24 @@ pub fn add(
     expires_at: i64,
     now: i64,
 ) -> Result<(), StorageError> {
-    tx.execute(
+    let mut params = [
+        t(door_id),
+        t(directory),
+        t(name),
+        SqlValue::Blob(secret.to_vec()),
+        SqlValue::Integer(expires_at),
+        SqlValue::Integer(now),
+    ];
+    let added = tx.execute(
         "INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, state) \
          VALUES (?, ?, ?, ?, ?, ?, 'registering')",
-        &[
-            t(door_id),
-            t(directory),
-            t(name),
-            SqlValue::Blob(secret.to_vec()),
-            SqlValue::Integer(expires_at),
-            SqlValue::Integer(now),
-        ],
-    )
-    .map(drop)
+        &params,
+    );
+    // The copy of the key made for the statement is wiped, not just freed.
+    if let SqlValue::Blob(copy) = &mut params[3] {
+        copy.zeroize();
+    }
+    added.map(drop)
 }
 
 /// The doors of the listing `name` at `directory`, or of every listing
@@ -135,6 +140,9 @@ pub fn secrets(tx: &dyn Tx) -> Result<Vec<DoorSecret>, StorageError> {
     )?
     .into_iter()
     .map(|mut r| {
+        // The key moves out of the row into a type that wipes it; the
+        // copies rusqlite and SQLite make while reading it are past what
+        // this runtime can wipe.
         let secret = match std::mem::replace(&mut r[1], SqlValue::Null) {
             SqlValue::Blob(b) => Zeroizing::new(b),
             _ => return Err(bad("doors.secret")),
