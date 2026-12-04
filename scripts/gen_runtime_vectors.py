@@ -25,7 +25,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
 import agentconnect_core as ac
 from agentconnect.backoff import Backoff
@@ -83,6 +83,7 @@ ENVELOPES_OUT = ROOT / "testdata" / "runtime-envelopes.json"
 JOURNAL_OUT = ROOT / "testdata" / "runtime-journal.json"
 BARE_OUT = ROOT / "testdata" / "runtime-bare.json"
 RECEIVE_OUT = ROOT / "testdata" / "runtime-receive.json"
+SETTLE_OUT = ROOT / "testdata" / "runtime-settle.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2646,6 +2647,9 @@ def _receive_calls(
     async def ack_recorded(_s: str, _m: str, _g: Any, state: str) -> None:
         calls.append(f"ack_recorded:{state}")
 
+    async def settle(_env: dict[str, Any]) -> None:
+        calls.append("settle")
+
     async def ack(_msg_id: str) -> None:
         calls.append("ack")
 
@@ -2660,7 +2664,7 @@ def _receive_calls(
 
     engine = SimpleNamespace(
         _malformed=malformed,
-        _settle_recorded=lambda _env: calls.append("settle"),
+        _settle_recorded=settle,
         _ack_recorded=ack_recorded,
         _ack=ack,
         now=lambda: START,
@@ -2732,7 +2736,7 @@ def _before_core_calls(
         _finish=finish,
         store=SimpleNamespace(record_inbox=record_inbox),
     )
-    group = SimpleNamespace(group_id=env["group_id"])
+    group = SimpleNamespace(group_id=env["group_id"], epoch=core_epoch)
     with mock.patch.object(ac, "peek_header", peek):
         asyncio.run(Engine._on_group_message(cast("Engine", engine), cast("Any", group), env))
     return calls
@@ -2814,6 +2818,9 @@ def _finish_calls(
             raise ValueError("x")
         return outcome
 
+    async def settle(_env: dict[str, Any]) -> None:
+        calls.append("settle")
+
     async def fail_message(_env: Any, e: Exception, _event: Any) -> str:
         calls.append(f"fail_message:{type(e).__name__}")
         return "failed"
@@ -2834,7 +2841,7 @@ def _finish_calls(
             record_inbox=record_inbox,
             mark_unacked=lambda _s, _m: calls.append("mark_unacked"),
         ),
-        _settle_recorded=lambda _env: calls.append("settle"),
+        _settle_recorded=settle,
         _causing=lambda _scope: contextlib.nullcontext(),
         _apply=apply,
         _effects=effects,
@@ -3311,6 +3318,257 @@ def _bare_contexts() -> list[tuple[str, bool, str]]:
 BARE_FAILS = ("record_inbox", "out_of_sync", "consume", "forget")
 
 
+class _SettleWorld(_World):
+    """A :class:`_World` that also keeps what settling a recorded message
+    does: the relay acks, the groups deleted in the core and the delivery
+    wake-ups. The core's operations fail as the core does (``CoreError``),
+    the store's with ``ValueError``."""
+
+    CORE_OPS = frozenset({"pending", "consume", "delete"})
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.acked: list[str] = []
+        self.deleted: list[str] = []
+        self.wakes = 0
+
+    @override
+    def fail(self, op: str) -> None:
+        if op in self.fails:
+            raise ac.CoreError(op) if op in self.CORE_OPS else ValueError(op)
+
+    @override
+    def state(self) -> dict[str, Any]:
+        state = super().state()
+        state.update(acked=list(self.acked), deleted=list(self.deleted), wakes=self.wakes)
+        return state
+
+
+def _settle_engine(world: _SettleWorld) -> Any:
+    """:func:`_world_engine` with the real ``_settle_recorded``,
+    ``_unrecorded_join``, ``_journal_entry`` and ``_fail_bare``."""
+    import types  # noqa: PLC0415 - only these vectors
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    engine = _world_engine(world)
+
+    def pending() -> list[dict[str, Any]]:
+        world.fail("pending")
+        return list(world.journal)
+
+    def delete(group_id: bytes) -> None:
+        world.fail("delete")
+        world.deleted.append(b64(group_id))
+
+    def wake() -> None:
+        world.wakes += 1
+
+    async def ack(msg_id: str) -> None:
+        world.acked.append(msg_id)
+
+    engine.client.journal_pending = pending
+    engine.client.delete_group = delete
+    engine._delivery_wake = types.SimpleNamespace(set=wake)
+    engine._ack = ack
+    for name in ("_settle_recorded", "_unrecorded_join", "_journal_entry", "_fail_bare"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    return engine
+
+
+SETTLE_GROUP = b"settle-group"
+SETTLE_FAILS = ("pending", "consume", "record_inbox", "out_of_sync", "forget", "delete")
+
+
+def _settle_messages() -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+    """Messages a recorded or failing frame carries: a name, its envelope
+    and its journal entry."""
+    from agentconnect.runtime.engine import journal_context  # noqa: PLC0415
+
+    gid = b64(SETTLE_GROUP)
+    message = {
+        "v": 0,
+        "kind": "application",
+        "msg_id": "m",
+        "sender": "s",
+        "group_id": gid,
+        "epoch": 3,
+    }
+    welcome = {"v": 0, "kind": "welcome_wrapped", "msg_id": "w", "sender": "s"}
+    named = {
+        "message": (message, journal_context(message, from_relay=True)),
+        "message_odd_group": (
+            {**message, "group_id": "Zw="},
+            journal_context(message, from_relay=True),
+        ),
+        "welcome_invite": (welcome, journal_context(welcome, from_relay=True, invite_id="inv")),
+        "welcome_knock": (welcome, journal_context(welcome, from_relay=True, knock_id="kn")),
+    }
+    return {
+        name: (
+            env,
+            {
+                "key": f"{env['sender']}/{env['msg_id']}",
+                "welcome": env["kind"] == "welcome_wrapped",
+                "group_id": SETTLE_GROUP,
+                "context": context,
+                "event": None,
+            },
+        )
+        for name, (env, context) in named.items()
+    }
+
+
+def _settle_case(name: str, start: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run ``steps`` (``fail_bare``: the frame's bare record;
+    ``fail_entry_bare``: the replay's, skipped once the entry is consumed;
+    ``settle_recorded``: a redelivery found recorded), each with its own
+    failing operations, on one message from ``start``; the answers and the
+    state after each."""
+    import asyncio  # noqa: PLC0415 - only these vectors
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    env, entry = _settle_messages()[start["message"]]
+    key = str(entry["key"])
+    inbox = {key: "done"} if start["recorded"] else {}
+    groups = (
+        {}
+        if start["group"] is None
+        else {b64(SETTLE_GROUP): {"status": start["group"], "out_of_sync": None}}
+    )
+    world = _SettleWorld([], inbox, groups, [entry] if start["pending"] else [])
+    before = world.state()
+    engine = _settle_engine(world)
+    done = []
+    for step in steps:
+        world.fails = set(step["fails"])
+        answer: Any = None
+        if step["op"] == "fail_bare":
+            answer = asyncio.run(eng.Engine._fail_bare(engine, env))
+        elif step["op"] == "fail_entry_bare":
+            if any(e["key"] == key for e in world.journal):
+                answer = asyncio.run(eng.Engine._fail_entry_bare(engine, entry))
+            else:
+                answer = "skipped"
+        else:
+            asyncio.run(eng.Engine._settle_recorded(engine, env))
+        world.fails = set()
+        done.append({**step, "answer": answer, "after": world.state()})
+    return {
+        "name": name,
+        "start": start,
+        "env": env,
+        "entry": {
+            **entry,
+            "group_id": b64(SETTLE_GROUP),
+            "context": bytes(entry["context"]).decode(),
+        },
+        "before": before,
+        "steps": done,
+    }
+
+
+def settle_vectors() -> dict[str, Any]:
+    """``Engine._fail_bare``, ``Engine._settle_recorded`` and the replay's
+    ``_fail_entry_bare``, alone and in turn, for
+    ``testdata/runtime-settle.json``."""
+    rng = random.Random(SEED + 42)  # noqa: S311 - test vectors, not secrets
+    ops = ("fail_bare", "fail_entry_bare", "settle_recorded")
+
+    def start(
+        message: str, *, pending: bool = True, recorded: bool = False, group: str | None = None
+    ) -> dict[str, Any]:
+        return {"message": message, "pending": pending, "recorded": recorded, "group": group}
+
+    def step(op: str, *fails: str) -> dict[str, Any]:
+        return {"op": op, "fails": list(fails)}
+
+    cases = [
+        # The frame path of a Welcome the core joined (its redelivery given
+        # up too often): settled through its entry, the group visible.
+        _settle_case("frame_path_welcome", start("welcome_invite"), [step("fail_bare")]),
+        _settle_case("frame_path_welcome_knock", start("welcome_knock"), [step("fail_bare")]),
+        # After a reconnect the relay's redelivery and the journal's replay
+        # race to the bare record: either first, the message settles once.
+        _settle_case(
+            "race_redelivery_first",
+            start("message"),
+            [step("fail_bare", "record_inbox"), step("fail_entry_bare"), step("settle_recorded")],
+        ),
+        _settle_case(
+            "race_replay_first", start("message"), [step("fail_entry_bare"), step("fail_bare")]
+        ),
+        _settle_case(
+            "race_welcome_redelivery_first",
+            start("welcome_invite"),
+            [step("fail_bare", "out_of_sync"), step("fail_entry_bare"), step("settle_recorded")],
+        ),
+        _settle_case(
+            "race_welcome_replay_first",
+            start("welcome_invite"),
+            [step("fail_entry_bare"), step("fail_bare"), step("settle_recorded")],
+        ),
+        # A Welcome found recorded is never consumed without its group.
+        _settle_case(
+            "welcome_recorded_no_group",
+            start("welcome_invite", recorded=True),
+            [step("settle_recorded", "out_of_sync"), step("settle_recorded")],
+        ),
+        _settle_case(
+            "welcome_journal_unreadable",
+            start("welcome_invite", recorded=True),
+            [step("settle_recorded", "pending"), step("settle_recorded")],
+        ),
+    ]
+    messages = list(_settle_messages())
+    for op in ops:
+        for message in messages:
+            for pending, recorded, group in itertools.product(
+                (False, True), (False, True), (None, "active", "left")
+            ):
+                cases.append(
+                    _settle_case(
+                        f"{op}/{message}",
+                        start(message, pending=pending, recorded=recorded, group=group),
+                        [step(op)],
+                    )
+                )
+    for i in range(150):
+        cases.append(
+            _settle_case(
+                f"random/{i}",
+                start(
+                    rng.choice(messages),
+                    pending=rng.random() < 0.8,
+                    recorded=rng.random() < 0.3,
+                    group=rng.choice((None, None, "active", "left")),
+                ),
+                [
+                    step(rng.choice(ops), *[f for f in SETTLE_FAILS if rng.random() < 0.2])
+                    for _ in range(rng.randint(1, 4))
+                ],
+            )
+        )
+    return {
+        "description": (
+            "The Python runtime's last resorts for a recorded or failing message, on a stand-in "
+            "world (the inbox, the groups, the core's journal, finished joins, forgotten "
+            "secrets, relay acks, groups deleted in the core and delivery wake-ups): "
+            "Engine._fail_bare (a frame's bare record, settled through its journal entry when "
+            "the core journalled it), Engine._fail_entry_bare (the replay's) and "
+            "Engine._settle_recorded with _unrecorded_join (a redelivery found recorded: a "
+            "Welcome the core joined is never consumed while its group has no row, nor while "
+            "the journal can't be read), alone and in turn, as a redelivery and a replay race "
+            "after a reconnect; each step with its own failing operations (core ones failing "
+            "as CoreError, store ones as ValueError), its answer and the state after it. The "
+            "Rust runtime must leave the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
 def _bare_case(  # noqa: PLR0913, PLR0917 - one vector case
     name: str, welcome: bool, context: str, recorded: bool, held: bool, fails: list[str]
 ) -> dict[str, Any]:
@@ -3505,6 +3763,7 @@ def outputs() -> dict[Path, str]:
         JOURNAL_OUT: render(journal_vectors()),
         BARE_OUT: render(bare_vectors()),
         RECEIVE_OUT: render(receive_vectors()),
+        SETTLE_OUT: render(settle_vectors()),
     }
 
 
