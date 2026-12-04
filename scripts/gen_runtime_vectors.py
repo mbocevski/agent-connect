@@ -78,6 +78,7 @@ CONFIG_OUT = ROOT / "testdata" / "runtime-config.json"
 INBOX_OUT = ROOT / "testdata" / "runtime-inbox.json"
 EVENTS_OUT = ROOT / "testdata" / "runtime-events.json"
 QUEUE_OUT = ROOT / "testdata" / "runtime-queue.json"
+INBOUND_OUT = ROOT / "testdata" / "runtime-inbound.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2416,6 +2417,182 @@ def inbox_vectors() -> dict[str, Any]:
     }
 
 
+class _Kept(Exception):  # noqa: N818 - named for the Rust kind it stands for
+    """A failure kept for another try though it isn't transient: the
+    bookkeeping of a Welcome the core has joined (``Engine._retried``)."""
+
+
+INBOUND_KINDS = ("fails", "transient", "waits_unbounded", "kept")
+
+
+def _inbound_error(kind: str) -> Exception:
+    """An exception of each kind the inbound worker tells apart."""
+    from agentconnect.keystore import KeystoreError  # noqa: PLC0415 - only these vectors
+    from agentconnect.runtime.engine import TransientError  # noqa: PLC0415
+
+    if kind == "transient":
+        return TransientError("g", "transient")
+    if kind == "waits_unbounded":
+        return KeystoreError("locked")
+    if kind == "kept":
+        return _Kept()
+    return ValueError("fails")
+
+
+def _inbound_kind(e: BaseException) -> str:
+    """The kind an exception from :func:`_inbound_error` stands for, or
+    ``exhausted`` for the worker's own :class:`RetriesExhausted`."""
+    from agentconnect.keystore import KeystoreError  # noqa: PLC0415 - only these vectors
+    from agentconnect.runtime.engine import RetriesExhausted, TransientError  # noqa: PLC0415
+
+    if isinstance(e, RetriesExhausted):
+        return "exhausted"
+    if isinstance(e, TransientError):
+        return "transient"
+    if isinstance(e, KeystoreError):
+        return "waits_unbounded"
+    return "kept" if isinstance(e, _Kept) else "fails"
+
+
+def _inbound_case(case: dict[str, Any]) -> dict[str, Any]:
+    """Run the real ``Engine._process_frame`` (and ``_fail_alone``,
+    ``_count``, ``_uncount``, ``_stopped_at``) on one frame against a
+    stand-in engine: ``case`` says what each handling meets, what the
+    handlings were counted at before, and which failure records succeed.
+    Returns ``case`` with the calls made and the counts after."""
+    import asyncio  # noqa: PLC0415 - only these vectors run the worker
+    import types  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    replay = case["frame"] == "replay"
+    key = None if replay else "message"
+    counts: dict[str, int] = {"entry" if replay else "message": case["count"]}
+    script = list(case["script"])
+    calls: list[list[Any]] = []
+    stop: dict[str, str | None] = {"at": "entry" if replay else None}
+
+    def attempt(k: str, _now: int) -> int:
+        counts[k] = counts.get(k, 0) + 1
+        return counts[k]
+
+    def clear(k: str) -> None:
+        counts.pop(k, None)
+
+    async def dispatch(_frame: dict[str, Any]) -> None:
+        calls.append(["dispatch"])
+        if script:
+            failure = _inbound_error(script.pop(0))
+            if stop["at"] is not None:
+                engine._replaying = {"key": stop["at"], "welcome": False}
+            raise failure
+
+    async def sleep(_seconds: float) -> None:
+        calls.append(["sleep"])
+
+    async def fail_frame(_frame: dict[str, Any], e: Exception, *, exhausted: bool = False) -> bool:
+        calls.append(["fail_frame", _inbound_kind(e), exhausted])
+        if not case["report_fails"]:
+            return True
+        if not exhausted:
+            return False
+        calls.append(["bare"])
+        return not case["bare_fails"]
+
+    def consumed(goes: bool) -> bool:
+        if goes:
+            stop["at"] = None  # the replay goes on past it
+        return goes
+
+    async def fail_entry(entry: dict[str, Any], e: Exception) -> bool:
+        calls.append(["fail_entry", str(entry["key"]), _inbound_kind(e)])
+        return consumed(case["entry_goes"])
+
+    async def fail_entry_bare(entry: dict[str, Any]) -> bool:
+        calls.append(["fail_entry_bare", str(entry["key"])])
+        return consumed(case["entry_bare_goes"])
+
+    async def unsettled(group_id: str | None, reason: str) -> None:
+        calls.append(["gave_up", group_id, reason])
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            attempt=attempt, attempt_count=lambda k: counts.get(k, 0), attempt_clear=clear
+        ),
+        now=lambda: START,
+        _counted=set(),
+        _replaying=None,
+        _frame_key=lambda _f: key,
+        _dispatch_frame=dispatch,
+        _retried=lambda _f, e: eng._transient(e) or isinstance(e, _Kept),
+        _sleep=sleep,
+        _fail_frame=fail_frame,
+        _fail_entry=fail_entry,
+        _fail_entry_bare=fail_entry_bare,
+        _unsettled=unsettled,
+    )
+    for name in ("_count", "_uncount", "_stopped_at", "_fail_alone"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    backoff = types.SimpleNamespace(next=lambda: 1.0, reset=lambda: None)
+    frame = {"t": eng.REPLAY_JOURNAL} if replay else {"t": "deliver", "env": {}}
+    asyncio.run(eng.Engine._process_frame(cast("eng.Engine", engine), frame, cast("Any", backoff)))
+    return {**case, "calls": calls, "counts": dict(sorted(counts.items()))}
+
+
+def inbound_vectors() -> dict[str, Any]:
+    """``Engine._process_frame``'s failure rules, for
+    ``testdata/runtime-inbound.json``."""
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415 - only these vectors
+
+    most = eng.MAX_ENTRY_ATTEMPTS
+    rng = random.Random(SEED + 40)  # noqa: S311 - test vectors, not secrets
+    flags = ("report_fails", "bare_fails", "entry_goes", "entry_bare_goes")
+    cases = [
+        _inbound_case(
+            {
+                "frame": frame,
+                "count": count,
+                "script": script,
+                **dict(zip(flags, settles, strict=True)),
+            }
+        )
+        for frame in ("message", "replay")
+        for count in (0, most - 1, most)
+        for script in ([], ["fails"], ["kept"], ["transient"] * eng.MAX_TRANSIENT_RETRIES)
+        for settles in itertools.product((False, True), repeat=4)
+    ]
+    for _ in range(200):
+        cases.append(
+            _inbound_case(
+                {
+                    "frame": rng.choice(("message", "replay")),
+                    "count": rng.choice((0, 1, most - 2, most - 1, most, most + 1)),
+                    "script": [rng.choice(INBOUND_KINDS) for _ in range(rng.randint(0, 12))],
+                    **{flag: rng.random() < 0.5 for flag in flags},
+                }
+            )
+        )
+    return {
+        "description": (
+            "The Python runtime's inbound worker (Engine._process_frame with its _fail_alone, "
+            "_count, _uncount and _stopped_at) on one frame against a stand-in engine: a "
+            "delivered message (counted as 'message') or a journal replay that stops at the "
+            "entry 'entry' while it fails. 'count' is the handlings counted before; 'script' "
+            "is what each handling meets, in order, then success; the flags say whether "
+            "recording a failure's report fails, whether its bare record does too, and "
+            "whether failing the entry, and failing it bare, consume it. 'calls' is every "
+            "call the worker made, in order, and 'counts' the handlings counted after. "
+            "'failures' is the group and reason each kind is given up with (_retry_reason). "
+            "The Rust worker must make the same calls (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "max_entry_attempts": most,
+        "max_transient_retries": eng.MAX_TRANSIENT_RETRIES,
+        "failures": {kind: list(eng._retry_reason(_inbound_error(kind))) for kind in INBOUND_KINDS},
+        "cases": cases,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -2428,6 +2605,7 @@ def outputs() -> dict[Path, str]:
         INBOX_OUT: render(inbox_vectors()),
         EVENTS_OUT: render(events_vectors()),
         QUEUE_OUT: render(queue_vectors()),
+        INBOUND_OUT: render(inbound_vectors()),
     }
 
 

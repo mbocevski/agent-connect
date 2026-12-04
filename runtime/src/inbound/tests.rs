@@ -30,6 +30,9 @@ enum Call {
     Dispatch(&'static str),
     FailFrame(&'static str, Cause),
     FailEntry(String),
+    FailEntryBare(String),
+    /// The message recorded failed with no report (`_fail_bare`).
+    Bare(&'static str),
     GaveUp(Option<String>, String),
     Processed(&'static str),
 }
@@ -45,6 +48,12 @@ struct FakeFrames {
     stopped: Mutex<Option<String>>,
     /// What `fail_entry` answers.
     entry_goes: Mutex<bool>,
+    /// What `fail_entry_bare` answers.
+    entry_bare_goes: Mutex<bool>,
+    /// Recording a failure's report raises.
+    report_fails: Mutex<bool>,
+    /// Recording a bare failure raises too.
+    bare_fails: Mutex<bool>,
     followups: Mutex<VecDeque<Frame>>,
 }
 
@@ -102,9 +111,31 @@ impl Frames for FakeFrames {
         self.stopped.lock().unwrap().clone()
     }
 
-    fn fail_frame<'a>(&'a self, frame: &'a Frame, cause: Cause) -> BoxFuture<'a, ()> {
+    fn fail_frame<'a>(
+        &'a self,
+        frame: &'a Frame,
+        cause: Cause,
+        exhausted: bool,
+    ) -> BoxFuture<'a, bool> {
         self.record(Call::FailFrame(frame.name, cause));
-        Box::pin(async {})
+        let settled = if !*self.report_fails.lock().unwrap() {
+            true
+        } else if exhausted {
+            self.record(Call::Bare(frame.name));
+            !*self.bare_fails.lock().unwrap()
+        } else {
+            false
+        };
+        Box::pin(async move { settled })
+    }
+
+    fn fail_entry_bare<'a>(&'a self, entry: &'a String) -> BoxFuture<'a, bool> {
+        self.record(Call::FailEntryBare(entry.clone()));
+        let goes = *self.entry_bare_goes.lock().unwrap();
+        if goes {
+            *self.stop_at.lock().unwrap() = None;
+        }
+        Box::pin(async move { goes })
     }
 
     fn fail_entry<'a>(&'a self, entry: &'a String, _failure: Failure) -> BoxFuture<'a, bool> {
@@ -380,8 +411,115 @@ async fn an_entry_that_cant_be_failed_is_given_up_for_now() {
     run(&s, &[replay]).await;
     let calls = s.frames.calls();
     assert!(calls.contains(&Call::FailEntry("entry".into())));
+    assert!(calls.contains(&Call::FailEntryBare("entry".into())));
     assert!(calls.contains(&Call::GaveUp(Some("g".into()), "Kept".into())));
     assert_eq!(count(&s, "entry"), MAX_ENTRY_ATTEMPTS, "still counted");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_entry_whose_report_cant_be_recorded_is_settled_bare() {
+    let s = setup();
+    let replay = Frame {
+        name: "replay",
+        key: None,
+    };
+    *s.frames.stop_at.lock().unwrap() = Some("entry".into());
+    *s.frames.entry_bare_goes.lock().unwrap() = true;
+    s.attempts
+        .counts
+        .borrow_mut()
+        .insert("entry".into(), MAX_ENTRY_ATTEMPTS - 1);
+    s.frames.answer("replay", vec![failing(Kind::Kept)]);
+    run(&s, &[replay]).await;
+    let calls = s.frames.calls();
+    let at = calls
+        .iter()
+        .position(|c| *c == Call::FailEntry("entry".into()))
+        .unwrap();
+    assert_eq!(calls[at + 1], Call::FailEntryBare("entry".into()));
+    // The rest of the replay goes on, and finishes.
+    let dispatched = calls
+        .iter()
+        .filter(|c| **c == Call::Dispatch("replay"))
+        .count();
+    assert_eq!(dispatched, 2);
+    assert!(!calls.iter().any(|c| matches!(c, Call::GaveUp(..))));
+    assert_eq!(count(&s, "entry"), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failure_that_cant_be_recorded_stays_counted_and_is_given_up_for_now() {
+    let s = setup();
+    *s.frames.report_fails.lock().unwrap() = true;
+    s.frames.answer("m1", vec![failing(Kind::Fails)]);
+    run(&s, &[frame("m1")]).await;
+    let calls = s.frames.calls();
+    assert!(calls.contains(&Call::FailFrame(
+        "m1",
+        Cause::Failed(failing(Kind::Fails).unwrap_err())
+    )));
+    assert!(
+        !calls.contains(&Call::Bare("m1")),
+        "not exhausted: no bare record yet"
+    );
+    assert!(calls.contains(&Call::GaveUp(None, "failure_unrecorded".into())));
+    assert_eq!(count(&s, "m1"), 1, "still counted, so the attempts run out");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_past_its_handlings_is_settled_bare_when_its_report_cant_be_recorded() {
+    let s = setup();
+    *s.frames.report_fails.lock().unwrap() = true;
+    s.attempts
+        .counts
+        .borrow_mut()
+        .insert("m1".into(), MAX_ENTRY_ATTEMPTS);
+    run(&s, &[frame("m1")]).await;
+    assert_eq!(
+        s.frames.calls(),
+        [
+            Call::Housekeeping,
+            Call::FailFrame("m1", Cause::Exhausted),
+            Call::Bare("m1"),
+            Call::Processed("m1")
+        ]
+    );
+    assert_eq!(count(&s, "m1"), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_given_up_too_often_is_settled_bare_when_its_report_cant_be_recorded() {
+    let s = setup();
+    *s.frames.report_fails.lock().unwrap() = true;
+    s.attempts
+        .counts
+        .borrow_mut()
+        .insert("m1".into(), MAX_ENTRY_ATTEMPTS - 1);
+    s.frames.answer(
+        "m1",
+        vec![failing(Kind::Transient); MAX_TRANSIENT_RETRIES as usize],
+    );
+    run(&s, &[frame("m1")]).await;
+    let calls = s.frames.calls();
+    assert!(calls.contains(&Call::Bare("m1")));
+    assert!(!calls.iter().any(|c| matches!(c, Call::GaveUp(..))));
+    assert_eq!(count(&s, "m1"), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_that_cant_even_be_settled_bare_stays_counted() {
+    let s = setup();
+    *s.frames.report_fails.lock().unwrap() = true;
+    *s.frames.bare_fails.lock().unwrap() = true;
+    s.attempts
+        .counts
+        .borrow_mut()
+        .insert("m1".into(), MAX_ENTRY_ATTEMPTS);
+    run(&s, &[frame("m1")]).await;
+    let calls = s.frames.calls();
+    assert!(calls.contains(&Call::Bare("m1")));
+    assert!(calls.contains(&Call::GaveUp(None, "failure_unrecorded".into())));
+    assert_eq!(count(&s, "m1"), MAX_ENTRY_ATTEMPTS + 1, "still counted");
 }
 
 #[tokio::test(flavor = "current_thread")]
