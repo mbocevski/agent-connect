@@ -17,10 +17,15 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "clean-workspace-artifacts.sh"
-pytestmark = pytest.mark.skipif(
-    not all(shutil.which(t) for t in ("git", "cargo", "jq", "bash")),
-    reason="needs git, cargo, jq and bash",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not all(shutil.which(t) for t in ("git", "cargo", "jq", "bash")),
+        reason="needs git, cargo, jq and bash",
+    ),
+    # Real cargo builds of a tiny crate: well under a second on an idle
+    # machine, more than the default 10 s on a loaded CI runner.
+    pytest.mark.timeout(120),
+]
 
 CARGO_TOML = '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n'
 READS = (
