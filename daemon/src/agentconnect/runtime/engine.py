@@ -6645,7 +6645,7 @@ class Engine:
             return Decision(Verdict.DROP, "connection_ending")  # the human's audit only
         return None
 
-    def queue_message(  # noqa: PLR0913, PLR0915
+    def queue_message(  # noqa: PLR0913
         self,
         group_id: str,
         body: dict[str, Any],
