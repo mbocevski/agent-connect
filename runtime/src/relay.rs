@@ -61,6 +61,13 @@ pub enum RelayError {
     /// frame again once it is back.
     #[error("not connected: {0}")]
     NotConnected(String),
+    /// A request with this `msg_id` is still waiting for its answer. It is
+    /// refused, not attached to the first: the caller that holds the first
+    /// one gets the answer, and a second wait on the same id would have to
+    /// share a waiter that can finish only once. Wait for the first, then
+    /// send again only if it ends in [`RelayError::NotConnected`].
+    #[error("request pending: {0}")]
+    Pending(String),
     /// The relay's `error` frame, or a REST error (SPEC §8.4).
     #[error("{code}: {detail}")]
     Refused {
@@ -135,6 +142,7 @@ impl RelayError {
     pub fn code(&self) -> &str {
         match self {
             Self::NotConnected(_) => "not_connected",
+            Self::Pending(_) => "request_pending",
             Self::Refused { code, .. } => code,
         }
     }
@@ -164,14 +172,49 @@ struct Outbound {
     written: oneshot::Sender<Result<(), RelayError>>,
 }
 
-type Pending = HashMap<String, oneshot::Sender<Result<Value, RelayError>>>;
+/// A request waiting for its answer, and which call of `request` it is: the
+/// call removes its own entry when it ends, never one that a later call put
+/// under the same `msg_id` (the link went down and the frame was sent again).
+struct Waiter {
+    request: u64,
+    answer: oneshot::Sender<Result<Value, RelayError>>,
+}
+
+type Pending = HashMap<String, Waiter>;
+
+/// A request's entry in `pending`, removed when the request ends however it
+/// ends: answered, timed out, or its future dropped (an outer timeout, a
+/// shutdown, an aborted task), so that a resend of the same `msg_id` isn't
+/// refused as pending until the link drops. Only its own entry: after a
+/// drop, the same frame may have been sent again, and that entry is not
+/// this one's.
+struct Registered<'a> {
+    link: &'a Mutex<Link>,
+    msg_id: &'a str,
+    request: u64,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        let mut link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
+        if link
+            .pending
+            .get(self.msg_id)
+            .is_some_and(|w| w.request == self.request)
+        {
+            link.pending.remove(self.msg_id);
+        }
+    }
+}
 
 #[derive(Default)]
 struct Link {
     /// The current connection's writer, while it is up.
     outbound: Option<mpsc::UnboundedSender<Outbound>>,
-    /// Requests waiting for their answer, by `msg_id`.
+    /// Requests waiting for their answer, by `msg_id`: at most one for each.
     pending: Pending,
+    /// The number the next request gets (see [`Waiter`]).
+    requests: u64,
     /// Connections made so far.
     connections: u64,
     /// Until the relay's `drained`: the reconnect drain.
@@ -461,7 +504,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 if let Some(waiter) = link.pending.remove(msg_id) {
-                    return Route::Answer(waiter, Value::Object(frame));
+                    return Route::Answer(waiter.answer, Value::Object(frame));
                 }
             }
             _ => {}
@@ -480,7 +523,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         };
         self.connected.send_replace(false);
         for (_, waiter) in pending {
-            let _ = waiter.send(Err(RelayError::NotConnected(
+            let _ = waiter.answer.send(Err(RelayError::NotConnected(
                 "relay connection lost".into(),
             )));
         }
@@ -528,8 +571,9 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     ///
     /// [`RelayError::NotConnected`] if the link is down, drops, or the frame
     /// isn't written and answered within [`REQUEST_TIMEOUT`] of the call
-    /// (send the same frame again); [`RelayError::Refused`] for an `error`
-    /// answer.
+    /// (send the same frame again); [`RelayError::Pending`] if a request with
+    /// this `msg_id` is already waiting (nothing is written; wait for that
+    /// one); [`RelayError::Refused`] for an `error` answer.
     pub async fn request(
         &self,
         frame: &Value,
@@ -537,13 +581,33 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         on_sent: impl FnOnce(),
     ) -> Result<Value, RelayError> {
         let (tx, answer) = oneshot::channel();
-        {
+        let request = {
             let mut link = self.link();
             if link.outbound.is_none() {
                 return Err(RelayError::NotConnected("relay link is down".into()));
             }
-            link.pending.insert(msg_id.to_owned(), tx);
-        }
+            // One waiter for each id: a second request on it would replace the
+            // first one's waiter, and whichever ended first would remove the
+            // other's entry.
+            if link.pending.contains_key(msg_id) {
+                return Err(RelayError::Pending(msg_id.to_owned()));
+            }
+            link.requests += 1;
+            let request = link.requests;
+            link.pending.insert(
+                msg_id.to_owned(),
+                Waiter {
+                    request,
+                    answer: tx,
+                },
+            );
+            request
+        };
+        let registered = Registered {
+            link: &self.link,
+            msg_id,
+            request,
+        };
         let exchange = async {
             self.write(frame).await?;
             on_sent();
@@ -558,7 +622,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 Err(RelayError::NotConnected("no reply from relay".into()))
             }
         };
-        self.link().pending.remove(msg_id);
+        drop(registered);
         let reply = result?;
         if reply.get("t").and_then(Value::as_str) == Some("error") {
             let text = |k: &str| match reply.get(k) {
