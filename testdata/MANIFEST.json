@@ -87,6 +87,10 @@
       "description": "Envelope-less client frames of the relay protocol, SPEC section 8.2: group.delete frames the relay parses, with the msg_id its reply echoes, and malformed ones it refuses. Parsed by the relay (relay/tests/frame_vectors.rs); the daemon builds the canonical frame (daemon/tests/test_relay_frames.py).",
       "suites": ["rust", "python"]
     },
+    "runtime-bare.json": {
+      "description": "The Python runtime's journal replay (Engine._replay_journal with _count and _uncount) against stand-in entries, with the bare fallback for an entry past its handlings: every call and how the replay ended; and Engine._fail_entry_bare (with _joined and _record_failed) on journal entries of each shape in a stand-in world with each write failing or not: the inbox, groups, journal, finished joins and forgotten secrets before and after, a joined Welcome's group and its message's inbox row in one transaction. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/bare_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-config.json": {
       "description": "What the Python runtime's config (agentconnect.config.config_from_tables) makes of a config file's tables, the environment and the file (its path, and whether root owns it): every field and what the config's methods derive, or the ConfigError's message, for each default, setting and refusal, the root-owned file's refusal of relative paths included. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/config_vectors.rs).",
       "suites": ["rust", "python"]
