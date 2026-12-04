@@ -24,6 +24,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+unicode-properties.workspace = true
 zeroize.workspace = true
 
 [features]

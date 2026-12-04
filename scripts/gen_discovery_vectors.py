@@ -1,0 +1,435 @@
+"""Write the discovery vectors: what the Python runtime's discovery modules
+answer for a fixed set of inputs, so the Rust runtime (ADR-011, phase 2f) can
+be checked against them.
+
+* ``testdata/runtime-directory.json``: the directory client
+  (``agentconnect.directory_client``): ``clean_detail``, ``owner_state``,
+  the errors' classification, and what ``publish``, ``withdraw`` and
+  ``fetch_listing`` send and make of each answer, driven through the real
+  client over a mock HTTP transport (``runtime/tests/directory_vectors.rs``).
+
+``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
+files can't drift from the Python.
+
+usage: gen_discovery_vectors.py [--check]
+"""
+
+# The probabilities and sizes below shape random test inputs; naming each
+# one would say nothing more.
+# ruff: noqa: PLR2004
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import random
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import httpx
+
+import agentconnect_core as ac
+from agentconnect.config import DirectoryConfig
+from agentconnect.directory_client import (
+    DIRECTORY_CODES,
+    MAX_ANSWER_BYTES,
+    OWNER_STATES,
+    TRANSIENT_CODES,
+    DirectoryClient,
+    DirectoryError,
+    clean_detail,
+    owner_state,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+ROOT = Path(__file__).resolve().parents[1]
+DIRECTORY_OUT = ROOT / "testdata" / "runtime-directory.json"
+SEED = 2026_12_04
+
+# Characters of every general category clean_detail tells apart: controls
+# (Cc), format (Cf), private use (Co), unassigned (Cn, assigned in no
+# Unicode version either runtime knows), and letters, marks, symbols,
+# spaces and an emoji past the BMP that it keeps.
+DETAIL_ALPHABET = [
+    "a",
+    "Z",
+    " ",
+    "\t",
+    "\n",
+    "\x00",
+    "\x1b",
+    "\x7f",
+    "\x85",
+    "\xad",
+    "\u200b",
+    "\u200e",
+    "\u2028",
+    "\u2029",
+    "\u202e",
+    "\u2066",
+    "\ufeff",
+    "\ufff9",
+    "\ue000",
+    "\U000f0000",
+    "\u0378",
+    "\uffff",
+    "\U0010fffe",
+    "\xe9",
+    "\u0301",
+    "\xa0",
+    "\u3000",
+    "\xdf",
+    "\U0001f600",
+    "\U000e0001",
+    "\U0001d173",
+]
+# Names of the header fields the client chooses; httpx adds its own
+# (host, user-agent, connection, content-length), which aren't ported.
+CHOSEN_HEADERS = ("accept", "accept-encoding", "content-type")
+URLS = ("https://directory.example.org", "http://127.0.0.1:8471")
+STATUSES = (200, 201, 202, 204, 299, 300, 301, 302, 304, 307, 399, 400, 404, 409, 410, 413, 429)
+STATUSES_5XX = (500, 502, 503, 599)
+CONTENT_TYPES = (
+    None,
+    "application/json",
+    "application/json; charset=utf-8",
+    " Application/JSON ;x=y",
+    "application/jsonx",
+    "text/plain",
+    "application/problem+json",
+    "",
+)
+ENCODINGS = (None, "identity", " IDENTITY ", "Identity", "gzip", "br", "identity, gzip", "")
+
+
+def _b64(data: bytes) -> str:
+    """Unpadded base64url, as the protocol and the core write it."""
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _detail(rng: random.Random, longest: int = 12) -> str:
+    return "".join(rng.choice(DETAIL_ALPHABET) for _ in range(rng.randint(0, longest)))
+
+
+def detail_cases(rng: random.Random) -> list[dict[str, Any]]:
+    texts = ["", "plain", "x" * 200, "x" * 201, "\U0001f600" * 201, "é" * 199 + "\x00\x01"]
+    texts += [c * 3 for c in DETAIL_ALPHABET]
+    texts += [_detail(rng) for _ in range(60)]
+    texts += [_detail(rng, 260) for _ in range(4)]
+    return [{"text": t, "clean": clean_detail(t)} for t in texts]
+
+
+def owner_state_cases() -> list[dict[str, Any]]:
+    values: list[Any] = [*sorted(OWNER_STATES), "Verified", "verified ", "", "unknown", 1, True]
+    values += [None, [], {}, ["verified"], 1.5]
+    cases: list[dict[str, Any]] = [{"answer": {}, "state": owner_state({})}]
+    cases += [
+        {"answer": {"owner_state": v}, "state": owner_state({"owner_state": v})} for v in values
+    ]
+    return cases
+
+
+def _error(e: DirectoryError) -> dict[str, Any]:
+    return {
+        "code": e.code,
+        "status": e.status,
+        "detail": e.detail,
+        "kind": e.kind,
+        "transient": e.transient,
+        "maybe_accepted": e.maybe_accepted,
+        "text": str(e),
+    }
+
+
+def error_cases() -> list[dict[str, Any]]:
+    codes = [*sorted(DIRECTORY_CODES | TRANSIENT_CODES), "directory", "listing_withdrawn"]
+    statuses = (0, 199, 200, 299, 300, 428, 429, 430, 499, 500)
+    cases = []
+    for i, code in enumerate(codes):
+        for status in statuses:
+            detail = ("", "why")[(i + status) % 2]
+            cases.append(
+                {"args": [code, status, detail], **_error(DirectoryError(code, status, detail))}
+            )
+    return cases
+
+
+def _refusal_bodies(rng: random.Random) -> list[bytes]:
+    """Error bodies: known and unknown codes, codes and kinds that the
+    short-code rule refuses, details to clean, and bodies with no code."""
+    codes: list[Any] = [*sorted(DIRECTORY_CODES)[:6], "nope", "Conflict", "conflict\n", "a" * 33]
+    codes += ["rate-limited", "", " conflict", 7, None, ["conflict"]]
+    kinds: list[Any] = [None, "unknown_key", "malformed", "Malformed", "unknown_key\n", "a" * 32]
+    kinds += ["a" * 33, "", 3, "x-y"]
+    bodies = []
+    for code in codes:
+        body: dict[str, Any] = {"code": code}
+        if rng.random() < 0.6:
+            body["detail"] = rng.choice([_detail(rng, 40), 5, None, "x" * 250])
+        if rng.random() < 0.6:
+            body["kind"] = rng.choice(kinds)
+        bodies.append(json.dumps(body).encode())
+    bodies += [json.dumps({"code": "stale_seq", "kind": k}).encode() for k in kinds]
+    bodies += [b"", b"null", b"[]", b'"conflict"', b"{", b'{"detail": "x"}', b"\xff\xfe"]
+    bodies += [b'{"code": "\\ud800"}', b'{"code": "conflict", "n": NaN}', b'{"code": 1e999}']
+    bodies += [b'{"code": "conflict", "n": 18446744073709551616}', b"[" * 129 + b"]" * 129]
+    bodies += [b'{"code": "conflict", "d": ' + b"[" * 129 + b"]" * 129 + b"}"]
+    bodies += [b'{"code": "conflict", "code": "rate_limited"}', b' {"code": "conflict"} ']
+    return bodies
+
+
+def _answer_bodies(rng: random.Random) -> list[bytes]:
+    """Success bodies: objects (with and without an owner state), and the
+    texts that aren't one."""
+    bodies = [b"{}", b'{"ok": true}', b'{"seq": 3, "owner_state": "verified"}']
+    bodies += [json.dumps({"owner_state": rng.choice(["checking", "Revoked", 4])}).encode()]
+    bodies += [b'{"a": "\\ud800"}', b'{"a": "\\ud83d\\ude00"}', b"[]", b"null", b"", b"{"]
+    bodies += [b'{"n": -0}', b'{"n": 1.5e308}', b'{"n": Infinity}', b"\xc3\x28"]
+    bodies += [
+        b'{"d": ' + b"[" * 127 + b"]" * 127 + b"}",
+        b'{"d": ' + b"[" * 128 + b"]" * 128 + b"}",
+    ]
+    return bodies
+
+
+async def _chunks(data: bytes) -> AsyncIterator[bytes]:
+    for i in range(0, len(data), 4096):
+        yield data[i : i + 4096]
+    if not data:
+        yield b""
+
+
+def _response(answer: dict[str, Any]) -> httpx.Response:
+    """The answer as the network hands it over: a stream nobody has read
+    (``content=`` bytes would be decoded by the mock, which the network
+    path never does; the client reads raw bytes), with its length unless
+    it is chunked or the case sets one."""
+    body = _unb64(answer["body"]) + b" " * answer["pad"]
+    headers = [(k, v) for k, v in answer["set_headers"]]
+    if answer["chunked"]:
+        return httpx.Response(answer["status"], headers=headers, content=_chunks(body))
+    if not any(k.lower() == "content-length" for k, _ in headers):
+        headers.append(("Content-Length", str(len(body))))
+    return httpx.Response(answer["status"], headers=headers, stream=httpx.ByteStream(body))
+
+
+def _call_case(call: str, url: str, arg: Any, answer: dict[str, Any]) -> dict[str, Any]:
+    """Run one call of the real client against ``answer``: what it sent,
+    the headers as it saw them, and the outcome."""
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["request"] = {
+            "method": request.method,
+            "url": str(request.url),
+            "headers": [[k, v] for k, v in request.headers.multi_items() if k in CHOSEN_HEADERS],
+            "body": _b64(request.content),
+        }
+        resp = _response(answer)
+        seen["headers"] = [[k, v] for k, v in resp.headers.multi_items()]
+        return resp
+
+    client = DirectoryClient(
+        DirectoryConfig(host="directory.example.org", keys=(), url=url),
+        transport=httpx.MockTransport(handler),
+    )
+    case: dict[str, Any] = {"call": call, "url": url}
+    try:
+        if call == "fetch_listing":
+            case["name"] = arg
+            got = asyncio.run(client.fetch_listing(arg))
+            # The bytes the call returned, by digest: some are 32 KiB.
+            outcome: dict[str, Any] = {"ok": hashlib.sha256(got).hexdigest()}
+        else:
+            case["body"] = _b64(arg)
+            sent = client.publish(arg) if call == "publish" else client.withdraw(arg)
+            outcome = {"ok": asyncio.run(sent)}
+    except DirectoryError as e:
+        outcome = {"error": _error(e)}
+    if outcome.get("error", {}).get("code") in ("unreachable", "timeout"):
+        # No answer means the mock failed, not the client: never recorded.
+        msg = f"the mock failed: {case} {outcome}"
+        raise RuntimeError(msg)
+    case["request"] = seen.get("request")
+    if "headers" in seen:
+        case["answer"] = {
+            "status": answer["status"],
+            "headers": seen["headers"],
+            "body": answer["body"],
+            "pad": answer["pad"],
+        }
+    case.update(outcome)
+    return case
+
+
+def _answer(  # noqa: PLR0913 - one keyword per header a case sets
+    status: int,
+    body: bytes,
+    *,
+    content_type: str | None = "application/json",
+    encoding: str | None = None,
+    length: str | None = None,
+    pad: int = 0,
+    chunked: bool = False,
+    extra: tuple[tuple[str, str], ...] = (),
+) -> dict[str, Any]:
+    set_headers: list[tuple[str, str]] = []
+    if content_type is not None:
+        set_headers.append(("Content-Type", content_type))
+    if encoding is not None:
+        set_headers.append(("Content-Encoding", encoding))
+    if length is not None:
+        set_headers.append(("Content-Length", length))
+    set_headers.extend(extra)
+    return {
+        "status": status,
+        "body": _b64(body),
+        "pad": pad,
+        "chunked": chunked,
+        "set_headers": set_headers,
+    }
+
+
+def _random_answer(rng: random.Random, bodies: list[bytes]) -> dict[str, Any]:
+    status = rng.choice(STATUSES + STATUSES_5XX)
+    length = None
+    if rng.random() < 0.15:
+        length = rng.choice(["abc", "-1", "+5", "1e3", "0x10", "", "99999999999999999999"])
+    return _answer(
+        status,
+        rng.choice(bodies),
+        content_type=rng.choice(CONTENT_TYPES),
+        encoding=rng.choice(ENCODINGS) if rng.random() < 0.3 else None,
+        length=length,
+        chunked=rng.random() < 0.2,
+    )
+
+
+def _edge_answers(cap: int, body: bytes) -> list[dict[str, Any]]:
+    """Each check of the answer at its edge: the cap on a counted body and on
+    a declared length, the media type, the encoding and each status."""
+    space = cap - len(body)
+    answers = [
+        _answer(200, body, pad=space),
+        _answer(200, body, pad=space + 1),
+        _answer(200, body, pad=space, chunked=True),
+        _answer(200, body, pad=space + 1, chunked=True),
+        _answer(201, body, pad=space + 1),
+        _answer(201, body, pad=space + 1, chunked=True),
+        _answer(200, body, length=str(cap)),
+        _answer(200, body, length=str(cap + 1)),
+        _answer(201, body, length=str(cap + 1)),
+        _answer(200, body, length="00" + str(len(body))),
+        _answer(200, body, extra=(("Content-Type", "application/json"),)),
+        _answer(200, body, content_type="text/html", extra=(("Content-Type", "application/json"),)),
+        _answer(200, body, encoding="gzip", content_type="text/plain"),
+        _answer(201, body, encoding="gzip"),
+        _answer(404, body, encoding="gzip"),
+        _answer(200, body, encoding="identity", extra=(("Content-Encoding", "identity"),)),
+    ]
+    answers += [_answer(s, body) for s in STATUSES + STATUSES_5XX]
+    answers += [_answer(s, body, content_type=None) for s in (200, 201, 404, 410)]
+    answers += [_answer(c, b"", content_type=None) for c in (301, 302, 307, 308)]
+    return answers
+
+
+def call_cases(rng: random.Random) -> list[dict[str, Any]]:
+    cases = []
+    listing = json.dumps({"listing": "signed", "n": 1}).encode()
+    answer_body = b'{"seq": 1, "owner_state": "unclaimed"}'
+    refusals = _refusal_bodies(rng)
+    answers = _answer_bodies(rng)
+    for call in ("publish", "withdraw"):
+        for i, a in enumerate(_edge_answers(MAX_ANSWER_BYTES, answer_body)):
+            cases.append(_call_case(call, URLS[i % 2], listing, a))
+        for body in answers:
+            for status in (200, 201):
+                cases.append(_call_case(call, URLS[0], listing, _answer(status, body)))
+        for body in refusals:
+            status = rng.choice((400, 404, 409, 410, 413, 429, 500, 503))
+            cases.append(_call_case(call, URLS[0], listing, _answer(status, body)))
+        for _ in range(40):
+            a = _random_answer(rng, answers + refusals)
+            cases.append(_call_case(call, URLS[0], rng.choice([listing, b"", b"{}"]), a))
+    names = ["alice", "a", "a-b", "x" * 40, "", "Alice", "a/b", "../x", "a.json", "-a", "a_b", "é"]
+    names += ["a" * 64, "a" * 65, "a--b", "a-", "1abc", "a b", "a\nb"]
+    for name in names:
+        cases.append(_call_case("fetch_listing", URLS[0], name, _answer(200, listing)))
+    for i, a in enumerate(_edge_answers(ac.MAX_LISTING_BYTES, listing)):
+        cases.append(_call_case("fetch_listing", URLS[i % 2], "alice", a))
+    for body in refusals:
+        status = rng.choice((400, 403, 404, 409, 410, 429, 500))
+        cases.append(_call_case("fetch_listing", URLS[0], "alice", _answer(status, body)))
+    for _ in range(40):
+        a = _random_answer(rng, answers + refusals + [listing])
+        cases.append(_call_case("fetch_listing", URLS[0], "alice", a))
+    return cases
+
+
+def directory_vectors() -> dict[str, Any]:
+    rng = random.Random(SEED)  # noqa: S311 - test vectors, not secrets
+    return {
+        "limits": {
+            "max_answer_bytes": MAX_ANSWER_BYTES,
+            "max_listing_bytes": ac.MAX_LISTING_BYTES,
+        },
+        "clean_detail": detail_cases(rng),
+        "owner_state": owner_state_cases(),
+        "errors": error_cases(),
+        "calls": call_cases(rng),
+    }
+
+
+def render(data: dict[str, Any]) -> str:
+    """One case per line, compact within it."""
+    lines = ["{"]
+    items = list(data.items())
+    for i, (key, value) in enumerate(items):
+        comma = "," if i < len(items) - 1 else ""
+        if isinstance(value, list):
+            lines.append(f"{json.dumps(key)}: [")
+            lines.extend(
+                _compact(case) + ("," if j < len(value) - 1 else "") for j, case in enumerate(value)
+            )
+            lines.append("]" + comma)
+        else:
+            lines.append(f"{json.dumps(key)}: {_compact(value)}{comma}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def _compact(value: Any) -> str:
+    # ASCII only: a detail holds lone surrogates and unassigned characters
+    # that an editor or a hook would change.
+    return json.dumps(value, separators=(",", ":"))
+
+
+def outputs() -> dict[Path, str]:
+    """Each vector file and what it should hold."""
+    return {DIRECTORY_OUT: render(directory_vectors())}
+
+
+def main(argv: list[str]) -> int:
+    for path, text in outputs().items():
+        if "--check" not in argv:
+            path.write_text(text, encoding="utf-8")
+        elif path.read_text(encoding="utf-8") != text:
+            print(
+                f"{path.relative_to(ROOT)} is stale: run scripts/gen_discovery_vectors.py",
+                file=sys.stderr,
+            )
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

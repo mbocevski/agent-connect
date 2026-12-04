@@ -171,13 +171,32 @@ impl Transport for NativeTransport {
                 .map_err(|e| failed(&e))?;
             let response = http.request(req).await.map_err(|e| failed(&e))?;
             let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.as_str().to_owned(), header_text(value.as_bytes())))
+                .collect();
             let body = Limited::new(response.into_body(), MAX_BODY)
                 .collect()
                 .await
                 .map_err(|e| failed(&*e))?
                 .to_bytes()
                 .to_vec();
-            Ok(HttpResponse { status, body })
+            Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            })
         }
     }
+}
+
+/// A header value as text: UTF-8, else Latin-1 byte for byte (`hyper`'s
+/// names are lowercase ASCII already). `httpx` picks one of the two for all
+/// of a response's headers at once, so a response that mixes them reads
+/// differently there; only values compared with ASCII words are read, and a
+/// value with a byte past ASCII matches none of them either way.
+fn header_text(value: &[u8]) -> String {
+    String::from_utf8(value.to_vec())
+        .unwrap_or_else(|_| value.iter().map(|&b| char::from(b)).collect())
 }

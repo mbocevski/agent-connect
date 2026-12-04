@@ -27,6 +27,8 @@ extend-exclude = [
     "testdata/base64url.json",
     "testdata/runtime-policy.json",
     "testdata/runtime-schemas.json",
+    # Random details and bodies (scripts/gen_discovery_vectors.py).
+    "testdata/runtime-directory.json",
     "testdata/data-dir/",
     "testdata/identity-export.json",
     "core/fuzz/Cargo.lock",

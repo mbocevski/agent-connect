@@ -359,6 +359,7 @@ fn rest(
 fn json_answer(status: u16, body: &Value) -> Result<HttpResponse, TransportError> {
     Ok(HttpResponse {
         status,
+        headers: Vec::new(),
         body: body.to_string().into_bytes(),
     })
 }
@@ -390,6 +391,7 @@ async fn rest_calls_are_signed_and_their_errors_mapped() {
         "GET" => json_answer(404, &json!({"code": "invite_not_open", "detail": "gone"})),
         _ => Ok(HttpResponse {
             status: 502,
+            headers: Vec::new(),
             body: b"<html>".to_vec(),
         }),
     });
@@ -430,6 +432,7 @@ async fn rest_calls_are_signed_and_their_errors_mapped() {
     let (r, _) = rest(&w, 0, |_| {
         Ok(HttpResponse {
             status: 200,
+            headers: Vec::new(),
             body: b"[]".to_vec(),
         })
     });
@@ -719,6 +722,7 @@ async fn rest_edges_an_empty_body_a_host_it_cant_sign_for_and_no_answer() {
     let (r, _) = rest(&w, 0, |_| {
         Ok(HttpResponse {
             status: 204,
+            headers: Vec::new(),
             body: Vec::new(),
         })
     });

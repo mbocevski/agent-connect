@@ -35,8 +35,25 @@ pub struct HttpRequest {
 pub struct HttpResponse {
     /// The status code.
     pub status: u16,
+    /// Header names, in lowercase, and values, in the order they came.
+    pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// The value of the header `name` (lowercase): every field of that
+    /// name, in order, joined by `", "`, as `httpx.Headers.get` gives it.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<String> {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str());
+        let first = values.next()?;
+        Some(values.fold(first.to_owned(), |all, v| all + ", " + v))
+    }
 }
 
 /// An open WebSocket: text frames each way.
@@ -211,6 +228,7 @@ mod tests {
         let (t, incoming) = MemoryTransport::new(|r| {
             Ok(HttpResponse {
                 status: if r.method == "GET" { 200 } else { 405 },
+                headers: Vec::new(),
                 body: r.url.clone().into_bytes(),
             })
         });
