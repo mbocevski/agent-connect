@@ -292,6 +292,18 @@ impl GroupPolicy {
         }
     }
 
+    /// The policy after `identity` withdraws its votes (SPEC §9.2): its
+    /// `vote_seq` entry raised by one, nothing else changed.
+    #[must_use]
+    pub fn withdrawn(&self, identity: &str) -> Self {
+        let mut vote_seq = self.vote_seq.clone();
+        vote_seq.insert(identity.to_owned(), self.vote_seq_of(identity) + 1);
+        Self {
+            vote_seq,
+            ..self.clone()
+        }
+    }
+
     /// `identity`'s succession vote counter (0 without an entry).
     #[must_use]
     pub fn vote_seq_of(&self, identity: &str) -> u64 {
@@ -476,6 +488,9 @@ pub(crate) fn check_anchor(policy: &GroupPolicy, group_id: &[u8]) -> Result<()> 
     Ok(())
 }
 
+/// Why an owner commit at the same round is refused (SPEC §9.2).
+pub(crate) const OWNER_RAISES_ROUND: &str = "an owner commit raises the succession round";
+
 /// Why the owner's last instance may not leave (SPEC §9.2).
 pub(crate) const OWNER_MUST_TRANSFER: &str = "the owner must transfer ownership before leaving";
 
@@ -525,6 +540,20 @@ pub(crate) fn authorize(policy: &GroupPolicy, facts: &CommitFacts) -> Result<()>
     }
     if let Some(new) = &facts.new_policy {
         authorize_policy_change(policy, new, facts)?;
+    }
+    // SPEC §9.2: an owner commit raises the round while succession is set
+    // before or after it, whatever else it does.
+    let on = policy.succession.is_some()
+        || facts
+            .new_policy
+            .as_ref()
+            .is_some_and(|p| p.succession.is_some());
+    if on
+        && policy.role_of(committer) == Role::Owner
+        && facts.new_policy.as_ref().map(|p| p.succession_round)
+            != Some(policy.succession_round + 1)
+    {
+        return Err(Error::Unauthorized(OWNER_RAISES_ROUND));
     }
     let max = facts
         .new_policy
@@ -682,6 +711,10 @@ fn authorize_policy_change(
                 ..new.clone()
             } == *old;
             if role == Role::Admin && floor_only {
+                return Ok(());
+            }
+            // An admin's withdrawal: its own counter, up by one, alone.
+            if role == Role::Admin && old.succession.is_some() && *new == old.withdrawn(committer) {
                 return Ok(());
             }
             if is_floor_switch(old, new, facts) {
