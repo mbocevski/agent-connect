@@ -183,6 +183,10 @@
       "description": "SafetyPolicy's violation counters (SPEC 10.2): sequences of violation, violations, forget_group and purge on two groups with their own threshold and window, the clock moving, some with MAX_TRACKED lowered: each step's answer and the whole counter state after it, and the Python's VIOLATIONS, MAX_TRACKED and PURGE_EVERY_SECS. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/violations_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-safety-purge.json": {
+      "description": "The Python runtime's safety policy retention (SafetyPolicy.purge, SPEC 10): sequences of purges over time against a recording store, with each group's transcript_retention_days, audit_retention_days and a store failing at a given call: whether each ran, the store calls it made and whether it failed; and the store's task_states_purge, audit_purge, transcript_groups and transcript_purge on copies of the data-directory fixture (setup SQL run as is by both runtimes): the groups found and the rows left. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/safety_purge_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-schemas.json": {
       "description": "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the bodies of the controls, Agent Cards and task cancellations, and what limits.content_problem says of a message with each: every cap at its edge (characters, list lengths, canonical JSON bytes), counter bounds, instance ids, card-name whitespace, control words accepted and refused (pause reasons, adapter names, accepted part kinds: [a-z0-9._/-]{1,64}), and bodies changed at random from valid ones. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/schemas_vectors.rs).",
       "suites": ["rust", "python"]
