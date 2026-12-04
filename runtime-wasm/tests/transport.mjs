@@ -114,9 +114,7 @@ try {
     caught_up: "_caught_up",
     accepted: "accepted",
     refused: "unknown_group",
-    invite_status: "open",
-    uses_left: 2,
-    missing: "invite_not_open",
+    rest: { invite_status: "open", uses_left: 2, missing: "invite_not_open" },
   });
   console.log("transport: the relay client ran over the browser transport against the relay");
 
