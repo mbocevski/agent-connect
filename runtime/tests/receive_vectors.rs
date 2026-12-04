@@ -183,8 +183,9 @@ impl Finishing for Finisher<'_> {
         self.case["recorded"].as_str().map(str::to_owned)
     }
 
-    fn settle_recorded(&self, _: &Value) {
+    fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, ()> {
         self.record("settle");
+        Box::pin(async {})
     }
 
     fn group_active(&self, _: &str) -> bool {

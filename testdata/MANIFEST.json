@@ -143,6 +143,10 @@
       "description": "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the bodies of the controls, Agent Cards and task cancellations, and what limits.content_problem says of a message with each: every cap at its edge (characters, list lengths, canonical JSON bytes), counter bounds, instance ids, card-name whitespace, control words accepted and refused (pause reasons, adapter names, accepted part kinds: [a-z0-9._/-]{1,64}), and bodies changed at random from valid ones. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/schemas_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-settle.json": {
+      "description": "The Python runtime's last resorts for a recorded or failing message on a stand-in world (inbox, groups, journal, finished joins, forgotten secrets, relay acks, groups deleted in the core, delivery wake-ups): Engine._fail_bare, the replay's Engine._fail_entry_bare and Engine._settle_recorded with _unrecorded_join, alone and in turn as a redelivery and a replay race after a reconnect, each step with its own failing operations; each answer and the state after each step. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/settle_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "sas-emoji.json": {
       "description": "Matrix SAS emoji table (64 entries) used for SAS rendering, SPEC section 11. Kept byte-for-byte as published upstream.",
       "suites": ["rust", "python"],
