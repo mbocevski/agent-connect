@@ -398,6 +398,17 @@ pub(crate) fn verify_token_revocation<'py>(
 #[pyclass(frozen, module = "agentconnect_core._native")]
 pub(crate) struct DirectoryKey(listing::DirectoryKey);
 
+/// `grant` issued by `key`, its `token_id` from `rng`, as JCS bytes.
+fn issue<'py>(
+    py: Python<'py>,
+    key: &listing::DirectoryKey,
+    rng: &core::Rng,
+    grant: &listing::TokenGrant,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let t = key.issue_token(rng, grant).map_err(err)?;
+    Ok(PyBytes::new(py, &t.to_json().map_err(err)?))
+}
+
 #[pymethods]
 impl DirectoryKey {
     #[staticmethod]
@@ -464,8 +475,35 @@ impl DirectoryKey {
                 issued_at,
                 expires_at,
             };
-            let t = self.0.issue_token(&rng, &grant).map_err(err)?;
-            Ok(PyBytes::new(py, &t.to_json().map_err(err)?))
+            issue(py, &self.0, &rng, &grant)
+        })
+    }
+
+    /// **Tests only**: [`DirectoryKey::issue_token`] with a `token_id` from a
+    /// 64-bit seed, the same token every time (for test vectors).
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (seed, directory, name, identity, issued_at, expires_at, owner_domain=None))]
+    fn _issue_token_for_testing<'py>(
+        &self,
+        py: Python<'py>,
+        seed: u64,
+        directory: &str,
+        name: &str,
+        identity: &str,
+        issued_at: u64,
+        expires_at: u64,
+        owner_domain: Option<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        guarded(|| {
+            let grant = listing::TokenGrant {
+                directory: directory.to_owned(),
+                name: name.to_owned(),
+                identity: identity.to_owned(),
+                owner_domain,
+                issued_at,
+                expires_at,
+            };
+            issue(py, &self.0, &core::Rng::from_u64(seed), &grant)
         })
     }
 

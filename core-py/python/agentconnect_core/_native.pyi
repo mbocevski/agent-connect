@@ -393,6 +393,16 @@ class DirectoryKey:
         expires_at: int,
         owner_domain: str | None = None,
     ) -> bytes: ...
+    def _issue_token_for_testing(
+        self,
+        seed: int,
+        directory: str,
+        name: str,
+        identity: str,
+        issued_at: int,
+        expires_at: int,
+        owner_domain: str | None = None,
+    ) -> bytes: ...
     def revoke_token(self, token_id: bytes, revoked_at: int, reason: str) -> bytes: ...
 
 @final
