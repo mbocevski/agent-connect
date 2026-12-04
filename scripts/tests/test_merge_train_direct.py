@@ -63,6 +63,17 @@ def take(pr, key):
 
 if tool == "sleep":
     log("sleep")
+elif tool == "cargo":
+    cwd = os.path.realpath(os.getcwd())
+    if args[:1] == ["metadata"]:
+        print(json.dumps({"packages": [{"name": "alpha"}, {"name": "beta"}]}))
+    elif args[:1] == ["clean"]:
+        target = os.environ.get("CARGO_TARGET_DIR", "")
+        log(f"cargo clean {' '.join(args[1:])} {cwd} target={target}")
+        if os.environ.get("FAKE_CARGO_FAIL"):
+            sys.exit(1)
+    else:
+        sys.exit(99)
 elif tool == "just":
     recipe, n = args
     pr = state[n]
@@ -263,7 +274,7 @@ def train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Train:
     monkeypatch.setenv("GIT_WORK_TREE", "/nonexistent")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool in ("gh", "just", "sleep"):
+    for tool in ("gh", "just", "sleep", "cargo"):
         path = bin_dir / tool
         path.write_text(FAKE, encoding="utf-8")
         path.chmod(0o755)
@@ -941,6 +952,69 @@ def test_without_a_worktree_it_uses_a_temporary_one_on_disk_and_removes_it(train
     (call,) = [c for c in train.calls() if c.startswith("just update-branch")]
     assert call.split()[-1] == str((train.repo / "target" / "merge-train" / "pr-1").resolve())
     assert "merge-train" not in train.git("worktree", "list")
+
+
+def _cleans(train: Train) -> list[str]:
+    return [c for c in train.calls() if c.startswith("cargo clean")]
+
+
+def test_the_workspace_is_cleaned_in_a_shared_target_before_each_rebase_and_only_then(
+    train: Train, tmp_path: Path
+) -> None:
+    """A shared target keeps what removed (or other) checkouts built there, and
+    the push's tests would run it: before every `just update-branch`, the
+    workspace's own artifacts are forgotten. A PR that isn't behind gets none."""
+    shared = tmp_path / "shared-target"
+    train.env["CARGO_TARGET_DIR"] = str(shared)
+    train.prs(p1={}, p2={}, p3={})
+    result = train.run("1", "2", "3")
+    assert result.returncode == 0, result.stderr
+    calls = train.calls()
+    kinds = [
+        "clean" if c.startswith("cargo clean") else c.split()[1]
+        for c in calls
+        if c.startswith(("cargo clean", "just "))
+    ]
+    # #1 isn't behind (merged as it is); #2 and #3 are, once what merged before them has.
+    assert kinds == ["merge", "clean", "update-branch", "merge", "clean", "update-branch", "merge"]
+    for call in _cleans(train):
+        assert call.startswith("cargo clean -p alpha -p beta ")
+        assert call.endswith(f"target={shared}")
+
+
+def test_without_a_shared_target_and_in_the_branches_own_worktree_nothing_is_cleaned(
+    train: Train, tmp_path: Path
+) -> None:
+    head = train.branch("feat-1")
+    worktree = tmp_path / "wt"
+    train.git("worktree", "add", "-q", str(worktree), "feat-1")
+    train.env.pop("CARGO_TARGET_DIR", None)
+    train.prs(p1={"branch": "feat-1", "head": head, "behind": [1]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert _cleans(train) == []
+
+
+def test_in_a_temporary_worktree_the_default_shared_target_is_cleaned(train: Train) -> None:
+    """The temporary worktree is removed after the rebase, so what it built in
+    `target/` has to go before the next one builds there."""
+    train.env.pop("CARGO_TARGET_DIR", None)
+    train.prs(p1={"behind": [1]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    (clean,) = _cleans(train)
+    assert clean.endswith(f"target={train.repo / 'target'}")
+
+
+def test_a_clean_that_fails_stops_the_train_before_any_rebase(train: Train, tmp_path: Path) -> None:
+    train.env["CARGO_TARGET_DIR"] = str(tmp_path / "shared-target")
+    train.env["FAKE_CARGO_FAIL"] = "1"
+    train.prs(p1={"behind": [1]}, p2={})
+    result = train.run("1", "2")
+    assert result.returncode == 1
+    assert "just update-branch refused" in result.stderr
+    assert train.recipes() == []
+    assert train.state()["2"]["state"] == "OPEN"
 
 
 def test_a_branch_with_no_local_copy_is_fetched_and_the_copy_removed(train: Train) -> None:
