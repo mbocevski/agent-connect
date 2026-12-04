@@ -756,6 +756,7 @@
 "test_rule_evaluation.py::test_a_join_to_a_group_where_a_rule_connected_the_identity_goes_to_the_human" = "uses KINDS from agentconnect.runtime.trust"
 "test_rule_evaluation.py::test_a_kind_without_an_anchor_check_approves_nothing" = "uses KINDS from agentconnect.runtime.trust"
 "test_rule_evaluation.py::test_a_knock_only_a_capped_open_door_matched_is_dropped" = "uses KINDS from agentconnect.runtime.trust"
+"test_rule_evaluation.py::test_a_peer_a_rule_already_connected_isnt_dropped_at_a_capped_door" = "uses KINDS from agentconnect.runtime.trust"
 "test_rule_evaluation.py::test_a_relay_quota_reached_caps_every_rule_for_a_while" = "uses KINDS from agentconnect.runtime.trust"
 "test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window" = "uses KINDS from agentconnect.runtime.trust"
 "test_rule_evaluation.py::test_a_rule_with_a_live_connection_to_the_identity_is_skipped" = "uses KINDS from agentconnect.runtime.trust"
