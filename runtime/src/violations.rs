@@ -16,8 +16,17 @@
 //!   A counter forgotten early would let a sender start a fresh window: a
 //!   bypass of the threshold, so this is the Python's rule exactly, checked
 //!   by `testdata/runtime-violations.json`.
+//!
+//! [`purge`] is the policy's whole retention step (`SafetyPolicy.purge`):
+//! the pruning, then decided tasks a week untouched, the audit log past
+//! `audit_retention_days` (and beyond the newest [`MAX_AUDIT_ROWS`] of
+//! each class but `security`), and each group's transcript past its own
+//! `transcript_retention_days`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use crate::inbound::Failure;
+use crate::retention::DAY_SECS;
 
 /// The drop reasons that count against a sender (`VIOLATIONS`).
 pub const VIOLATIONS: [&str; 10] = [
@@ -38,6 +47,77 @@ pub const MAX_TRACKED: usize = 10_000;
 
 /// How often the policy's retention runs, in seconds (`PURGE_EVERY_SECS`).
 pub const PURGE_EVERY_SECS: i64 = 60;
+
+/// Audit rows kept at most per class, the newest (`MAX_AUDIT_ROWS`).
+pub const MAX_AUDIT_ROWS: i64 = 100_000;
+
+/// Days a decided task is kept untouched (`TASK_DECISION_DAYS`).
+pub const TASK_DECISION_DAYS: i64 = 7;
+
+/// What the policy's retention step needs from the runtime.
+pub trait Purging {
+    /// The group's `violation_window_secs`.
+    fn window(&self, group_id: &str) -> i64;
+
+    /// The group's `transcript_retention_days`.
+    fn transcript_retention_days(&self, group_id: &str) -> i64;
+
+    /// Forget the decided tasks not touched since `before`
+    /// ([`crate::store::policy::task_states_purge`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn task_states_purge(&self, before: i64) -> Result<(), Failure>;
+
+    /// Purge the audit log ([`crate::store::policy::audit_purge`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn audit_purge(&self, before: i64, keep: i64) -> Result<(), Failure>;
+
+    /// The groups with transcript entries.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn transcript_groups(&self) -> Result<Vec<String>, Failure>;
+
+    /// Purge a group's transcript
+    /// ([`crate::store::policy::transcript_purge`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn transcript_purge(&self, group_id: &str, before: i64) -> Result<(), Failure>;
+}
+
+/// The policy's retention step (`SafetyPolicy.purge`), at most every
+/// [`PURGE_EVERY_SECS`]: whether it ran. The time is marked first, so a
+/// failing store is tried again only at the next interval.
+///
+/// # Errors
+///
+/// The store's failure; what came before it stays done.
+pub fn purge(
+    violations: &mut Violations,
+    now: i64,
+    audit_retention_days: i64,
+    host: &dyn Purging,
+) -> Result<bool, Failure> {
+    if !violations.purge_due(now) {
+        return Ok(false);
+    }
+    violations.prune(now, &|group| host.window(group));
+    host.task_states_purge(now - TASK_DECISION_DAYS * DAY_SECS)?;
+    host.audit_purge(now - audit_retention_days * DAY_SECS, MAX_AUDIT_ROWS)?;
+    for group in host.transcript_groups()? {
+        let days = host.transcript_retention_days(&group);
+        host.transcript_purge(&group, now - days * DAY_SECS)?;
+    }
+    Ok(true)
+}
 
 /// What a `repeated_violations` event says.
 #[derive(Clone, Debug, PartialEq, Eq)]
