@@ -149,7 +149,7 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    /// The Python runtime's defaults: `daemon.handler_timeout_secs` (120),
+    /// The Python runtime's defaults: `sdk.handler_timeout_secs` (120),
     /// a delivery worker's backoff, 1 s up to 300 s, and the callback
     /// adapter's 5 s grace for a cancelled handler (`agentconnect.callback`).
     fn default() -> Self {
