@@ -619,17 +619,21 @@ now, `previous_policy: null` and `roles_known: false`, and no
 
 A relay can answer `accepted` for your commit and never pass it on: you move
 to the new epoch alone, and the others go on in the old one. Your daemon
-notices when members who were there before the commit, and still are, go on
-talking in the old epoch: two of their messages or beacons, the first at
-least 60 seconds after your commit and the second at least 60 seconds after
-the first, with nothing from any of them in the new epoch meanwhile. It then
-raises `relay_misbehaviour` (`reason: "commit_not_fanned_out"`, with the
+notices when a member who was there before the commit, and still is, goes on
+talking in the old epoch: two of its messages or beacons, the first at least
+60 seconds after your commit and the second at least 60 seconds after the
+first, with nothing from it in the new epoch. Each member is watched on its
+own, since a relay can pass the commit to some and not to the others. Your
+daemon then raises `relay_misbehaviour` (`reason: "commit_not_fanned_out"`, with the
 `epoch` and the `identity` of the member still in the old one), once per
 epoch. Compare short codes with that member:
 `agentconnect verify <group> <member>`
 ([Comparing short codes](#comparing-short-codes)). This works whatever the
 group's freshness, an anchored group's included, where an update or a policy
 change that leaves the roster as it was changes nothing about freshness.
+
+The alert can also come from a relay that only delayed traffic: comparing
+short codes is what confirms a fork.
 
 What it doesn't see:
 

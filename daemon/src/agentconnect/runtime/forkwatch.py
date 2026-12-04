@@ -7,17 +7,19 @@ epoch ``E+1``, this watches the instances that were members in ``E`` and
 still are (the *survivors*; one the commit added is none, since with a forged
 ``accepted`` on an Add the joiner is welcomed into ``E+1``):
 
-- anything a survivor sealed in ``E+1`` or later (a message, a proposal, a
-  commit merged on top) shows it followed, and the watch ends;
-- two messages survivors sealed in ``E``, handled at least :data:`GRACE_SECS`
-  after the merge and then at least that long after the first, raise
-  ``relay_misbehaviour`` (``commit_not_fanned_out``), once per group and
-  epoch: the humans compare short codes (SAS).
+- anything a survivor sealed in ``E+1`` or later (a message, a proposal)
+  shows that one followed: it is watched no more, and the others still are,
+  since a relay can pass the commit to some and not to the rest;
+- two messages one survivor sealed in ``E``, handled at least
+  :data:`GRACE_SECS` after the merge and then at least that long after the
+  first, raise ``relay_misbehaviour`` (``commit_not_fanned_out``) naming its
+  member, once per group and epoch: the humans compare short codes (SAS). A
+  relay that only delayed traffic looks the same, so the codes decide.
 
 Both times are this instance's own clock when it handles the message. One
 late message isn't enough: a member that did follow can still deliver a
 message it sealed before, sent again byte for byte. Nothing handled in the
-drain of a reconnect, or replayed from the journal, counts: after a restart a
+drain of a reconnect, or replayed from the journal, counts: after a restart
 everything that waited would look late at once.
 
 It needs the others to say something. A further commit of the group ends the
@@ -63,7 +65,7 @@ class ForkWatch:
     def after_commit(self, group_id: str, epoch: int, own: bool, before: set[str]) -> None:
         """A commit moved the group to ``epoch``; ``before`` is
         :meth:`others` as it was. An own commit starts a watch over the
-        survivors; any commit ends the one before it."""
+        survivors; any commit, merged on top, ends the one before it."""
         survivors = sorted(before & self.others(group_id)) if own else []
         if not survivors:
             self._engine.store.kv_delete(key(group_id))
@@ -72,9 +74,9 @@ class ForkWatch:
             group_id,
             {
                 "epoch": epoch,
-                "survivors": survivors,
+                # Mailbox -> when its first late message was handled.
+                "survivors": dict.fromkeys(survivors),
                 "since": self._engine.now(),
-                "late": None,
                 "alerted": False,
             },
         )
@@ -90,18 +92,25 @@ class ForkWatch:
         if raw is None:
             return
         state = json.loads(raw)
-        if mailbox not in state["survivors"]:
+        survivors = state["survivors"]
+        if mailbox not in survivors:
             return
         if epoch >= state["epoch"]:
-            e.store.kv_delete(key(group.group_id))  # it followed
+            del survivors[mailbox]  # it followed
+            if survivors:
+                self._save(group.group_id, state)
+            else:
+                e.store.kv_delete(key(group.group_id))
             return
         now = e.now()
         late = not (state["alerted"] or replayed or not e.drained())
         if not late or now < state["since"] + GRACE_SECS:
             return
-        if state["late"] is None:
-            self._save(group.group_id, {**state, "late": now})
-        elif now >= state["late"] + GRACE_SECS:
+        first = survivors[mailbox]
+        if first is None:
+            survivors[mailbox] = now
+            self._save(group.group_id, state)
+        elif now >= first + GRACE_SECS:
             self._save(group.group_id, {**state, "alerted": True})
             await e.emit(
                 group.group_id,

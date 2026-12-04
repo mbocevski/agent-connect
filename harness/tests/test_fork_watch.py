@@ -64,7 +64,8 @@ async def test_the_others_still_talking_in_the_old_epoch_raise_one_alert(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
     """Freshness off. A message past the grace isn't enough alone; a second
-    one, as long after the first, is. Once for the epoch."""
+    one of the same member, as long after the first, is. Once for the
+    epoch."""
     (a, b, c), gid = await cluster.group(3)
     await forked(a, gid, malicious_relay(a), lambda: a.daemon.update(gid))
     epoch = a.epoch(gid)
@@ -72,13 +73,14 @@ async def test_the_others_still_talking_in_the_old_epoch_raise_one_alert(
     await cluster.advance(GRACE_SECS)
     await says(b, a, gid, "late")
     await cluster.advance(GRACE_SECS - 1)
-    await says(c, a, gid, "too soon after it")
+    await says(b, a, gid, "too soon after it")
+    await says(c, a, gid, "another member's first")
     assert not alerts(a)
     await cluster.advance(1)
-    await says(c, a, gid, "still the old epoch")
-    assert alerts(a) == [{"reason": "commit_not_fanned_out", "epoch": epoch, "identity": c.me}]
+    await says(b, a, gid, "still the old epoch")
+    assert alerts(a) == [{"reason": "commit_not_fanned_out", "epoch": epoch, "identity": b.me}]
     await cluster.advance(GRACE_SECS)
-    await says(b, a, gid, "and on")
+    await says(c, a, gid, "and on")
     assert len(alerts(a)) == 1
     assert not alerts(b)
     assert not alerts(c)
@@ -95,6 +97,29 @@ async def test_a_commit_that_reaches_everyone_raises_nothing(cluster: Cluster) -
         assert a.epoch(gid) == epoch + 1, n
     assert not alerts(a)
     assert a.daemon.store.kv_get(key(gid)) is None  # followed: nothing watched
+
+
+async def test_a_member_kept_back_is_noticed_though_another_followed(
+    cluster: Cluster, malicious_relay: Proxy
+) -> None:
+    """The relay passes the commit to bob and withholds it from carol: bob
+    following ends only bob's watch."""
+    (a, b, c), gid = await cluster.group(3)
+    malicious_relay(c).drop_deliveries(
+        lambda env: env.get("kind") == "commit" and env.get("sender") == a.daemon.mailbox
+    )
+    epoch = a.epoch(gid)
+    a.daemon.update(gid)
+    await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    await b.wait(lambda: b.epoch(gid) == epoch + 1)
+    await says(b, a, gid, "bob followed")
+    assert list(json.loads(a.daemon.store.kv_get(key(gid)) or "{}")["survivors"]) == [
+        c.daemon.mailbox
+    ]
+    for text in ("carol, old epoch", "carol, still"):
+        await cluster.advance(GRACE_SECS)
+        await says(c, a, gid, text)
+    assert alerts(a) == [{"reason": "commit_not_fanned_out", "epoch": epoch + 1, "identity": c.me}]
 
 
 async def test_late_messages_close_together_raise_nothing(
@@ -146,11 +171,11 @@ async def test_an_anchored_group_that_stays_fresh_still_hears_of_it(cluster: Clu
     """An update leaves the roster as it was relative to the anchor, so the
     forked member stays fresh: only this alert shows the fork."""
     nodes, fleet, gid = await _anchored(cluster)
-    s, h, d1, _d2 = nodes
+    s, h, _d1, _d2 = nodes
     await forked(s, gid, s.proxy, lambda: s.daemon.update(gid))
-    for n, member in enumerate((h, d1, h)):
+    for n in range(3):
         await tick(cluster, nodes, fleet, GRACE_SECS)
-        await says(member, s, gid, f"old {n}")
+        await says(h, s, gid, f"old {n}")
     assert not stale(s, gid)
     assert len(alerts(s)) == 1
 
@@ -178,7 +203,8 @@ async def test_a_member_the_commit_added_is_not_among_those_awaited(
     # sends there could show the others followed. (This relay never took the
     # Add, so it refuses the Welcome; a forking one would pass it on.)
     assert d.daemon.mailbox in a.daemon.forks.others(gid)
-    assert json.loads(a.daemon.store.kv_get(key(gid)) or "{}")["survivors"] == [b.daemon.mailbox]
+    watched = json.loads(a.daemon.store.kv_get(key(gid)) or "{}")["survivors"]
+    assert list(watched) == [b.daemon.mailbox]
     await cluster.advance(GRACE_SECS)
     await says(b, a, gid, "old one")
     await cluster.advance(GRACE_SECS)
