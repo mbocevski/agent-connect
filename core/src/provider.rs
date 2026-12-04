@@ -1029,6 +1029,40 @@ fn with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
     name.into()
 }
 
+/// The latest OpenMLS storage migration `conn` has applied (0 for none).
+#[cfg(feature = "sqlite")]
+fn applied_migration(conn: &Connection) -> Result<i64> {
+    let tracked: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+             AND name = 'openmls_sqlite_storage_migrations'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(keyed_err)?;
+    if tracked == 0 {
+        return Ok(0);
+    }
+    conn.query_row(
+        "SELECT coalesce(max(version), 0) FROM openmls_sqlite_storage_migrations",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(keyed_err)
+}
+
+/// The latest migration this build's OpenMLS storage has: what a new
+/// in-memory store reaches (the crate doesn't expose its runner).
+#[cfg(feature = "sqlite")]
+fn latest_migration() -> Result<i64> {
+    static LATEST: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    if let Some(v) = LATEST.get() {
+        return Ok(*v);
+    }
+    let v = applied_migration(SqliteStore::open_in_memory()?.conn())?;
+    Ok(*LATEST.get_or_init(|| v))
+}
+
 /// Flushes `path`'s directory, so a rename or removal in it is durable.
 #[cfg(feature = "sqlite")]
 fn sync_dir(path: &Path) -> Result<()> {
@@ -1085,9 +1119,10 @@ impl SqliteStore {
     ///   key, or a file that isn't an encrypted store).
     /// - [`Error::Storage`] on any other SQLite or migration error.
     ///
-    /// Opening runs OpenMLS's migrations. An existing file is copied first
-    /// and put back if they fail, or if the process dies during them (the
-    /// next open finds the copy `<file>.premigration`): openmls#2322.
+    /// Opening runs OpenMLS's migrations. An existing file with a migration
+    /// pending is copied first and put back if they fail, or if the process
+    /// dies during them (the next open finds the copy `<file>.premigration`):
+    /// openmls#2322.
     pub fn open(path: &Path, key: &DbKey) -> Result<Self> {
         let backup = premigration_path(path);
         if backup.exists() {
@@ -1095,15 +1130,19 @@ impl SqliteStore {
             restore(&backup, path)?;
         }
         let existing = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
-        if existing {
-            // Checks the key, and rolls back a hot journal, before the copy.
-            open_keyed(path, key, OpenFlags::SQLITE_OPEN_READ_WRITE)?
-                .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-                .map_err(keyed_err)?;
+        // Only an existing file with a migration to run needs the copy: a
+        // copy that can't be made (a full disk) then stops the open, since
+        // the run couldn't be undone, and stops nothing otherwise. Reading
+        // the version checks the key, and rolls back a hot journal, first.
+        let migrating = existing && {
+            let conn = open_keyed(path, key, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            applied_migration(&conn)? < latest_migration()?
+        };
+        if migrating {
             back_up(path, &backup)?;
         }
         let opened = open_keyed(path, key, OpenFlags::default()).and_then(Self::from_connection);
-        if existing {
+        if migrating {
             match opened {
                 Ok(_) => {
                     // Gone before the store is used, or a later open would
@@ -1127,6 +1166,13 @@ impl SqliteStore {
     /// - [`Error::StorageKey`] if `old` doesn't decrypt the file.
     /// - [`Error::Storage`] if the file doesn't exist or SQLite fails.
     pub fn rekey(path: &Path, old: &DbKey, new: &DbKey) -> Result<()> {
+        let backup = premigration_path(path);
+        if backup.exists() {
+            // An open died during its migrations: put the file back as it was
+            // (under `old`, as it was then), or the next open would restore
+            // that old-key copy over the rekeyed file.
+            restore(&backup, path)?;
+        }
         let conn = open_keyed(path, old, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.execute_batch(&new.pragma("rekey"))
             .map_err(keyed_err)?;
@@ -1572,6 +1618,63 @@ mod tests {
         );
         assert_eq!(store.get_record(b"after").unwrap(), None);
         assert!(!premigration_path(&path).exists());
+    }
+
+    /// F1: with no migration pending, the store doesn't need a copy, so a copy
+    /// that can't be made (here a directory stands where it would go) doesn't
+    /// stop it opening.
+    #[test]
+    fn a_migrated_store_opens_when_no_backup_can_be_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key("migrated");
+        let path = db(&dir);
+        drop(SqliteStore::open(&path, &k).unwrap());
+        std::fs::create_dir(with_suffix(&premigration_path(&path), ".partial")).unwrap();
+        drop(SqliteStore::open(&path, &k).unwrap());
+        assert!(!premigration_path(&path).exists());
+    }
+
+    /// With a migration pending, the copy is what makes an interrupted run
+    /// recoverable, so a copy that can't be made stops the open, and the
+    /// store is left as it was.
+    #[test]
+    fn a_store_to_migrate_does_not_open_without_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, key) = old_store(&dir);
+        let before = migrations(&path, &key);
+        std::fs::create_dir(with_suffix(&premigration_path(&path), ".partial")).unwrap();
+        assert!(SqliteStore::open(&path, &key).is_err());
+        assert_eq!(migrations(&path, &key), before);
+    }
+
+    /// A rekey first puts back a backup an interrupted open left, so the next
+    /// open can't restore that old-key copy over the rekeyed file.
+    #[test]
+    fn a_rekey_puts_a_leftover_backup_back_first() {
+        use super::sealed::Backend as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (key("rekey-old"), key("rekey-new"));
+        let path = db(&dir);
+        let store = SqliteStore::open(&path, &old).unwrap();
+        store.put_record(b"kept", Some(b"1")).unwrap();
+        drop(store);
+        std::fs::copy(&path, premigration_path(&path)).unwrap();
+        open_keyed(&path, &old, OpenFlags::default())
+            .unwrap()
+            .execute(
+                "INSERT INTO agentconnect_records (key, value) VALUES (x'6166746572', x'32')",
+                [],
+            )
+            .unwrap();
+        SqliteStore::rekey(&path, &old, &new).unwrap();
+        assert!(!premigration_path(&path).exists());
+        let store = SqliteStore::open(&path, &new).unwrap();
+        assert_eq!(
+            store.get_record(b"kept").unwrap().as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(store.get_record(b"after").unwrap(), None);
     }
 
     /// A wrong key fails as before, and leaves no backup.
