@@ -77,6 +77,12 @@ impl ManualTimer {
     }
 }
 
+impl<T: Timer> Timer for Arc<T> {
+    fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
+        (**self).sleep_until(at)
+    }
+}
+
 impl Timer for ManualTimer {
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
         let (tx, rx) = oneshot::channel();

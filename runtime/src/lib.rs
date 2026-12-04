@@ -69,6 +69,7 @@
 pub mod backoff;
 pub mod config;
 pub mod data_dir;
+pub mod delivery;
 pub mod identity;
 pub mod limits;
 pub mod platform;
