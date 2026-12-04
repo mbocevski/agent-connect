@@ -903,7 +903,8 @@ Envelope = {
   malformed envelopes raises one alert. The same holds for every alert a
   relay can raise before a message is authenticated: an envelope whose
   epoch or group disagrees with its MLS header, a proposal for another
-  epoch, and a commit the core refuses (`unauthorized_commit`, or
+  epoch, a message whose `sender` isn't its MLS sender (`sender_mismatch`),
+  and a commit the core refuses (`unauthorized_commit`, or
   `out_of_sync` for a commit it can't merge) are each raised at most once
   per group, reason and epoch.
 - After processing a commit, members MUST check its `routing` hints against

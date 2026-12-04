@@ -124,3 +124,51 @@ async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
     await a.idle()
     assert planted
     assert a.adapter.texts(gid) == ["from b"]
+
+
+async def test_a_message_relabelled_as_the_receivers_own_is_refused(
+    group: GroupFixture, malicious_relay: Proxy
+) -> None:
+    """Under the receiver's own mailbox, another member's message would look
+    like the fan-out copy of one it sent: refused, and the real one delivered."""
+    (a, b), gid = await group(2)
+
+    def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "deliver" or env.get("kind") != "application":
+            return [frame]
+        return [{**frame, "env": {**env, "sender": b.daemon.mailbox}}, frame]
+
+    malicious_relay(b).server_filters.append(relabel)
+    a.daemon.send_message(gid, {"text": "from a"})
+    await b.adapter.wait_for(lambda: b.adapter.texts(gid) == ["from a"])
+    await b.idle()
+    (alert,) = b.adapter.of_type("relay_misbehaviour")
+    assert alert.data["reason"] == "sender_mismatch"
+
+
+async def test_a_flood_of_relabelled_copies_raises_one_alert(
+    group: GroupFixture, malicious_relay: Proxy
+) -> None:
+    """One ciphertext under many forged senders and msg_ids: the alert's id
+    comes from the group and epoch, never from the relay's labels (SPEC
+    7.1), so the flood raises one alert, and the real message still comes."""
+    (a, b, c), gid = await group(3)
+    forged = [b.daemon.mailbox, c.daemon.mailbox, "x" * 22, "y" * 22]
+
+    def flood(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "deliver" or env.get("kind") != "application":
+            return [frame]
+        copies = [
+            {**frame, "env": {**env, "sender": s, "msg_id": f"{n:022d}"}}
+            for n, s in enumerate(forged * 10)
+        ]
+        return [*copies, frame]
+
+    malicious_relay(c).server_filters.append(flood)
+    a.daemon.send_message(gid, {"text": "from a"})
+    await c.adapter.wait_for(lambda: c.adapter.texts(gid) == ["from a"])
+    await c.idle()
+    alerts = [e for e in c.adapter.unique_events() if e.type == "relay_misbehaviour"]
+    assert [e.data["reason"] for e in alerts] == ["sender_mismatch"]
