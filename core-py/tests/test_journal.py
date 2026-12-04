@@ -64,7 +64,7 @@ def test_journalled_processing_replays_until_consumed(rng: random.Random, tmp_pa
     out = a.add_member(gid, verified, invite)
     a.confirm_pending_commit(gid, out["msg_id"], key="own/1", context=b"c")
     # The fan-out copy under the same key is the same entry.
-    echo = a.process(gid, out["commit"], key="own/1")
+    echo = a.process(gid, out["commit"], key="own/1", sender=a.mailbox_id)
     assert echo["type"] == "own_commit_confirmed"
     assert echo["replayed"] is True
     assert a.journal_consume("own/1", gid)
@@ -86,13 +86,13 @@ def test_journalled_processing_replays_until_consumed(rng: random.Random, tmp_pa
     for action in ("error", "panic"):
         b._arm_failpoint_for_testing("process.before_commit", action)
         with pytest.raises((ac.AgentConnectError, ac.CoreError)):
-            b.process(gid, ct, key="a/1", context=b"x")
+            b.process(gid, ct, key="a/1", context=b"x", sender=a.mailbox_id)
     b._arm_failpoint_for_testing("process.after_mls", times=3)
     b._clear_failpoints_for_testing()
-    first = b.process(gid, ct, key="a/1", context=b"x")
+    first = b.process(gid, ct, key="a/1", context=b"x", sender=a.mailbox_id)
     assert first["replayed"] is False
     assert json.loads(first["plaintext"])["body"]["text"] == "hi"
-    assert b.process(gid, ct, key="a/1")["replayed"] is True
+    assert b.process(gid, ct, key="a/1", sender=a.mailbox_id)["replayed"] is True
     (pending,) = b.journal_pending()
     assert pending["key"] == "a/1"
     assert pending["event"]["plaintext"] == first["plaintext"]
@@ -100,7 +100,7 @@ def test_journalled_processing_replays_until_consumed(rng: random.Random, tmp_pa
     assert not b.journal_consume("nope", gid)
     assert b.journal_pending() == []
     with pytest.raises(ac.AgentConnectError, match="already processed") as e:
-        b.process(gid, ct, key="a/1")
+        b.process(gid, ct, key="a/1", sender=a.mailbox_id)
     assert e.value.kind == "duplicate"
     assert b.journal_purge(2**40) == 2  # the Welcome and the message
     with pytest.raises(ac.AgentConnectError, match="failpoint name"):
@@ -146,3 +146,22 @@ def test_known_is_checked_with_or_without_a_key(rng: random.Random, with_key: bo
         joining()
     with pytest.raises(ac.AgentConnectError):
         b.epoch(gid)  # nothing joined
+
+
+def test_a_relabelled_message_is_refused_and_a_key_needs_its_sender(rng: random.Random) -> None:
+    """SPEC 7.1: the envelope's sender must be the mailbox of the leaf that
+    sent the message. A relabelled one is refused with nothing journalled,
+    and the real delivery still decrypts."""
+    a, b = make_client(rng), make_client(rng)
+    gid = a.create_group(NAME, PURPOSE)
+    link, invite, welcome = _welcome(a, gid, b)
+    b.join(link, invite_meta(invite), welcome, known=[])
+    ct = a.seal(gid, inner(a, "hi"))
+    with pytest.raises(ac.AgentConnectError) as e:
+        b.process(gid, ct, key=f"{b.mailbox_id}/1", sender=b.mailbox_id)
+    assert e.value.kind == "sender_mismatch"
+    assert b.journal_pending() == []
+    with pytest.raises(ValueError, match="key and sender go together"):
+        b.process(gid, ct, key=f"{a.mailbox_id}/1")
+    got = b.process(gid, ct, key=f"{a.mailbox_id}/1", sender=a.mailbox_id)
+    assert json.loads(got["plaintext"])["body"]["text"] == "hi"

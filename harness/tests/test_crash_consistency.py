@@ -205,6 +205,34 @@ async def test_a_welcome_joins_once(
     await exactly(c, gid, ["welcome"])
 
 
+async def test_a_welcome_journalled_by_an_older_daemon_joins_once(
+    cluster: Cluster,
+    group: GroupFixture,
+    advance: Advance,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A daemon from before Welcomes had a key space of their own (SPEC 7.1)
+    journalled the join under the envelope's sender alone, then crashed.
+    This one finishes that entry under its old key, once."""
+    (a,), gid = await group(1)
+    c = await cluster.node("c")
+    with monkeypatch.context() as old:
+        old.setattr(engine_mod, "inbox_sender", lambda env: str(env.get("sender")))
+        fired = daemon_point(c, "welcome.after_core", "crash")
+        invite = await a.daemon.create_invite(gid)
+        await c.daemon.accept_invite(invite["url"])
+        await until(fired)
+        (entry,) = c.daemon.client.journal_pending()
+        assert not str(entry["key"]).startswith("welcome:")
+    await recover(c, advance, "crash", fired)
+    await until(lambda: status(c, gid) == "active")
+    await settled([a, c], gid)
+    assert len(events(c, "joined")) == 1
+    assert c.daemon.client.journal_pending() == []
+    a.daemon.send_message(gid, {"text": "welcome"})
+    await exactly(c, gid, ["welcome"])
+
+
 @pytest.mark.parametrize("point", ["event.after_record", "event.after_notify"])
 async def test_a_security_alert_survives_a_crash_around_notifying(
     group: GroupFixture, advance: Advance, malicious_relay: Proxy, point: str

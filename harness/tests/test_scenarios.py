@@ -172,13 +172,21 @@ async def test_replayed_frames_are_ignored(group: GroupFixture, malicious_relay:
     a.daemon.send_message(gid, {"text": "once"})
     await b.wait_texts(gid, 1)
     proxy = malicious_relay(b)
+    acked: list[str] = []
+
+    def acks(f: dict[str, Any]) -> list[dict[str, Any]]:
+        if f.get("t") == "ack":
+            acked.append(f["msg_id"])
+        return [f]
+
+    proxy.client_filters.append(acks)
     frame = proxy.last_delivered("application")
     await proxy.replay(frame)  # same msg_id: deduplicated
     renamed = {**frame, "env": {**frame["env"], "msg_id": "BBBBBBBBBBBBBBBBBBBBBB"}}
     await proxy.replay(renamed)  # new msg_id, same ciphertext: MLS rejects it
-    await b.wait(
-        lambda: b.daemon.store.inbox_state(a.daemon.mailbox, "BBBBBBBBBBBBBBBBBBBBBB") is not None
-    )
+    await b.wait(lambda: "BBBBBBBBBBBBBBBBBBBBBB" in acked)
+    # Refused, so its sender is unchecked: no row takes the key (SPEC 7.1).
+    assert b.daemon.store.inbox_state(a.daemon.mailbox, "BBBBBBBBBBBBBBBBBBBBBB") is None
     a.daemon.send_message(gid, {"text": "twice"})
     assert await b.wait_texts(gid, 2) == ["once", "twice"]
 
@@ -398,8 +406,9 @@ async def test_a_message_relabelled_as_the_pending_commit_doesnt_confirm_it(
 ) -> None:
     """The relay drops an approval's Add, delivers another member's genuine
     message under the daemon's mailbox and the Add's ``msg_id``, then refuses
-    the Add or claims to have accepted it. The Add never merged: no Welcome
-    goes out."""
+    the Add or claims to have accepted it. The relabelled message is refused
+    (SPEC 7.1) and takes no key; after a refusal the Add never merged and no
+    Welcome goes out."""
     a, b, d, gid, request_id = await _second_pending_join(cluster)
     relay = _DropsTheAdd(malicious_relay(a), b, relabelled)
     if relabelled == "commit":
@@ -419,13 +428,25 @@ async def test_a_message_relabelled_as_the_pending_commit_doesnt_confirm_it(
     a.daemon.approve(request_id)
     await asyncio.wait_for(relay.sent.wait(), WAIT)
     msg_id = await relay.relabel(a.daemon.mailbox)
-    # The key the dropped commit's own copy would be recorded under says done.
-    await a.wait(lambda: a.daemon.store.inbox_state(a.daemon.mailbox, msg_id) == "done")
+    # Refused (SPEC 7.1): the core checked its sender, so the key the
+    # dropped commit's own copy would be recorded under stays free.
+    await a.adapter.wait_for(
+        lambda: any(
+            e.data.get("reason") == "sender_mismatch"
+            for e in a.adapter.of_type("relay_misbehaviour")
+        )
+    )
+    assert a.daemon.store.inbox_state(a.daemon.mailbox, msg_id) is None
     if answer == "accepted":
+        # With the relabel refused, what is left is a relay that says
+        # `accepted` for a commit it withheld: this member merges it and the
+        # others never see it. That is a fork, which freshness (ADR-009) and
+        # SAS detect; nothing here prevents it.
         await relay.relay.inject({"t": "accepted", "msg_id": msg_id})
-    else:
-        error = {"t": "error", "msg_id": msg_id, "code": answer, "detail": "forged"}
-        await relay.relay.inject(error)
+        await a.wait(lambda: a.daemon.store.inbox_state(a.daemon.mailbox, msg_id) == "done")
+        return
+    error = {"t": "error", "msg_id": msg_id, "code": answer, "detail": "forged"}
+    await relay.relay.inject(error)
 
     if answer == "rate_limited":
         # The retry path: the same bytes again, not "it landed".
@@ -443,7 +464,5 @@ async def test_a_message_relabelled_as_the_pending_commit_doesnt_confirm_it(
     approval = a.daemon.store.approval(request_id)
     assert approval is not None
     assert approval["status"] == status
-    if answer == "accepted":
-        assert a.daemon.group_info(gid)["out_of_sync_reason"] == "own_commit_lost"
     reasons = [e.data["reason"] for e in a.adapter.of_type("relay_misbehaviour")]
     assert "refused_delivered_commit" not in reasons

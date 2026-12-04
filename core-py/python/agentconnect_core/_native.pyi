@@ -191,7 +191,12 @@ class Client:
         rejoin: tuple[bytes, str, list[str]] | None = None,
     ) -> bytes: ...
     def process(
-        self, group_id: bytes, message: bytes, key: str | None = None, context: bytes | None = None
+        self,
+        group_id: bytes,
+        message: bytes,
+        key: str | None = None,
+        context: bytes | None = None,
+        sender: str | None = None,
     ) -> dict[str, Any]: ...
     def journal_pending(self) -> list[dict[str, Any]]: ...
     def journal_consume(self, key: str, group_id: bytes | None = None) -> bool: ...

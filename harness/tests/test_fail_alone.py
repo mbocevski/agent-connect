@@ -190,9 +190,11 @@ async def test_a_parked_message_that_fails_fails_alone_not_with_its_welcome(
     monkeypatch.setattr(engine_module, "_header_mismatch", failing)
     early = raw_send(a, gid, {"parts": [{"text": "early"}]})
     poison.add(early)
-    mailbox = a.daemon.mailbox
-    await d.wait(lambda: d.daemon.store.inbox_state(mailbox, early) is not None)
-    assert d.daemon.store.inbox_state(mailbox, early) == "failed"
+    # Failed before the core checked its sender: recorded apart (SPEC 7.1).
+    unchecked = f"unchecked:{a.daemon.mailbox}"
+    await d.wait(lambda: d.daemon.store.inbox_state(unchecked, early) is not None)
+    assert d.daemon.store.inbox_state(unchecked, early) == "failed"
+    assert d.daemon.store.inbox_state(a.daemon.mailbox, early) is None
     (event,) = events(d, "message_failed")
     # Failed before the core opened it: its kind is the envelope's.
     assert (event["msg_id"], event["message_kind"]) == (early, "application")

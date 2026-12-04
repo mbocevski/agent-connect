@@ -61,6 +61,7 @@ fn an_application_message_survives_a_failure_at_every_step() {
     let (head, tail) = groups.split_at_mut(1);
     let (ga, gb) = (&mut head[0], &mut tail[0]);
     let b = &peers[1].client;
+    let from = peers[0].client.instance().mailbox_id();
     for point in points("process.") {
         if point == "process.after_merge" {
             continue; // commits only
@@ -70,18 +71,18 @@ fn an_application_message_survives_a_failure_at_every_step() {
             let ct = ga.seal(&peers[0].client, &msg).unwrap();
             let key = format!("a/{point}/{action:?}");
             fails_at(b, gb, point, action, |g| {
-                g.process_journaled(b, &key, b"ctx", &ct)
+                g.process_journaled(b, &key, &from, b"ctx", &ct)
             });
             assert!(b.journal_pending().unwrap().is_empty(), "{point}");
             // Nothing was consumed: the same bytes process now.
-            let got = gb.process_journaled(b, &key, b"ctx", &ct).unwrap();
+            let got = gb.process_journaled(b, &key, &from, b"ctx", &ct).unwrap();
             assert!(!got.replayed);
             let Event::Application(m) = got.value else {
                 panic!("not an application message");
             };
             assert_eq!(m.plaintext, msg);
             // A retry gets the journalled result back, not a key error.
-            let again = gb.process_journaled(b, &key, b"ctx", &ct).unwrap();
+            let again = gb.process_journaled(b, &key, &from, b"ctx", &ct).unwrap();
             assert!(again.replayed);
             assert_eq!(again.value, Event::Application(m));
             assert!(b.journal_consume(Some(gb.group_id()), &key).unwrap());
@@ -101,17 +102,18 @@ fn a_commit_survives_a_failure_at_every_step_and_the_sas_converges() {
                 .unwrap();
             let epoch = groups[1].epoch();
             let b = &peers[1].client;
+            let from = peers[0].client.instance().mailbox_id();
             let key = format!("c/{point}/{action:?}");
             fails_at(b, &mut groups[1], point, action, |g| {
-                g.process_journaled(b, &key, b"", &out.commit)
+                g.process_journaled(b, &key, &from, b"", &out.commit)
             });
             assert_eq!(groups[1].epoch(), epoch, "{point}: nothing merged");
             let got = groups[1]
-                .process_journaled(b, &key, b"", &out.commit)
+                .process_journaled(b, &key, &from, b"", &out.commit)
                 .unwrap();
             assert!(matches!(got.value, Event::Commit(_)) && !got.replayed);
             let again = groups[1]
-                .process_journaled(b, &key, b"", &out.commit)
+                .process_journaled(b, &key, &from, b"", &out.commit)
                 .unwrap();
             assert!(again.replayed && again.value == got.value);
             groups[2].process(&peers[2].client, &out.commit).unwrap();
@@ -128,10 +130,24 @@ fn a_leave_proposal_survives_a_failure() {
     let a = &peers[0].client;
     for action in ACTIONS {
         fails_at(a, &mut groups[0], "process.after_mls", action, |g| {
-            g.process_journaled(a, "p", b"", &proposal)
+            g.process_journaled(
+                a,
+                "p",
+                &peers[2].client.instance().mailbox_id(),
+                b"",
+                &proposal,
+            )
         });
     }
-    let got = groups[0].process_journaled(a, "p", b"", &proposal).unwrap();
+    let got = groups[0]
+        .process_journaled(
+            a,
+            "p",
+            &peers[2].client.instance().mailbox_id(),
+            b"",
+            &proposal,
+        )
+        .unwrap();
     assert!(matches!(got.value, Event::LeaveProposed(_)));
     let out = groups[0].commit_pending_proposals(a).unwrap();
     groups[0].confirm_pending_commit(a, &out.msg_id).unwrap();
@@ -159,14 +175,14 @@ fn an_own_commit_confirmation_survives_a_failure_and_its_echo_is_the_same_entry(
                     .confirm_pending_commit_journaled(a, &out.msg_id, &key, b"")
                     .unwrap();
                 let e = groups[0]
-                    .process_journaled(a, &key, b"", &out.commit)
+                    .process_journaled(a, &key, &a.instance().mailbox_id(), b"", &out.commit)
                     .unwrap();
                 assert!(!c.replayed && e.replayed);
                 (Event::OwnCommitConfirmed(c.value), e.value)
             } else {
                 // The fan-out copy first, then `accepted`.
                 let e = groups[0]
-                    .process_journaled(a, &key, b"", &out.commit)
+                    .process_journaled(a, &key, &a.instance().mailbox_id(), b"", &out.commit)
                     .unwrap();
                 let c = groups[0]
                     .confirm_pending_commit_journaled(a, &out.msg_id, &key, b"")
@@ -348,9 +364,10 @@ fn journalled_messages_survive_a_restart_and_are_purged_after_consumption() {
         .group_id()
         .to_vec();
     let msg = inner(&a, "kept");
+    let from = a.client.instance().mailbox_id();
     let ct = ga.seal(&a.client, &msg).unwrap();
     let mut gb = b.load_group(&gid).unwrap().unwrap();
-    gb.process_journaled(&b, "a/1", b"env", &ct).unwrap();
+    gb.process_journaled(&b, "a/1", &from, b"env", &ct).unwrap();
     drop((gb, b));
 
     let b = joiner.open(&clock);
@@ -368,25 +385,31 @@ fn journalled_messages_survive_a_restart_and_are_purged_after_consumption() {
     // Other bytes under the same key are refused, the same bytes replay.
     let other = ga.seal(&a.client, &inner(&a, "other")).unwrap();
     assert_eq!(
-        gb.process_journaled(&b, "a/1", b"", &other).unwrap_err(),
+        gb.process_journaled(&b, "a/1", &from, b"", &other)
+            .unwrap_err(),
         Error::JournalConflict
     );
-    assert!(gb.process_journaled(&b, "a/1", b"", &ct).unwrap().replayed);
+    assert!(
+        gb.process_journaled(&b, "a/1", &from, b"", &ct)
+            .unwrap()
+            .replayed
+    );
     assert!(b.journal_consume(Some(&gid), "a/1").unwrap());
     assert_eq!(
-        gb.process_journaled(&b, "a/1", b"", &ct).unwrap_err(),
+        gb.process_journaled(&b, "a/1", &from, b"", &ct)
+            .unwrap_err(),
         Error::Duplicate
     );
     // The same bytes under another key are a replay that MLS refuses.
     assert!(matches!(
-        gb.process_journaled(&b, "a/2", b"", &ct),
+        gb.process_journaled(&b, "a/2", &from, b"", &ct),
         Err(Error::Mls(_))
     ));
     // Tombstones go once old enough; so do a group's entries with it.
     let now = clock.unix_millis() / 1000;
     assert_eq!(b.journal_purge(now).unwrap(), 0);
     assert_eq!(b.journal_purge(now + 1).unwrap(), 1);
-    gb.process_journaled(&b, "o/1", b"", &other).unwrap();
+    gb.process_journaled(&b, "o/1", &from, b"", &other).unwrap();
     gb.delete(&b).unwrap();
     assert!(b.journal_pending().unwrap().is_empty());
 }

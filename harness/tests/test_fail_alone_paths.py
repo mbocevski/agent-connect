@@ -35,7 +35,10 @@ async def test_a_message_counted_out_before_it_arrives_fails_alone(
     msg_id = raw_send(a, gid, {"parts": [{"text": "x"}]})
     key = journal_key(a.daemon.mailbox, msg_id)
     b.daemon.store.attempt(key, b.daemon.now())
-    assert await handled(b, a, msg_id) == "failed"
+    # It failed before the core checked its sender: recorded apart (SPEC 7.1).
+    unchecked = f"unchecked:{a.daemon.mailbox}"
+    await b.wait(lambda: b.daemon.store.inbox_state(unchecked, msg_id) == "failed")
+    assert b.daemon.store.inbox_state(a.daemon.mailbox, msg_id) is None
     (event,) = events(b, "message_failed")
     assert (event["msg_id"], event["reason"]) == (msg_id, "RetriesExhausted")
     assert audit_row(b, gid, msg_id)["reason"] == "processing_failed"
@@ -387,7 +390,9 @@ async def test_a_message_with_no_journal_entry_is_settled_bare(group: GroupFixtu
     (a, b), gid = await group(2)
     env = {"sender": a.daemon.mailbox, "msg_id": "no-entry", "group_id": gid, "kind": "application"}
     assert await b.daemon._fail_bare(env)
-    assert b.daemon.store.inbox_state(a.daemon.mailbox, "no-entry") == "failed"
+    # The core never checked its sender: recorded apart (SPEC 7.1).
+    assert b.daemon.store.inbox_state(f"unchecked:{a.daemon.mailbox}", "no-entry") == "failed"
+    assert b.daemon.store.inbox_state(a.daemon.mailbox, "no-entry") is None
 
 
 async def test_followups_and_bookkeeping_edges(

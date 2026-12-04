@@ -139,6 +139,6 @@ async def test_a_replayed_join_request_yields_one_approval(cluster: Cluster) -> 
         frame["env"]["msg_id"] = new_msg_id()
         await a.proxy.inject(frame)
     last = frame["env"]["msg_id"]
-    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, last) is not None)
+    await a.wait(lambda: a.daemon.store.inbox_state(f"join:{b.daemon.mailbox}", last) is not None)
     assert len(a.daemon.approvals()) == 1
     assert len([e for e in a.daemon.store.events() if e["type"] == "pending_approval"]) == 1

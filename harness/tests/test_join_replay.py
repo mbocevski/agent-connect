@@ -66,7 +66,9 @@ async def redeliver(
         again["env"]["msg_id"] = b64(rng.randbytes(16))
     env = again["env"]
     await a.proxy.inject(again)
-    await a.wait(lambda: a.daemon.store.inbox_state(env["sender"], env["msg_id"]) is not None)
+    await a.wait(
+        lambda: a.daemon.store.inbox_state(f"join:{env['sender']}", env["msg_id"]) is not None
+    )
     return dict(env)
 
 

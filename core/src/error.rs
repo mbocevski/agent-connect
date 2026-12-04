@@ -103,6 +103,10 @@ pub enum Error {
     /// The message is not for the group's current epoch.
     #[error("message is for a different epoch")]
     WrongEpoch,
+    /// The envelope names a sender other than the mailbox of the member
+    /// whose leaf sent the message (SPEC §7.1).
+    #[error("the envelope's sender isn't the message's sender")]
+    SenderMismatch,
     /// The message has a type that isn't valid in this context.
     #[error("unexpected message: {0}")]
     UnexpectedMessage(&'static str),
@@ -262,6 +266,9 @@ pub enum ErrorKind {
     NothingToCommit,
     /// The message was processed already (a redelivery, ADR-004).
     Duplicate,
+    /// The envelope's sender isn't the mailbox of the member that sent the
+    /// message (SPEC §7.1): the relay relabelled it.
+    SenderMismatch,
     /// An own commit discarded earlier was accepted: re-sync.
     OwnCommitLost,
     /// A failure that says nothing about the input: storage, the database
@@ -302,6 +309,7 @@ impl ErrorKind {
             Self::CommitPending => "commit_pending",
             Self::NothingToCommit => "nothing_to_commit",
             Self::Duplicate => "duplicate",
+            Self::SenderMismatch => "sender_mismatch",
             Self::OwnCommitLost => "own_commit_lost",
             Self::Transient => "transient",
             Self::Other => "other",
@@ -376,6 +384,7 @@ impl Error {
             Self::CommitPending => K::CommitPending,
             Self::NothingToCommit => K::NothingToCommit,
             Self::Duplicate => K::Duplicate,
+            Self::SenderMismatch => K::SenderMismatch,
             Self::OwnCommitLost => K::OwnCommitLost,
             Self::Storage(_) | Self::StorageKey | Self::Rng | Self::Internal(_) => K::Transient,
             _ => K::Other,
@@ -405,6 +414,7 @@ mod tests {
             (Error::NotMember, K::Other),
             (Error::NothingToCommit, K::NothingToCommit),
             (Error::Duplicate, K::Duplicate),
+            (Error::SenderMismatch, K::SenderMismatch),
             (Error::OwnCommitLost, K::OwnCommitLost),
             (Error::Storage("x".into()), K::Transient),
             (Error::StorageKey, K::Transient),

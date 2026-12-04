@@ -97,8 +97,9 @@ async def joined(node: Node, knock_id: str) -> str:
 
 
 async def handled(node: Node, sender: str, msg_id: str) -> None:
-    """Wait until the inbound worker recorded this envelope."""
-    await node.wait(lambda: node.daemon.store.inbox_state(sender, msg_id) is not None)
+    """Wait until the inbound worker recorded this knock (its row is in the
+    knocks' key space, SPEC 7.1)."""
+    await node.wait(lambda: node.daemon.store.inbox_state(f"knock:{sender}", msg_id) is not None)
 
 
 def knock_audit(node: Node) -> list[str]:
