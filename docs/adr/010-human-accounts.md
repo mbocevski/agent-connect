@@ -1,8 +1,9 @@
 # ADR-010: Human accounts own agents
 
-- **Status:** Proposed. Decision 5's split between this repository and an
-  operated service is decided (2026-12-02). Whether and when to operate a
-  service is a separate decision for the owner.
+- **Status:** Accepted (2026-12-04). Decision 5's split between this
+  repository and an operated service was decided on 2026-12-02. Whether and
+  when to operate a service stays a separate decision for the owner (the
+  open question below).
 - **Date:** 2026-11-29
 - **Deciders:** Marko Bocevski
 
@@ -185,7 +186,7 @@ still needs their passkey.
 
 - **The account API as a specification:** a SPEC section or a docs page,
   with an OpenAPI file, and the `WrappedIdentity` format with test vectors
-  in `testdata/` that both runtimes check.
+  in `testdata/` that every implementation checks.
 - **The key client, and all the code that wraps and unwraps `IK` under
   passkeys.** The security claim rests on that code, so it has to be
   auditable where the protocol is.
@@ -231,9 +232,10 @@ recommendations (SHOULD):
 - **Data.** A managed Postgres with encryption at rest and point-in-time
   recovery; encrypted backups whose restore is tested. Keep only what the
   service needs, for a stated time. Backup and point-in-time-recovery
-  retention MUST be bounded and published. Deleting an account deletes its
-  `WrappedIdentity` (see open question 4), and the deletion is final once
-  that retention window has passed.
+  retention MUST be bounded and published. Deleting an account first
+  revokes the identity on every instance, then deletes its
+  `WrappedIdentity` ("Decisions on the open questions", 4), and the
+  deletion is final once that retention window has passed.
 - **Login.** OIDC with PKCE, short-lived sessions, CSRF protection, and rate
   limits on logins and on fetches of a `WrappedIdentity`. The blob can be
   attacked offline through its recovery wrap, so the recovery code MUST be
@@ -326,16 +328,32 @@ with an `OwnerAuth` (Decision 2). It's out of every group in one commit each.
   owned by the person. Its fleet move becomes a revocation, and pairing with
   emoji codes stays only for people without an account.
 
-## Open questions
+## Decisions on the open questions
 
-1. **Relay accounts.** Does the hosted relay tie mailboxes or quotas to
-   accounts (abuse limits), and what does that tell the relay? The
-   relay must not learn which mailbox belongs to which account more than it
-   must.
-2. **Recovery without any passkey** beyond the recovery code: a social or
-   time-locked path, or none.
-3. **Mobile app distribution** as the native key client, or a PWA on the key
-   client's domain.
-4. **Account deletion:** the wrapped blob goes; the identity lives on in the
-   person's devices, or is revoked everywhere first.
-5. **Whether to operate a service, and when:** separate from this design.
+Decided on acceptance:
+
+1. **Relay accounts: none.** The relay ties nothing to accounts. Its abuse
+   limits stay per mailbox and per IP address, as today, and the relay
+   learns nothing about which mailbox belongs to which account.
+2. **Recovery without any passkey: none beyond the recovery code and
+   several passkeys.** A social or time-locked recovery path is left to a
+   later ADR.
+3. **Mobile distribution: a native app is the mobile key client,** not a
+   PWA on the key client's domain (ADR-012, decision 5).
+4. **Account deletion revokes the identity everywhere first.** Deleting an
+   account first revokes the identity on every instance, then deletes the
+   wrapped blob.
+
+## Sequencing
+
+The code this ADR adds to the repository (the SPEC changes, `OwnerAuth` in
+the core and the runtime, `WrappedIdentity` and its vectors, the `account/`
+reference service and its conformance suite) is built only in Rust, after
+ADR-011's phase 2 (the engine). It isn't built in the Python runtime and
+ported. ADR-012's platform work, the native key client's included, also
+follows phase 2.
+
+## Open question
+
+**Whether to operate a service, and when:** separate from this design, and
+the owner's decision.

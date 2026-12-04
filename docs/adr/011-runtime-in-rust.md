@@ -268,7 +268,8 @@ contract.
   remove); the SAS run; floor control; knocks and listings; **trust and
   approvals last**, as the area that changes most (standing rules). Each
   path lands with the harness scenarios that exercise it passing on the
-  `rust` host.
+  `rust` host. ADR-010's code and ADR-012's platform work (both accepted
+  2026-12-04) start after this phase, in Rust only.
 - **Differential checks** while both exist: the same scenario on the Python
   and the Rust host must produce the same events, the same deliveries and
   the same database rows, compared by the harness.
