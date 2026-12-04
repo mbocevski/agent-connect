@@ -156,8 +156,9 @@ release:
   owner powers through `IK`, and also hold owner powers itself in groups
   whose owner has device-held keys (ADR-011's decision applies only to
   browsers).
-- ADR-010's key client can still ship first and independently, as ADR-011
-  says: it needs `IK` and signatures, not the runtime.
+- ADR-010's key client doesn't ship independently: the first key client
+  is a native app, built on the Rust runtime after ADR-011's phase 2, and
+  the web key client follows ADR-011's browser host (phase 4).
 
 ### 6. Testing
 

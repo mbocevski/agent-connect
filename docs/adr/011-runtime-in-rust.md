@@ -346,8 +346,9 @@ browser host:
     native app, ADR-012), and its hand-over and lost-device move
     must skip browser devices. With ADR-010 the person's identity owns the
     groups and the constraint goes away.
-- ADR-010's key client needs only `IK` and signatures, not the runtime: it
-  can ship earlier and independently of this ADR.
+- ADR-010's key client doesn't ship independently of this ADR: the first
+  key client is a native app on the Rust runtime, after phase 2 (ADR-012),
+  and the web key client follows the browser host (phase 4).
 
 ### 8. Effort
 
@@ -430,4 +431,6 @@ Sequencing, changed on acceptance (2026-12-04), as section 6 now says:
 - SPEC §12 gains rows for browser members (served code, keys in the
   profile, storage eviction) and for push wake-up timing.
 - Applications (pi-connect first) get members on phones and in browsers.
-  ADR-010's key client doesn't wait for this ADR.
+  ADR-010's key client follows this ADR: the first is a native app on the
+  Rust runtime, after phase 2, and the web key client follows the browser
+  host (phase 4).
