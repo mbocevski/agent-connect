@@ -1,4 +1,5 @@
 import builtins
+from collections.abc import Awaitable
 from typing import Any, final, override
 
 PROTOCOL_VERSION: int
@@ -83,6 +84,27 @@ class InviteLink:
     @property
     def invite_id_b64(self) -> str: ...
     def secret_bytes(self) -> bytes: ...
+
+@final
+class Runtime:
+    """The Rust runtime's adapter boundary (ADR-011): deliveries handed to
+    Python adapters through one batching dispatcher thread."""
+    def __init__(
+        self,
+        adapters: list[Any],
+        *,
+        timeout: float = 120.0,
+        retry: float = 1.0,
+        retry_cap: float = 300.0,
+        cancel_grace: float = 5.0,
+    ) -> None: ...
+    def receive(self, group: str, sender: str, msg_id: str, payload: str) -> int: ...
+    def pending(self) -> int: ...
+    def handled(self) -> list[tuple[str, str, str]]: ...
+    def end_connection(self, group: str, identity: str) -> Awaitable[list[str]]: ...
+    def live_handlers(self) -> int: ...
+    def stats(self) -> dict[str, int | bool]: ...
+    def aclose(self, grace: float = 5.0) -> Awaitable[bool]: ...
 
 @final
 class SasNonce:
