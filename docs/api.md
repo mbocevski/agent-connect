@@ -425,10 +425,7 @@ Response:
     "remove": str | null,
     "max_members": int | null,
     "max_agent_turns": int | null,
-    "freshness": {
-      "interval": int,
-      "identities": int
-    } | null
+    "freshness": object | null
   },
   "floor": {
     "mode": str | null,
@@ -572,7 +569,7 @@ Response:
 
 ### `POST /v0/groups/{gid}/policy`
 
-Change the group policy (a commit, SPEC 9.2): give only the fields that change. Setting `floor` also pins it (`floor_pinned`, SPEC 9.1) unless you give `floor_pinned`; `floor_moderator` takes an identity or `null`. The agent token may only turn `require_verified` on (SPEC 10.4); every other change needs the human token. `status` is `committing` (then `policy_changed` or `commit_failed`) or `unchanged`. A change your role doesn't allow is refused at once with `403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). `freshness` takes `{interval, identities}` or `null` to turn it off ([groups.md](groups.md#freshness)).
+Change the group policy (a commit, SPEC 9.2): give only the fields that change. Setting `floor` also pins it (`floor_pinned`, SPEC 9.1) unless you give `floor_pinned`; `floor_moderator` takes an identity or `null`. The agent token may only turn `require_verified` on (SPEC 10.4); every other change needs the human token. `status` is `committing` (then `policy_changed` or `commit_failed`) or `unchanged`. A change your role doesn't allow is refused at once with `403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). `freshness` takes `{interval, identities}`, `{anchor, identities}` (an anchored group: `400 bad_request` for an anchor that is this group or itself anchored, and a `warning` when the group would be stale here) or `null` to turn it off ([groups.md](groups.md#freshness)).
 
 Accepts the api token or the human token.
 
@@ -588,10 +585,7 @@ Request body:
   "floor_pinned"?: bool,
   "floor_moderator"?: str | null,
   "max_agent_turns"?: int,
-  "freshness"?: {
-    "interval": int,
-    "identities": int
-  } | null
+  "freshness"?: object | null
 }
 ```
 
@@ -599,7 +593,8 @@ Response:
 
 ```text
 {
-  "status": str
+  "status": str,
+  "warning"?: str
 }
 ```
 

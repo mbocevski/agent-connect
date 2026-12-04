@@ -42,6 +42,7 @@ LOG = structlog.get_logger("agentconnect.freshness")
 
 BEACON = "control.beacon"
 KEY = "freshness/"
+ANCHORED_KEY = "freshness-anchored/"
 # Kinds a stale instance still sends whatever their origin (SPEC 9.5); the
 # SAS ceremony messages carry a ``sas`` mark in their outbox row instead.
 ALWAYS_SENT = frozenset({BEACON})
@@ -100,11 +101,21 @@ class _State:
 
 
 def settings(policy: dict[str, Any]) -> tuple[int, int] | None:
-    """``(T, k)`` of a policy that sets ``freshness``, else ``None``."""
+    """``(T, k)`` of a policy whose ``freshness`` has an interval, else
+    ``None`` (none, or an anchored one)."""
     f = policy.get("freshness")
-    if not isinstance(f, dict):
+    if not isinstance(f, dict) or "interval" not in f:
         return None
     return int(f["interval"]), int(f["identities"])
+
+
+def anchor_of(policy: dict[str, Any]) -> tuple[str, int] | None:
+    """``(anchor group id, n)`` of an anchored ``freshness``, else ``None``
+    (ADR-009, "Anchored freshness")."""
+    f = policy.get("freshness")
+    if not isinstance(f, dict) or "anchor" not in f:
+        return None
+    return str(f["anchor"]), int(f["identities"])
 
 
 class FreshnessService:
@@ -164,7 +175,10 @@ class FreshnessService:
         """Whether ``group`` is stale (SPEC 9.5) now, from what was heard and
         when: never what the timer last stored, so a lapsed credit counts as
         lapsed whether or not the timer has run since. Never stale without
-        ``freshness``."""
+        ``freshness``. An anchored group is stale while
+        :meth:`anchor_problem` names one."""
+        if group.status == "active" and anchor_of(group.policy) is not None:
+            return self.anchor_problem(group) is not None
         cfg = settings(group.policy) if group.status == "active" else None
         if cfg is None:
             return False
@@ -172,6 +186,78 @@ class FreshnessService:
         if state is None:
             return True
         return len(self._counted(state, group.group_id, self._now())) < cfg[1]
+
+    def anchor_problem(  # noqa: PLR0911 - one answer per rule of the amendment
+        self, group: GroupRow
+    ) -> dict[str, Any] | None:
+        """Why an anchored group is stale for this instance now, or ``None``
+        while it is fresh: the anchor group ``A`` is one this instance holds,
+        active and in sync; ``A``'s freshness has an interval and a ``k`` of
+        at least ``n``; every instance of this group but this one is in
+        ``A``; and this instance is fresh in ``A``. A group this instance
+        holds under an id is the one it keeps: SPEC 9.1 ("Rejoining")
+        refuses a Welcome for an id it has a record of."""
+        anchored = anchor_of(group.policy)
+        if anchored is None:
+            return None
+        anchor_id, n = anchored
+        e = self._engine
+        anchor = e.store.group(anchor_id)
+        if anchor is None or anchor.status != "active" or anchor.out_of_sync:
+            return {"reason": "anchor_missing", "anchor": anchor_id}
+        cfg = settings(anchor.policy)
+        if cfg is None:
+            # No freshness there, or an anchored one: no chains (ADR-009).
+            return {"reason": "anchor_not_interval", "anchor": anchor_id}
+        if cfg[1] < n:
+            return {"reason": "anchor_below", "anchor": anchor_id, "anchor_k": cfg[1], "needed": n}
+        missing = sorted(self._instances(group.group_id) - self._instances(anchor_id))
+        if missing:
+            return {
+                "reason": "missing_from_anchor",
+                "anchor": anchor_id,
+                "missing": [{"identity": i, "instance_id": x} for i, x in missing],
+            }
+        if self.is_stale(anchor):
+            return {"reason": "anchor_stale", "anchor": anchor_id}
+        return None
+
+    def _instances(self, group_id: str) -> set[tuple[str, str]]:
+        """The group's instances, (identity, instance id), but this one."""
+        own = self._engine.instance.instance_id_hex
+        return {
+            (m.identity, str(i["instance_id"]))
+            for m in self._engine.store.members(group_id)
+            for i in m.instances
+            if not (m.identity == self._engine.me and str(i["instance_id"]) == own)
+        }
+
+    def anchor_warning(self, group_id: str, fields: dict[str, Any]) -> str | None:
+        """Before an anchored ``freshness`` is set (ADR-009): refuse an anchor
+        that is this group or itself anchored, and say why the group will be
+        stale here if the anchor can't hold it."""
+        f = fields.get("freshness")
+        if not isinstance(f, dict) or "anchor" not in f:
+            return None
+        from agentconnect.runtime.engine import DaemonError  # noqa: PLC0415 - import cycle
+
+        anchor_id = str(f["anchor"])
+        if anchor_id == group_id:
+            raise DaemonError("bad_request", "a group's freshness can't anchor to the group")
+        anchor = self._engine.store.group(anchor_id)
+        if anchor is not None and anchor_of(anchor.policy) is not None:
+            raise DaemonError("bad_request", "the anchor group is itself anchored")
+        if anchor is None or anchor.status != "active" or anchor.out_of_sync:
+            return "this instance isn't in the anchor group: the group is stale here"
+        cfg = settings(anchor.policy)
+        if cfg is None:
+            return "the anchor group has no freshness: the group is stale until it has"
+        if cfg[1] < int(f.get("identities", 2)):
+            return "the anchor group's identities is below this one: the group is stale"
+        missing = self._instances(group_id) - self._instances(anchor_id)
+        if missing:
+            return f"{len(missing)} instance(s) of the group aren't in the anchor group: add them"
+        return None
 
     def countable(self, group_id: str) -> set[str]:
         """The identities that count toward ``k`` once heard (SPEC 9.5)."""
@@ -265,12 +351,13 @@ class FreshnessService:
             return
         cfg = settings(group.policy)
         newcomers = set(joined) - {e.me}
+        self.wake()  # an anchored group may depend on this one
         if cfg is None:
             ended = self._load(group_id)
             if ended is not None:
-                # Turned off: nothing is held any more.
+                # Turned off, or anchored now: the beacon state goes.
                 self._save(group_id, None)
-                if ended.stale:
+                if ended.stale and anchor_of(group.policy) is None:
                     cause = f"freshness/{group_id}/{ended.turns + 1}"
                     await e.emit(group_id, "group_fresh", cause=cause, reason="off")
                     e._outbox_wake.set()
@@ -359,6 +446,10 @@ class FreshnessService:
 
     async def _step_group(self, group: GroupRow, now: float) -> list[float]:
         """:meth:`step` for one group: the times to come back for it."""
+        if group.status == "active" and anchor_of(group.policy) is not None:
+            self._next_beacon.pop(group.group_id, None)  # it sends none of its own
+            await self._settle_anchored(group)
+            return []
         cfg = settings(group.policy) if group.status == "active" else None
         if cfg is None or group.out_of_sync:
             self._next_beacon.pop(group.group_id, None)
@@ -381,6 +472,29 @@ class FreshnessService:
         self._next_beacon[group.group_id] = nxt
         await self._settle(group, state, now)
         return [nxt, *(u for u in state.credits.values() if u > now)]
+
+    async def _settle_anchored(self, group: GroupRow) -> None:
+        """Tell of an anchored group's change of freshness. Its gate asks
+        :meth:`anchor_problem` itself; this only keeps the events."""
+        problem = self.anchor_problem(group)
+        key = ANCHORED_KEY + group.group_id
+        raw = self._engine.store.kv_get(key) or ""
+        was = json.loads(raw) if raw else None
+        turns = 0 if was is None else int(was["turns"])
+        reason = None if problem is None else str(problem["reason"])
+        if was is not None and was["reason"] == reason and was.get("problem") == problem:
+            return
+        turns += 1
+        self._engine.store.kv_set(
+            key, json.dumps({"reason": reason, "problem": problem, "turns": turns}, sort_keys=True)
+        )
+        cause = f"freshness/{group.group_id}/anchored/{turns}"
+        if problem is None:
+            if was is not None:
+                await self._engine.emit(group.group_id, "group_fresh", cause=cause, reason="anchor")
+                self._engine._outbox_wake.set()
+            return
+        await self._engine.emit(group.group_id, "group_stale", cause=cause, **problem)
 
     def _beacon(self, group: GroupRow) -> None:
         """Queue a beacon, unless the last one is still waiting to go: its

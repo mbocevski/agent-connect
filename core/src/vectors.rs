@@ -2076,9 +2076,11 @@ fn group_policy_vectors() {
         floor: Floor::Mention,
         ..members_invite.clone()
     };
+    let anchor: [u8; 16] = rng.array().unwrap();
     let freshness = |interval, identities| {
         Some(Freshness {
-            interval,
+            interval: Some(interval),
+            anchor: None,
             identities,
         })
     };
@@ -2146,6 +2148,17 @@ fn group_policy_vectors() {
             "freshness, largest",
             GroupPolicy {
                 freshness: freshness(3600, 16),
+                ..base.clone()
+            },
+        ),
+        (
+            "freshness, anchored",
+            GroupPolicy {
+                freshness: Some(Freshness {
+                    interval: None,
+                    anchor: Some(b64(&anchor)),
+                    identities: 2,
+                }),
                 ..base.clone()
             },
         ),
@@ -2285,6 +2298,31 @@ fn group_policy_vectors() {
         (
             "freshness unknown field",
             with_freshness("{\"identities\":2,\"interval\":300,\"x\":1}"),
+        ),
+        (
+            "freshness anchored and with an interval",
+            with_freshness(&format!(
+                "{{\"anchor\":\"{}\",\"identities\":2,\"interval\":300}}",
+                b64(&anchor)
+            )),
+        ),
+        (
+            "freshness anchor not a group id",
+            with_freshness(&format!(
+                "{{\"anchor\":\"{}\",\"identities\":2}}",
+                b64(&anchor[..15])
+            )),
+        ),
+        (
+            "freshness anchor null",
+            with_freshness("{\"anchor\":null,\"identities\":2}"),
+        ),
+        (
+            "freshness anchored identities 0",
+            with_freshness(&format!(
+                "{{\"anchor\":\"{}\",\"identities\":0}}",
+                b64(&anchor)
+            )),
         ),
     ]
     .into_iter()
@@ -2806,6 +2844,20 @@ fn group_policy_vectors() {
                 [three, three],
             ),
             NOT_POLICY,
+            None,
+        ),
+        (
+            "an anchored group's identities aren't counted against it",
+            "default",
+            facts(
+                o,
+                none,
+                none_removed,
+                Some("freshness, anchored"),
+                [2, 2],
+                [two, two],
+            ),
+            "ok",
             None,
         ),
         (

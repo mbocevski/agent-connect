@@ -37,7 +37,7 @@ GROUP_VIEW: dict[str, Any] = {
         "remove": Opt("str"),
         "max_members": Opt("int"),
         "max_agent_turns": Opt("int"),
-        "freshness": Opt({"interval": "int", "identities": "int"}),
+        "freshness": Opt("object"),
     },
     "floor": {
         "mode": Opt("str"),
@@ -236,7 +236,12 @@ AUTOMATIC = {
 
 SCHEMAS: dict[str, Any] = {
     "group create": {"group_id": "str", "name": "str", "purpose": "str"},
-    "group policy": {"group_id": "str", "status": "str", "changes": "object"},
+    "group policy": {
+        "group_id": "str",
+        "status": "str",
+        "changes": "object",
+        "warning?": "str",
+    },
     "group role": {"group_id": "str", "identity": "str", "role": "str", "status": "str"},
     "group transfer": {
         "group_id": "str",

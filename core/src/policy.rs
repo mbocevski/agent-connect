@@ -128,23 +128,51 @@ pub struct LoopGuard {
     pub max_agent_turns: u32,
 }
 
-/// `freshness` (SPEC §9.5): beacons from `identities` other identities
-/// within twice `interval` keep a member sending.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `freshness` (SPEC §9.5), in one of two forms: `{interval, identities}`,
+/// where beacons from `identities` other identities within twice
+/// `interval` keep a member sending; or `{anchor, identities}`, where the
+/// group is as fresh as the anchor group, whose `identities` must be at
+/// least this one (ADR-009, "Anchored freshness").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Freshness {
     /// `T`: each instance beacons at least this often, in seconds.
-    pub interval: u32,
-    /// `k`: the other identities a member must hear from.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interval: Option<u32>,
+    /// The anchor group's id (b64url, 16 bytes).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub anchor: Option<String>,
+    /// `k`, the other identities a member must hear from; for an anchored
+    /// group, the least `k` its anchor may have (`n`).
     pub identities: u32,
 }
 
-/// `freshness` is present or absent, never `null`: one encoding per
-/// policy.
-fn present<'de, D: serde::Deserializer<'de>>(
+impl Freshness {
+    /// Exactly one form, within its bounds.
+    fn valid(&self) -> bool {
+        let form = match (&self.interval, &self.anchor) {
+            (Some(t), None) => FRESHNESS_INTERVAL.contains(t),
+            (None, Some(a)) => crate::encoding::b64_decode_array::<16>(a, "anchor").is_ok(),
+            _ => false,
+        };
+        form && FRESHNESS_IDENTITIES.contains(&self.identities)
+    }
+}
+
+/// An optional field that is present or absent, never `null`: one
+/// encoding per policy.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
-) -> std::result::Result<Option<Freshness>, D::Error> {
-    Freshness::deserialize(d).map(Some)
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 /// Owner succession by a quorum of admins (SPEC §9.1, ADR-008).
@@ -278,10 +306,7 @@ impl GroupPolicy {
         if self.loop_guard.max_agent_turns > MAX_AGENT_TURNS {
             return Err(Error::InvalidGroupContext("policy max_agent_turns"));
         }
-        if self.freshness.is_some_and(|f| {
-            !FRESHNESS_INTERVAL.contains(&f.interval)
-                || !FRESHNESS_IDENTITIES.contains(&f.identities)
-        }) {
+        if self.freshness.as_ref().is_some_and(|f| !f.valid()) {
             return Err(Error::InvalidGroupContext("policy freshness"));
         }
         if self.succession.is_some_and(|s| s.quorum == 0) {
@@ -400,6 +425,27 @@ pub(crate) struct CommitFacts {
 /// Why a commit may not set `freshness` (SPEC §9.5).
 pub(crate) const FRESHNESS_TOO_FEW: &str =
     "freshness identities must be fewer than the group's identities";
+
+/// Why a group may not anchor its freshness to itself (SPEC §9.5).
+pub(crate) const ANCHOR_IS_THE_GROUP: &str = "a group's freshness can't anchor to the group";
+
+/// SPEC §9.5: a group's freshness doesn't anchor to the group itself.
+///
+/// # Errors
+///
+/// [`Error::Unauthorized`] if `policy` anchors to `group_id`.
+pub(crate) fn check_anchor(policy: &GroupPolicy, group_id: &[u8]) -> Result<()> {
+    let own = crate::encoding::b64(group_id);
+    if policy
+        .freshness
+        .as_ref()
+        .and_then(|f| f.anchor.as_deref())
+        .is_some_and(|a| a == own)
+    {
+        return Err(Error::Unauthorized(ANCHOR_IS_THE_GROUP));
+    }
+    Ok(())
+}
 
 /// Why the owner's last instance may not leave (SPEC §9.2).
 pub(crate) const OWNER_MUST_TRANSFER: &str = "the owner must transfer ownership before leaving";
@@ -544,12 +590,15 @@ fn authorize_policy_change(
         return Err(Error::Unauthorized("new owner is not a member"));
     }
     if new.freshness != old.freshness
-        && new.freshness.is_some_and(|f| {
-            usize::try_from(f.identities).unwrap_or(usize::MAX) >= facts.identities_after.len()
+        && new.freshness.as_ref().is_some_and(|f| {
+            f.interval.is_some()
+                && usize::try_from(f.identities).unwrap_or(usize::MAX)
+                    >= facts.identities_after.len()
         })
     {
         // Set or changed: `k` must leave someone to hear from. A later
-        // removal may drop below it, which makes the group stale.
+        // removal may drop below it, which makes the group stale. An
+        // anchored group's `identities` is its anchor's floor instead.
         return Err(Error::Unauthorized(FRESHNESS_TOO_FEW));
     }
     let committer = facts.committer.as_str();
@@ -1452,7 +1501,8 @@ mod tests {
 
     fn fresh(interval: u32, identities: u32) -> Freshness {
         Freshness {
-            interval,
+            interval: Some(interval),
+            anchor: None,
             identities,
         }
     }
@@ -1578,5 +1628,92 @@ mod tests {
             ..admin.clone()
         });
         assert!(authorize(&admin, &f).is_err());
+    }
+
+    fn anchored(anchor: &str, identities: u32) -> Freshness {
+        Freshness {
+            interval: None,
+            anchor: Some(anchor.to_owned()),
+            identities,
+        }
+    }
+
+    /// ADR-009 amendment: `{anchor, identities}` names a group id (16
+    /// bytes, b64url) and the floor `n`; exactly one of `interval` and
+    /// `anchor`, never `null`.
+    #[test]
+    fn anchored_freshness_parses_and_validates() {
+        let id = ids(1);
+        let a = crate::encoding::b64(&[7_u8; 16]);
+        let p = GroupPolicy {
+            freshness: Some(anchored(&a, 2)),
+            ..GroupPolicy::default_for(&id[0])
+        };
+        p.validate().unwrap();
+        let json = String::from_utf8(p.to_json().unwrap()).unwrap();
+        assert!(
+            json.contains(&format!(r#""freshness":{{"anchor":"{a}","identities":2}}"#)),
+            "{json}"
+        );
+        assert_eq!(GroupPolicy::from_json(json.as_bytes()).unwrap(), p);
+        let with = |f| GroupPolicy {
+            freshness: Some(f),
+            ..GroupPolicy::default_for(&id[0])
+        };
+        let both = Freshness {
+            interval: Some(300),
+            ..anchored(&a, 2)
+        };
+        let neither = Freshness {
+            anchor: None,
+            ..anchored(&a, 2)
+        };
+        let short = anchored(&crate::encoding::b64(&[7_u8; 15]), 2);
+        for bad in [
+            both,
+            neither,
+            short,
+            anchored("not b64!", 2),
+            anchored(&a, 0),
+            anchored(&a, 17),
+        ] {
+            assert_eq!(
+                with(bad.clone()).validate(),
+                Err(Error::InvalidGroupContext("policy freshness")),
+                "{bad:?}"
+            );
+        }
+        let null = json.replace(&format!(r#""anchor":"{a}""#), r#""anchor":null"#);
+        assert_eq!(
+            GroupPolicy::from_json(null.as_bytes()),
+            Err(Error::Malformed("group policy"))
+        );
+    }
+
+    /// An anchored group names no `k` of its own identities: it may be set
+    /// whatever the group's size. A group can't anchor to itself.
+    #[test]
+    fn an_anchor_isnt_counted_against_the_group_and_isnt_the_group() {
+        let id = ids(2);
+        let gid = [9_u8; 16];
+        let old = GroupPolicy::default_for(&id[0]);
+        let mut f = facts(&id[0]);
+        f.identities_before = id.iter().cloned().collect();
+        f.identities_after = f.identities_before.clone();
+        f.new_policy = Some(GroupPolicy {
+            freshness: Some(anchored(&crate::encoding::b64(&[7_u8; 16]), 16)),
+            ..old.clone()
+        });
+        authorize(&old, &f).unwrap();
+        let own = GroupPolicy {
+            freshness: Some(anchored(&crate::encoding::b64(&gid), 2)),
+            ..old.clone()
+        };
+        assert_eq!(
+            check_anchor(&own, &gid),
+            Err(Error::Unauthorized(ANCHOR_IS_THE_GROUP))
+        );
+        check_anchor(&own, &[8_u8; 16]).unwrap();
+        check_anchor(&old, &gid).unwrap();
     }
 }

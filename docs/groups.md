@@ -750,7 +750,9 @@ while beacons from at least `K` other identities arrived within the last
 - A stale member keeps receiving, and still sends beacons, commits, its own
   leave, SAS ceremony messages and controls its human sends. Everything
   else waits in the outbox, in order, and goes once it is fresh again: the
-  send answers `queued` with `stale: true`. An introduction you send
+  send answers `queued` with `stale: true`. A message already being sent
+  when the group turns stale still goes: staleness is decided as each
+  message is picked to send. An introduction you send
   (`agentconnect introduce`) is one of your controls, so it isn't held:
   in a stale group the daemon refuses it with `409 stale` until you
   confirm (the CLI asks, or takes `--yes`; the API takes
@@ -785,3 +787,34 @@ tell the human and the agent. The group views are authoritative: the gate
 and `stale` there are decided when asked, while an event may come up to one
 timer step later. `stale` is in `agentconnect groups list`,
 `groups show`, `GET /v0/groups/{gid}` and the SDK's and MCP's group info.
+
+### Anchored freshness
+
+A group whose other members are devices that sleep, such as a host with one
+person's laptop and phone, can't count on `K = 2` of them being awake: it
+would be stale exactly while one device watches, and `K = 1` protects
+nothing. Such a group can instead be as fresh as another group you are in
+that has always-on members, such as a fleet with your servers
+([ADR-009](adr/009-epoch-freshness.md), SPEC
+[§9.5](../SPEC.md#95-freshness)):
+
+```sh
+agentconnect group policy <host-group> --freshness @<fleet-group>     # N = 2
+agentconnect group policy <host-group> --freshness @<fleet-group>:3
+```
+
+The host group sends no beacons. It is fresh for this instance only while
+this instance is fresh in the fleet group, the fleet's `K` is at least `N`,
+and every instance of the host group is also in the fleet. So:
+
+- **Add to the fleet first, and remove from the fleet first.** An instance
+  in the host group that isn't in the fleet makes it stale
+  (`missing_from_anchor`, naming the instances), and a removal made only in
+  the host group isn't caught while the relay withholds it.
+- If the fleet's owner lowers its `K` below `N`, the host group is stale
+  (`anchor_below`), and you are told.
+- If this instance isn't in the fleet, or the fleet is out of sync, the host
+  group is stale (`anchor_missing`); if the fleet is stale, so is the host
+  group (`anchor_stale`). Setting the policy warns you when it would be
+  stale here.
+- An anchor that is itself anchored, or is the group itself, is refused.

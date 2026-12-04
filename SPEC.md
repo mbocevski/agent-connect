@@ -1717,7 +1717,8 @@ GroupPolicy = {
   "floor_pinned": <bool, default false>,
   "floor_moderator": "ac:v0:…" | null,
   "loop_guard": {"max_agent_turns": <int, default 20>},
-  "freshness": {"interval": <int>, "identities": <int>},  // optional, §9.5
+  "freshness": {"interval": <int>, "identities": <int>}   // optional, §9.5
+             | {"anchor": "<group id>", "identities": <int>},  // or anchored
   "succession": {"quorum": <int ≥ 1>} | null,
   "succession_round": <int, default 0>,
   "vote_seq": {"ac:v0:…": <int ≥ 1>}
@@ -1756,9 +1757,10 @@ and an entry is never 0.
 
 Limits: `max_members` is 1 to 50 (the relay's group size, §8.3), and
 `loop_guard.max_agent_turns` is 0 to 100. `admins` has no duplicates.
-`freshness.interval` is 60 to 3600 (seconds) and `freshness.identities` is 1
-to 16. `freshness` is absent when it is off, never `null`, and has no other
-fields; a policy written before it existed reads as off.
+`freshness` has exactly one of `interval` (60 to 3600 seconds) and `anchor`
+(a group id, 16 bytes in b64url, not this group's own), and `identities` (1
+to 16). It is absent when it is off, never `null`, and has no other fields;
+a policy written before it existed reads as off.
 Receivers MUST reject a policy outside these limits, whether it arrives in a
 Welcome (§6.3) or a commit (§9.2).
 
@@ -2182,6 +2184,29 @@ and releases later buy at most `2T + S` from when they were signed.
 Freshness depends on each instance's clock being roughly right: an
 instance whose clock is more than `S` behind every other member's sees their
 beacons as future-dated and stays stale.
+
+**Anchored freshness.** A group whose members sleep, such as a host and one
+person's devices, can't hold `k = 2` of its own. With
+`freshness = {"anchor": A, "identities": n}` it is as fresh as another group
+`A`, one with always-on members, that this instance already holds. It is
+fresh for this instance only while all of these hold, and stale otherwise:
+
+1. `A` is a group this instance is an active, in-sync member of. SPEC §9.1
+   ("Rejoining") keeps `A` the group it holds under that id.
+2. `A`'s `freshness` has an `interval`, and its `identities` is at least
+   `n`. An anchor that is itself anchored doesn't count: no chains.
+3. Every instance of this group but this one, by identity and instance id,
+   is in `A`.
+4. This instance is fresh in `A`.
+
+An anchored group sends no beacons of its own; what a stale one sends is as
+above. A removal the relay withholds here but delivers in `A` makes the
+rosters differ; one withheld in both makes the instance stale in `A`. So
+members are added to `A` first and removed from `A` first. The group's
+`n` keeps `A`'s owner, who may be another identity, from lowering its
+protection unseen. Implementations SHOULD tell the human why the group is
+stale, naming the instances that aren't in `A`, and SHOULD refuse to set an
+anchor that is itself anchored.
 
 ## 10. Endpoint policy (normative minimums)
 
