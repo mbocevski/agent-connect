@@ -304,4 +304,5 @@ release-verify version:
     gh release download v{{ version }} --dir dist/verify-{{ version }} --clobber
     cd dist/verify-{{ version }} && for f in *; do case "$f" in *.sigstore.json) ;; *) gh attestation verify "$f" --repo {{ release_repo }} ;; esac; done
     scripts/verify-signatures.sh blobs dist/verify-{{ version }} {{ release_repo }} refs/tags/v{{ version }}
+    scripts/verify-npm.sh {{ version }} {{ release_repo }}
     repo={{ release_repo }}; owner="$(tr '[:upper:]' '[:lower:]' <<<"${repo%%/*}")"; for c in relay directory; do gh attestation verify "oci://ghcr.io/$owner/agentconnect-$c:{{ version }}" --repo "$repo"; scripts/verify-signatures.sh image "ghcr.io/$owner/agentconnect-$c:{{ version }}" "$repo" refs/tags/v{{ version }}; done

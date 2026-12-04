@@ -1,11 +1,15 @@
 # Signed release: build artifacts, sign with Sigstore (cosign keyless), attach
-# SLSA build provenance, publish the Python packages to PyPI (trusted
-# publishing) and the relay and directory images to ghcr.io, publish a GitHub
+# SLSA build provenance, publish the Python packages to PyPI and the npm
+# package to the npm registry (trusted publishing for both; npm only once
+# `sdk/web` exists), the relay and directory images to ghcr.io, publish a GitHub
 # Release, then install the published packages on clean machines.
 #
-# workflow_dispatch is the dry run: it runs every build, check and
-# verification, installing from the built files instead of PyPI, and
-# publishes nothing (no PyPI upload, no image push, no GitHub Release).
+# Whether a run publishes depends on its ref, not on how it started: a run on a
+# `v*` tag publishes, whether the tag's push started it or a manual
+# workflow_dispatch on that tag (`--ref vX.Y.Z`). A workflow_dispatch on a
+# branch is the dry run: it runs every build, check and verification,
+# installing from the built files instead of PyPI, and publishes nothing (no
+# PyPI or npm upload, no image push, no GitHub Release).
 name: release
 
 on:
@@ -380,6 +384,83 @@ jobs:
           packages-dir: upload/
           print-hash: true
 
+  # The npm package (`sdk/web`; until it exists, the dry run packs a private
+  # placeholder so this path is exercised, and a tag packs nothing). It is
+  # packed, never published, and none of its lifecycle scripts runs.
+  npm-dist:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      present: ${{ steps.pack.outputs.present }}
+      tag: ${{ steps.pack.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - id: pack
+        name: Pack the npm package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PUBLISH: ${{ needs.version.outputs.publish }}
+        run: python3 scripts/npm_dist.py "$VERSION" npm-dist
+      - if: hashFiles('npm-dist/*.tgz') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-dist
+          path: npm-dist/
+
+  # npm trusted publishing (OIDC): no token is stored anywhere, and npm attaches
+  # provenance naming this workflow and the tag. Runs only on a tag, after the
+  # same checks as the PyPI upload. A pre-release takes the `next` dist-tag,
+  # never `latest`. While there is no `sdk/web`, it does nothing and asks for no
+  # token. npm needs a trusted publisher set up for the package (this
+  # repository, release.yml, environment `npm`, direct publishing allowed), and
+  # no `registry-url` or token in the environment: either would take over from
+  # the OIDC exchange.
+  npm:
+    if: needs.version.outputs.publish == 'true'
+    needs: [version, npm-dist, pypi-dist, image, repro]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: npm
+    permissions:
+      id-token: write
+    steps:
+      - if: needs.npm-dist.outputs.present != 'true'
+        run: echo "no npm package yet (sdk/web); nothing to publish"
+      - if: needs.npm-dist.outputs.present == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-dist
+          path: npm-dist
+      - if: needs.npm-dist.outputs.present == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - if: needs.npm-dist.outputs.present == 'true'
+        name: An npm new enough for trusted publishing (11.5.1)
+        run: |
+          have=$(npm --version)
+          if [[ "$(printf '%s\n11.5.1\n' "$have" | sort -V | head -n1)" != 11.5.1 ]]; then
+            echo "::error::npm $have is older than 11.5.1"
+            exit 1
+          fi
+      - if: needs.npm-dist.outputs.present == 'true'
+        name: Publish with provenance
+        env:
+          TAG: ${{ needs.npm-dist.outputs.tag }}
+        run: |
+          files=(npm-dist/*.tgz)
+          if [[ ${#files[@]} -ne 1 ]]; then echo "::error::expected one npm package, found ${#files[@]}"; exit 1; fi
+          npm publish "${files[0]}" --provenance --access public --tag "$TAG" --ignore-scripts
+
   # One multi-architecture index per image, tagged with the version (no `v`,
   # never `latest`), signed with cosign and attested in the registry.
   image-publish:
@@ -494,7 +575,7 @@ jobs:
 
   release:
     if: needs.version.outputs.publish == 'true'
-    needs: [version, build, pypi, image-publish, notes, repro]
+    needs: [version, build, pypi, npm, image-publish, notes, repro]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
