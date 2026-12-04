@@ -2517,7 +2517,6 @@ class Engine:
             LOG.debug("duplicate_ignored", msg=log.hid(msg_id))
             return
         group_id = env.get("group_id")
-        now = self.now()
         if kind == "knock":
             # Recorded, acked and audited there; silent toward the knocker.
             await self.knocks.on_knock(env)
@@ -2534,12 +2533,11 @@ class Engine:
                     # Sent after our Add but before the Welcome reached us.
                     self._park(group_id, env)
                     return
-                self.store.record_inbox(sender, msg_id, group_id, "dropped", now)
+                # Dropped unprocessed, so nothing checked its sender: no
+                # inbox row takes its (sender, msg_id) (SPEC 7.1).
             else:
                 await self._on_group_message(group, env)
                 return
-        else:
-            self.store.record_inbox(sender, msg_id, group_id, "dropped", now)
         await self._ack(msg_id)
 
     async def _settle_recorded(self, env: dict[str, Any]) -> None:
@@ -2652,7 +2650,8 @@ class Engine:
             self.store.record_inbox(sender, msg_id, group_id, "done", self.now())
             await self._ack(msg_id)
             return
-        self.store.record_inbox(sender, msg_id, group_id, "failed", self.now())
+        # Refused, so its sender is unchecked: no inbox row takes the key
+        # (SPEC 7.1). A redelivery is refused again.
         await self._ack(msg_id)
         LOG.info(
             "message_rejected",
@@ -3033,10 +3032,11 @@ class Engine:
             return
         mismatch = _header_mismatch(env, gid, head)
         if mismatch is not None and head["content_type"] != "commit":
-            # An application message or a proposal is dropped unprocessed. A
-            # commit is still processed (dropping an authenticated commit
-            # would fork us); its epoch mismatch is flagged in _after_commit.
-            self.store.record_inbox(sender, msg_id, group_id, "dropped", self.now())
+            # An application message or a proposal is dropped unprocessed,
+            # with no inbox row: its sender is unchecked, and the key may be
+            # another message's (SPEC 7.1). A commit is still processed
+            # (dropping an authenticated commit would fork us); its epoch
+            # mismatch is flagged in _after_commit.
             await self._ack(msg_id)
             await self.emit(
                 group_id,
@@ -3055,9 +3055,9 @@ class Engine:
             )
         if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch(gid):
             # SPEC 7.1: a proposal is only valid in the current epoch, so an
-            # envelope epoch that differs is dropped (commits are merged and
-            # flagged instead, see _after_commit).
-            self.store.record_inbox(sender, msg_id, group_id, "dropped", self.now())
+            # envelope epoch that differs is dropped, unprocessed and with no
+            # inbox row (commits are merged and flagged instead, see
+            # _after_commit).
             await self._ack(msg_id)
             await self.emit(
                 group_id,

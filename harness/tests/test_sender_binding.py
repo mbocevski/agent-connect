@@ -10,6 +10,8 @@ import base64
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import pytest
+
 from agentconnect_harness.cluster import Node
 from agentconnect_harness.proxy import RelayProxy
 
@@ -66,3 +68,40 @@ async def test_a_relabelled_commit_is_refused_unmerged_and_the_real_one_merged(
     (alert,) = c.adapter.of_type("relay_misbehaviour")
     assert alert.data["reason"] == "sender_mismatch"
     assert not c.adapter.of_type("out_of_sync")
+
+
+def _plant(env: dict[str, Any], how: str) -> dict[str, Any]:
+    """A copy of ``env`` under the same ``(sender, msg_id)`` that the
+    receiver drops before anything checks its sender."""
+    if how == "epoch":
+        return {**env, "epoch": env["epoch"] + 1}
+    if how == "group":
+        return {**env, "group_id": base64.urlsafe_b64encode(bytes(32)).rstrip(b"=").decode()}
+    # A ct that isn't an MLS message: the core refuses it.
+    return {**env, "ct": base64.urlsafe_b64encode(b"\x00" * 64).rstrip(b"=").decode()}
+
+
+@pytest.mark.parametrize("how", ["epoch", "group", "ct"])
+async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
+    group: GroupFixture, malicious_relay: Proxy, how: str
+) -> None:
+    """The occupancy attack: the relay delivers a copy of B's message that
+    the receiver drops before checking its sender (another epoch, a group
+    it isn't in, bytes the core refuses), then B's real message under the
+    same key. The drop records nothing, so the real message is delivered."""
+    (a, b), gid = await group(2)
+    planted: list[str] = []
+
+    def plant(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "deliver" or env.get("kind") != "application":
+            return [frame]
+        planted.append(env["msg_id"])
+        return [{**frame, "env": _plant(env, how)}, frame]
+
+    malicious_relay(a).server_filters.append(plant)
+    b.daemon.send_message(gid, {"text": "from b"})
+    await a.adapter.wait_for(lambda: a.adapter.texts(gid) == ["from b"])
+    await a.idle()
+    assert planted
+    assert a.adapter.texts(gid) == ["from b"]

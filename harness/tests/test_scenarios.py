@@ -172,13 +172,21 @@ async def test_replayed_frames_are_ignored(group: GroupFixture, malicious_relay:
     a.daemon.send_message(gid, {"text": "once"})
     await b.wait_texts(gid, 1)
     proxy = malicious_relay(b)
+    acked: list[str] = []
+
+    def acks(f: dict[str, Any]) -> list[dict[str, Any]]:
+        if f.get("t") == "ack":
+            acked.append(f["msg_id"])
+        return [f]
+
+    proxy.client_filters.append(acks)
     frame = proxy.last_delivered("application")
     await proxy.replay(frame)  # same msg_id: deduplicated
     renamed = {**frame, "env": {**frame["env"], "msg_id": "BBBBBBBBBBBBBBBBBBBBBB"}}
     await proxy.replay(renamed)  # new msg_id, same ciphertext: MLS rejects it
-    await b.wait(
-        lambda: b.daemon.store.inbox_state(a.daemon.mailbox, "BBBBBBBBBBBBBBBBBBBBBB") is not None
-    )
+    await b.wait(lambda: "BBBBBBBBBBBBBBBBBBBBBB" in acked)
+    # Refused, so its sender is unchecked: no row takes the key (SPEC 7.1).
+    assert b.daemon.store.inbox_state(a.daemon.mailbox, "BBBBBBBBBBBBBBBBBBBBBB") is None
     a.daemon.send_message(gid, {"text": "twice"})
     assert await b.wait_texts(gid, 2) == ["once", "twice"]
 

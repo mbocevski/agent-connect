@@ -875,6 +875,12 @@ Envelope = {
   (`sender_mismatch`) at most once per group and epoch. A commit is
   refused too, not merged: the same commit under its real sender is merged
   when it arrives.
+- A receiver records a `(sender, msg_id)` for deduplication only once
+  processing has checked that sender. A message it drops or refuses before
+  then (a malformed envelope, an envelope that disagrees with its MLS
+  header, a proposal for another epoch, a group it isn't in, bytes MLS
+  refuses) leaves no record, so a relay can't take the key a member's real
+  message needs. The frame is acked, and a redelivery is checked again.
 - The relay MUST refuse (`bad_request`) an envelope that carries a field
   its kind doesn't have above: `to` on `commit`, `proposal` or
   `application`, `epoch` on `welcome_wrapped` or `join_request`, `group_id`

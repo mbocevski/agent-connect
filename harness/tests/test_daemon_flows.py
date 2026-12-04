@@ -301,11 +301,23 @@ async def test_misbehaviour_on_epoch_and_unknown_traffic(
             "ct": "AAAA",
         },
     ]
+    acked: set[str] = set()
+
+    def acks(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "ack":
+            acked.add(frame["msg_id"])
+        return [frame]
+
+    proxy.client_filters.append(acks)
     for env in junk:
         await proxy.inject({"t": "deliver", "env": env})
     await proxy.inject({"t": "pong"})
     await proxy.inject({"t": "queue_overflow", "group_id": "unknown", "msg_id": "x"})
-    await b.wait(lambda: b.daemon.store.inbox_state(mb, "J7" + "A" * 20) is not None)
+    await b.wait(lambda: "J7" + "A" * 20 in acked)
+    # Dropped before anything checked their sender: no inbox row takes
+    # those keys from a's real messages (SPEC 7.1).
+    for n in (1, 7):
+        assert b.daemon.store.inbox_state(mb, f"J{n}" + "A" * 20) is None
     a.daemon.send_message(gid, {"text": "fine"})
     assert await b.wait_texts(gid, 1) == ["fine"]
     assert not b.daemon.group_info(gid)["out_of_sync"]
