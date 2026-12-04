@@ -760,7 +760,9 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "directories",
         "`https://<host>`",
         "Where the daemon sends the directory's requests. `https://`, or `http://` "
-        "for a loopback directory only. It is never taken from a listing.",
+        "for a loopback directory only. An `https://` host must be one the daemon may "
+        "dial: not `localhost`, nor a loopback, private, link-local or zoned IPv6 "
+        "address. It is never taken from a listing.",
         kind="string",
     ),
     ConfigKey(
