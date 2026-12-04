@@ -8,7 +8,8 @@
 //! and a Welcome have handlers of their own. A group message goes to its
 //! group if this instance holds the group and it is active; one for a group
 //! this instance may be about to join is parked until the Welcome arrives;
-//! anything else is recorded as dropped and acked.
+//! anything else is acked with no inbox row: nothing checked its sender,
+//! and the key may be another message's (SPEC §7.1).
 
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{MessageHeader, MessageKind};
@@ -34,7 +35,8 @@ pub enum Route {
     Park(String),
     /// A message of an active group this instance holds.
     Group(String),
-    /// Recorded as dropped and acked.
+    /// Acked, with no inbox row: nothing checked its sender, so the
+    /// `(sender, msg_id)` key may be another message's (SPEC §7.1).
     Dropped,
 }
 
@@ -60,12 +62,10 @@ pub fn route(env: &Value, lookups: &dyn Lookups) -> Route {
     if let Some(problem) = envelope::problem(env) {
         return Route::Malformed(problem);
     }
-    // Well formed: the ids and the kind are strings.
-    let (sender, msg_id) = (
-        text(env, "sender").unwrap_or_default(),
-        text(env, "msg_id").unwrap_or_default(),
-    );
-    if let Some(state) = lookups.inbox_state(sender, msg_id) {
+    // Well formed: the ids and the kind are strings. A Welcome, a join
+    // request and a knock are keyed in their own key spaces.
+    let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
+    if let Some(state) = lookups.inbox_state(&sender, &msg_id) {
         return Route::Recorded(state);
     }
     match text(env, "kind").unwrap_or_default() {
@@ -93,9 +93,10 @@ pub enum BeforeCore {
     /// Its MLS header doesn't parse: the core refused it.
     Rejected,
     /// Its envelope disagrees with its header (the reason), and it isn't a
-    /// commit: recorded as dropped, acked, and `relay_misbehaviour`.
+    /// commit: acked with no inbox row, and `relay_misbehaviour`
+    /// ([`header_cause`]).
     Dropped(&'static str),
-    /// A proposal whose epoch isn't the group's: recorded as dropped,
+    /// A proposal whose epoch isn't the group's: acked with no inbox row,
     /// acked, and `relay_misbehaviour` (`epoch_mismatch`). `flagged`: its
     /// header, a commit's, named another group, reported first.
     OutOfEpoch {
@@ -110,6 +111,8 @@ pub enum BeforeCore {
         ct: Vec<u8>,
         /// Whether `group_mismatch` is reported first.
         flagged: bool,
+        /// The sender the core checks the MLS sender against (SPEC §7.1).
+        sender: String,
     },
 }
 
@@ -155,7 +158,55 @@ pub fn before_core<E>(
     {
         return BeforeCore::OutOfEpoch { flagged };
     }
-    BeforeCore::Process { ct, flagged }
+    BeforeCore::Process {
+        ct,
+        flagged,
+        sender: text(env, "sender").unwrap_or_default().to_owned(),
+    }
+}
+
+/// The alert's cause for a group envelope that disagrees with its MLS
+/// header (`header_mismatch/{group}/{mismatch}/{epoch}`, SPEC §7.1): from
+/// the group and the epoch this instance holds, never the message.
+#[must_use]
+pub fn header_cause(group_id: &str, mismatch: &str, epoch: u64) -> String {
+    format!("header_mismatch/{group_id}/{mismatch}/{epoch}")
+}
+
+/// The alert's cause for a proposal of another epoch
+/// (`proposal_epoch/{group}/{epoch}`).
+#[must_use]
+pub fn proposal_cause(group_id: &str, epoch: u64) -> String {
+    format!("proposal_epoch/{group_id}/{epoch}")
+}
+
+/// What a message the core refused means (`_on_group_message`, around
+/// `client.process`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Another member's message under the envelope's sender (SPEC §7.1):
+    /// the core changed nothing; acked, `relay_misbehaviour`
+    /// (`sender_mismatch`) with this cause, and no inbox row, so the real
+    /// message may still come.
+    SenderMismatch {
+        /// `sender_mismatch/{group}/{epoch}`, from the epoch this instance
+        /// holds.
+        cause: String,
+    },
+    /// Any other refusal (`_rejected`).
+    Rejected,
+}
+
+/// What the core's refusal of kind `kind` means for a message of the group
+/// `group_id`, at the epoch this instance holds.
+#[must_use]
+pub fn refused(kind: Option<&str>, group_id: &str, epoch: u64) -> Refused {
+    if kind == Some("sender_mismatch") {
+        return Refused::SenderMismatch {
+            cause: format!("sender_mismatch/{group_id}/{epoch}"),
+        };
+    }
+    Refused::Rejected
 }
 
 /// The runtime's side of finishing a processed group message.
