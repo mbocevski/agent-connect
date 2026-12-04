@@ -1,0 +1,227 @@
+//! The typed store reads what the Python store wrote, in the data directory
+//! the Python runtime made (`testdata/data-dir/`), writes rows the Python
+//! store reads the same way, and names only columns the Python schema has
+//! (ADR-011, phase 2: the schema stays the Python store's).
+
+use std::path::{Path, PathBuf};
+
+use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
+use agentconnect_runtime::platform::{
+    KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Storage, StorageError,
+};
+use agentconnect_runtime::store::{Store, groups, kv, members};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// The fixture's database key, as `scripts/gen_data_dir_fixture.py` derives it.
+const DB_KEY_LABEL: &[u8] = b"agentconnect/test/data-dir-db-key";
+
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(name)
+}
+
+fn expected() -> Value {
+    serde_json::from_str(&std::fs::read_to_string(testdata("data-dir.json")).unwrap()).unwrap()
+}
+
+/// The fixture's daemon database, a copy, behind the typed store.
+fn open() -> (tempfile::TempDir, Store<SqlCipherStorage>) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["mls.sqlite3", "daemon.sqlite3"] {
+        std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
+    }
+    let keys = MemoryKeyStore::new();
+    keys.put(DB_KEY, &Sha256::digest(DB_KEY_LABEL)).unwrap();
+    let data = DataDir::open(dir.path(), &keys).unwrap();
+    (dir, Store::new(data.daemon))
+}
+
+fn columns(store: &Store<SqlCipherStorage>, table: &str) -> Vec<String> {
+    store
+        .transaction(|tx| tx.query(&format!("PRAGMA table_info({table})"), &[]))
+        .unwrap()
+        .into_iter()
+        .map(|r| match &r[1] {
+            SqlValue::Text(name) => name.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn every_column_read_is_in_the_python_schema() {
+    let (_dir, store) = open();
+    let have = columns(&store, "groups");
+    // The groups row reads every column the Python store has, in its order.
+    assert_eq!(have, groups::COLUMNS);
+    let have = columns(&store, "members");
+    for column in members::COLUMNS {
+        assert!(have.iter().any(|c| c == column), "members.{column}");
+    }
+    assert_eq!(columns(&store, "kv"), ["key", "value"]);
+}
+
+#[test]
+fn the_group_the_python_runtime_made_reads_as_its_row() {
+    let (_dir, store) = open();
+    let want = expected();
+    let gid = want["group_id"].as_str().unwrap();
+    let group = store.group(gid).unwrap().unwrap();
+    assert_eq!(group.group_id, gid);
+    assert_eq!(group.name, want["name"].as_str().unwrap());
+    assert_eq!(group.purpose, want["purpose"].as_str().unwrap());
+    assert_eq!(group.epoch, want["epoch"].as_i64().unwrap());
+    assert_eq!(group.status, "active");
+    assert!(!group.out_of_sync && !group.hidden && !group.tier);
+    assert_eq!(group.policy["owner"], want["identity"]);
+    assert_eq!(store.groups().unwrap(), vec![group]);
+    assert_eq!(store.group("no-such-group").unwrap(), None);
+    let members = store.members(gid).unwrap();
+    let identities: Vec<_> = members.iter().map(|m| m.identity.as_str()).collect();
+    assert_eq!(identities, [want["identity"].as_str().unwrap()]);
+    assert_eq!(members[0].role, "owner");
+}
+
+#[test]
+fn kv_rows_round_trip_and_a_transaction_keeps_all_or_nothing() {
+    let (_dir, store) = open();
+    assert_eq!(store.kv_get("phase2/test").unwrap(), None);
+    store.kv_set("phase2/test", "one").unwrap();
+    store.kv_set("phase2/test", "two").unwrap();
+    assert_eq!(store.kv_get("phase2/test").unwrap().as_deref(), Some("two"));
+    // Two writes in one transaction that fails: neither is kept.
+    let failed: Result<(), StorageError> = store.transaction(|tx| {
+        kv::set(tx, "phase2/a", "x")?;
+        kv::set(tx, "phase2/b", "y")?;
+        Err(StorageError::Aborted("test".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(store.kv_get("phase2/a").unwrap(), None);
+    assert_eq!(store.kv_get("phase2/b").unwrap(), None);
+}
+
+/// Rows as the Python store writes them (JSON in TEXT, 0 and 1 for
+/// booleans, NULL for absent options) read back as their types; one it
+/// would never write is an error, never a guess.
+#[test]
+fn rows_decode_the_python_stores_encodings_and_refuse_others() {
+    let (_dir, store) = open();
+    let gid = expected()["group_id"].as_str().unwrap().to_owned();
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE groups SET hidden = 1, origin = ?, adapters = ?, out_of_sync = 1, \
+                 out_of_sync_reason = 'welcome_failed' WHERE group_id = ?",
+                &[
+                    SqlValue::Text(r#"{"kind":"knock","directory":"d","name":"n"}"#.into()),
+                    SqlValue::Text(r#"["a2a","sse"]"#.into()),
+                    SqlValue::Text(gid.clone()),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO members (group_id, identity, display_name, role, verified, \
+                 instances, verified_epoch) VALUES (?, 'ac:v0:peer', NULL, 'member', 0, \
+                 '[{\"instance_id\":\"00\"}]', 3)",
+                &[SqlValue::Text(gid.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let group = store.group(&gid).unwrap().unwrap();
+    assert!(group.hidden && group.out_of_sync);
+    assert_eq!(group.out_of_sync_reason.as_deref(), Some("welcome_failed"));
+    assert_eq!(
+        group.origin,
+        Some(json!({"kind": "knock", "directory": "d", "name": "n"}))
+    );
+    assert_eq!(
+        group.adapters,
+        Some(vec!["a2a".to_owned(), "sse".to_owned()])
+    );
+    let peer = store
+        .members(&gid)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.identity == "ac:v0:peer")
+        .unwrap();
+    // Unverified: no verified epoch, whatever the column holds (as Python).
+    assert_eq!((peer.verified, peer.verified_epoch), (false, None));
+    assert_eq!(peer.instances, [json!({"instance_id": "00"})]);
+
+    for bad in [
+        "hidden = 2",
+        "policy = 'not json'",
+        "adapters = '{\"a\":1}'",
+        "epoch = 'x'",
+        "name = X'41'",
+    ] {
+        let (_d, fresh) = open();
+        fresh
+            .transaction(|tx| {
+                tx.execute(
+                    &format!("UPDATE groups SET {bad} WHERE group_id = ?"),
+                    &[SqlValue::Text(gid.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        assert!(
+            matches!(fresh.group(&gid), Err(StorageError::Backend(_))),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn table_functions_compose_in_one_transaction() {
+    let (_dir, store) = open();
+    let gid = expected()["group_id"].as_str().unwrap().to_owned();
+    let (group, owner) = store
+        .transaction(|tx| {
+            kv::set(tx, "phase2/seen", "1")?;
+            let group = groups::get(tx, &gid)?;
+            let members = members::of(tx, &gid)?;
+            Ok((group, members))
+        })
+        .unwrap();
+    assert!(group.is_some());
+    assert_eq!(owner.len(), 1);
+    assert_eq!(store.kv_get("phase2/seen").unwrap().as_deref(), Some("1"));
+}
+
+#[test]
+fn a_verified_member_keeps_its_epoch_and_bad_instances_are_refused() {
+    let (_dir, store) = open();
+    let gid = expected()["group_id"].as_str().unwrap().to_owned();
+    let add = |instances: &str| {
+        store
+            .storage()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO members (group_id, identity, role, verified, \
+                     instances, verified_epoch) VALUES (?, 'ac:v0:v', 'member', 1, ?, 7)",
+                    &[
+                        SqlValue::Text(gid.clone()),
+                        SqlValue::Text(instances.into()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+    };
+    add("[]");
+    let verified = store
+        .members(&gid)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.identity == "ac:v0:v")
+        .unwrap();
+    assert_eq!(
+        (verified.verified, verified.verified_epoch),
+        (true, Some(7))
+    );
+    add("{}");
+    assert!(matches!(store.members(&gid), Err(StorageError::Backend(_))));
+}

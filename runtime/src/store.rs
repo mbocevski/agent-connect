@@ -1,0 +1,373 @@
+//! The runtime's records, typed: the tables of `daemon.sqlite3` as the
+//! Python store (`agentconnect.store`) defines them, read and written
+//! through the [`Storage`] seam (ADR-011, phase 2).
+//!
+//! The schema is the Python store's and stays frozen while both runtimes
+//! exist: this module never creates or migrates a table, it reads and
+//! writes the columns the Python store made (`testdata/store-schema.json`;
+//! [`crate::data_dir::DataDir`] refuses any other version). Each engine path
+//! adds its own tables here as it is ported, with the Python store's names,
+//! column lists and encodings (JSON in TEXT columns, booleans as 0 and 1).
+//!
+//! Every table has free functions over a [`Tx`], so a path composes reads
+//! and writes in one transaction (ADR-004), and [`Store`] wraps each in a
+//! transaction of its own for a caller that needs just that one.
+
+use serde_json::Value;
+
+use crate::platform::{SqlValue, Storage, StorageError, Tx};
+
+/// A row the store couldn't read as its table's type: a column the Python
+/// store would never write so.
+fn bad(what: &str) -> StorageError {
+    StorageError::Backend(format!("unreadable row: {what}"))
+}
+
+fn text(v: &SqlValue, what: &str) -> Result<String, StorageError> {
+    match v {
+        SqlValue::Text(s) => Ok(s.clone()),
+        _ => Err(bad(what)),
+    }
+}
+
+fn opt_text(v: &SqlValue, what: &str) -> Result<Option<String>, StorageError> {
+    match v {
+        SqlValue::Null => Ok(None),
+        other => text(other, what).map(Some),
+    }
+}
+
+fn int(v: &SqlValue, what: &str) -> Result<i64, StorageError> {
+    match v {
+        SqlValue::Integer(n) => Ok(*n),
+        _ => Err(bad(what)),
+    }
+}
+
+fn opt_int(v: &SqlValue, what: &str) -> Result<Option<i64>, StorageError> {
+    match v {
+        SqlValue::Null => Ok(None),
+        other => int(other, what).map(Some),
+    }
+}
+
+/// A boolean as the Python store writes one: 0 or 1.
+fn flag(v: &SqlValue, what: &str) -> Result<bool, StorageError> {
+    match int(v, what)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(bad(what)),
+    }
+}
+
+/// A JSON document in a TEXT column.
+fn json(v: &SqlValue, what: &str) -> Result<Value, StorageError> {
+    serde_json::from_str(&text(v, what)?).map_err(|_| bad(what))
+}
+
+fn opt_json(v: &SqlValue, what: &str) -> Result<Option<Value>, StorageError> {
+    match v {
+        SqlValue::Null => Ok(None),
+        other => json(other, what).map(Some),
+    }
+}
+
+fn t(s: &str) -> SqlValue {
+    SqlValue::Text(s.to_owned())
+}
+
+/// The `kv` table: small values the runtime keeps by name.
+pub mod kv {
+    use super::{SqlValue, StorageError, Tx, t, text};
+
+    /// The value kept under `key`, if any.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn get(tx: &dyn Tx, key: &str) -> Result<Option<String>, StorageError> {
+        let rows = tx.query("SELECT value FROM kv WHERE key = ?", &[t(key)])?;
+        rows.first().map(|r| text(&r[0], "kv.value")).transpose()
+    }
+
+    /// Keep `value` under `key`, replacing what was there.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn set(tx: &mut dyn Tx, key: &str, value: &str) -> Result<(), StorageError> {
+        tx.execute(
+            "INSERT INTO kv (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            &[t(key), SqlValue::Text(value.to_owned())],
+        )
+        .map(drop)
+    }
+}
+
+/// A row of `groups` (`agentconnect.store.GroupRow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupRow {
+    /// The group's id (b64url).
+    pub group_id: String,
+    /// Its name.
+    pub name: String,
+    /// What it is for.
+    pub purpose: String,
+    /// `ac_group_policy`, as the core last gave it (SPEC §9.1).
+    pub policy: Value,
+    /// The one adapter a group was bound to before `adapters`; kept, not read.
+    pub adapter: String,
+    /// `active`, or how it ended.
+    pub status: String,
+    /// Whether this instance's view fell out of sync, and why.
+    pub out_of_sync: bool,
+    /// Why it is out of sync.
+    pub out_of_sync_reason: Option<String>,
+    /// The MLS epoch this instance is at.
+    pub epoch: i64,
+    /// When it was created or joined (unix seconds).
+    pub created_at: i64,
+    /// When this instance last committed (unix seconds).
+    pub last_own_commit_at: i64,
+    /// Messages since that commit (SPEC §3.1 cadence).
+    pub msgs_since_commit: i64,
+    /// Not the agent's to see (an approved knock's group until the knocker is in).
+    pub hidden: bool,
+    /// Where the group came from (`{"kind": "knock", ...}`).
+    pub origin: Option<Value>,
+    /// The adapters the human pinned it to; `None`: the config's.
+    pub adapters: Option<Vec<String>>,
+    /// A restricted tier's group (ADR-007 Decision 6).
+    pub tier: bool,
+}
+
+/// The `groups` table.
+pub mod groups {
+    use super::{
+        GroupRow, SqlValue, StorageError, Tx, bad, flag, int, json, opt_json, opt_text, t, text,
+    };
+
+    /// The columns, in the order [`GroupRow`] reads them
+    /// (`agentconnect.store.GROUP_COLUMNS`).
+    pub const COLUMNS: [&str; 16] = [
+        "group_id",
+        "name",
+        "purpose",
+        "policy",
+        "adapter",
+        "status",
+        "out_of_sync",
+        "out_of_sync_reason",
+        "epoch",
+        "created_at",
+        "last_own_commit_at",
+        "msgs_since_commit",
+        "hidden",
+        "origin",
+        "adapters",
+        "tier",
+    ];
+
+    fn row(r: &[SqlValue]) -> Result<GroupRow, StorageError> {
+        let adapters = match opt_json(&r[14], "groups.adapters")? {
+            None => None,
+            Some(v) => {
+                Some(serde_json::from_value::<Vec<String>>(v).map_err(|_| bad("groups.adapters"))?)
+            }
+        };
+        Ok(GroupRow {
+            group_id: text(&r[0], "groups.group_id")?,
+            name: text(&r[1], "groups.name")?,
+            purpose: text(&r[2], "groups.purpose")?,
+            policy: json(&r[3], "groups.policy")?,
+            adapter: text(&r[4], "groups.adapter")?,
+            status: text(&r[5], "groups.status")?,
+            out_of_sync: flag(&r[6], "groups.out_of_sync")?,
+            out_of_sync_reason: opt_text(&r[7], "groups.out_of_sync_reason")?,
+            epoch: int(&r[8], "groups.epoch")?,
+            created_at: int(&r[9], "groups.created_at")?,
+            last_own_commit_at: int(&r[10], "groups.last_own_commit_at")?,
+            msgs_since_commit: int(&r[11], "groups.msgs_since_commit")?,
+            hidden: flag(&r[12], "groups.hidden")?,
+            origin: opt_json(&r[13], "groups.origin")?,
+            adapters,
+            tier: flag(&r[15], "groups.tier")?,
+        })
+    }
+
+    fn select(filter: &str) -> String {
+        format!("SELECT {} FROM groups {filter}", COLUMNS.join(", "))
+    }
+
+    /// The group `group_id`, if this instance holds it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`], also for a row the Python store wouldn't
+    /// write.
+    pub fn get(tx: &dyn Tx, group_id: &str) -> Result<Option<GroupRow>, StorageError> {
+        let rows = tx.query(&select("WHERE group_id = ?"), &[t(group_id)])?;
+        rows.first().map(|r| row(r)).transpose()
+    }
+
+    /// Every group, oldest first (as `Store.groups`).
+    ///
+    /// # Errors
+    ///
+    /// As [`get`].
+    pub fn all(tx: &dyn Tx) -> Result<Vec<GroupRow>, StorageError> {
+        tx.query(&select("ORDER BY created_at"), &[])?
+            .iter()
+            .map(|r| row(r))
+            .collect()
+    }
+}
+
+/// A row of `members` (`agentconnect.store.MemberRow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemberRow {
+    /// The member's identity (`ac:v0:...`).
+    pub identity: String,
+    /// The name it gave, if any.
+    pub display_name: Option<String>,
+    /// `owner`, `admin` or `member`.
+    pub role: String,
+    /// Whether this instance's human verified it.
+    pub verified: bool,
+    /// Its instances, as the Python store keeps them (`instance_id`,
+    /// `mailbox_id`, `joined_epoch`, ...).
+    pub instances: Vec<Value>,
+    /// The epoch whose short code was compared, while verified.
+    pub verified_epoch: Option<i64>,
+}
+
+/// The `members` table.
+pub mod members {
+    use super::{MemberRow, StorageError, Tx, bad, flag, json, opt_int, opt_text, t, text};
+    use serde_json::Value;
+
+    /// The columns [`MemberRow`] reads.
+    pub const COLUMNS: [&str; 6] = [
+        "identity",
+        "display_name",
+        "role",
+        "verified",
+        "instances",
+        "verified_epoch",
+    ];
+
+    /// The group's members, by identity (as `Store.members`). A member
+    /// that isn't verified reads with no `verified_epoch`, whatever the
+    /// column holds, as the Python store reads it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`], also for a row the Python store wouldn't
+    /// write.
+    pub fn of(tx: &dyn Tx, group_id: &str) -> Result<Vec<MemberRow>, StorageError> {
+        let sql = format!(
+            "SELECT {} FROM members WHERE group_id = ? ORDER BY identity",
+            COLUMNS.join(", ")
+        );
+        tx.query(&sql, &[t(group_id)])?
+            .iter()
+            .map(|r| {
+                let verified = flag(&r[3], "members.verified")?;
+                let Value::Array(instances) = json(&r[4], "members.instances")? else {
+                    return Err(bad("members.instances"));
+                };
+                Ok(MemberRow {
+                    identity: text(&r[0], "members.identity")?,
+                    display_name: opt_text(&r[1], "members.display_name")?,
+                    role: text(&r[2], "members.role")?,
+                    verified,
+                    instances,
+                    verified_epoch: if verified {
+                        opt_int(&r[5], "members.verified_epoch")?
+                    } else {
+                        None
+                    },
+                })
+            })
+            .collect()
+    }
+}
+
+/// The typed store over a [`Storage`]: each table's functions in a
+/// transaction of their own. A path that needs several in one transaction
+/// calls [`Store::transaction`] and the table modules' functions.
+#[derive(Debug)]
+pub struct Store<S> {
+    storage: S,
+}
+
+impl<S: Storage> Store<S> {
+    /// The store over `storage` (a data directory's `daemon.sqlite3`,
+    /// already checked by [`crate::data_dir::DataDir::open`]).
+    pub fn new(storage: S) -> Self {
+        Self { storage }
+    }
+
+    /// The storage underneath.
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    /// Run `f` as one transaction (see [`Storage::transaction`]).
+    ///
+    /// # Errors
+    ///
+    /// What `f` returned, or [`StorageError::Backend`].
+    pub fn transaction<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        self.storage.transaction(f)
+    }
+
+    /// [`kv::get`].
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError> {
+        self.transaction(|tx| kv::get(tx, key))
+    }
+
+    /// [`kv::set`].
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn kv_set(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        self.transaction(|tx| kv::set(tx, key, value))
+    }
+
+    /// [`groups::get`].
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn group(&self, group_id: &str) -> Result<Option<GroupRow>, StorageError> {
+        self.transaction(|tx| groups::get(tx, group_id))
+    }
+
+    /// [`groups::all`].
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn groups(&self) -> Result<Vec<GroupRow>, StorageError> {
+        self.transaction(|tx| groups::all(tx))
+    }
+
+    /// [`members::of`].
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn members(&self, group_id: &str) -> Result<Vec<MemberRow>, StorageError> {
+        self.transaction(|tx| members::of(tx, group_id))
+    }
+}
