@@ -226,11 +226,22 @@ def whole_request(token: str, path: str = "/v0/status", accept: str = "") -> byt
 
 @pytest.mark.parametrize("n", [12, 24, 40, 60])
 async def test_one_users_requests_that_arrive_together_all_get_through(
-    cluster: Cluster, agent_dir: Path, rng: random.Random, n: int
+    cluster: Cluster,
+    agent_dir: Path,
+    rng: random.Random,
+    n: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Whole requests from one agent user that arrive together, as an SDK's
     parallel calls do, are all answered, though there are more of them
-    than that user may have unfinished at once."""
+    than that user may have unfinished at once.
+
+    The test pins that design property, not the runner's speed: past a limit a
+    new connection closes an unfinished one that has waited ``EVICT_AFTER``
+    (0.5 s), and a slow runner (60 requests read by a loaded event loop) can
+    take that long to reach the headers of an early one. The wait is raised
+    here so a burst is never refused for it; the eviction tests keep theirs."""
+    monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 60.0)
     server, _peer = await isolated(cluster, agent_dir, (_uid(rng),))
     token = api_token(server, "agent")
     socks = []
