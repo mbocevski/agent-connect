@@ -70,8 +70,11 @@ message links that run), says which and why, and doesn't start the ones after
 it. It adds no way around a gate. Without a queue the rebase runs in the
 worktree that has the PR's branch, or in a temporary one under `target/` when
 none does, so run it where your signing key is unlocked, and expect the
-`pre-push` hook's test run for each PR it rebases; with one it rebases and
-pushes nothing and needs no signing key.
+`pre-push` hook's test run for each PR it rebases (with a shared cargo target,
+`CARGO_TARGET_DIR`, it first cleans the workspace's own artifacts there, so the
+tests never run a binary that another checkout built, perhaps one that has since
+been removed: `scripts/clean-workspace-artifacts.sh`); with a queue it rebases
+and pushes nothing and needs no signing key.
 
 A job that never started, cancelled with no runner and no step because GitHub
 had none to give it, doesn't stop the train at once: it re-runs that run's

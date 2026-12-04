@@ -19,6 +19,9 @@
 # The rebase (no queue) runs in the worktree that has the PR's branch, or in a
 # temporary one under target/ when none does, since update-branch signs locally.
 # A rebase that stops on a conflict is aborted, so the branch stays as it was.
+# Before each rebase the workspace's artifacts in a shared cargo target
+# (CARGO_TARGET_DIR) are cleaned, so the push's tests never run a binary another
+# checkout built (scripts/clean-workspace-artifacts.sh).
 #
 # Two waits are shorter, both for pending CodeQL checks that scan nothing the
 # PR changes: for a PR that changes only documents, none are waited for; for one
@@ -138,7 +141,11 @@ update_branch() {
     if ! (
         cd "$checkout"
         [[ -z "$temp_worktree" ]] || export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
-        just update-branch "$pr"
+        # A target shared between checkouts keeps what other (maybe removed)
+        # checkouts built there, and the push's tests would run it: forget the
+        # workspace's own artifacts first (see the script).
+        # (Chained: errexit is off inside this `if`, and a failed clean must stop it.)
+        "$here/clean-workspace-artifacts.sh" . && just update-branch "$pr"
     ) >"$log" 2>&1 </dev/null; then
         if rebase_in_progress; then
             git -C "$checkout" rebase --abort >/dev/null 2>&1 || true
