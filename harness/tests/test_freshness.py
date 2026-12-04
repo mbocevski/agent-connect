@@ -4,6 +4,7 @@ content a stale member holds back."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from typing import Any
@@ -12,7 +13,7 @@ import pytest
 
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.runtime.errors import ApiError
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.proxy import Frame, RelayProxy
 
 Proxy = Callable[[Node], RelayProxy]
@@ -535,3 +536,54 @@ async def test_the_human_confirms_an_introduction_into_a_stale_group(cluster: Cl
     assert "stale" in sent["warning"]
     # Not held while stale: it leaves b's outbox.
     await b.wait(lambda: not b.daemon.store.outbox())
+
+
+@pytest.mark.parametrize("older_state", [False, True])
+async def test_a_member_forked_by_a_false_accepted_goes_stale(
+    cluster: Cluster, malicious_relay: Proxy, older_state: bool
+) -> None:
+    """The relay withholds a's commit from everyone and answers `accepted`:
+    a merges alone and moves on, and the others stay in the old epoch. a
+    still reads their old-epoch beacons in the grace window, but one that
+    arrives past the in-flight allowance (S) earns no new credit: within
+    2T + S, a is stale and told. The others, still k strong, stay fresh.
+    With a state stored before the rule (no entry time), the allowance runs
+    from the first old-epoch beacon."""
+    nodes, gid = await cluster.group(4)
+    a, b, c, d = nodes
+    await turn_on(cluster, a, gid, nodes)
+    await tick(cluster, nodes, gid, T)
+    for n in nodes:
+        await n.wait(lambda n=n: not stale(n, gid))
+    told = {n.me: len(events(n, "group_stale")) for n in nodes}
+    proxy = malicious_relay(a)
+    withheld: dict[str, str] = {}
+    sent = asyncio.Event()
+
+    def client(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if not withheld and frame.get("t") == "send" and env.get("kind") == "commit":
+            withheld["msg_id"] = env["msg_id"]
+            sent.set()
+            return []  # no other member ever gets it
+        return [frame]
+
+    proxy.client_filters.append(client)
+    epoch = a.epoch(gid)
+    a.daemon.update(gid)
+    await asyncio.wait_for(sent.wait(), WAIT)
+    await proxy.inject({"t": "accepted", "msg_id": withheld["msg_id"]})
+    await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    if older_state:
+        key = f"freshness/{gid}"
+        saved = json.loads(a.daemon.store.kv_get(key) or "{}")
+        del saved["entered"]
+        a.daemon.store.kv_set(key, json.dumps(saved))
+    await tick(cluster, nodes, gid, 2 * T + T // 2 + STEP)
+    assert [n.epoch(gid) for n in (b, c, d)] == [epoch] * 3
+    assert stale(a, gid)
+    assert len(events(a, "group_stale")) == told[a.me] + 1
+    assert not any(stale(n, gid) for n in (b, c, d))
+    assert {n.me: len(events(n, "group_stale")) for n in (b, c, d)} == {
+        n.me: told[n.me] for n in (b, c, d)
+    }

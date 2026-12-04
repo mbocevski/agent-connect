@@ -1378,6 +1378,13 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     pending commit as sent. The sender MUST keep a hash of the sent bytes
     with the pending commit to check this.
 
+  Both come from the relay. A relay can make a commit look accepted to its
+  sender alone: answer `accepted` and withhold the fan-out. The sender then
+  moves to the next epoch by itself and the others stay behind, a partition
+  of the group. Nothing in band prevents it (RFC 9750 §5.2); freshness
+  (§9.5, the old-epoch rule) makes the sender stale, and SAS (§11) shows the
+  two views differ.
+
   An MLS member can't decrypt its own `PrivateMessage`, and its sender data
   is encrypted under a key every member holds, so "the header names my
   leaf" proves nothing: it may be a stale commit of the sender's or a
@@ -2202,6 +2209,16 @@ With `freshness = {"interval": T, "identities": k}`:
   previous epoch that still counts goes on counting after a commit. A
   legitimate commit therefore makes nobody stale, and a commit that the
   relay shows one member alone gives that member no fresh start.
+- **Old-epoch beacons earn no new credit.** A beacon sealed in an epoch
+  older than the group's current epoch, which an instance can still read in
+  the grace window (§8.3), counts only if it arrives within `S` of the
+  instance entering its current epoch: beacons in flight across a commit.
+  Later ones are not counted. Credit earned before the epoch change keeps
+  its `2T`. Without this, a member the relay moved on alone (a forged
+  `accepted`, §8.3) would stay fresh on the others' old-epoch beacons; with
+  it, it is stale within about `2T + S`. `S` is enough for beacons in
+  flight: an honest member beacons in the new epoch within `T` of
+  processing the commit, and the credit from before still covers `2T`.
 - **Countable identities.** An identity counts toward `k` only if it was a
   member when this instance was last fresh. An identity added since becomes
   countable only once this instance has been fresh again without it: once,

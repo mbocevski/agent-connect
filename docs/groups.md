@@ -780,6 +780,11 @@ while beacons from at least `K` other identities arrived within the last
 - The window spans epochs: a commit doesn't reset it, so a legitimate
   commit makes nobody stale, and one the relay shows a single member gives
   it nothing.
+- A beacon from the epoch before this member's counts only if it arrives
+  within `T/2` of this member's epoch change. A relay that answers
+  `accepted` for your commit but never passes it on moves you on alone;
+  the others' beacons from the old epoch then stop counting, and you go
+  stale within about `2.5T`.
 - Only members from when this member was last fresh count. A member that
   joined since counts once this member has been fresh again without it, so
   an identity an attacker adds (even through your own daemon's
