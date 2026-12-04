@@ -5581,7 +5581,7 @@ class Engine:
         self.store.update_outbox(row.seq, payload=payload)
         return self.store.group(group.group_id) or group
 
-    async def _run_commit(self, row: OutboxRow, group: GroupRow) -> str:  # noqa: PLR0911
+    async def _run_commit(self, row: OutboxRow, group: GroupRow) -> str:
         """Build, send and confirm the row's commit. A cadence Update runs
         inside its message's row, and its refusals count toward its own row."""
         gid = unb64(group.group_id)
@@ -5608,37 +5608,25 @@ class Engine:
                 try:
                     await self._request({"t": "send", "env": env}, str(env["msg_id"]))
                 except RelayError as e:
-                    if e.code in RETRYABLE_RELAY_ERRORS:
+                    merged = self._own_commit_merged(env)
+                    if e.code in RETRYABLE_RELAY_ERRORS and not merged:
                         # SPEC 8.3: resend the same bytes under the same
                         # msg_id; the relay didn't take it (a rejected send
                         # doesn't consume its msg_id). After a backoff.
                         LOG.info("commit_retry", code=e.code)
                         self._refused_for_now(row.seq, group.group_id, e.code)
                         break
-                    with contextlib.suppress(ac.AgentConnectError):
-                        self.client.discard_pending_commit(gid)
-                    built_epoch = int(env["epoch"])
-                    payload.pop("env")
-                    payload.pop("welcome", None)
-                    self.store.update_outbox(row.seq, payload=payload)
-                    if e.code != "epoch_conflict":
-                        LOG.info("commit_rejected", code=e.code)
-                        self._fail_codes[row.seq] = e.code
-                        self._fail_intent(intent, e.code)
-                        await self.on_group_refused(group.group_id, e.code)
-                        return "failed"
-                    LOG.info("epoch_conflict", group=log.hid(group.group_id))
-                    # In the row: every lane waits, usually only until the
-                    # winning commit (already on its way) is processed.
-                    await self._await_epoch(group.group_id, built_epoch)
-                    current = self.store.outbox_row(row.seq)
-                    if current is None or current.state != "queued":
-                        # Failed from outside meanwhile (a removal the human
-                        # abandoned, say): nothing is rebuilt or sent, and
-                        # nobody is told twice.
-                        self._fail_codes[row.seq] = BENIGN
-                        return "failed" if current is None else current.state
-                    continue
+                    if not merged:
+                        ended = await self._discard_refused(row, group, payload, e.code)
+                        if ended is None:
+                            continue  # built again
+                        return ended
+                    # Its fan-out copy merged it while the relay's answer said
+                    # no. The group has moved: it is finished as accepted, so
+                    # nothing is discarded or built again, and an Add's Welcome
+                    # goes out (SPEC 8.3).
+                    if e.code not in RETRYABLE_RELAY_ERRORS:
+                        await self._report_refused_delivery(env, e.code)
                 await self._confirm_own(gid, group.group_id, env)
                 payload["confirmed"] = True
                 self.store.update_outbox(row.seq, payload=payload)
@@ -5655,6 +5643,37 @@ class Engine:
         self._fail_intent(intent, "attempts_exhausted")
         return "failed"
 
+    async def _discard_refused(
+        self, row: OutboxRow, group: GroupRow, payload: dict[str, Any], code: str
+    ) -> str | None:
+        """The relay refused the row's commit for good: discard it (SPEC 8.3).
+        ``None`` after an epoch conflict, once the commit may be built again;
+        else the row's result."""
+        intent, env = payload["intent"], payload["env"]
+        with contextlib.suppress(ac.AgentConnectError):
+            self.client.discard_pending_commit(unb64(group.group_id))
+        built_epoch = int(env["epoch"])
+        payload.pop("env")
+        payload.pop("welcome", None)
+        self.store.update_outbox(row.seq, payload=payload)
+        if code != "epoch_conflict":
+            LOG.info("commit_rejected", code=code)
+            self._fail_codes[row.seq] = code
+            self._fail_intent(intent, code)
+            await self.on_group_refused(group.group_id, code)
+            return "failed"
+        LOG.info("epoch_conflict", group=log.hid(group.group_id))
+        # In the row: every lane waits, usually only until the winning commit
+        # (already on its way) is processed.
+        await self._await_epoch(group.group_id, built_epoch)
+        current = self.store.outbox_row(row.seq)
+        if current is None or current.state != "queued":
+            # Failed from outside meanwhile (a removal the human abandoned,
+            # say): nothing is rebuilt or sent, and nobody is told twice.
+            self._fail_codes[row.seq] = BENIGN
+            return "failed" if current is None else current.state
+        return None
+
     def _own_commit_landed(self, env: dict[str, Any]) -> bool:
         """Whether this own commit was already confirmed (finished, or
         journalled by the core and not yet finished)."""
@@ -5663,6 +5682,28 @@ class Engine:
             return True
         key = journal_key(self.mailbox, msg_id)
         return any(e["key"] == key for e in self.client.journal_pending())
+
+    def _own_commit_merged(self, env: dict[str, Any]) -> bool:
+        """Whether the core merged this own commit: recorded as done, or
+        journalled and not yet finished. (One recorded as failed was refused
+        by the core, after the commit had been discarded.)"""
+        state = self.store.inbox_state(self.mailbox, str(env["msg_id"]))
+        if state is not None:
+            return state == "done"
+        return self._own_commit_landed(env)
+
+    async def _report_refused_delivery(self, env: dict[str, Any], code: str) -> None:
+        """The relay refused a commit it also delivered: once per group and
+        epoch (SPEC 7.1)."""
+        group_id = str(env["group_id"])
+        LOG.warning("refused_delivered_commit", group=log.hid(group_id), code=code)
+        await self.emit(
+            group_id,
+            "relay_misbehaviour",
+            cause=f"refused_delivered_commit/{group_id}/{env['epoch']}",
+            reason="refused_delivered_commit",
+            code=code,
+        )
 
     async def _await_earlier_frames(self, group_id: str) -> None:
         """Wait until every frame the relay delivered before this answer has

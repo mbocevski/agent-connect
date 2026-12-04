@@ -1384,6 +1384,14 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   the winning commit from its queue, and then rebuild and resend its own
   commit if it is still needed.
 
+- **A refused commit that was delivered:** a sender may already have merged
+  its commit from the fan-out copy when the relay's `error` for it arrives.
+  The commit then stands: the sender MUST NOT discard it or build it again,
+  and completes it as on `accepted` (an Add's Welcome included). Unless the
+  error only says to try again (`internal`, `rate_limited`, `storage_full`,
+  `over_budget`), the relay contradicted itself, and the sender SHOULD raise
+  `relay_misbehaviour` (`refused_delivered_commit`).
+
 - **While a commit is pending** the instance sends no application messages
   or proposals (they would belong to an epoch that is about to end). It
   queues them until the commit is confirmed or discarded.

@@ -1,0 +1,1 @@
+- A commit the relay refuses after also delivering it, which only a misbehaving relay does, is now finished as accepted when the daemon had already merged it: an approved member gets its Welcome instead of being left in the group without one, nothing is built twice, and the daemon reports `relay_misbehaviour` (`refused_delivered_commit`).

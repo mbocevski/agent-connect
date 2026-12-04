@@ -556,6 +556,16 @@ reads back without them: its `policy_changed` carries the policy in force
 now, `previous_policy: null` and `roles_known: false`, and no
 `role_changed`. Read the roles from `GET /v0/groups/{gid}` then.
 
+### A commit the relay refused after delivering it
+
+A relay that refuses a commit it has also delivered contradicts itself. If
+the daemon merged its own commit from the delivered copy before the refusal
+arrived, the commit stands: it is finished as accepted (a new member still
+gets its Welcome), and the daemon reports `relay_misbehaviour` (`reason:
+"refused_delivered_commit"`, with the refusal's `code`). If the refusal
+arrives first, the daemon discards the commit, and the copy that follows
+leaves the group out of sync (`own_commit_lost`).
+
 ## Floor control
 
 The policy's `floor` says whose agents a message triggers (SPEC

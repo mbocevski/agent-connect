@@ -189,21 +189,25 @@ async def test_fork_shows_as_differing_sas(group: GroupFixture, malicious_relay:
     assert a.state(gid) == c.state(gid) != b.state(gid)
 
 
-async def test_own_commit_lost_after_rebuild_marks_out_of_sync(
-    group: GroupFixture, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (a, b), gid = await group(2)
-    # The order under test: the daemon acts on the refusal (discards the
-    # commit and waits for the winning one), and only then sees the copy of its
-    # own. The proxy can't tell when that is, so the daemon's wait says so.
+def _waiting_for_winner(node: Node, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Set once the daemon has discarded a refused commit and waits for the
+    winning one. A proxy can't tell when that is."""
     discarded = asyncio.Event()
-    wait_for_winner = a.daemon._await_epoch
+    wait_for_winner = node.daemon._await_epoch
 
     async def waiting(group_id: str, built_epoch: int) -> None:
         discarded.set()
         await wait_for_winner(group_id, built_epoch)
 
-    monkeypatch.setattr(a.daemon, "_await_epoch", waiting)
+    monkeypatch.setattr(node.daemon, "_await_epoch", waiting)
+    return discarded
+
+
+async def test_own_commit_lost_after_rebuild_marks_out_of_sync(
+    group: GroupFixture, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (a, b), gid = await group(2)
+    discarded = _waiting_for_winner(a, monkeypatch)
     deliver_copy = malicious_relay(a).lose_next_commit_confirmation()
     a.daemon.update(gid)
     await asyncio.wait_for(discarded.wait(), WAIT)
@@ -213,3 +217,84 @@ async def test_own_commit_lost_after_rebuild_marks_out_of_sync(
     assert info["out_of_sync_reason"] == "own_commit_lost"
     # The relay really accepted the commit: b moved on.
     await b.wait(lambda: b.epoch(gid) == info["epoch"] + 1)
+
+
+@pytest.mark.parametrize(
+    ("code", "reported"),
+    [("epoch_conflict", True), ("quota_exceeded", True), ("internal", False)],
+)
+async def test_an_own_commit_refused_after_its_delivery_is_finished(
+    group: GroupFixture, malicious_relay: Proxy, code: str, reported: bool
+) -> None:
+    (a, b), gid = await group(2)
+    epoch = a.epoch(gid)
+    refuse = malicious_relay(a).refuse_next_delivered_commit(code)
+    a.daemon.update(gid)
+    # The order under test: the fan-out copy merges the commit, then the refusal.
+    await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    await refuse()
+    await a.wait(lambda: not a.daemon.store.outbox())
+    await a.idle()
+    alerts = a.adapter.of_type("relay_misbehaviour")
+    assert [(e.data["reason"], e.data["code"]) for e in alerts] == (
+        [("refused_delivered_commit", code)] if reported else []
+    )
+    assert not a.adapter.of_type("commit_failed")
+    assert a.daemon.group_info(gid)["out_of_sync_reason"] is None
+    # Nothing was built again, and the group still works both ways.
+    await b.wait(lambda: b.epoch(gid) == epoch + 1)
+    assert a.epoch(gid) == epoch + 1
+    a.daemon.send_message(gid, {"text": "from a"})
+    assert await b.wait_texts(gid, 1) == ["from a"]
+    b.daemon.send_message(gid, {"text": "from b"})
+    assert await a.wait_texts(gid, 1) == ["from b"]
+
+
+async def _pending_join(cluster: Cluster) -> tuple[Node, Node, str, str]:
+    a = await cluster.node("alice", auto_approve=False)
+    c = await cluster.node("carol")
+    gid = a.daemon.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    invite = await a.daemon.create_invite(gid)
+    await c.daemon.accept_invite(invite["url"], "carol")
+    await a.wait(lambda: len(a.daemon.approvals()) == 1)
+    (pending,) = a.daemon.approvals()
+    return a, c, gid, str(pending["request_id"])
+
+
+async def test_an_approved_join_refused_after_its_delivery_still_gets_its_welcome(
+    cluster: Cluster, malicious_relay: Proxy
+) -> None:
+    a, c, gid, request_id = await _pending_join(cluster)
+    epoch = a.epoch(gid)
+    refuse = malicious_relay(a).refuse_next_delivered_commit()
+    a.daemon.approve(request_id)
+    await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    await refuse()
+    await c.wait(lambda: c.daemon.store.group(gid) is not None)
+    await a.wait(lambda: not a.daemon.store.outbox())
+    await a.idle()
+    (alert,) = a.adapter.of_type("relay_misbehaviour")
+    assert alert.data["reason"] == "refused_delivered_commit"
+    assert not a.adapter.of_type("commit_failed")
+    approval = a.daemon.store.approval(request_id)
+    assert approval is not None
+    assert approval["status"] == "approved"
+    assert a.state(gid) == c.state(gid)
+    a.daemon.send_message(gid, {"text": "welcome"})
+    assert await c.wait_texts(gid, 1) == ["welcome"]
+
+
+async def test_an_approved_join_refused_before_its_delivery_marks_out_of_sync(
+    cluster: Cluster, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, c, gid, request_id = await _pending_join(cluster)
+    discarded = _waiting_for_winner(a, monkeypatch)
+    deliver_copy = malicious_relay(a).lose_next_commit_confirmation()
+    a.daemon.approve(request_id)
+    await asyncio.wait_for(discarded.wait(), WAIT)
+    await deliver_copy()
+    await a.adapter.wait_for(lambda: bool(a.adapter.of_type("commit_failed")))
+    assert a.daemon.group_info(gid)["out_of_sync_reason"] == "own_commit_lost"
+    assert not a.adapter.of_type("relay_misbehaviour")
+    assert c.daemon.store.group(gid) is None
