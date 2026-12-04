@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "core-py", "directory", "relay", "runtime"]
+members = ["core", "core-py", "directory", "relay", "runtime", "runtime-wasm"]
 
 [workspace.package]
 version = "0.1.0-alpha.6.dev.0"
@@ -28,6 +28,7 @@ hyper-rustls = { version = "0.27.10", default-features = false, features = [
     "tls12",
 ] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
+js-sys = "0.3.106"
 libc = "0.2.191"
 hkdf = "0.13.0"
 hmac = "0.13.0"
@@ -79,6 +80,7 @@ unicode-properties = { version = "=0.1.4", default-features = false, features = 
     "emoji",
     "general-category",
 ] }
+wasm-bindgen = "0.2.129"
 zeroize = { version = "1.9.1", features = ["derive"] }
 
 # TEMPORARY, added 2026-10-18 for RUSTSEC-2026-0329, RUSTSEC-2026-0330 and
@@ -126,6 +128,14 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+
+# runtime-wasm's release build (scripts/wasm.sh), as spike B measured it.
+[profile.wasm]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+opt-level = "z"
+panic = "abort"
 
 [profile.release]
 codegen-units = 1
