@@ -216,24 +216,27 @@ async def test_a_failure_before_the_sender_is_checked_names_no_member(
     (a, b, c), gid = await group(3)
     b.daemon.safety.update(gid, {"violation_threshold": 1})
     mismatch = engine_module._header_mismatch
-    relabelled: set[str] = set()
+    # The one message under test: others (the members' cards) may still be on
+    # their way, and are left alone.
+    target: list[str] = []
 
     def blame_c(frame: dict[str, Any]) -> list[dict[str, Any]]:
         env = frame.get("env") or {}
-        if frame.get("t") != "deliver" or env.get("kind") != "application":
+        if frame.get("t") != "deliver" or env.get("msg_id") not in target:
             return [frame]
-        relabelled.add(env["msg_id"])
         return [{**frame, "env": {**env, "sender": c.daemon.mailbox}}]
 
     def failing(env: dict[str, Any], gid_: bytes, head: dict[str, Any]) -> str | None:
-        if env.get("msg_id") in relabelled and env.get("sender") == c.daemon.mailbox:
+        if env.get("msg_id") in target and env.get("sender") == c.daemon.mailbox:
             msg = "a bug this message reaches, before the core"
             raise ValueError(msg)
         return mismatch(env, gid_, head)
 
     monkeypatch.setattr(engine_module, "_header_mismatch", failing)
     malicious_relay(b).server_filters.append(blame_c)
+    raw_send(a, gid, {"parts": [{"text": "something else in flight"}]})
     sent = raw_send(a, gid, {"parts": [{"text": "from a"}]})
+    target.append(sent)  # before the loop runs, so before its delivery
     await b.wait(lambda: bool(events(b, "message_failed")))
     await b.idle()
     claimed = f"mailbox:{c.daemon.mailbox}"
