@@ -580,7 +580,11 @@ async def test_a_member_forked_by_a_false_accepted_goes_stale(
         saved = json.loads(a.daemon.store.kv_get(key) or "{}")
         del saved["entered"]
         a.daemon.store.kv_set(key, json.dumps(saved))
-    await tick(cluster, nodes, gid, (3 if older_state else 2) * T + T // 2 + STEP)
+    # Only the held-back members' sends drain: a's, sealed in its own epoch,
+    # are refused by the relay and wait to retry on the cluster's clock, so
+    # waiting for its outbox before each step could never end. Whether a is
+    # stale depends on the clock and its credits, not on its sends.
+    await tick(cluster, [b, c, d], gid, (3 if older_state else 2) * T + T // 2 + STEP)
     assert [n.epoch(gid) for n in (b, c, d)] == [epoch] * 3
     assert stale(a, gid)
     assert len(events(a, "group_stale")) == told[a.me] + 1
