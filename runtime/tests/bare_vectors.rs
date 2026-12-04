@@ -215,11 +215,17 @@ impl World {
 
     fn write(&self, state: &mut Value, write: &Write) -> Result<(), String> {
         match write {
-            Write::RecordFailed { sender, msg_id, .. } => {
+            Write::RecordFailed {
+                sender,
+                row,
+                msg_id,
+                ..
+            } => {
                 let key = format!("{sender}/{msg_id}");
-                if state["inbox"].get(&key).is_none() {
+                let at = format!("{row}/{msg_id}");
+                if state["inbox"].get(&key).is_none() && state["inbox"].get(&at).is_none() {
                     self.fail("record_inbox")?;
-                    state["inbox"][key] = json!("failed");
+                    state["inbox"][at] = json!("failed");
                 }
             }
             Write::JoinedOutOfSync {

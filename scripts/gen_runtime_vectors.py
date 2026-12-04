@@ -2476,13 +2476,41 @@ def envelope_vectors() -> dict[str, Any]:
             "same (ADR-011). Written by scripts/gen_runtime_vectors.py."
         ),
         "envelopes": [{"env": e, "problem": _envelope_problem(e)} for e in envs],
+        "senders": _sender_vectors(),
     }
+
+
+def _sender_vectors() -> list[dict[str, Any]]:
+    """The key spaces (SPEC 7.1): what ``inbox_sender``,
+    ``unchecked_sender`` and ``journal_key`` make of an envelope of each
+    kind, and of one with no kind."""
+    from agentconnect.runtime.engine import (  # noqa: PLC0415
+        ENVELOPE_KINDS,
+        inbox_sender,
+        journal_key,
+        unchecked_sender,
+    )
+
+    envs: list[dict[str, Any]] = [
+        {"kind": kind, "sender": "ac:v0:s", "msg_id": "m"}
+        for kind in [*sorted(ENVELOPE_KINDS), "other"]
+    ]
+    envs.append({"sender": "ac:v0:s", "msg_id": "m"})
+    return [
+        {
+            "env": env,
+            "inbox_sender": inbox_sender(env),
+            "unchecked_sender": unchecked_sender(env),
+            "journal_key": journal_key(inbox_sender(env), str(env["msg_id"])),
+        }
+        for env in envs
+    ]
 
 
 GROUP_FIELDS_ALL = ["group_id", "epoch", "to", "routing"]
 
 
-def _replay_step(context: bytes, welcome: bool) -> dict[str, Any]:
+def _replay_step(context: bytes, welcome: bool, key: str = "k") -> dict[str, Any]:
     """What ``Engine._replay_entry`` does with an entry: the call it makes,
     and its arguments, recorded by a stand-in engine."""
     import asyncio  # noqa: PLC0415
@@ -2492,11 +2520,13 @@ def _replay_step(context: bytes, welcome: bool) -> dict[str, Any]:
 
     done: list[dict[str, Any]] = []
 
-    async def finish_knock(env: dict[str, Any], knock_id: str, _gid: bytes) -> None:
-        done.append({"knock_welcome": {"env": env, "knock_id": knock_id}})
+    async def finish_knock(env: dict[str, Any], knock_id: str, _gid: bytes, *, sender: str) -> None:
+        done.append({"knock_welcome": {"env": env, "knock_id": knock_id, "sender": sender}})
 
-    async def finish_welcome(env: dict[str, Any], invite_id: str, _gid: bytes) -> None:
-        done.append({"welcome": {"env": env, "invite_id": invite_id}})
+    async def finish_welcome(
+        env: dict[str, Any], invite_id: str, _gid: bytes, *, sender: str
+    ) -> None:
+        done.append({"welcome": {"env": env, "invite_id": invite_id, "sender": sender}})
 
     async def finish(
         env: dict[str, Any], event: dict[str, Any], *, from_relay: bool, path: str
@@ -2511,7 +2541,7 @@ def _replay_step(context: bytes, welcome: bool) -> dict[str, Any]:
         _finish_welcome=finish_welcome,
         _finish=finish,
     )
-    entry = {"key": "k", "welcome": welcome, "group_id": b"g", "context": context, "event": {}}
+    entry = {"key": key, "welcome": welcome, "group_id": b"g", "context": context, "event": {}}
     asyncio.run(Engine._replay_entry(cast("Engine", engine), entry))
     if len(done) != 1:
         raise ValueError(done)
@@ -2552,9 +2582,15 @@ def journal_vectors() -> dict[str, Any]:
                 else False
             ):
                 continue  # str() of a list or an object: no runtime writes one there
-            cases.append(
-                {"context": text, "welcome": welcome, "step": _replay_step(text.encode(), welcome)}
-            )
+            for key in _entry_keys(text) if welcome else ["k"]:
+                cases.append(
+                    {
+                        "context": text,
+                        "welcome": welcome,
+                        "key": key,
+                        "step": _replay_step(text.encode(), welcome, key),
+                    }
+                )
     return {
         "description": (
             "Engine._replay_entry's reading of a journal entry's context (ADR-004): contexts "
@@ -2567,6 +2603,22 @@ def journal_vectors() -> dict[str, Any]:
         ),
         "contexts": cases,
     }
+
+
+def _entry_keys(text: str) -> list[str]:
+    """The keys a Welcome's entry is tried under: one no runtime writes,
+    the envelope's own (``inbox_sender``) and an older daemon's (the
+    envelope's sender alone, ``entry_sender``'s legacy case)."""
+    from agentconnect.runtime.engine import inbox_sender, journal_key  # noqa: PLC0415
+
+    keys = ["k"]
+    ctx = json.loads(text) if _parses(text) else None
+    env = ctx.get("env") if isinstance(ctx, dict) else None
+    if isinstance(env, dict):
+        msg_id = str(env.get("msg_id"))
+        keys.append(journal_key(inbox_sender(env), msg_id))
+        keys.append(journal_key(str(env.get("sender")), msg_id))
+    return list(dict.fromkeys(keys))
 
 
 def _parses(text: str) -> bool:
