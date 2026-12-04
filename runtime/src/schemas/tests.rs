@@ -492,3 +492,70 @@ fn control_words_are_lowercase_ascii_and_a_few_marks() {
     let cancel = json!({"id": "Task 7/Ünïcode", "tenant": "Tenant A"});
     assert_eq!(shaped("a2a.task_cancel", cancel.clone()), Some(cancel));
 }
+
+fn ordered(text: &str) -> Json {
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn a_reshaped_body_keeps_the_pythons_order() {
+    let dumped = |kind: &str, text: &str| {
+        normalize_ordered(kind, &ordered(text)).map(|n| crate::pyjson::dumps(&n))
+    };
+    // A card keeps the order it came in, unknown fields left out.
+    assert_eq!(
+        dumped(
+            "a2a.agent_card",
+            r#"{"version": "1", "x": 1, "name": "Bob"}"#
+        )
+        .as_deref(),
+        Some(r#"{"version": "1", "name": "Bob"}"#)
+    );
+    // A control is built in its schema's order, its copy's key too.
+    let floor = r#"{"copy": {"seq": 1, "join": 3, "instance": "", "sender": "", "epoch": 3},
+        "counter": 0, "holder": null}"#;
+    assert_eq!(
+        dumped("control.floor", floor).as_deref(),
+        Some(
+            r#"{"holder": null, "counter": 0, "copy": {"epoch": 3, "sender": "", "instance": "", "join": 3, "seq": 1}}"#
+        )
+    );
+    // A content kind comes back as received; a body that isn't an object
+    // or that the schema refuses has no normal form.
+    assert_eq!(
+        dumped("a2a.message", r#"{"parts": [], "a": 1}"#).as_deref(),
+        Some(r#"{"parts": [], "a": 1}"#)
+    );
+    assert_eq!(dumped("control.leave", "[]"), None);
+    assert_eq!(dumped("control.pause", r#"{"reason": 7}"#), None);
+}
+
+#[test]
+fn what_the_received_body_lacks_is_laid_out_sorted() {
+    // The schemas add no member and keep every value's type, so these come
+    // only from a caller's mistake: they still give a sound value.
+    let normalized = json!({"b": 1, "a": [1, {"d": 1, "c": 2}]});
+    assert_eq!(
+        crate::pyjson::dumps(&received_order(Some(&ordered(r#"{"b": 1}"#)), &normalized)),
+        r#"{"b": 1, "a": [1, {"c": 2, "d": 1}]}"#
+    );
+    assert_eq!(
+        crate::pyjson::dumps(&received_order(None, &json!([2, 1]))),
+        "[2, 1]"
+    );
+    assert_eq!(crate::pyjson::dumps(&in_order(&json!(5), COPY_ORDER)), "5");
+}
+
+#[test]
+fn a_key_repeated_in_a_hand_built_body_is_laid_out_once() {
+    let repeated = Json::Object(vec![
+        ("name".to_owned(), Json::String("B".to_owned())),
+        ("version".to_owned(), Json::String("1".to_owned())),
+        ("name".to_owned(), Json::String("B".to_owned())),
+    ]);
+    let normalized = normalize_ordered("a2a.agent_card", &repeated).unwrap();
+    assert_eq!(
+        crate::pyjson::dumps(&normalized),
+        r#"{"name": "B", "version": "1"}"#
+    );
+}

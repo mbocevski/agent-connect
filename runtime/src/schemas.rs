@@ -23,10 +23,18 @@
 //!
 //! Lengths are counted in characters (code points), as Python counts them,
 //! and an object's size is the bytes of Python's canonical JSON of it.
+//!
+//! [`normalize`] answers with a `serde_json` map, whose keys are sorted;
+//! [`normalize_ordered`] answers with the same members in the order the
+//! Python schemas give them, so the text both runtimes store is the same
+//! (`pyjson::dumps`). A control's body is built in its schema's own order;
+//! everything else keeps the order it was received in, as a Python dict
+//! keeps it.
 
 use serde_json::{Map, Value};
 
 use crate::limits::canonical_len;
+use crate::pyjson::Json;
 
 /// The kinds whose bodies carry A2A parts.
 pub const CONTENT_KINDS: [&str; 3] = ["a2a.message", "a2a.task_status", "a2a.task_artifact"];
@@ -564,6 +572,117 @@ pub fn normalize(kind: &str, body: &Map<String, Value>) -> Option<Map<String, Va
         return None;
     }
     shape(body).ok()
+}
+
+/// [`normalize`], with the result's keys in the order the Python schemas
+/// give them: a control's body (and a floor copy's key) in its schema's
+/// order, everything else in the order `body` holds it. `body` is the
+/// received body with its keys in order.
+#[must_use]
+pub fn normalize_ordered(kind: &str, body: &Json) -> Option<Json> {
+    let Value::Object(map) = Value::from(body) else {
+        return None;
+    };
+    let normalized = normalize(kind, &map)?;
+    Some(match built_order(kind) {
+        Some(order) => Json::Object(
+            order
+                .iter()
+                .filter_map(|key| {
+                    let value = normalized.get(*key)?;
+                    let laid = if kind == "control.floor" && *key == "copy" {
+                        in_order(value, COPY_ORDER)
+                    } else {
+                        received_order(body.get(key), value)
+                    };
+                    Some(((*key).to_owned(), laid))
+                })
+                .collect(),
+        ),
+        None => received_order(Some(body), &Value::Object(normalized)),
+    })
+}
+
+/// The order a control's schema builds its body in (`agentconnect.schemas`),
+/// or `None` for a kind whose body keeps the order it was received in.
+fn built_order(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "control.leave" | "control.resume" => &[],
+        "control.close" | "control.pause" => &["reason"],
+        "control.floor" => &["holder", "counter", "copy"],
+        "control.capabilities" => &["adapters", "accepts"],
+        "a2a.task_cancel" => &["id", "tenant", "metadata"],
+        _ => return None,
+    })
+}
+
+/// A floor copy's key, as `_copy_key` builds it.
+const COPY_ORDER: &[&str] = &["epoch", "sender", "instance", "join", "seq"];
+
+/// `value` (an object) with its members in `order`.
+fn in_order(value: &Value, order: &[&str]) -> Json {
+    match value {
+        Value::Object(map) => Json::Object(
+            order
+                .iter()
+                .filter_map(|key| Some(((*key).to_owned(), sorted(map.get(*key)?))))
+                .collect(),
+        ),
+        other => sorted(other),
+    }
+}
+
+/// `normalized` laid out as `received` holds it: an object's members in
+/// the order received (a member the schema dropped is left out), a list's
+/// items each by its place (a list the schema cut keeps its first items),
+/// anything else as normalized. A member the received value doesn't have
+/// comes last, in key order: the schemas add none.
+fn received_order(received: Option<&Json>, normalized: &Value) -> Json {
+    match (received, normalized) {
+        (Some(Json::Object(members)), Value::Object(map)) => {
+            let mut out: Vec<(String, Json)> = Vec::with_capacity(map.len());
+            // A received object holds each key once when `pyjson` read it
+            // (a repeated key keeps its first place and last value, as a
+            // Python dict); a hand-built one may repeat a key, which is
+            // laid out once, in its first place.
+            for (key, item) in members {
+                if let Some(value) = map.get(key)
+                    && !out.iter().any(|(k, _)| k == key)
+                {
+                    out.push((key.clone(), received_order(Some(item), value)));
+                }
+            }
+            for (key, value) in map {
+                if !out.iter().any(|(k, _)| k == key) {
+                    out.push((key.clone(), sorted(value)));
+                }
+            }
+            Json::Object(out)
+        }
+        (Some(Json::Array(items)), Value::Array(values)) => Json::Array(
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| received_order(items.get(i), value))
+                .collect(),
+        ),
+        (_, value) => sorted(value),
+    }
+}
+
+/// `value` as a [`Json`], its objects' keys sorted (as `serde_json` holds
+/// them): for values the schema made, not received.
+fn sorted(value: &Value) -> Json {
+    match value {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::Number(n) => Json::Number(n.clone()),
+        Value::String(s) => Json::String(s.clone()),
+        Value::Array(items) => Json::Array(items.iter().map(sorted).collect()),
+        Value::Object(map) => {
+            Json::Object(map.iter().map(|(k, v)| (k.clone(), sorted(v))).collect())
+        }
+    }
 }
 
 /// Whether `body` fits `kind`'s schema (see [`normalize`]).
