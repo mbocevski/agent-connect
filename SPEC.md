@@ -1396,6 +1396,12 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   delivery under the sender's mailbox and the commit's `msg_id` is not that
   verification: the relay chooses both.
 
+- **An accepted commit that is gone:** the same verification applies on
+  `accepted` when the sender finds something already recorded under its
+  mailbox and the commit's `msg_id`. If its commit neither merged nor can be
+  merged, it MUST NOT complete it (no Welcome): its own commit is lost, and
+  the group is out of sync for it.
+
 - **While a commit is pending** the instance sends no application messages
   or proposals (they would belong to an epoch that is about to end). It
   queues them until the commit is confirmed or discarded.

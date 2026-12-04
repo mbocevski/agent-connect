@@ -254,6 +254,30 @@ async def test_an_own_commit_refused_after_its_delivery_is_finished(
     assert await a.wait_texts(gid, 1) == ["from b"]
 
 
+async def test_a_late_accepted_for_a_delivered_commit_finishes_it_after_a_later_one(
+    cluster: Cluster, malicious_relay: Proxy
+) -> None:
+    """An honest order: the copy of an approval's Add, then another member's
+    commit, and only then ``accepted``. The Add is still known to be merged."""
+    a, b, d, gid, request_id = await _second_pending_join(cluster)
+    epoch = a.epoch(gid)
+    accept = malicious_relay(a).refuse_next_delivered_commit("accepted")
+    a.daemon.approve(request_id)
+    await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    await b.wait(lambda: b.epoch(gid) == epoch + 1)
+    b.daemon.update(gid)
+    await a.wait(lambda: a.epoch(gid) == epoch + 2)
+    await accept()
+    await d.wait(lambda: d.daemon.store.group(gid) is not None)
+    await a.wait(lambda: not a.daemon.store.outbox())
+    await a.idle()
+    assert a.daemon.group_info(gid)["out_of_sync_reason"] is None
+    assert not a.adapter.of_type("commit_failed")
+    assert not a.adapter.of_type("relay_misbehaviour")
+    await d.wait(lambda: d.epoch(gid) == epoch + 2)
+    assert a.state(gid) == d.state(gid)
+
+
 async def _pending_join(cluster: Cluster) -> tuple[Node, Node, str, str]:
     a = await cluster.node("alice", auto_approve=False)
     c = await cluster.node("carol")
@@ -363,18 +387,19 @@ async def _second_pending_join(cluster: Cluster) -> tuple[Node, Node, Node, str,
     return a, b, d, gid, str(a.daemon.approvals()[0]["request_id"])
 
 
-@pytest.mark.parametrize("code", ["rate_limited", "quota_exceeded"])
+@pytest.mark.parametrize("answer", ["rate_limited", "quota_exceeded", "accepted"])
 @pytest.mark.parametrize("relabelled", ["application", "commit"])
 async def test_a_message_relabelled_as_the_pending_commit_doesnt_confirm_it(
     cluster: Cluster,
     malicious_relay: Proxy,
     monkeypatch: pytest.MonkeyPatch,
     relabelled: str,
-    code: str,
+    answer: str,
 ) -> None:
     """The relay drops an approval's Add, delivers another member's genuine
     message under the daemon's mailbox and the Add's ``msg_id``, then refuses
-    the Add. The Add never merged: no Welcome goes out."""
+    the Add or claims to have accepted it. The Add never merged: no Welcome
+    goes out."""
     a, b, d, gid, request_id = await _second_pending_join(cluster)
     relay = _DropsTheAdd(malicious_relay(a), b, relabelled)
     if relabelled == "commit":
@@ -396,9 +421,13 @@ async def test_a_message_relabelled_as_the_pending_commit_doesnt_confirm_it(
     msg_id = await relay.relabel(a.daemon.mailbox)
     # The key the dropped commit's own copy would be recorded under says done.
     await a.wait(lambda: a.daemon.store.inbox_state(a.daemon.mailbox, msg_id) == "done")
-    await relay.relay.inject({"t": "error", "msg_id": msg_id, "code": code, "detail": "forged"})
+    if answer == "accepted":
+        await relay.relay.inject({"t": "accepted", "msg_id": msg_id})
+    else:
+        error = {"t": "error", "msg_id": msg_id, "code": answer, "detail": "forged"}
+        await relay.relay.inject(error)
 
-    if code == "rate_limited":
+    if answer == "rate_limited":
         # The retry path: the same bytes again, not "it landed".
         status = "approving"
         await asyncio.wait_for(paused.wait(), WAIT)
@@ -414,5 +443,7 @@ async def test_a_message_relabelled_as_the_pending_commit_doesnt_confirm_it(
     approval = a.daemon.store.approval(request_id)
     assert approval is not None
     assert approval["status"] == status
+    if answer == "accepted":
+        assert a.daemon.group_info(gid)["out_of_sync_reason"] == "own_commit_lost"
     reasons = [e.data["reason"] for e in a.adapter.of_type("relay_misbehaviour")]
     assert "refused_delivered_commit" not in reasons

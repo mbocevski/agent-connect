@@ -565,7 +565,9 @@ under don't, since the relay chooses them), the commit stands: it is finished as
 gets its Welcome), and the daemon reports `relay_misbehaviour` (`reason:
 "refused_delivered_commit"`, with the refusal's `code`). If the refusal
 arrives first, the daemon discards the commit, and the copy that follows
-leaves the group out of sync (`own_commit_lost`).
+leaves the group out of sync (`own_commit_lost`). So does an `accepted` for
+a commit that neither merged nor can, because another message was delivered
+under its sender and `msg_id`: nothing that follows the commit happens.
 
 ## Floor control
 

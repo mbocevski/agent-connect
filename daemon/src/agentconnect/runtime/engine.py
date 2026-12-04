@@ -629,6 +629,11 @@ def journal_key(sender: str, msg_id: str) -> str:
     return f"{sender}/{msg_id}"
 
 
+def _own_confirmed_key(group_id: str) -> str:
+    """Where the ``msg_id`` of the group's last confirmed own commit is kept."""
+    return f"own-commit-confirmed/{group_id}"
+
+
 def journal_context(
     env: dict[str, Any],
     *,
@@ -3269,7 +3274,7 @@ class Engine:
             await self.groups.on_removed(group_id, event, legacy=legacy)
         elif etype == "leave_proposed":
             await self.groups.on_leave_proposed(group_id, event["member"])
-        self.store.record_inbox(sender, msg_id, group_id, "done", now)
+        self._record_done(etype, sender, msg_id, group_id, now)
         return "done"
 
     async def _replay_journal(self) -> None:
@@ -5598,36 +5603,34 @@ class Engine:
             if "env" not in payload and not self._build_commit(row, group, payload):
                 return "failed"
             env = payload["env"]
-            if not payload.get("confirmed") and self._own_commit_landed(env):
-                # A crash came after the relay accepted it (ADR-004): finish
-                # it from the journal instead of sending it again.
-                await self._confirm_own(gid, group.group_id, env)
-                payload["confirmed"] = True
-                self.store.update_outbox(row.seq, payload=payload)
             if not payload.get("confirmed"):
-                try:
-                    await self._request({"t": "send", "env": env}, str(env["msg_id"]))
-                except RelayError as e:
-                    merged = self._own_commit_landed(env)
-                    if e.code in RETRYABLE_RELAY_ERRORS and not merged:
-                        # SPEC 8.3: resend the same bytes under the same
-                        # msg_id; the relay didn't take it (a rejected send
-                        # doesn't consume its msg_id). After a backoff.
-                        LOG.info("commit_retry", code=e.code)
-                        self._refused_for_now(row.seq, group.group_id, e.code)
-                        break
-                    if not merged:
-                        ended = await self._discard_refused(row, group, payload, e.code)
-                        if ended is None:
-                            continue  # built again
-                        return ended
-                    # Its fan-out copy merged it while the relay's answer said
-                    # no. The group has moved: it is finished as accepted, so
-                    # nothing is discarded or built again, and an Add's Welcome
-                    # goes out (SPEC 8.3).
-                    if e.code not in RETRYABLE_RELAY_ERRORS:
+                # Not sent if it already merged: a crash came after the relay
+                # accepted it (ADR-004), and it is finished from the journal.
+                if not self._own_commit_landed(env):
+                    try:
+                        await self._request({"t": "send", "env": env}, str(env["msg_id"]))
+                    except RelayError as e:
+                        merged = self._own_commit_landed(env)
+                        if e.code in RETRYABLE_RELAY_ERRORS and not merged:
+                            # SPEC 8.3: resend the same bytes under the same
+                            # msg_id; the relay didn't take it (a rejected send
+                            # doesn't consume its msg_id). After a backoff.
+                            LOG.info("commit_retry", code=e.code)
+                            self._refused_for_now(row.seq, group.group_id, e.code)
+                            break
+                        if not merged:
+                            ended = await self._discard_refused(row, group, payload, e.code)
+                            if ended is None:
+                                continue  # built again
+                            return ended
+                        # Its fan-out copy merged it while the relay's answer said
+                        # no. The group has moved: it is finished as accepted, so
+                        # nothing is discarded or built again, and an Add's Welcome
+                        # goes out (SPEC 8.3).
                         await self._report_refused_delivery(env, e.code)
-                await self._confirm_own(gid, group.group_id, env)
+                if not await self._confirm_own(gid, group.group_id, env):
+                    await self._own_commit_never_merged(group.group_id, env)
+                    continue  # out of sync now: the row fails
                 payload["confirmed"] = True
                 self.store.update_outbox(row.seq, payload=payload)
             if not payload.get("consume_queued") and not await self._commit_followups(
@@ -5675,13 +5678,16 @@ class Engine:
         return None
 
     def _own_commit_landed(self, env: dict[str, Any]) -> bool:
-        """Whether the core merged this own commit, by the core's own state:
-        the epoch it is in was started by these exact bytes, or nothing is
-        pending and the journal still holds the confirmation. Never by the
-        inbox or journal key alone: the relay chooses both its parts (an
-        envelope's ``sender`` and ``msg_id``), so another member's genuine
+        """Whether the core merged this own commit: its confirmation was
+        recorded, the epoch it is in was started by these exact bytes, or
+        nothing is pending and the journal still holds the confirmation. Never
+        by the inbox or journal key alone: the relay chooses both its parts
+        (an envelope's ``sender`` and ``msg_id``), so another member's genuine
         message delivered under them records that key too."""
-        gid = unb64(str(env["group_id"]))
+        group_id = str(env["group_id"])
+        if self.store.kv_get(_own_confirmed_key(group_id)) == str(env["msg_id"]):
+            return True
+        gid = unb64(group_id)
         try:
             if self.client.own_commit_merged(gid, unb64(str(env["ct"]))):
                 return True
@@ -5701,7 +5707,9 @@ class Engine:
 
     async def _report_refused_delivery(self, env: dict[str, Any], code: str) -> None:
         """The relay refused a commit it also delivered: once per group and
-        epoch (SPEC 7.1)."""
+        epoch (SPEC 7.1). Not for an answer that only says to try again."""
+        if code in RETRYABLE_RELAY_ERRORS:
+            return
         group_id = str(env["group_id"])
         LOG.warning("refused_delivered_commit", group=log.hid(group_id), code=code)
         await self.emit(
@@ -5740,19 +5748,48 @@ class Engine:
         finally:
             self.confirms_waiting -= 1
 
-    async def _confirm_own(self, gid: bytes, group_id: str, env: dict[str, Any]) -> None:
+    def _record_done(self, etype: str, sender: str, msg_id: str, group_id: str, now: int) -> None:
+        """The inbox row of a handled group event, in its effects'
+        transaction. For an own commit the core confirmed, also the one
+        lasting trace that it merged once the group has moved on and the
+        journal entry is consumed."""
+        self.store.record_inbox(sender, msg_id, group_id, "done", now)
+        if etype == "own_commit_confirmed":
+            self.store.kv_set(_own_confirmed_key(group_id), msg_id)
+
+    def _recorded_own(self, env: dict[str, Any]) -> bool:
+        """Whether the inbox row under this own commit's key is its own: a
+        row is there and the commit merged."""
+        recorded = self.store.inbox_state(self.mailbox, str(env["msg_id"])) is not None
+        return recorded and self._own_commit_landed(env)
+
+    async def _own_commit_never_merged(self, group_id: str, env: dict[str, Any]) -> None:
+        """The relay accepted a commit that neither merged nor can: another
+        delivery under its key took its place. The group may have moved to an
+        epoch this instance can't enter (SPEC 8.3, "own commit lost")."""
+        with contextlib.suppress(ac.AgentConnectError):
+            self.client.discard_pending_commit(unb64(group_id))
+        LOG.warning("accepted_commit_not_merged", group=log.hid(group_id))
+        await self.mark_out_of_sync(
+            group_id,
+            "own_commit_lost",
+            cause=f"out_of_sync/{group_id}/own_commit_lost/{env['epoch']}",
+        )
+
+    async def _confirm_own(self, gid: bytes, group_id: str, env: dict[str, Any]) -> bool:
         """Merge an own commit the relay accepted, journalled under the key
         its fan-out copy is processed under, so whichever comes first
-        confirms it and the other finds it done (ADR-004)."""
+        confirms it and the other finds it done (ADR-004). ``False``: it
+        neither merged nor can be."""
         msg_id = str(env["msg_id"])
-        if self.store.inbox_state(self.mailbox, msg_id) is not None:
+        if self._recorded_own(env):
             await self._settle_recorded(env)
-            return
+            return True
         await self._await_earlier_frames(group_id)
-        if self.store.inbox_state(self.mailbox, msg_id) is not None:
+        if self._recorded_own(env):
             # The fan-out copy was reached while waiting and confirmed it.
             await self._settle_recorded(env)
-            return
+            return True
         self.failpoints.hit("confirm.before_core")
         try:
             summary = self.client.confirm_pending_commit(
@@ -5764,13 +5801,16 @@ class Engine:
         except (ac.AgentConnectError, ac.CoreError) as e:
             if _core_error(e) == "transient":
                 raise TransientError(group_id, type(e).__name__) from None
+            if not self._own_commit_landed(env):
+                return False
             # Merged from the fan-out copy and finished there already.
             LOG.info("own_commit_already_merged", reason=str(e)[:60])
-            return
+            return True
         self.failpoints.hit("confirm.after_core")
         await self._finish(
             env, {**summary, "type": "own_commit_confirmed"}, from_relay=False, path="confirm"
         )
+        return True
 
     def _build_commit(self, row: OutboxRow, group: GroupRow, payload: dict[str, Any]) -> bool:
         """Build the row's commit and persist it (envelope, Welcome) before

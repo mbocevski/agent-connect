@@ -181,8 +181,9 @@ class RelayProxy:
         back the relay's ``accepted``. Awaiting the returned function answers
         the send with a forged ``error`` ``code`` instead (waiting for the
         answer to have arrived): once the daemon has processed the copy, it is
-        refused a commit it was already delivered."""
-        state: dict[str, Any] = {"msg_id": None}
+        refused a commit it was already delivered. With ``code="accepted"``
+        the held answer itself is delivered, late."""
+        state: dict[str, Any] = {"msg_id": None, "held": False}
         refusals: asyncio.Queue[Frame] = asyncio.Queue()
 
         def client(frame: Frame) -> list[Frame]:
@@ -193,8 +194,13 @@ class RelayProxy:
             return [frame]
 
         def server(frame: Frame) -> list[Frame]:
-            if frame.get("t") != "accepted" or frame.get("msg_id") != state["msg_id"]:
+            answer = frame.get("t") == "accepted" and frame.get("msg_id") == state["msg_id"]
+            if not answer or state["held"]:  # a resend after a restart is answered
                 return [frame]
+            state["held"] = True
+            if code == "accepted":
+                refusals.put_nowait(frame)
+                return []
             error = {"t": "error", "msg_id": state["msg_id"], "code": code, "detail": "forged"}
             if code == "epoch_conflict":
                 error["current_epoch"] = state["epoch"] + 1
