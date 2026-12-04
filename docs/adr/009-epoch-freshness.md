@@ -1,6 +1,10 @@
 # ADR-009: Epoch freshness: noticing a view held back by the relay
 
-- **Status:** Accepted (2026-12-02)
+- **Status:** Accepted (2026-12-02). Implemented in the Python runtime
+  (2026-12-04): beacons, freshness tracking and the send gate, the question
+  before an introduction goes into a stale group, and anchored freshness; the
+  harness covers them in `harness/tests/test_freshness.py` and
+  `harness/tests/test_freshness_anchored.py`.
 - **Date:** 2026-11-29
 - **Deciders:** Marko Bocevski
 
@@ -160,7 +164,7 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
 
 ## Changes after acceptance
 
-### Anchored freshness (proposed)
+### Anchored freshness
 
 **Why.** In pi-connect, each `pi@<host>` group holds only the host and
 the person's devices, laptops and phones that sleep. With `k = 2` the host
