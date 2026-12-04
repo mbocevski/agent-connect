@@ -1381,9 +1381,11 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   Both come from the relay. A relay can make a commit look accepted to its
   sender alone: answer `accepted` and withhold the fan-out. The sender then
   moves to the next epoch by itself and the others stay behind, a partition
-  of the group. Nothing in band prevents it (RFC 9750 §5.2); freshness
-  (§9.5, the old-epoch rule) makes the sender stale, and SAS (§11) shows the
-  two views differ.
+  of the group. Nothing in band prevents it (RFC 9750 §5.2). With interval
+  freshness (§9.5, the old-epoch rule) the sender goes stale. In a group
+  whose freshness is anchored to another group, a commit that leaves the
+  roster as it was relative to the anchor changes nothing there, and SAS
+  (§11) is what shows the two views differ.
 
   An MLS member can't decrypt its own `PrivateMessage`, and its sender data
   is encrypted under a key every member holds, so "the header names my

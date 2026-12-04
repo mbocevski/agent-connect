@@ -404,7 +404,10 @@ class GroupService:
             for identity, instances in grouped.items()
         }
         _joined, gone = e.store.set_members(group_id, members)
+        before = e.store.group(group_id)
         e.store.update_group(group_id, policy=policy, epoch=epoch)
+        if before is not None and before.epoch != epoch:
+            e.freshness.entered_epoch(group_id, epoch)
         self.member_gone(group_id, gone)
 
     def member_gone(self, group_id: str, identities: set[str]) -> None:

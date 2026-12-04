@@ -366,6 +366,17 @@ class FreshnessService:
             self._save(group.group_id, state)
         return now <= state.entered[1] + allowance
 
+    def entered_epoch(self, group_id: str, epoch: int) -> None:
+        """This instance is in ``epoch`` now: the old-epoch allowance runs
+        from here (SPEC 9.5). Called wherever the group's epoch moves, a
+        commit whose effects failed included, so the first-beacon fallback
+        of :meth:`_in_flight` never stands in for a real entry."""
+        state = self._load(group_id)
+        if state is None or (state.entered is not None and state.entered[0] == epoch):
+            return
+        state.entered = (epoch, self._now())
+        self._save(group_id, state)
+
     async def after_commit(self, group_id: str, summary: dict[str, Any], joined: list[str]) -> None:
         """After a merged commit: its newcomers wait to count, and a policy
         that turned ``freshness`` on or off starts or ends the state."""
@@ -401,7 +412,8 @@ class FreshnessService:
         state.countable -= newcomers
         state.newcomers = {n: v for n, v in state.newcomers.items() if n in present}
         epoch = int(summary["epoch"])
-        state.entered = (epoch, self._now())
+        if state.entered is None or state.entered[0] != epoch:
+            state.entered = (epoch, self._now())
         for n in newcomers:
             state.newcomers.setdefault(n, (epoch, set()))
         if started:

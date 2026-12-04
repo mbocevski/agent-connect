@@ -587,3 +587,24 @@ async def test_a_member_forked_by_a_false_accepted_goes_stale(
     assert {n.me: len(events(n, "group_stale")) for n in (b, c, d)} == {
         n.me: told[n.me] for n in (b, c, d)
     }
+
+
+async def test_the_epoch_entry_is_recorded_when_a_commit_s_effects_fail(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The old-epoch allowance (SPEC 9.5) runs from when this instance
+    entered its epoch, recorded wherever the group's epoch moves: also when
+    the commit's own bookkeeping, freshness's included, never ran."""
+    nodes, gid = await cluster.group(3)
+    a, b, _ = nodes
+    await turn_on(cluster, a, gid, nodes)
+
+    async def failed(*_: object) -> None:
+        return None
+
+    monkeypatch.setattr(a.daemon.freshness, "after_commit", failed)
+    epoch = a.epoch(gid)
+    b.daemon.update(gid)
+    await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    saved = json.loads(a.daemon.store.kv_get(f"freshness/{gid}") or "{}")
+    assert saved["entered"] == [epoch + 1, cluster.clock.unix_millis() / 1000]
