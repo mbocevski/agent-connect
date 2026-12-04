@@ -164,8 +164,9 @@ pub trait Finishing {
     fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String>;
 
     /// Finish what follows a recorded message's effects
-    /// (`_settle_recorded`); idempotent.
-    fn settle_recorded(&self, env: &Value);
+    /// (`_settle_recorded`, [`crate::settle::settle_recorded`]);
+    /// idempotent.
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()>;
 
     /// Whether this instance holds the group and it is active.
     fn group_active(&self, group_id: &str) -> bool;
@@ -262,7 +263,7 @@ pub async fn finish<F: Finishing + ?Sized>(
     );
     let mut state = f.inbox_state(sender, msg_id);
     if state.is_some() {
-        f.settle_recorded(env);
+        f.settle_recorded(env).await;
     } else if !f.group_active(group_id) {
         state = Some(f.apply_dropped(path, env)?);
     } else {

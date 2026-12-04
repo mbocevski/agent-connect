@@ -93,4 +93,5 @@ pub mod pyjson;
 pub mod receive;
 pub mod relay;
 pub mod schemas;
+pub mod settle;
 pub mod store;
