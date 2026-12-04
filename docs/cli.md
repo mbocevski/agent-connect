@@ -720,7 +720,7 @@ agentconnect group create [OPTIONS]
 
 ### `agentconnect group policy`
 
-Change a group's policy (a commit; give only what changes): who may invite and remove, the size limit, the floor, the loop guard and freshness. Turning --require-verified on alone uses the agent token instead, since it only tightens the gate.
+Change a group's policy (a commit; give only what changes): who may invite and remove, the size limit, the floor, the loop guard and freshness. Turning --require-verified on with no other change (--freshness included) uses the agent token instead, since it only tightens the gate.
 
 ```text
 agentconnect group policy [OPTIONS] GROUP

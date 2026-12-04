@@ -1023,6 +1023,7 @@
 "test_cli_commands.py::test_remove_confirms_and_uses_the_human_token" = ""
 "test_cli_commands.py::test_remove_some_instances" = ""
 "test_cli_commands.py::test_requests_that_claim_one_identity_say_so" = ""
+"test_cli_commands.py::test_require_verified_with_freshness_uses_the_human_token" = ""
 "test_cli_commands.py::test_revoke" = ""
 "test_cli_commands.py::test_safety_show_and_set" = ""
 "test_cli_commands.py::test_send_as_the_human" = ""

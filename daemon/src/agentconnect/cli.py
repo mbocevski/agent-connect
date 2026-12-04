@@ -579,8 +579,8 @@ def _queued(status: str, event: str) -> str:
     cls=IdArgsCommand,
     help="Change a group's policy (a commit; give only what changes): who may invite and "
     "remove, the size limit, the floor, the loop guard and freshness. Turning "
-    "--require-verified on "
-    f"alone uses the agent token instead, since it only tightens the gate. {HUMAN_ONLY_HELP}",
+    "--require-verified on with no other change (--freshness included) uses the agent "
+    f"token instead, since it only tightens the gate. {HUMAN_ONLY_HELP}",
 )
 def group_policy(  # noqa: PLR0912, PLR0913, PLR0917
     group: str,
@@ -656,7 +656,11 @@ def group_policy(  # noqa: PLR0912, PLR0913, PLR0917
             _say(f"Warning: {QUORUM_ONE_WARNING}", as_json=as_json)
             if not _confirm("Set a quorum of 1?", yes=yes, as_json=as_json):
                 raise CliError("declined", "policy not changed", EXIT_REFUSED)
-        api = connect(config, human=fields != {"require_verified": True})
+        # Only turning require_verified on, alone, may use the agent token:
+        # freshness, which is added below once the anchor can be resolved,
+        # is the human's change like any other.
+        agent_only = fields == {"require_verified": True} and freshness is None
+        api = connect(config, human=not agent_only)
         gid = resolve_group(api, group)
         if freshness is not None:
             fields["freshness"] = _freshness(freshness, api)

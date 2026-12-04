@@ -1,0 +1,1 @@
+- `agentconnect group policy --require-verified --freshness …` now uses the human token: the agent token, which `--require-verified` alone takes, was used for the whole change, and the daemon refused it (`human_only`).
