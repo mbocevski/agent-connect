@@ -16,10 +16,10 @@ hmac.workspace = true
 openmls.workspace = true
 openmls_libcrux_crypto.workspace = true
 openmls_memory_storage.workspace = true
-openmls_sqlite_storage.workspace = true
+openmls_sqlite_storage = { workspace = true, optional = true }
 openmls_traits.workspace = true
 rand_chacha.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,6 +29,11 @@ unicode-properties.workspace = true
 zeroize.workspace = true
 
 [features]
+default = ["sqlite"]
+# SqliteStore and EncryptedDb, the SQLCipher storage (ADR-002, ADR-003):
+# native hosts. Off for the browser build (ADR-011), which has no SQLCipher
+# yet.
+sqlite = ["dep:openmls_sqlite_storage", "dep:rusqlite"]
 # Hooks only tests use (Group::add_knocker_unchecked, Group::commit_unchecked,
 # policy::authorize_facts_for_testing). Off by default: release builds, and
 # the agentconnect-core wheel, never contain them.

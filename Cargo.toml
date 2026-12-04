@@ -11,8 +11,8 @@ repository = "https://github.com/mbocevski/agent-connect"
 publish = false
 
 [workspace.dependencies]
-agentconnect-core = { path = "core" }
-agentconnect-runtime = { path = "runtime" }
+agentconnect-core = { path = "core", default-features = false }
+agentconnect-runtime = { path = "runtime", default-features = false }
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 base64ct = { version = "1.8.3", features = ["alloc"] }
@@ -62,14 +62,9 @@ sqlx = { version = "0.9.0", default-features = false, features = [
 ] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = [
-    "macros",
-    "rt-multi-thread",
-    "net",
-    "signal",
-    "sync",
-    "time",
-] }
+# Only what every host can take, the browser included (ADR-011); each crate
+# adds the rest it uses.
+tokio = { version = "1.54.1", features = ["macros", "sync"] }
 tokio-tungstenite = "0.30.0"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"

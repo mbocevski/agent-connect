@@ -115,6 +115,44 @@ fn values_round_trip(s: &impl Storage) {
     ));
 }
 
+/// Every variant, with the extremes a conversion could lose, through the
+/// seam and back.
+fn every_value_comes_back_exactly(s: &impl Storage) {
+    let values = [
+        SqlValue::Null,
+        SqlValue::Integer(i64::MIN),
+        SqlValue::Integer(i64::MAX),
+        SqlValue::Integer(0),
+        SqlValue::Real(f64::MAX),
+        SqlValue::Real(f64::MIN_POSITIVE),
+        SqlValue::Real(-1.5),
+        SqlValue::Text(String::new()),
+        SqlValue::Text("é\u{0}😀".into()),
+        SqlValue::Blob(Vec::new()),
+        SqlValue::Blob(vec![0, 255, 0]),
+    ];
+    let read = s
+        .transaction(|tx| {
+            tx.execute("CREATE TABLE x (n INTEGER PRIMARY KEY, x)", &[])?;
+            for v in &values {
+                tx.execute("INSERT INTO x (x) VALUES (?)", std::slice::from_ref(v))?;
+            }
+            tx.query("SELECT x FROM x ORDER BY n", &[])
+        })
+        .unwrap();
+    let read: Vec<SqlValue> = read.into_iter().flatten().collect();
+    assert_eq!(read, values);
+}
+
+#[test]
+fn sqlcipher_storage_returns_every_value_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("v");
+    let s = SqlCipherStorage::open(&made(&dir, &k), &k).unwrap();
+    every_value_comes_back_exactly(&s);
+    every_value_comes_back_exactly(&memory());
+}
+
 #[test]
 fn memory_storage_keeps_all_or_nothing() {
     all_or_nothing(&memory());

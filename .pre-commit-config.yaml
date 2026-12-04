@@ -121,6 +121,14 @@ repos:
         entry: cargo clippy --workspace --all-targets --locked -- -D warnings
         types: [rust]
         pass_filenames: false
+      # The core and the runtime without their native parts (`sqlite`,
+      # `native`), as the browser build takes them (ADR-011).
+      - id: cargo-clippy-no-default
+        name: cargo clippy (no default features)
+        language: system
+        entry: cargo clippy -p agentconnect-core -p agentconnect-runtime --no-default-features --locked -- -D warnings
+        types: [rust]
+        pass_filenames: false
       - id: cargo-doc
         name: cargo doc (deny warnings)
         language: system

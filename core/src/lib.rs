@@ -63,6 +63,7 @@ pub mod succession;
 #[cfg(test)]
 mod vectors;
 
+#[cfg(feature = "sqlite")]
 pub use db::EncryptedDb;
 pub use error::{Error, ErrorKind, Result};
 pub use group::{
@@ -75,7 +76,9 @@ pub use join::JoinRequest;
 pub use journal::{JournalEntry, Journaled};
 pub use mls::{EXT_GROUP_META, EXT_GROUP_POLICY, EXT_INSTANCE_CERT, HPKE_PUBLIC_KEY_LEN};
 pub use policy::{GroupMeta, GroupPolicy};
-pub use provider::{DbKey, MemoryStore, SqliteStore, Store};
+#[cfg(feature = "sqlite")]
+pub use provider::SqliteStore;
+pub use provider::{DbKey, MemoryStore, Store};
 pub use rng::Rng;
 pub use sas::{Participant, Sas, SasNonce};
 

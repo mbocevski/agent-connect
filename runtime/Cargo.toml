@@ -10,25 +10,45 @@ publish.workspace = true
 
 [dependencies]
 agentconnect-core.workspace = true
-futures-util.workspace = true
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["client"] }
-hyper-rustls.workspace = true
-hyper-util.workspace = true
-libc.workspace = true
-rusqlite.workspace = true
-rustls.workspace = true
+futures-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["client"], optional = true }
+hyper-rustls = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
-tower.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"], optional = true }
+tower = { workspace = true, optional = true }
 unicode-properties.workspace = true
 zeroize.workspace = true
 
 [features]
+default = ["native"]
+# What only a native host has (ADR-011 §2): NativeTransport, the SQLCipher
+# storage and the data directory, TokioTimer and TokioSpawn. Off for the
+# browser build (runtime-wasm).
+native = [
+    "agentconnect-core/sqlite",
+    "dep:futures-util",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-rustls",
+    "dep:hyper-util",
+    "dep:libc",
+    "dep:rusqlite",
+    "dep:rustls",
+    "dep:tokio-tungstenite",
+    "dep:tower",
+    "tokio/net",
+    "tokio/rt",
+    "tokio/time",
+]
 # Seeded keys (identity::Seeded): test builds only, never production.
 testing = []
 
