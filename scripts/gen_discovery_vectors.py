@@ -10,6 +10,9 @@ be checked against them.
 * ``testdata/runtime-ownerfile.json``: ``agentconnect.ownerfile``'s
   ``public_addresses``: which addresses a host named by untrusted text may
   be dialled at, and what is looked up (``runtime/tests/ownerfile_vectors.rs``).
+* ``testdata/runtime-listings.json``: the store's listings and doors
+  (``agentconnect.store``), call by call on a copy of the data-directory
+  fixture, with the rows as stored (``runtime/tests/listings_vectors.rs``).
 
 ``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
 files can't drift from the Python.
@@ -28,7 +31,9 @@ import base64
 import hashlib
 import json
 import random
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -54,7 +59,9 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY_OUT = ROOT / "testdata" / "runtime-directory.json"
 OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
+LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 SEED = 2026_12_04
+START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 
 # Characters of every general category clean_detail tells apart: controls
 # (Cc), format (Cf), private use (Co), unassigned (Cn, assigned in no
@@ -465,6 +472,210 @@ def ownerfile_vectors() -> dict[str, Any]:
     return {"public_addresses": address_cases(rng)}
 
 
+# -- the store's listings and doors --------------------------------------------
+
+LISTING_TABLES = {"listings": "directory, name", "doors": "door_id"}
+HOSTS = ("directory.example.org", "other.example.org")
+NAMES = ("alice", "bob", "carol")
+LISTING_STATES = ("publishing", "published", "refused", "withdrawing", "withdrawn", "failing")
+DOOR_STATES = ("registering", "registered", "current", "retiring", "closing")
+# Each listing column but the key, and how a random value of it is made.
+_TEXT, _OPT_TEXT, _INT, _OPT_INT, _OPT_BLOB = "text", "opt_text", "int", "opt_int", "opt_blob"
+LISTING_KINDS = {
+    "state": _TEXT,
+    "content": _TEXT,
+    "token": _TEXT,
+    "token_expires_at": _INT,
+    "owner_domain": _OPT_TEXT,
+    "seq": _INT,
+    "max_signed_seq": _INT,
+    "published": _OPT_BLOB,
+    "published_sha256": _OPT_TEXT,
+    "published_at": _OPT_INT,
+    "pending": _OPT_BLOB,
+    "pending_door": _OPT_TEXT,
+    "owner_state": _OPT_TEXT,
+    "next_renewal_at": _OPT_INT,
+    "retry_at": _OPT_INT,
+    "attempts": _INT,
+    "failing_since": _OPT_INT,
+    "stale_since": _OPT_INT,
+    "last_error": _OPT_TEXT,
+    "token_warned": _INT,
+    "restore_state": _OPT_TEXT,
+    "restore_renewal_at": _OPT_INT,
+    "created_at": _INT,
+    "updated_at": _INT,
+}
+DOOR_KINDS = {"directory": _TEXT, "name": _TEXT, "expires_at": _INT, "created_at": _INT}
+
+
+def _cell(value: Any) -> Any:
+    """A stored value as JSON: a BLOB as ``{"blob": <b64>}``."""
+    if isinstance(value, bytes):
+        return {"blob": _b64(value)}
+    return value
+
+
+def _cells(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    return None if row is None else {k: _cell(v) for k, v in row.items()}
+
+
+def _listing_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        t: [[_cell(v) for v in row] for row in db.execute(f"SELECT * FROM {t} ORDER BY {order}")]  # noqa: S608
+        for t, order in LISTING_TABLES.items()
+    }
+
+
+def _value_of(rng: random.Random, column: str, kind: str, now: int) -> Any:  # noqa: PLR0911 - one per column kind
+    if kind in (_OPT_TEXT, _OPT_INT, _OPT_BLOB) and rng.random() < 0.3:
+        return None
+    if column == "state":
+        return rng.choice(LISTING_STATES)
+    if column in ("owner_state", "restore_state"):
+        return rng.choice([*sorted(OWNER_STATES), *LISTING_STATES])
+    if column == "content":
+        return json.dumps({"name": rng.choice(NAMES), "about": _detail(rng)})
+    if kind in (_TEXT, _OPT_TEXT):
+        # Words, not random bytes: a token-like string trips the secret scan.
+        return f"{column}-{rng.randint(0, 99)}"
+    if kind == _OPT_BLOB:
+        return rng.randbytes(rng.randint(0, 40))
+    if column == "token_warned":
+        return rng.choice([0, 1])
+    if column in ("seq", "max_signed_seq", "attempts"):
+        return rng.randint(0, 9)
+    # A time, a few minutes either side of now, ties included.
+    return now + rng.randint(-3, 3) * 60
+
+
+def _listing_row(rng: random.Random, now: int) -> dict[str, Any]:
+    row: dict[str, Any] = {"directory": rng.choice(HOSTS), "name": rng.choice(NAMES)}
+    row.update({c: _value_of(rng, c, k, now) for c, k in LISTING_KINDS.items()})
+    return row
+
+
+def _known_door(rng: random.Random, store: Any) -> str:
+    doors = [d["door_id"] for d in store.doors()]
+    if doors and rng.random() < 0.8:
+        return str(rng.choice(doors))
+    return _b64(rng.randbytes(16))
+
+
+def _listing_op(  # noqa: PLR0912, PLR0915 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on the listings and doors, with random arguments, and
+    what it answered (or the name of the error it raised)."""
+    op = rng.choice(
+        ["put_listing"] * 3
+        + ["update_listing"] * 4
+        + ["listing", "listings", "doors", "door_secrets", "delete_door", "drop_door_secret"]
+        + ["add_door"] * 3
+        + ["update_door"] * 2
+    )
+    host, name = rng.choice(HOSTS), rng.choice(NAMES)
+    args: dict[str, Any]
+    call: Any
+    if op == "put_listing":
+        row = _listing_row(rng, now)
+        args, call = {"row": _cells(row)}, lambda: store.put_listing(row)
+    elif op == "update_listing":
+        columns = rng.sample(sorted(LISTING_KINDS), rng.randint(1, 4))
+        if rng.random() < 0.08:
+            columns.append(rng.choice(["directory", "name", "nope", "secret"]))
+        fields = {c: _value_of(rng, c, LISTING_KINDS.get(c, _TEXT), now) for c in columns}
+        args = {"directory": host, "name": name, "fields": _cells(fields)}
+        call = lambda: store.update_listing(host, name, **fields)  # noqa: E731
+    elif op == "listing":
+        args, call = {"directory": host, "name": name}, lambda: _cells(store.listing(host, name))
+    elif op == "listings":
+        args, call = {}, lambda: [_cells(r) for r in store.listings()]
+    elif op == "add_door":
+        door_id = _known_door(rng, store) if rng.random() < 0.1 else _b64(rng.randbytes(16))
+        # One seeded byte, repeated: the store keeps any bytes, and a random
+        # key-like value trips the secret scan.
+        secret = bytes([rng.randrange(256)]) * 32
+        args = {
+            "door_id": door_id,
+            "directory": host,
+            "name": name,
+            "secret": _b64(secret),
+            "expires_at": now + rng.randint(0, 3) * 60,
+            "now": now,
+        }
+        call = lambda: store.add_door(  # noqa: E731
+            door_id=door_id,
+            directory=host,
+            name=name,
+            secret=secret,
+            expires_at=args["expires_at"],
+            now=now,
+        )
+    elif op == "doors":
+        d = rng.choice([None, host])
+        n = rng.choice([None, name])
+        args, call = {"directory": d, "name": n}, lambda: [_cells(r) for r in store.doors(d, n)]
+    elif op == "door_secrets":
+        args, call = {}, lambda: [[i, _b64(s)] for i, s in store.door_secrets()]
+    elif op == "drop_door_secret":
+        door_id, state = _known_door(rng, store), rng.choice(DOOR_STATES)
+        args = {"door_id": door_id, "state": state}
+        call = lambda: store.drop_door_secret(door_id, state)  # noqa: E731
+    elif op == "update_door":
+        door_id = _known_door(rng, store)
+        columns = [*rng.sample(sorted(DOOR_KINDS), rng.randint(0, 2)), "state"]
+        if rng.random() < 0.1:
+            columns.append(rng.choice(["door_id", "secret", "nope"]))
+        fields = {
+            c: rng.choice(DOOR_STATES)
+            if c == "state"
+            else _value_of(rng, c, DOOR_KINDS.get(c, _TEXT), now)
+            for c in columns
+        }
+        if "directory" in fields:
+            fields["directory"] = rng.choice(HOSTS)
+        if "name" in fields:
+            fields["name"] = rng.choice(NAMES)
+        args = {"door_id": door_id, "fields": _cells(fields)}
+        call = lambda: store.update_door(door_id, **fields)  # noqa: E731
+    else:
+        door_id = _known_door(rng, store)
+        args, call = {"door_id": door_id}, lambda: store.delete_door(door_id)
+    try:
+        return {"op": op, "args": args, "result": call()}
+    except Exception as e:
+        return {"op": op, "args": args, "error": type(e).__name__}
+
+
+def listings_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s listing and door calls on a copy of the
+    data-directory fixture, for ``testdata/runtime-listings.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 1)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            for i in range(400):
+                step = _listing_op(rng, store, START + i * 30)
+                if i % 25 == 24:
+                    step["tables"] = _listing_tables(store)
+                steps.append(step)
+            steps.append(
+                {"op": "end", "args": {}, "result": None, "tables": _listing_tables(store)}
+            )
+        finally:
+            store.close()
+    return {"steps": steps}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -494,6 +705,7 @@ def outputs() -> dict[Path, str]:
     return {
         DIRECTORY_OUT: render(directory_vectors()),
         OWNERFILE_OUT: render(ownerfile_vectors()),
+        LISTINGS_OUT: render(listings_vectors()),
     }
 
 

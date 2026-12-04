@@ -76,7 +76,33 @@ fn t(s: &str) -> SqlValue {
     SqlValue::Text(s.to_owned())
 }
 
+/// The `SET` list of an update of `fields`, as the Python store's
+/// `update_*(**fields)` builds it: each column must be one of `columns` and
+/// none of `keys`. No fields make an empty list, which the database refuses
+/// as the Python store's does.
+fn assignments(
+    fields: &[(&str, SqlValue)],
+    columns: &[&str],
+    keys: &[&str],
+    what: &str,
+) -> Result<String, StorageError> {
+    for (column, _) in fields {
+        if !columns.contains(column) || keys.contains(column) {
+            return Err(StorageError::Backend(format!(
+                "unknown {what} column {column}"
+            )));
+        }
+    }
+    Ok(fields
+        .iter()
+        .map(|(column, _)| format!("{column} = ?"))
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+
+pub mod doors;
 pub mod inbox;
+pub mod listings;
 
 /// The `kv` table: small values the runtime keeps by name.
 pub mod kv {
