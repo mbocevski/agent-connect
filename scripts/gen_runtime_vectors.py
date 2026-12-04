@@ -13,16 +13,21 @@ usage: gen_runtime_vectors.py [--check]
 
 from __future__ import annotations
 
+import base64
+import dataclasses
 import itertools
 import json
+import os
 import random
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import agentconnect_core as ac
 from agentconnect.backoff import Backoff
 from agentconnect.clock import FakeClock
+from agentconnect.config import Config, ConfigError, config_from_tables
 from agentconnect.identity import Seeded
 from agentconnect.limits import (
     DrainBudget,
@@ -56,6 +61,8 @@ from agentconnect.relay import b64, unb64
 from agentconnect.schemas import INTERFACE_FIELDS, normalize
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from agentconnect.store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +71,7 @@ POLICY_OUT = ROOT / "testdata" / "runtime-policy.json"
 SCHEMAS_OUT = ROOT / "testdata" / "runtime-schemas.json"
 JSON_OUT = ROOT / "testdata" / "runtime-json.json"
 BASE64URL_OUT = ROOT / "testdata" / "base64url.json"
+CONFIG_OUT = ROOT / "testdata" / "runtime-config.json"
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 ALPHABET = ['"', "\\", "[", "]", "{", "}", ",", ":", "a", " ", "\n", "é", "\U0001f600"]
@@ -1350,6 +1358,504 @@ def base64url_vectors() -> dict[str, Any]:
     }
 
 
+# -- config (agentconnect.config) ---------------------------------------------------
+
+HOME = "/home/agent"
+FILE = "/home/agent/.config/agentconnect/config.toml"
+ROOT_FILE = "/etc/agentconnect/config.toml"
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _key(seed: int) -> str:
+    """A directory operator's key: an identity key's public half."""
+    return _b64(ac.Identity._generate_for_testing(seed).public_key)
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, bytes):
+        return _b64(value)
+    if isinstance(value, tuple | list):
+        return [_plain(v) for v in value]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    return value
+
+
+def normalized(cfg: Config) -> dict[str, Any]:
+    """Every field of the config, as JSON, and what its methods derive."""
+    out = _plain(cfg)
+    derived: dict[str, Any] = {
+        "adapter_names": list(cfg.adapter_names),
+        "a2a_enabled": cfg.a2a_enabled,
+        "socket_path": str(cfg.socket_path),
+    }
+    if cfg.relay_url:
+        derived |= {"relay_http": cfg.relay_http, "relay_ws": cfg.relay_ws}
+    return {"fields": out, "derived": derived}
+
+
+@contextmanager
+def _home(home: str) -> Generator[None]:
+    """``~`` expands from the process's HOME (Path.expanduser): the case's."""
+    old = os.environ.get("HOME")
+    os.environ["HOME"] = home
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ["HOME"]
+        else:
+            os.environ["HOME"] = old
+
+
+def case(
+    name: str,
+    tables: dict[str, Any],
+    environ: dict[str, str] | None = None,
+    *,
+    root_owned: bool = False,
+    file: str | None = None,
+) -> dict[str, Any]:
+    env = {"HOME": HOME, **(environ or {})}
+    path = file or (ROOT_FILE if root_owned else FILE)
+    out: dict[str, Any] = {
+        "name": name,
+        "tables": tables,
+        "environ": env,
+        "file": path,
+        "root_owned": root_owned,
+    }
+    with _home(env["HOME"]):
+        try:
+            out["config"] = normalized(config_from_tables(tables, root_owned, Path(path), env))
+        except ConfigError as e:
+            out["error"] = str(e)
+    return out
+
+
+def valid_cases() -> list[dict[str, Any]]:
+    k1, k2 = _key(1001), _key(1002)
+    return [
+        case("no file: every default", {}),
+        case("a wss relay; the host from the URL", {"relay": {"url": "wss://Relay.Example.org"}}),
+        case(
+            "a relay URL with userinfo and a port: the host drops the userinfo",
+            {"relay": {"url": "wss://user@relay.example.org:8443/"}},
+        ),
+        case("a plain ws relay on loopback", {"relay": {"url": "ws://127.0.0.1:8080"}}),
+        case("plain ws to ::1", {"relay": {"url": "ws://[::1]:9000"}}),
+        case(
+            "an explicit relay host",
+            {"relay": {"url": "wss://relay.example.org", "host": "Other.Example.org:443"}},
+        ),
+        case(
+            "the environment's relay and host win",
+            {"relay": {"url": "wss://file.example.org"}},
+            {"AC_RELAY_URL": "wss://env.example.org", "AC_RELAY_HOST": "env.example.org:1"},
+        ),
+        case(
+            "the environment's data dir, ~ expanded, not from the file's directory",
+            {"daemon": {"data_dir": "data"}},
+            {"AC_DATA_DIR": "~/elsewhere"},
+        ),
+        case("a relative data dir, from the file's directory", {"daemon": {"data_dir": "data"}}),
+        case("~ in a path", {"daemon": {"data_dir": "~/ac"}, "api": {"socket": "~/ac.sock"}}),
+        case(
+            "XDG homes set the defaults",
+            {},
+            {"XDG_DATA_HOME": "/xdg/data", "XDG_CONFIG_HOME": "/xdg/config"},
+        ),
+        case("a blank XDG home falls back to HOME", {}, {"XDG_DATA_HOME": "  "}),
+        case(
+            "a root-owned file with absolute paths",
+            {"daemon": {"data_dir": "/var/lib/agentconnect"}, "api": {"socket": "/run/ac.sock"}},
+            root_owned=True,
+        ),
+        case(
+            "daemon settings",
+            {
+                "daemon": {
+                    "display_name": "build-bot",
+                    "keystore": "file",
+                    "adapters": ["sse", "mcp"],
+                    "event_retention_days": 365,
+                },
+                "policy": {"auto_approve": True},
+                "api": {"tcp_port": 65535},
+            },
+        ),
+        case("a default adapter", {"daemon": {"default_adapter": "sse"}}),
+        case("~ alone", {"daemon": {"data_dir": "~"}}),
+        case(
+            "the file's path with . and ..",
+            {"api": {"socket": "./run//ac.sock"}},
+            file="/home/agent/x/../.config/./agentconnect/config.toml",
+        ),
+        case("default adapter none", {"daemon": {"default_adapter": "none"}}),
+        case(
+            "a loopback webhook",
+            {
+                "daemon": {"adapters": ["webhook"]},
+                "webhook": {"callback_url": "http://localhost:8808/hook", "timeout_secs": 3600},
+                "sse": {"retention_secs": 60},
+            },
+        ),
+        case(
+            "a remote https webhook, allowed",
+            {"webhook": {"callback_url": "https://hooks.example.org/", "allow_remote": True}},
+        ),
+        case(
+            "a webhook socket alone",
+            {"daemon": {"adapters": ["webhook"]}, "webhook": {"callback_socket": "hook.sock"}},
+        ),
+        case(
+            "the A2A adapter: a local agent and a facade",
+            {
+                "daemon": {"adapters": ["a2a"]},
+                "a2a": {
+                    "local_agent_url": "http://127.0.0.1:9999/",
+                    "local_agent_token_file": "agent-token",
+                    "card_keys_file": "/etc/ac/card-keys.json",
+                    "facade_port": 8765,
+                    "context_messages": 100,
+                    "frame_text": False,
+                    "reply_timeout": 1,
+                },
+            },
+        ),
+        case(
+            "an A2A local agent over a socket, and a facade socket",
+            {
+                "a2a": {
+                    "local_agent_url": "http://[::1]/",
+                    "local_agent_socket": "agent.sock",
+                    "facade_socket": "facade.sock",
+                    "context_messages": 0,
+                }
+            },
+        ),
+        case(
+            "the separate-OS-user mode",
+            {
+                "isolation": {
+                    "enabled": True,
+                    "agent_dir": "/run/ac",
+                    "group": 1234,
+                    "agent_users": ["bot", 1001],
+                    "human_users": ["alice"],
+                    "restricted_users": ["guest"],
+                    "restricted_dir": "/run/ac-restricted",
+                    "restricted_group": "guests",
+                },
+                "a2a": {"restricted_agent_socket": "/run/ac-restricted/a2a.sock"},
+                "webhook": {"restricted_callback_socket": "/run/ac-restricted/hook.sock"},
+            },
+        ),
+        case(
+            "safety policy keys",
+            {
+                "policy": {
+                    "max_message_bytes": 1024,
+                    "sender_per_minute": 5,
+                    "require_approval": "inbound",
+                    "frame_text": False,
+                    "transcript": True,
+                    "audit_retention_days": 1,
+                    "transcript_max_bytes": 1024 * 1024,
+                    "audit_max_rows_per_group": 1000,
+                    "audit_max_rows_per_sender": 100,
+                    "max_pending_joins_per_invite": 1,
+                    "join_ledger_per_invite": 64,
+                    "max_failed_joins_per_invite": 1,
+                }
+            },
+        ),
+        case(
+            "two directories, one on a loopback test URL",
+            {
+                "directory": [
+                    {"host": "Directory.Example.org", "keys": [k1, k2]},
+                    {"host": "127.0.0.1:8443", "keys": [k1], "url": "http://127.0.0.1:8443/"},
+                ]
+            },
+        ),
+        case(
+            "listing, knock, groups and sdk",
+            {
+                "listing": {
+                    "card_file": "card.json",
+                    "token_file": "/etc/ac/token.json",
+                    "door_lifetime_secs": 7200,
+                },
+                "knock": {
+                    "agent_may_knock": False,
+                    "domain_check": False,
+                    "max_outgoing": 1,
+                    "per_hour": 20,
+                    "failures_per_sender_per_hour": 100,
+                    "ledger_capacity": 1024,
+                },
+                "groups": {"leave_timeout_secs": 3600, "cleanup_departed_roles": False},
+                "sdk": {"handler_timeout_secs": 3600},
+            },
+        ),
+        case(
+            "the A2A adapter runs, but the adapters list leaves it out (a warning only)",
+            {"daemon": {"adapters": ["sse"]}, "a2a": {"facade_port": 1}},
+        ),
+    ]
+
+
+def refused_cases() -> list[dict[str, Any]]:  # noqa: PLR0915 - one list of cases
+    k1 = _key(1001)
+    bad: list[tuple[str, dict[str, Any], dict[str, str] | None, bool]] = []
+
+    def add(
+        name: str, tables: dict[str, Any], env: dict[str, str] | None = None, *, root: bool = False
+    ) -> None:
+        bad.append((name, tables, env, root))
+
+    add("a section that isn't a table", {"daemon": "x"})
+    add("an http relay", {"relay": {"url": "https://relay.example.org"}})
+    add("a quote in a quoted value", {"relay": {"url": "https://it's"}})
+    add("quotes and escapes in a quoted value", {"relay": {"url": "h:\\'\"\n\t\r\x01\x7f"}})
+    add("a number for a bool", {"policy": {"auto_approve": 1}})
+    add("a relay URL without a host", {"relay": {"url": "wss://"}})
+    add("plain ws off loopback", {"relay": {"url": "ws://relay.example.org"}})
+    add("plain ws to 127.0.0.2", {"relay": {"url": "ws://127.0.0.2"}})
+    add("a bad relay host", {"relay": {"url": "wss://relay.example.org", "host": "a b"}})
+    add("a relay URL that isn't a string", {"relay": {"url": 5}})
+    add("a bool for an int", {"api": {"tcp_port": True}})
+    add("a float for an int", {"api": {"tcp_port": 1.5}})
+    add("a port out of range", {"api": {"tcp_port": 65536}})
+    add("a negative port", {"api": {"tcp_port": -1}})
+    add("an unknown keystore", {"daemon": {"keystore": "vault"}})
+    add("an unknown default adapter", {"daemon": {"default_adapter": "pager"}})
+    add("adapters and a default adapter", {"daemon": {"adapters": [], "default_adapter": "sse"}})
+    add("adapters not a list", {"daemon": {"adapters": "sse"}})
+    add("adapters of a number", {"daemon": {"adapters": [1]}})
+    add("an unknown adapter", {"daemon": {"adapters": ["pager"]}})
+    add("an adapter twice", {"daemon": {"adapters": ["sse", "sse"]}})
+    add("event retention 0", {"daemon": {"event_retention_days": 0}})
+    add("event retention past a year", {"daemon": {"event_retention_days": 366}})
+    add("a relative path in a root-owned file", {"api": {"socket": "ac.sock"}}, root=True)
+    add("~ in a root-owned file is absolute", {"daemon": {"data_dir": "rel/dir"}}, root=True)
+    add("a path that isn't a string", {"api": {"socket": 1}})
+    add("sse retention too short", {"sse": {"retention_secs": 59}})
+    add("sse retention too long", {"sse": {"retention_secs": 604_801}})
+    add("webhook timeout 0", {"webhook": {"timeout_secs": 0}})
+    add("a webhook ftp callback", {"webhook": {"callback_url": "ftp://127.0.0.1/"}})
+    add("a webhook callback with credentials", {"webhook": {"callback_url": "http://u:p@[::1]/"}})
+    add("a remote webhook, not allowed", {"webhook": {"callback_url": "https://h.example.org/"}})
+    add(
+        "a remote plain-http webhook",
+        {"webhook": {"callback_url": "http://h.example.org/", "allow_remote": True}},
+    )
+    add("the webhook adapter without a callback", {"daemon": {"adapters": ["webhook"]}})
+    add("the a2a adapter without an agent", {"daemon": {"default_adapter": "a2a"}})
+    add("an a2a agent off loopback", {"a2a": {"local_agent_url": "http://agent.example.org/"}})
+    add("an a2a agent ftp URL", {"a2a": {"local_agent_url": "ftp://127.0.0.1/"}})
+    add("an a2a agent with credentials", {"a2a": {"local_agent_url": "http://u@127.0.0.1/"}})
+    add("an a2a agent bad port", {"a2a": {"local_agent_url": "http://127.0.0.1:99999/"}})
+    add("an a2a agent socket alone", {"a2a": {"local_agent_socket": "a.sock"}})
+    add(
+        "an a2a https agent over a socket",
+        {"a2a": {"local_agent_url": "https://127.0.0.1/", "local_agent_socket": "a.sock"}},
+    )
+    add("an a2a facade port out of range", {"a2a": {"facade_port": 70000}})
+    add("an a2a facade port and socket", {"a2a": {"facade_port": 1, "facade_socket": "f.sock"}})
+    add("a2a context past 100", {"a2a": {"context_messages": 101}})
+    add("a2a reply timeout 0", {"a2a": {"reply_timeout": 0}})
+    add("an isolation group of a bool", {"isolation": {"group": True}})
+    add("an empty isolation group", {"isolation": {"group": ""}})
+    add("an empty restricted group", {"isolation": {"restricted_group": ""}})
+    add("isolation users not names", {"isolation": {"agent_users": [True]}})
+    add("isolation users not a list", {"isolation": {"agent_users": "bot"}})
+    add("restricted users while off", {"isolation": {"restricted_users": ["guest"]}})
+    add("an a2a restricted socket without its tier", {"a2a": {"restricted_agent_socket": "/r"}})
+    add(
+        "a webhook restricted socket without its tier",
+        {"webhook": {"restricted_callback_socket": "/r"}},
+    )
+    add("a policy knob out of range", {"policy": {"sender_per_minute": 0}})
+    add("a policy knob of the wrong type", {"policy": {"frame_text": "yes"}})
+    add("audit retention 0", {"policy": {"audit_retention_days": 0}})
+    add("a transcript cap too small", {"policy": {"transcript_max_bytes": 1024}})
+    add("an audit row cap too small", {"policy": {"audit_max_rows_per_group": 999}})
+    add("a join ledger too small", {"policy": {"join_ledger_per_invite": 63}})
+    add("directories not an array of tables", {"directory": {"host": "d.example.org"}})
+    add(
+        "auto_approve in a directory", {"directory": [{"host": "d.example.org", "auto_approve": 1}]}
+    )
+    add("an unknown directory key", {"directory": [{"host": "d.example.org", "zone": 1}]})
+    add("a bad directory host", {"directory": [{"host": "a b", "keys": [k1]}]})
+    add("a directory without keys", {"directory": [{"host": "d.example.org"}]})
+    add("a directory key padded", {"directory": [{"host": "d.example.org", "keys": [k1 + "="]}]})
+    add("a directory key too short", {"directory": [{"host": "d.example.org", "keys": ["AAAA"]}]})
+    add("a directory key twice", {"directory": [{"host": "d.example.org", "keys": [k1, k1]}]})
+    add(
+        "a directory twice",
+        {
+            "directory": [
+                {"host": "d.example.org", "keys": [k1]},
+                {"host": "D.example.org", "keys": [k1]},
+            ]
+        },
+    )
+    add(
+        "a directory on plain http off loopback",
+        {"directory": [{"host": "d.example.org", "keys": [k1], "url": "http://d.example.org"}]},
+    )
+    add(
+        "a directory URL with a path",
+        {"directory": [{"host": "d.example.org", "keys": [k1], "url": "https://d.example.org/x"}]},
+    )
+    add(
+        "a directory URL with a query",
+        {"directory": [{"host": "d.example.org", "keys": [k1], "url": "https://d.example.org/?a"}]},
+    )
+    add(
+        "an https directory on a private address",
+        {"directory": [{"host": "d.example.org", "keys": [k1], "url": "https://10.0.0.1"}]},
+    )
+    add(
+        "an https directory on localhost",
+        {"directory": [{"host": "d.example.org", "keys": [k1], "url": "https://a.localhost"}]},
+    )
+    add("auto_approve in a listing", {"listing": {"auto_approve": True}})
+    add("an unknown listing key", {"listing": {"cards": "x"}})
+    add("a door lifetime too short", {"listing": {"door_lifetime_secs": 7199}})
+    add("a knock owner domain", {"knock": {"owner_domain": "example.org"}})
+    add("an unknown knock key", {"knock": {"approve": True}})
+    add("a knock limit above the SPEC's", {"knock": {"per_hour": 21}})
+    add("a knock ledger too small", {"knock": {"ledger_capacity": 1023}})
+    add("an unknown groups key", {"groups": {"timeout": 1}})
+    add("a leave timeout too short", {"groups": {"leave_timeout_secs": 3599}})
+    add("an sdk timeout past an hour", {"sdk": {"handler_timeout_secs": 3601}})
+    return [case(n, t, e, root_owned=r) for n, t, e, r in bad]
+
+
+def differential_cases() -> list[dict[str, Any]]:
+    """URLs and paths at the edges, where the two runtimes' parsers could
+    differ: each answer, refusal or not, must be the same."""
+    out: list[dict[str, Any]] = []
+    urls = [
+        "ws://localhost/",
+        "ws://LOCALHOST/",
+        "WS://127.0.0.1/",
+        "ws://127.0.0.2/",
+        "ws://127.255.255.255/",
+        "ws://[::1]/",
+        "ws://[::ffff:127.0.0.1]/",
+        "ws://[::ffff:7f00:1]/",
+        "ws://[0:0:0:0:0:ffff:127.0.0.1]/",
+        "ws://[::1%25lo]/",
+        "ws://[::1%lo]/",
+        "ws://::1/",
+        "ws://user:pw@127.0.0.1/",
+        "ws://127.0.0.1@evil.example/",
+        "ws://evil.example@127.0.0.1/",
+        "ws://evil.example\\@127.0.0.1/",
+        "ws://127.0.0.1\\@evil.example/",
+        "ws://127.0.0.1:80@evil.example/",
+        "ws://127.0.0.1#@evil.example/",
+        "ws://127.0.0.1?@evil.example/",
+        "ws://%31%32%37.0.0.1/",
+        "ws://127.0.0.1%2f.evil/",
+        "ws://0x7f.0.0.1/",
+        "ws://2130706433/",
+        "ws://0177.0.0.1/",
+        "ws://127.1/",
+        "ws://localhost./",
+        "ws://local\thost/",
+        " ws://127.0.0.1/",
+        "ws://127.0.0.1 /",
+        "ws://127.0.0.1:65536/",
+        "ws://127.0.0.1:+80/",
+        "ws://127.0.0.1:０/",  # noqa: RUF001 - a fullwidth digit, on purpose
+        "ws://127.0.0.1:/",
+        "ws://[::1]:99999/",
+        "ws:127.0.0.1",
+        "ws:/127.0.0.1",
+        "ws:///127.0.0.1",
+        "ws://",
+        "wss://evil.example/",
+        "wss://[::ffff:8.8.8.8]/",
+        "http://127.0.0.1/",
+        "ws+unix://x",
+        "ws://[::ffff:127.0.0.1",
+        "ws://127.0.0.1]/",
+        "ws://[evil.example]/",
+        "ws://[v1.x]/",
+    ]
+    for i, u in enumerate(urls):
+        out.append(case(f"relay {i}: {u!r}", {"relay": {"url": u}}))
+    for i, u in enumerate(
+        [
+            "http://127.0.0.1:8808/",
+            "http://[::ffff:127.0.0.1]:1/",
+            "http://evil.example\\@127.0.0.1/",
+            "http://localhost.evil.example/",
+            "https://evil.example/",
+            "http://0x7f000001/",
+        ]
+    ):
+        out.append(case(f"callback {i}: {u!r}", {"webhook": {"callback_url": u}}))
+    for i, u in enumerate(
+        [
+            "http://127.0.0.1:9999/",
+            "http://[::ffff:127.0.0.1]:9/",
+            "http://user@127.0.0.1/",
+            "https://evil.example/",
+            "http://127.0.0.1/x?y#z",
+        ]
+    ):
+        out.append(case(f"a2a {i}: {u!r}", {"a2a": {"local_agent_url": u}}))
+    for i, p in enumerate(
+        [
+            "../x.sock",
+            "/abs/x.sock",
+            "~/x.sock",
+            "~root/x.sock",
+            "~nobodyhere/x",
+            "./a/../b.sock",
+            "a//b.sock",
+            "",
+            "\x00x",
+        ]
+    ):
+        out.append(case(f"path {i}: {p!r}", {"api": {"socket": p}}))
+        out.append(case(f"path root {i}: {p!r}", {"api": {"socket": p}}, root_owned=True))
+    return out
+
+
+def config_vectors() -> dict[str, Any]:
+    good, bad, edges = valid_cases(), refused_cases(), differential_cases()
+    wrong = [c["name"] for c in good if "config" not in c]
+    wrong += [c["name"] for c in bad if "error" not in c]
+    cases = good + bad + edges
+    if wrong or len({c["name"] for c in cases}) != len(cases):
+        msg = f"config cases that don't do what their names say, or repeat: {wrong}"
+        raise ValueError(msg)
+    return {
+        "description": (
+            "What the Python runtime's config (agentconnect.config.config_from_tables) makes "
+            "of a config file's tables (as TOML parses them), the environment and the file "
+            "(its path, and whether root owns it as it was read). config holds every field "
+            "(paths as strings, keys as unpadded base64url) and what the config's methods "
+            "derive; error is the ConfigError's message. ~ expands from the case's HOME. The "
+            "Rust runtime must answer the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -1358,6 +1864,7 @@ def outputs() -> dict[Path, str]:
         SCHEMAS_OUT: render(schemas_vectors()),
         JSON_OUT: render(json_vectors()),
         BASE64URL_OUT: render(base64url_vectors()),
+        CONFIG_OUT: render(config_vectors()),
     }
 
 

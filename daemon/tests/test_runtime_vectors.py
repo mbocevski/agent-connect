@@ -1,8 +1,9 @@
-"""Contract vectors ``testdata/runtime-leaves.json`` and
-``testdata/runtime-policy.json``: what the Python runtime's leaf modules and
-safety policy answer for a set of inputs, which the Rust runtime must answer
-too (``runtime/tests/leaf_vectors.rs``, ``runtime/tests/policy_vectors.rs``,
-ADR-011). This test
+"""Contract vectors ``testdata/runtime-leaves.json``,
+``testdata/runtime-policy.json`` and ``testdata/runtime-config.json``: what
+the Python runtime's leaf modules, safety policy and config answer for a set
+of inputs, which the Rust runtime must answer too
+(``runtime/tests/leaf_vectors.rs``, ``runtime/tests/policy_vectors.rs``,
+``runtime/tests/config_vectors.rs``, ADR-011). This test
 recomputes every answer from the Python modules, so the file can't drift
 from them: after a change to ``agentconnect.backoff`` or
 ``agentconnect.limits``, run ``scripts/gen_runtime_vectors.py``."""

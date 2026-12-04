@@ -10,7 +10,12 @@
   `daemon/tests` (`scripts/classify_tests.py`, `daemon/tests/contract.toml`),
   the data-directory compatibility scenario, and spike A's conditions as
   requirements on the Rust runtime, all in
-  [harness/CONTRACT.md](../../harness/CONTRACT.md).
+  [harness/CONTRACT.md](../../harness/CONTRACT.md). Phase 1 is done: the
+  `runtime` crate has the platform seams, native storage over the Python
+  runtime's databases, the leaf modules (backoff, limits, the schemas, the
+  safety policy's settings and decisions, the config), the identity and the
+  data-directory lock, and the relay client, each checked against the
+  Python runtime with shared vectors where the two must agree.
 - **Date:** 2026-11-30
 - **Deciders:** Marko Bocevski
 

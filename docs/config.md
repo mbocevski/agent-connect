@@ -25,7 +25,10 @@ can't search the directory it was started in). A path from
 the environment (`AC_DATA_DIR`) or the command line keeps its own meaning. A
 root-owned file (the [separate-user mode](isolation.md)) takes absolute
 paths only: its directory may be one the agent can write, so a relative path
-is a configuration error there.
+is a configuration error there. `~` means your home directory, as `~` or
+`~/…`; `~user` is a configuration error. A URL in the file (the relay, the
+webhook callback, the A2A agent, a directory) can't have control characters
+or surrounding whitespace.
 
 ```toml
 [relay]

@@ -59,8 +59,11 @@
 //! and pi-connect's unchanged, with `faulthandler` on (harness/CONTRACT.md).
 
 #![warn(clippy::pedantic, missing_docs)]
+// The config's JSON form (config::Config::to_json) is one json! literal.
+#![recursion_limit = "256"]
 
 pub mod backoff;
+pub mod config;
 pub mod data_dir;
 pub mod identity;
 pub mod limits;
