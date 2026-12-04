@@ -661,10 +661,6 @@ def directory_url_cases() -> list[dict[str, Any]]:
             cases.append({"url": url, "ok": _directory_url(url, "directory.example.org")})
         except ConfigError:
             cases.append({"url": url, "ok": None})
-        except ac.AgentConnectError as e:
-            # Refused too, but not as a ConfigError: the core's address check
-            # raises for a zoned IPv6 host, which the config doesn't catch.
-            cases.append({"url": url, "ok": None, "python_raises": type(e).__name__})
     return cases
 
 
