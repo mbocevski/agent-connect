@@ -157,3 +157,92 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   which sender's clock disagrees.
 - pi-connect would set `freshness` on its machines' groups and close the
   gap described above.
+
+## Changes after acceptance
+
+### Anchored freshness (proposed)
+
+**Why.** In pi-connect, each `pi@<host>` group holds only the host and
+the person's devices, laptops and phones that sleep. With `k = 2` the host
+needs two awake devices within `2T`, so it goes stale exactly when one
+person watches from one device; `k = 1` gives no protection. The same
+person's `fleet` group also holds always-on servers, where `k = 2` works.
+The host group's safety can borrow from the fleet group's.
+
+**The rule.** `freshness` takes a second form:
+
+```text
+"freshness": {"interval": T, "identities": k}    // as accepted
+"freshness": {"anchor": "<group_id>", "identities": n}   // anchored
+```
+
+A group anchored to group `A` is fresh for this instance only while all
+three hold:
+
+1. This instance is fresh in `A`, under `A`'s own rule.
+2. `A`'s `identities` (its `k`) is at least this group's `identities`
+   (`n`, 1 to 16, 2 by default).
+3. Every instance in this group's roster, other than this instance's own,
+   is in `A`'s current roster, as this instance sees each group.
+
+Freshness is each instance's own decision, so a rule that reads another
+group needs no agreement between members. An anchored group sends no
+beacons of its own; what it sends while stale is as for the other form.
+
+**What it catches.** If the relay withholds a removal in the anchored
+group but delivers it in `A`, the rosters differ and the group is stale.
+If it withholds the removal in both, the instance is stale in `A` under
+`A`'s `k`, and so in the anchored group. The bound is `A`'s `k`, which rule
+2 keeps at or above the anchored group's own `n`: an attacker needs that
+many identities countable in `A`.
+
+**Settled for the amendment:**
+
+- **The anchored group names its floor.** `A` may have another owner, who
+  can lower `A`'s `k`. Without its own `n`, the anchored group's protection
+  would silently become whatever `A`'s owner chose. With it, the anchored
+  group is stale while `A`'s `k` is below `n`, and the human is told when
+  `A`'s policy drops below it.
+- **`A` is the group this instance already holds under that id**, never
+  one it joins later. SPEC
+  [§9.1](../../SPEC.md#91-policy-ac_group_policy) ("Rejoining") already
+  makes an instance refuse a Welcome for any group id it has a record of,
+  unless its human asked to rejoin that same group, so an anchor can't be
+  swapped for a group of an attacker's making. A rejoin of `A` is the
+  human's act, and makes the anchored group stale until the instance is
+  fresh in `A` again.
+- **Instances, not only identities.** Rule 2 compares instances (identity
+  and instance id). A stolen device may be one instance of an identity that
+  stays, a replica; comparing identities alone would miss its removal.
+- **An instance in the anchored group that isn't in `A` makes it stale.**
+  A member added to the anchored group before it is added to `A` makes the
+  group stale until it is: add to `A` first, and remove from `A` first.
+  Removing from the anchored group first leaves a window in which a
+  withheld removal there goes unnoticed, since the instance is still in
+  `A`.
+- **No anchor, no freshness.** The group is stale while this instance isn't
+  a member of `A`: it never joined it, it left, it was removed, `A` is out of
+  sync, or `A` no longer exists here. A member that isn't in `A` is stale
+  in the anchored group for good, so an anchor fits only groups whose
+  members are all in `A`. The runtime tells the human when the policy is
+  set and this instance isn't in `A`; other members can't check it, and
+  each finds out as it evaluates. When rule 3 fails, the stale reason names
+  the anchored group's instances that are missing from `A`.
+- **No chains.** `A` must use the `{interval, identities}` form. An
+  instance whose `A` is itself anchored, or has no `freshness`, treats the
+  anchored group as stale, and the runtime refuses to set such an anchor.
+  One level keeps the rule finite and the bound plain.
+- **Who sets it.** The owner, as for the other form (a policy change). The
+  anchor's own policy is its owner's, so the anchored group's owner
+  depends on that owner keeping `freshness` on in `A`.
+
+**What it doesn't catch.** A removal made only in the anchored group and
+not in `A`: the instance is still in `A`'s roster, so rule 2 holds while
+the removal is withheld. Remove a lost device from `A` too, which is what
+pi-connect does with a lost device.
+
+**Wire and core.** `freshness` becomes one of two closed objects:
+`{interval, identities}` or `{anchor, identities}`. `anchor` is a group id
+in its §7.1 form, and `identities` has the same bounds in both. The core checks the shape and that `anchor` isn't the
+group's own id; the rest is the runtime's, since only it knows the other
+group.
