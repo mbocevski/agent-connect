@@ -1,0 +1,360 @@
+"""The npm path of the release: scripts/npm_dist.py (packing), scripts/verify-npm.sh
+(`just release-verify`) and the npm jobs of release.yml. Nothing publishes and
+nothing talks to the registry: the verify tests use a fake `curl` and `npm`."""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+DIST = REPO / "scripts" / "npm_dist.py"
+VERIFY = REPO / "scripts" / "verify-npm.sh"
+RELEASE_YML = (REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+JUSTFILE = (REPO / "justfile").read_text(encoding="utf-8")
+needs_npm = pytest.mark.skipif(shutil.which("npm") is None, reason="needs npm")
+needs_jq = pytest.mark.skipif(
+    not all(shutil.which(t) for t in ("jq", "bash", "python3")), reason="needs jq, bash, python3"
+)
+
+_spec = importlib.util.spec_from_file_location("npm_dist", DIST)
+assert _spec is not None
+assert _spec.loader is not None
+npm_dist = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(npm_dist)
+
+
+@pytest.mark.parametrize(
+    ("version", "semver", "tag"),
+    [
+        ("0.1.0", "0.1.0", "latest"),
+        ("1.2.3", "1.2.3", "latest"),
+        ("0.1.0a5", "0.1.0-alpha.5", "next"),
+        ("0.2.0b1", "0.2.0-beta.1", "next"),
+        ("2.0.0rc12", "2.0.0-rc.12", "next"),
+    ],
+)
+def test_a_release_version_takes_npms_form_and_prereleases_never_take_latest(
+    version: str, semver: str, tag: str
+) -> None:
+    assert npm_dist.semver(version) == semver
+    assert npm_dist.dist_tag(version) == tag
+
+
+@pytest.mark.parametrize("bad", ["0.1.0.dev0", "v0.1.0", "0.1", "0.1.0-alpha.1", ""])
+def test_a_version_that_isnt_a_release_is_refused(bad: str) -> None:
+    with pytest.raises(ValueError, match="not a release version"):
+        npm_dist.semver(bad)
+
+
+def _manifest(**changes: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "name": "@agentconnect/web",
+        "version": "0.1.0",
+        "repository": {"type": "git", "url": "git+https://github.com/octo/repo.git"},
+    }
+    return base | changes
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"version": "0.0.9"}, "the release is '0.1.0'"),
+        ({"private": True}, "private"),
+        ({"name": ""}, "no name"),
+        ({"repository": {"url": "git+https://github.com/other/repo.git"}}, "repository.url"),
+        ({"repository": None}, "repository.url"),
+    ],
+)
+def test_a_package_a_tag_may_not_publish_is_refused(changes: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        npm_dist.check(_manifest(**changes), "0.1.0", "octo/repo")
+
+
+@pytest.mark.parametrize(
+    "url", ["git+https://github.com/octo/repo.git", "https://github.com/Octo/Repo"]
+)
+def test_a_package_naming_this_repository_is_accepted(url: str) -> None:
+    npm_dist.check(_manifest(repository={"url": url}), "0.1.0", "octo/repo")
+
+
+def _dist(
+    tmp_path: Path, root: Path, version: str, publish: bool
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+        "PUBLISH": str(publish).lower(),
+    }
+    env.pop("GITHUB_REPOSITORY", None)
+    return subprocess.run(
+        ["python3", str(DIST), version, str(tmp_path / "out"), "--root", str(root)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _outputs(tmp_path: Path) -> dict[str, str]:
+    lines = (tmp_path / "outputs").read_text(encoding="utf-8").splitlines()
+    return dict(line.split("=", 1) for line in lines)
+
+
+@needs_npm
+def test_a_dry_run_without_a_package_packs_the_private_placeholder(tmp_path: Path) -> None:
+    result = _dist(tmp_path, REPO, "0.1.0a5", publish=False)
+    assert result.returncode == 0, result.stderr
+    out = _outputs(tmp_path)
+    assert (out["present"], out["tag"], out["semver"]) == ("false", "next", "0.1.0-alpha.5")
+    (tarball,) = (tmp_path / "out").glob("*.tgz")
+    assert tarball.name == out["tarball"] == "agentconnect-npm-placeholder-0.1.0-alpha.5.tgz"
+    with tarfile.open(tarball) as t:
+        member = t.extractfile("package/package.json")
+        assert member is not None
+        packed = json.load(member)
+    assert packed["private"] is True  # npm refuses to publish it
+    # The placeholder in the tree is left as it was.
+    tree = json.loads((REPO / "packaging/npm-placeholder/package.json").read_text("utf-8"))
+    assert tree["version"] == "0.0.0"
+
+
+@needs_npm
+def test_a_tag_without_a_package_packs_nothing(tmp_path: Path) -> None:
+    result = _dist(tmp_path, REPO, "0.1.0", publish=True)
+    assert result.returncode == 0, result.stderr
+    assert _outputs(tmp_path)["present"] == "false"
+    assert not (tmp_path / "out").exists()
+
+
+@needs_npm
+def test_a_package_is_packed_without_running_its_scripts(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    web = root / "sdk" / "web"
+    web.mkdir(parents=True)
+    manifest = _manifest(
+        files=["index.js"], scripts={"prepack": "touch RAN", "prepare": "touch RAN"}
+    )
+    (web / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (web / "index.js").write_text("export {};\n", encoding="utf-8")
+    result = _dist(tmp_path, root, "0.1.0", publish=True)
+    assert result.returncode == 0, result.stderr
+    out = _outputs(tmp_path)
+    assert (out["present"], out["tag"], out["name"]) == ("true", "latest", "@agentconnect/web")
+    assert not (web / "RAN").exists()
+    (root / "sdk/web/package.json").write_text(
+        json.dumps(_manifest(version="9.9.9")), encoding="utf-8"
+    )
+    second = tmp_path / "second"
+    second.mkdir()
+    wrong = _dist(second, root, "0.1.0", publish=True)
+    assert wrong.returncode == 1
+    assert "the release is '0.1.0'" in wrong.stderr
+
+
+# -- release-verify --------------------------------------------------------------------
+
+FAKE_CURL = """#!/usr/bin/env bash
+echo "curl $*" >>"$FAKE_LOG"
+[ -z "${FAKE_NO_ATTESTATIONS:-}" ] || exit 22
+printf '%s' "$FAKE_ATTESTATIONS"
+"""
+FAKE_NPM = """#!/usr/bin/env bash
+echo "npm $*" >>"$FAKE_LOG"
+if [ "$1" = audit ] && [ -n "${FAKE_AUDIT_FAIL:-}" ]; then exit 1; fi
+exit 0
+"""
+
+
+def _statement(
+    repo: str = "https://github.com/octo/repo",
+    path: str = ".github/workflows/release.yml",
+    ref: str = "refs/tags/v0.1.0a5",
+    subject: str = "pkg:npm/%40agentconnect/web@0.1.0-alpha.5",
+) -> str:
+    statement = {
+        "subject": [{"name": subject}],
+        "predicate": {
+            "buildDefinition": {
+                "externalParameters": {"workflow": {"repository": repo, "path": path, "ref": ref}}
+            }
+        },
+    }
+    payload = base64.b64encode(json.dumps(statement).encode()).decode()
+    return json.dumps(
+        {
+            "attestations": [
+                {
+                    "predicateType": "https://github.com/npm/attestation/tree/main/specs/publish/v0.1"
+                },
+                {
+                    "predicateType": "https://slsa.dev/provenance/v1",
+                    "bundle": {"dsseEnvelope": {"payload": payload}},
+                },
+            ]
+        }
+    )
+
+
+def _verify(
+    tmp_path: Path, *, with_package: bool = True, **env: str
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    root = tmp_path / "root"
+    (root / "sdk" / "web").mkdir(parents=True)
+    if with_package:
+        (root / "sdk/web/package.json").write_text(json.dumps(_manifest()), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (("curl", FAKE_CURL), ("npm", FAKE_NPM)):
+        tool = bin_dir / name
+        tool.write_text(body, encoding="utf-8")
+        tool.chmod(0o755)
+    log = tmp_path / "calls"
+    full = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_LOG": str(log),
+        "FAKE_ATTESTATIONS": _statement(),
+        **env,
+    }
+    result = subprocess.run(
+        ["bash", str(VERIFY), "0.1.0a5", "octo/repo", str(root)],
+        env=full,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+@needs_jq
+def test_a_package_with_provenance_from_this_workflow_and_tag_verifies(tmp_path: Path) -> None:
+    result, calls = _verify(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "/-/npm/v1/attestations/@agentconnect%2fweb@0.1.0-alpha.5" in calls
+    assert "npm install --ignore-scripts" in calls
+    assert "@agentconnect/web@0.1.0-alpha.5" in calls
+    assert "npm audit signatures" in calls
+
+
+@needs_jq
+def test_a_package_without_provenance_fails(tmp_path: Path) -> None:
+    result, calls = _verify(tmp_path, FAKE_NO_ATTESTATIONS="1")
+    assert result.returncode != 0
+    assert "no attestations" in result.stderr
+    assert "npm audit" not in calls
+
+
+@needs_jq
+@pytest.mark.parametrize(
+    "attestations",
+    [
+        json.dumps({"attestations": []}),
+        _statement(repo="https://github.com/stranger/repo"),
+        _statement(path=".github/workflows/ci.yml"),
+        _statement(ref="refs/heads/main"),
+        _statement(ref="refs/tags/v0.1.0a4"),
+        _statement(subject="pkg:npm/%40agentconnect/other@0.1.0-alpha.5"),
+    ],
+)
+def test_provenance_that_names_anything_else_fails(tmp_path: Path, attestations: str) -> None:
+    result, calls = _verify(tmp_path, FAKE_ATTESTATIONS=attestations)
+    assert result.returncode != 0
+    assert "npm audit" not in calls
+
+
+@needs_jq
+def test_signatures_that_dont_check_out_fail(tmp_path: Path) -> None:
+    result, _calls = _verify(tmp_path, FAKE_AUDIT_FAIL="1")
+    assert result.returncode != 0
+    assert "npm audit signatures failed" in result.stderr
+
+
+@needs_jq
+def test_without_a_package_there_is_nothing_to_verify(tmp_path: Path) -> None:
+    result, calls = _verify(tmp_path, with_package=False)
+    assert result.returncode == 0, result.stderr
+    assert "nothing to verify" in result.stdout
+    assert calls == ""
+
+
+def test_release_verify_checks_the_npm_package() -> None:
+    recipe = re.search(r"^release-verify [^\n]*:\n((?:    [^\n]*\n)+)", JUSTFILE, re.MULTILINE)
+    assert recipe
+    assert "scripts/verify-npm.sh {{ version }} {{ release_repo }}" in recipe.group(1)
+
+
+# -- the workflow ----------------------------------------------------------------------
+
+
+def _job(name: str) -> str:
+    """The job's lines, without comments (a following job's comment included)."""
+    body = RELEASE_YML.split(f"\n  {name}:\n", 1)[1]
+    job = re.split(r"\n  [a-z][\w-]*:\n", body, maxsplit=1)[0]
+    return "\n".join(line for line in job.splitlines() if not line.lstrip().startswith("#")) + "\n"
+
+
+def test_the_publish_job_is_gated_to_tags_after_the_checks_and_mirrors_pypi() -> None:
+    job = _job("npm")
+    assert "if: needs.version.outputs.publish == 'true'" in job
+    needs = re.search(r"needs: \[([^\]]*)\]", job)
+    assert needs
+    assert {"version", "npm-dist", "pypi-dist", "image", "repro"} <= {
+        n.strip() for n in needs.group(1).split(",")
+    }
+    assert "environment:\n      name: npm" in job
+    release = re.search(r"needs: \[([^\]]*)\]", _job("release"))
+    assert release
+    assert "npm" in release.group(1).split(", ")
+
+
+def test_only_the_publish_job_can_ask_for_a_token_and_nothing_more() -> None:
+    publish = _job("npm")
+    permissions = re.findall(r"^      ([\w-]+): (read|write)", publish, flags=re.MULTILINE)
+    assert permissions == [("id-token", "write")]
+    assert "id-token" not in _job("npm-dist")
+    for part in (publish, _job("npm-dist")):
+        assert "NPM_TOKEN" not in part
+        assert "NODE_AUTH_TOKEN" not in part
+        assert "registry-url" not in part
+        assert "secrets." not in part
+
+
+def test_publishing_uses_provenance_a_tag_for_prereleases_and_no_lifecycle_scripts() -> None:
+    publish = _job("npm")
+    (command,) = re.findall(r"npm publish .*", publish)
+    for flag in ("--provenance", "--access public", '--tag "$TAG"', "--ignore-scripts"):
+        assert flag in command
+    assert "TAG: ${{ needs.npm-dist.outputs.tag }}" in publish
+    # Every step that acts is skipped while there is no package.
+    steps = re.split(r"^      - ", publish.split("steps:\n", 1)[1], flags=re.MULTILINE)[1:]
+    acting = [s for s in steps if "nothing to publish" not in s]
+    assert acting
+    for step in acting:
+        assert step.startswith("if: needs.npm-dist.outputs.present == 'true'"), step
+
+
+def test_the_dry_run_packs_and_never_publishes() -> None:
+    dist = _job("npm-dist")
+    assert 'python3 scripts/npm_dist.py "$VERSION" npm-dist' in dist
+    assert "npm publish" not in dist
+    assert "if: needs.version" not in dist  # runs on the dry run too
+
+
+def test_every_action_of_the_npm_jobs_is_pinned_by_sha_and_no_expression_reaches_a_shell() -> None:
+    for name in ("npm-dist", "npm"):
+        job = _job(name)
+        for uses in re.findall(r"uses: (\S+)", job):
+            assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", uses), uses
+        for run in re.findall(r"run: (\|\n(?:          .*\n)+|[^\n]+)", job):
+            assert "${{" not in run

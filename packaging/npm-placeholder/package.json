@@ -1,0 +1,14 @@
+{
+  "name": "agentconnect-npm-placeholder",
+  "version": "0.0.0",
+  "description": "Packed by the release dry run until sdk/web exists. Never published.",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mbocevski/agent-connect.git"
+  },
+  "files": [
+    "index.js"
+  ]
+}

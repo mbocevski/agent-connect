@@ -286,3 +286,18 @@ relay and directory image indexes on ghcr.io, and create the GitHub
 Release with the CHANGELOG section, the install command and the image
 digests. It then installs the published CLI on clean Linux and macOS
 machines. Verify a release with `just release-verify X.Y.Z`.
+
+The npm path is ready and inert until `sdk/web` exists. `npm-dist` packs the
+package without running its scripts (until then the dry run packs the private
+placeholder in `packaging/npm-placeholder`, and a tag packs nothing), and on a
+tag the `npm` job publishes it through npm trusted publishing (OIDC, no token)
+with provenance, after the same checks as the PyPI upload. A pre-release takes
+the `next` dist-tag, never `latest`. The package's version is the release's in
+npm's form (`0.1.0a5` is `0.1.0-alpha.5`), and its `repository.url` has to name
+this repository. Setting it up needs a person once: on npmjs.com, in the
+package's settings, add a trusted publisher for this repository, the workflow
+`release.yml` and the environment `npm`, and allow direct publishing
+(`npm publish`); npm drops a new configuration whose first publish doesn't
+succeed within two days. Then require two-factor authentication and disallow
+tokens for the package. `just release-verify` also checks the npm package's
+provenance and signatures (`scripts/verify-npm.sh`).
