@@ -4146,13 +4146,26 @@ def _trim_calls(case: dict[str, Any]) -> dict[str, Any]:
         if len(calls) - 1 == case.get("fail_at"):
             raise sqlite3.OperationalError("injected")
 
+    import agentconnect_core as ac  # noqa: PLC0415
+
+    def journal_pending() -> list[dict[str, Any]]:
+        # Not a store call: it fails only as the core does.
+        calls.append("journal_pending")
+        if case.get("journal_fails"):
+            raise ac.CoreError("journal")
+        return [{"key": key} for key in case["journal"]]
+
     engine: Any = SimpleNamespace(
         _trimmed_at=-engine_module.RETENTION_EVERY_SECS,
         config=SimpleNamespace(event_retention_days=case["days"]),
         store=SimpleNamespace(
             events_purge=lambda *, before, keep: call(f"events_purge:{before}:{keep}"),
             attempts_purge=lambda *, before: call(f"attempts_purge:{before}"),
+            purge_settled_inbox=lambda before, keep=(): call(
+                f"purge_settled_inbox:{before}:{json.dumps(list(keep))}"
+            ),
         ),
+        client=SimpleNamespace(journal_pending=journal_pending),
     )
     steps = []
     for now in case["steps"]:
@@ -4193,9 +4206,15 @@ def retention_vectors() -> dict[str, Any]:
         for _ in range(rng.randint(1, 5)):
             steps.append(now)
             now += rng.choice([0, 1, 59, 60, 61, 3600])
-        case: dict[str, Any] = {"days": rng.choice([1, 30, 365]), "steps": steps}
+        case: dict[str, Any] = {
+            "days": rng.choice([1, 30, 365]),
+            "steps": steps,
+            "journal": rng.sample(["s/a", "s/b", "t/c"], rng.randint(0, 3)),
+        }
+        if rng.random() < 0.2:
+            case["journal_fails"] = True
         if rng.random() < 0.4:
-            case["fail_at"] = rng.randint(0, 3)
+            case["fail_at"] = rng.randint(0, 5)
         case["want"] = _trim_calls(case)
         cases.append(case)
     return {
@@ -4203,13 +4222,92 @@ def retention_vectors() -> dict[str, Any]:
             "The retention limits the Python runtime trims its tables to (the engine's, the "
             "config's, the adapter queue's, the SSE feeds' and the handled ids'), and "
             "Engine._trim_tables over a sequence of times against a stand-in store, the store "
-            "failing at call fail_at: for each step, the purges it asked for and whether it "
-            "failed. The Rust runtime must keep the same limits and trim the same way "
-            "(ADR-011). Written by scripts/gen_runtime_vectors.py."
+            "failing at call fail_at and the core's journal (pending keys journal) failing if "
+            "journal_fails: for each step, the purges it asked for and whether it failed. "
+            "inbox_purge: Store.purge_settled_inbox on copies of testdata/data-dir/daemon.sqlite3 "
+            "after recording inbox rows of each state around the cutoff, some unacked and some "
+            "with adapter acks: the rows purged and the inbox and inbox_acks rows left. The "
+            "Rust runtime must keep the same limits and trim the same way (ADR-011). Written "
+            "by scripts/gen_runtime_vectors.py."
         ),
         "limits": limits,
         "cases": cases,
+        "inbox_purge": _inbox_purge_vectors(rng),
     }
+
+
+def _inbox_purge_vectors(rng: random.Random) -> list[dict[str, Any]]:
+    """``Store.purge_settled_inbox`` on copies of the data-directory
+    fixture: inbox rows of each state, received around the cutoff, some
+    still to be acked at the relay and some with adapter acks; then the
+    purge, with some rows' journal keys kept. Each case's steps and the
+    inbox and inbox_acks rows left."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    out = []
+    for _ in range(12):
+        cutoff = START + 1000
+        steps: list[list[Any]] = []
+        names = [(f"s{i % 3}", f"m{i}") for i in range(rng.randint(4, 14))]
+        for sender, msg_id in names:
+            state = rng.choice(["pending", "held", "done", "dropped", "failed"])
+            at = cutoff + rng.choice([-3600, -1, 0, 1, 60])
+            steps.append(["record", sender, msg_id, rng.choice([GROUP, None]), state, at])
+            if rng.random() < 0.3:
+                steps.append(["unacked", sender, msg_id])
+            if rng.random() < 0.4:
+                steps.append(["ack", sender, msg_id, rng.choice(["a", "b"])])
+        # Most often a row the purge would take, so keeping it shows.
+        unacked = {(st[1], st[2]) for st in steps if st[0] == "unacked"}
+        purgeable = [
+            (st[1], st[2])
+            for st in steps
+            if st[0] == "record"
+            and st[4] in ("done", "dropped", "failed")
+            and st[5] < cutoff
+            and (st[1], st[2]) not in unacked
+        ]
+        picked = rng.sample(purgeable, min(len(purgeable), rng.randint(0, 2)))
+        picked += rng.sample(names, rng.randint(0, 1))
+        keep = list(dict.fromkeys(f"{s}/{m}" for s, m in picked))
+        steps.append(["purge", cutoff, keep])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                purged = None
+                for step in steps:
+                    if step[0] == "record":
+                        store.record_inbox(*step[1:])
+                    elif step[0] == "unacked":
+                        store.mark_unacked(step[1], step[2])
+                    elif step[0] == "ack":
+                        with store.tx():
+                            store._db.execute(
+                                "INSERT OR IGNORE INTO inbox_acks (inbox_seq, adapter) "
+                                "SELECT seq, ? FROM inbox WHERE sender = ? AND msg_id = ?",
+                                (step[3], step[1], step[2]),
+                            )
+                    else:
+                        purged = store.purge_settled_inbox(step[1], keep=step[2])
+                inbox = [
+                    list(r)
+                    for r in store._db.execute(
+                        "SELECT sender, msg_id, state, received_at, unacked FROM inbox ORDER BY seq"
+                    ).fetchall()
+                ]
+                acks = [
+                    list(r)
+                    for r in store._db.execute(
+                        "SELECT inbox_seq, adapter FROM inbox_acks ORDER BY inbox_seq, adapter"
+                    ).fetchall()
+                ]
+            finally:
+                store.close()
+        out.append({"steps": steps, "purged": purged, "inbox": inbox, "acks": acks})
+    return out
 
 
 def receive_vectors() -> dict[str, Any]:

@@ -6,7 +6,10 @@
 //! [`RETENTION_EVERY_SECS`], events past the human's retention
 //! (`daemon.event_retention_days`) and beyond the newest [`MAX_EVENT_ROWS`]
 //! go, and a message's counted handlings once the relay could no longer
-//! redeliver it ([`HOP_MEMORY_SECS`]).
+//! redeliver it ([`HOP_MEMORY_SECS`]), and so do its settled inbox rows
+//! (the dedupe), except one a pending journal entry's replay reads. If the
+//! journal can't be read, no inbox row is purged that pass: a failed read
+//! must not widen what is deleted.
 //!
 //! The other tables' limits are passed by their callers, as in the Python:
 //! each is here, with the Python's value, so a ported caller passes it from
@@ -70,6 +73,19 @@ pub trait Trimming {
     ///
     /// The store's failure.
     fn attempts_purge(&self, before: i64) -> Result<(), Failure>;
+
+    /// The keys of the core journal's pending entries; `None` if the
+    /// journal can't be read (`client.journal_pending`).
+    fn journal_keys(&self) -> Option<Vec<String>>;
+
+    /// Purge the settled inbox rows received before `before`, but for
+    /// those whose journal key is in `keep` (`store.purge_settled_inbox`,
+    /// [`crate::store::inbox::purge_settled`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn purge_settled_inbox(&self, before: i64, keep: &[String]) -> Result<(), Failure>;
 }
 
 /// When the tables were last trimmed (`Engine._trimmed_at`): never, at
@@ -83,7 +99,7 @@ impl Default for Trimmed {
     }
 }
 
-/// Trim the event and attempt tables, at most every
+/// Trim the event, attempt and settled inbox tables, at most every
 /// [`RETENTION_EVERY_SECS`]; whether it did. The time is taken before the
 /// trimming, so a failing store is tried again only at the next interval.
 ///
@@ -102,5 +118,8 @@ pub fn trim(
     trimmed.0 = now;
     host.events_purge(now - retention_days * DAY_SECS, MAX_EVENT_ROWS)?;
     host.attempts_purge(now - HOP_MEMORY_SECS)?;
+    if let Some(keep) = host.journal_keys() {
+        host.purge_settled_inbox(now - HOP_MEMORY_SECS, &keep)?;
+    }
     Ok(true)
 }
