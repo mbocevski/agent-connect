@@ -430,10 +430,16 @@ _POLICY_KEYS: tuple[ConfigKey, ...] = (
         "policy_max_failed_joins_per_invite",
         shown_default(MAX_FAILED_JOINS_PER_INVITE),
         f"Failed join requests for one invite within {JOIN_FAILURE_WINDOW_SECS // 60} "
-        f"minutes that get you an `invite_flooded` event, reason `join_failures` (1 to "
-        f"{MAX_FAILED_JOINS_PER_INVITE}): a wrong invite MAC, or a request sent from a "
-        "mailbox other than the one it names. While they go on, each event waits twice as "
-        f"long as the last ({JOIN_FAILURE_WINDOW_SECS // 60} minutes up to a day); a quiet "
+        f"minutes that get you an `invite_flooded` event (1 to {MAX_FAILED_JOINS_PER_INVITE}), "
+        "counted separately for three reasons: `join_failures` for a wrong invite MAC (anyone "
+        "who has seen the link can send one), `join_forged` for a request sent from a "
+        "mailbox other than the one it names that you never received from its own mailbox "
+        "(only someone holding the link can make one), and `join_resent` for a copy of a "
+        "request you did receive, delivered under another mailbox (the relay's doing; it "
+        "doesn't need the link). `join_forged` is a signal against an honest relay: a relay "
+        "working with a holder of the link can make a forgery look like an ordinary request. "
+        "While any goes on, its events wait twice as long as the last "
+        f"({JOIN_FAILURE_WINDOW_SECS // 60} minutes up to a day); a quiet "
         f"{JOIN_FAILURE_WINDOW_SECS // 60} minutes starts over. Failed requests are "
         "dropped; the others are never held back for them.",
     ),

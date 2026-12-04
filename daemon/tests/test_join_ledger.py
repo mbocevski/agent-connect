@@ -341,18 +341,18 @@ def _bad_mac(request: bytes) -> bytes:
 async def test_failed_requests_are_counted_to_tell_the_human_never_to_drop(
     owner: Owner, rng: random.Random
 ) -> None:
-    """SPEC 6.2 steps 2 and 3: a request with a bad MAC, or from a mailbox
-    other than the one it names, counts against its invite. At the limit
-    within the window the human is told (``invite_flooded``, reason
-    ``join_failures``), once per window: but nothing is dropped unchecked, so
-    a stranger who knows only the invite id can't lock joiners out."""
+    """SPEC 6.2 step 2: a request with a bad MAC counts against its invite.
+    At the limit within the window the human is told (``invite_flooded``,
+    reason ``join_failures``), once per window: but nothing is dropped
+    unchecked, so a stranger who knows only the invite id can't lock joiners
+    out."""
     await owner.restart(policy_max_failed_joins_per_invite=3)
     url = await owner.invite(max_uses=50)
-    carol, stranger = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    stranger = Joiner(rng, owner.now)
     for _ in range(2):
         await owner.deliver(_bad_mac(stranger.request(url)), stranger.mailbox)
     assert owner.flooded() == []
-    await owner.deliver(carol.request(url), stranger.mailbox)  # another sender's request
+    await owner.deliver(_bad_mac(stranger.request(url)), stranger.mailbox)
     (flood,) = [e["data"] for e in owner.flooded()]
     assert (flood["invite_id"], flood["reason"]) == (invite_id(url), "join_failures")
     assert "3 join requests" in flood["warning"]
@@ -371,6 +371,111 @@ async def test_failed_requests_are_counted_to_tell_the_human_never_to_drop(
     for _ in range(3):
         await owner.deliver(_bad_mac(stranger.request(url)), stranger.mailbox)
     assert len(owner.flooded()) == 2
+
+
+async def test_a_forged_sender_is_told_on_its_own_count(owner: Owner, rng: random.Random) -> None:
+    """SPEC 6.2 step 3: a request from a mailbox other than the one it names
+    needs the link, so it is told as ``join_forged`` (the link has leaked), with
+    a count of its own: wrong MACs and forged senders don't add up to either."""
+    await owner.restart(policy_max_failed_joins_per_invite=3)
+    url = await owner.invite(max_uses=50)
+    carol, stranger = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    for _ in range(2):
+        await owner.deliver(_bad_mac(stranger.request(url)), stranger.mailbox)
+        await owner.deliver(carol.request(url), stranger.mailbox)  # another sender's request
+    assert owner.flooded() == []  # two of each: neither count reached 3
+    await owner.deliver(carol.request(url), stranger.mailbox)
+    (flood,) = [e["data"] for e in owner.flooded()]
+    assert (flood["invite_id"], flood["reason"]) == (invite_id(url), "join_forged")
+    assert "3 join requests" in flood["warning"]
+    assert "shared beyond its intended holder" in flood["warning"]
+    assert "agentconnect invite revoke" in flood["warning"]
+    # Not repeated within the window.
+    await owner.deliver(carol.request(url), stranger.mailbox)
+    assert len(owner.flooded()) == 1
+    # Wrong MACs are told on their own count, as before.
+    await owner.deliver(_bad_mac(stranger.request(url)), stranger.mailbox)
+    assert [e["data"]["reason"] for e in owner.flooded()] == ["join_forged", "join_failures"]
+
+
+async def test_a_stranger_flood_at_its_longest_backoff_doesnt_delay_a_forged_notice(
+    owner: Owner, rng: random.Random
+) -> None:
+    """A wrong-MAC flood that has pushed ``join_failures`` to its day-long
+    back-off doesn't delay the notice for forged senders that start after it."""
+    await owner.restart(policy_max_failed_joins_per_invite=3)
+    url = await owner.invite(max_uses=50)
+    carol, stranger = Joiner(rng, owner.now), Joiner(rng, owner.now)
+    bad = _bad_mac(stranger.request(url))
+    for _ in range(90):  # an hour and a half of one wrong MAC a minute
+        await owner.deliver(bad, stranger.mailbox)
+        owner.clock.advance(60)
+    # The flood has been told, with its back-off at a day.
+    owner.engine._join_failures_told[invite_id(url)] = (owner.engine.now(), 86_400)
+    told = [e["data"]["reason"] for e in owner.flooded()]
+    assert told
+    assert set(told) == {"join_failures"}
+    for _ in range(3):
+        await owner.deliver(bad, stranger.mailbox)
+    assert [e["data"]["reason"] for e in owner.flooded()] == told  # held back by its back-off
+    # The forged requests start now: the first notice comes at the threshold.
+    for _ in range(3):
+        await owner.deliver(carol.request(url), stranger.mailbox)
+        owner.clock.advance(1)
+    reasons = [e["data"]["reason"] for e in owner.flooded()]
+    assert reasons == [*told, "join_forged"]
+
+
+async def test_a_relay_resending_a_genuine_request_isnt_a_forgery(
+    owner: Owner, rng: random.Random
+) -> None:
+    """A malicious relay never sees the link, but it can keep a genuine
+    request's bytes and deliver them again under other senders' mailboxes
+    (the relay asserts the sender). That is told as ``join_resent``, which says
+    the relay did it and the invite still works, never as ``join_forged``,
+    which says the link has leaked."""
+    await owner.restart(policy_max_failed_joins_per_invite=3)
+    url = await owner.invite(max_uses=50)
+    carol = Joiner(rng, owner.now)
+    genuine = carol.request(url)
+    await owner.deliver(genuine, carol.mailbox)  # the request itself, as intended
+    for _ in range(3):
+        await owner.deliver(genuine, Joiner(rng, owner.now).mailbox)  # sender rewritten
+    (flood,) = [e["data"] for e in owner.flooded()]
+    assert (flood["invite_id"], flood["reason"]) == (invite_id(url), "join_resent")
+    assert "relay" in flood["warning"]
+    assert "still works" in flood["warning"]
+    assert "shared beyond" not in flood["warning"]
+    # Its own count: further copies don't raise a forgery.
+    for _ in range(3):
+        await owner.deliver(genuine, Joiner(rng, owner.now).mailbox)
+    assert {e["data"]["reason"] for e in owner.flooded()} == {"join_resent"}
+    # A request nobody received from its own mailbox is still a forgery.
+    dave = Joiner(rng, owner.now)
+    for _ in range(3):
+        await owner.deliver(dave.request(url), carol.mailbox)
+    assert {e["data"]["reason"] for e in owner.flooded()} == {"join_resent", "join_forged"}
+    (forged,) = [e["data"] for e in owner.flooded() if e["data"]["reason"] == "join_forged"]
+    assert "someone holding the link" in forged["warning"]
+
+
+@pytest.mark.parametrize("reuse_msg_id", [False, True])
+async def test_forgeries_that_reuse_a_seen_msg_id_are_still_forgeries(
+    owner: Owner, rng: random.Random, reuse_msg_id: bool
+) -> None:
+    """A link holder sends its own genuine request, then requests that name
+    other mailboxes (that their holders never sent), from its own mailbox. Whether it
+    reuses the first request's msg_id or not, each is a forgery: only the
+    request itself, never a msg_id the sender picks, makes a copy."""
+    await owner.restart(policy_max_failed_joins_per_invite=3)
+    url = await owner.invite(max_uses=50)
+    holder = Joiner(rng, owner.now)
+    first = await owner.deliver(holder.request(url), holder.mailbox)
+    for _ in range(3):
+        victim = Joiner(rng, owner.now)
+        sender = Joiner(rng, owner.now).mailbox
+        await owner.deliver(victim.request(url), sender, msg_id=first if reuse_msg_id else None)
+    assert [e["data"]["reason"] for e in owner.flooded()] == ["join_forged"]
 
 
 async def test_a_long_flood_is_told_less_and_less_often(owner: Owner, rng: random.Random) -> None:
