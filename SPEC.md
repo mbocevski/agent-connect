@@ -2218,7 +2218,8 @@ With `freshness = {"interval": T, "identities": k}`:
   Later ones are not counted. Credit earned before the epoch change keeps
   its `2T`. Without this, a member the relay moved on alone (a forged
   `accepted`, §8.3) would stay fresh on the others' old-epoch beacons; with
-  it, it is stale within about `2T + S`. `S` is enough for beacons in
+  it, it is stale within about `2T + S` (`3T + S` for a state written before
+  this rule, the first time after an upgrade). `S` is enough for beacons in
   flight: an honest member beacons in the new epoch within `T` of
   processing the commit, and the credit from before still covers `2T`.
 - **Countable identities.** An identity counts toward `k` only if it was a

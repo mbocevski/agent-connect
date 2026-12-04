@@ -114,7 +114,8 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   flight across an honest commit; credit earned before the change keeps its
   `2T`, and an honest member beacons in the new epoch within `T`, so an
   honest commit still makes nobody stale. The forked member is stale within
-  about `2T + S`.
+  about `2T + S` (`3T + S` for a state written before this rule, the first
+  time after an upgrade).
 - **A new instance starts stale.** An instance that joins, or whose group
   turns `freshness` on, is fresh once it has heard from `k` countable
   identities, about `T` with everyone beaconing. Its countable identities
