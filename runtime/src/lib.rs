@@ -77,6 +77,7 @@ pub mod config;
 pub mod data_dir;
 pub mod delivery;
 pub mod directory;
+pub mod errors;
 pub mod identity;
 pub mod limits;
 pub mod ownerfile;
