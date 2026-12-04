@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agentconnect.runtime.engine import _own_confirmed_key
 from agentconnect.store import GroupRow, OpenConnectionError, Store
 
 Opener = Callable[[Path], Store]
@@ -111,9 +112,13 @@ def test_groups_members_and_cards(tmp_path: Path, opened: Opener) -> None:
     assert (b.display_name, b.role, b.verified) == ("bob", "admin", True)
     s.put_card("g1", "b", {"name": "Bob"})
     assert s.cards("g1") == {"b": {"name": "Bob"}}
+    for gid in ("g1", "g2"):
+        s.kv_set(_own_confirmed_key(gid), "msg")
     s.delete_group_data("g1")
     assert s.members("g1") == []
     assert s.cards("g1") == {}
+    assert s.kv_get(_own_confirmed_key("g1")) is None
+    assert s.kv_get(_own_confirmed_key("g2")) == "msg"
 
 
 def test_invites_approvals_joins_events_kv(tmp_path: Path, opened: Opener) -> None:

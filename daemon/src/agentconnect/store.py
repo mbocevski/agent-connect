@@ -1604,6 +1604,7 @@ class Store:
         "leaving_since",
         "leave_blocked",
         "leave_seen",
+        "own-commit-confirmed",
     )
     #: Kept while the group's row stays, for a rejoin's check (SPEC 9.1).
     REJOIN_KEYS = ("group_creator", "group_roster")
