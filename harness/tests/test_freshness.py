@@ -548,7 +548,8 @@ async def test_a_member_forked_by_a_false_accepted_goes_stale(
     arrives past the in-flight allowance (S) earns no new credit: within
     2T + S, a is stale and told. The others, still k strong, stay fresh.
     With a state stored before the rule (no entry time), the allowance runs
-    from the first old-epoch beacon."""
+    from the first old-epoch beacon, which comes within T: stale within
+    3T + S."""
     nodes, gid = await cluster.group(4)
     a, b, c, d = nodes
     await turn_on(cluster, a, gid, nodes)
@@ -579,7 +580,7 @@ async def test_a_member_forked_by_a_false_accepted_goes_stale(
         saved = json.loads(a.daemon.store.kv_get(key) or "{}")
         del saved["entered"]
         a.daemon.store.kv_set(key, json.dumps(saved))
-    await tick(cluster, nodes, gid, 2 * T + T // 2 + STEP)
+    await tick(cluster, nodes, gid, (3 if older_state else 2) * T + T // 2 + STEP)
     assert [n.epoch(gid) for n in (b, c, d)] == [epoch] * 3
     assert stale(a, gid)
     assert len(events(a, "group_stale")) == told[a.me] + 1
