@@ -25,6 +25,11 @@
 //! store's tables through the storage seam, typed, one table at a time as
 //! each path is ported.
 //!
+//! Discovery (phase 2f): [`directory`], the requests to a pinned directory
+//! and what its answers mean (`agentconnect.directory_client`), and
+//! [`ownerfile`], the checks on an answer from a host that untrusted text
+//! names (`agentconnect.ownerfile`).
+//!
 //! And the native storage (phase 1b): [`data_dir`] opens a data directory
 //! the Python runtime made, both databases under the same keys, with no
 //! migration; [`platform::SqlCipherStorage`] is the daemon database behind
@@ -70,8 +75,10 @@ pub mod backoff;
 pub mod config;
 pub mod data_dir;
 pub mod delivery;
+pub mod directory;
 pub mod identity;
 pub mod limits;
+pub mod ownerfile;
 pub mod platform;
 pub mod policy;
 pub mod relay;

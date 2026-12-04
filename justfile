@@ -76,6 +76,7 @@ test-py: build-relay-dev
 vectors:
     AC_REGENERATE_VECTORS=1 cargo test -p agentconnect-core --lib --locked vectors
     uv run --all-packages --frozen python scripts/gen_runtime_vectors.py
+    uv run --all-packages --frozen python scripts/gen_discovery_vectors.py
 
 # Contract data: every testdata/ file is in MANIFEST.json and used by its suites
 contract:

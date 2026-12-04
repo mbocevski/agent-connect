@@ -236,6 +236,47 @@ async fn the_native_transport_refuses_a_bad_request_a_huge_body_and_a_broken_str
     ));
 }
 
+/// A response's headers come back with lowercase names, in order, repeated
+/// fields kept, and a value that isn't UTF-8 read as Latin-1.
+#[tokio::test]
+async fn the_native_transport_reads_the_response_headers() {
+    use agentconnect_runtime::platform::{HttpRequest, Transport};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut head = [0u8; 1024];
+        let _ = tcp.read(&mut head).await;
+        let mut answer = b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n".to_vec();
+        answer.extend_from_slice(b"X-Twice: one\r\nx-twice: two\r\nX-Byte: \xe9t\xe9\r\n");
+        answer.extend_from_slice(b"Content-Length: 2\r\n\r\n{}");
+        let _ = tcp.write_all(&answer).await;
+    });
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}/"),
+        headers: vec![],
+        body: vec![],
+    };
+    let response = NativeTransport::new()
+        .unwrap()
+        .request(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 201);
+    assert_eq!(response.body, b"{}");
+    assert_eq!(
+        response.header("content-type").as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(response.header("x-twice").as_deref(), Some("one, two"));
+    assert_eq!(response.header("x-byte").as_deref(), Some("été"));
+    assert_eq!(response.header("content-length").as_deref(), Some("2"));
+    assert_eq!(response.header("missing"), None);
+}
+
 /// A message past the relay's frame cap is refused, as the Python link
 /// refuses one (websockets `max_size`): an error, not 4 MiB read into a string.
 #[tokio::test]
