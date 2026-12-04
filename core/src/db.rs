@@ -43,7 +43,9 @@ pub enum SqlValue {
     Null,
     /// A 64-bit signed integer.
     Integer(i64),
-    /// A 64-bit float.
+    /// A 64-bit float. SQLite stores NaN as `NULL`, and a column with
+    /// `REAL` affinity gives -0.0 back as 0.0: SQLite's behaviour, not this
+    /// conversion's.
     Real(f64),
     /// UTF-8 text.
     Text(String),
