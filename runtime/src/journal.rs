@@ -13,6 +13,12 @@
 //! failure of a Welcome's entry, whose group the core has joined) stops the
 //! replay for the worker to retry it, and any other fails the entry alone
 //! so the others go on.
+//!
+//! An entry whose failure can't even be recorded is settled bare
+//! ([`fail_entry_bare`], `_fail_entry_bare`): its message is marked failed
+//! and the entry consumed, with no report. A Welcome the core joined keeps
+//! its group visible, recorded out of sync in the same transaction as the
+//! message's inbox row, so neither is written without the other.
 
 use serde_json::{Map, Value};
 
@@ -150,6 +156,10 @@ pub trait Journal {
     /// The entry's message fails alone and the entry is consumed; whether
     /// it went (`_fail_entry`).
     fn fail_entry<'a>(&'a self, entry: &'a Self::Entry, cause: Cause) -> BoxFuture<'a, bool>;
+
+    /// The last resort when even that can't be recorded: the entry is
+    /// settled bare ([`fail_entry_bare`]); whether it went.
+    fn fail_entry_bare<'a>(&'a self, entry: &'a Self::Entry) -> BoxFuture<'a, bool>;
 }
 
 /// Finish every pending entry (`_replay_journal`). An error stops the
@@ -167,8 +177,11 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
     for entry in entries {
         let key = journal.key(&entry);
         if counter.count(Some(&key)) > MAX_ENTRY_ATTEMPTS {
-            // Its handlings never finished: it fails alone, unreplayed.
-            if journal.fail_entry(&entry, Cause::Exhausted).await {
+            // Its handlings never finished: it fails alone, unreplayed;
+            // if even that can't be recorded, it is settled bare.
+            if journal.fail_entry(&entry, Cause::Exhausted).await
+                || journal.fail_entry_bare(&entry).await
+            {
                 counter.uncount(Some(&key));
             }
             continue;
@@ -202,6 +215,141 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
         }
     }
     Ok(())
+}
+
+/// For a Welcome's entry (the core joined the group): the group, as its
+/// base64url id, and the invite it was joined through (`None` for a
+/// knock's, or a context that names none) (`Engine._joined`).
+#[must_use]
+pub fn joined(welcome: bool, group_id: &[u8], context: &[u8]) -> Option<(String, Option<String>)> {
+    if !welcome {
+        return None;
+    }
+    let invite_id = match limits::loads(context, MAX_PAYLOAD_DEPTH) {
+        Ok(Value::Object(ctx)) => match ctx.get("invite_id") {
+            Some(Value::String(id)) => Some(id.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    Some((agentconnect_core::encoding::b64(group_id), invite_id))
+}
+
+/// A write that settling an entry bare makes. The writes of one
+/// [`Bare::atomically`] call are made in one transaction, or none is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Write {
+    /// The message is marked failed in the inbox, unless it is recorded
+    /// already (`_record_failed`).
+    RecordFailed {
+        /// Its sender.
+        sender: String,
+        /// Its id.
+        msg_id: String,
+        /// The group it names, if it names one as a string.
+        group_id: Option<String>,
+    },
+    /// The core joined this group through a Welcome whose bookkeeping
+    /// never succeeded: the group is recorded out of sync
+    /// (`welcome_failed`) so the human sees it and can leave it, and its
+    /// join, if it had an invite, is over (`_joined_out_of_sync`).
+    JoinedOutOfSync {
+        /// The group, base64url.
+        group_id: String,
+        /// The invite it was joined through, if any.
+        invite_id: Option<String>,
+    },
+}
+
+/// What settling an entry bare needs from the runtime.
+pub trait Bare {
+    /// A pending entry.
+    type Entry;
+
+    /// The entry's key.
+    fn key(&self, entry: &Self::Entry) -> String;
+
+    /// Whether it is a Welcome's entry.
+    fn welcome(&self, entry: &Self::Entry) -> bool;
+
+    /// The group the core recorded it under.
+    fn group_id<'e>(&self, entry: &'e Self::Entry) -> &'e [u8];
+
+    /// Its context.
+    fn context<'e>(&self, entry: &'e Self::Entry) -> &'e [u8];
+
+    /// Make `writes` in one transaction: all of them, or none.
+    ///
+    /// # Errors
+    ///
+    /// Any: none of them is made.
+    fn atomically(&self, writes: Vec<Write>) -> BoxFuture<'_, Result<(), String>>;
+
+    /// Consume the entry `key` in the core's journal, under `group_id` for
+    /// a group message's (`journal_consume`).
+    ///
+    /// # Errors
+    ///
+    /// The core's failure: the entry stays.
+    fn consume(&self, key: &str, group_id: Option<&[u8]>) -> Result<(), String>;
+
+    /// Delete the secrets of joins that ended (`_forget_join_secrets`).
+    ///
+    /// # Errors
+    ///
+    /// Any.
+    fn forget_join_secrets(&self) -> Result<(), String>;
+}
+
+/// The last resort for an entry whose failure couldn't be recorded
+/// (`Engine._fail_entry_bare`): its message, if the context names one, is
+/// marked failed in the inbox, and the entry is consumed, with no audit
+/// row or `message_failed`. A Welcome the core joined keeps its membership
+/// visible: the group is recorded out of sync, in the same transaction as
+/// the message's inbox row, so if the group can't be recorded neither is
+/// the row (a later sight of the message would take it as recorded and
+/// consume the entry with no group). Whether it went; if not, nothing
+/// after the failed write is done and the entry stays.
+pub async fn fail_entry_bare<B: Bare>(host: &B, entry: &B::Entry) -> bool {
+    let env = match limits::loads(host.context(entry), MAX_PAYLOAD_DEPTH) {
+        Ok(Value::Object(mut ctx)) => ctx.remove("env"),
+        _ => None,
+    };
+    let named = match &env {
+        Some(Value::Object(env)) => match (env.get("sender"), env.get("msg_id")) {
+            (Some(Value::String(sender)), Some(Value::String(msg_id))) => {
+                Some(Write::RecordFailed {
+                    sender: sender.clone(),
+                    msg_id: msg_id.clone(),
+                    group_id: env
+                        .get("group_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let welcome = host.welcome(entry);
+    let writes = match joined(welcome, host.group_id(entry), host.context(entry)) {
+        Some((group_id, invite_id)) => named
+            .into_iter()
+            .chain([Write::JoinedOutOfSync {
+                group_id,
+                invite_id,
+            }])
+            .collect(),
+        None => named.into_iter().collect::<Vec<_>>(),
+    };
+    if !writes.is_empty() && host.atomically(writes).await.is_err() {
+        return false;
+    }
+    let group_id = (!welcome).then(|| host.group_id(entry));
+    if host.consume(&host.key(entry), group_id).is_err() {
+        return false;
+    }
+    !welcome || host.forget_join_secrets().is_ok()
 }
 
 #[cfg(test)]
