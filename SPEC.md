@@ -881,6 +881,9 @@ Envelope = {
   header, a proposal for another epoch, a group it isn't in, bytes MLS
   refuses) leaves no record, so a relay can't take the key a member's real
   message needs. The frame is acked, and a redelivery is checked again.
+  A member's message that fails in the receiver's own handling before its
+  sender was checked is recorded as failed in a key space of its own
+  (`unchecked:`), never under its envelope `sender`.
   A `welcome_wrapped`, `join_request` or `knock` is recorded under its
   `(sender, msg_id)` in a key space of its kind, apart from members' group
   messages, so neither its record nor its journal entry can take a

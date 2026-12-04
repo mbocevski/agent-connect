@@ -651,6 +651,17 @@ def inbox_sender(env: dict[str, Any]) -> str:
     return sender if space is None else f"{space}:{sender}"
 
 
+def unchecked_sender(env: dict[str, Any]) -> str:
+    """The sender a message that failed before the core checked its sender
+    is recorded under: a member's group message in the ``unchecked:`` key
+    space, so even a failure a relay could cause there can't take the key
+    the real message needs (SPEC 7.1). Other kinds are in their own key
+    space already (:func:`inbox_sender`)."""
+    sender = inbox_sender(env)
+    kind = env.get("kind")
+    return sender if isinstance(kind, str) and kind in KEY_SPACES else f"unchecked:{sender}"
+
+
 def entry_sender(entry: dict[str, Any], env: dict[str, Any]) -> str:
     """The sender a Welcome's journal entry for ``env`` is keyed by: an
     older daemon journalled it, and recorded its row, under the envelope's
@@ -2745,7 +2756,10 @@ class Engine:
             entry = self._journal_entry(env)
             joined = self._joined(entry)
             event = None if entry is None or joined is not None else entry["event"]
-            state = await self._fail_message(env, error, event, joined=joined)
+            # Without a journal entry the core never checked its sender.
+            state = await self._fail_message(
+                env, error, event, joined=joined, checked=entry is not None
+            )
             await self._settle_recorded(env)
             await self._ack_recorded(
                 inbox_sender(env), str(env["msg_id"]), env.get("group_id"), state
@@ -2772,7 +2786,8 @@ class Engine:
             await self._ack(msg_id)
             return True
         try:
-            group_id = self._record_failed(env)
+            # No journal entry: the core never checked its sender.
+            group_id = self._record_failed(env, checked=False)
             await self._settle_recorded(env)
             await self._ack(msg_id)
         except Exception as e:
@@ -2835,15 +2850,19 @@ class Engine:
         LOG.error("message_failed_unreported", group=log.hid(group_id))
         return True
 
-    def _record_failed(self, env: dict[str, Any]) -> str | None:
+    def _record_failed(self, env: dict[str, Any], *, checked: bool = True) -> str | None:
         """Mark ``env``'s message failed in the inbox, unless it is recorded
-        already; its group, if it names one."""
+        already; its group, if it names one. Unless the core ``checked`` its
+        sender, under :func:`unchecked_sender`."""
         sender, msg_id = inbox_sender(env), str(env["msg_id"])
+        row = sender if checked else unchecked_sender(env)
         named = env.get("group_id")
         group_id = named if isinstance(named, str) else None
-        if self.store.inbox_state(sender, msg_id) is None:
+        if self.store.inbox_state(sender, msg_id) is None and (
+            self.store.inbox_state(row, msg_id) is None
+        ):
             with self.store.tx():
-                self.store.record_inbox(sender, msg_id, group_id, "failed", self.now())
+                self.store.record_inbox(row, msg_id, group_id, "failed", self.now())
         return group_id
 
     def _joined(self, entry: dict[str, Any] | None) -> tuple[str, str | None] | None:
@@ -2865,6 +2884,7 @@ class Engine:
         event: dict[str, Any] | None = None,
         *,
         joined: tuple[str, str | None] | None = None,
+        checked: bool = True,
     ) -> str:
         """Record a message that failed in this daemon's own handling, for a
         reason that would repeat on every try (SPEC 7.2, "fails alone"): the
@@ -2886,10 +2906,15 @@ class Engine:
 
         ``event`` is the core's result for the message, when it has one: the
         sender's identity and the inner kind come from it, else the sender
-        is its mailbox and the kind the envelope's."""
+        is its mailbox and the kind the envelope's. Unless the core
+        ``checked`` its sender (it journalled the message), the row is under
+        :func:`unchecked_sender`, so it takes no key the real message needs;
+        a redelivery is then handled again."""
         sender, msg_id = str(env["sender"]), str(env["msg_id"])
-        row = inbox_sender(env)
-        state = self.store.inbox_state(row, msg_id)
+        row = inbox_sender(env) if checked else unchecked_sender(env)
+        state = self.store.inbox_state(inbox_sender(env), msg_id) or self.store.inbox_state(
+            row, msg_id
+        )
         if state is not None:
             return state
         group_id = env.get("group_id") if isinstance(env.get("group_id"), str) else None

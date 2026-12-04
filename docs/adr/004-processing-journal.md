@@ -120,7 +120,8 @@ undo ADR-003's separation of keys.
   sender only once the core has checked that sender (SPEC §7.1); a
   Welcome, join request or knock under its sender prefixed with its kind's
   key space (`welcome:`, `join:`, `knock:`), and a frame dropped before any
-  check not at all. Entries an older daemon journalled under the bare
+  check not at all. A member's message that fails alone before the core
+  checked its sender is recorded under `unchecked:` and its sender. Entries an older daemon journalled under the bare
   sender are still finished under that key.
   Events are recorded in the transaction, each with a stable `event_id`;
   adapters are told after it commits, and an event is marked notified once
