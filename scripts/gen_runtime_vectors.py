@@ -2950,7 +2950,7 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:
     """The calls ``Engine._effects`` makes for one case, and the state it
     returns, recorded by a stand-in engine answering from the case."""
     import asyncio  # noqa: PLC0415
-    from types import SimpleNamespace  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
     from unittest import mock  # noqa: PLC0415
 
     from agentconnect.policy import Decision, Verdict  # noqa: PLC0415
@@ -3022,7 +3022,9 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:
         store=SimpleNamespace(
             record_inbox=record_inbox,
             bump_messages=lambda _g: calls.append("bump"),
-            kv_set=lambda _k, _v: calls.append("close_pending"),
+            kv_set=lambda k, _v: calls.append(
+                "own_confirmed" if k.startswith("own-commit-confirmed/") else "close_pending"
+            ),
         ),
         emit=emit,
         _daemon_only=daemon_only,
@@ -3043,6 +3045,7 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:
         ),
         _journalled_by_an_older_daemon=lambda _k: False,
     )
+    engine._record_done = MethodType(engine_module.Engine._record_done, engine)
     group = SimpleNamespace(group_id="g", policy={})
     event = case["event"]
     env = {"sender": "s", "msg_id": "m", "epoch": case["env_epoch"]}

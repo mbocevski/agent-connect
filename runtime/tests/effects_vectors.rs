@@ -155,6 +155,11 @@ impl Effects for Runtime<'_> {
         Ok(())
     }
 
+    fn own_confirmed(&self) -> Result<(), Failure> {
+        self.record_call("own_confirmed".into());
+        Ok(())
+    }
+
     fn after_commit<'a>(&'a self, _: &'a Value, own: bool) -> BoxFuture<'a, Result<(), Failure>> {
         self.done(format!("after_commit:{}", py_bool(own)))
     }
