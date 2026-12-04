@@ -77,8 +77,10 @@ async fn fetch<P: PinnedTransport>(net: &P, domain: &str, url: String) -> OwnerF
         return OwnerFetch::failed("blocked");
     };
     let cap = MAX_OWNER_FILE_BYTES;
-    let Ok(response) = net.request_to(get(url), address, cap).await else {
-        return OwnerFetch::failed("unreachable");
+    let response = match net.request_to(get(url), address, cap, FETCH_TIMEOUT).await {
+        Ok(response) => response,
+        Err(TransportError::TimedOut) => return OwnerFetch::failed("timeout"),
+        Err(_) => return OwnerFetch::failed("unreachable"),
     };
     if let Some(problem) = head_problem(&response, cap) {
         return OwnerFetch::failed(problem);

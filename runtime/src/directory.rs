@@ -29,7 +29,7 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::limits::{MAX_PAYLOAD_DEPTH, loads};
 use crate::ownerfile::{JSON_TYPE, REQUEST_HEADERS, head_problem, media_type, public_addresses};
-use crate::platform::{HttpRequest, HttpResponse, PinnedTransport, Timer};
+use crate::platform::{HttpRequest, HttpResponse, PinnedTransport, Timer, TransportError};
 
 /// The whole of one request, resolution included.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -354,9 +354,12 @@ impl<P: PinnedTransport, M: Timer> DirectoryClient<P, M> {
             first
         };
         self.net
-            .request_to(request, address, cap)
+            .request_to(request, address, cap, REQUEST_TIMEOUT)
             .await
-            .map_err(|_| unreachable())
+            .map_err(|e| match e {
+                TransportError::TimedOut => DirectoryError::new("timeout", 0, ""),
+                _ => unreachable(),
+            })
     }
 }
 

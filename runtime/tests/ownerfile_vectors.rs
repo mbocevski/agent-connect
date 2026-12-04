@@ -188,6 +188,7 @@ async fn owner_files_are_fetched_as_the_python_fetches_them() {
         seen(&net, case);
         for r in net.requests() {
             assert_eq!(r.max_body, MAX_OWNER_FILE_BYTES, "{case}");
+            assert_eq!(r.timeout, FETCH_TIMEOUT, "{case}");
         }
     }
     for failure in [
@@ -265,6 +266,7 @@ async fn a_directory_is_dialled_as_the_python_dials_it() {
         };
         for r in net.requests() {
             assert_eq!(r.max_body, cap, "{case}");
+            assert_eq!(r.timeout, REQUEST_TIMEOUT, "{case}");
         }
     }
 }
@@ -286,6 +288,7 @@ impl PinnedTransport for Hanging {
         _request: HttpRequest,
         _address: IpAddr,
         _max_body: usize,
+        _timeout: Duration,
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
         std::future::pending()
     }
@@ -402,4 +405,32 @@ async fn a_loopback_directory_is_dialled_where_it_resolves() {
         ]
     );
     assert!(format!("{:?}", client("http://localhost:8471")).contains("localhost:8471"));
+}
+
+/// A transport that gives up at its own deadline is a timeout, as the
+/// runtime's own deadline is, not an unreachable host.
+#[tokio::test]
+async fn a_transport_timeout_is_a_timeout() {
+    let names = HashMap::from([
+        ("example.org.".to_owned(), vec!["8.8.8.8".parse().unwrap()]),
+        (
+            "directory.example.org.".to_owned(),
+            vec!["8.8.8.8".parse().unwrap()],
+        ),
+    ]);
+    let net = Arc::new(MemoryPinnedTransport::new(names, |_, _| {
+        Err(TransportError::TimedOut)
+    }));
+    let (clock, timer) = clock();
+    let timer = Arc::new(timer);
+    let got = fetch_owner_file(net.as_ref(), timer.as_ref(), clock.as_ref(), "example.org").await;
+    assert_eq!(got.failure, Some("timeout"));
+    let client = DirectoryClient::new(
+        "https://directory.example.org",
+        net,
+        timer,
+        clock as Arc<dyn Clock>,
+    );
+    let e = client.publish(b"{}").await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.status), ("timeout", 0));
 }
