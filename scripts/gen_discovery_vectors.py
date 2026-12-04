@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 import agentconnect_core as ac
-from agentconnect.config import DirectoryConfig
+from agentconnect.config import ConfigError, DirectoryConfig, _directory_url
 from agentconnect.directory_client import (
     DIRECTORY_CODES,
     MAX_ANSWER_BYTES,
@@ -595,6 +595,79 @@ def dial_cases() -> list[dict[str, Any]]:
     return cases
 
 
+DIRECTORY_URLS = [
+    "https://directory.example.org",
+    "https://directory.example.org/",
+    "https://directory.example.org:8443",
+    "HTTPS://Directory.Example.org",
+    "https://directory.example.org/v0",
+    "https://directory.example.org//",
+    "https://directory.example.org?",
+    "https://directory.example.org?x=1",
+    "https://directory.example.org#",
+    "https://directory.example.org#top",
+    "https://user@directory.example.org",
+    "https://user:pw@directory.example.org",
+    "https://:443",
+    "https:///v0",
+    "https:directory.example.org",
+    "https://directory.example.org:abc",
+    "https://localhost",
+    "https://api.localhost",
+    "https://127.0.0.1",
+    "https://10.0.0.1",
+    "https://[::1]",
+    "https://[fe80::1%25eth0]",
+    "https://[2a00:1450::1%]",
+    "https://[2a00:1450::1%a%b]",
+    "https://[1.2.3.4]",
+    "https://8.8.8.8",
+    "https://[2a00:1450::1]:8443",
+    "https://[example.org]",
+    "https://[::1",
+    "https://::1]",
+    "https://directory.example.org]",
+    "https://a[::1]",
+    "https://a[2a00:1450::1]",
+    "https://[2a00:1450::1%25eth0]",
+    "https://[2a00:1450::1]x",
+    "http://localhost:8471",
+    "http://LOCALHOST:8471/",
+    "http://api.localhost:8471",
+    "http://127.0.0.1:8471",
+    "http://127.1.2.3",
+    "http://[::1]:8471",
+    "http://[::ffff:127.0.0.1]",
+    "http://10.0.0.1:8080",
+    "http://private.example",
+    "http://8.8.8.8",
+    "http://user@localhost",
+    "ftp://directory.example.org",
+    "directory.example.org",
+    " https://directory.example.org",
+    "https://directory.example.org ",
+    "https://directory.example.org\t",
+    "https://dir\x7fectory.example.org",
+    "",
+]
+
+
+def directory_url_cases() -> list[dict[str, Any]]:
+    """``agentconnect.config._directory_url``: a directory's base URL as the
+    config takes it (normalised) or refuses it."""
+    cases = []
+    for url in DIRECTORY_URLS:
+        try:
+            cases.append({"url": url, "ok": _directory_url(url, "directory.example.org")})
+        except ConfigError:
+            cases.append({"url": url, "ok": None})
+        except ac.AgentConnectError as e:
+            # Refused too, but not as a ConfigError: the core's address check
+            # raises for a zoned IPv6 host, which the config doesn't catch.
+            cases.append({"url": url, "ok": None, "python_raises": type(e).__name__})
+    return cases
+
+
 def ownerfile_vectors() -> dict[str, Any]:
     rng = random.Random(SEED + 2)  # noqa: S311 - test vectors, not secrets
     return {
@@ -607,6 +680,7 @@ def ownerfile_vectors() -> dict[str, Any]:
         "public_addresses": address_cases(rng),
         "fetch": fetch_cases(rng),
         "directory": dial_cases(),
+        "directory_urls": directory_url_cases(),
     }
 
 

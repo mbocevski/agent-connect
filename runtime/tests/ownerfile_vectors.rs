@@ -16,7 +16,7 @@ use agentconnect_core::clock::{Clock, FakeClock};
 use agentconnect_core::encoding::{b64_decode, hex};
 use agentconnect_core::listing::{MAX_LISTING_BYTES, MAX_OWNER_FILE_BYTES};
 use agentconnect_runtime::directory::{
-    DirectoryClient, DirectoryError, MAX_ANSWER_BYTES, REQUEST_TIMEOUT,
+    DirectoryClient, DirectoryError, MAX_ANSWER_BYTES, REQUEST_TIMEOUT, directory_url,
 };
 use agentconnect_runtime::ownerfile::{
     FETCH_TIMEOUT, HTTPS_PORT, OwnerFetch, fetch_owner_file, public_addresses,
@@ -230,7 +230,8 @@ async fn a_directory_is_dialled_as_the_python_dials_it() {
             Arc::clone(&net),
             Arc::new(timer),
             clock as Arc<dyn Clock>,
-        );
+        )
+        .unwrap();
         let listing = br#"{"listing": 1}"#;
         let got = match case["call"].as_str().unwrap() {
             "publish" => client.publish(listing).await.map(Value::Object),
@@ -311,7 +312,8 @@ async fn a_fetch_or_a_request_that_takes_too_long_times_out() {
         Arc::new(Hanging),
         Arc::clone(&timer),
         Arc::clone(&clock) as Arc<dyn Clock>,
-    );
+    )
+    .unwrap();
     let request = tokio::spawn(async move { client.publish(b"{}").await });
     // Bounded, so code that never sleeps fails here instead of hanging.
     for _ in 0..10_000 {
@@ -340,10 +342,20 @@ async fn a_fetch_or_a_request_that_takes_too_long_times_out() {
     assert_eq!((e.code.as_str(), e.status), ("timeout", 0));
 }
 
-/// A loopback `http://` directory is dialled where it resolves to, or at
-/// its literal; one that resolves to nothing is unreachable, not blocked.
+/// What localhost resolves to (`None`: nothing), a directory URL, and the
+/// address dialled or the code of the error.
+type Loopback = (
+    Option<Vec<IpAddr>>,
+    &'static str,
+    Result<IpAddr, &'static str>,
+);
+
+/// A loopback `http://` directory is dialled at its literal or at the
+/// first loopback address its name resolves to, never anywhere else; a
+/// name with no loopback address is blocked, and one that doesn't resolve,
+/// or a port that isn't a number, unreachable.
 #[tokio::test]
-async fn a_loopback_directory_is_dialled_where_it_resolves() {
+async fn a_loopback_directory_is_dialled_only_on_loopback() {
     let ok = |_: &HttpRequest, _: IpAddr| {
         Ok(HttpResponse {
             status: 200,
@@ -352,59 +364,104 @@ async fn a_loopback_directory_is_dialled_where_it_resolves() {
         })
     };
     let local: IpAddr = "127.0.0.1".parse().unwrap();
-    let names = HashMap::from([
-        ("localhost".to_owned(), vec![local]),
-        ("nothing.test".to_owned(), vec![]),
-    ]);
-    let net = Arc::new(MemoryPinnedTransport::new(names, ok));
+    let private: IpAddr = "10.0.0.1".parse().unwrap();
     let (clock, timer) = clock();
     let (timer, clock) = (Arc::new(timer), clock as Arc<dyn Clock>);
-    let client = |url: &str| {
-        DirectoryClient::new(
+    // What localhost resolves to, the URL, and the address dialled or the
+    // error's code.
+    let cases: [Loopback; 7] = [
+        (Some(vec![local]), "http://localhost:8471", Ok(local)),
+        (
+            Some(vec![private, local]),
+            "http://localhost:8471/",
+            Ok(local),
+        ),
+        (Some(vec![private]), "http://localhost:8471", Err("blocked")),
+        (Some(vec![]), "http://localhost:8471", Err("blocked")),
+        (None, "http://localhost:8471", Err("unreachable")),
+        (
+            Some(vec![local]),
+            "http://localhost:abc",
+            Err("unreachable"),
+        ),
+        (
+            None,
+            "http://[::ffff:127.0.0.1]:8471",
+            Ok("::ffff:127.0.0.1".parse().unwrap()),
+        ),
+    ];
+    for (found, url, want) in cases {
+        let names = found
+            .map(|f| ("localhost".to_owned(), f))
+            .into_iter()
+            .collect();
+        let net = Arc::new(MemoryPinnedTransport::new(names, ok));
+        let client = DirectoryClient::new(
             url,
             Arc::clone(&net),
             Arc::clone(&timer),
             Arc::clone(&clock),
         )
-    };
-    assert!(client("http://localhost:8471").publish(b"{}").await.is_ok());
-    assert!(client("http://[::1]:8471").publish(b"{}").await.is_ok());
-    let e = client("http://nothing.test:8471")
-        .publish(b"{}")
-        .await
+        .unwrap();
+        let got = client.publish(b"{}").await;
+        let dialled = net
+            .requests()
+            .first()
+            .map(|r| (r.address, r.request.url.clone()));
+        match want {
+            Ok(address) => {
+                assert!(got.is_ok(), "{url}");
+                let base = url.trim_end_matches('/');
+                assert_eq!(
+                    dialled,
+                    Some((address, format!("{base}/v0/listings"))),
+                    "{url}"
+                );
+            }
+            Err(code) => {
+                assert_eq!(got.unwrap_err().code, code, "{url}");
+                assert_eq!(dialled, None, "{url}");
+            }
+        }
+    }
+    let net = Arc::new(MemoryPinnedTransport::new(HashMap::new(), ok));
+    for url in [
+        "http://10.0.0.1:8080",
+        "http://private.example",
+        "not a url",
+    ] {
+        let e = DirectoryClient::new(
+            url,
+            Arc::clone(&net),
+            Arc::clone(&timer),
+            Arc::clone(&clock),
+        )
         .unwrap_err();
-    assert_eq!(e.code, "unreachable");
-    let e = client("http://unknown.test")
-        .publish(b"{}")
-        .await
-        .unwrap_err();
-    assert_eq!(e.code, "unreachable");
-    let e = client("not a url").publish(b"{}").await.unwrap_err();
-    assert_eq!(e.code, "unreachable");
-    let dialled: Vec<(String, IpAddr)> = net
-        .requests()
-        .into_iter()
-        .map(|r| (r.request.url, r.address))
-        .collect();
-    assert_eq!(
-        dialled,
-        vec![
-            ("http://localhost:8471/v0/listings".into(), local),
-            (
-                "http://[::1]:8471/v0/listings".into(),
-                "::1".parse().unwrap()
-            ),
-        ]
-    );
-    assert_eq!(
-        net.lookups(),
-        vec![
-            ("localhost".into(), 8471),
-            ("nothing.test".into(), 8471),
-            ("unknown.test".into(), 80)
-        ]
-    );
-    assert!(format!("{:?}", client("http://localhost:8471")).contains("localhost:8471"));
+        assert_eq!(e.code, "bad_directory_url", "{url}");
+        assert!(!e.detail.contains("10.0.0.1") && !e.detail.contains("private"));
+    }
+    let client = DirectoryClient::new("https://directory.example.org/", net, timer, clock).unwrap();
+    assert!(format!("{client:?}").contains(r#""https://directory.example.org""#));
+}
+
+/// A directory's base URL is taken, made plain, or refused as the Python
+/// config does it (`_directory_url`).
+#[test]
+fn directory_urls_are_checked_as_the_python_config_checks_them() {
+    let v = vectors();
+    for case in v["directory_urls"].as_array().unwrap() {
+        let url = case["url"].as_str().unwrap();
+        let got = directory_url(url);
+        assert_eq!(
+            got.as_ref().ok().map(String::as_str),
+            case["ok"].as_str(),
+            "{case}"
+        );
+        if let Err(e) = got {
+            assert_eq!(e.code, "bad_directory_url");
+            assert!(url.len() < 8 || !e.detail.contains(url), "{case}");
+        }
+    }
 }
 
 /// A transport that gives up at its own deadline is a timeout, as the
@@ -430,7 +487,8 @@ async fn a_transport_timeout_is_a_timeout() {
         net,
         timer,
         clock as Arc<dyn Clock>,
-    );
+    )
+    .unwrap();
     let e = client.publish(b"{}").await.unwrap_err();
     assert_eq!((e.code.as_str(), e.status), ("timeout", 0));
 }

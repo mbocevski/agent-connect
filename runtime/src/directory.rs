@@ -265,14 +265,24 @@ impl<P, M> fmt::Debug for DirectoryClient<P, M> {
 }
 
 impl<P: PinnedTransport, M: Timer> DirectoryClient<P, M> {
-    /// A client of the directory at `url` (its config's base URL).
-    pub fn new(url: impl Into<String>, net: Arc<P>, timer: Arc<M>, clock: Arc<dyn Clock>) -> Self {
-        Self {
-            url: url.into(),
+    /// A client of the directory at `url`, its base URL, checked and made
+    /// plain as the Python config does ([`directory_url`]).
+    ///
+    /// # Errors
+    ///
+    /// `bad_directory_url` for a URL the Python config refuses.
+    pub fn new(
+        url: &str,
+        net: Arc<P>,
+        timer: Arc<M>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, DirectoryError> {
+        Ok(Self {
+            url: directory_url(url)?,
             net,
             timer,
             clock,
-        }
+        })
     }
 
     /// Publish a signed listing ([`publish_request`], [`write_answer`]).
@@ -327,18 +337,25 @@ impl<P: PinnedTransport, M: Timer> DirectoryClient<P, M> {
         let unreachable = || DirectoryError::new("unreachable", 0, "");
         let (http, host, port) = split_url(&self.url).ok_or_else(unreachable)?;
         let address = if http {
-            // A loopback directory: dialled where it resolves to.
+            // A loopback directory (directory_url allows no other), dialled
+            // at the first loopback address its name resolves to.
             let port = port.unwrap_or(80);
-            match host.parse::<IpAddr>() {
-                Ok(ip) => ip,
-                Err(_) => *self
+            let found = match host.parse::<IpAddr>() {
+                Ok(ip) => vec![ip],
+                Err(_) => self
                     .net
                     .resolve(host, port)
                     .await
-                    .map_err(|_| unreachable())?
-                    .first()
-                    .ok_or_else(unreachable)?,
-            }
+                    .map_err(|_| unreachable())?,
+            };
+            let Some(&first) = found.iter().find(|ip| loopback_ip(**ip)) else {
+                return Err(DirectoryError::new(
+                    "blocked",
+                    0,
+                    "the directory host has no loopback address",
+                ));
+            };
+            first
         } else {
             let port = port.unwrap_or(443);
             let public = public_addresses(self.net.as_ref(), host, port)
@@ -363,10 +380,128 @@ impl<P: PinnedTransport, M: Timer> DirectoryClient<P, M> {
     }
 }
 
-/// A directory's base URL as the config holds it (`https://host[:port]`,
-/// or `http://` on loopback, with an optional path): whether it is plain
-/// `http`, its host (an IPv6 literal without its brackets) and its port.
-/// `None` for anything else.
+/// A directory's base URL checked as the Python config checks it
+/// (`agentconnect.config._directory_url`) and made `scheme://host[:port]`:
+///
+/// - no control characters and no whitespace around it;
+/// - `https`, or `http` for a loopback host only (`localhost` or a loopback
+///   literal, an IPv4-mapped one judged as its IPv4 address);
+/// - a host, and no userinfo, query, fragment or path (a final `/` is
+///   dropped, so requests never start `//`);
+/// - an `https` host that is never dialled (`localhost`, `*.localhost`, a
+///   literal that isn't public) is refused, since its requests could only
+///   fail as `blocked`.
+///
+/// The URL is split as Python's `urlsplit` splits it, brackets included: an
+/// unbalanced `[` or `]`, or brackets around anything but an IPv6 address,
+/// is refused. A port isn't checked here, as the config doesn't check it;
+/// a request to a URL whose port isn't a number is `unreachable`.
+///
+/// # Errors
+///
+/// `bad_directory_url`, saying why, never echoing the URL.
+pub fn directory_url(url: &str) -> Result<String, DirectoryError> {
+    let bad = |why: &str| Err(DirectoryError::new("bad_directory_url", 0, why));
+    let space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
+    if url.starts_with(space)
+        || url.ends_with(space)
+        || url.chars().any(|c| c < ' ' || c == '\u{7f}')
+    {
+        return bad("control characters or whitespace around it");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return bad("not a URL");
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (netloc, tail) = rest.split_at(end);
+    let (before_fragment, fragment) = tail.split_once('#').unwrap_or((tail, ""));
+    let (path, query) = before_fragment
+        .split_once('?')
+        .unwrap_or((before_fragment, ""));
+    let Some(host) = url_host(netloc) else {
+        return bad("not a URL");
+    };
+    if host.is_empty() || netloc.contains('@') || !query.is_empty() || !fragment.is_empty() {
+        return bad("not a plain base URL");
+    }
+    if !path.is_empty() && path != "/" {
+        return bad("a path");
+    }
+    let host = host.to_ascii_lowercase();
+    match scheme.as_str() {
+        "https" if !never_dialled(&host) => Ok(format!("https://{netloc}")),
+        "https" => bad("an https directory must be on a public address"),
+        "http" if loopback_host(&host) => Ok(format!("http://{netloc}")),
+        _ => bad("must be https:// (or http:// for a loopback directory)"),
+    }
+}
+
+/// The host of a URL's `netloc` as `urlsplit` reads it (after any
+/// userinfo; inside brackets, or up to the first `:`), or `None` where
+/// `urlsplit` refuses the brackets.
+fn url_host(netloc: &str) -> Option<&str> {
+    if netloc.contains('[') != netloc.contains(']') {
+        return None;
+    }
+    let hostinfo = netloc.rsplit_once('@').map_or(netloc, |(_, h)| h);
+    match hostinfo.split_once('[') {
+        Some((before, bracketed)) => {
+            let (host, after) = bracketed.split_once(']')?;
+            // An IPv6 address, its zone (if any) checked too. Python also
+            // takes an IPvFuture (`[v1.x]`) here, which nothing can dial:
+            // refused instead.
+            let ok = before.is_empty()
+                && (after.is_empty() || after.starts_with(':'))
+                && literal(host).is_some_and(|(ip, _)| ip.is_ipv6());
+            ok.then_some(host)
+        }
+        None => Some(hostinfo.split_once(':').map_or(hostinfo, |(h, _)| h)),
+    }
+}
+
+/// An IP literal, as Python's `ipaddress` reads one: an IPv6 one may have a
+/// zone, which is said apart.
+fn literal(host: &str) -> Option<(IpAddr, bool)> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some((ip, false));
+    }
+    let (ip, zone) = host.split_once('%')?;
+    if zone.is_empty() || zone.contains(['%', '/']) {
+        return None;
+    }
+    let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
+    Some((IpAddr::V6(ip), true))
+}
+
+/// `localhost` or a loopback literal, an IPv4-mapped one judged as its IPv4
+/// address (`agentconnect.config._is_loopback`).
+fn loopback_host(host: &str) -> bool {
+    host == "localhost" || literal(host).is_some_and(|(ip, _)| loopback_ip(ip))
+}
+
+fn loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+        IpAddr::V4(v4) => v4.is_loopback(),
+    }
+}
+
+/// A host an `https` directory's requests could never reach: `localhost`,
+/// `*.localhost`, or a literal that isn't public (a zoned IPv6 literal
+/// never is).
+fn never_dialled(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || literal(host)
+            .is_some_and(|(ip, zoned)| zoned || !agentconnect_core::net::is_public_ip(ip))
+}
+
+/// A directory's base URL as [`directory_url`] leaves it
+/// (`scheme://host[:port]`): whether it is plain `http`, its host (an IPv6
+/// literal without its brackets) and its port. `None` for anything else.
 fn split_url(url: &str) -> Option<(bool, &str, Option<u16>)> {
     let (http, rest) = match url.split_once("://")? {
         ("https", rest) => (false, rest),
@@ -471,7 +606,17 @@ fn refusal(status: u16, body: &[u8]) -> DirectoryError {
 
 #[cfg(test)]
 mod tests {
-    use super::split_url;
+    use super::{directory_url, split_url};
+
+    /// Python's `urlsplit` takes an `IPvFuture` in brackets; nothing can dial
+    /// one, so the runtime refuses it, the one place it is stricter.
+    #[test]
+    fn an_ipvfuture_host_is_refused() {
+        assert_eq!(
+            directory_url("https://[v1.fe]").unwrap_err().code,
+            "bad_directory_url"
+        );
+    }
 
     #[test]
     fn a_directory_url_splits_into_scheme_host_and_port() {
