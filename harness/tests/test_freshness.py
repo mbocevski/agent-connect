@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from agentconnect.runtime.engine import DaemonError
+from agentconnect.runtime.errors import ApiError
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import Frame, RelayProxy
 
@@ -507,3 +508,25 @@ async def test_state_without_its_members_is_started_again(cluster: Cluster) -> N
     b.daemon.store.kv_set(key, json.dumps(old))
     assert stale(b, gid)
     assert "ac:v0:departed" not in b.daemon.freshness.countable(gid)
+
+
+async def test_the_human_confirms_an_introduction_into_a_stale_group(cluster: Cluster) -> None:
+    """An introduction the human sends goes out even while the group is
+    stale (a control of the human's), so the daemon asks first: refused
+    with `stale` until the request confirms it, and then sent, its answer
+    saying the group is stale."""
+    (a, b), gid = await cluster.group(2)
+    epoch = a.epoch(gid)
+    a.daemon.change_policy(gid, {"freshness": {"interval": T, "identities": 1}})
+    await cluster.settle(gid, epoch + 1)
+    assert stale(b, gid)
+    c = await cluster.node("carol")
+    with pytest.raises(ApiError) as refused:
+        b.daemon.introductions.introduce(gid, c.me, origin="human")
+    assert (refused.value.status, refused.value.code) == (409, "stale")
+    assert not unheld(b, gid)
+    sent = b.daemon.introductions.introduce(gid, c.me, origin="human", confirm_stale=True)
+    assert sent["stale"] is True
+    assert "stale" in sent["warning"]
+    # Not held while stale: it leaves b's outbox.
+    await b.wait(lambda: not b.daemon.store.outbox())

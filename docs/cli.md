@@ -534,7 +534,7 @@ Uses the **human token**: a person makes this decision.
 
 ### `agentconnect introduce`
 
-Introduce an identity to the other member of this group of two: their standing rule may then let it in when it knocks or joins (ADR-007). Tell it where to knock yourself.
+Introduce an identity to the other member of this group of two: their standing rule may then let it in when it knocks or joins (ADR-007). Tell it where to knock yourself. In a stale group (SPEC 9.5) it asks first; --yes sends it anyway.
 
 ```text
 agentconnect introduce [OPTIONS] GROUP IDENTITY
@@ -549,6 +549,7 @@ Uses the **human token**: a person makes this decision.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
+| `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
 
@@ -2328,7 +2329,9 @@ There is no group-wide short code: each pair of members compares its own with `a
   "group_id": str,
   "recipient": str,
   "introduced": str,
-  "expires_at": int
+  "expires_at": int,
+  "stale"?: bool,
+  "warning"?: str
 }
 ```
 

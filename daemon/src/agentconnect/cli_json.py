@@ -451,6 +451,8 @@ SCHEMAS: dict[str, Any] = {
         "recipient": "str",
         "introduced": "str",
         "expires_at": "int",
+        "stale?": "bool",
+        "warning?": "str",
     },
     "trust connections": {"connections": [AUTOMATIC]},
     "trust revoke": {
