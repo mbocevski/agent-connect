@@ -1,13 +1,19 @@
 //! Contract vector `testdata/runtime-retention.json`: the Rust runtime
 //! keeps the Python runtime's retention limits, and trims its event and
-//! attempt tables as `Engine._trim_tables` does. The Python side is
+//! attempt tables as `Engine._trim_tables` does, and purges settled inbox
+//! rows as `Store.purge_settled_inbox` does on the data-directory fixture. The Python side is
 //! `daemon/tests/test_runtime_vectors.py`.
 
+use std::path::Path;
 use std::sync::Mutex;
 
+use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::inbound::{Failure, Kind};
+use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlValue};
 use agentconnect_runtime::retention::{self, Trimmed, Trimming, trim};
-use serde_json::Value;
+use agentconnect_runtime::store::{Store, inbox};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 struct Fake<'a> {
     case: &'a Value,
@@ -36,6 +42,31 @@ impl Trimming for Fake<'_> {
 
     fn attempts_purge(&self, before: i64) -> Result<(), Failure> {
         self.call(format!("attempts_purge:{before}"))
+    }
+
+    fn journal_keys(&self) -> Option<Vec<String>> {
+        // Not a store call: it fails only as the core does.
+        self.calls.lock().unwrap().push("journal_pending".into());
+        if self.case["journal_fails"].as_bool() == Some(true) {
+            return None;
+        }
+        Some(
+            self.case["journal"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k.as_str().unwrap().to_owned())
+                .collect(),
+        )
+    }
+
+    fn purge_settled_inbox(&self, before: i64, keep: &[String]) -> Result<(), Failure> {
+        // As Python's json.dumps spells the list.
+        let keep: Vec<String> = keep.iter().map(|k| format!("\"{k}\"")).collect();
+        self.call(format!(
+            "purge_settled_inbox:{before}:[{}]",
+            keep.join(", ")
+        ))
     }
 }
 
@@ -112,4 +143,107 @@ fn the_tables_are_trimmed_as_the_python_trims_them() {
         }
     }
     assert!(failures > 10, "{failures}");
+}
+
+fn cell(v: &SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(n) => json!(n),
+        SqlValue::Text(s) => json!(s),
+        other => panic!("a column the inbox tables don't hold: {other:?}"),
+    }
+}
+
+#[test]
+fn settled_inbox_rows_are_purged_as_the_python_purges_them() {
+    let v = vectors();
+    let cases = v["inbox_purge"].as_array().unwrap();
+    assert!(cases.len() >= 10);
+    let mut purged_any = false;
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/data-dir");
+        for name in ["mls.sqlite3", "daemon.sqlite3"] {
+            std::fs::copy(data.join(name), dir.path().join(name)).unwrap();
+        }
+        let keys = MemoryKeyStore::new();
+        keys.put(
+            DB_KEY,
+            &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+        )
+        .unwrap();
+        let store = Store::new(DataDir::open(dir.path(), &keys).unwrap().daemon);
+        let mut purged = None;
+        for step in case["steps"].as_array().unwrap() {
+            let s = |i: usize| step[i].as_str().unwrap().to_owned();
+            match step[0].as_str().unwrap() {
+                "record" => store
+                    .transaction(|tx| {
+                        inbox::record(
+                            tx,
+                            &s(1),
+                            &s(2),
+                            step[3].as_str(),
+                            &s(4),
+                            step[5].as_i64().unwrap(),
+                            None,
+                            None,
+                        )
+                    })
+                    .unwrap(),
+                "unacked" => store
+                    .transaction(|tx| inbox::mark_unacked(tx, &s(1), &s(2)))
+                    .unwrap(),
+                "ack" => store
+                    .transaction(|tx| {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO inbox_acks (inbox_seq, adapter) \
+                             SELECT seq, ? FROM inbox WHERE sender = ? AND msg_id = ?",
+                            &[
+                                SqlValue::Text(s(3)),
+                                SqlValue::Text(s(1)),
+                                SqlValue::Text(s(2)),
+                            ],
+                        )
+                        .map(drop)
+                    })
+                    .unwrap(),
+                _ => {
+                    let keep: Vec<String> = step[2]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|k| k.as_str().unwrap().to_owned())
+                        .collect();
+                    let before = step[1].as_i64().unwrap();
+                    purged = Some(
+                        store
+                            .transaction(|tx| inbox::purge_settled(tx, before, &keep))
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        assert_eq!(json!(purged), case["purged"], "{case}");
+        purged_any |= purged.unwrap_or(0) > 0;
+        let (rows, acks) = store
+            .transaction(|tx| {
+                let rows = |sql: &str| -> Result<Value, _> {
+                    Ok(Value::Array(
+                        tx.query(sql, &[])?
+                            .iter()
+                            .map(|r| Value::Array(r.iter().map(cell).collect()))
+                            .collect(),
+                    ))
+                };
+                Ok((
+                    rows("SELECT sender, msg_id, state, received_at, unacked FROM inbox ORDER BY seq")?,
+                    rows("SELECT inbox_seq, adapter FROM inbox_acks ORDER BY inbox_seq, adapter")?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(rows, case["inbox"], "{case}");
+        assert_eq!(acks, case["acks"], "{case}");
+    }
+    assert!(purged_any);
 }
