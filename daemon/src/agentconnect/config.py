@@ -1206,7 +1206,10 @@ def _never_dialled(hostname: str) -> bool:
         ipaddress.ip_address(hostname)
     except ValueError:
         return False
-    return not ac.is_public_address(hostname)
+    try:
+        return not ac.is_public_address(hostname)
+    except ac.AgentConnectError:  # e.g. an IPv6 address with a zone: never dialled
+        return True
 
 
 def _directories(data: Mapping[str, Any]) -> tuple[DirectoryConfig, ...]:
