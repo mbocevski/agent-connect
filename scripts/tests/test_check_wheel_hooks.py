@@ -55,9 +55,16 @@ def test_the_authorization_hook_fails_a_wheel(tmp_path: Path) -> None:
     assert check.main([str(hooked)]) == 1
 
 
+def test_the_seeded_token_hook_fails_a_wheel(tmp_path: Path) -> None:
+    hooked = _wheel(tmp_path, "token.whl", b"\x7fELF _issue_token_for_testing")
+    assert check.hooks_in(hooked) == ["_issue_token_for_testing"]
+    assert check.main([str(hooked)]) == 1
+
+
 def test_the_development_build_has_the_hooks() -> None:
     """The test environment (uv sync) builds the core with ``test-hooks``;
     the names the check looks for are the ones that build exports."""
     for hook in check.TEST_HOOKS:
         name = hook.decode()
-        assert hasattr(ac.Client, name) or hasattr(ac._native, name), name
+        owners = (ac.Client, ac.DirectoryKey, ac._native)
+        assert any(hasattr(owner, name) for owner in owners), name

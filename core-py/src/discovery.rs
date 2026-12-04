@@ -480,7 +480,10 @@ impl DirectoryKey {
     }
 
     /// **Tests only**: [`DirectoryKey::issue_token`] with a `token_id` from a
-    /// 64-bit seed, the same token every time (for test vectors).
+    /// 64-bit seed, the same token every time (for test vectors). Built only
+    /// with the `test-hooks` feature, which release builds leave off
+    /// (`scripts/check_wheel_hooks.py` fails a wheel that has it).
+    #[cfg(feature = "test-hooks")]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (seed, directory, name, identity, issued_at, expires_at, owner_domain=None))]
     fn _issue_token_for_testing<'py>(
