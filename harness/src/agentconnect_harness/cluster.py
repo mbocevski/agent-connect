@@ -571,8 +571,14 @@ async def converged(nodes: list[Node], group_id: str) -> None:
 
 class Cluster:
     def __init__(
-        self, relay: RelayProcess, tmp: Path, rng: random.Random, host: str = "daemon"
+        self,
+        relay: RelayProcess,
+        tmp: Path,
+        rng: random.Random,
+        host: str = "daemon",
+        start: datetime | None = None,
     ) -> None:
+        """``start`` is the fake clock's first reading (now, by default)."""
         if host not in HOSTS:
             msg = f"unknown host {host}"
             raise ValueError(msg)
@@ -580,8 +586,7 @@ class Cluster:
         self.tmp = tmp
         self.rng = rng
         self.host = host
-        now = datetime.now(UTC).replace(microsecond=0)
-        self.clock = FakeClock(now)
+        self.clock = FakeClock(start or datetime.now(UTC).replace(microsecond=0))
         self.nodes: list[Node] = []
         self.mcps: list[McpInstance] = []
         self._proxies: list[RelayProxy] = []

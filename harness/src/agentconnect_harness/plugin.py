@@ -7,6 +7,9 @@
   ``@pytest.mark.hosts(...)`` keeps a scenario to some;
 * ``runtime_api``: the public surface of the runtime under test, once per
   runtime (``python``, ``rust``), for daemon/tests' contract tests;
+* ``twin``: :class:`~agentconnect_harness.twin.Twin`, which runs a scenario
+  on two hosts with the same seed and compares their traces; a test that
+  compares with ``rust`` carries ``@pytest.mark.differential``;
 * ``sockdir``: a short temp directory for API sockets;
 * ``group``: ``await group(n, mode)`` -> ``(nodes, group_id)``;
 * ``invite``: ``await invite(inviter, joiner, group_id)``;
@@ -23,6 +26,7 @@ import random
 import shutil
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -33,6 +37,7 @@ from agentconnect_harness.cluster import HOSTS, Cluster, Node, RustRuntimeMissin
 from agentconnect_harness.directory import DirectoryProcess, run_directory
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, run_relay
+from agentconnect_harness.twin import Twin
 
 # Harness tests start and stop a real relay process and several daemons, so
 # setup and teardown alone can take seconds on a loaded CI runner. They get a
@@ -48,7 +53,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if "harness" in item.path.parts and item.get_closest_marker("timeout") is None:
             item.add_marker(pytest.mark.timeout(HARNESS_TIMEOUT_SECS))
         (kept if _runs_on_its_host(item) else deselected).append(item)
-        if _host_of(item) == "rust":
+        if _host_of(item) == "rust" or item.get_closest_marker("differential") is not None:
             # ADR-011 phase 0: expected to fail until the path is ported, and
             # only for the missing runtime: another failure, or a pass, shows.
             item.add_marker(
@@ -126,6 +131,15 @@ def runtime_api(request: pytest.FixtureRequest) -> ModuleType:
     if request.param == "rust":
         raise RustRuntimeMissingError
     return importlib.import_module("agentconnect.runtime")
+
+
+@pytest.fixture
+def twin(tmp_path: Path, rng: random.Random) -> Twin:
+    """Runs a scenario on two hosts (``daemon`` and ``rust`` by default) with
+    the same seed, seeded keys and fake clock start, and fails with the diff
+    of their traces (harness/CONTRACT.md). On ``rust`` it is expected to fail
+    until ADR-011 ports the runtime: mark the test ``differential``."""
+    return Twin(tmp_path, rng.getrandbits(63), datetime.now(UTC).replace(microsecond=0))
 
 
 @pytest.fixture
