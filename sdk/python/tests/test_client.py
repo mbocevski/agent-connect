@@ -230,6 +230,94 @@ def test_a_missing_token_means_the_daemon_never_ran(isolated_env: None, tmp_path
     assert info.value.code == "not_running"
 
 
+BUSY = (503, {"code": "busy", "message": "too many unfinished requests"})
+
+
+def busy_first(daemon: FakeDaemon, times: int) -> Callable[[httpx.Request], httpx.Response]:
+    """``daemon``, after answering ``503 busy`` ``times`` times."""
+    left = [times]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if left[0] == 0:
+            return daemon(request)
+        left[0] -= 1
+        daemon.requests.append(request)
+        return httpx.Response(BUSY[0], json=BUSY[1])
+
+    return answer
+
+
+def within_backoff(delays: list[float]) -> bool:
+    """Each wait is the step's (0.25 s, 0.5 s, 1 s) with jitter: from half
+    of it to all of it."""
+    steps = [0.25, 0.5, 1.0]
+    return all(steps[i] / 2 <= d <= steps[i] for i, d in enumerate(delays))
+
+
+async def test_a_busy_daemon_is_asked_again(
+    isolated_env: None, data_dir: Path, daemon: FakeDaemon
+) -> None:
+    """The daemon answers ``busy`` before it reads or handles a request, so
+    any request is sent again after a backoff, and the answer that follows
+    is the call's."""
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    daemon.replies[("POST", "/v0/groups")] = (200, {"group_id": "g1"})
+    transport = httpx.MockTransport(busy_first(daemon, 2))
+    async with AgentConnect(data_dir=data_dir, transport=transport, sleep=sleep) as ac:
+        group = await ac.create_group("Deploys")
+    assert group.id == "g1"
+    assert len(daemon.requests) == 3
+    assert all(r.content == daemon.requests[0].content for r in daemon.requests)
+    assert len(sleeps) == 2
+    assert within_backoff(sleeps)
+
+
+async def test_a_daemon_that_stays_busy_ends_in_busy(
+    isolated_env: None, data_dir: Path, daemon: FakeDaemon
+) -> None:
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    transport = httpx.MockTransport(busy_first(daemon, 1_000))
+    async with AgentConnect(data_dir=data_dir, transport=transport, sleep=sleep) as ac:
+        with pytest.raises(AgentConnectError) as info:
+            await ac.group("g1").send("hello")
+    assert (info.value.code, info.value.status) == ("busy", 503)
+    assert len(daemon.requests) == 4
+    assert len(sleeps) == 3
+    assert within_backoff(sleeps)
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(403, "human_only"), (404, "not_found"), (503, "not_running"), (429, "busy")],
+)
+async def test_only_busy_is_asked_again(
+    isolated_env: None, data_dir: Path, daemon: FakeDaemon, status: int, code: str
+) -> None:
+    """Any other answer, a 503 with another code included, is the call's at
+    once: only ``503 busy`` says the daemon never handled the request."""
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    daemon.replies[("GET", "/v0/status")] = (status, {"code": code, "message": "no"})
+    transport = httpx.MockTransport(daemon)
+    async with AgentConnect(data_dir=data_dir, transport=transport, sleep=sleep) as ac:
+        with pytest.raises(AgentConnectError) as info:
+            await ac.status()
+    assert (info.value.code, info.value.status) == (code, status)
+    assert len(daemon.requests) == 1
+    assert sleeps == []
+
+
 async def test_dispatch_runs_handlers_once_per_id(
     agent: AgentConnect, make_payload: Payload, make_event: Payload
 ) -> None:
@@ -486,6 +574,20 @@ async def test_serve_sse_survives_a_dropped_connection(isolated_env: None, data_
     with pytest.raises(asyncio.CancelledError):
         await ac.serve("sse")
     assert sleeps.delays == [2.0, 4.0]
+
+
+async def test_serve_sse_reconnects_when_the_daemon_is_busy(
+    isolated_env: None, data_dir: Path, daemon: FakeDaemon
+) -> None:
+    """``busy`` on opening the stream isn't a refusal: the loop reconnects
+    on its backoff, as after a dropped connection."""
+    sleeps = Sleeps(limit=3)
+    daemon.replies[("GET", "/v0/events")] = BUSY
+    ac = AgentConnect(data_dir=data_dir, transport=httpx.MockTransport(daemon), sleep=sleeps)
+    with pytest.raises(asyncio.CancelledError):
+        await ac.serve("sse")
+    assert sleeps.delays == [2.0, 4.0, 8.0]
+    assert len(daemon.requests) == 3
 
 
 async def test_serve_picks_webhook_when_the_daemon_has_a_callback(

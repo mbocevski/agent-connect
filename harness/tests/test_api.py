@@ -896,6 +896,66 @@ async def test_a_connection_that_sent_nothing_gives_way_first(
         await server.stop()
 
 
+async def test_a_send_closed_as_busy_is_sent_again_and_delivered_once(
+    cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A whole request the daemon hadn't read yet when a newer connection
+    closed it to make room (``503 busy``) had no effect, so the SDK sends it
+    again after a backoff, and the message is delivered once."""
+    (alice, bob), gid = await cluster.group(2)
+    alice.config = alice.config.with_overrides(api_socket=sockdir / "alice.sock")
+    alice.daemon.config = alice.config
+    server = ApiServer(alice.daemon)
+    await server.start()
+    # One unfinished connection at most, and past it the oldest gives way.
+    monkeypatch.setattr(api_module, "MAX_PENDING", 1)
+    monkeypatch.setattr(api_module, "MAX_PENDING_HARD", 1)
+    read = server._request
+    holding = asyncio.Event()
+
+    async def hold_the_first(*args: Any) -> Any:
+        if not holding.is_set():
+            holding.set()
+            await asyncio.Event().wait()  # unread until the newer one closes it
+        return await read(*args)
+
+    monkeypatch.setattr(server, "_request", hold_the_first)
+    newer: list[socket.socket] = []
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        # The first try was closed: let the next one in.
+        sleeps.append(seconds)
+        newer.pop().close()
+        monkeypatch.setattr(api_module, "MAX_PENDING", MAX_PENDING)
+        monkeypatch.setattr(api_module, "MAX_PENDING_HARD", MAX_PENDING_HARD)
+        await until(lambda: not server._pending)
+
+    sdk = AgentConnect(
+        data_dir=alice.config.data_dir,
+        socket=sockdir / "alice.sock",
+        config_path=sockdir / "none.toml",
+        sleep=sleep,
+    )
+    try:
+        send = asyncio.create_task(sdk.group(gid).send("once"))
+        await holding.wait()
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(str(server.address))
+        newer.append(s)
+        msg_id = await send
+        assert len(sleeps) == 1
+        assert await bob.wait_texts(gid, 1) == ["once"]
+        await alice.idle()
+        await bob.idle()
+        assert [d.msg_id for d in bob.adapter.deliveries] == [msg_id]
+    finally:
+        for s in newer:
+            s.close()
+        await sdk.aclose()
+        await server.stop()
+
+
 async def _code_of(who: str, config: Config, sockdir: Path) -> str:  # noqa: PLR0911
     """The error code the CLI, the SDK or MCP attach reports for a status
     request (``ok`` when it succeeds)."""
