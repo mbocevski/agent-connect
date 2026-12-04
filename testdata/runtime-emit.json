@@ -6,6 +6,7 @@
 "auto_approved",
 "auto_connection_end_failed",
 "auto_connection_ended",
+"beacon_clock_ahead",
 "close_requested",
 "delivery_resumed",
 "delivery_stalled",
