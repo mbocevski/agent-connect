@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use agentconnect_core::rng::Rng;
-use agentconnect_runtime::emit::{Causes, HUMAN_EVENTS, Recording, emit};
+use agentconnect_runtime::emit::{Causes, HUMAN_EVENTS, Recording, emit, event_id};
 use agentconnect_runtime::inbound::Failure;
 use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::Value;
@@ -236,4 +236,23 @@ fn a_list_or_object_cause_is_refused_loudly() {
         &Rng::for_test("given"),
     );
     assert!(id.is_ok(), "a cause given isn't read from the data");
+}
+
+/// A cause field holding a list or an object is a caller's mistake the
+/// Python runtime raises on: a debug build panics, and any other refuses
+/// the event.
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "is a list or an object"))]
+fn a_cause_that_is_a_list_or_an_object_is_refused() {
+    let data = json(&serde_json::json!({"msg_id": [1]}));
+    let got = event_id(
+        Some("g"),
+        "epoch_changed",
+        None,
+        &data,
+        &mut Causes::default(),
+        &Rng::for_test("emit"),
+    );
+    let failure = got.unwrap_err();
+    assert!(failure.reason.contains("msg_id"), "{failure:?}");
 }
