@@ -96,6 +96,12 @@ branch cancels that branch's run in progress, except on `main`: the runs of
 merges that follow each other there finish, and only a run still waiting is
 replaced by a newer one.
 
+A push-to-main run of `ci` that fails only because a job never got a runner (the
+macOS job queued for a quarter of an hour, then cancelled with no runner and no
+step) is re-run by `.github/workflows/rerun-unstarted.yml`, through
+`scripts/rerun-unstarted.sh`, at most 3 times. A job that ran, or any other
+failure, stays red, and only this repository's pushes to `main` count.
+
 A pull request is classified and gated by the base branch's copy of
 `scripts/changes.py`, which both jobs read with `git show`, never by its own,
 so the change under test cannot decide which checks it faces. An edit to the
