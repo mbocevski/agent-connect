@@ -1,10 +1,9 @@
 # ADR-011: One runtime, in Rust, for every host
 
-- **Status:** Proposed. For the agent-connect team to analyse and answer.
-  A first review (2026-11-30) is folded in, and its answers are recorded
-  under "Questions for the team". Two questions are decided by the owner:
-  browser members and the owner role (7), and native apps (8, out of scope
-  here, ADR-012).
+- **Status:** Accepted (2026-12-04). A first review (2026-11-30) is folded
+  in, and its answers are recorded as decisions under "Decisions", with the
+  owner's on browser members and the owner role (7) and on native apps (8,
+  out of scope here, ADR-012).
 - **Progress:** spikes A and B came back go. Phase 0 is done: the `rust`
   host in the harness (every scenario expected to fail on it), the split of
   `daemon/tests` (`scripts/classify_tests.py`, `daemon/tests/contract.toml`),
@@ -268,19 +267,26 @@ contract.
   remove); the SAS run; floor control; knocks and listings; **trust and
   approvals last**, as the area that changes most (standing rules). Each
   path lands with the harness scenarios that exercise it passing on the
-  `rust` host.
+  `rust` host. ADR-010's code and ADR-012's platform work (both accepted
+  2026-12-04) start after this phase, in Rust only.
 - **Differential checks** while both exist: the same scenario on the Python
   and the Rust host must produce the same events, the same deliveries and
   the same database rows, compared by the harness.
 - **Phase 3: cut-over.** The Python hosts switch to the Rust runtime,
   `agentconnect/runtime/` is deleted, and the harness drops the Python
   runtime's host. One release, with no data migration.
-- **Phase 4: the browser.** Browser storage, keystore and
-  transport; `runtime-wasm` and a TypeScript package `sdk/web`; a `browser`
-  host in the harness (the runtime as WebAssembly in Node for the fast
-  tier, a headless browser for a smaller set); CORS and the push hook.
-  Native apps are not part of this ADR; ADR-012 builds them on the same
-  seams.
+- **Phase 4: the browser,** in two parts. Native apps are not part of this
+  ADR; ADR-012 builds them on the same seams.
+  - **Its platform parts, alongside phase 2:** the browser storage,
+    keystore and transport implementations of the phase-1 seams, the
+    `runtime-wasm` build of what is already ported, and the skeleton of a
+    `browser` host in the harness (the runtime as WebAssembly in Node for
+    the fast tier, a headless browser for a smaller set). They depend only
+    on the phase-1 seams, and spike B showed the core and encrypted storage
+    work in WebAssembly, so they don't wait for the cut-over.
+  - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
+    the push hook, and the `browser` host running the harness scenarios.
+    It needs the engine, but not the cut-over, so it may overlap phase 3.
 
 **Feature work during the port: a partial freeze, per slice.** A slice is
 frozen only while it is being ported. Sequencing matters more than the
@@ -340,25 +346,27 @@ browser host:
     native app, ADR-012), and its hand-over and lost-device move
     must skip browser devices. With ADR-010 the person's identity owns the
     groups and the constraint goes away.
-- ADR-010's key client needs only `IK` and signatures, not the runtime: it
-  can ship earlier and independently of this ADR.
+- ADR-010's key client doesn't ship independently of this ADR: the first
+  key client is a native app on the Rust runtime, after phase 2 (ADR-012),
+  and the web key client follows the browser host (phase 4).
 
-### 8. Effort, roughly
+### 8. Effort
 
-From the code's size, not measured. Phase 2 follows the review's estimate,
-which found the first one optimistic:
+The figures first written here were a pre-code estimate, from the code's
+size: the spikes and phases 0 and 1 were put at 6 to 10 weeks, and took
+about 5 days (2026-11-30 to 2026-12-04). Re-estimated from that measured
+pace:
 
-| Step | Rough size |
+| Step | Estimate |
 | --- | --- |
-| Spikes A and B | 3 to 5 weeks |
-| Phases 0 and 1: contract, seams, leaves | 3 to 5 weeks |
-| Phase 2: the engine | 3 to 5 months |
-| Phase 3: cut-over of the Python hosts | 3 to 5 weeks |
-| Phase 4: browser (storage, bindings, SDK, CORS, push hook) | 1.5 to 2.5 months |
+| Spikes A and B, phases 0 and 1 | Done, in about 5 days |
+| Phase 2: the engine | About 2 to 4 weeks, with two porters working in parallel; limited by review and merge throughput rather than by writing |
+| Phase 3: cut-over of the Python hosts | About 1 week |
+| Phase 4: the browser's platform parts | Alongside phase 2 |
+| Phase 4: the rest (`sdk/web`, CORS, the push hook, the harness scenarios) | 1 to 2 weeks after phase 2 |
 
-So about 5 to 9 months to one Rust runtime for every host, and 7 to 11
-months to a browser member. The first part pays off on its own: one runtime
-instead of one per language.
+The first part pays off on its own: one runtime instead of one per
+language.
 
 ## Risks
 
@@ -372,23 +380,23 @@ instead of one per language.
 - **Served code** (section 7).
 - **The team's bandwidth** while v0 still changes.
 
-## Questions for the team
+## Decisions
 
-The first review's answers, recorded for the next one to confirm or change:
+The first review's answers, decided on acceptance:
 
-1. **A Rust runtime shared by every host?** Yes: two runtimes would mean
+1. **One Rust runtime, shared by every host.** Two runtimes would mean
    fixes like #212 done and audited twice.
-2. **Browser storage?** SQLite on OPFS, encrypted with SQLite3MultipleCiphers;
-   not IndexedDB.
-3. **Which `daemon/tests` become contract?** By rule: tests through the
+2. **Browser storage: SQLite on OPFS,** encrypted with
+   SQLite3MultipleCiphers; not IndexedDB.
+3. **Which `daemon/tests` become contract: by rule.** Tests through the
    public `Runtime` API or the harness are contract; tests that import or
    patch engine internals are Python-only. Plus a data-directory
    compatibility test.
-4. **Spike first?** Two go/no-go spikes, A (the boundary) and B (the
-   browser), before phase 0.
-5. **Feature freeze?** Partial, per slice; the first standing-rule kinds land
-   before the port, and trust and approvals go last.
-6. **Push?** A separate, optional service with an empty payload; the relay
+4. **Spikes first:** two go/no-go spikes, A (the boundary) and B (the
+   browser), before phase 0. Both came back go.
+5. **Feature freeze: partial, per slice;** the first standing-rule kinds
+   land before the port, and trust and approvals go last.
+6. **Push: a separate, optional service with an empty payload;** the relay
    only emits "mailbox has mail" through a hook.
 
 Decided by the owner (2026-11-30):
@@ -402,7 +410,18 @@ Decided by the owner (2026-11-30):
 8. **Native apps through `uniffi`?** Out of scope for this ADR. ADR-012
    proposes them, over the same seams.
 
-## Consequences, if accepted
+Sequencing, changed on acceptance (2026-12-04), as section 6 now says:
+
+- **The browser's platform parts start alongside phase 2,** not after
+  phase 3: the browser storage, keystore and transport, the `runtime-wasm`
+  build of what is already ported, and the `browser` host's skeleton. They
+  depend only on the phase-1 seams, and spike B showed the core and
+  encrypted storage work in WebAssembly.
+- **The rest of phase 4 follows phase 2** (`sdk/web`, CORS, the push hook,
+  the browser running the harness scenarios), and may overlap phase 3,
+  which the browser doesn't need.
+
+## Consequences
 
 - ADR-001 changes: Rust for the core, the relay **and the runtime**; Python
   for the hosts, the adapters and the SDK.
@@ -412,4 +431,6 @@ Decided by the owner (2026-11-30):
 - SPEC §12 gains rows for browser members (served code, keys in the
   profile, storage eviction) and for push wake-up timing.
 - Applications (pi-connect first) get members on phones and in browsers.
-  ADR-010's key client doesn't wait for this ADR.
+  ADR-010's key client follows this ADR: the first is a native app on the
+  Rust runtime, after phase 2, and the web key client follows the browser
+  host (phase 4).

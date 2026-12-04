@@ -1,7 +1,7 @@
 # ADR-012: Native apps over the Rust runtime
 
-- **Status:** Proposed. For the agent-connect team to analyse and answer;
-  nothing here is decided. A first review (2026-11-30) is folded in.
+- **Status:** Accepted (2026-12-04). A first review (2026-11-30) is folded
+  in, and the questions it left are decided under "Decisions".
 - **Date:** 2026-11-30
 - **Deciders:** Marko Bocevski
 
@@ -156,8 +156,9 @@ release:
   owner powers through `IK`, and also hold owner powers itself in groups
   whose owner has device-held keys (ADR-011's decision applies only to
   browsers).
-- ADR-010's key client can still ship first and independently, as ADR-011
-  says: it needs `IK` and signatures, not the runtime.
+- ADR-010's key client doesn't ship independently: the first key client
+  is a native app, built on the Rust runtime after ADR-011's phase 2, and
+  the web key client follows ADR-011's browser host (phase 4).
 
 ### 6. Testing
 
@@ -172,7 +173,9 @@ release:
 
 ### 7. Effort, roughly
 
-After ADR-011's runtime exists; from the shape of the work, not measured:
+After ADR-011's runtime exists; from the shape of the work, not measured.
+These are pre-code sizes, not calendar time: they are re-estimated from the
+measured pace when the work starts (ADR-011, section 8, has that pace).
 
 | Step | Rough size |
 | --- | --- |
@@ -200,36 +203,21 @@ That is the platform layer an app is built on; the apps themselves
 - **Bindings drift:** a binding that lags the runtime's interface. Generated
   bindings and the binding suite in CI limit it.
 
-## Questions for the team
+## Decisions
 
-1. Is `uniffi` the binding generator, or are the team's preferences
-   different (for example hand-written C ABI)?
-2. Is iOS notification content via a Notification Service Extension the
-   target, or are generic notifications acceptable at first?
-3. Who runs the push service by default: each application's publisher, or
-   AgentConnect for its own apps, with applications free to run their own?
-4. Is macOS enough for the desktop, leaving Linux and Windows to the daemon
-   or a later ADR (the review's recommendation)?
-5. Should a native app be the first ADR-010 key client, ahead of the static
-   web origin? The review recommends yes: it avoids the served-code problem
-   altogether. Open for the owner.
-6. Which minimum OS versions (they decide the keystore and passkey
-   features available)?
+The questions this ADR left open, decided on acceptance:
 
-### Recommended answers
-
-The team's recommendations. They don't change the status: the owner
-decides.
-
-1. **`uniffi`.** It generates the Swift and Kotlin bindings from one
-   interface definition, async calls included, so they follow the runtime's
-   interface and can't drift from it the way a hand-written C ABI and two
-   hand-written wrappers can.
-2. **Generic notifications first, the Notification Service Extension
-   later.** Generic notifications need no runtime in the extension, so they
-   ship without waiting on the memory spike (section 3), and they don't
-   take decrypted text out of the encrypted store. Notification content
-   follows once the spike shows the runtime fits.
+1. **Bindings: `uniffi`,** not a hand-written C ABI. It generates the Swift
+   and Kotlin bindings from one interface definition, async calls included,
+   so they follow the runtime's interface and can't drift from it the way a
+   hand-written C ABI and two hand-written wrappers can.
+2. **Generic notifications first, notification content through the
+   Notification Service Extension after the memory spike.** Generic
+   notifications need no runtime in the extension, so they ship without
+   waiting on the spike (section 3), and they don't take decrypted text out
+   of the encrypted store. Notification content follows once the spike
+   shows the runtime fits; the spike comes before any work on the
+   extension.
 3. **Each application's publisher runs its push service, and
    AgentConnect's own apps run theirs.** The APNs and FCM credentials are
    issued to the publisher (section 3), so whoever holds them runs the
@@ -238,12 +226,11 @@ decides.
 4. **macOS is the only desktop app.** Linux and Windows stay with the
    daemon, which already serves them. macOS comes from the Swift binding
    the iOS app needs anyway, so it costs little more.
-5. **Yes, a native app is the first ADR-010 key client,** ahead of the
-   static web origin. It runs a signed release rather than code its origin
-   serves on every load (section 4), so the served-code problem doesn't
-   arise.
-6. **iOS and iPadOS 18, macOS 15, Android 14.** The PRF extension is what
-   lets a passkey unwrap `IK` (section 5):
+5. **A native app is the first ADR-010 key client,** ahead of the static
+   web origin. It runs a signed release rather than code its origin serves
+   on every load (section 4), so the served-code problem doesn't arise.
+6. **Minimum versions: iOS and iPadOS 18, macOS 15, Android 14.** The PRF
+   extension is what lets a passkey unwrap `IK` (section 5):
    - Apple's native passkey API offers PRF from iOS 18 and macOS 15 (the
      `ASAuthorizationPublicKeyCredentialPRF` types), so iOS 17 wouldn't
      have it. This moves the minimum from the iOS 17 first suggested.
@@ -255,7 +242,15 @@ decides.
      version. The app checks PRF support when the passkey is registered,
      since a passkey without it can't unwrap `IK`.
 
-## Consequences, if accepted
+### Sequencing
+
+The platform work of this ADR (the bindings, the native keystores and
+storage, push, the iOS extension and macOS) follows ADR-011's phase 2: the
+bindings wrap the Rust runtime's engine, so they start once that engine is
+ported. ADR-010's code in this repository follows phase 2 too, built only
+in Rust.
+
+## Consequences
 
 - ADR-005 gains native hosts beside the browser (ADR-011).
 - ADR-011's seams get native implementations; its push hook gains APNs
