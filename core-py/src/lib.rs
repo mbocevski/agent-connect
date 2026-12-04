@@ -2075,6 +2075,63 @@ fn verify_introduction<'py>(
     Ok(d)
 }
 
+/// Parses a succession vote (ADR-008) and checks it under `policy` (the
+/// group's `ac_group_policy`, JCS) for the group `group_id`: the checks
+/// that use no clock, and with `now` also the receiver's clock checks.
+/// Returns the vote's fields.
+#[pyfunction]
+#[pyo3(signature = (data, *, policy, group_id, now=None))]
+fn verify_succession_vote<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    policy: &[u8],
+    group_id: &[u8],
+    now: Option<u64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use core::policy::GroupPolicy;
+    use core::succession::SuccessionVote;
+    let vote = guarded(|| {
+        let policy = GroupPolicy::from_json(policy).map_err(err)?;
+        let vote = SuccessionVote::from_json(data).map_err(err)?;
+        match now {
+            Some(now) => vote.check_received(&policy, group_id, now),
+            None => vote.check(&policy, group_id),
+        }
+        .map_err(err)?;
+        Ok(vote)
+    })?;
+    let d = PyDict::new(py);
+    d.set_item("group_id", PyBytes::new(py, &vote.group_id))?;
+    d.set_item("voter", vote.voter)?;
+    d.set_item("old_owner", vote.old_owner)?;
+    d.set_item("new_owner", vote.new_owner)?;
+    d.set_item("round", vote.round)?;
+    d.set_item("seq", vote.seq)?;
+    d.set_item("issued_at", vote.issued_at)?;
+    d.set_item("expires_at", vote.expires_at)?;
+    Ok(d)
+}
+
+/// Parses a succession commit's `ac_succession_votes` and makes the commit
+/// check under `policy` (JCS) for the group `group_id` (ADR-008, SPEC §9.2):
+/// no clock. Returns `(old_owner, new_owner)`.
+#[pyfunction]
+#[pyo3(signature = (data, *, policy, group_id))]
+fn verify_succession_votes(
+    data: &[u8],
+    policy: &[u8],
+    group_id: &[u8],
+) -> PyResult<(String, String)> {
+    use core::policy::GroupPolicy;
+    use core::succession::SuccessionVotes;
+    guarded(|| {
+        let policy = GroupPolicy::from_json(policy).map_err(err)?;
+        SuccessionVotes::from_json(data)
+            .and_then(|votes| votes.check(&policy, group_id))
+            .map_err(err)
+    })
+}
+
 /// Return True if `v` is a protocol version this build can speak.
 #[pyfunction]
 fn supports_protocol(v: u32) -> bool {
@@ -2111,6 +2168,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     for f in [
         wrap_pyfunction!(supports_protocol, m)?,
         wrap_pyfunction!(verify_introduction, m)?,
+        wrap_pyfunction!(verify_succession_vote, m)?,
+        wrap_pyfunction!(verify_succession_votes, m)?,
         wrap_pyfunction!(parse_invite_url, m)?,
         wrap_pyfunction!(join_request_mac, m)?,
         wrap_pyfunction!(unwrap_welcome, m)?,

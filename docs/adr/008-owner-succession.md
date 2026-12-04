@@ -205,3 +205,24 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   device is lost).
 - For groups owned by a person, ADR-010 replaces this; it stays useful for
   groups made only of agents.
+
+## Changes after acceptance
+
+The decisions above stand. Later SPEC edits settled details this ADR left
+open or states differently. `SPEC.md` is the source of truth for each:
+
+- **The vote names its voter.** `SuccessionVote` also carries
+  `"voter": "ac:v0:…"`, covered by the signature, which verifies under the
+  key it names. A succession commit carries its votes in
+  `authenticated_data`, where no inner message names who sent each one, and
+  the commit check needs every voter: an admin and not `old_owner`, its
+  `vote_seq`, and distinct from the others (SPEC §7.3).
+- **The counters never go down.** Turning `succession` off keeps
+  `succession_round`, and every owner commit raises it whenever
+  `succession` is set before or after the commit, including the commits
+  that turn it on and off. No commit lowers the round or a `vote_seq`
+  entry, except that the succession commit resets `vote_seq` along with
+  its round raise. Votes from an earlier period, and withdrawn votes, stay
+  void when `succession` is turned on again (SPEC §9.1, §9.2).
+- **No vote for the owner itself.** `new_owner` is an admin other than
+  `old_owner` (SPEC §7.3).

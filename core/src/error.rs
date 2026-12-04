@@ -143,6 +143,10 @@ pub enum Error {
     /// A malformed or unacceptable introduction (ADR-007 Decision 5).
     #[error("invalid introduction: {0}")]
     InvalidIntroduction(&'static str),
+    /// A malformed or unacceptable succession vote, or a set of them that
+    /// doesn't carry a succession (ADR-008, SPEC §9.2).
+    #[error("invalid succession vote: {0}")]
+    InvalidSuccessionVote(&'static str),
     /// A Welcome that unwrapped under a knock's `welcome_key` but is not
     /// the group the knock asked for (SPEC §6.6.5): the wrong owner, name
     /// or members. Only the knock's two ends know the key, so raise
@@ -326,7 +330,9 @@ fn reason_kind(reason: &str) -> ErrorKind {
         "token older than the name's newest"
         | "does not replace the stored listing"
         | "tombstoned"
-        | "seq does not increase" => K::Superseded,
+        | "seq does not increase"
+        | "stale round"
+        | "stale seq" => K::Superseded,
         "seal does not open" => K::Authentication,
         "door key does not seal" | "door key pair mismatch" => K::BadDoorKey,
         _ => K::Malformed,
@@ -345,7 +351,8 @@ impl Error {
             | Self::InvalidWithdrawal(r)
             | Self::InvalidOwnerFile(r)
             | Self::InvalidKnock(r)
-            | Self::InvalidIntroduction(r) => reason_kind(r),
+            | Self::InvalidIntroduction(r)
+            | Self::InvalidSuccessionVote(r) => reason_kind(r),
             Self::Malformed(_)
             | Self::InvalidInviteUrl(_)
             | Self::InvalidKeyPackage(_)

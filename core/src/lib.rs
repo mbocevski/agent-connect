@@ -59,6 +59,7 @@ pub mod provider;
 mod records;
 pub mod rng;
 pub mod sas;
+pub mod succession;
 #[cfg(test)]
 mod vectors;
 
