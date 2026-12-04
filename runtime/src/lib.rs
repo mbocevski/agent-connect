@@ -26,9 +26,11 @@
 //! each path is ported.
 //!
 //! Discovery (phase 2f): [`directory`], the requests to a pinned directory
-//! and what its answers mean (`agentconnect.directory_client`), and
+//! and what its answers mean (`agentconnect.directory_client`);
 //! [`ownerfile`], the checks on an answer from a host that untrusted text
-//! names (`agentconnect.ownerfile`).
+//! names (`agentconnect.ownerfile`); and [`listing`], the human's listing
+//! drafts and their preview (`agentconnect.runtime.listing`), with the API
+//! errors they answer with ([`errors`]).
 //!
 //! And the native storage (phase 1b): [`data_dir`] opens a data directory
 //! the Python runtime made, both databases under the same keys, with no
@@ -80,6 +82,7 @@ pub mod directory;
 pub mod errors;
 pub mod identity;
 pub mod limits;
+pub mod listing;
 pub mod ownerfile;
 pub mod platform;
 pub mod policy;
