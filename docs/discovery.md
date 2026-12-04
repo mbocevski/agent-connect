@@ -636,7 +636,11 @@ forgotten once their day is over. A revocation, or a file that stops
 vouching for an identity in a listing, stays in force through any number of
 failed fetches until a later fetch vouches again, as in the core's owner state,
 so a failed fetch within the week's grace after the last vouch never reads as a
-vouch for an identity the file revoked.
+vouch for an identity the file revoked. The history of an owner
+domain's verdicts for an identity in a listing is forgotten eight days after its
+last activity (the week the rule tolerates a failed fetch after the last vouch,
+and a day), unless an open connection or a knock still being decided rests on
+it, so a stranger's knocks don't leave rows behind for good.
 
 Every step is recorded before the next one starts, so a crash anywhere
 resumes from the database without a second approval, Welcome or group: a

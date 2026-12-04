@@ -386,6 +386,8 @@
 "test_knocks.py::test_every_bad_vector_is_dropped_silently" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_expired_introductions_dont_count_and_the_timer_purges_them" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_frames_for_an_unknown_group_are_parked_while_a_knock_waits" = "uses Engine from agentconnect.runtime.engine"
+"test_knocks.py::test_history_a_connection_rests_on_is_kept_however_old_it_is" = "uses Engine from agentconnect.runtime.engine"
+"test_knocks.py::test_history_rows_of_strangers_the_domain_doesnt_vouch_for_are_purged" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_inspect_shows_the_listing_as_untrusted" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_inspects_cant_evict_the_rollback_mark_of_a_listing_knocked_on" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_its_own_listing_isnt_knocked_on" = "uses Engine from agentconnect.runtime.engine"

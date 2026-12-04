@@ -1,0 +1,1 @@
+- A knock claiming an owner domain no longer leaves a history row for good: rows for identities the domain doesn't vouch for are forgotten after eight days with no connection or pending knock resting on them.
