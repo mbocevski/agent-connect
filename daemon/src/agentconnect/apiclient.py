@@ -104,4 +104,11 @@ class ApiClient:
         except httpx.TransportError:
             msg = "cannot reach the daemon"
             raise ApiClientError(0, "not_running", msg) from None
-        return resp.status_code, resp.json()
+        try:
+            data = resp.json()
+        except ValueError:  # not JSON, or not text at all
+            msg = "the answer isn't JSON"
+            raise ApiClientError(resp.status_code, "error", msg) from None
+        if resp.status_code != 200 and not isinstance(data, dict):  # noqa: PLR2004
+            data = {}  # an error without the daemon's code and message
+        return resp.status_code, data

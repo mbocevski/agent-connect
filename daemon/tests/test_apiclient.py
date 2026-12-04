@@ -80,3 +80,38 @@ def test_only_busy_is_asked_again(tmp_path: Path, status: int, code: str) -> Non
     assert (info.value.status, info.value.code) == (status, code)
     assert len(daemon.requests) == 1
     assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("status", "content"),
+    [
+        (503, b"Service Unavailable"),
+        (500, b""),
+        (502, b"<html>bad gateway</html>"),
+        (500, b"\xff\xfe\x00"),
+        (500, b'["not", "an", "object"]'),
+        (200, b"OK"),
+    ],
+)
+def test_an_answer_that_isnt_json_is_an_api_error(
+    tmp_path: Path, status: int, content: bytes
+) -> None:
+    """Whatever answers on the socket, a body that isn't a JSON object
+    (a bare 503 from a proxy, say) is the client's own error with the
+    status and the generic code, never a parse traceback, and isn't asked
+    again."""
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, content=content)
+
+    (tmp_path / API_TOKEN_FILE).write_text(secrets.token_urlsafe(16) + "\n", encoding="ascii")
+    config = Config(relay_url="", relay_host="", data_dir=tmp_path)
+    sleeps: list[float] = []
+    api = ApiClient(config, transport=httpx.MockTransport(answer), sleep=sleeps.append)
+    with pytest.raises(ApiClientError) as info:
+        api.request("GET", "/v0/status")
+    assert (info.value.status, info.value.code) == (status, "error")
+    assert len(requests) == 1
+    assert sleeps == []
