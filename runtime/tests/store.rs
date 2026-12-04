@@ -9,7 +9,7 @@ use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
-use agentconnect_runtime::store::{Store, groups, kv, members};
+use agentconnect_runtime::store::{Store, groups, inbox, kv, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -224,4 +224,61 @@ fn a_verified_member_keeps_its_epoch_and_bad_instances_are_refused() {
     );
     add("{}");
     assert!(matches!(store.members(&gid), Err(StorageError::Backend(_))));
+}
+
+/// Inbox rows the Python store wouldn't write are refused, not misread: a
+/// delivery that isn't JSON text (or holds what both runtimes can't hold
+/// exactly), and a pending count or receipt time that isn't an integer.
+#[test]
+fn inbox_rows_the_python_store_wouldnt_write_are_refused() {
+    let (_dir, store) = open();
+    let gid = "g-refused";
+    store
+        .transaction(|tx| {
+            inbox::record(tx, "ac:v0:a", "m1", Some(gid), "pending", 1, None, None)?;
+            inbox::record(tx, "ac:v0:a", "m2", Some(gid), "pending", 1, None, None)?;
+            inbox::record(tx, "ac:v0:a", "m3", Some(gid), "pending", 1, None, None)?;
+            tx.execute(
+                "UPDATE inbox SET delivery = X'7B7D' WHERE msg_id = 'm1'",
+                &[],
+            )?;
+            tx.execute(
+                "UPDATE inbox SET delivery = 'not json' WHERE msg_id = 'm2'",
+                &[],
+            )?;
+            tx.execute(
+                "UPDATE inbox SET delivery = '[18446744073709551616]' WHERE msg_id = 'm3'",
+                &[],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for msg_id in ["m1", "m2", "m3"] {
+        let seq = store
+            .transaction(|tx| inbox::seq(tx, "ac:v0:a", msg_id))
+            .unwrap()
+            .unwrap();
+        let read = store.transaction(|tx| inbox::get(tx, seq));
+        assert!(
+            matches!(read, Err(StorageError::Backend(_))),
+            "{msg_id}: {read:?}"
+        );
+    }
+    store
+        .transaction(|tx| {
+            tx.execute("UPDATE inbox SET delivery = '{}', received_at = 'x'", &[])?;
+            tx.execute(
+                "INSERT INTO inbox_pending_bytes (group_id, bytes) VALUES ('g-bytes', 'x')",
+                &[SqlValue::Null; 0],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    for group in [gid, "g-bytes"] {
+        let load = store.transaction(|tx| inbox::pending_load(tx, group));
+        assert!(
+            matches!(load, Err(StorageError::Backend(_))),
+            "{group}: {load:?}"
+        );
+    }
 }

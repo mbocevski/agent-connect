@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import hashlib
 import itertools
 import json
 import os
 import random
+import shutil
 import sys
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -72,6 +75,8 @@ SCHEMAS_OUT = ROOT / "testdata" / "runtime-schemas.json"
 JSON_OUT = ROOT / "testdata" / "runtime-json.json"
 BASE64URL_OUT = ROOT / "testdata" / "base64url.json"
 CONFIG_OUT = ROOT / "testdata" / "runtime-config.json"
+INBOX_OUT = ROOT / "testdata" / "runtime-inbox.json"
+GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 ALPHABET = ['"', "\\", "[", "]", "{", "}", ",", ":", "a", " ", "\n", "é", "\U0001f600"]
@@ -1248,10 +1253,24 @@ def _json_doc(rng: random.Random, depth: int = 0) -> str:
     )
 
 
+#: Text the store writes as ``json.dumps`` does: key order and duplicates,
+#: escapes, characters past ASCII, and float spellings.
+DUMPS_EDGES = [
+    '{"b": 1, "a": 2, "c": {"z": [], "y": {}}}',
+    '{"a": 1, "b": 2, "a": 3}',
+    '"\\u0000\\u001f\\u007f\\u0080 / \\\\ \\" \\b\\f\\n\\r\\t"',
+    '"calf\u00e9 \U0001f600 \u2028"',
+    "[1.0, 100.0, 1e15, 1e16, 1e-4, 1e-5, 0.1, 2.5e-7, 1E2, 1.50, -0.0, 0, -1]",
+    "[123456789012345678.0, 1.7976931348623157e308, 5e-324, 4.35, 1e22, 9007199254740993.0]",
+]
+
+
 def _json_case(text: str) -> dict[str, Any]:
     case: dict[str, Any] = {"text": text}
     try:
         case["value"] = loads(text)
+        # What the store writes for it (``json.dumps``' defaults).
+        case["dumped"] = json.dumps(case["value"])
     except ValueError:
         case["refused"] = True
     if text.startswith("{"):
@@ -1267,6 +1286,7 @@ def json_vectors() -> dict[str, Any]:
         list(JSON_EDGES)
         + ["[" + e + "]" for e in JSON_EDGES]
         + ['{"x": ' + e + "}" for e in JSON_EDGES]
+        + DUMPS_EDGES
     )
     texts += [_json_doc(rng) for _ in range(300)]
     return {
@@ -1274,9 +1294,11 @@ def json_vectors() -> dict[str, Any]:
             "What the Python runtime's loads (agentconnect.limits) makes of JSON at its edges: "
             "NaN and the infinities, floats that overflow, integers at and past 64 bits, -0, lone "
             "and paired surrogates, each alone, in an array and in an object, and in random "
-            "documents. refused is true where loads refuses; otherwise value is what it parsed. "
-            "inner is parse_inner's answer for an object. The Rust runtime must answer the same "
-            "(ADR-011). Written by scripts/gen_runtime_vectors.py."
+            "documents. refused is true where loads refuses; otherwise value is what it parsed, "
+            "and dumped is what json.dumps writes for it, as the store keeps JSON (key order, "
+            "separators, ASCII escapes, float spellings). inner is parse_inner's answer for an "
+            "object. The Rust runtime must answer the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
         ),
         "loads": [_json_case(t) for t in texts],
     }
@@ -1856,6 +1878,183 @@ def config_vectors() -> dict[str, Any]:
     }
 
 
+#: The inbox tables the store vectors dump, with the order to dump them in.
+INBOX_TABLES = {
+    "inbox": "seq",
+    "inbox_acks": "inbox_seq, adapter",
+    "inbox_pending_bytes": "group_id",
+    "hops": "group_id, msg_id",
+}
+
+
+def _inbox_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        t: [list(row) for row in db.execute(f"SELECT * FROM {t} ORDER BY {order}")]  # noqa: S608
+        for t, order in INBOX_TABLES.items()
+    }
+
+
+def _inbox_row(row: Any) -> Any:
+    return None if row is None else dataclasses.asdict(row)
+
+
+def _delivery(rng: random.Random, sender: str) -> dict[str, Any] | None:
+    if rng.random() < 0.15:
+        return None
+    return {
+        "sender": {"identity": sender, "instance_id": f"{rng.getrandbits(64):016x}"},
+        "body": _value(rng, 0, 3),
+        "hop": rng.randint(0, 3),
+    }
+
+
+def _inbox_op(  # noqa: PLR0911, PLR0912, PLR0915 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on the inbox tables, with random arguments, and what
+    it answered."""
+    groups = [GROUP, "g2AAAAAAAAAAAAAAAAAAAA", None]
+    senders = ["ac:v0:alice", "ac:v0:bob", "mbox"]
+    adapters = ["a", "b"]
+    seqs = [s for (s,) in store._db.execute("SELECT seq FROM inbox")] or [0]
+    seq = rng.choice([*seqs, max(seqs) + 1])
+    msg_id = f"m{rng.randint(0, 40)}"
+    sender = rng.choice(senders)
+    group = rng.choice(groups)
+    targets = rng.sample(adapters, rng.randint(0, 2))
+    op = rng.choice(
+        ["record"] * 6
+        + ["mark_delivered"] * 3
+        + ["set_state"] * 2
+        + [
+            "seq",
+            "get",
+            "state",
+            "row_state",
+            "pending_load",
+            "mark_unacked",
+            "take_unacked",
+            "delivery_pending",
+            "pending",
+            "pending_groups",
+            "delivered_to",
+            "settle",
+            "record_hop",
+            "hops",
+        ]
+    )
+    args: dict[str, Any]
+    if op == "record":
+        state = rng.choice(["pending", "pending", "done", "dropped", "processing"])
+        delivery = _delivery(rng, sender)
+        args = {
+            "sender": sender,
+            "msg_id": msg_id,
+            "group_id": group,
+            "state": state,
+            "now": now,
+            # As text: the order of its keys is part of what is stored.
+            "delivery": None if delivery is None else json.dumps(delivery),
+            "hop": rng.choice([None, rng.randint(0, 5)]),
+        }
+        store.record_inbox(sender, msg_id, group, state, now, delivery=delivery, hop=args["hop"])
+        return {"op": op, "args": args, "result": None}
+    if op == "seq":
+        args = {"sender": sender, "msg_id": msg_id}
+        return {"op": op, "args": args, "result": store.inbox_seq(sender, msg_id)}
+    if op == "get":
+        return {"op": op, "args": {"seq": seq}, "result": _inbox_row(store.inbox_row(seq))}
+    if op == "state":
+        args = {"sender": sender, "msg_id": msg_id}
+        return {"op": op, "args": args, "result": store.inbox_state(sender, msg_id)}
+    if op == "row_state":
+        return {"op": op, "args": {"seq": seq}, "result": store.inbox_row_state(seq)}
+    if op == "pending_load":
+        g = group or GROUP
+        return {"op": op, "args": {"group_id": g}, "result": list(store.pending_load(g))}
+    if op == "mark_unacked":
+        store.mark_unacked(sender, msg_id)
+        return {"op": op, "args": {"sender": sender, "msg_id": msg_id}, "result": None}
+    if op == "take_unacked":
+        args = {"group_id": group or GROUP, "pending_too": rng.random() < 0.5}
+        result = store.take_unacked(args["group_id"], pending_too=args["pending_too"])
+        return {"op": op, "args": args, "result": result}
+    if op == "delivery_pending":
+        args = {"group_id": group or GROUP, "identity": sender, "msg_id": msg_id}
+        return {"op": op, "args": args, "result": store.delivery_pending(**args)}
+    if op == "pending":
+        args = {
+            "group_id": group,
+            "limit": rng.choice([-1, 1, 3]),
+            "adapter": rng.choice([None, *adapters]),
+            "after": rng.choice([0, seq]),
+        }
+        rows = store.pending_deliveries(
+            args["group_id"], args["limit"], adapter=args["adapter"], after=args["after"]
+        )
+        return {"op": op, "args": args, "result": [_inbox_row(row) for row in rows]}
+    if op == "pending_groups":
+        return {"op": op, "args": {}, "result": store.pending_groups()}
+    if op == "mark_delivered":
+        # Mostly both adapters, so a row is often taken by one of them only.
+        targets = rng.choice([adapters, adapters, adapters, targets])
+        args = {"seq": seq, "adapter": rng.choice(adapters), "targets": targets}
+        return {"op": op, "args": args, "result": store.mark_delivered(**args)}
+    if op == "delivered_to":
+        args = {"seq": seq, "adapter": rng.choice(adapters)}
+        return {"op": op, "args": args, "result": store.delivered_to(**args)}
+    if op == "settle":
+        args = {"group_id": group or GROUP, "targets": targets}
+        return {"op": op, "args": args, "result": store.settle_deliveries(**args)}
+    if op == "set_state":
+        args = {"seq": seq, "state": rng.choice(["pending", "done", "dropped", "processing"])}
+        store.set_inbox_state(**args)
+        return {"op": op, "args": args, "result": None}
+    if op == "record_hop":
+        args = {"group_id": group or GROUP, "msg_id": msg_id, "hop": rng.randint(0, 9), "now": now}
+        store.record_hop(**args)
+        return {"op": op, "args": args, "result": None}
+    ids = [f"m{rng.randint(0, 40)}" for _ in range(rng.randint(0, 4))]
+    args = {"group_id": group or GROUP, "msg_ids": ids}
+    return {"op": "hops", "args": args, "result": store.inbox_hops(**args)}
+
+
+def inbox_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s inbox calls on a copy of the data-directory
+    fixture, for ``testdata/runtime-inbox.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 4)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            for i in range(400):
+                step = _inbox_op(rng, store, START + i)
+                if i % 25 == 24:
+                    step["tables"] = _inbox_tables(store)
+                steps.append(step)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _inbox_tables(store)})
+        finally:
+            store.close()
+    return {
+        "description": (
+            "The Python store's inbox calls (agentconnect.store: record_inbox, set_inbox_state, "
+            "mark_delivered, settle_deliveries, take_unacked, pending_deliveries and the rest), "
+            "in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each call's "
+            "arguments (a delivery as its JSON text) and answer, and every 25 calls the rows of "
+            "inbox, inbox_acks, "
+            "inbox_pending_bytes and hops as stored. The Rust store must answer and store the "
+            "same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "steps": steps,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -1865,6 +2064,7 @@ def outputs() -> dict[Path, str]:
         JSON_OUT: render(json_vectors()),
         BASE64URL_OUT: render(base64url_vectors()),
         CONFIG_OUT: render(config_vectors()),
+        INBOX_OUT: render(inbox_vectors()),
     }
 
 

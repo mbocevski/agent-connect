@@ -81,6 +81,7 @@ pub mod limits;
 pub mod ownerfile;
 pub mod platform;
 pub mod policy;
+pub mod pyjson;
 pub mod relay;
 pub mod schemas;
 pub mod store;
