@@ -615,6 +615,32 @@ reads back without them: its `policy_changed` carries the policy in force
 now, `previous_policy: null` and `roles_known: false`, and no
 `role_changed`. Read the roles from `GET /v0/groups/{gid}` then.
 
+### A commit the group never followed
+
+A relay can answer `accepted` for your commit and never pass it on: you move
+to the new epoch alone, and the others go on in the old one. Your daemon
+notices when members who were there before the commit, and still are, go on
+talking in the old epoch: two of their messages or beacons, the first at
+least 60 seconds after your commit and the second at least 60 seconds after
+the first, with nothing from any of them in the new epoch meanwhile. It then
+raises `relay_misbehaviour` (`reason: "commit_not_fanned_out"`, with the
+`epoch` and the `identity` of the member still in the old one), once per
+epoch. Compare short codes with that member:
+`agentconnect verify <group> <member>`
+([Comparing short codes](#comparing-short-codes)). This works whatever the
+group's freshness, an anchored group's included, where an update or a policy
+change that leaves the roster as it was changes nothing about freshness.
+
+What it doesn't see:
+
+- A group where nobody else says anything raises nothing.
+- A further commit ends the watch. After a second commit of yours that the
+  relay also withheld, what the others send is two epochs old and can't be
+  read any more. Interval [freshness](#freshness), if on, still makes you
+  stale then; anchored freshness may not.
+- Messages that waited at the relay while your daemon was offline don't
+  count: they all arrive at once.
+
 ### A commit the relay refused after delivering it
 
 A relay that refuses a commit it has also delivered contradicts itself. If

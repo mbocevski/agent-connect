@@ -133,6 +133,7 @@ exclude = [
     "daemon/src/agentconnect/runtime/introductions.py",
     "daemon/src/agentconnect/runtime/groups.py",
     "daemon/src/agentconnect/runtime/succession.py",
+    "daemon/src/agentconnect/runtime/forkwatch.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
 ]
@@ -159,6 +160,7 @@ name = "group-mode"
 code = [
     "daemon/src/agentconnect/runtime/groups.py",
     "daemon/src/agentconnect/runtime/succession.py",
+    "daemon/src/agentconnect/runtime/forkwatch.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
 ]
@@ -298,6 +300,7 @@ name = "group-mode"
 paths = [
     "daemon/src/agentconnect/runtime/groups.py",
     "daemon/src/agentconnect/runtime/succession.py",
+    "daemon/src/agentconnect/runtime/forkwatch.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
     "core/src/policy.rs",
