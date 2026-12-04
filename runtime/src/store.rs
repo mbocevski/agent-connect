@@ -106,6 +106,7 @@ pub mod events;
 pub mod inbox;
 pub mod listings;
 pub mod queue;
+pub mod settled;
 
 /// The `kv` table: small values the runtime keeps by name.
 pub mod kv {

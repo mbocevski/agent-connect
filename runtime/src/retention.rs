@@ -9,7 +9,8 @@
 //! redeliver it ([`HOP_MEMORY_SECS`]), and so do its settled inbox rows
 //! (the dedupe), except one a pending journal entry's replay reads. If the
 //! journal can't be read, no inbox row is purged that pass: a failed read
-//! must not widen what is deleted.
+//! must not widen what is deleted. Settled held messages, join approvals
+//! and outbox rows go on the same horizon.
 //!
 //! The other tables' limits are passed by their callers, as in the Python:
 //! each is here, with the Python's value, so a ported caller passes it from
@@ -86,6 +87,15 @@ pub trait Trimming {
     ///
     /// The store's failure.
     fn purge_settled_inbox(&self, before: i64, keep: &[String]) -> Result<(), Failure>;
+
+    /// Retire the held messages, join approvals and outbox rows settled
+    /// before `before` (`store.purge_settled`,
+    /// [`crate::store::settled::purge`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn purge_settled(&self, before: i64) -> Result<(), Failure>;
 }
 
 /// When the tables were last trimmed (`Engine._trimmed_at`): never, at
@@ -121,5 +131,8 @@ pub fn trim(
     if let Some(keep) = host.journal_keys() {
         host.purge_settled_inbox(now - HOP_MEMORY_SECS, &keep)?;
     }
+    // Held messages, join approvals and sends, once settled, on the same
+    // horizon, whether or not the journal could be read.
+    host.purge_settled(now - HOP_MEMORY_SECS)?;
     Ok(true)
 }

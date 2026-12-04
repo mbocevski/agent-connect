@@ -11,7 +11,7 @@ use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::inbound::{Failure, Kind};
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlValue};
 use agentconnect_runtime::retention::{self, Trimmed, Trimming, trim};
-use agentconnect_runtime::store::{Store, inbox};
+use agentconnect_runtime::store::{Store, inbox, settled};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -58,6 +58,10 @@ impl Trimming for Fake<'_> {
                 .map(|k| k.as_str().unwrap().to_owned())
                 .collect(),
         )
+    }
+
+    fn purge_settled(&self, before: i64) -> Result<(), Failure> {
+        self.call(format!("purge_settled:{before}"))
     }
 
     fn purge_settled_inbox(&self, before: i64, keep: &[String]) -> Result<(), Failure> {
@@ -246,4 +250,60 @@ fn settled_inbox_rows_are_purged_as_the_python_purges_them() {
         assert_eq!(acks, case["acks"], "{case}");
     }
     assert!(purged_any);
+}
+
+fn sql_value(v: &Value) -> SqlValue {
+    match v {
+        Value::Null => SqlValue::Null,
+        Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
+        Value::String(s) => SqlValue::Text(s.clone()),
+        other => panic!("a setup argument the vectors don't use: {other}"),
+    }
+}
+
+#[test]
+fn settled_rows_are_retired_as_the_python_retires_them() {
+    let v = vectors();
+    let cases = v["settled_purge"].as_array().unwrap();
+    assert!(cases.len() >= 10);
+    let dumps = v["settled_dumps"].as_object().unwrap();
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/data-dir");
+        for name in ["mls.sqlite3", "daemon.sqlite3"] {
+            std::fs::copy(data.join(name), dir.path().join(name)).unwrap();
+        }
+        let keys = MemoryKeyStore::new();
+        keys.put(
+            DB_KEY,
+            &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+        )
+        .unwrap();
+        let store = Store::new(DataDir::open(dir.path(), &keys).unwrap().daemon);
+        store
+            .transaction(|tx| {
+                for step in case["setup"].as_array().unwrap() {
+                    let args: Vec<SqlValue> =
+                        step[1].as_array().unwrap().iter().map(sql_value).collect();
+                    tx.execute(step[0].as_str().unwrap(), &args)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let before = case["before"].as_i64().unwrap();
+        store.transaction(|tx| settled::purge(tx, before)).unwrap();
+        for (table, sql) in dumps {
+            let left = store
+                .transaction(|tx| {
+                    Ok(Value::Array(
+                        tx.query(sql.as_str().unwrap(), &[])?
+                            .iter()
+                            .map(|r| Value::Array(r.iter().map(cell).collect()))
+                            .collect(),
+                    ))
+                })
+                .unwrap();
+            assert_eq!(left, case["left"][table], "{table}: {case}");
+        }
+    }
 }
