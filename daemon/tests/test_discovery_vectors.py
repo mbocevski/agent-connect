@@ -1,8 +1,11 @@
-"""Contract vectors ``testdata/runtime-directory.json``: what the Python
+"""Contract vectors ``testdata/runtime-directory.json`` and
+``testdata/runtime-ownerfile.json``: what the Python
 runtime's discovery modules answer for a set of inputs, which the Rust
-runtime must answer too (``runtime/tests/directory_vectors.rs``, ADR-011).
+runtime must answer too (``runtime/tests/directory_vectors.rs``,
+``runtime/tests/ownerfile_vectors.rs``, ADR-011).
 This test recomputes every answer from the Python modules, so the files
-can't drift from them: after a change to ``agentconnect.directory_client``,
+can't drift from them: after a change to ``agentconnect.directory_client``
+or ``agentconnect.ownerfile``,
 run ``scripts/gen_discovery_vectors.py``."""
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ _spec.loader.exec_module(gen)
 
 
 def test_the_discovery_vectors_are_what_the_python_answers() -> None:
-    """``runtime-directory.json``."""
+    """``runtime-directory.json`` and ``runtime-ownerfile.json``."""
     for path, text in gen.outputs().items():
         committed = path.read_text(encoding="utf-8")
         assert committed == text, f"{path.name} is stale: run scripts/gen_discovery_vectors.py"

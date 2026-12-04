@@ -1,5 +1,6 @@
-//! The native [`Transport`]: `tokio-tungstenite` for the relay's WebSocket
-//! and `hyper` for HTTP, both over rustls with the OS's root certificates.
+//! The native [`Transport`] and [`PinnedTransport`]: `tokio-tungstenite`
+//! for the relay's WebSocket and `hyper` for HTTP, both over rustls with the
+//! OS's root certificates, and the system resolver.
 //!
 //! Trust: the Python runtime's WebSocket (`websockets`) trusts the OS's
 //! store too; its REST client (`httpx`) trusts certifi's copy of Mozilla's
@@ -14,6 +15,7 @@
 //! environment off loopback.
 
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,12 +25,14 @@ use hyper::body::Bytes;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::rt::TokioExecutor;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
+use super::pinned::PinnedTransport;
 use super::transport::{Connection, HttpRequest, HttpResponse, Transport, TransportError};
 
 /// The largest frame or HTTP body read: the relay's frame cap (4 MiB).
@@ -159,23 +163,10 @@ impl Transport for NativeTransport {
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
         let http = self.http.clone();
         async move {
-            let failed = |e: &(dyn std::error::Error + 'static)| TransportError::Request(chain(e));
-            let mut builder = hyper::Request::builder()
-                .method(request.method.as_str())
-                .uri(request.url.as_str());
-            for (name, value) in &request.headers {
-                builder = builder.header(name.as_str(), value.as_str());
-            }
-            let req = builder
-                .body(Full::new(Bytes::from(request.body)))
-                .map_err(|e| failed(&e))?;
+            let req = hyper_request(request)?;
             let response = http.request(req).await.map_err(|e| failed(&e))?;
             let status = response.status().as_u16();
-            let headers = response
-                .headers()
-                .iter()
-                .map(|(name, value)| (name.as_str().to_owned(), header_text(value.as_bytes())))
-                .collect();
+            let headers = headers_of(&response);
             let body = Limited::new(response.into_body(), MAX_BODY)
                 .collect()
                 .await
@@ -189,6 +180,107 @@ impl Transport for NativeTransport {
             })
         }
     }
+}
+
+impl PinnedTransport for NativeTransport {
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> impl Future<Output = Result<Vec<IpAddr>, TransportError>> + Send {
+        let host = host.to_owned();
+        async move {
+            let found = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| failed(&e))?;
+            Ok(found.map(|a| a.ip()).collect())
+        }
+    }
+
+    /// `hyper`'s connector with a resolver that answers `address` whatever
+    /// the name, as the Python runtime's `PinnedBackend` dials the vetted
+    /// address whatever host the request names: the URL's host still goes
+    /// to TLS (SNI, the certificate check) and the `Host` header. The
+    /// connector skips its resolver for an IP literal, so a literal that
+    /// isn't `address` is refused before anything is dialled. A client of
+    /// its own, dropped with its connection when the call ends, so none is
+    /// reused.
+    fn request_to(
+        &self,
+        request: HttpRequest,
+        address: IpAddr,
+        max_body: usize,
+    ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
+        let tls = Arc::clone(&self.tls);
+        async move {
+            let uri: hyper::Uri = request.url.parse().map_err(|e| failed(&e))?;
+            let host = uri.host().unwrap_or_default();
+            let literal = host.trim_start_matches('[').trim_end_matches(']');
+            if literal.parse::<IpAddr>().is_ok_and(|ip| ip != address) {
+                return Err(TransportError::Request(
+                    "the URL names another address".into(),
+                ));
+            }
+            let pinned = tower::service_fn(move |_: Name| async move {
+                Ok::<_, std::io::Error>(std::iter::once(SocketAddr::new(address, 0)))
+            });
+            let mut tcp = HttpConnector::new_with_resolver(pinned);
+            tcp.enforce_http(false);
+            tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+            let https = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config((*tls).clone())
+                .https_or_http()
+                .enable_http1()
+                .wrap_connector(tcp);
+            let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+            let response = client
+                .request(hyper_request(request)?)
+                .await
+                .map_err(|e| failed(&e))?;
+            let status = response.status().as_u16();
+            let headers = headers_of(&response);
+            let mut stream = response.into_body();
+            let mut body = Vec::new();
+            while body.len() <= max_body {
+                let Some(frame) = stream.frame().await else {
+                    break;
+                };
+                if let Ok(data) = frame.map_err(|e| failed(&e))?.into_data() {
+                    body.extend_from_slice(&data);
+                }
+            }
+            body.truncate(max_body.saturating_add(1));
+            Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            })
+        }
+    }
+}
+
+fn failed(e: &(dyn std::error::Error + 'static)) -> TransportError {
+    TransportError::Request(chain(e))
+}
+
+fn hyper_request(request: HttpRequest) -> Result<hyper::Request<Full<Bytes>>, TransportError> {
+    let mut builder = hyper::Request::builder()
+        .method(request.method.as_str())
+        .uri(request.url.as_str());
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    builder
+        .body(Full::new(Bytes::from(request.body)))
+        .map_err(|e| failed(&e))
+}
+
+fn headers_of<B>(response: &hyper::Response<B>) -> Vec<(String, String)> {
+    response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.as_str().to_owned(), header_text(value.as_bytes())))
+        .collect()
 }
 
 /// A header value as text: UTF-8, else Latin-1 byte for byte (`hyper`'s

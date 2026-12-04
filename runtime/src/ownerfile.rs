@@ -1,10 +1,23 @@
 //! Outbound fetches to hosts that untrusted text names (SPEC §13.2.4,
 //! `docs/discovery.md`), ported from the Python runtime's
-//! `agentconnect.ownerfile`: what every such request sends, and which
-//! answers it refuses by their status and headers. The directory client
-//! ([`crate::directory`]) reads its answers with the same checks.
+//! `agentconnect.ownerfile`: what every such request sends, which answers
+//! it refuses by their status and headers, and the addresses it may go to.
+//! The directory client ([`crate::directory`]) reads its answers with the
+//! same checks and sends its requests to the same addresses.
+//!
+//! A host named by untrusted text must not become a way to reach this
+//! machine's own network: [`public_addresses`] resolves it once and keeps
+//! only the addresses `agentconnect_core::net::is_public_ip` accepts
+//! (loopback, private, link-local, ULA and the other special-use ranges are
+//! never dialled), and the request goes to the first of them through
+//! [`PinnedTransport::request_to`], which dials that address and never
+//! looks the name up again.
 
-use crate::platform::HttpResponse;
+use std::net::{IpAddr, Ipv6Addr};
+
+use agentconnect_core::net::is_public_ip;
+
+use crate::platform::{HttpResponse, PinnedTransport, TransportError};
 
 /// The one media type answered with.
 pub const JSON_TYPE: &str = "application/json";
@@ -56,6 +69,45 @@ pub fn media_type(response: &HttpResponse) -> String {
     let value = response.header("content-type").unwrap_or_default();
     let media = value.split_once(';').map_or(value.as_str(), |(m, _)| m);
     py_strip(media).to_lowercase()
+}
+
+/// The public addresses `host` resolves to, in the order resolved, each
+/// once. `host` is resolved once, as an absolute name (one final `.`, so no
+/// search domain applies); an IP literal is checked as it is, never
+/// resolved. An IPv6 literal with a zone (`fe80::1%eth0`) is a literal that
+/// is never public, as Python's `ipaddress` reads it.
+///
+/// # Errors
+///
+/// What [`PinnedTransport::resolve`] fails with.
+pub async fn public_addresses<P: PinnedTransport>(
+    net: &P,
+    host: &str,
+    port: u16,
+) -> Result<Vec<IpAddr>, TransportError> {
+    let candidates = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) if zoned_ipv6(host) => Vec::new(),
+        Err(_) => {
+            net.resolve(&format!("{}.", host.trim_end_matches('.')), port)
+                .await?
+        }
+    };
+    let mut kept: Vec<IpAddr> = Vec::new();
+    for ip in candidates {
+        if is_public_ip(ip) && !kept.contains(&ip) {
+            kept.push(ip);
+        }
+    }
+    Ok(kept)
+}
+
+/// Python's `ipaddress.IPv6Address` with a scope: one `%`, then a zone
+/// that is neither empty nor holds a `/`.
+fn zoned_ipv6(host: &str) -> bool {
+    host.split_once('%').is_some_and(|(ip, zone)| {
+        !zone.is_empty() && !zone.contains(['%', '/']) && ip.parse::<Ipv6Addr>().is_ok()
+    })
 }
 
 /// Python's `str.strip()`: what `str.isspace` counts, Unicode's
