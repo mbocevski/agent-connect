@@ -15,8 +15,9 @@ use std::time::Duration;
 use agentconnect_core::clock::{Clock, FakeClock};
 use agentconnect_core::encoding::{b64_decode, hex};
 use agentconnect_core::listing::{MAX_LISTING_BYTES, MAX_OWNER_FILE_BYTES};
+use agentconnect_runtime::config::directory_url;
 use agentconnect_runtime::directory::{
-    DirectoryClient, DirectoryError, MAX_ANSWER_BYTES, REQUEST_TIMEOUT, directory_url,
+    DirectoryClient, DirectoryError, MAX_ANSWER_BYTES, REQUEST_TIMEOUT,
 };
 use agentconnect_runtime::ownerfile::{
     FETCH_TIMEOUT, HTTPS_PORT, OwnerFetch, fetch_owner_file, public_addresses,
@@ -445,21 +446,37 @@ async fn a_loopback_directory_is_dialled_only_on_loopback() {
 }
 
 /// A directory's base URL is taken, made plain, or refused as the Python
-/// config does it (`_directory_url`).
+/// config does it (`_directory_url`), by both ways in: the config and the
+/// directory client, which checks it with the config's parser.
 #[test]
 fn directory_urls_are_checked_as_the_python_config_checks_them() {
     let v = vectors();
+    let (clock, timer) = clock();
+    let (timer, clock) = (Arc::new(timer), clock as Arc<dyn Clock>);
+    let net = Arc::new(MemoryPinnedTransport::new(HashMap::new(), |_, _| {
+        Err(TransportError::Request("nothing is sent".into()))
+    }));
     for case in v["directory_urls"].as_array().unwrap() {
         let url = case["url"].as_str().unwrap();
-        let got = directory_url(url);
+        let configured = directory_url(url, "directory.example.org");
         assert_eq!(
-            got.as_ref().ok().map(String::as_str),
+            configured.as_ref().ok().map(String::as_str),
             case["ok"].as_str(),
-            "{case}"
+            "config: {case}"
         );
-        if let Err(e) = got {
+        let client = DirectoryClient::new(
+            url,
+            Arc::clone(&net),
+            Arc::clone(&timer),
+            Arc::clone(&clock),
+        );
+        assert_eq!(client.is_ok(), case["ok"].is_string(), "client: {case}");
+        if let Ok(client) = client {
+            let shown = format!("{client:?}");
+            assert!(shown.contains(case["ok"].as_str().unwrap()), "{case}");
+        } else if let Err(e) = client {
             assert_eq!(e.code, "bad_directory_url");
-            assert!(url.len() < 8 || !e.detail.contains(url), "{case}");
+            assert!(url.len() < 8 || !e.to_string().contains(url), "{case}");
         }
     }
 }
