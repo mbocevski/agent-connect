@@ -7,6 +7,9 @@ be checked against them.
   the errors' classification, and what ``publish``, ``withdraw`` and
   ``fetch_listing`` send and make of each answer, driven through the real
   client over a mock HTTP transport (``runtime/tests/directory_vectors.rs``).
+* ``testdata/runtime-ownerfile.json``: ``agentconnect.ownerfile``'s
+  ``public_addresses``: which addresses a host named by untrusted text may
+  be dialled at, and what is looked up (``runtime/tests/ownerfile_vectors.rs``).
 
 ``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
 files can't drift from the Python.
@@ -43,12 +46,14 @@ from agentconnect.directory_client import (
     clean_detail,
     owner_state,
 )
+from agentconnect.ownerfile import public_addresses
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
 ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY_OUT = ROOT / "testdata" / "runtime-directory.json"
+OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
 SEED = 2026_12_04
 
 # Characters of every general category clean_detail tells apart: controls
@@ -389,6 +394,77 @@ def directory_vectors() -> dict[str, Any]:
     }
 
 
+# -- the addresses an outbound request may go to -------------------------------
+
+# Addresses of every kind is_public_address tells apart, public first.
+PUBLIC = ["8.8.8.8", "1.1.1.1", "2606:4700::1111", "2a00:1450::1"]
+NOT_PUBLIC = [
+    "127.0.0.1",
+    "192.0.2.1",
+    "10.0.0.1",
+    "172.16.0.1",
+    "192.168.1.1",
+    "169.254.169.254",
+    "100.64.0.1",
+    "0.0.0.0",  # noqa: S104 - an address to refuse, not one bound to
+    "255.255.255.255",
+    "::1",
+    "::",
+    "fc00::1",
+    "fe80::1",
+    "::ffff:127.0.0.1",
+    "::ffff:8.8.8.8",
+    "2001:db8::1",
+    "64:ff9b::808:808",
+]
+
+
+def _resolved(rng: random.Random) -> list[str]:
+    """What a name resolves to: public and other addresses mixed, repeats
+    included, in a random order."""
+    pool = PUBLIC + NOT_PUBLIC
+    return [rng.choice(pool) for _ in range(rng.randint(0, 6))]
+
+
+def address_cases(rng: random.Random) -> list[dict[str, Any]]:
+    """``public_addresses`` for IP literals (never resolved), names with and
+    without final dots, and names that resolve to mixes or don't resolve."""
+    hosts: list[tuple[str, list[str] | None]] = [(a, None) for a in PUBLIC + NOT_PUBLIC]
+    hosts += [
+        (h, None) for h in ("fe80::1%eth0", "::1%2", "fe80::1%", "fe80::1%a/b", "fe80::1%a%b")
+    ]
+    hosts += [("1.2.3.4%x", ["8.8.8.8"]), ("[::1]", ["1.1.1.1"]), ("01.2.3.4", ["1.1.1.1"])]
+    hosts += [("example.org", ["8.8.8.8"]), ("example.org.", ["127.0.0.1", "8.8.8.8"])]
+    hosts += [("example.org..", ["1.1.1.1"]), ("nowhere.example", None)]
+    hosts += [("only-private.example", ["10.0.0.1", "::1"]), ("none.example", [])]
+    hosts += [(f"host{i}.example", _resolved(rng)) for i in range(40)]
+    cases = []
+    for host, answer in hosts:
+        lookups: list[list[Any]] = []
+
+        async def resolver(name: str, port: int, answer: list[str] | None = answer) -> list[str]:
+            lookups.append([name, port])  # noqa: B023 - each case's own list, used at once
+            if answer is None:
+                msg = "no such name"
+                raise OSError(msg)
+            return answer
+
+        port = rng.choice([443, 8443])
+        case: dict[str, Any] = {"host": host, "port": port, "resolves_to": answer}
+        try:
+            case["public"] = asyncio.run(public_addresses(host, port, resolver))
+        except OSError:
+            case["error"] = True
+        case["lookups"] = lookups
+        cases.append(case)
+    return cases
+
+
+def ownerfile_vectors() -> dict[str, Any]:
+    rng = random.Random(SEED + 2)  # noqa: S311 - test vectors, not secrets
+    return {"public_addresses": address_cases(rng)}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -415,7 +491,10 @@ def _compact(value: Any) -> str:
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {DIRECTORY_OUT: render(directory_vectors())}
+    return {
+        DIRECTORY_OUT: render(directory_vectors()),
+        OWNERFILE_OUT: render(ownerfile_vectors()),
+    }
 
 
 def main(argv: list[str]) -> int:

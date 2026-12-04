@@ -15,6 +15,9 @@ pub enum TransportError {
     /// The request couldn't be sent or answered.
     #[error("request: {0}")]
     Request(String),
+    /// The exchange took longer than it was allowed.
+    #[error("timed out")]
+    TimedOut,
 }
 
 /// One HTTP request.

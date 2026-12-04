@@ -107,6 +107,10 @@
       "description": "What the Python runtime's leaf modules (agentconnect.backoff, agentconnect.limits) answer for seeded random and edge inputs: backoff ceilings, JSON depth, part kinds and sizes, hops, inner and content problems, and rate-window and drain sequences. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/leaf_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-ownerfile.json": {
+      "description": "What the Python runtime's agentconnect.ownerfile.public_addresses answers: the addresses a host named by untrusted text may be dialled at, for IP literals (never resolved, zoned IPv6 ones included), names with and without final dots, and names that resolve to mixes of public and other addresses with repeats or don't resolve; the absolute name it looked up, and the public addresses kept in order, each once. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/ownerfile_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-policy.json": {
       "description": "What the Python runtime's safety policy (agentconnect.policy) answers, the held queue left out: setting checks with their messages, override and settings sequences with the limits they make, task-state helpers, knock verdicts, and inbound and outbound decision sequences with their rate windows. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/policy_vectors.rs).",
       "suites": ["rust", "python"]
