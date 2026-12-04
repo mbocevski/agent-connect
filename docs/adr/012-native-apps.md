@@ -172,7 +172,9 @@ release:
 
 ### 7. Effort, roughly
 
-After ADR-011's runtime exists; from the shape of the work, not measured:
+After ADR-011's runtime exists; from the shape of the work, not measured.
+These are pre-code sizes, not calendar time: they are re-estimated from the
+measured pace when the work starts (ADR-011, section 8, has that pace).
 
 | Step | Rough size |
 | --- | --- |
