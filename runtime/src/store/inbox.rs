@@ -317,6 +317,34 @@ pub fn pending_groups(tx: &dyn Tx) -> Result<Vec<String>, StorageError> {
     .collect()
 }
 
+/// Delete the inbox rows that are done, dropped or failed and were
+/// received before `before`, with their adapter acks (`purge_settled_inbox`):
+/// a message is deduplicated by its row only while the relay can redeliver
+/// it. A row still to be acked at the relay (`unacked`) is kept, and so is
+/// one whose journal key (`sender/msg_id`) is in `keep`: a pending journal
+/// entry's replay reads it. Pending and held rows are never purged here.
+/// The rows deleted.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn purge_settled(tx: &mut dyn Tx, before: i64, keep: &[String]) -> Result<i64, StorageError> {
+    const SETTLED: &str = "SELECT seq FROM inbox WHERE state IN ('done', 'dropped', 'failed') \
+         AND received_at < ? AND unacked = 0 \
+         AND sender || '/' || msg_id NOT IN (SELECT value FROM json_each(?))";
+    let keys = Value::from(keep.to_vec()).to_string();
+    let params = [SqlValue::Integer(before), t(&keys)];
+    tx.execute(
+        &format!("DELETE FROM inbox_acks WHERE inbox_seq IN ({SETTLED})"),
+        &params,
+    )?;
+    let done = tx.execute(
+        &format!("DELETE FROM inbox WHERE seq IN ({SETTLED})"),
+        &params,
+    )?;
+    Ok(i64::try_from(done.changes).unwrap_or(i64::MAX))
+}
+
 /// `adapter` took row `seq`. Once every adapter of `targets` has, the row
 /// is done; `true` then. A row no longer pending is left as it is.
 ///
