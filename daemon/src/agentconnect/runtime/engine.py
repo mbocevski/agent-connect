@@ -531,6 +531,21 @@ def _failure_labels(env: dict[str, Any], event: Any) -> tuple[str, str, int, dic
     return identity, kind, size, inner
 
 
+#: Who a failure is reported against when the core never checked the
+#: message's sender: the envelope's is only what the relay said.
+UNVERIFIED = "unverified"
+
+
+def _failure_sender(identity: str, checked: bool) -> tuple[str, str, dict[str, str]]:
+    """Who a failed message is reported against, the audit log's label and
+    what its events add. ``identity`` is :func:`_failure_labels`'s. Unless
+    the core ``checked`` the sender, no member is named: the claimed mailbox
+    is a detail, never evidence of who sent it."""
+    if checked:
+        return identity, identity, {}
+    return UNVERIFIED, f"{UNVERIFIED}:{identity}", {"claimed_sender": identity}
+
+
 class RetriesExhausted(Exception):  # noqa: N818 - the reason a human reads
     """A message whose handling never finished in
     :data:`MAX_ENTRY_ATTEMPTS` tries (each crashed the process, or gave up):
@@ -2908,8 +2923,10 @@ class Engine:
         sender's identity and the inner kind come from it, else the sender
         is its mailbox and the kind the envelope's. Unless the core
         ``checked`` its sender (it journalled the message), the row is under
-        :func:`unchecked_sender`, so it takes no key the real message needs;
-        a redelivery is then handled again."""
+        :func:`unchecked_sender`, so it takes no key the real message needs
+        (a redelivery is then handled again), and the failure is reported
+        against no member (:func:`_failure_sender`): all such failures of a
+        group count together."""
         sender, msg_id = str(env["sender"]), str(env["msg_id"])
         row = inbox_sender(env) if checked else unchecked_sender(env)
         state = self.store.inbox_state(inbox_sender(env), msg_id) or self.store.inbox_state(
@@ -2924,6 +2941,7 @@ class Engine:
         etype = event.get("type") if isinstance(event, dict) else None
         self.failpoints.hit("poison.report")
         identity, kind, size, inner = _failure_labels(env, event)
+        identity, audited, claimed = _failure_sender(identity, checked)
         # The type only: an exception's text may quote what it handled.
         reason = type(error).__name__
         LOG.warning("message_failed", group=log.hid(group_id), kind=kind, error=reason)
@@ -2945,7 +2963,7 @@ class Engine:
             self.safety.audit(
                 group_id or "",
                 "in",
-                sender=identity,
+                sender=audited,
                 msg_id=msg_id,
                 kind=kind,
                 size=size,
@@ -2976,11 +2994,11 @@ class Engine:
             # unless that is this instance (its own commit, confirmed).
             alert = (
                 None
-                if sender == self.mailbox
+                if checked and sender == self.mailbox
                 else self.safety.violation(group_id or "", identity, "processing_failed")
             )
             if alert is not None:
-                await self.emit(group_id, "repeated_violations", **alert)
+                await self.emit(group_id, "repeated_violations", **alert, **claimed)
             if count is not None:
                 await self.emit(
                     group_id,
@@ -2991,6 +3009,7 @@ class Engine:
                     message_kind=kind,
                     reason=reason,
                     count=count,
+                    **claimed,
                 )
             self._defer(lambda: self._failed_counted(report_key, reported=count is not None))
             return "failed"

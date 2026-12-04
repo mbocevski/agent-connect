@@ -205,6 +205,48 @@ async def test_a_parked_message_that_fails_fails_alone_not_with_its_welcome(
     await unwedged(d, a, gid)
 
 
+async def test_a_failure_before_the_sender_is_checked_names_no_member(
+    group: GroupFixture,
+    malicious_relay: Callable[[Node], RelayProxy],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The relay puts another member's mailbox on a message that then fails
+    before the core checked its sender: the human isn't told that member sent
+    it, and nothing is counted against it."""
+    (a, b, c), gid = await group(3)
+    b.daemon.safety.update(gid, {"violation_threshold": 1})
+    mismatch = engine_module._header_mismatch
+    relabelled: set[str] = set()
+
+    def blame_c(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "deliver" or env.get("kind") != "application":
+            return [frame]
+        relabelled.add(env["msg_id"])
+        return [{**frame, "env": {**env, "sender": c.daemon.mailbox}}]
+
+    def failing(env: dict[str, Any], gid_: bytes, head: dict[str, Any]) -> str | None:
+        if env.get("msg_id") in relabelled and env.get("sender") == c.daemon.mailbox:
+            msg = "a bug this message reaches, before the core"
+            raise ValueError(msg)
+        return mismatch(env, gid_, head)
+
+    monkeypatch.setattr(engine_module, "_header_mismatch", failing)
+    malicious_relay(b).server_filters.append(blame_c)
+    sent = raw_send(a, gid, {"parts": [{"text": "from a"}]})
+    await b.wait(lambda: bool(events(b, "message_failed")))
+    await b.idle()
+    claimed = f"mailbox:{c.daemon.mailbox}"
+    (failed,) = events(b, "message_failed")
+    assert (failed["sender"], failed["claimed_sender"]) == ("unverified", claimed)
+    (alert,) = events(b, "repeated_violations")
+    assert (alert["sender"], alert["claimed_sender"]) == ("unverified", claimed)
+    assert audit_row(b, gid, sent)["sender"] == f"unverified:{claimed}"
+    for member in (c.me, claimed):
+        assert b.daemon.safety.violations(gid, member) == 0
+    assert b.daemon.safety.violations(gid, "unverified") == 1
+
+
 # -- a commit that fails alone leaves the group out of sync --------------------------
 
 
