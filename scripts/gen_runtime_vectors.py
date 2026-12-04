@@ -92,6 +92,7 @@ NOTIFY_OUT = ROOT / "testdata" / "runtime-notify.json"
 RETENTION_OUT = ROOT / "testdata" / "runtime-retention.json"
 VIOLATIONS_OUT = ROOT / "testdata" / "runtime-violations.json"
 FORGET_OUT = ROOT / "testdata" / "runtime-forget.json"
+SAFETY_PURGE_OUT = ROOT / "testdata" / "runtime-safety-purge.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -5512,6 +5513,225 @@ def bare_vectors() -> dict[str, Any]:
     }
 
 
+class _Purging(_Overrides):
+    """The policy's settings, and its retention's store calls, recorded,
+    with the call ``fail_at`` raising a store error."""
+
+    def __init__(self, calls: list[str], groups: list[str], fail_at: int | None) -> None:
+        super().__init__()
+        self.calls, self.tgroups, self.fail_at = calls, groups, fail_at
+
+    def _call(self, line: str) -> None:
+        import sqlite3  # noqa: PLC0415 - only these vectors
+
+        self.calls.append(line)
+        if len(self.calls) - 1 == self.fail_at:
+            raise sqlite3.OperationalError("injected")
+
+    def task_states_purge(self, before: int) -> None:
+        self._call(f"task_states_purge:{before}")
+
+    def audit_purge(self, before: int, keep: int) -> None:
+        self._call(f"audit_purge:{before}:{keep}")
+
+    def transcript_groups(self) -> list[str]:
+        self._call("transcript_groups")
+        return list(self.tgroups)
+
+    def transcript_purge(self, group_id: str, before: int) -> None:
+        self._call(f"transcript_purge:{group_id}:{before}")
+
+
+def _purge_steps(rng: random.Random) -> list[dict[str, Any]]:
+    """``SafetyPolicy.purge`` over a sequence of times against a recording
+    store: the calls each step made, whether it ran and whether it failed."""
+    import sqlite3  # noqa: PLC0415 - only these vectors
+
+    out = []
+    for _ in range(60):
+        clock = FakeClock()
+        calls: list[str] = []
+        groups = rng.sample(["g", "h", "k"], rng.randint(0, 3))
+        fail_at = rng.randint(0, 5) if rng.random() < 0.4 else None
+        store = _Purging(calls, groups, fail_at)
+        audit_days = rng.choice([1, 30, 365])
+        policy = SafetyPolicy(
+            Settings(), cast("Store", store), clock, audit_retention_days=audit_days
+        )
+        days: dict[str, int] = {}
+        for group in ("g", "h"):
+            days[group] = rng.choice([1, 7, 30, 365])
+            policy.update(group, {"transcript_retention_days": days[group]})
+        steps = []
+        for _ in range(rng.randint(1, 5)):
+            advance = rng.choice([0, 1, 59, 60, 61, 3600])
+            clock.advance(advance)
+            before = len(calls)
+            ran: list[bool] = []
+            real = policy._prune_violations
+
+            def prune(now: int, real: Any = real, ran: list[bool] = ran) -> None:
+                ran.append(True)
+                real(now)
+
+            policy._prune_violations = prune  # type: ignore[method-assign]
+            try:
+                policy.purge()
+                failed = False
+            except sqlite3.OperationalError:
+                failed = True
+            policy._prune_violations = real  # type: ignore[method-assign]
+            steps.append(
+                {
+                    "advance": advance,
+                    "now": policy._now(),
+                    "ran": bool(ran),
+                    "calls": calls[before:],
+                    "failed": failed,
+                }
+            )
+        out.append(
+            {
+                "audit_retention_days": audit_days,
+                "groups": groups,
+                "transcript_retention_days": days,
+                "fail_at": fail_at,
+                "steps": steps,
+            }
+        )
+    return out
+
+
+#: What the policy store vectors read back, per table.
+POLICY_DUMPS = {
+    "task_decisions": (
+        "SELECT group_id, sender, task_id, state, at FROM task_decisions "
+        "ORDER BY group_id, sender, task_id"
+    ),
+    "audit": "SELECT seq, class, at FROM audit ORDER BY seq",
+    "audit_suppressed": (
+        "SELECT group_id, sender, decision, last_at FROM audit_suppressed "
+        "ORDER BY group_id, sender, decision"
+    ),
+    "transcript": "SELECT seq, group_id, at, size FROM transcript ORDER BY seq",
+    "transcript_bytes": "SELECT group_id, bytes FROM transcript_bytes ORDER BY group_id",
+}
+
+
+def _policy_store_cases(rng: random.Random) -> list[dict[str, Any]]:
+    """The policy's store purges on copies of the data-directory fixture:
+    decided and pending tasks, audit rows of each class, suppressed counts
+    and two groups' transcripts around the cutoff (setup: SQL and its
+    arguments, run as is), then task_states_purge, audit_purge and each
+    group's transcript_purge; the groups found and the rows left."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    cutoff = START + 1000
+    ats = [cutoff - 3600, cutoff - 1, cutoff, cutoff + 1]
+    out = []
+    for _ in range(10):
+        setup: list[list[Any]] = []
+        for i in range(rng.randint(2, 6)):
+            setup.append(
+                [
+                    "INSERT INTO task_decisions (group_id, sender, task_id, state, at) "
+                    "VALUES ('g', 's', ?, ?, ?)",
+                    [f"t{i}", rng.choice(["pending", "accepted", "declined"]), rng.choice(ats)],
+                ]
+            )
+        for i in range(rng.randint(3, 12)):
+            setup.append(
+                [
+                    "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, "
+                    "decision, reason, class) VALUES (?, ?, 'in', 's', ?, 'k', 1, 'drop', 'r', ?)",
+                    [
+                        rng.choice(["g", "h"]),
+                        rng.choice(ats),
+                        f"m{i}",
+                        rng.choice(["decision", "security", "volume"]),
+                    ],
+                ]
+            )
+        for i in range(rng.randint(0, 3)):
+            setup.append(
+                [
+                    "INSERT INTO audit_suppressed (group_id, sender, decision, count, "
+                    "first_at, last_at) VALUES ('g', ?, 'drop', 1, 0, ?)",
+                    [f"s{i}", rng.choice(ats)],
+                ]
+            )
+        sizes: dict[str, int] = {}
+        for i in range(rng.randint(0, 8)):
+            group, size = rng.choice(["g", "h"]), rng.randint(1, 50)
+            sizes[group] = sizes.get(group, 0) + size
+            setup.append(
+                [
+                    "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, "
+                    "inner, size) VALUES (?, ?, 'in', 's', ?, 'k', '{}', ?)",
+                    [group, rng.choice(ats), f"x{i}", size],
+                ]
+            )
+        for group, total in sizes.items():
+            setup.append(
+                ["INSERT INTO transcript_bytes (group_id, bytes) VALUES (?, ?)", [group, total]]
+            )
+        keep = rng.choice([1, 2, 3, 100])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                with store.tx():
+                    for sql, args in setup:
+                        store._db.execute(sql, args)
+                with store.tx():
+                    store.task_states_purge(cutoff)
+                    store.audit_purge(cutoff, keep)
+                    groups = store.transcript_groups()
+                    for group in groups:
+                        store.transcript_purge(group, cutoff)
+                left = {
+                    table: [list(r) for r in store._db.execute(sql).fetchall()]
+                    for table, sql in POLICY_DUMPS.items()
+                }
+            finally:
+                store.close()
+        out.append({"setup": setup, "before": cutoff, "keep": keep, "groups": groups, "left": left})
+    return out
+
+
+def safety_purge_vectors() -> dict[str, Any]:
+    """``SafetyPolicy.purge`` and the store purges it asks for, for
+    ``testdata/runtime-safety-purge.json``."""
+    from agentconnect import policy as policy_module  # noqa: PLC0415
+
+    rng = random.Random(SEED + 43)  # noqa: S311 - test vectors, not secrets
+    return {
+        "description": (
+            "The Python runtime's safety policy retention (SafetyPolicy.purge, SPEC 10): "
+            "steps, sequences of purges over time against a recording store (groups with "
+            "transcripts, each group's transcript_retention_days, audit_retention_days, the "
+            "store failing at call fail_at): whether each ran (at most every "
+            "PURGE_EVERY_SECS), the store calls it made and whether it failed. store: the "
+            "store's task_states_purge, audit_purge, transcript_groups and transcript_purge "
+            "on copies of testdata/data-dir/daemon.sqlite3 after setting up rows around the "
+            "cutoff (setup SQL run as is by both runtimes): the groups found and the rows "
+            "left. The Rust runtime must purge the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "limits": {
+            "PURGE_EVERY_SECS": policy_module.PURGE_EVERY_SECS,
+            "MAX_AUDIT_ROWS": policy_module.MAX_AUDIT_ROWS,
+            "TASK_DECISION_DAYS": policy_module.TASK_DECISION_DAYS,
+            "DAY_SECS": policy_module.DAY_SECS,
+        },
+        "steps": _purge_steps(rng),
+        "store": _policy_store_cases(rng),
+        "dumps": POLICY_DUMPS,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -5538,6 +5758,7 @@ def outputs() -> dict[Path, str]:
         RETENTION_OUT: render(retention_vectors()),
         VIOLATIONS_OUT: render(violations_vectors()),
         FORGET_OUT: render(forget_vectors()),
+        SAFETY_PURGE_OUT: render(safety_purge_vectors()),
     }
 
 
