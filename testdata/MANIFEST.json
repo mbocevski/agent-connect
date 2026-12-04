@@ -160,7 +160,7 @@
       "suites": ["rust", "python"]
     },
     "runtime-retention.json": {
-      "description": "The retention limits the Python runtime trims its tables to (the engine's event cap and intervals, the config's retention days, the adapter queue's, the SSE feeds' and the handled ids' limits), and Engine._trim_tables over sequences of times against a stand-in store failing at a given call: the purges asked for at each step and whether it failed. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/retention_vectors.rs).",
+      "description": "The retention limits the Python runtime trims its tables to (the engine's event cap and intervals, the config's retention days, the adapter queue's, the SSE feeds' and the handled ids' limits), and Engine._trim_tables over sequences of times against a stand-in store failing at a given call, the core journal failing or not: the purges asked for at each step and whether it failed; and Store.purge_settled_inbox on copies of the data-directory fixture: the rows purged and the inbox and inbox_acks rows left. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/retention_vectors.rs).",
       "suites": ["rust", "python"]
     },
     "runtime-schemas.json": {
