@@ -109,3 +109,70 @@ pub fn problem(env: &Value) -> Option<&'static str> {
     }
     None
 }
+
+/// The envelope kinds that aren't a member's group message, and the key
+/// space their inbox rows and journal keys take (`KEY_SPACES`, SPEC §7.1).
+/// Nothing ties their envelope's sender to the MLS sender before they are
+/// recorded, so their keys are kept apart from members' messages: a mailbox
+/// id is base64url, so a key with a colon is never one a member's message
+/// needs.
+pub const KEY_SPACES: [(&str, &str); 3] = [
+    ("welcome_wrapped", "welcome"),
+    ("join_request", "join"),
+    ("knock", "knock"),
+];
+
+/// Python's `str()` of a checked envelope's text field (the envelope check
+/// makes `sender` and `msg_id` strings before any key is made).
+fn text(env: &Value, key: &str) -> String {
+    env.get(key)
+        .and_then(Value::as_str)
+        .map_or_else(|| "None".to_owned(), str::to_owned)
+}
+
+fn key_space(env: &Value) -> Option<&'static str> {
+    let kind = env.get("kind").and_then(Value::as_str)?;
+    KEY_SPACES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, space)| *space)
+}
+
+/// The sender `env`'s inbox row and journal key are recorded under: its
+/// envelope's sender, in its kind's key space (`inbox_sender`).
+#[must_use]
+pub fn inbox_sender(env: &Value) -> String {
+    let sender = text(env, "sender");
+    match key_space(env) {
+        Some(space) => format!("{space}:{sender}"),
+        None => sender,
+    }
+}
+
+/// The sender a message that failed before the core checked its sender is
+/// recorded under: a member's group message in the `unchecked:` key space,
+/// so even a failure a relay could cause there can't take the key the real
+/// message needs; other kinds are in their own key space already
+/// (`unchecked_sender`).
+#[must_use]
+pub fn unchecked_sender(env: &Value) -> String {
+    let sender = inbox_sender(env);
+    if key_space(env).is_some() {
+        sender
+    } else {
+        format!("unchecked:{sender}")
+    }
+}
+
+/// The core journal key of a relay message (`journal_key`, ADR-004);
+/// `sender` as [`inbox_sender`] gives it.
+#[must_use]
+pub fn journal_key(sender: &str, msg_id: &str) -> String {
+    format!("{sender}/{msg_id}")
+}
+
+/// The `msg_id` a key is made from (`str(env.get("msg_id"))`).
+#[must_use]
+pub fn msg_id(env: &Value) -> String {
+    text(env, "msg_id")
+}
