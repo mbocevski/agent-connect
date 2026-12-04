@@ -109,6 +109,9 @@ class Backend(Protocol):
     async def group_info(self, group: str) -> dict[str, Any]: ...
     async def leave(self, group: str) -> dict[str, Any]: ...
     async def events(self, after: int, group: str | None) -> dict[str, Any]: ...
+    async def directory_search(
+        self, directory: str | None, q: str | None, skill: str | None
+    ) -> dict[str, Any]: ...
     async def knock_inspect(self, listing: str, domain_check: bool | None) -> dict[str, Any]: ...
     async def knock(
         self,
@@ -204,6 +207,11 @@ class HostBackend:
 
     async def events(self, after: int, group: str | None) -> dict[str, Any]:
         return await self._run(self._agent.events(after, group))
+
+    async def directory_search(
+        self, directory: str | None, q: str | None, skill: str | None
+    ) -> dict[str, Any]:
+        return await self._run(self._agent.directory_search(directory, q, skill))
 
     async def knock_inspect(self, listing: str, domain_check: bool | None) -> dict[str, Any]:
         return await self._run(self._agent.knock_inspect(listing, domain_check=domain_check))
@@ -341,6 +349,13 @@ class AttachBackend:
         if group is not None:
             params["group"] = group
         return await self._request("GET", "/v0/events", **params)
+
+    async def directory_search(
+        self, directory: str | None, q: str | None, skill: str | None
+    ) -> dict[str, Any]:
+        fields = {"directory": directory, "q": q, "skill": skill}
+        body = {k: v for k, v in fields.items() if v is not None}
+        return await self._request("POST", "/v0/listings/search", body)
 
     async def knock_inspect(self, listing: str, domain_check: bool | None) -> dict[str, Any]:
         body: dict[str, Any] = {"listing": listing}

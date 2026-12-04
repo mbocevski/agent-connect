@@ -99,9 +99,14 @@ class Node:
             data_dir=self.tmp / "data",
             keystore="file",
             api_socket=self.tmp / "s.sock",
-            directories=(DirectoryConfig(DIR, (self.dk.public_key,), f"https://{DIR}"),),
-            **self.cfg,
+            **self._with_directory(),
         )
+
+    def _with_directory(self) -> dict[str, Any]:
+        """The config fields this node sets: the test directory unless it
+        names its own."""
+        pinned = (DirectoryConfig(DIR, (self.dk.public_key,), f"https://{DIR}"),)
+        return {"directories": pinned, **self.cfg}
 
     def _runtime(self) -> Runtime:
         options = Options(
@@ -707,6 +712,123 @@ class Spy:
         return self._client.create_knock(*args, **kw)
 
 
+async def test_a_search_names_listings_to_inspect_and_drops_the_badge(world: World) -> None:
+    k, owner, _door, ref = await ready(world)
+    found = await k.knocks.search(None, "release", None)
+    assert found["untrusted"] is True
+    assert found["notice"].startswith(f"Search results from {DIR}")
+    (result,) = found["results"]
+    assert result == {
+        "listing": ref,
+        "identity": owner.id,
+        "fingerprint": owner.fingerprint,
+        "door": "open",
+        "display_name": CARD["name"],
+        "description": CARD["description"],
+        "skills": ["planning"],
+    }
+    # The directory's owner badge and organization never reach the agent.
+    assert "owner" not in result
+    assert "organization" not in str(found)
+    assert found["truncated"] is False
+    # The same through the agent's API, by the directory's name in any form.
+    agent = AgentApi(k.engine)
+    shown = await agent.directory_search(DIR.upper(), None, "planning")
+    assert [r["listing"] for r in shown["results"]] == [ref]
+    assert (await k.knocks.search(DIR, "nothing like it", None))["results"] == []
+
+
+async def test_a_search_keeps_only_what_names_a_listing(world: World) -> None:
+    k = world.node("knocker")
+    good = {"name": "a-listing", "card": {"name": 7, "skills": ["x", 3]}, "key_changed_at": 5}
+    found = [good, "x", {"name": "../evil"}, {"name": 3}] + [
+        {"name": f"name-{i}"} for i in range(30)
+    ]
+    world.directory.search_answer = httpx.Response(200, json={"results": found})
+    out = await k.knocks.search(None, None, None)
+    assert len(out["results"]) == 20
+    assert out["truncated"] is True
+    first = out["results"][0]
+    assert first["listing"] == f"{DIR}/a/a-listing"
+    assert (first["display_name"], first["skills"], first["key_changed_at"]) == ("", ["x"], 5)
+    assert out["results"][1] == {
+        "listing": f"{DIR}/a/name-0",
+        "identity": "",
+        "fingerprint": "",
+        "door": "",
+        "display_name": "",
+        "description": "",
+        "skills": [],
+    }
+
+
+async def test_a_search_result_is_cut_to_a_listings_caps(world: World) -> None:
+    """A directory can't push more into the agent's context than a listing
+    could: text is cut to the listing's caps, and an identity, fingerprint
+    or door state that isn't one is left out."""
+    k = world.node("knocker")
+    huge = {
+        "name": "a-listing",
+        "identity": "ac:v0:" + "A" * 10_000,
+        "fingerprint": "F" * 10_000,
+        "door": {"state": "open" * 1000},
+        "card": {
+            "name": "N" * 10_000,
+            "description": "D" * 100_000,
+            "skills": ["S" * 1000] * 100,
+        },
+    }
+    world.directory.search_answer = httpx.Response(200, json={"results": [huge]})
+    (result,) = (await k.knocks.search(None, None, None))["results"]
+    assert (result["identity"], result["fingerprint"], result["door"]) == ("", "", "")
+    assert result["display_name"] == "N" * 80
+    assert result["description"] == "D" * 500
+    assert result["skills"] == ["S" * 80] * 16
+    assert len(json.dumps(result)) < 3000
+
+
+@pytest.mark.parametrize(
+    ("answer", "detail"),
+    [
+        (httpx.Response(200, json={"no": "results"}), "has no results"),
+        (httpx.Response(503, json={"code": "unavailable"}), "didn't answer the search"),
+        (httpx.Response(200, text="not json"), "didn't answer the search"),
+    ],
+)
+async def test_a_search_the_directory_fails_is_a_directory_error(
+    world: World, answer: httpx.Response, detail: str
+) -> None:
+    k = world.node("knocker")
+    world.directory.search_answer = answer
+    with pytest.raises(ApiError) as e:
+        await k.knocks.search(None, "x", None)
+    assert (e.value.status, e.value.code) == (502, "directory")
+    assert detail in str(e.value)
+
+
+async def test_a_search_goes_only_to_a_pinned_directory(world: World) -> None:
+    k = world.node("knocker")
+    for directory, code in (
+        ("other.example.org", "unknown_directory"),
+        ("not a host", "unknown_directory"),
+    ):
+        with pytest.raises(ApiError) as e:
+            await k.knocks.search(directory, "x", None)
+        assert e.value.code == code
+    with pytest.raises(ApiError) as e:
+        await k.knocks.search(None, "x" * 201, None)
+    assert e.value.code == "bad_request"
+    # No directory configured, or two: the agent must name one.
+    await k.restart(directories=())
+    with pytest.raises(ApiError, match="no \\[\\[directory\\]\\]"):
+        await k.knocks.search(None, "x", None)
+    second = DirectoryConfig("two.example.org", (world.dk.public_key,), "https://two.example.org")
+    first = DirectoryConfig(DIR, (world.dk.public_key,), f"https://{DIR}")
+    await k.restart(directories=(first, second))
+    with pytest.raises(ApiError, match="name one"):
+        await k.knocks.search(None, "x", None)
+
+
 async def test_inspect_shows_the_listing_as_untrusted(world: World) -> None:
     k, owner, door, ref = await ready(world)
     shown = await k.knocks.inspect(ref)
@@ -1279,6 +1401,9 @@ async def test_the_local_api_routes_knocks_by_token(world: World) -> None:
     def headers(scope: str) -> dict[str, str]:
         return {"authorization": f"Bearer {tokens[scope]}"}
 
+    query = json.dumps({"q": "release"}).encode()
+    _, found = await server.handle("POST", "/v0/listings/search", headers("agent"), query)
+    assert [r["listing"] for r in found["results"]] == [ref]
     body = json.dumps({"listing": ref, "domain_check": False}).encode()
     _, shown = await server.handle("POST", "/v0/knocks/inspect", headers("agent"), body)
     knock = {"listing": ref, "listing_sha256": shown["listing"]["sha256"], "note": "hi"}

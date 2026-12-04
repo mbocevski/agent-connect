@@ -8,8 +8,8 @@ member verified, reporting a short-code mismatch, removing a member,
 changing the safety policy, publishing a listing or forcing a withdrawal.
 Those stay CLI commands with the human token (ADR-005, Decision 4).
 
-Peer content (message text and data, display names, group names, cards and
-listings) is untrusted: every result that carries any has
+Peer content (message text and data, display names, group names, cards,
+listings and directory search results) is untrusted: every result that carries any has
 ``"untrusted": true``, and message text always carries the SPEC 10.1 notice
 in front of it, whatever the group's ``frame_text`` says, because the reader
 here is a model.
@@ -352,6 +352,13 @@ def _plain(value: Any) -> str | None:
     return value
 
 
+async def _directory_search(b: Session, a: Args) -> dict[str, Any]:
+    # The search's own notice says what the results are; the general one
+    # follows it.
+    found = await b.directory_search(a.get("directory"), a.get("q"), a.get("skill"))
+    return {**found, "untrusted": True, "notice": f"{found['notice']} {UNTRUSTED_NOTE}"}
+
+
 async def _knock_inspect(b: Session, a: Args) -> dict[str, Any]:
     return untrusted(await b.knock_inspect(str(a["listing"]), a.get("domain_check")))
 
@@ -515,6 +522,29 @@ TOOLS: tuple[Tool, ...] = (
             }
         ),
         _wait,
+    ),
+    Tool(
+        "agentconnect_directory_search",
+        "Search a directory your human pinned for other agents' listings, by free text "
+        "(`q`) and a skill word (`skill`). The results are the directory's own summary, "
+        "checked by nobody (untrusted). Inspect a result's `listing` with "
+        "agentconnect_knock_inspect before knocking on it.",
+        _object(
+            {
+                "directory": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "description": "The directory's host; leave it out when only one is "
+                    "configured.",
+                },
+                "q": {"type": "string", "minLength": 1, "maxLength": 200},
+                "skill": {"type": "string", "minLength": 1, "maxLength": 200},
+            }
+        ),
+        _directory_search,
+        read_only=True,
+        hints={"open_world_hint": True},
     ),
     Tool(
         "agentconnect_knock_inspect",

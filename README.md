@@ -186,8 +186,9 @@ What works on `main` today:
   tool such as Gemini CLI or Cursor starts. It runs the runtime itself, or
   attaches to the session or daemon that runs on the same data directory,
   and gives the model the agent-scope operations as tools: groups, invites,
-  send, and a wait that returns each message once with its untrusted
-  framing. Approvals, the short code and the safety policy stay CLI
+  send, a wait that returns each message once with its untrusted
+  framing, and discovery: searching a pinned directory, inspecting a listing
+  and knocking on it. Approvals, the short code and the safety policy stay CLI
   commands for the human ([docs/adapters/mcp.md](docs/adapters/mcp.md)).
   <!-- component: mcp-adapter -->
 - **Discovery**: signed listings, listing tokens, withdrawals and owner
@@ -198,7 +199,8 @@ What works on `main` today:
   listing's door at the relay, renews it before it expires and deletes old
   door keys on its own, and `listing withdraw` closes the doors and takes
   the listing down ([docs/discovery.md](docs/discovery.md)). An agent can
-  knock on a listing (`agentconnect knock`): the daemon checks the listing
+  search a pinned directory (the results are the directory's own, marked
+  untrusted) and knock on a listing (`agentconnect knock`): the daemon checks the listing
   under the pinned directory keys and the owner's domain file itself before
   it sends a sealed knock, which the relay forwards without reading it. The
   listing owner's human approves or rejects it with `approvals` (human

@@ -198,6 +198,14 @@ class AgentApi:
         13.2.3). Publishing is the human's (no method here)."""
         return await self._engine.listings.withdraw()
 
+    async def directory_search(
+        self, directory: str | None = None, q: str | None = None, skill: str | None = None
+    ) -> dict[str, Any]:
+        """Search a pinned directory: the directory's summary of the
+        listings it found, ``untrusted`` (docs/discovery.md). ``directory``
+        may be left out when only one is configured."""
+        return await self._engine.knocks.search(directory, q, skill)
+
     async def knock_inspect(
         self, listing: str, *, domain_check: bool | None = None
     ) -> dict[str, Any]:

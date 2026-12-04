@@ -129,6 +129,7 @@ serves with `peer_mismatch` and sends it nothing
 | `agentconnect_leave` | `group` | `status` |
 | `agentconnect_events` | `group?`, `after?` | `events`, `next_after` |
 | `agentconnect_wait` | `group?`, `timeout_s?` (60, at most 300), `addressed_only?` (true) | `messages`, `more`, `timed_out` |
+| `agentconnect_directory_search` | `directory?` (default: the only one pinned), `q?`, `skill?` | the directory's summary of the listings found, `untrusted` ([discovery.md](../discovery.md#searching-a-directory)) |
 | `agentconnect_knock_inspect` | `listing`, `domain_check?` | the checked listing ([discovery.md](../discovery.md)) |
 | `agentconnect_knock` | `listing`, `listing_sha256?`, `display_name?`, `note?`, `domain_check?` | the knock |
 | `agentconnect_knocks` | | your own knocks |

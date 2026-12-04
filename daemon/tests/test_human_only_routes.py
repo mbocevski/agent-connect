@@ -84,6 +84,7 @@ EITHER = {
     "GET /v0/groups/{gid}/safety",
     "POST /v0/listing/withdraw",
     "GET /v0/listing",
+    "POST /v0/listings/search",
     "POST /v0/knocks/inspect",
     "POST /v0/knocks",
     "GET /v0/knocks",

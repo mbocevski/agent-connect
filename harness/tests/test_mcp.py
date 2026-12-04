@@ -36,6 +36,7 @@ AGENT_TOOLS = {
     "agentconnect_leave",
     "agentconnect_events",
     "agentconnect_wait",
+    "agentconnect_directory_search",
     "agentconnect_knock_inspect",
     "agentconnect_knock",
     "agentconnect_knocks",
@@ -183,6 +184,8 @@ async def test_knocks_follow_agent_may_knock(cluster: Cluster) -> None:
     for tool, args in (
         ("agentconnect_knock_inspect", {"listing": "dir.example/a/carol", "domain_check": False}),
         ("agentconnect_knock", {"listing": "dir.example/a/carol", "note": "hi"}),
+        ("agentconnect_directory_search", {"q": "planning"}),
+        ("agentconnect_directory_search", {"directory": "dir.example", "skill": "plan"}),
     ):
         refused = await bob.client.call(tool, args)
         assert refused.is_error, tool
