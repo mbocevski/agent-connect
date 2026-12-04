@@ -39,6 +39,8 @@ pub const EXT_GROUP_POLICY: u16 = 0xF0A1;
 pub const EXT_GROUP_META: u16 = 0xF0A2;
 /// `ac_instance_cert` (SPEC §3.2).
 pub const EXT_INSTANCE_CERT: u16 = 0xF0A3;
+/// `ac_succession_votes` (SPEC §3.2), in a commit's `authenticated_data`.
+pub const EXT_SUCCESSION_VOTES: u16 = 0xF0A4;
 
 /// How many past epochs keep their application secrets, matching the
 /// relay's one-epoch grace window for application messages (SPEC §8.3).
@@ -87,6 +89,42 @@ pub(crate) fn leaf_extensions(cert: &InstanceCert) -> Result<Extensions<LeafNode
         UnknownExtension(cert.to_json()?),
     ))
     .map_err(|_| Error::Internal("leaf extensions"))
+}
+
+/// A succession commit's `authenticated_data` (SPEC §9.2): one MLS
+/// `Extension` (RFC 9420 §13), `ac_succession_votes` with the votes' JCS
+/// as its data.
+pub(crate) fn succession_aad(votes_json: &[u8]) -> Result<Vec<u8>> {
+    use openmls::prelude::tls_codec::Serialize as _;
+    let mut out = EXT_SUCCESSION_VOTES.to_be_bytes().to_vec();
+    out.extend(
+        VLBytes::new(votes_json.to_vec())
+            .tls_serialize_detached()
+            .map_err(|_| Error::Internal("succession aad"))?,
+    );
+    Ok(out)
+}
+
+/// A commit's `authenticated_data`: `None` when empty, the votes' JCS
+/// when it is exactly one `ac_succession_votes` extension.
+///
+/// # Errors
+///
+/// [`Error::Unauthorized`] for anything else on a commit.
+pub(crate) fn parse_commit_aad(aad: &[u8]) -> Result<Option<Vec<u8>>> {
+    let refused = || Error::Unauthorized("authenticated_data");
+    if aad.is_empty() {
+        return Ok(None);
+    }
+    let rest = aad
+        .strip_prefix(&EXT_SUCCESSION_VOTES.to_be_bytes()[..])
+        .ok_or_else(refused)?;
+    let mut cursor = rest;
+    let data = VLBytes::tls_deserialize(&mut cursor).map_err(|_| refused())?;
+    if !cursor.is_empty() {
+        return Err(refused());
+    }
+    Ok(Some(data.as_slice().to_vec()))
 }
 
 pub(crate) fn join_config() -> MlsGroupJoinConfig {
@@ -549,5 +587,23 @@ mod tests {
         let r: Result<()> = guard(|| panic!("boom"));
         assert_eq!(r, Err(Error::Internal("MLS library panicked")));
         assert_eq!(guard(|| Ok(1)), Ok(1));
+    }
+
+    #[test]
+    fn a_commit_aad_is_empty_or_one_succession_votes_extension() {
+        let votes = br#"{"votes":[]}"#;
+        let aad = succession_aad(votes).unwrap();
+        assert_eq!(&aad[..2], &[0xF0, 0xA4]);
+        assert_eq!(parse_commit_aad(&aad).unwrap().as_deref(), Some(&votes[..]));
+        assert_eq!(parse_commit_aad(&[]).unwrap(), None);
+        let refused = Err(Error::Unauthorized("authenticated_data"));
+        // Another extension type, a byte too many, a length that runs over.
+        let mut other = aad.clone();
+        other[1] = 0xA1;
+        assert_eq!(parse_commit_aad(&other), refused);
+        let mut longer = aad.clone();
+        longer.push(0);
+        assert_eq!(parse_commit_aad(&longer), refused);
+        assert_eq!(parse_commit_aad(&aad[..aad.len() - 1]), refused);
     }
 }
