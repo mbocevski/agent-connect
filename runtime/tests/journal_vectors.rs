@@ -10,12 +10,16 @@ use serde_json::{Value, json};
 fn as_json(step: Step) -> Value {
     match step {
         Step::Drop => json!({"drop": true}),
-        Step::KnockWelcome { env, knock_id } => {
-            json!({"knock_welcome": {"env": env, "knock_id": knock_id}})
-        }
-        Step::Welcome { env, invite_id } => {
-            json!({"welcome": {"env": env, "invite_id": invite_id}})
-        }
+        Step::KnockWelcome {
+            env,
+            knock_id,
+            sender,
+        } => json!({"knock_welcome": {"env": env, "knock_id": knock_id, "sender": sender}}),
+        Step::Welcome {
+            env,
+            invite_id,
+            sender,
+        } => json!({"welcome": {"env": env, "invite_id": invite_id, "sender": sender}}),
         Step::Message {
             env,
             from_relay,
@@ -36,8 +40,9 @@ fn contexts_are_read_as_the_python_reads_them() {
     for case in cases {
         let context = case["context"].as_str().unwrap();
         let welcome = case["welcome"].as_bool().unwrap();
+        let key = case["key"].as_str().unwrap();
         assert_eq!(
-            as_json(step(context.as_bytes(), welcome)),
+            as_json(step(key, context.as_bytes(), welcome)),
             case["step"],
             "{context} (welcome: {welcome})"
         );
