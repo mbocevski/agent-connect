@@ -86,6 +86,12 @@ thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(0) };
 }
 
+/// How many sockets are registered (open, or still opening).
+#[cfg(feature = "testing")]
+pub(crate) fn registered() -> usize {
+    SOCKETS.with(|s| s.borrow().len())
+}
+
 fn forget(id: u64) {
     if let Some(socket) = SOCKETS.with(|s| s.borrow_mut().remove(&id)) {
         socket.shut();
@@ -217,16 +223,23 @@ fn open(url: &str) -> Result<Opening, TransportError> {
     let on_message = {
         let events_tx = events_tx.clone();
         Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-            let Some(text) = event.unchecked_into::<MessageEvent>().data().as_string() else {
+            let data = event.unchecked_into::<MessageEvent>().data();
+            let Some(js) = data.dyn_ref::<js_sys::JsString>() else {
                 return; // a binary frame: skipped, as natively
             };
-            if text.len() > MAX_BODY {
+            // A UTF-16 unit is at least one UTF-8 byte: a string longer than
+            // the cap is refused before it is copied into this module's
+            // memory, and one that isn't copies at most 3 bytes a unit.
+            let text = (js.length() as usize <= MAX_BODY)
+                .then(|| String::from(js))
+                .filter(|text| text.len() <= MAX_BODY);
+            let Some(text) = text else {
                 let _ = events_tx.send(Event::Failed(format!(
                     "a frame past the {MAX_BODY}-byte cap"
                 )));
                 forget_later(id);
                 return;
-            }
+            };
             let _ = events_tx.send(Event::Text(text));
         })
     };
@@ -288,11 +301,14 @@ impl Transport for BrowserTransport {
         &self,
         url: &str,
     ) -> impl Future<Output = Result<Self::Conn, TransportError>> + Send {
-        let opened = check_relay_url(url, "wss", "ws")
-            .map_err(|e| TransportError::Connection(e.to_string()))
-            .and_then(|()| open(url));
+        let url = url.to_owned();
+        // Nothing is opened until the future is first polled: one dropped
+        // before that leaves no socket behind. Once open, the connection's
+        // Drop closes it.
         async move {
-            let Opening { id, opened, events } = opened?;
+            check_relay_url(&url, "wss", "ws")
+                .map_err(|e| TransportError::Connection(e.to_string()))?;
+            let Opening { id, opened, events } = open(&url)?;
             let mut conn = BrowserConnection {
                 id,
                 events,

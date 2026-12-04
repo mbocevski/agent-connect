@@ -165,6 +165,20 @@ try {
   servers.push(echo.server);
   assert.equal(await wasm.transportEcho(`ws://127.0.0.1:${echo.port}/`, "ping"), "echo:ping");
 
+  // A connect future dropped before it is polled opens nothing; one
+  // dropped while opening leaves no socket registered either.
+  assert.deepEqual(JSON.parse(await wasm.transportDroppedConnects(`ws://127.0.0.1:${echo.port}/`)), {
+    unpolled: 0,
+    polled: 0,
+  });
+
+  // Under the cap in UTF-16 units, past it in UTF-8 bytes: still refused.
+  const wide = await wsServer((socket) => socket.write(text("é".repeat(MAX_BODY / 2 + 1))));
+  servers.push(wide.server);
+  const widened = JSON.parse(await wasm.transportRead(`ws://127.0.0.1:${wide.port}/`));
+  assert.deepEqual(widened.frames, []);
+  assert.match(widened.end.error, /cap/);
+
   // HTTP: an answer is read, a body past the cap and a redirect are refused,
   // and a header the request can't carry fails the request.
   const http = await httpServer((req, res) => {

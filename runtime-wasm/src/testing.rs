@@ -173,6 +173,25 @@ pub async fn transport_echo(url: String, frame: String) -> Result<String, JsErro
     Ok(back.unwrap_or_default())
 }
 
+/// Connect futures for `url` dropped before they were polled, then once
+/// polled and dropped while opening: how many sockets stay registered after
+/// each (none).
+#[wasm_bindgen(js_name = transportDroppedConnects)]
+pub async fn transport_dropped_connects(url: String) -> Result<String, JsError> {
+    let before = crate::transport::registered();
+    drop(BrowserTransport.connect(&url));
+    let unpolled = crate::transport::registered() - before;
+    {
+        let mut opening = Box::pin(BrowserTransport.connect(&url));
+        let waker = std::task::Waker::noop();
+        let _ = opening
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+    }
+    let polled = crate::transport::registered() - before;
+    Ok(json!({"unpolled": unpolled, "polled": polled}).to_string())
+}
+
 /// One request with the browser transport: `{status, length}` or `{error}`.
 #[wasm_bindgen(js_name = transportRequest)]
 pub async fn transport_request(
