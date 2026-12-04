@@ -331,3 +331,31 @@ fn a_door_secret_is_not_printed() {
         r#"DoorSecret { door_id: "door", .. }"#
     );
 }
+
+/// A row the Python store would never write (text where it keeps bytes)
+/// is an error, not a value.
+#[test]
+fn a_row_of_the_wrong_type_is_refused() {
+    let (_dir, store) = open();
+    let v = vectors();
+    let put = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["op"] == "put_listing")
+        .unwrap();
+    let row = listing_row(&put["args"]["row"]);
+    let secret = Sha256::digest(b"agentconnect/test/door-secret").to_vec();
+    store
+        .transaction(|tx| {
+            listings::put(tx, &row)?;
+            tx.execute("UPDATE listings SET published = 'text'", &[])?;
+            assert!(listings::get(tx, &row.directory, &row.name).is_err());
+            assert!(listings::all(tx).is_err());
+            doors::add(tx, "door", &row.directory, &row.name, &secret, 9, 1)?;
+            tx.execute("UPDATE doors SET secret = 'text'", &[])?;
+            assert!(doors::secrets(tx).is_err());
+            Ok(())
+        })
+        .unwrap();
+}
