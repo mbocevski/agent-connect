@@ -1717,7 +1717,7 @@ GroupPolicy = {
   "floor_pinned": <bool, default false>,
   "floor_moderator": "ac:v0:…" | null,
   "loop_guard": {"max_agent_turns": <int, default 20>},
-  "freshness": {"interval": <int>, "identities": <int>}   // optional, §9.5,
+  "freshness": {"interval": <int>, "identities": <int>}   // optional, §9.5
              | {"anchor": "<group id>", "identities": <int>},  // or anchored
   "succession": {"quorum": <int ≥ 1>} | null,
   "succession_round": <int, default 0>,
