@@ -16,7 +16,7 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::types::Value;
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 
 use crate::error::{Error, Result, storage};
@@ -27,7 +27,51 @@ use crate::provider::{DbKey, open_keyed};
 pub const DAEMON_DB_INFO: &[u8] = b"agentconnect/v0/daemon-db-key";
 
 /// A SQL value: `NULL`, a 64-bit integer, a float, UTF-8 text or a blob.
-pub type SqlValue = Value;
+///
+/// Its own type rather than rusqlite's, so that the runtime's storage seam
+/// builds without SQLite (the browser build, ADR-011); it converts to and
+/// from rusqlite only here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    /// `NULL`.
+    Null,
+    /// A 64-bit signed integer.
+    Integer(i64),
+    /// A 64-bit float.
+    Real(f64),
+    /// UTF-8 text.
+    Text(String),
+    /// A blob.
+    Blob(Vec<u8>),
+}
+
+impl ToSql for SqlValue {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::Borrowed(match self {
+            Self::Null => ValueRef::Null,
+            Self::Integer(i) => ValueRef::Integer(*i),
+            Self::Real(r) => ValueRef::Real(*r),
+            Self::Text(t) => ValueRef::Text(t.as_bytes()),
+            Self::Blob(b) => ValueRef::Blob(b),
+        }))
+    }
+}
+
+impl FromSql for SqlValue {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        Ok(match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(i) => Self::Integer(i),
+            ValueRef::Real(r) => Self::Real(r),
+            ValueRef::Text(t) => Self::Text(
+                std::str::from_utf8(t)
+                    .map_err(|e| FromSqlError::Other(Box::new(e)))?
+                    .to_owned(),
+            ),
+            ValueRef::Blob(b) => Self::Blob(b.to_vec()),
+        })
+    }
+}
 
 /// The result of [`EncryptedDb::execute`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +144,7 @@ impl EncryptedDb {
             while let Some(row) = rows.next().map_err(storage)? {
                 let mut values = Vec::with_capacity(width);
                 for i in 0..width {
-                    values.push(row.get::<_, Value>(i).map_err(storage)?);
+                    values.push(row.get::<_, SqlValue>(i).map_err(storage)?);
                 }
                 out.push(values);
             }
@@ -188,12 +232,55 @@ mod tests {
             db.execute(
                 "INSERT INTO t (body, raw) VALUES (?, ?)",
                 &[
-                    Value::Text(MARKER.into()),
-                    Value::Blob(MARKER.as_bytes().to_vec()),
+                    SqlValue::Text(MARKER.into()),
+                    SqlValue::Blob(MARKER.as_bytes().to_vec()),
                 ],
             )
             .unwrap();
         }
+    }
+
+    /// Every variant, with the extremes a conversion could lose (the
+    /// integer bounds, the largest and smallest floats, empty and
+    /// non-ASCII text with a NUL, empty blobs), comes back as it went in.
+    #[test]
+    fn every_value_comes_back_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EncryptedDb::open(&path(&dir), &key("x")).unwrap();
+        db.execute_batch("CREATE TABLE v (n INTEGER PRIMARY KEY, x)")
+            .unwrap();
+        let values = [
+            SqlValue::Null,
+            SqlValue::Integer(i64::MIN),
+            SqlValue::Integer(i64::MAX),
+            SqlValue::Integer(0),
+            SqlValue::Real(f64::MAX),
+            SqlValue::Real(f64::MIN_POSITIVE),
+            SqlValue::Real(-1.5),
+            SqlValue::Text(String::new()),
+            SqlValue::Text("é\u{0}😀".into()),
+            SqlValue::Blob(Vec::new()),
+            SqlValue::Blob(vec![0, 255, 0]),
+        ];
+        for v in &values {
+            db.execute("INSERT INTO v (x) VALUES (?)", std::slice::from_ref(v))
+                .unwrap();
+        }
+        let read = db.query("SELECT x FROM v ORDER BY n", &[]).unwrap();
+        let read: Vec<SqlValue> = read.into_iter().flatten().collect();
+        assert_eq!(read, values);
+    }
+
+    /// Text that isn't UTF-8 (a damaged or hostile file) is a storage
+    /// error, not a panic as rusqlite's own `Value` gives.
+    #[test]
+    fn text_that_isnt_utf8_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EncryptedDb::open(&path(&dir), &key("u")).unwrap();
+        assert!(matches!(
+            db.query("SELECT CAST(x'ff' AS TEXT)", &[]),
+            Err(Error::Storage(_))
+        ));
     }
 
     #[test]
@@ -202,11 +289,11 @@ mod tests {
         let db = EncryptedDb::open(&path(&dir), &key("k")).unwrap();
         db.execute_batch("CREATE TABLE v (a, b, c, d, e)").unwrap();
         let row = vec![
-            Value::Null,
-            Value::Integer(-7),
-            Value::Real(1.5),
-            Value::Text("t".into()),
-            Value::Blob(vec![1, 2]),
+            SqlValue::Null,
+            SqlValue::Integer(-7),
+            SqlValue::Real(1.5),
+            SqlValue::Text("t".into()),
+            SqlValue::Blob(vec![1, 2]),
         ];
         let done = db
             .execute("INSERT INTO v VALUES (?, ?, ?, ?, ?)", &row)
@@ -244,7 +331,7 @@ mod tests {
         assert!(matches!(db.query("SELECT 1", &[]), Err(Error::Storage(_))));
         let again = EncryptedDb::open(&path(&dir), &k).unwrap();
         let n = again.query("SELECT count(*) FROM t", &[]).unwrap();
-        assert_eq!(n, vec![vec![Value::Integer(50)]]);
+        assert_eq!(n, vec![vec![SqlValue::Integer(50)]]);
     }
 
     #[test]
