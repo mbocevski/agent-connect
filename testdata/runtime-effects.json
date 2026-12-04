@@ -2,7 +2,7 @@
 "description": "Engine._effects, one processed group event's effects inside its transaction: for each event type, and for an application message across the delivery made (none, each verdict, a close request with a long reason or none), its hop against the loop guard's limit, a daemon-only message, a floor grant, a replay, a violation alert and an epoch that disagrees: calls is what it asked of the pieces, in order, and state the inbox state it recorded (null: making the delivery failed). size is the plaintext's length. The Rust runtime must do the same (ADR-011). Written by scripts/gen_runtime_vectors.py.",
 "cases": [
 {"event":{"type":"commit","member":"x"},"env_epoch":1,"max_turns":20,"calls":["after_commit:False","record:done:null:None"],"state":"done","size":0},
-{"event":{"type":"own_commit_confirmed","member":"x"},"env_epoch":1,"max_turns":20,"calls":["after_commit:True","record:done:null:None"],"state":"done","size":0},
+{"event":{"type":"own_commit_confirmed","member":"x"},"env_epoch":1,"max_turns":20,"calls":["after_commit:True","record:done:null:None","own_confirmed"],"state":"done","size":0},
 {"event":{"type":"removed","member":"x"},"env_epoch":1,"max_turns":20,"calls":["removed","record:done:null:None"],"state":"done","size":0},
 {"event":{"type":"leave_proposed","member":"x"},"env_epoch":1,"max_turns":20,"calls":["leave_proposed","record:done:null:None"],"state":"done","size":0},
 {"event":{"type":"other","member":"x"},"env_epoch":1,"max_turns":20,"calls":["record:done:null:None"],"state":"done","size":0},

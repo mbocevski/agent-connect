@@ -108,6 +108,16 @@ pub trait Effects {
     /// The store's failure.
     fn close_pending(&self) -> Result<(), Failure>;
 
+    /// This instance's own commit the core confirmed: its `msg_id` is kept
+    /// as the group's last confirmed own commit, the one lasting trace that
+    /// it merged once the group has moved on and its journal entry is
+    /// consumed (`_record_done`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn own_confirmed(&self) -> Result<(), Failure>;
+
     /// A commit, received or this instance's own confirmed.
     fn after_commit<'a>(
         &'a self,
@@ -149,9 +159,13 @@ pub async fn effects<E: Effects + ?Sized>(
     match text(event, &["type"]) {
         "application" => application(e, env, event, size).await,
         kind @ ("commit" | "own_commit_confirmed") => {
-            e.after_commit(event, kind == "own_commit_confirmed")
-                .await?;
-            done(e)
+            let own = kind == "own_commit_confirmed";
+            e.after_commit(event, own).await?;
+            let state = done(e)?;
+            if own {
+                e.own_confirmed()?;
+            }
+            Ok(state)
         }
         "removed" => {
             e.removed(event).await?;
