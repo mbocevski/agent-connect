@@ -301,7 +301,9 @@ async fn requests_made_during_a_long_drain_are_answered_after_it() {
 /// only at the current epoch, so when both are accepted A's proposal was
 /// stored before B's commit was accepted: B must get the proposal before the
 /// answer to its commit (SPEC 8.3, "Order on the connection"), however the two
-/// requests interleave.
+/// requests interleave. Most rounds race them; every tenth sends the commit
+/// only once the proposal is accepted, so some round checks the order on a
+/// machine where the commit would always win the race.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_follows_a_message_another_request_stored_just_before_it() {
     let h = Harness::start().await;
@@ -313,10 +315,17 @@ async fn an_answer_follows_a_message_another_request_stored_just_before_it() {
     for round in 0..1000 {
         let p = a.envelope("proposal", &gid, epoch);
         let c = commit(&b, &gid, epoch, &[], &[]);
-        let (pr, (cr, before)) = tokio::join!(a.send(&p), async {
+        let commit_it = async {
             b.send_raw(&json!({"t": "send", "env": &c})).await;
             b.reply_after_delivers().await
-        });
+        };
+        let (pr, (cr, before)) = if round % 10 == 0 {
+            let pr = a.send(&p).await;
+            assert_eq!(pr["t"], "accepted", "{pr}");
+            (pr, commit_it.await)
+        } else {
+            tokio::join!(a.send(&p), commit_it)
+        };
         assert_eq!(cr["t"], "accepted", "{cr}");
         epoch += 1;
         a.deliver().await; // B's commit
@@ -339,7 +348,10 @@ async fn an_answer_follows_a_message_another_request_stored_just_before_it() {
             "round {round}: the answer to B's commit came before A's proposal, stored first"
         );
     }
-    assert!(both > 0, "the proposal and the commit never both got in");
+    assert!(
+        both >= 100,
+        "only {both} rounds had the proposal stored first"
+    );
 }
 
 #[tokio::test]
