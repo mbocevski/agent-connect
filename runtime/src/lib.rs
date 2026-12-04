@@ -70,6 +70,16 @@
 //! And `aclose()` waits for the handlers it cancelled to stop, not only
 //! for its own workers. The harness's `rust` host runs the #212 scenarios
 //! and pi-connect's unchanged, with `faulthandler` on (harness/CONTRACT.md).
+//!
+//! # Shutting down
+//!
+//! A host closes the runtime's storage (the [`platform::Storage`] seam and
+//! the MLS store) and stops the runtime's blocking threads before it
+//! returns from `main`. SQLCipher frees its crypto provider and private
+//! heap at exit, in an `atexit` handler and a `.fini_array` destructor that
+//! no build option turns off, so a thread still inside SQLCipher when the
+//! process exits crashes it. OpenSSL's own exit-time cleanup is off
+//! (`agentconnect_core::db::init_sqlite`).
 
 #![warn(clippy::pedantic, missing_docs)]
 // The config's JSON form (config::Config::to_json) is one json! literal.
