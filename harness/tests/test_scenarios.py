@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
-from agentconnect_harness.cluster import Cluster, Node
+import pytest
+
+from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.proxy import RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -187,11 +190,24 @@ async def test_fork_shows_as_differing_sas(group: GroupFixture, malicious_relay:
 
 
 async def test_own_commit_lost_after_rebuild_marks_out_of_sync(
-    group: GroupFixture, malicious_relay: Proxy
+    group: GroupFixture, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (a, b), gid = await group(2)
-    malicious_relay(a).lose_next_commit_confirmation()
+    # The order under test: the daemon acts on the refusal (discards the
+    # commit and waits for the winning one), and only then sees the copy of its
+    # own. The proxy can't tell when that is, so the daemon's wait says so.
+    discarded = asyncio.Event()
+    wait_for_winner = a.daemon._await_epoch
+
+    async def waiting(group_id: str, built_epoch: int) -> None:
+        discarded.set()
+        await wait_for_winner(group_id, built_epoch)
+
+    monkeypatch.setattr(a.daemon, "_await_epoch", waiting)
+    deliver_copy = malicious_relay(a).lose_next_commit_confirmation()
     a.daemon.update(gid)
+    await asyncio.wait_for(discarded.wait(), WAIT)
+    await deliver_copy()
     await a.adapter.wait_for(lambda: bool(a.adapter.of_type("out_of_sync")))
     info = a.daemon.group_info(gid)
     assert info["out_of_sync_reason"] == "own_commit_lost"
