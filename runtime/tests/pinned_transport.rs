@@ -5,10 +5,15 @@
 use std::net::IpAddr;
 
 use agentconnect_runtime::ownerfile::public_addresses;
-use agentconnect_runtime::platform::{HttpRequest, NativeTransport, PinnedTransport};
+use agentconnect_runtime::platform::{
+    HttpRequest, NativeTransport, PinnedTransport, TransportError,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+
+/// Longer than any of these exchanges takes.
+const LONG: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A one-request server on `listener`: it answers `answer` and hands back
 /// the request head it read.
@@ -57,7 +62,12 @@ async fn a_request_goes_to_the_pinned_address_not_where_the_name_points() {
     let address: IpAddr = "127.0.0.2".parse().unwrap();
     let response = NativeTransport::new()
         .unwrap()
-        .request_to(get(format!("http://localhost:{port}/x")), address, 1024)
+        .request_to(
+            get(format!("http://localhost:{port}/x")),
+            address,
+            1024,
+            LONG,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -87,6 +97,7 @@ async fn the_urls_name_is_not_resolved() {
             get(format!("http://no-such-host.invalid:{port}/")),
             "127.0.0.1".parse().unwrap(),
             1024,
+            LONG,
         )
         .await
         .unwrap();
@@ -110,12 +121,12 @@ async fn a_literal_in_the_url_must_be_the_pinned_address() {
     let net = NativeTransport::new().unwrap();
     let other: IpAddr = "127.0.0.3".parse().unwrap();
     assert!(
-        net.request_to(get(format!("http://127.0.0.1:{port}/")), other, 1024)
+        net.request_to(get(format!("http://127.0.0.1:{port}/")), other, 1024, LONG)
             .await
             .is_err()
     );
     assert!(
-        net.request_to(get(format!("http://[::1]:{port}/")), other, 1024)
+        net.request_to(get(format!("http://[::1]:{port}/")), other, 1024, LONG)
             .await
             .is_err()
     );
@@ -125,6 +136,7 @@ async fn a_literal_in_the_url_must_be_the_pinned_address() {
             get(format!("http://127.0.0.1:{port}/")),
             "127.0.0.1".parse().unwrap(),
             1024,
+            LONG,
         )
         .await
         .unwrap();
@@ -142,10 +154,14 @@ async fn a_bracketed_literal_must_be_the_pinned_address() {
     let net = NativeTransport::new().unwrap();
     let url = format!("http://[::1]:{port}/");
     let other: IpAddr = "127.0.0.1".parse().unwrap();
-    assert!(net.request_to(get(url.clone()), other, 1024).await.is_err());
+    assert!(
+        net.request_to(get(url.clone()), other, 1024, LONG)
+            .await
+            .is_err()
+    );
     assert!(heard.try_recv().is_err());
     let same = net
-        .request_to(get(url), "::1".parse().unwrap(), 1024)
+        .request_to(get(url), "::1".parse().unwrap(), 1024, LONG)
         .await
         .unwrap();
     assert_eq!(same.status, 200);
@@ -174,6 +190,7 @@ async fn a_body_is_cut_one_byte_past_the_cap() {
         get(format!("http://127.0.0.1:{port}/")),
         "127.0.0.1".parse().unwrap(),
         10,
+        LONG,
     );
     // A guard only: the answer comes after the first bytes of the body.
     let response = tokio::time::timeout(std::time::Duration::from_secs(10), call)
@@ -197,12 +214,12 @@ async fn a_body_within_the_cap_is_whole_and_failures_are_errors() {
     let net = NativeTransport::new().unwrap();
     let local: IpAddr = "127.0.0.1".parse().unwrap();
     let whole = net
-        .request_to(get(format!("http://127.0.0.1:{port}/")), local, 10)
+        .request_to(get(format!("http://127.0.0.1:{port}/")), local, 10, LONG)
         .await
         .unwrap();
     assert_eq!(whole.body, b"0123456789");
     assert!(
-        net.request_to(get("not a url".into()), local, 10)
+        net.request_to(get("not a url".into()), local, 10, LONG)
             .await
             .is_err()
     );
@@ -210,9 +227,14 @@ async fn a_body_within_the_cap_is_whole_and_failures_are_errors() {
     let closed_port = closed.local_addr().unwrap().port();
     drop(closed);
     assert!(
-        net.request_to(get(format!("http://127.0.0.1:{closed_port}/")), local, 10)
-            .await
-            .is_err()
+        net.request_to(
+            get(format!("http://127.0.0.1:{closed_port}/")),
+            local,
+            10,
+            LONG
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -232,7 +254,7 @@ async fn trailers_are_skipped_and_a_broken_body_is_an_error() {
     );
     let mut request = get(format!("http://127.0.0.1:{port}/"));
     request.headers.push(("te".into(), "trailers".into()));
-    let chunked = net.request_to(request, local, 1024).await.unwrap();
+    let chunked = net.request_to(request, local, 1024, LONG).await.unwrap();
     assert_eq!(chunked.body, b"abc");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -242,10 +264,56 @@ async fn trailers_are_skipped_and_a_broken_body_is_an_error() {
         b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nshort".to_vec(),
     );
     assert!(
-        net.request_to(get(format!("http://127.0.0.1:{port}/")), local, 1024)
+        net.request_to(get(format!("http://127.0.0.1:{port}/")), local, 1024, LONG)
             .await
             .is_err()
     );
+}
+
+/// A server that takes the request and then says nothing more, after
+/// `sent` (nothing, or a head and the first byte of a long body), holding
+/// the connection open.
+async fn stalls(sent: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut head = vec![0u8; 4096];
+        let _ = tcp.read(&mut head).await;
+        let _ = tcp.write_all(sent).await;
+        // Until the client goes.
+        let _ = tcp.read(&mut head).await;
+    });
+    port
+}
+
+/// The deadline bounds the whole exchange: a server silent before its
+/// answer's head, or partway through the body, ends the call when the
+/// deadline passes, as a timeout.
+#[tokio::test]
+async fn a_server_that_stalls_is_given_up_at_the_deadline() {
+    let net = NativeTransport::new().unwrap();
+    let local: IpAddr = "127.0.0.1".parse().unwrap();
+    let deadline = std::time::Duration::from_millis(200);
+    let mid_body: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nx";
+    for sent in [&b""[..], mid_body] {
+        let port = stalls(sent).await;
+        let started = std::time::Instant::now();
+        // A guard only: the call ends at its own deadline.
+        let got = tokio::time::timeout(
+            LONG,
+            net.request_to(
+                get(format!("http://127.0.0.1:{port}/")),
+                local,
+                1024,
+                deadline,
+            ),
+        )
+        .await
+        .expect("the call outlived its deadline");
+        assert_eq!(got, Err(TransportError::TimedOut));
+        assert!(started.elapsed() >= deadline);
+    }
 }
 
 /// The system resolver answers, and a name that resolves only to this

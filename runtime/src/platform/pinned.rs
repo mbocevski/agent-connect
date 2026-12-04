@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::transport::{HttpRequest, HttpResponse, TransportError};
 
@@ -44,14 +45,20 @@ pub trait PinnedTransport: Send + Sync {
     /// a longer body comes back cut there, so it is still longer than the
     /// cap, never read whole.
     ///
+    /// `timeout` bounds the whole exchange: connecting, the answer's head
+    /// and its body. A server that stays silent or sends a byte at a time
+    /// holds the call no longer than that.
+    ///
     /// # Errors
     ///
+    /// [`TransportError::TimedOut`] past `timeout`, else
     /// [`TransportError::Request`].
     fn request_to(
         &self,
         request: HttpRequest,
         address: IpAddr,
         max_body: usize,
+        timeout: Duration,
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send;
 }
 
@@ -66,6 +73,8 @@ pub struct PinnedRequest {
     pub address: IpAddr,
     /// The cap it was read with.
     pub max_body: usize,
+    /// The time it was given.
+    pub timeout: Duration,
 }
 
 /// [`PinnedTransport`] in memory, for tests: names resolve to what the test
@@ -142,6 +151,7 @@ impl PinnedTransport for MemoryPinnedTransport {
         request: HttpRequest,
         address: IpAddr,
         max_body: usize,
+        timeout: Duration,
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
         let answer = (self.responder)(&request, address).map(|mut r| {
             r.body.truncate(max_body.saturating_add(1));
@@ -151,6 +161,7 @@ impl PinnedTransport for MemoryPinnedTransport {
             request,
             address,
             max_body,
+            timeout,
         });
         async move { answer }
     }
@@ -191,16 +202,24 @@ mod tests {
             headers: vec![],
             body: vec![],
         };
-        let got = net.request_to(request.clone(), address, 3).await.unwrap();
+        let second = Duration::from_secs(1);
+        let got = net
+            .request_to(request.clone(), address, 3, second)
+            .await
+            .unwrap();
         assert_eq!(got.body, b"0123");
-        let whole = net.request_to(request.clone(), address, 10).await.unwrap();
+        let whole = net
+            .request_to(request.clone(), address, 10, second)
+            .await
+            .unwrap();
         assert_eq!(whole.body, b"0123456789");
         assert_eq!(
             net.requests()[0],
             PinnedRequest {
                 request,
                 address,
-                max_body: 3
+                max_body: 3,
+                timeout: second,
             }
         );
         assert!(format!("{net:?}").starts_with("MemoryPinnedTransport"));

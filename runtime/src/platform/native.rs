@@ -204,59 +204,72 @@ impl PinnedTransport for NativeTransport {
     /// connector skips its resolver for an IP literal, so a literal that
     /// isn't `address` is refused before anything is dialled. A client of
     /// its own, dropped with its connection when the call ends, so none is
-    /// reused.
+    /// reused. `timeout` is `tokio`'s, around all of it.
     fn request_to(
         &self,
         request: HttpRequest,
         address: IpAddr,
         max_body: usize,
+        timeout: Duration,
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
         let tls = Arc::clone(&self.tls);
         async move {
-            let uri: hyper::Uri = request.url.parse().map_err(|e| failed(&e))?;
-            let host = uri.host().unwrap_or_default();
-            let literal = host.trim_start_matches('[').trim_end_matches(']');
-            if literal.parse::<IpAddr>().is_ok_and(|ip| ip != address) {
-                return Err(TransportError::Request(
-                    "the URL names another address".into(),
-                ));
-            }
-            let pinned = tower::service_fn(move |_: Name| async move {
-                Ok::<_, std::io::Error>(std::iter::once(SocketAddr::new(address, 0)))
-            });
-            let mut tcp = HttpConnector::new_with_resolver(pinned);
-            tcp.enforce_http(false);
-            tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
-            let https = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_tls_config((*tls).clone())
-                .https_or_http()
-                .enable_http1()
-                .wrap_connector(tcp);
-            let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
-            let response = client
-                .request(hyper_request(request)?)
+            tokio::time::timeout(timeout, exchange(&tls, request, address, max_body))
                 .await
-                .map_err(|e| failed(&e))?;
-            let status = response.status().as_u16();
-            let headers = headers_of(&response);
-            let mut stream = response.into_body();
-            let mut body = Vec::new();
-            while body.len() <= max_body {
-                let Some(frame) = stream.frame().await else {
-                    break;
-                };
-                if let Ok(data) = frame.map_err(|e| failed(&e))?.into_data() {
-                    body.extend_from_slice(&data);
-                }
-            }
-            body.truncate(max_body.saturating_add(1));
-            Ok(HttpResponse {
-                status,
-                headers,
-                body,
-            })
+                .map_err(|_| TransportError::TimedOut)?
         }
     }
+}
+
+/// One request to `address` and its answer, the body cut past `max_body`.
+async fn exchange(
+    tls: &rustls::ClientConfig,
+    request: HttpRequest,
+    address: IpAddr,
+    max_body: usize,
+) -> Result<HttpResponse, TransportError> {
+    let uri: hyper::Uri = request.url.parse().map_err(|e| failed(&e))?;
+    let host = uri.host().unwrap_or_default();
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    if literal.parse::<IpAddr>().is_ok_and(|ip| ip != address) {
+        return Err(TransportError::Request(
+            "the URL names another address".into(),
+        ));
+    }
+    let pinned = tower::service_fn(move |_: Name| async move {
+        Ok::<_, std::io::Error>(std::iter::once(SocketAddr::new(address, 0)))
+    });
+    let mut tcp = HttpConnector::new_with_resolver(pinned);
+    tcp.enforce_http(false);
+    tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls.clone())
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(tcp);
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+    let response = client
+        .request(hyper_request(request)?)
+        .await
+        .map_err(|e| failed(&e))?;
+    let status = response.status().as_u16();
+    let headers = headers_of(&response);
+    let mut stream = response.into_body();
+    let mut body = Vec::new();
+    while body.len() <= max_body {
+        let Some(frame) = stream.frame().await else {
+            break;
+        };
+        if let Ok(data) = frame.map_err(|e| failed(&e))?.into_data() {
+            body.extend_from_slice(&data);
+        }
+    }
+    body.truncate(max_body.saturating_add(1));
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 fn failed(e: &(dyn std::error::Error + 'static)) -> TransportError {
