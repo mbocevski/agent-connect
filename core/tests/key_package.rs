@@ -289,7 +289,13 @@ fn non_ac_credential_identity_is_rejected() {
 fn missing_capabilities_are_rejected() {
     let (_, m) = mallory(19);
     let spec = Spec {
-        caps: Capabilities::builder().ciphersuites(vec![CS]).build(),
+        // Basic credentials, so that only the extensions are missing:
+        // OpenMLS 0.10 no longer defaults the credential types, and won't
+        // build a leaf whose credential its capabilities leave out.
+        caps: Capabilities::builder()
+            .ciphersuites(vec![CS])
+            .credentials(vec![CredentialType::Basic])
+            .build(),
         leaf_exts: Extensions::empty(),
         ..honest(&m)
     };

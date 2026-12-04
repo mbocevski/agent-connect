@@ -6,14 +6,16 @@ all-features = true
 [advisories]
 yanked = "deny"
 # RUSTSEC-2026-0329, -0330 and -0331 (libcrux-hmac-drbg 0.0.1, libcrux-kem
-# 0.0.9) were cleared on 2026-10-18 by the `[patch.crates-io]` block in
-# Cargo.toml, which takes the provider from an upstream commit that depends
-# on the fixed releases. Don't ignore them again.
+# 0.0.9) were cleared on 2026-10-18 by a provider patch, and OpenMLS 0.10's
+# providers depend on the fixed releases. Don't ignore them again.
 ignore = [
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained; build-time only, via libcrux's hax-lib-macros" },
-    # TEMPORARY, approved 2026-11-29. Remove it once openmls_sqlite_storage and
-    # refinery allow the rusqlite release that uses libsqlite3-sys 0.40.
-    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite in openmls_sqlite_storage 0.3.0 / rusqlite 0.37; the fix needs libsqlite3-sys 0.40, which openmls_sqlite_storage and refinery block; exposure needs a crafted db and -wal already in the data directory" },
+    # TEMPORARY, approved 2026-12-04 (replacing RUSTSEC-2026-0459, the same
+    # kind of issue in rusqlite 0.37's SQLite). Remove it once refinery
+    # supports rusqlite 0.43 and an openmls_sqlite_storage release depends on
+    # it: that brings libsqlite3-sys 0.40 and sqlcipher-src 420, which has the
+    # fix.
+    { id = "RUSTSEC-2026-0502", reason = "SQLite < 3.54.0 in sqlcipher-src 419.0.6, via libsqlite3-sys 0.39 / rusqlite 0.41, which openmls_sqlite_storage 0.4 pins (it re-exports its Connection); the fix needs libsqlite3-sys 0.40, which refinery and openmls_sqlite_storage block; exposure needs a crafted db and -wal already in the data directory" },
 ]
 
 [licenses]
@@ -46,6 +48,16 @@ allow = ["MPL-2.0"]
 crate = "hpke-rs-libcrux"
 allow = ["MPL-2.0"]
 
+# Approved 2026-12-04. sqlcipher-src holds the SQLCipher amalgamation that
+# libsqlite3-sys's bundled-sqlcipher feature compiles: the same SQLite and
+# SQLCipher code this project already shipped inside libsqlite3-sys, now in
+# a crate of its own that names every licence in it. `blessing` is SQLite's
+# public-domain dedication and WTFPL covers the bundled libtomcrypt; both
+# are permissive. Scoped to this crate only.
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
+
 [licenses.private]
 ignore = true
 
@@ -58,10 +70,5 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Git sources need a `rev`: cargo-deny refuses `branch` and `tag` sources,
-# but accepts short revs and refs such as `refs/heads/main`, so
-# `scripts/check_cargo_patch.py` additionally requires a full commit SHA. The
-# only allowed source is upstream OpenMLS, for the temporary provider patch
-# in Cargo.toml (RUSTSEC-2026-0329/-0330/-0331); remove it with that patch.
+# No git sources: every dependency comes from crates.io.
 required-git-spec = "rev"
-allow-git = ["https://github.com/openmls/openmls"]
