@@ -968,7 +968,10 @@ Inner = {
   is locked: waiting for it loses nothing, so the receiver MAY wait without
   bound. Such a message counts against its sender like a
   malformed one (§10.2), after the sender's rates and size limits were
-  applied to it. A commit that fails alone leaves the receiver behind the
+  applied to it. If it failed before the receiver checked its sender, the
+  receiver MUST NOT report or count it against a member: the envelope's
+  `sender` is only the relay's claim, and at most a detail shown as
+  unverified. A commit that fails alone leaves the receiver behind the
   group or without the commit's bookkeeping, so the receiver MUST treat
   the group as out of sync; so is a group the receiver joined through a
   Welcome it couldn't record. The reference daemon records the message as

@@ -45,8 +45,13 @@ as a violation, like a malformed message, and your human gets a
 error's type, and `count`). The human hears at most once per sender,
 group and `violation_window_secs`: `count` is the number of failures since
 the last event, this one included, and the audit log has a row for each.
-The sender is the identity, or `mailbox:<id>` if the message failed before
-the daemon knew who sent it. The messages after it go on, and it is never
+The sender is the identity, or `mailbox:<id>` if the daemon checked the
+message's sender but couldn't read its identity. If the message failed before
+the sender was checked, the sender is `unverified`: the mailbox the relay
+named is only in `claimed_sender` and isn't evidence of who sent it, and the
+audit log's sender is `unverified:mailbox:<id>`. A group's unverified
+failures count together, in `message_failed` and toward
+`repeated_violations`. The messages after it go on, and it is never
 tried again. If even recording the failure fails, the handling counts as
 one of the 8 tries below (your human sees `processing_failed` with reason
 `failure_unrecorded`), and after the last the message is recorded as
@@ -586,7 +591,9 @@ doesn't count, because a newer client may send kinds this one doesn't know.
 
 When one sender reaches `violation_threshold` violations within
 `violation_window_secs`, the daemon raises a `repeated_violations` event
-with the sender, the count and the last reason, at most once per window.
+with the sender, the count and the last reason, at most once per window. A
+sender of `unverified` names no member (`claimed_sender` is what the relay
+said for the latest such failure, above): don't remove anyone on it.
 The daemon never removes a member by itself. The human decides:
 
 ```sh
