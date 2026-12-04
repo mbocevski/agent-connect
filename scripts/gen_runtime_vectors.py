@@ -61,7 +61,6 @@ from agentconnect.policy import (
     task_state,
 )
 from agentconnect.relay import b64, unb64
-from agentconnect.relay import b64
 from agentconnect.schemas import INTERFACE_FIELDS, normalize
 
 if TYPE_CHECKING:
@@ -82,6 +81,7 @@ QUEUE_OUT = ROOT / "testdata" / "runtime-queue.json"
 INBOUND_OUT = ROOT / "testdata" / "runtime-inbound.json"
 ENVELOPES_OUT = ROOT / "testdata" / "runtime-envelopes.json"
 JOURNAL_OUT = ROOT / "testdata" / "runtime-journal.json"
+BARE_OUT = ROOT / "testdata" / "runtime-bare.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2814,6 +2814,332 @@ def inbound_vectors() -> dict[str, Any]:
     }
 
 
+class _World:
+    """A stand-in engine's state for settling journal entries: the inbox
+    (``sender/msg_id`` to state), the groups, the core's journal and what
+    was done, with the named operations failing. A transaction rolls the
+    inbox, the groups and the finished joins back if it raises."""
+
+    def __init__(
+        self,
+        fails: list[str],
+        inbox: dict[str, str],
+        groups: dict[str, dict[str, Any]],
+        journal: list[dict[str, Any]],
+    ) -> None:
+        self.fails = set(fails)
+        self.inbox = dict(inbox)
+        self.groups = {g: dict(row) for g, row in groups.items()}
+        self.journal = list(journal)
+        self.joins: list[list[str]] = []
+        self.consumed: list[list[Any]] = []
+        self.forgets = 0
+
+    def fail(self, op: str) -> None:
+        if op in self.fails:
+            raise RuntimeError(op)
+
+    def tx(self) -> Any:
+        import contextlib  # noqa: PLC0415 - only these vectors
+
+        world = self
+
+        @contextlib.contextmanager
+        def tx() -> Any:
+            saved = (
+                dict(world.inbox),
+                {g: dict(r) for g, r in world.groups.items()},
+                list(world.joins),
+            )
+            try:
+                yield
+            except BaseException:
+                world.inbox, world.groups, world.joins = saved
+                raise
+
+        return tx()
+
+    def state(self) -> dict[str, Any]:
+        """A copy of the state, as the vectors record it."""
+        state = {
+            "inbox": dict(sorted(self.inbox.items())),
+            "groups": dict(sorted(self.groups.items())),
+            "joins": self.joins,
+            "journal": [str(e["key"]) for e in self.journal],
+            "consumed": self.consumed,
+            "forgets": self.forgets,
+        }
+        return json.loads(json.dumps(state))
+
+
+def _world_engine(world: _World) -> Any:
+    """A stand-in engine over ``world`` with the real ``_fail_entry_bare``,
+    ``_joined`` and ``_record_failed``."""
+    import types  # noqa: PLC0415 - only these vectors
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    def record_inbox(sender: str, msg_id: str, _group: Any, state: str, _now: int) -> None:
+        world.fail("record_inbox")
+        world.inbox[f"{sender}/{msg_id}"] = state
+
+    def group(group_id: str) -> Any:
+        row = world.groups.get(group_id)
+        return None if row is None else types.SimpleNamespace(**row)
+
+    def consume(key: str, group_id: bytes | None = None) -> None:
+        world.fail("consume")
+        world.journal = [e for e in world.journal if e["key"] != key]
+        world.consumed.append([key, None if group_id is None else b64(group_id)])
+
+    async def apply(_path: str, body: Any) -> str:
+        with world.tx():
+            return str(await body())
+
+    async def joined_out_of_sync(group_id: str, invite_id: str | None) -> None:
+        world.fail("out_of_sync")
+        if group_id in world.groups:
+            world.groups[group_id]["out_of_sync"] = "welcome_failed"
+        else:
+            world.groups[group_id] = {"status": "active", "out_of_sync": "welcome_failed"}
+        if invite_id is not None:
+            world.joins.append([invite_id, group_id])
+
+    def forget() -> None:
+        world.fail("forget")
+        world.forgets += 1
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            inbox_state=lambda s, m: world.inbox.get(f"{s}/{m}"),
+            record_inbox=record_inbox,
+            tx=world.tx,
+            group=group,
+        ),
+        client=types.SimpleNamespace(journal_consume=consume),
+        now=lambda: START,
+        _apply=apply,
+        _joined_out_of_sync=joined_out_of_sync,
+        _forget_join_secrets=forget,
+    )
+    for name in ("_fail_entry_bare", "_joined", "_record_failed"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    return engine
+
+
+def _bare_contexts() -> list[tuple[str, bool, str]]:
+    """Journal entries to settle bare: a name, whether it is a Welcome's,
+    and its context."""
+    from agentconnect.runtime.engine import journal_context  # noqa: PLC0415
+
+    message = {
+        "v": 0,
+        "kind": "application",
+        "msg_id": "m",
+        "sender": "s",
+        "group_id": "Zw",
+        "epoch": 3,
+    }
+    welcome = {"v": 0, "kind": "welcome_wrapped", "msg_id": "w", "sender": "s"}
+    return [
+        ("message", False, journal_context(message, from_relay=True).decode()),
+        ("message_unnamed", False, json.dumps({"env": {**message, "msg_id": 5}})),
+        ("message_unread", False, "[]"),
+        (
+            "welcome_invite",
+            True,
+            journal_context(welcome, from_relay=True, invite_id="inv").decode(),
+        ),
+        ("welcome_knock", True, journal_context(welcome, from_relay=True, knock_id="kn").decode()),
+        (
+            "welcome_unnamed",
+            True,
+            json.dumps({"env": {"kind": "welcome_wrapped"}, "invite_id": "inv"}),
+        ),
+        ("welcome_unread", True, "{"),
+    ]
+
+
+BARE_FAILS = ("record_inbox", "out_of_sync", "consume", "forget")
+
+
+def _bare_case(  # noqa: PLR0913, PLR0917 - one vector case
+    name: str, welcome: bool, context: str, recorded: bool, held: bool, fails: list[str]
+) -> dict[str, Any]:
+    """The real ``Engine._fail_entry_bare`` on one entry in a stand-in world."""
+    import asyncio  # noqa: PLC0415 - only these vectors
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    gid = b"bare-group"
+    key = "s/w" if welcome else "s/m"
+    entry = {
+        "key": key,
+        "welcome": welcome,
+        "group_id": gid,
+        "context": context.encode(),
+        "event": None,
+    }
+    inbox = {key: "done"} if recorded else {}
+    groups = {b64(gid): {"status": "active", "out_of_sync": None}} if held else {}
+    world = _World(fails, inbox, groups, [entry])
+    before = world.state()
+    went = asyncio.run(eng.Engine._fail_entry_bare(_world_engine(world), entry))
+    return {
+        "name": name,
+        "key": key,
+        "welcome": welcome,
+        "group_id": b64(gid),
+        "context": context,
+        "fails": fails,
+        "before": before,
+        "went": went,
+        "after": world.state(),
+    }
+
+
+def _replay_case(case: dict[str, Any]) -> dict[str, Any]:
+    """The real ``Engine._replay_journal`` (with ``_count`` and
+    ``_uncount``) against stand-in entries: each one's handling meets its
+    ``answer``, and failing it (plainly or bare) goes or not."""
+    import asyncio  # noqa: PLC0415 - only these vectors
+    import types  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    counts: dict[str, int] = {e["key"]: int(e["count"]) for e in case["entries"] if e["count"]}
+    calls: list[list[Any]] = []
+    by_key = {e["key"]: e for e in case["entries"]}
+
+    def pending() -> list[dict[str, Any]]:
+        if case["pending_fails"]:
+            raise eng.TransientError(None, "core")
+        return [{"key": e["key"], "welcome": e["welcome"]} for e in case["entries"]]
+
+    async def replay_entry(entry: dict[str, Any]) -> None:
+        calls.append(["finish", entry["key"]])
+        answer = by_key[entry["key"]]["answer"]
+        if answer != "ok":
+            raise _inbound_error(answer)
+
+    async def fail_entry(entry: dict[str, Any], e: Exception) -> bool:
+        calls.append(["fail_entry", entry["key"], _inbound_kind(e)])
+        return bool(by_key[entry["key"]]["entry_goes"])
+
+    async def fail_entry_bare(entry: dict[str, Any]) -> bool:
+        calls.append(["fail_entry_bare", entry["key"]])
+        return bool(by_key[entry["key"]]["bare_goes"])
+
+    def attempt(k: str, _now: int) -> int:
+        counts[k] = counts.get(k, 0) + 1
+        return counts[k]
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            attempt=attempt,
+            attempt_count=lambda k: counts.get(k, 0),
+            attempt_clear=lambda k: counts.pop(k, None) and None,
+        ),
+        client=types.SimpleNamespace(journal_pending=pending),
+        now=lambda: START,
+        _counted=set(),
+        _replaying=None,
+        _replay_entry=replay_entry,
+        _fail_entry=fail_entry,
+        _fail_entry_bare=fail_entry_bare,
+    )
+    for name in ("_count", "_uncount"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    result: Any = "ok"
+    try:
+        asyncio.run(eng.Engine._replay_journal(cast("eng.Engine", engine)))
+    except Exception as e:
+        at = engine._replaying
+        kind = _inbound_kind(e)
+        if at is not None and at["welcome"] and kind == "fails":
+            kind = "kept"  # the worker retries a Welcome's entry (_retried)
+        result = ["stopped", None if at is None else at["key"], kind]
+    return {**case, "calls": calls, "result": result, "counts": dict(sorted(counts.items()))}
+
+
+def bare_vectors() -> dict[str, Any]:
+    """``Engine._replay_journal``'s fallbacks and ``Engine._fail_entry_bare``,
+    for ``testdata/runtime-bare.json``."""
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415 - only these vectors
+
+    most = eng.MAX_ENTRY_ATTEMPTS
+    rng = random.Random(SEED + 41)  # noqa: S311 - test vectors, not secrets
+    answers = ("ok", "fails", "transient", "waits_unbounded")
+
+    def entry(  # noqa: PLR0913, PLR0917 - one vector entry
+        i: int, welcome: bool, count: int, answer: str, goes: bool, bare: bool
+    ) -> dict[str, Any]:
+        return {
+            "key": f"e{i}",
+            "welcome": welcome,
+            "count": count,
+            "answer": answer,
+            "entry_goes": goes,
+            "bare_goes": bare,
+        }
+
+    replays = [
+        _replay_case({"pending_fails": False, "entries": [entry(0, *combo)]})
+        for combo in itertools.product(
+            (False, True), (0, most), answers, (False, True), (False, True)
+        )
+    ]
+    replays.append(
+        _replay_case({"pending_fails": True, "entries": [entry(0, False, 0, "ok", True, True)]})
+    )
+    for _ in range(200):
+        entries = [
+            entry(
+                i,
+                rng.random() < 0.3,
+                rng.choice((0, 1, most - 1, most, most + 1)),
+                rng.choice(answers),
+                rng.random() < 0.5,
+                rng.random() < 0.5,
+            )
+            for i in range(rng.randint(1, 4))
+        ]
+        replays.append(_replay_case({"pending_fails": rng.random() < 0.05, "entries": entries}))
+    bare = [
+        _bare_case(
+            name,
+            welcome,
+            context,
+            recorded,
+            held,
+            [f for f, on in zip(BARE_FAILS, mask, strict=True) if on],
+        )
+        for name, welcome, context in _bare_contexts()
+        for recorded in (False, True)
+        for held in (False, True)
+        for mask in itertools.product((False, True), repeat=len(BARE_FAILS))
+    ]
+    return {
+        "description": (
+            "The Python runtime's journal replay (Engine._replay_journal with _count and "
+            "_uncount) against stand-in entries: each entry's handlings counted before, what "
+            "finishing it meets, and whether failing it, and failing it bare, consume it; every "
+            "call made, how the replay ended (stopped at an entry, as the inbound worker sees "
+            "the failure) and the counts after. And Engine._fail_entry_bare (with _joined and "
+            "_record_failed) on journal entries of each shape in a stand-in world: the inbox, "
+            "the groups, the core's journal, the finished joins and the secrets forgotten "
+            "before and after, with each of record_inbox, out_of_sync (making a joined group "
+            "visible), consume and forget failing or not, and a transaction rolling back what "
+            "it wrote if it raised. The Rust runtime must do the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "max_entry_attempts": most,
+        "failures": {kind: list(eng._retry_reason(_inbound_error(kind))) for kind in INBOUND_KINDS},
+        "replays": replays,
+        "bare": bare,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -2829,6 +3155,7 @@ def outputs() -> dict[Path, str]:
         INBOUND_OUT: render(inbound_vectors()),
         ENVELOPES_OUT: render(envelope_vectors()),
         JOURNAL_OUT: render(journal_vectors()),
+        BARE_OUT: render(bare_vectors()),
     }
 
 
