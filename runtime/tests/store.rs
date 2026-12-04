@@ -318,6 +318,74 @@ fn event_rows_the_python_store_wouldnt_write_are_refused() {
     assert_eq!(store.transaction(|tx| events::purged(tx)).unwrap().0, 0);
 }
 
+/// Event sequence numbers and marks that aren't integers, which the Python
+/// store never writes, are refused where they are read: numbering the
+/// agent's events, the notified mark, and a purge.
+#[test]
+fn event_numbers_that_arent_integers_are_refused() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            let data = agentconnect_runtime::pyjson::loads(b"{}", 4).unwrap();
+            for id in ["e-a", "e-b"] {
+                events::add(tx, None, "joined", &data, 1, id, true, false)?;
+            }
+            tx.execute(
+                "UPDATE events SET agent_seq = 'a', notified = 'x' WHERE event_id = 'e-a'",
+                &[],
+            )?;
+            tx.execute(
+                "UPDATE events SET agent_seq = 'b' WHERE event_id = 'e-b'",
+                &[],
+            )?;
+            // A database from before the agent's sequence: numbered once.
+            kv::set(tx, "schema/agent_seq", "0")
+        })
+        .unwrap();
+    let numbered = store.transaction(|tx| events::number_agent_events(tx, &[]));
+    assert!(
+        matches!(numbered, Err(StorageError::Backend(_))),
+        "{numbered:?}"
+    );
+    let notified = store.transaction(|tx| events::notified(tx, "e-a"));
+    assert!(
+        matches!(notified, Err(StorageError::Backend(_))),
+        "{notified:?}"
+    );
+    let purged = store.transaction(|tx| events::purge(tx, 0, 0));
+    assert!(
+        matches!(purged, Err(StorageError::Backend(_))),
+        "{purged:?}"
+    );
+}
+
+/// A purge of events no agent sees moves only the human's purge mark, and
+/// a feed purge never moves its mark back.
+#[test]
+fn purge_marks_move_only_forward_and_only_for_what_went() {
+    let (_dir, store) = open();
+    let (marks, feed_mark) = store
+        .transaction(|tx| {
+            tx.execute("DELETE FROM events", &[])?;
+            let data = agentconnect_runtime::pyjson::loads(b"{}", 4).unwrap();
+            for id in ["e-a", "e-b"] {
+                events::add(tx, None, "joined", &data, 1, id, false, false)?;
+            }
+            let before = events::purged(tx)?;
+            events::purge(tx, 0, 0)?;
+            let after = events::purged(tx)?;
+            kv::set(tx, "feed_purged", "1000000")?;
+            let p = agentconnect_runtime::pyjson::loads(b"{}", 4).unwrap();
+            queue::feed_add(tx, Audience::Agent, "k-mark", None, &p, 1, 0)?;
+            Ok(((before, after), queue::feed_purged(tx, Audience::Agent)?))
+        })
+        .unwrap();
+    let ((was_seq, was_agent), (seq, agent)) = marks;
+    assert!(seq > was_seq, "the events went");
+    assert_eq!(agent, was_agent, "no agent event went");
+    assert_eq!(feed_mark, 1_000_000);
+}
+
 /// Queued and fed payloads, and feed marks, the Python store wouldn't write
 /// are refused.
 #[test]
