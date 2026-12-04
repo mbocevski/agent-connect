@@ -2258,5 +2258,15 @@
 {"env":{"v":0,"kind":"join_request","msg_id":"m","sender":"ac:v0:a","ct":"Y3Q","group_id":"g","to":["t","tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"]},"problem":null},
 {"env":{"v":0,"kind":"knock","msg_id":"m","sender":"ac:v0:aaaaaaaa","ct":"Y3Q","door_id":"MdmPmAOSH1vKdS2uWAWzeQ"},"problem":null},
 {"env":{"v":0,"kind":"application","msg_id":{"remove":[1]},"sender":"ac:v0:a","ct":"Y3Q","group_id":"g","epoch":289286891797},"problem":"ids"}
+],
+"senders": [
+{"env":{"kind":"application","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"ac:v0:s","unchecked_sender":"unchecked:ac:v0:s","journal_key":"ac:v0:s/m"},
+{"env":{"kind":"commit","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"ac:v0:s","unchecked_sender":"unchecked:ac:v0:s","journal_key":"ac:v0:s/m"},
+{"env":{"kind":"join_request","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"join:ac:v0:s","unchecked_sender":"join:ac:v0:s","journal_key":"join:ac:v0:s/m"},
+{"env":{"kind":"knock","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"knock:ac:v0:s","unchecked_sender":"knock:ac:v0:s","journal_key":"knock:ac:v0:s/m"},
+{"env":{"kind":"proposal","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"ac:v0:s","unchecked_sender":"unchecked:ac:v0:s","journal_key":"ac:v0:s/m"},
+{"env":{"kind":"welcome_wrapped","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"welcome:ac:v0:s","unchecked_sender":"welcome:ac:v0:s","journal_key":"welcome:ac:v0:s/m"},
+{"env":{"kind":"other","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"ac:v0:s","unchecked_sender":"unchecked:ac:v0:s","journal_key":"ac:v0:s/m"},
+{"env":{"sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"ac:v0:s","unchecked_sender":"unchecked:ac:v0:s","journal_key":"ac:v0:s/m"}
 ]
 }

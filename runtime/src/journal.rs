@@ -39,6 +39,8 @@ pub enum Step {
         env: Map<String, Value>,
         /// The knock it answers.
         knock_id: String,
+        /// The sender its row and entry are keyed by ([`entry_sender`]).
+        sender: String,
     },
     /// An invite's Welcome: the join is finished.
     Welcome {
@@ -47,6 +49,8 @@ pub enum Step {
         /// The invite, as Python's `str()` spells what the context holds
         /// (`"None"` when it holds none).
         invite_id: String,
+        /// The sender its row and entry are keyed by ([`entry_sender`]).
+        sender: String,
     },
     /// A group message: its result is recorded, marked replayed.
     Message {
@@ -86,9 +90,31 @@ fn py_str(v: Option<&Value>) -> String {
     }
 }
 
-/// What finishing an entry with this `context` takes (`_replay_entry`).
+/// The sender a Welcome's journal entry `key` for `env` is keyed by
+/// (`entry_sender`): an older runtime journalled it, and recorded its row,
+/// under the envelope's sender alone. Every other entry is keyed by
+/// [`envelope::inbox_sender`].
 #[must_use]
-pub fn step(context: &[u8], welcome: bool) -> Step {
+pub fn entry_sender(key: &str, env: &Value) -> String {
+    let sender = envelope::inbox_sender(env);
+    let msg_id = envelope::msg_id(env);
+    let legacy = env
+        .get("sender")
+        .and_then(Value::as_str)
+        .unwrap_or("None")
+        .to_owned();
+    if key != envelope::journal_key(&sender, &msg_id)
+        && key == envelope::journal_key(&legacy, &msg_id)
+    {
+        return legacy;
+    }
+    sender
+}
+
+/// What finishing the entry `key` with this `context` takes
+/// (`_replay_entry`).
+#[must_use]
+pub fn step(key: &str, context: &[u8], welcome: bool) -> Step {
     let Ok(Value::Object(ctx)) = limits::loads(context, MAX_PAYLOAD_DEPTH) else {
         return Step::Drop;
     };
@@ -102,15 +128,18 @@ pub fn step(context: &[u8], welcome: bool) -> Step {
     }
     let env = env.clone();
     if welcome {
+        let sender = entry_sender(key, &Value::Object(env.clone()));
         if let Some(Value::String(knock_id)) = ctx.get("knock_id") {
             return Step::KnockWelcome {
                 env,
                 knock_id: knock_id.clone(),
+                sender,
             };
         }
         return Step::Welcome {
             env,
             invite_id: py_str(ctx.get("invite_id")),
+            sender,
         };
     }
     let from = ctx.get("from_relay");
@@ -187,7 +216,7 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
             continue;
         }
         let welcome = journal.welcome(&entry);
-        let step = step(journal.context(&entry), welcome);
+        let step = step(&key, journal.context(&entry), welcome);
         match journal.finish(&entry, step).await {
             Ok(()) => counter.uncount(Some(&key)),
             Err(failure)
@@ -239,11 +268,14 @@ pub fn joined(welcome: bool, group_id: &[u8], context: &[u8]) -> Option<(String,
 /// [`Bare::atomically`] call are made in one transaction, or none is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Write {
-    /// The message is marked failed in the inbox, unless it is recorded
-    /// already (`_record_failed`).
+    /// The message is marked failed in the inbox under `row`, unless it
+    /// is recorded already under `sender` or `row` (`_record_failed`).
     RecordFailed {
-        /// Its sender.
+        /// The sender its key is made of ([`envelope::inbox_sender`]).
         sender: String,
+        /// The sender its row is recorded under: `sender` once the core
+        /// checked it, else [`envelope::unchecked_sender`].
+        row: String,
         /// Its id.
         msg_id: String,
         /// The group it names, if it names one as a string.
@@ -317,9 +349,12 @@ pub async fn fail_entry_bare<B: Bare>(host: &B, entry: &B::Entry) -> bool {
     };
     let named = match &env {
         Some(Value::Object(env)) => match (env.get("sender"), env.get("msg_id")) {
-            (Some(Value::String(sender)), Some(Value::String(msg_id))) => {
+            (Some(Value::String(_)), Some(Value::String(msg_id))) => {
+                // Journalled, so the core checked its sender: its own key.
+                let sender = envelope::inbox_sender(&Value::Object(env.clone()));
                 Some(Write::RecordFailed {
-                    sender: sender.clone(),
+                    row: sender.clone(),
+                    sender,
                     msg_id: msg_id.clone(),
                     group_id: env
                         .get("group_id")

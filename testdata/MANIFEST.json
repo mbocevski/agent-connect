@@ -104,7 +104,7 @@
       "suites": ["rust", "python"]
     },
     "runtime-envelopes.json": {
-      "description": "Engine._envelope_problem (SPEC 7.1) on envelopes of each kind with each field removed or swapped for odd values, and on random envelopes: the reason, or null. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/envelope_vectors.rs).",
+      "description": "Engine._envelope_problem (SPEC 7.1) on envelopes of each kind with each field removed or swapped for odd values, and on random envelopes: the reason, or null; and the key spaces (inbox_sender, unchecked_sender, journal_key) of an envelope of each kind. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/envelope_vectors.rs).",
       "suites": ["rust", "python"]
     },
     "runtime-events.json": {
@@ -120,7 +120,7 @@
       "suites": ["rust", "python"]
     },
     "runtime-journal.json": {
-      "description": "Engine._replay_entry's reading of a journal entry's context (ADR-004): contexts journal_context writes for each kind, from the relay or confirmed, with an invite or a knock, and ones with fields swapped, missing or not JSON objects, for a Welcome's entry and a message's: the step it took (drop, knock_welcome, welcome or message) and its arguments. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/journal_vectors.rs).",
+      "description": "Engine._replay_entry's reading of a journal entry's context (ADR-004): contexts journal_context writes for each kind, from the relay or confirmed, with an invite or a knock, and ones with fields swapped, missing or not JSON objects, for a Welcome's entry and a message's: the step it took (drop, knock_welcome, welcome or message) and its arguments; a Welcome's entry under a key no runtime writes, its own and an older daemon's (entry_sender). Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/journal_vectors.rs).",
       "suites": ["rust", "python"]
     },
     "runtime-json.json": {
