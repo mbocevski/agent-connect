@@ -7,7 +7,12 @@ at most ``T`` apart. A beacon received at ``r`` (this instance's wall clock,
 unix seconds) with signed time ``at`` counts from ``min(r, at + S)`` for
 ``2T``, where ``S = T / 2``; one dated later than ``r + S`` doesn't count and
 the human is told. The window spans epochs: no grace period when one
-begins.
+begins, and credit earned before an epoch change keeps its ``2T``. But a
+beacon sealed in an epoch older than the group's current one earns new credit
+only within ``S`` of this instance entering its current epoch, for beacons in
+flight across a commit: a member the relay moved on alone (a forged
+``accepted``, SPEC 8.3) still reads the others' old-epoch beacons in the
+grace window, and they mustn't keep it fresh.
 
 Only countable identities count: the members when this instance was last
 fresh. A newcomer becomes countable once, in the epoch of its Add or later,
@@ -67,6 +72,9 @@ class _State:
     stale: bool = True
     # Identities whose clock was told to be ahead, until a beacon of theirs counts.
     ahead: set[str] = field(default_factory=set)
+    # The epoch this instance is in and when it entered it (unix seconds),
+    # for the old-epoch allowance (SPEC 9.5).
+    entered: tuple[int, float] | None = None
     # Transitions so far: each one's event cause.
     turns: int = 0
 
@@ -82,6 +90,7 @@ class _State:
                 "stale": self.stale,
                 "ahead": sorted(self.ahead),
                 "turns": self.turns,
+                "entered": None if self.entered is None else list(self.entered),
             },
             sort_keys=True,
         )
@@ -97,6 +106,9 @@ class _State:
             stale=bool(d["stale"]),
             ahead=set(d.get("ahead", [])),
             turns=int(d.get("turns", 0)),
+            entered=None
+            if d.get("entered") is None
+            else (int(d["entered"][0]), float(d["entered"][1])),
         )
 
 
@@ -327,6 +339,8 @@ class FreshnessService:
                     ahead_secs=int(at - now),
                 )
             return
+        if epoch < group.epoch and not self._in_flight(group, state, now, skew):
+            return  # SPEC 9.5: old-epoch traffic past the allowance
         until = min(now, at + skew) + 2 * interval
         if until <= now:
             return  # signed too long ago: held back, or a clock far behind
@@ -341,6 +355,27 @@ class FreshnessService:
                         del state.newcomers[newcomer]
                         state.countable.add(newcomer)
         await self._settle(group, state, now)
+
+    def _in_flight(self, group: GroupRow, state: _State, now: float, allowance: float) -> bool:
+        """Whether a beacon sealed in an epoch older than the group's still
+        earns credit: within ``allowance`` (``S``) of this instance entering
+        its current epoch. A state from before this rule has no entry time:
+        it is taken as now, and kept."""
+        if state.entered is None or state.entered[0] != group.epoch:
+            state.entered = (group.epoch, now)
+            self._save(group.group_id, state)
+        return now <= state.entered[1] + allowance
+
+    def entered_epoch(self, group_id: str, epoch: int) -> None:
+        """This instance is in ``epoch`` now: the old-epoch allowance runs
+        from here (SPEC 9.5). Called wherever the group's epoch moves, a
+        commit whose effects failed included, so the first-beacon fallback
+        of :meth:`_in_flight` never stands in for a real entry."""
+        state = self._load(group_id)
+        if state is None or (state.entered is not None and state.entered[0] == epoch):
+            return
+        state.entered = (epoch, self._now())
+        self._save(group_id, state)
 
     async def after_commit(self, group_id: str, summary: dict[str, Any], joined: list[str]) -> None:
         """After a merged commit: its newcomers wait to count, and a policy
@@ -377,6 +412,8 @@ class FreshnessService:
         state.countable -= newcomers
         state.newcomers = {n: v for n, v in state.newcomers.items() if n in present}
         epoch = int(summary["epoch"])
+        if state.entered is None or state.entered[0] != epoch:
+            state.entered = (epoch, self._now())
         for n in newcomers:
             state.newcomers.setdefault(n, (epoch, set()))
         if started:
