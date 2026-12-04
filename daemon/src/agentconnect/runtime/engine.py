@@ -2225,6 +2225,9 @@ class Engine:
                 LOG.warning("inbox_purge_skipped", error=type(e).__name__)
             else:
                 self.store.purge_settled_inbox(now - HOP_MEMORY_SECS, keep=pending)
+            # Held messages, join approvals and sends, once settled, on the
+            # same horizon (Store.purge_settled says what stays).
+            self.store.purge_settled(now - HOP_MEMORY_SECS)
 
     def hidden_from_agent(self, group_id: str | None) -> bool:
         """Whether the agent can't see this group: an approved knock's group

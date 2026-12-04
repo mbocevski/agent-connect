@@ -509,6 +509,14 @@ cancels): the hold ends, audited as `cancelled`, and the send fails with
 code `cancelled`. A rejected outbound message raises `send_failed` with code
 `rejected`, so the agent knows it was never sent.
 
+A decided or expired hold is kept 7 days, then deleted; the audit log
+keeps its record for `policy.audit_retention_days`. So are decided join
+requests once their invite is no longer open, unless a connection a rule
+made still names one, and the record of this daemon's own sends. When the
+daemon leaves a group or is removed from it, the group's held messages and
+join requests go at once. Nothing waiting for you is ever deleted this
+way.
+
 A held message waits `approval_ttl_secs` (default one hour). After that it
 is dropped without telling the sender, and the daemon raises
 `held_expired` (and `send_failed` with code `expired` for an outbound one).

@@ -1341,6 +1341,7 @@ class Store:
         but this instance was ever in, such as a failed knock approval's)."""
         with self.tx():
             self.delete_group_data(group_id)
+            self._delete_group_keys(group_id, self.REJOIN_KEYS)
             self._db.execute("DELETE FROM groups WHERE group_id = ?", (group_id,))
 
     def bump_messages(self, group_id: str) -> None:
@@ -1584,11 +1585,39 @@ class Store:
             "DELETE FROM floor_writes WHERE group_id = ? AND epoch < ?", (group_id, before_epoch)
         )
 
+    #: ``kv`` keys ``{prefix}/{group_id}`` (and, for ``trigger_from``,
+    #: ``/{sender}`` after it) that hold a group's state while it runs.
+    GROUP_KEYS = (
+        "close_pending",
+        "card_held",
+        "trigger_msg",
+        "trigger_hop",
+        "trigger_from",
+        "loop_paused",
+        "introductions/agent_sent",
+        "leaving",
+        "leaving_since",
+        "leave_blocked",
+        "leave_seen",
+    )
+    #: Kept while the group's row stays, for a rejoin's check (SPEC 9.1).
+    REJOIN_KEYS = ("group_creator", "group_roster")
+
+    def _delete_group_keys(self, group_id: str, prefixes: Sequence[str]) -> None:
+        for prefix in prefixes:
+            key = f"{prefix}/{group_id}"
+            self._db.execute(
+                "DELETE FROM kv WHERE key = ? OR substr(key, 1, length(?) + 1) = ? || '/'",
+                (key, key, key),
+            )
+
     def delete_group_data(self, group_id: str) -> None:
-        """Forget a group's members, cards and safety settings; its held
-        messages are dropped. Audit rows, transcript entries and the ended
+        """Forget a group's members, cards, safety settings, held messages,
+        join approvals and per-group keys (:data:`GROUP_KEYS`); its held
+        inbox rows are dropped. Audit rows, transcript entries and the ended
         connections rules made stay until their retention ends (the human's
-        ``approvals list``); a connection still live goes with the group."""
+        ``approvals list``), and so do the approvals those connections name;
+        a connection still live goes with the group."""
         with self.tx() as db:
             db.execute(
                 "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",
@@ -1617,11 +1646,13 @@ class Store:
                 "WHERE group_id = ? AND state = 'held'",
                 (group_id,),
             )
+            db.execute("DELETE FROM held WHERE group_id = ?", (group_id,))
             db.execute(
-                "UPDATE held SET status = 'dropped', payload = NULL "
-                "WHERE group_id = ? AND status = 'pending'",
+                "DELETE FROM approvals WHERE group_id = ? "
+                "AND request_id NOT IN (SELECT request_id FROM auto_connections)",
                 (group_id,),
             )
+            self._delete_group_keys(group_id, self.GROUP_KEYS)
 
     # -- safety policy (agentconnect.policy) ----------------------------------
 
@@ -3507,6 +3538,37 @@ class Store:
                 (before, keys),
             )
         return int(cur.rowcount)
+
+    def purge_settled(self, before: int) -> None:
+        """Retire rows settled before ``before``:
+
+        * held messages decided or expired (the audit log keeps the record);
+        * join approvals in a final state whose invite is no longer open (an
+          open invite counts its approved ones as uses, and remembers their
+          request ids against replays) and that no connection a rule made
+          names (it reads the approved instance for as long as it lives);
+        * outbox rows sent or failed, except a floor grant still waiting to
+          be confirmed (``FloorService.reconcile`` reads its row).
+
+        Pending held messages and approvals, and queued sends, are never
+        retired here."""
+        with self.tx():
+            self._db.execute(
+                "DELETE FROM held WHERE status != 'pending' AND created_at < ?", (before,)
+            )
+            self._db.execute(
+                "DELETE FROM approvals WHERE status IN ('approved', 'rejected', 'expired', "
+                "'failed') AND received_at < ? "
+                "AND invite_id NOT IN (SELECT invite_id FROM invites WHERE status = 'open') "
+                "AND request_id NOT IN (SELECT request_id FROM auto_connections)",
+                (before,),
+            )
+            self._db.execute(
+                "DELETE FROM outbox WHERE state != 'queued' AND created_at < ? "
+                "AND COALESCE(json_extract(payload, '$.msg_id'), '') NOT IN "
+                "(SELECT j.key FROM floor_state f, json_each(f.state, '$.pending') j)",
+                (before,),
+            )
 
     def forget_hops(self, before: int) -> None:
         self._db.execute("DELETE FROM hops WHERE at < ?", (before,))
