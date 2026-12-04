@@ -40,18 +40,24 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 import agentconnect_core as ac
-from agentconnect.config import DirectoryConfig
+from agentconnect.config import ConfigError, DirectoryConfig, _directory_url
 from agentconnect.directory_client import (
     DIRECTORY_CODES,
     MAX_ANSWER_BYTES,
     OWNER_STATES,
+    REQUEST_TIMEOUT_SECS,
     TRANSIENT_CODES,
     DirectoryClient,
     DirectoryError,
     clean_detail,
     owner_state,
 )
-from agentconnect.ownerfile import public_addresses
+from agentconnect.ownerfile import (
+    FETCH_TIMEOUT_SECS,
+    HTTPS_PORT,
+    OwnerFileFetcher,
+    public_addresses,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -467,9 +473,211 @@ def address_cases(rng: random.Random) -> list[dict[str, Any]]:
     return cases
 
 
+class _Pinned:
+    """The resolver and the pinned dial, recorded: what was looked up, which
+    address was dialled, the request sent, and the answer as the client saw
+    it."""
+
+    def __init__(self, names: dict[str, list[str]], answer: dict[str, Any] | None) -> None:
+        self.names, self.answer = names, answer
+        self.seen: dict[str, Any] = {"lookups": [], "dialled": None, "request": None}
+
+    async def resolver(self, name: str, port: int) -> list[str]:
+        self.seen["lookups"].append([name, port])
+        found = self.names.get(name)
+        if found is None:
+            msg = "no such name"
+            raise OSError(msg)
+        return found
+
+    def transport_for(self, address: str) -> httpx.AsyncBaseTransport:
+        self.seen["dialled"] = address
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if self.answer is None:
+                msg = "connection refused"
+                raise httpx.ConnectError(msg)
+            self.seen["request"] = {
+                "method": request.method,
+                "url": str(request.url),
+                "headers": [
+                    [k, v] for k, v in request.headers.multi_items() if k in CHOSEN_HEADERS
+                ],
+            }
+            resp = _response(self.answer)
+            self.seen["headers"] = [[k, v] for k, v in resp.headers.multi_items()]
+            return resp
+
+        return httpx.MockTransport(handler)
+
+    def record(self, case: dict[str, Any]) -> dict[str, Any]:
+        case.update({k: self.seen[k] for k in ("lookups", "dialled", "request")})
+        if self.answer is not None and "headers" in self.seen:
+            case["answer"] = {
+                "status": self.answer["status"],
+                "headers": self.seen["headers"],
+                "body": self.answer["body"],
+                "pad": self.answer["pad"],
+            }
+        return case
+
+
+def _fetch_case(domain: str, names: dict[str, list[str]], answer: Any) -> dict[str, Any]:
+    pinned = _Pinned(names, answer)
+    fetcher = OwnerFileFetcher(resolver=pinned.resolver, transport_for=pinned.transport_for)
+    got = asyncio.run(fetcher.fetch(domain))
+    case: dict[str, Any] = {"domain": domain, "names": names}
+    case["data"] = None if got.data is None else hashlib.sha256(got.data).hexdigest()
+    case["failure"] = got.failure
+    return pinned.record(case)
+
+
+def fetch_cases(rng: random.Random) -> list[dict[str, Any]]:
+    """``OwnerFileFetcher.fetch``: domains that aren't one, names that
+    resolve to nothing public or nowhere, a refused connection, and every
+    check of the answer at its edge."""
+    owner = json.dumps({"version": 1, "identities": []}).encode()
+    good = {"example.org.": ["10.0.0.1", "8.8.8.8", "1.1.1.1"]}
+    cases = [
+        _fetch_case(d, good, _answer(200, owner))
+        for d in ("", "-bad.example", "a..b", "Example.org", "x" * 300, "1.2.3.4", "localhost")
+    ]
+    cases.append(_fetch_case("example.org", {"example.org.": ["127.0.0.1", "::1"]}, None))
+    cases.append(_fetch_case("example.org", {}, None))
+    cases.append(_fetch_case("example.org", good, None))
+    cases += [
+        _fetch_case("example.org", good, a) for a in _edge_answers(ac.MAX_OWNER_FILE_BYTES, owner)
+    ]
+    cases += [
+        _fetch_case("example.org", good, _random_answer(rng, [owner, b"{}", b"[]", b""]))
+        for _ in range(30)
+    ]
+    return cases
+
+
+def _dial_case(call: str, names: dict[str, list[str]], answer: Any) -> dict[str, Any]:
+    pinned = _Pinned(names, answer)
+    client = DirectoryClient(
+        DirectoryConfig(host="directory.example.org", keys=(), url="https://directory.example.org"),
+        resolver=pinned.resolver,
+        transport_for=pinned.transport_for,
+    )
+    listing = b'{"listing": 1}'
+    case: dict[str, Any] = {"call": call, "names": names}
+    try:
+        if call == "fetch_listing":
+            case["ok"] = hashlib.sha256(asyncio.run(client.fetch_listing("alice"))).hexdigest()
+        else:
+            sent = client.publish(listing) if call == "publish" else client.withdraw(listing)
+            case["ok"] = asyncio.run(sent)
+    except DirectoryError as e:
+        case["error"] = _error(e)
+    return pinned.record(case)
+
+
+def dial_cases() -> list[dict[str, Any]]:
+    """``DirectoryClient`` over an ``https`` directory: the name resolved
+    once, the first public address dialled; nothing public is ``blocked``,
+    a name that doesn't resolve or a refused connection ``unreachable``."""
+    host = "directory.example.org."
+    mixes: list[dict[str, list[str]]] = [
+        {host: ["10.0.0.1", "2a00:1450::1", "8.8.8.8"]},
+        {host: ["8.8.8.8", "8.8.8.8"]},
+        {host: ["127.0.0.1", "169.254.169.254"]},
+        {host: []},
+        {},
+    ]
+    cases = []
+    for call in ("publish", "withdraw", "fetch_listing"):
+        for names in mixes:
+            cases.append(_dial_case(call, names, _answer(200, b'{"seq": 1}')))
+        cases.append(_dial_case(call, mixes[0], None))
+    return cases
+
+
+DIRECTORY_URLS = [
+    "https://directory.example.org",
+    "https://directory.example.org/",
+    "https://directory.example.org:8443",
+    "HTTPS://Directory.Example.org",
+    "https://directory.example.org/v0",
+    "https://directory.example.org//",
+    "https://directory.example.org?",
+    "https://directory.example.org?x=1",
+    "https://directory.example.org#",
+    "https://directory.example.org#top",
+    "https://user@directory.example.org",
+    "https://user:pw@directory.example.org",
+    "https://:443",
+    "https:///v0",
+    "https:directory.example.org",
+    "https://directory.example.org:abc",
+    "https://localhost",
+    "https://api.localhost",
+    "https://127.0.0.1",
+    "https://10.0.0.1",
+    "https://[::1]",
+    "https://[fe80::1%25eth0]",
+    "https://[2a00:1450::1%]",
+    "https://[2a00:1450::1%a%b]",
+    "https://[1.2.3.4]",
+    "https://8.8.8.8",
+    "https://[2a00:1450::1]:8443",
+    "https://[example.org]",
+    "https://[::1",
+    "https://::1]",
+    "https://directory.example.org]",
+    "https://a[::1]",
+    "https://a[2a00:1450::1]",
+    "https://[2a00:1450::1%25eth0]",
+    "https://[2a00:1450::1]x",
+    "http://localhost:8471",
+    "http://LOCALHOST:8471/",
+    "http://api.localhost:8471",
+    "http://127.0.0.1:8471",
+    "http://127.1.2.3",
+    "http://[::1]:8471",
+    "http://[::ffff:127.0.0.1]",
+    "http://10.0.0.1:8080",
+    "http://private.example",
+    "http://8.8.8.8",
+    "http://user@localhost",
+    "ftp://directory.example.org",
+    "directory.example.org",
+    " https://directory.example.org",
+    "https://directory.example.org ",
+    "https://directory.example.org\t",
+    "https://dir\x7fectory.example.org",
+    "",
+]
+
+
+def directory_url_cases() -> list[dict[str, Any]]:
+    """``agentconnect.config._directory_url``: a directory's base URL as the
+    config takes it (normalised) or refuses it."""
+    cases = []
+    for url in DIRECTORY_URLS:
+        try:
+            cases.append({"url": url, "ok": _directory_url(url, "directory.example.org")})
+        except ConfigError:
+            cases.append({"url": url, "ok": None})
+    return cases
+
+
 def ownerfile_vectors() -> dict[str, Any]:
     rng = random.Random(SEED + 2)  # noqa: S311 - test vectors, not secrets
-    return {"public_addresses": address_cases(rng)}
+    return {
+        "limits": {
+            "fetch_timeout_secs": FETCH_TIMEOUT_SECS,
+            "request_timeout_secs": REQUEST_TIMEOUT_SECS,
+            "https_port": HTTPS_PORT,
+            "max_owner_file_bytes": ac.MAX_OWNER_FILE_BYTES,
+        },
+        "public_addresses": address_cases(rng),
+        "fetch": fetch_cases(rng),
+        "directory": dial_cases(),
+        "directory_urls": directory_url_cases(),
+    }
 
 
 # -- the store's listings and doors --------------------------------------------

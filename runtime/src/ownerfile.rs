@@ -14,10 +14,97 @@
 //! looks the name up again.
 
 use std::net::{IpAddr, Ipv6Addr};
+use std::time::Duration;
 
+use agentconnect_core::clock::Clock;
+use agentconnect_core::listing::{MAX_OWNER_FILE_BYTES, owner_file_url};
 use agentconnect_core::net::is_public_ip;
 
-use crate::platform::{HttpResponse, PinnedTransport, TransportError};
+use crate::platform::{HttpRequest, HttpResponse, PinnedTransport, Timer, TransportError};
+
+/// The whole exchange of an owner-file fetch, resolution included.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// An owner file is fetched over HTTPS on this port only.
+pub const HTTPS_PORT: u16 = 443;
+
+/// An owner file's bytes, or why there are none: `blocked`,
+/// `unreachable`, `timeout`, `redirect`, `status`, `content_type`,
+/// `encoding`, `too_large` or `bad_domain`. Any failure counts as a failed
+/// fetch (SPEC §13.2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerFetch {
+    /// The file, as fetched.
+    pub data: Option<Vec<u8>>,
+    /// Why there is none.
+    pub failure: Option<&'static str>,
+}
+
+impl OwnerFetch {
+    fn failed(failure: &'static str) -> Self {
+        Self {
+            data: None,
+            failure: Some(failure),
+        }
+    }
+}
+
+/// Fetch `https://<domain>/.well-known/agentconnect.json` under the rules
+/// above, as the Python runtime's `OwnerFileFetcher.fetch` does: the name
+/// resolved once, the first public address dialled, no redirect, status
+/// 200 and `application/json` only, no content encoding, the body capped
+/// at `MAX_OWNER_FILE_BYTES`, and [`FETCH_TIMEOUT`] for all of it.
+pub async fn fetch_owner_file<P: PinnedTransport, M: Timer>(
+    net: &P,
+    timer: &M,
+    clock: &dyn Clock,
+    domain: &str,
+) -> OwnerFetch {
+    let Ok(url) = owner_file_url(domain) else {
+        return OwnerFetch::failed("bad_domain");
+    };
+    let deadline = clock.now() + FETCH_TIMEOUT;
+    tokio::select! {
+        fetched = fetch(net, domain, url) => fetched,
+        () = timer.sleep_until(deadline) => OwnerFetch::failed("timeout"),
+    }
+}
+
+async fn fetch<P: PinnedTransport>(net: &P, domain: &str, url: String) -> OwnerFetch {
+    let Ok(addresses) = public_addresses(net, domain, HTTPS_PORT).await else {
+        return OwnerFetch::failed("unreachable");
+    };
+    let Some(&address) = addresses.first() else {
+        return OwnerFetch::failed("blocked");
+    };
+    let cap = MAX_OWNER_FILE_BYTES;
+    let response = match net.request_to(get(url), address, cap, FETCH_TIMEOUT).await {
+        Ok(response) => response,
+        Err(TransportError::TimedOut) => return OwnerFetch::failed("timeout"),
+        Err(_) => return OwnerFetch::failed("unreachable"),
+    };
+    if let Some(problem) = head_problem(&response, cap) {
+        return OwnerFetch::failed(problem);
+    }
+    if response.body.len() > cap {
+        return OwnerFetch::failed("too_large");
+    }
+    OwnerFetch {
+        data: Some(response.body),
+        failure: None,
+    }
+}
+
+fn get(url: String) -> HttpRequest {
+    HttpRequest {
+        method: "GET".into(),
+        url,
+        headers: REQUEST_HEADERS
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        body: Vec::new(),
+    }
+}
 
 /// The one media type answered with.
 pub const JSON_TYPE: &str = "application/json";
