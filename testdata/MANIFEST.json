@@ -152,7 +152,7 @@
       "suites": ["rust", "python"]
     },
     "runtime-receive.json": {
-      "description": "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004) for each kind and malformed ones, with the message recorded or not, the group active, ended or not held, and a join pending or not: the engine calls it made, in order. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/receive_vectors.rs).",
+      "description": "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004) for each kind and malformed ones, with the message recorded or not, the group active, ended or not held, and a join pending or not: the engine calls it made, in order; with each inbox lookup's key (welcome:, join: and knock: key spaces), no inbox row for a drop the core never checked, the sender handed to the core, each alert's cause, and the core refusing a message as another member's (sender_mismatch) or otherwise. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/receive_vectors.rs).",
       "suites": ["rust", "python"]
     },
     "runtime-schemas.json": {
@@ -160,7 +160,7 @@
       "suites": ["rust", "python"]
     },
     "runtime-settle.json": {
-      "description": "The Python runtime's last resorts for a recorded or failing message on a stand-in world (inbox, groups, journal, finished joins, forgotten secrets, relay acks, groups deleted in the core, delivery wake-ups): Engine._fail_bare, the replay's Engine._fail_entry_bare and Engine._settle_recorded with _unrecorded_join, alone and in turn as a redelivery and a replay race after a reconnect, each step with its own failing operations; each answer and the state after each step. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/settle_vectors.rs).",
+      "description": "The Python runtime's last resorts for a recorded or failing message on a stand-in world (inbox, groups, journal, finished joins, forgotten secrets, relay acks, groups deleted in the core, delivery wake-ups): Engine._fail_bare, the replay's Engine._fail_entry_bare and Engine._settle_recorded with _unrecorded_join, alone and in turn as a redelivery and a replay race after a reconnect, each step with its own failing operations; each answer and the state after each step; journal keys and inbox rows in their key spaces (a Welcome's welcome:, an older daemon's bare key, a failure the core never checked under unchecked:). Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/settle_vectors.rs).",
       "suites": ["rust", "python"]
     },
     "sas-emoji.json": {

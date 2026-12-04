@@ -23,6 +23,7 @@
 use agentconnect_core::encoding::b64_decode;
 use serde_json::Value;
 
+use crate::envelope;
 use crate::inbound::BoxFuture;
 use crate::journal::{self, Bare, Write};
 
@@ -57,14 +58,11 @@ fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
     env.get(key).and_then(Value::as_str)
 }
 
-/// The core journal key of a relay message (`journal_key`). The envelope
-/// is checked before any of this runs, so its sender and id are strings.
+/// The core journal key of a relay message (`journal_key`), its sender in
+/// its kind's key space (`inbox_sender`). The envelope is checked before
+/// any of this runs, so its sender and id are strings.
 fn key(env: &Value) -> String {
-    format!(
-        "{}/{}",
-        text(env, "sender").unwrap_or("None"),
-        text(env, "msg_id").unwrap_or("None")
-    )
+    envelope::journal_key(&envelope::inbox_sender(env), &envelope::msg_id(env))
 }
 
 /// The core's pending entry for the message `env` carries, if any; `None`
@@ -140,8 +138,11 @@ pub async fn fail_bare<S: Settle>(host: &S, env: &Value) -> bool {
         host.ack(msg_id).await;
         return true;
     }
+    // No journal entry: the core never checked its sender, so the row goes
+    // in the unchecked key space and takes no key the real message needs.
     let record = Write::RecordFailed {
-        sender: text(env, "sender").unwrap_or("None").to_owned(),
+        sender: envelope::inbox_sender(env),
+        row: envelope::unchecked_sender(env),
         msg_id: msg_id.to_owned(),
         group_id: text(env, "group_id").map(str::to_owned),
     };
