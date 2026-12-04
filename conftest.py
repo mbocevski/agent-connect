@@ -4,6 +4,7 @@ Provides the deterministic-testing toolkit described in TESTING.md:
 
 * ``AC_TEST_SEED``: one seed per run (random unless set), shown in the report
   header and repeated after any failure so the run can be reproduced.
+  Hypothesis draws from it too.
 * ``fake_clock``, ``test_seed`` and ``rng`` fixtures.
 * Hypothesis profiles: ``dev`` (default), ``ci`` (derandomized) and ``nightly``.
 * ``@pytest.mark.quarantine``: such tests are skipped unless
@@ -20,6 +21,7 @@ from typing import Any
 
 import pytest
 from hypothesis import HealthCheck, settings
+from hypothesis import core as hypothesis_core
 
 from agentconnect.clock import FakeClock
 
@@ -43,7 +45,9 @@ def resolve_seed(environ: Mapping[str, str]) -> int:
 def _register_hypothesis_profiles() -> None:
     # Explicit derandomize=False: under CI=true Hypothesis's built-in defaults
     # are deterministic, and profiles would otherwise inherit that.
-    settings.register_profile("dev", derandomize=False)
+    # No profile keeps an example database: a saved failure would replay in
+    # later runs of that checkout whatever their seed.
+    settings.register_profile("dev", derandomize=False, database=None, print_blob=True)
     # Deterministic: same examples every run, no example database.
     settings.register_profile(
         "ci",
@@ -74,9 +78,20 @@ def pytest_configure(config: pytest.Config) -> None:
     # run has one seed whichever worker ran a test.
     workerinput = getattr(config, "workerinput", None)
     if isinstance(workerinput, dict) and SEED_ENV in workerinput:
-        config.stash[_SEED_KEY] = int(workerinput[SEED_ENV])
-        return
-    config.stash[_SEED_KEY] = resolve_seed(os.environ)
+        seed = int(workerinput[SEED_ENV])
+    else:
+        seed = resolve_seed(os.environ)
+    config.stash[_SEED_KEY] = seed
+    _seed_hypothesis(config, seed)
+
+
+def _seed_hypothesis(config: pytest.Config, seed: int) -> None:
+    """Hypothesis draws from the run seed, so the printed seed reproduces a
+    property failure; ``--hypothesis-seed``, if given, wins. There is no
+    public setting for it: ``scripts/tests/test_conftest.py`` fails if an
+    upgrade stops honouring this."""
+    if config.getoption("hypothesis_seed", None) is None:
+        hypothesis_core.global_force_seed = seed  # ty: ignore[invalid-assignment]
 
 
 @pytest.hookimpl(optionalhook=True)

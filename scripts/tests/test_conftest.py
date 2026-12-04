@@ -160,10 +160,93 @@ def test_quarantined_tests_run_when_enabled(
     project.runpytest_subprocess().assert_outcomes(passed=1, failed=1)
 
 
+# A property that records every value Hypothesis drew for it.
+DRAWS = """
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+@settings(max_examples=30)
+@given(st.lists(st.integers(), max_size=8))
+def test_draws(xs):
+    with open("draws", "a") as f:
+        f.write(repr(xs) + "\\n")
+"""
+
+# One that fails for some of what it draws.
+FAILS = """
+from hypothesis import given
+from hypothesis import strategies as st
+
+@given(st.lists(st.integers(0, 1000), max_size=30))
+def test_fails(xs):
+    assert sum(x % 7 == 3 for x in xs) < 2
+"""
+
+
+def _draws(project: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, seed: str, *args: str) -> str:
+    monkeypatch.setenv("AC_TEST_SEED", seed)
+    out = project.path / "draws"
+    out.unlink(missing_ok=True)
+    project.runpytest_subprocess(*args).assert_outcomes(passed=1)
+    return out.read_text()
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("profile", ["dev", "nightly"])
+def test_hypothesis_draws_from_the_run_seed(
+    project: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, profile: str
+) -> None:
+    """The same seed draws the same, another one doesn't, and nothing is
+    saved to replay later."""
+    monkeypatch.setenv("HYPOTHESIS_PROFILE", profile)
+    project.makepyfile(DRAWS)
+    first = _draws(project, monkeypatch, "7")
+    assert _draws(project, monkeypatch, "7") == first
+    assert _draws(project, monkeypatch, "8") != first
+    assert not list(project.path.glob(".hypothesis/examples/*"))
+
+
+@pytest.mark.timeout(120)
+def test_hypothesis_workers_and_an_explicit_hypothesis_seed(
+    project: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An xdist worker draws as a single process does with the run's seed, and
+    ``--hypothesis-seed`` wins over it."""
+    monkeypatch.setenv("HYPOTHESIS_PROFILE", "dev")
+    project.makepyfile(DRAWS)
+    alone = _draws(project, monkeypatch, "7")
+    assert _draws(project, monkeypatch, "7", "-n", "1") == alone
+    given = _draws(project, monkeypatch, "7", "--hypothesis-seed=99")
+    assert given != alone
+    assert _draws(project, monkeypatch, "8", "--hypothesis-seed=99") == given
+
+
+@pytest.mark.timeout(120)
+def test_a_property_failure_is_reproduced_by_the_printed_seed(
+    project: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HYPOTHESIS_PROFILE", "dev")
+    monkeypatch.delenv("AC_TEST_SEED", raising=False)
+    project.makepyfile(FAILS)
+
+    def failure() -> list[str]:
+        result = project.runpytest_subprocess()
+        result.assert_outcomes(failed=1)
+        found = [str(line) for line in result.stdout.lines if "@reproduce_failure(" in line]
+        assert found, "the output names no reproduction decorator"
+        return found
+
+    monkeypatch.setenv("AC_TEST_SEED", "31")
+    first = failure()
+    assert failure() == first
+
+
 def test_hypothesis_profiles_are_registered() -> None:
     ci = settings.get_profile("ci")
     assert ci.derandomize is True
-    assert ci.database is None
+    for name in ("dev", "ci", "nightly"):
+        assert settings.get_profile(name).database is None, name
+    assert settings.get_profile("dev").print_blob
     # dev and nightly must explore randomly even under CI=true, where
     # Hypothesis's own defaults are deterministic.
     assert settings.get_profile("dev").derandomize is False
