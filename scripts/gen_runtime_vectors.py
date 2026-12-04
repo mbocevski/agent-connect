@@ -2675,7 +2675,9 @@ def _receive_calls(
         _park=lambda gid, _env: calls.append(f"park:{gid}"),
         _on_group_message=on_group,
         store=SimpleNamespace(
-            inbox_state=lambda _s, _m: inbox_state, group=group, record_inbox=record_inbox
+            inbox_state=lambda s, _m: calls.append(f"inbox_state:{s}") or inbox_state,
+            group=group,
+            record_inbox=record_inbox,
         ),
     )
     asyncio.run(Engine._handle_env_inner(cast("Engine", engine), env))
@@ -2683,7 +2685,10 @@ def _receive_calls(
 
 
 def _before_core_calls(
-    env: dict[str, Any], head: dict[str, Any] | None, core_epoch: int
+    env: dict[str, Any],
+    head: dict[str, Any] | None,
+    core_epoch: int,
+    core_error: str | None = None,
 ) -> list[str]:
     """The engine calls ``Engine._on_group_message`` makes up to and around
     ``client.process``, with the MLS header peek answering ``head`` (``None``:
@@ -2711,11 +2716,15 @@ def _before_core_calls(
     async def ack(_m: str) -> None:
         calls.append("ack")
 
-    async def emit(_g: Any, kind: str, **data: Any) -> None:
-        calls.append(f"emit:{kind}:{data.get('reason')}")
+    async def emit(_g: Any, kind: str, *, cause: str | None = None, **data: Any) -> None:
+        calls.append(f"emit:{kind}:{data.get('reason')}:{cause}")
 
-    def process(_gid: bytes, ct: bytes, **_kw: Any) -> dict[str, Any]:
-        calls.append(f"process:{ct.hex()}")
+    def process(_gid: bytes, ct: bytes, **kw: Any) -> dict[str, Any]:
+        calls.append(f"process:{ct.hex()}:{kw['sender']}")
+        if core_error is not None:
+            error = ac.AgentConnectError(core_error)
+            error.kind = core_error
+            raise error
         return {}
 
     async def finish(*_a: Any, **_kw: Any) -> None:
@@ -2783,6 +2792,29 @@ def before_core_vectors(rng: random.Random) -> list[dict[str, Any]]:
                                 break
                         if head_kind is None:
                             break
+    # The core refuses a message that passed the checks: another member's
+    # message under the envelope's sender (SPEC 7.1), or any other refusal.
+    for kind in ("application", "proposal", "commit"):
+        for core_error in ("sender_mismatch", "unauthorized"):
+            env = {
+                "v": 0,
+                "kind": kind,
+                "msg_id": "m",
+                "sender": "s",
+                "group_id": b64(gid),
+                "epoch": 5,
+                "ct": "Y3Q",
+            }
+            head = {"group_id": gid.hex(), "epoch": 5, "content_type": kind}
+            cases.append(
+                {
+                    "env": env,
+                    "head": head,
+                    "core_epoch": 5,
+                    "core_error": core_error,
+                    "calls": _before_core_calls(env, head, 5, core_error),
+                }
+            )
     return cases
 
 
@@ -3383,7 +3415,11 @@ SETTLE_FAILS = ("pending", "consume", "record_inbox", "out_of_sync", "forget", "
 def _settle_messages() -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
     """Messages a recorded or failing frame carries: a name, its envelope
     and its journal entry."""
-    from agentconnect.runtime.engine import journal_context  # noqa: PLC0415
+    from agentconnect.runtime.engine import (  # noqa: PLC0415
+        inbox_sender,
+        journal_context,
+        journal_key,
+    )
 
     gid = b64(SETTLE_GROUP)
     message = {
@@ -3403,12 +3439,17 @@ def _settle_messages() -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
         ),
         "welcome_invite": (welcome, journal_context(welcome, from_relay=True, invite_id="inv")),
         "welcome_knock": (welcome, journal_context(welcome, from_relay=True, knock_id="kn")),
+        # Journalled by an older daemon, under the envelope's sender alone.
+        "welcome_legacy": (welcome, journal_context(welcome, from_relay=True, invite_id="inv")),
     }
     return {
         name: (
             env,
             {
-                "key": f"{env['sender']}/{env['msg_id']}",
+                "key": journal_key(
+                    str(env["sender"]) if name == "welcome_legacy" else inbox_sender(env),
+                    str(env["msg_id"]),
+                ),
                 "welcome": env["kind"] == "welcome_wrapped",
                 "group_id": SETTLE_GROUP,
                 "context": context,
