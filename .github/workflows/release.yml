@@ -4,9 +4,12 @@
 # `sdk/web` exists), the relay and directory images to ghcr.io, publish a GitHub
 # Release, then install the published packages on clean machines.
 #
-# workflow_dispatch is the dry run: it runs every build, check and
-# verification, installing from the built files instead of PyPI, and
-# publishes nothing (no PyPI upload, no image push, no GitHub Release).
+# Whether a run publishes depends on its ref, not on how it started: a run on a
+# `v*` tag publishes, whether the tag's push started it or a manual
+# workflow_dispatch on that tag (`--ref vX.Y.Z`). A workflow_dispatch on a
+# branch is the dry run: it runs every build, check and verification,
+# installing from the built files instead of PyPI, and publishes nothing (no
+# PyPI or npm upload, no image push, no GitHub Release).
 name: release
 
 on:
