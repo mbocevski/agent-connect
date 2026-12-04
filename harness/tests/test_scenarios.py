@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import copy
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import pytest
 
@@ -13,6 +16,7 @@ from agentconnect_harness.proxy import RelayProxy
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Cut = Callable[[Node], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
+Frame = dict[str, Any]
 
 
 async def cluster_settle(*args: object) -> None:
@@ -298,3 +302,117 @@ async def test_an_approved_join_refused_before_its_delivery_marks_out_of_sync(
     assert a.daemon.group_info(gid)["out_of_sync_reason"] == "own_commit_lost"
     assert not a.adapter.of_type("relay_misbehaviour")
     assert c.daemon.store.group(gid) is None
+
+
+class _DropsTheAdd:
+    """A relay that withholds ``bob``'s next message of ``kind`` from the
+    daemon and never lets the daemon's next commit reach the relay."""
+
+    def __init__(self, relay: RelayProxy, bob: Node, kind: str) -> None:
+        self.relay, self.bob, self.kind = relay, bob.daemon.mailbox, kind
+        self.withheld: list[Frame] = []
+        self.sends: list[Frame] = []  # of that commit
+        self.welcomes: list[Frame] = []
+        self.held, self.sent, self.resent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        relay.server_filters.append(self._from_relay)
+
+    def _from_relay(self, frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        theirs = frame.get("t") == "deliver" and env.get("sender") == self.bob
+        if theirs and env.get("kind") == self.kind and not self.withheld:
+            self.withheld.append(copy.deepcopy(frame))
+            self.held.set()
+            return []
+        return [frame]
+
+    def _to_relay(self, frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "send":
+            return [frame]
+        if env.get("kind") == "welcome_wrapped":
+            self.welcomes.append(frame)
+        first = not self.sends or env.get("msg_id") == self.sends[0]["msg_id"]
+        if env.get("kind") == "commit" and first:
+            self.sends.append(env)
+            (self.resent if len(self.sends) > 1 else self.sent).set()
+            return []
+        return [frame]
+
+    def drop_sends(self) -> None:
+        self.relay.client_filters.append(self._to_relay)
+
+    async def relabel(self, mailbox: str) -> str:
+        """Deliver the withheld message as the dropped commit's: its msg_id."""
+        msg_id = str(self.sends[0]["msg_id"])
+        frame = self.withheld[0]
+        frame["env"] = {**frame["env"], "sender": mailbox, "msg_id": msg_id}
+        await self.relay.inject(frame)
+        return msg_id
+
+
+async def _second_pending_join(cluster: Cluster) -> tuple[Node, Node, Node, str, str]:
+    """alice and bob in a group, and dave waiting for alice's approval."""
+    a, b, gid, request_id = await _pending_join(cluster)
+    a.daemon.approve(request_id)
+    await b.wait(lambda: b.daemon.store.group(gid) is not None)
+    await a.wait(lambda: not a.daemon.store.outbox())
+    d = await cluster.node("dave")
+    invite = await a.daemon.create_invite(gid)
+    await d.daemon.accept_invite(invite["url"], "dave")
+    await a.wait(lambda: len(a.daemon.approvals()) == 1)
+    return a, b, d, gid, str(a.daemon.approvals()[0]["request_id"])
+
+
+@pytest.mark.parametrize("code", ["rate_limited", "quota_exceeded"])
+@pytest.mark.parametrize("relabelled", ["application", "commit"])
+async def test_a_message_relabelled_as_the_pending_commit_doesnt_confirm_it(
+    cluster: Cluster,
+    malicious_relay: Proxy,
+    monkeypatch: pytest.MonkeyPatch,
+    relabelled: str,
+    code: str,
+) -> None:
+    """The relay drops an approval's Add, delivers another member's genuine
+    message under the daemon's mailbox and the Add's ``msg_id``, then refuses
+    the Add. The Add never merged: no Welcome goes out."""
+    a, b, d, gid, request_id = await _second_pending_join(cluster)
+    relay = _DropsTheAdd(malicious_relay(a), b, relabelled)
+    if relabelled == "commit":
+        b.daemon.update(gid)
+    else:
+        b.daemon.send_message(gid, {"text": "from bob"})
+    await asyncio.wait_for(relay.held.wait(), WAIT)
+    relay.drop_sends()
+    paused = asyncio.Event()
+    pause = a.daemon._pause_outbox
+
+    def pausing() -> None:
+        pause()
+        paused.set()
+
+    monkeypatch.setattr(a.daemon, "_pause_outbox", pausing)
+    a.daemon.approve(request_id)
+    await asyncio.wait_for(relay.sent.wait(), WAIT)
+    msg_id = await relay.relabel(a.daemon.mailbox)
+    # The key the dropped commit's own copy would be recorded under says done.
+    await a.wait(lambda: a.daemon.store.inbox_state(a.daemon.mailbox, msg_id) == "done")
+    await relay.relay.inject({"t": "error", "msg_id": msg_id, "code": code, "detail": "forged"})
+
+    if code == "rate_limited":
+        # The retry path: the same bytes again, not "it landed".
+        status = "approving"
+        await asyncio.wait_for(paused.wait(), WAIT)
+        await a.wait(lambda: a.clock.sleepers > 0)
+        await cluster.advance(120)
+        await asyncio.wait_for(relay.resent.wait(), WAIT)
+    else:
+        status = "failed"
+        await a.adapter.wait_for(lambda: bool(a.adapter.of_type("commit_failed")))
+        assert not a.daemon.client.has_pending_commit(base64.urlsafe_b64decode(gid + "=="))
+    assert not relay.welcomes
+    assert d.daemon.store.group(gid) is None
+    approval = a.daemon.store.approval(request_id)
+    assert approval is not None
+    assert approval["status"] == status
+    reasons = [e.data["reason"] for e in a.adapter.of_type("relay_misbehaviour")]
+    assert "refused_delivered_commit" not in reasons

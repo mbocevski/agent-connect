@@ -5608,7 +5608,7 @@ class Engine:
                 try:
                     await self._request({"t": "send", "env": env}, str(env["msg_id"]))
                 except RelayError as e:
-                    merged = self._own_commit_merged(env)
+                    merged = self._own_commit_landed(env)
                     if e.code in RETRYABLE_RELAY_ERRORS and not merged:
                         # SPEC 8.3: resend the same bytes under the same
                         # msg_id; the relay didn't take it (a rejected send
@@ -5675,22 +5675,29 @@ class Engine:
         return None
 
     def _own_commit_landed(self, env: dict[str, Any]) -> bool:
-        """Whether this own commit was already confirmed (finished, or
-        journalled by the core and not yet finished)."""
-        msg_id = str(env["msg_id"])
-        if self.store.inbox_state(self.mailbox, msg_id) is not None:
-            return True
-        key = journal_key(self.mailbox, msg_id)
-        return any(e["key"] == key for e in self.client.journal_pending())
-
-    def _own_commit_merged(self, env: dict[str, Any]) -> bool:
-        """Whether the core merged this own commit: recorded as done, or
-        journalled and not yet finished. (One recorded as failed was refused
-        by the core, after the commit had been discarded.)"""
-        state = self.store.inbox_state(self.mailbox, str(env["msg_id"]))
-        if state is not None:
-            return state == "done"
-        return self._own_commit_landed(env)
+        """Whether the core merged this own commit, by the core's own state:
+        the epoch it is in was started by these exact bytes, or nothing is
+        pending and the journal still holds the confirmation. Never by the
+        inbox or journal key alone: the relay chooses both its parts (an
+        envelope's ``sender`` and ``msg_id``), so another member's genuine
+        message delivered under them records that key too."""
+        gid = unb64(str(env["group_id"]))
+        try:
+            if self.client.own_commit_merged(gid, unb64(str(env["ct"]))):
+                return True
+            if self.client.has_pending_commit(gid):
+                return False
+            key = journal_key(self.mailbox, str(env["msg_id"]))
+            return any(
+                e["key"] == key
+                and e["event"] is not None
+                and e["event"]["type"] == "own_commit_confirmed"
+                for e in self.client.journal_pending()
+            )
+        except (ac.AgentConnectError, ac.CoreError) as err:
+            if _core_error(err) == "transient":
+                raise TransientError(str(env["group_id"]), type(err).__name__) from None
+            return False
 
     async def _report_refused_delivery(self, env: dict[str, Any], code: str) -> None:
         """The relay refused a commit it also delivered: once per group and

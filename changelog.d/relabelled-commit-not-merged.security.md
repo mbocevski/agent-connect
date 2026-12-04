@@ -1,0 +1,1 @@
+- A relay could make the daemon treat its own pending commit as accepted by delivering another member's message under the daemon's mailbox and that commit's `msg_id`, and an approved member then got a Welcome into an epoch no member had entered. Whether an own commit merged is now read from the group's MLS state.

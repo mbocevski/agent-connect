@@ -560,7 +560,8 @@ now, `previous_policy: null` and `roles_known: false`, and no
 
 A relay that refuses a commit it has also delivered contradicts itself. If
 the daemon merged its own commit from the delivered copy before the refusal
-arrived, the commit stands: it is finished as accepted (a new member still
+arrived (its MLS state says so; the sender and `msg_id` a message arrives
+under don't, since the relay chooses them), the commit stands: it is finished as accepted (a new member still
 gets its Welcome), and the daemon reports `relay_misbehaviour` (`reason:
 "refused_delivered_commit"`, with the refusal's `code`). If the refusal
 arrives first, the daemon discards the commit, and the copy that follows

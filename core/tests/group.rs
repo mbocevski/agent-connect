@@ -773,6 +773,38 @@ fn own_commit_echo_confirms() {
     );
 }
 
+/// SPEC §8.3: whether an own commit merged is read from the MLS state, by its
+/// exact bytes, never from the envelope it came or went in.
+#[test]
+fn only_the_own_commit_that_started_the_epoch_counts_as_merged() {
+    let clock = clock();
+    let (peers, mut groups) = group_of(2, &clock);
+    let (a, b) = (&peers[0].client, &peers[1].client);
+    let mine = groups[0].update(a).unwrap();
+    assert!(
+        !groups[0].own_commit_merged(a, &mine.commit).unwrap(),
+        "pending"
+    );
+    // Another member's commit wins the epoch: mine never merged.
+    let theirs = groups[1].update(b).unwrap();
+    groups[1].confirm_pending_commit(b, &theirs.msg_id).unwrap();
+    groups[0].process(a, &theirs.commit).unwrap();
+    for commit in [&mine.commit, &theirs.commit] {
+        assert!(!groups[0].own_commit_merged(a, commit).unwrap());
+    }
+    assert!(groups[1].own_commit_merged(b, &theirs.commit).unwrap());
+    // Merged on `accepted`, or from the fan-out copy.
+    let next = groups[0].update(a).unwrap();
+    groups[0].confirm_pending_commit(a, &next.msg_id).unwrap();
+    assert!(groups[0].own_commit_merged(a, &next.commit).unwrap());
+    assert!(!groups[0].own_commit_merged(a, &mine.commit).unwrap());
+    groups[1].process(b, &next.commit).unwrap();
+    let echoed = groups[0].update(a).unwrap();
+    groups[0].process(a, &echoed.commit).unwrap();
+    assert!(groups[0].own_commit_merged(a, &echoed.commit).unwrap());
+    assert!(!groups[0].own_commit_merged(a, &next.commit).unwrap());
+}
+
 #[test]
 fn accepted_confirms_only_its_own_msg_id_and_later_echo_is_harmless() {
     let clock = clock();

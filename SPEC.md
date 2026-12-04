@@ -1386,11 +1386,15 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 
 - **A refused commit that was delivered:** a sender may already have merged
   its commit from the fan-out copy when the relay's `error` for it arrives.
-  The commit then stands: the sender MUST NOT discard it or build it again,
-  and completes it as on `accepted` (an Add's Welcome included). Unless the
-  error only says to try again (`internal`, `rate_limited`, `storage_full`,
-  `over_budget`), the relay contradicted itself, and the sender SHOULD raise
-  `relay_misbehaviour` (`refused_delivered_commit`).
+  If the sender has verified from its own MLS state that its own commit
+  merged (the commit that started its epoch is, byte for byte, the one it
+  sent), the commit stands: the sender MUST NOT discard it or build it
+  again, and completes it as on `accepted` (an Add's Welcome included).
+  Unless the error only says to try again (`internal`, `rate_limited`,
+  `storage_full`, `over_budget`), the relay contradicted itself, and the
+  sender SHOULD raise `relay_misbehaviour` (`refused_delivered_commit`). A
+  delivery under the sender's mailbox and the commit's `msg_id` is not that
+  verification: the relay chooses both.
 
 - **While a commit is pending** the instance sends no application messages
   or proposals (they would belong to an epoch that is about to end). It
