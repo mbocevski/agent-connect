@@ -495,6 +495,11 @@ total size is fixed at 65536; each invite gets a share of it
 (`policy.join_ledger_per_invite`), and an invite's entries go once it is
 revoked, expires or is used up ([sdk.md](sdk.md#the-humans-part)).
 
+A knock frame, like an invite's join request or a Welcome, is recorded
+under its sender and `msg_id` apart from members' group messages (SPEC
+§7.1), so a relay can't send a knock under the key of a member's message
+to make that message look like a duplicate.
+
 ## Pinned identities
 
 A standing rule of kind `pinned` approves, without asking you, the knocks of

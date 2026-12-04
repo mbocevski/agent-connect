@@ -188,10 +188,14 @@ the human token sees them.
 
 `relay_misbehaviour` reports something a conforming relay doesn't do; both
 tokens see it. Its `reason` is, for example, `routing_mismatch`,
-`epoch_mismatch`, `group_mismatch`, `malformed_envelope`, `not_member` or
+`epoch_mismatch`, `group_mismatch`, `malformed_envelope`, `not_member`,
 `refused_delivered_commit`: the relay refused a commit it also delivered,
 with the refusal's `code`, and the commit stands
-([groups.md](groups.md#a-commit-the-relay-refused-after-delivering-it)).
+([groups.md](groups.md#a-commit-the-relay-refused-after-delivering-it)),
+or `sender_mismatch`: a message whose envelope names another member than
+the one that sent it. That copy is dropped with nothing recorded, and the
+copy under its real sender is still delivered; the alert is raised once
+per group and epoch, however many copies the relay sends (SPEC §7.1).
 
 Membership changes raise `member_joined`, `instance_joined`,
 `member_leaving`, `member_left`, `member_removed`, `instance_left`,
