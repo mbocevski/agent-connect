@@ -180,6 +180,11 @@ introduction are written in one transaction with the ledger entry, and the
 approval then proceeds as §6.6.4 "On approve" does: the group stays hidden from
 the agent until its Add is confirmed and its Welcome sent.
 
+For the choice between waiting and dropping (below, and Decision 7), a rule
+whose anchor holds counts as matched even when it can't approve, because it has
+no room or already made a live connection to this identity. If that rule's kind
+isn't `open`, the request waits for the human and is never dropped.
+
 The rule is read again before the group is shown to the agent. If it was
 disabled meanwhile, the knocker is removed, as for an approval that failed after
 the Add, and the use and the cap stay spent.
