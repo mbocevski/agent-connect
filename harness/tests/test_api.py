@@ -29,7 +29,7 @@ from agentconnect.clock import FakeClock, SystemClock
 from agentconnect.config import Config
 from agentconnect.mcp.backend import AttachBackend, OwnerGoneError, ToolError
 from agentconnect.runtime import api as api_module
-from agentconnect.runtime.api import MAX_PENDING, MAX_PENDING_HARD, ApiServer
+from agentconnect.runtime.api import EVICT_AFTER, MAX_PENDING, MAX_PENDING_HARD, ApiServer
 from agentconnect.sockets import local_async_tcp_transport
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor
 from agentconnect_harness.cli import run_cli
@@ -873,6 +873,9 @@ async def test_a_connection_that_sent_nothing_gives_way_first(
     """Past the limit, an unfinished connection that has sent nothing is
     closed before an older one that has sent part of its request, and only
     once it has waited EVICT_AFTER."""
+    # Pinned before the first connection: filling the pool takes as long as
+    # the machine takes, and that mustn't make any of them old enough.
+    monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 3600)
     server, connect, host, _secure = await listener(cluster, sockdir, "unix")
     held: list[socket.socket] = []
     try:
@@ -883,6 +886,8 @@ async def test_a_connection_that_sent_nothing_gives_way_first(
         for _ in range(MAX_PENDING - 1):
             held.append(connect())
         await until(lambda: len(server._pending) == MAX_PENDING)
+        for p in server._pending:  # as if a slow runner took this long to get here
+            p.since -= EVICT_AFTER + 0.1
         held.append(connect())  # none has waited long enough: let in over the limit
         await until(lambda: len(server._pending) == MAX_PENDING + 1)
         monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 0)
