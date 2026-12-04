@@ -255,6 +255,9 @@ contract.
   `hyper` over rustls with the OS's roots; it doesn't yet take an HTTP proxy
   from the environment, as the Python runtime does off loopback. A test runs
   it against the relay's own server.
+  `DataDirLock` takes the data directory's lock
+  (`daemon.lock`, an exclusive `flock` with the holder's note) as the Python
+  runtime does, so a Rust and a Python runtime exclude each other too.
 - **Phase 2: the engine, by path.** Receive and the processing journal;
   send and the outbox; groups (create, invite, join, commit, leave,
   remove); the SAS run; floor control; knocks and listings; **trust and

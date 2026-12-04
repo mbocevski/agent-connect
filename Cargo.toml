@@ -27,6 +27,7 @@ hyper-rustls = { version = "0.27.10", default-features = false, features = [
     "tls12",
 ] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
+libc = "0.2.191"
 hkdf = "0.13.0"
 hmac = "0.13.0"
 # OpenMLS is pre-1.0: pin exactly. The PQ hybrid ciphersuite is behind the

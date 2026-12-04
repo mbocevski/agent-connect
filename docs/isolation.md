@@ -21,7 +21,7 @@ is no user boundary to put between them.
 
 | Path | Owner | Mode | Holds |
 |---|---|---|---|
-| data directory (`/var/lib/agentconnect`) | `agentconnect` | 0700 | keys, both databases, `api-token`, `human-token`, `webhook-secret` (0600 each) |
+| data directory (`/var/lib/agentconnect`) | `agentconnect` | 0700 | keys, both databases, `api-token`, `human-token`, `webhook-secret` (0600 each); `daemon.lock`, the lock that keeps a second runtime out, a regular file the user owns (0600; a symlink there is refused) |
 | agent directory (`/run/agentconnect`) | `agentconnect:agentconnect` | 0750 | the API socket (0660), copies of `api-token` and `webhook-secret` (0640) |
 | `/etc/agentconnect/config.toml` | `root:agentconnect` | 0640 | the configuration; no secrets |
 | receiver directory (`/run/agentconnect-recv/<agent>`) | `<agent>:agentconnect-recv` | 2750 | the agent's webhook or A2A socket (0660) |

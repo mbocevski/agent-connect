@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from typing import Protocol, override
@@ -103,9 +104,17 @@ class DataDirLock:
     FILE = "daemon.lock"
 
     def __init__(self, data_dir: Path, owner: str = "daemon", *, note: bool = True) -> None:
-        private_dir(data_dir)
-        path = data_dir / self.FILE
-        self._fd: int | None = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            private_dir(data_dir)
+        except PermissionError:
+            if not data_dir.is_dir():
+                raise
+            msg = f"{data_dir}: the data directory belongs to another user"
+            raise DataDirAccessError(msg) from None
+        # Only the directory's owner (or root) could chmod it: its uid is
+        # this user's.
+        me = data_dir.stat().st_uid
+        self._fd: int | None = _open_lock(data_dir / self.FILE, create=True, owner=me)
         try:
             fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -129,7 +138,7 @@ class DataDirLock:
         ``None`` without a note). Takes the lock for an instant when it is
         free, so a runtime that starts at that instant is refused once."""
         try:
-            fd = os.open(data_dir / cls.FILE, os.O_RDWR)
+            fd = _open_lock(data_dir / cls.FILE, create=False, owner=None)
         except FileNotFoundError:
             return False, None
         except PermissionError:
@@ -160,6 +169,32 @@ class DataDirLock:
             fcntl.flock(self._fd, fcntl.LOCK_UN)
             os.close(self._fd)
             self._fd = None
+
+
+def _open_lock(path: Path, *, create: bool, owner: int | None) -> int:
+    """Open the lock file without following a symlink (``O_NOFOLLOW``), so
+    a link planted as ``daemon.lock`` in a directory that was once loose
+    can't make the note overwrite its target. It must be a regular file.
+    With ``owner`` (this user's uid), it must also be that user's and its
+    only link, and it is tightened to 0600."""
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_CREAT if create else 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (owner is not None and st.st_uid != owner):
+            msg = f"{path} is not a regular file this user owns"
+            raise OSError(msg)
+        # Another name for the same file (a hard link) would take the note
+        # too: the lock must be the file's only name.
+        if owner is not None and st.st_nlink != 1:
+            msg = f"{path} has more than one link"
+            raise OSError(msg)
+        if owner is not None and stat.S_IMODE(st.st_mode) != 0o600:  # noqa: PLR2004
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _check_name(name: str) -> str:

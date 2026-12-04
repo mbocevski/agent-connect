@@ -9,6 +9,11 @@
 //!   under the key derived from `db_key` with [`DAEMON_DB_INFO`]. The
 //!   Python store owns its migrations for now, so the runtime opens only
 //!   [`DAEMON_SCHEMA_VERSION`] and refuses any other.
+//!
+//! [`DataDirLock`] is the data directory's lock (`daemon.lock`), as
+//! `agentconnect.keystore.DataDirLock` takes it: one runtime per data
+//! directory, whichever runtime it is. Take it before the keys or the
+//! databases.
 
 use std::path::Path;
 
@@ -83,5 +88,328 @@ impl DataDir {
             other => backend(other),
         })?;
         Ok(Self { mls, daemon })
+    }
+}
+
+/// The data directory's lock file.
+pub const LOCK_FILE: &str = "daemon.lock";
+
+/// The kind of runtime a lock's note names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// A separate daemon.
+    Daemon,
+    /// An agent's embedded runtime (the SDK).
+    Embedded,
+    /// An MCP server's runtime.
+    Mcp,
+}
+
+impl Holder {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon",
+            Self::Embedded => "embedded",
+            Self::Mcp => "mcp",
+        }
+    }
+
+    fn described(self) -> &'static str {
+        match self {
+            Self::Daemon => "a daemon",
+            Self::Embedded => "an embedded agent",
+            Self::Mcp => "an MCP server",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        [Self::Daemon, Self::Embedded, Self::Mcp]
+            .into_iter()
+            .find(|h| h.word() == word)
+    }
+}
+
+/// Why the data directory's lock can't be taken or read.
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    /// Another runtime holds it.
+    #[error(
+        "another agentconnect runtime ({holder}) is using {dir}: stop it, or use another data directory"
+    )]
+    Locked {
+        /// The data directory.
+        dir: String,
+        /// Who holds it, as its note says (`unknown` without one).
+        holder: String,
+        /// The kind of runtime its note names.
+        kind: Option<Holder>,
+    },
+    /// This OS user can't open the lock (another user's data directory).
+    #[error("{0} is not accessible to this user")]
+    Access(String),
+    /// The file system failed.
+    #[error("{0}")]
+    Io(String),
+}
+
+fn io(e: &std::io::Error) -> LockError {
+    LockError::Io(e.to_string())
+}
+
+/// Where the lock touches its file: a point a test can make fail
+/// (`lock_faults`, in test builds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFault {
+    /// [`DataDirLock::acquire`]'s `flock`.
+    Lock,
+    /// [`DataDirLock::acquire`]'s write of the holder's note.
+    Note,
+    /// [`DataDirLock::probe`]'s `flock`.
+    Probe,
+}
+
+/// Injected I/O failures of the lock, compiled into tests only (as
+/// `platform::failpoints`): the next call at a [`LockFault`] point on this
+/// thread fails with an I/O error instead of reaching the file.
+#[cfg(any(test, feature = "testing"))]
+pub mod lock_faults {
+    use std::cell::RefCell;
+
+    use super::LockFault;
+
+    thread_local! {
+        static ARMED: RefCell<Vec<LockFault>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Fail the next call at `point` on this thread.
+    pub fn arm(point: LockFault) {
+        ARMED.with(|armed| armed.borrow_mut().push(point));
+    }
+
+    pub(super) fn take(point: LockFault) -> Option<std::io::Error> {
+        ARMED.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            let at = armed.iter().position(|p| *p == point)?;
+            armed.remove(at);
+            Some(std::io::Error::other(format!("injected {point:?} failure")))
+        })
+    }
+}
+
+/// The failure injected at `point`, if a test armed one.
+fn injected(point: LockFault) -> Option<std::io::Error> {
+    #[cfg(any(test, feature = "testing"))]
+    return lock_faults::take(point);
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        let _ = point;
+        None
+    }
+}
+
+/// `file.try_lock()`, unless a test injected a failure at `point`.
+fn try_lock(file: &std::fs::File, point: LockFault) -> Result<(), std::fs::TryLockError> {
+    if let Some(e) = injected(point) {
+        return Err(std::fs::TryLockError::Error(e));
+    }
+    file.try_lock()
+}
+
+/// The holder's note written to `file`, unless a test injected a failure.
+fn write_note(mut file: &std::fs::File, note: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    if let Some(e) = injected(LockFault::Note) {
+        return Err(e);
+    }
+    file.write_all(note)
+}
+
+/// Opens the lock file without following a symlink (`O_NOFOLLOW`), so a
+/// link planted as `daemon.lock` in a directory that was once loose can't
+/// make the note overwrite its target. It must be a regular file. With
+/// `owner` (this user's uid), it must also be that user's and its only
+/// link, and it is tightened to 0600.
+fn open_lock(path: &Path, create: bool, owner: Option<u32>) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || owner.is_some_and(|uid| meta.uid() != uid) {
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular file this user owns",
+            path.display()
+        )));
+    }
+    // Another name for the same file (a hard link) would take the note
+    // too: the lock must be the file's only name.
+    if owner.is_some() && meta.nlink() != 1 {
+        return Err(std::io::Error::other(format!(
+            "{} has more than one link",
+            path.display()
+        )));
+    }
+    if owner.is_some() && meta.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// The error for a data directory this user can't make private: another
+/// user's, or the file system's own error.
+fn dir_error(dir: &Path, e: &std::io::Error) -> LockError {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        LockError::Io(format!(
+            "{}: the data directory belongs to another user",
+            dir.display()
+        ))
+    } else {
+        io(e)
+    }
+}
+
+/// The holder's note: `(kind, pid)`, or `None` when it's missing or not
+/// one a runtime writes.
+fn note_of(file: &std::fs::File) -> Option<(Holder, String)> {
+    use std::os::unix::fs::FileExt as _;
+    let mut buf = [0u8; 64];
+    let n = file.read_at(&mut buf, 0).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        [kind, pid] if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((Holder::parse(kind)?, (*pid).to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// An exclusive `flock` on `<data_dir>/daemon.lock`, held until dropped,
+/// so two runtimes never share keys, databases or a mailbox. It is the same
+/// lock the Python runtime takes, so the two exclude each other too.
+///
+/// The holder writes `<kind> <pid>` into the file, so another runtime can
+/// say who has the directory. That note is informational only: the
+/// `flock` is the lock.
+#[derive(Debug)]
+pub struct DataDirLock {
+    file: Option<std::fs::File>,
+}
+
+impl DataDirLock {
+    /// Take the lock on `dir`, creating it (0700) and the lock file (0600)
+    /// if need be. The lock file must be a regular file this user owns, not
+    /// a symlink; an existing one is tightened to 0600. `note` writes this runtime's kind and pid in the file;
+    /// without it (a tool that is no runtime) the last note stays.
+    ///
+    /// # Errors
+    ///
+    /// [`LockError::Locked`] if another runtime holds it, or
+    /// [`LockError::Io`].
+    pub fn acquire(dir: &Path, kind: Holder, note: bool) -> Result<Self, LockError> {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| io(&e))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| dir_error(dir, &e))?;
+        // Only the directory's owner (or root) could chmod it: its uid is
+        // this user's.
+        let me = std::fs::metadata(dir).map_err(|e| io(&e))?.uid();
+        let file = open_lock(&dir.join(LOCK_FILE), true, Some(me)).map_err(|e| io(&e))?;
+        match try_lock(&file, LockFault::Lock) {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let held = note_of(&file);
+                return Err(LockError::Locked {
+                    dir: dir.display().to_string(),
+                    holder: held.as_ref().map_or_else(
+                        || "unknown".to_owned(),
+                        |(k, pid)| format!("{}, pid {pid}", k.described()),
+                    ),
+                    kind: held.map(|(k, _)| k),
+                });
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(io(&e)),
+        }
+        if note {
+            file.set_len(0).map_err(|e| io(&e))?;
+            write_note(
+                &file,
+                format!("{} {}\n", kind.word(), std::process::id()).as_bytes(),
+            )
+            .map_err(|e| io(&e))?;
+        }
+        Ok(Self { file: Some(file) })
+    }
+
+    /// Whether a runtime holds `dir` now, and the kind its note names (the
+    /// holder's, or the last holder's when nobody holds it). Takes the lock
+    /// for an instant when it is free.
+    ///
+    /// # Errors
+    ///
+    /// [`LockError::Access`] if this user can't open the lock file, or
+    /// [`LockError::Io`].
+    pub fn probe(dir: &Path) -> Result<(bool, Option<Holder>), LockError> {
+        let file = match open_lock(&dir.join(LOCK_FILE), false, None) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(LockError::Access(dir.display().to_string()));
+            }
+            Err(e) => return Err(io(&e)),
+        };
+        let kind = note_of(&file).map(|(k, _)| k);
+        match try_lock(&file, LockFault::Probe) {
+            Ok(()) => {
+                file.unlock().map_err(|e| io(&e))?;
+                Ok((false, kind))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok((true, kind)),
+            Err(std::fs::TryLockError::Error(e)) => Err(io(&e)),
+        }
+    }
+
+    /// Let go of the lock (dropping the guard does too).
+    pub fn release(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory this user may not chmod is another user's, and the
+    /// error says so instead of blaming the lock file.
+    #[test]
+    fn a_directory_this_user_cant_chmod_belongs_to_another_user() {
+        let dir = Path::new("/srv/agent");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            dir_error(dir, &denied).to_string(),
+            "/srv/agent: the data directory belongs to another user"
+        );
+        let other = std::io::Error::other("disk on fire");
+        assert_eq!(dir_error(dir, &other).to_string(), "disk on fire");
     }
 }
