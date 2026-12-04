@@ -14,6 +14,7 @@
 
 mod failpoints;
 mod keystore;
+#[cfg(feature = "native")]
 mod native;
 mod pinned;
 mod spawn;
@@ -24,13 +25,18 @@ mod transport;
 pub use agentconnect_core::clock::{Clock, FakeClock, SystemClock};
 pub use failpoints::{Action, ArmedFailpoints, FailpointError, Failpoints, NoFailpoints};
 pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
+#[cfg(feature = "native")]
 pub use native::{MAX_BODY, NativeConnection, NativeTransport};
 pub use pinned::{MemoryPinnedTransport, PinnedRequest, PinnedTransport};
-pub use spawn::{LocalSpawn, Spawn, Task, TokioSpawn};
-pub use storage::{
-    Executed, MemoryStorage, Rows, SqlCipherStorage, SqlValue, Storage, StorageError, Tx,
-};
-pub use timer::{ManualTimer, Timer, TokioTimer};
+#[cfg(feature = "native")]
+pub use spawn::TokioSpawn;
+pub use spawn::{LocalSpawn, Spawn, Task};
+pub use storage::{Executed, Rows, SqlValue, Storage, StorageError, Tx};
+#[cfg(feature = "native")]
+pub use storage::{MemoryStorage, SqlCipherStorage};
+#[cfg(feature = "native")]
+pub use timer::TokioTimer;
+pub use timer::{ManualTimer, Timer};
 pub use transport::{
     Connection, HttpRequest, HttpResponse, MemoryConnection, MemoryTransport, Peer, Transport,
     TransportError,

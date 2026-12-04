@@ -22,16 +22,21 @@
 //! all. Transactions are SQLite savepoints, so they nest.
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "sqlite")]
 use std::fmt::Write as _;
+#[cfg(feature = "sqlite")]
 use std::path::Path;
 use std::sync::Mutex;
 
 use hkdf::Hkdf;
 use openmls_libcrux_crypto::CryptoProvider;
 use openmls_memory_storage::MemoryStorage;
+#[cfg(feature = "sqlite")]
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
 use openmls_traits::OpenMlsProvider;
+#[cfg(feature = "sqlite")]
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider, traits};
+#[cfg(feature = "sqlite")]
 use rusqlite::{ErrorCode, OpenFlags, OptionalExtension as _};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -99,6 +104,7 @@ impl DbKey {
 
     /// `PRAGMA <pragma> = "x'<hex>'";`, the raw-key form, in a buffer that
     /// is zeroized on drop.
+    #[cfg(feature = "sqlite")]
     fn pragma(&self, pragma: &str) -> Zeroizing<String> {
         let mut sql = Zeroizing::new(String::with_capacity(32 + 2 * DB_KEY_LEN));
         sql.push_str("PRAGMA ");
@@ -143,6 +149,7 @@ pub(crate) mod sealed {
 
     /// OpenMLS over a connection we own, so that `core`'s records and the
     /// journal share it (and its transactions).
+    #[cfg(feature = "sqlite")]
     pub struct SqliteMls {
         pub(crate) conn: rusqlite::Connection,
     }
@@ -183,6 +190,7 @@ pub(crate) mod sealed {
 }
 
 pub(crate) use sealed::JournalRow;
+#[cfg(feature = "sqlite")]
 use sealed::SqliteMls;
 
 /// A storage backend for MLS state. Implemented by [`MemoryStore`] (tests)
@@ -328,8 +336,10 @@ impl Store for MemoryStore {}
 
 /// JSON codec for the SQLite storage provider.
 #[derive(Debug, Default)]
+#[cfg(feature = "sqlite")]
 pub struct JsonCodec;
 
+#[cfg(feature = "sqlite")]
 impl Codec for JsonCodec {
     type Error = serde_json::Error;
 
@@ -348,10 +358,12 @@ impl Codec for JsonCodec {
 /// OpenMLS, `core`'s records (table `agentconnect_records`) and the journal
 /// (`agentconnect_journal`) share one connection, keyed before any other
 /// statement runs, so one transaction covers all three.
+#[cfg(feature = "sqlite")]
 pub struct SqliteStore {
     mls: SqliteMls,
 }
 
+#[cfg(feature = "sqlite")]
 const RECORDS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agentconnect_records \
      (key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL); \
      CREATE TABLE IF NOT EXISTS agentconnect_journal \
@@ -361,8 +373,10 @@ const RECORDS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agentconnect_records \
      CREATE INDEX IF NOT EXISTS agentconnect_journal_group \
      ON agentconnect_journal (group_id);";
 
+#[cfg(feature = "sqlite")]
 const JOURNAL_COLUMNS: &str = "scope, key, group_id, hash, at, result, context";
 
+#[cfg(feature = "sqlite")]
 fn journal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
     Ok(JournalRow {
         scope: r.get(0)?,
@@ -376,19 +390,23 @@ fn journal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
 }
 
 /// The savepoint every [`sealed::Backend::begin`] opens.
+#[cfg(feature = "sqlite")]
 const SAVEPOINT: &str = "agentconnect_tx";
 
 /// OpenMLS's SQLite provider over our connection, borrowed for one call.
+#[cfg(feature = "sqlite")]
 impl SqliteMls {
     fn provider(&self) -> SqliteStorageProvider<JsonCodec, &Connection> {
         SqliteStorageProvider::new(&self.conn)
     }
 }
 
+#[cfg(feature = "sqlite")]
 const V: u16 = CURRENT_VERSION;
 
 /// Every method delegates to `openmls_sqlite_storage`'s provider over the
 /// shared connection.
+#[cfg(feature = "sqlite")]
 impl StorageProvider<V> for SqliteMls {
     type Error = rusqlite::Error;
 
@@ -916,6 +934,7 @@ impl StorageProvider<V> for SqliteMls {
 /// Maps "file is not a database", which is what SQLCipher reports for a
 /// wrong key (or a file that isn't an encrypted database), to
 /// [`Error::StorageKey`].
+#[cfg(feature = "sqlite")]
 fn keyed_err(e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
         Some(ErrorCode::NotADatabase) => Error::StorageKey,
@@ -925,6 +944,7 @@ fn keyed_err(e: rusqlite::Error) -> Error {
 
 /// Applies `key` to a fresh connection and checks that it decrypts the file.
 /// An empty (new) file accepts any key; it is encrypted on first write.
+#[cfg(feature = "sqlite")]
 fn apply_key(conn: &Connection, key: &DbKey) -> Result<()> {
     // Fail closed if this build's SQLite isn't SQLCipher: without it,
     // `PRAGMA key` is silently ignored and the file would be plaintext.
@@ -944,6 +964,7 @@ fn apply_key(conn: &Connection, key: &DbKey) -> Result<()> {
 
 /// The OpenMLS tables keyed by group id (every table of the provider's
 /// schema with a `group_id` column), whatever its migrations added.
+#[cfg(feature = "sqlite")]
 fn mls_group_tables(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn
         .prepare(
@@ -961,6 +982,7 @@ fn mls_group_tables(conn: &Connection) -> Result<Vec<String>> {
 /// Deletes the HPKE key pairs of groups that have no state left: what
 /// deleting a group left behind before SR-61 was fixed. A group's state is
 /// always written with its key pairs, so these belong to no group.
+#[cfg(feature = "sqlite")]
 fn sweep_orphan_epoch_keys(conn: &Connection) -> Result<()> {
     conn.execute(
         "DELETE FROM openmls_epoch_keys_pairs \
@@ -980,12 +1002,14 @@ fn sweep_orphan_epoch_keys(conn: &Connection) -> Result<()> {
 /// - [`Error::StorageKey`] if `key` doesn't decrypt the file.
 /// - [`Error::Internal`] if this SQLite isn't SQLCipher.
 /// - [`Error::Storage`] if the file can't be opened.
+#[cfg(feature = "sqlite")]
 pub fn open_keyed(path: &Path, key: &DbKey, flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags).map_err(storage)?;
     apply_key(&conn, key)?;
     Ok(conn)
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     /// Opens or creates the encrypted database at `path` under `key`.
     ///
@@ -1046,12 +1070,14 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SqliteStore")
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl sealed::Backend for SqliteStore {
     type Inner = SqliteMls;
     fn inner(&self) -> &Self::Inner {
@@ -1186,6 +1212,7 @@ impl sealed::Backend for SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl Store for SqliteStore {}
 
 /// libcrux crypto + [`Rng`] + a [`Store`].

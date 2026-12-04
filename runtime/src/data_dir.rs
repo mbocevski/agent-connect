@@ -26,8 +26,7 @@ use crate::platform::{KeyStore, SqlCipherStorage, StorageError};
 pub const MLS_DB: &str = "mls.sqlite3";
 /// The runtime database's file in a data directory.
 pub const DAEMON_DB: &str = "daemon.sqlite3";
-/// The keystore's name for the database key.
-pub const DB_KEY: &str = "db_key";
+pub use crate::identity::DB_KEY;
 /// The daemon database's schema version this runtime reads and writes:
 /// `agentconnect.store.SCHEMA_VERSION` (`testdata/store-schema.json`).
 pub const DAEMON_SCHEMA_VERSION: i64 = 1;

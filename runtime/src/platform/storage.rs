@@ -6,11 +6,15 @@
 //! on OPFS (ADR-011 §4, spike B), so the runtime reads and writes it with
 //! statements on every platform.
 
+#[cfg(feature = "native")]
 use std::path::Path;
+#[cfg(feature = "native")]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[cfg(feature = "native")]
 use agentconnect_core::DbKey;
 pub use agentconnect_core::db::{Executed, SqlValue};
+#[cfg(feature = "native")]
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params_from_iter};
 
 /// A storage failure. A transaction that fails changes nothing.
@@ -38,6 +42,7 @@ pub enum StorageError {
     },
 }
 
+#[cfg(feature = "native")]
 fn backend(e: impl std::fmt::Display) -> StorageError {
     StorageError::Backend(e.to_string())
 }
@@ -85,12 +90,15 @@ pub trait Storage: Send + Sync {
 }
 
 /// One SQLite connection behind a lock: what both implementations are.
+#[cfg(feature = "native")]
 struct Sql {
     conn: Mutex<Connection>,
 }
 
+#[cfg(feature = "native")]
 struct SqlTx<'c>(&'c rusqlite::Transaction<'c>);
 
+#[cfg(feature = "native")]
 impl Tx for SqlTx<'_> {
     fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, StorageError> {
         let mut stmt = self.0.prepare_cached(sql).map_err(backend)?;
@@ -119,6 +127,7 @@ impl Tx for SqlTx<'_> {
     }
 }
 
+#[cfg(feature = "native")]
 impl Sql {
     fn new(conn: Connection) -> Self {
         Self {
@@ -152,10 +161,12 @@ impl Sql {
 
 /// [`Storage`] in memory, for tests: an unencrypted SQLite database that
 /// never touches the disk.
+#[cfg(feature = "native")]
 pub struct MemoryStorage {
     sql: Sql,
 }
 
+#[cfg(feature = "native")]
 impl MemoryStorage {
     /// An empty database.
     ///
@@ -170,18 +181,21 @@ impl MemoryStorage {
     }
 }
 
+#[cfg(feature = "native")]
 impl Default for MemoryStorage {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "native")]
 impl std::fmt::Debug for MemoryStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MemoryStorage")
     }
 }
 
+#[cfg(feature = "native")]
 impl Storage for MemoryStorage {
     fn transaction<R>(
         &self,
@@ -194,16 +208,19 @@ impl Storage for MemoryStorage {
 /// [`Storage`] natively: a SQLCipher file, keyed as the Python store keys
 /// it (ADR-003), in WAL mode with `synchronous=FULL` (a committed
 /// transaction survives a power loss, ADR-004) and `secure_delete` on.
+#[cfg(feature = "native")]
 pub struct SqlCipherStorage {
     sql: Sql,
 }
 
+#[cfg(feature = "native")]
 impl std::fmt::Debug for SqlCipherStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SqlCipherStorage")
     }
 }
 
+#[cfg(feature = "native")]
 impl SqlCipherStorage {
     /// Opens the existing database at `path` under `key` (the file's own
     /// key, already derived). It never creates one: the Python store makes
@@ -252,6 +269,7 @@ impl SqlCipherStorage {
     }
 }
 
+#[cfg(feature = "native")]
 impl Storage for SqlCipherStorage {
     fn transaction<R>(
         &self,

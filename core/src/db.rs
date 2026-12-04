@@ -13,13 +13,19 @@
 //!
 //! [`SqliteStore`]: crate::SqliteStore
 
+#[cfg(feature = "sqlite")]
 use std::path::Path;
+#[cfg(feature = "sqlite")]
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(feature = "sqlite")]
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 
+#[cfg(feature = "sqlite")]
 use crate::error::{Error, Result, storage};
+#[cfg(feature = "sqlite")]
 use crate::provider::{DbKey, open_keyed};
 
 /// HKDF `info` for the daemon database key, derived from the MLS store's
@@ -45,6 +51,7 @@ pub enum SqlValue {
     Blob(Vec<u8>),
 }
 
+#[cfg(feature = "sqlite")]
 impl ToSql for SqlValue {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::Borrowed(match self {
@@ -57,6 +64,7 @@ impl ToSql for SqlValue {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl FromSql for SqlValue {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         Ok(match value {
@@ -87,16 +95,19 @@ pub struct Executed {
 /// One connection behind a mutex, so it can be shared across threads.
 /// `PRAGMA secure_delete` is on, so deleted rows are overwritten in the
 /// (encrypted) file rather than left in free pages.
+#[cfg(feature = "sqlite")]
 pub struct EncryptedDb {
     conn: Mutex<Option<Connection>>,
 }
 
+#[cfg(feature = "sqlite")]
 impl std::fmt::Debug for EncryptedDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EncryptedDb")
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl EncryptedDb {
     /// Opens or creates the encrypted database at `path` under `key`.
     ///

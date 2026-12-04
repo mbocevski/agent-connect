@@ -19,10 +19,12 @@ pub trait Spawn: Send + Sync {
 
 /// The native spawner: tasks on a `tokio` runtime.
 #[derive(Debug, Clone)]
+#[cfg(feature = "native")]
 pub struct TokioSpawn {
     handle: tokio::runtime::Handle,
 }
 
+#[cfg(feature = "native")]
 impl TokioSpawn {
     /// Spawn onto the runtime `handle` belongs to.
     #[must_use]
@@ -31,6 +33,7 @@ impl TokioSpawn {
     }
 }
 
+#[cfg(feature = "native")]
 impl Spawn for TokioSpawn {
     fn spawn(&self, task: Task) {
         drop(self.handle.spawn(task));

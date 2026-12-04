@@ -5,7 +5,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use agentconnect_core::clock::{Clock, FakeClock, SystemClock};
+#[cfg(feature = "native")]
+use agentconnect_core::clock::SystemClock;
+use agentconnect_core::clock::{Clock, FakeClock};
 use tokio::sync::oneshot;
 
 /// Sleeps until a time on the runtime's [`Clock`].
@@ -16,8 +18,10 @@ pub trait Timer: Send + Sync {
 
 /// The native timer: `tokio`'s sleep, against the system clock.
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg(feature = "native")]
 pub struct TokioTimer;
 
+#[cfg(feature = "native")]
 impl Timer for TokioTimer {
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
         let left = at

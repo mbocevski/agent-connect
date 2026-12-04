@@ -43,6 +43,7 @@ lint-py:
 lint-rust: && deny
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo clippy -p agentconnect-core -p agentconnect-runtime --no-default-features --locked -- -D warnings
     RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --locked --quiet
     cargo shear
     taplo format --check

@@ -21,13 +21,14 @@ use agentconnect_core::{Identity, Instance, Rng};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::data_dir::DB_KEY;
 use crate::platform::{KeyStore, KeyStoreError};
 
 /// The keystore's name for the identity secret.
 pub const IDENTITY: &str = "identity";
 /// The keystore's name for the instance (its signing key and certificate).
 pub const INSTANCE: &str = "instance";
+/// The keystore's name for the database key.
+pub const DB_KEY: &str = "db_key";
 
 /// What loading the identity, the instance or the key can fail with.
 #[derive(Debug, thiserror::Error)]
