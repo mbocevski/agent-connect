@@ -1,0 +1,42 @@
+# Re-run a push-to-main `ci` run that failed only because GitHub gave one of
+# its jobs no runner (the macOS job, queued for 15 to 18 minutes and then
+# cancelled with no step). That says nothing about the commit, but it leaves
+# main's run red. scripts/rerun-unstarted.sh decides and re-runs the failed
+# jobs, at most 3 times per run; a job that ran, or any other failure, is left
+# alone, so this adds no way past a check.
+name: rerun-unstarted
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+# Nothing by default; the one job asks for what it needs.
+permissions: {}
+
+jobs:
+  rerun:
+    # Only this repository's own pushes to main: never a pull request, a merge
+    # queue entry or a fork's run (the script checks the same again from the API).
+    if: >-
+      github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # gh run rerun --failed
+      contents: read # the script, from the default branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: re-run the jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          MAX_RERUNS: "3"
+        run: scripts/rerun-unstarted.sh "$RUN_ID"
