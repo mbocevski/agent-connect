@@ -33,6 +33,7 @@ extend-exclude = [
     "testdata/runtime-inbound.json",
     "testdata/runtime-envelopes.json",
     "testdata/runtime-journal.json",
+    "testdata/runtime-bare.json",
     # Random details and bodies (scripts/gen_discovery_vectors.py).
     "testdata/runtime-directory.json",
     "testdata/runtime-ownerfile.json",
