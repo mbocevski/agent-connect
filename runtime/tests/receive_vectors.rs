@@ -9,14 +9,16 @@ use std::fmt::Write as _;
 use agentconnect_core::group::{MessageHeader, MessageKind};
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
 use agentconnect_runtime::receive::{
-    BeforeCore, Finishing, Lookups, Route, before_core, finish, route,
+    BeforeCore, Finishing, Lookups, Refused, Route, before_core, finish, header_cause,
+    proposal_cause, refused, route,
 };
 use serde_json::Value;
 
-struct Answers<'a>(&'a Value);
+struct Answers<'a>(&'a Value, std::cell::RefCell<Vec<String>>);
 
 impl Lookups for Answers<'_> {
-    fn inbox_state(&self, _: &str, _: &str) -> Option<String> {
+    fn inbox_state(&self, sender: &str, _: &str) -> Option<String> {
+        self.1.borrow_mut().push(format!("inbox_state:{sender}"));
         self.0["inbox_state"].as_str().map(str::to_owned)
     }
 
@@ -39,7 +41,8 @@ fn calls(route: Route) -> Vec<String> {
         Route::Welcome => vec!["welcome".into()],
         Route::Park(group) => vec![format!("park:{group}")],
         Route::Group(group) => vec![format!("group:{group}")],
-        Route::Dropped => vec!["record_inbox:dropped".into(), "ack".into()],
+        // No inbox row: nothing checked its sender.
+        Route::Dropped => vec!["ack".into()],
     }
 }
 
@@ -59,7 +62,10 @@ fn envelopes_are_routed_as_the_python_routes_them() {
             .iter()
             .map(|c| c.as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(calls(route(&case["env"], &Answers(case))), want, "{case}");
+        let answers = Answers(case, std::cell::RefCell::default());
+        let routed = calls(route(&case["env"], &answers));
+        let made = [answers.1.into_inner(), routed].concat();
+        assert_eq!(made, want, "{case}");
     }
 }
 
@@ -78,32 +84,56 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The engine calls the checks' answer makes, as the Python's stand-in
-/// recorded them.
-fn before_calls(before: BeforeCore) -> Vec<String> {
+/// recorded them, for the group `group` at the epoch this instance holds,
+/// the core refusing with `core_error` if any.
+fn before_calls(
+    before: BeforeCore,
+    group: &str,
+    epoch: u64,
+    core_error: Option<&str>,
+) -> Vec<String> {
     let flag = |flagged: bool| {
         if flagged {
-            vec!["emit:relay_misbehaviour:group_mismatch".to_owned()]
+            let cause = header_cause(group, "group_mismatch", epoch);
+            vec![format!("emit:relay_misbehaviour:group_mismatch:{cause}")]
         } else {
             vec![]
         }
     };
-    let dropped = |reason: &str| {
+    // Acked with no inbox row: nothing checked its sender.
+    let dropped = |reason: &str, cause: String| {
         vec![
-            "record_inbox:dropped".to_owned(),
             "ack".to_owned(),
-            format!("emit:relay_misbehaviour:{reason}"),
+            format!("emit:relay_misbehaviour:{reason}:{cause}"),
         ]
     };
     match before {
         BeforeCore::Malformed => vec!["malformed:ct".into()],
         BeforeCore::Rejected => vec!["rejected".into()],
-        BeforeCore::Dropped(reason) => dropped(reason),
-        BeforeCore::OutOfEpoch { flagged } => [flag(flagged), dropped("epoch_mismatch")].concat(),
-        BeforeCore::Process { ct, flagged } => [
+        BeforeCore::Dropped(reason) => dropped(reason, header_cause(group, reason, epoch)),
+        BeforeCore::OutOfEpoch { flagged } => [
             flag(flagged),
-            vec![format!("process:{}", hex(&ct)), "finish".into()],
+            dropped("epoch_mismatch", proposal_cause(group, epoch)),
         ]
         .concat(),
+        BeforeCore::Process {
+            ct,
+            flagged,
+            sender,
+        } => {
+            let processed = format!("process:{}:{sender}", hex(&ct));
+            let after = match core_error {
+                None => vec!["finish".to_owned()],
+                Some(kind) => match refused(Some(kind), group, epoch) {
+                    Refused::SenderMismatch { cause } => vec![
+                        "ack".to_owned(),
+                        format!("emit:relay_misbehaviour:sender_mismatch:{cause}"),
+                    ],
+                    Refused::Rejected => vec!["rejected".to_owned()],
+                },
+            };
+            [flag(flagged), vec![processed], after].concat()
+        }
     }
 }
 
@@ -143,8 +173,14 @@ fn the_checks_before_the_core_answer_as_the_python() {
             .iter()
             .map(|c| c.as_str().unwrap().to_owned())
             .collect();
+        let group = env["group_id"].as_str().unwrap();
         assert_eq!(
-            before_calls(before_core(env, &group_id, peek, || core_epoch)),
+            before_calls(
+                before_core(env, &group_id, peek, || core_epoch),
+                group,
+                core_epoch,
+                case["core_error"].as_str(),
+            ),
             want,
             "{case}"
         );
