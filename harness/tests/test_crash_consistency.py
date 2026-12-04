@@ -758,6 +758,40 @@ async def test_a_message_waiting_in_the_queue_is_read_before_an_own_commit_is_me
     assert not a.adapter.of_type("commit_failed")
 
 
+@pytest.mark.parametrize("step", STEPS)
+async def test_an_add_confirmed_by_its_copy_survives_a_crash_and_a_later_commit(
+    cluster: Cluster, advance: Advance, malicious_relay: Proxy, step: str
+) -> None:
+    """Only the fan-out copy confirms the approval's Add (``accepted`` never
+    comes), the daemon crashes while applying it, and another member commits
+    meanwhile. After the restart the Add is still known to be merged: its
+    Welcome goes out and the group stays in step."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    gid = a.daemon.create_group("Trip", "Plan")
+    await a.idle()
+    await b.daemon.accept_invite((await a.daemon.create_invite(gid))["url"], "bob")
+    await a.wait(lambda: len(a.daemon.approvals()) == 1)
+    a.daemon.approve(a.daemon.approvals()[0]["request_id"])
+    await b.wait(lambda: b.daemon.store.group(gid) is not None)
+    d = await cluster.node("dave")
+    await d.daemon.accept_invite((await a.daemon.create_invite(gid))["url"], "dave")
+    await a.wait(lambda: len(a.daemon.approvals()) == 1)
+    epoch = a.epoch(gid)
+    malicious_relay(a).refuse_next_delivered_commit("accepted")
+    fired = daemon_point(a, f"receive.{step}", "crash")
+    a.daemon.approve(a.daemon.approvals()[0]["request_id"])
+    await until(fired)
+    await until(lambda: b.daemon.client.epoch(raw(gid)) == epoch + 1)
+    b.daemon.update(gid)
+    await until(lambda: b.daemon.client.epoch(raw(gid)) == epoch + 2)
+    await a.restart()
+    await d.wait(lambda: d.daemon.store.group(gid) is not None)
+    await settled([a, b, d], gid)
+    assert a.epoch(gid) == epoch + 2
+    assert not a.adapter.of_type("commit_failed")
+
+
 @pytest.mark.hosts("daemon")
 async def test_a_crash_while_an_own_commit_waits_for_earlier_frames_recovers(
     group: GroupFixture, advance: Advance

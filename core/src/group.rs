@@ -2015,6 +2015,19 @@ impl Group {
         self.mls.pending_commit().is_some()
     }
 
+    /// Whether `commit`, byte for byte, is this instance's own commit that
+    /// started the current epoch: merged on `accepted` or from its fan-out
+    /// copy (SPEC §8.3). An envelope's `sender` and `msg_id` say nothing
+    /// about that, since the relay chooses them.
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn own_commit_merged<S: Store>(&self, client: &Client<S>, commit: &[u8]) -> Result<bool> {
+        let own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;
+        Ok(own.confirmed == Some(wire_hash(commit)))
+    }
+
     /// Whether a proposal (a leave, SPEC §9.2) is stored for the next
     /// commit. While one is, OpenMLS seals no application message.
     #[must_use]

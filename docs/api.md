@@ -186,6 +186,13 @@ everyone to leave; leaving is the human's decision) and the delivery events
 `group_rejoined` (what a rejoin changed, [groups.md](groups.md#removing));
 the human token sees them.
 
+`relay_misbehaviour` reports something a conforming relay doesn't do; both
+tokens see it. Its `reason` is, for example, `routing_mismatch`,
+`epoch_mismatch`, `group_mismatch`, `malformed_envelope`, `not_member` or
+`refused_delivered_commit`: the relay refused a commit it also delivered,
+with the refusal's `code`, and the commit stands
+([groups.md](groups.md#a-commit-the-relay-refused-after-delivering-it)).
+
 Membership changes raise `member_joined`, `instance_joined`,
 `member_leaving`, `member_left`, `member_removed`, `instance_left`,
 `instance_removed`, `policy_changed` and `role_changed` for the other

@@ -1495,6 +1495,16 @@ impl Client {
             .map(|g| g.has_pending_commit()))
     }
 
+    /// Whether ``commit``, byte for byte, is this instance's own commit that
+    /// started the current epoch (merged on ``accepted`` or from its fan-out
+    /// copy).
+    fn own_commit_merged(&self, group_id: &[u8], commit: &[u8]) -> PyResult<bool> {
+        with_client!(self, |c, groups| {
+            let g = group(c, groups, group_id)?;
+            Ok(g.own_commit_merged(c, commit)?)
+        })
+    }
+
     /// Whether a proposal (a leave) waits for the next commit: until then
     /// no application message can be sealed.
     fn has_pending_proposals(&self, group_id: &[u8]) -> PyResult<bool> {

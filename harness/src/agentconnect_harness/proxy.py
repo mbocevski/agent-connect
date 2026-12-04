@@ -174,6 +174,47 @@ class RelayProxy:
 
         return deliver
 
+    def refuse_next_delivered_commit(
+        self, code: str = "epoch_conflict"
+    ) -> Callable[[], Awaitable[None]]:
+        """Forward the daemon's next commit and its fan-out copy, but hold
+        back the relay's ``accepted``. Awaiting the returned function answers
+        the send with a forged ``error`` ``code`` instead (waiting for the
+        answer to have arrived): once the daemon has processed the copy, it is
+        refused a commit it was already delivered. With ``code="accepted"``
+        the held answer itself is delivered, late."""
+        state: dict[str, Any] = {"msg_id": None, "held": False}
+        refusals: asyncio.Queue[Frame] = asyncio.Queue()
+
+        def client(frame: Frame) -> list[Frame]:
+            env = frame.get("env") or {}
+            if state["msg_id"] is None and frame.get("t") == "send" and env.get("kind") == "commit":
+                state["msg_id"] = env["msg_id"]
+                state["epoch"] = env["epoch"]
+            return [frame]
+
+        def server(frame: Frame) -> list[Frame]:
+            answer = frame.get("t") == "accepted" and frame.get("msg_id") == state["msg_id"]
+            if not answer or state["held"]:  # a resend after a restart is answered
+                return [frame]
+            state["held"] = True
+            if code == "accepted":
+                refusals.put_nowait(frame)
+                return []
+            error = {"t": "error", "msg_id": state["msg_id"], "code": code, "detail": "forged"}
+            if code == "epoch_conflict":
+                error["current_epoch"] = state["epoch"] + 1
+            refusals.put_nowait(error)
+            return []
+
+        self.client_filters.append(client)
+        self.server_filters.append(server)
+
+        async def refuse() -> None:
+            await self.inject(await refusals.get())
+
+        return refuse
+
     def fail_next(self, t: str, code: str, kind: str | None = None, times: int = 1) -> None:
         """Answer the daemon's next ``times`` frames of type ``t`` (and
         envelope ``kind``) with an ``error`` without forwarding them."""
