@@ -575,7 +575,7 @@ def test_a_refused_policy_change_says_why_in_its_kind(rng: random.Random) -> Non
     ct = b.seal(gid, inner(b, "hello"))
     a._arm_failpoint_for_testing("process.before_mls", "error")
     with pytest.raises(ac.AgentConnectError) as e:
-        a.process(gid, ct, key="b/1", context=b"x")
+        a.process(gid, ct, key="b/1", context=b"x", sender=b.mailbox_id)
     kinds["storage"] = e.value.kind
     a._clear_failpoints_for_testing()
     assert kinds == {

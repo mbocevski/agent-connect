@@ -312,6 +312,20 @@ impl VerifiedJoinRequest {
     }
 }
 
+/// The mailbox of the member whose leaf sent the message behind `event`:
+/// the sender of an application message or a leave, the committer of a
+/// commit, and this instance for its own messages.
+fn sent_by<'e, S: Store>(client: &'e Client<S>, event: &'e Event) -> std::borrow::Cow<'e, str> {
+    match event {
+        Event::Application(m) => (&m.sender.mailbox_id).into(),
+        Event::Commit(s) | Event::OwnCommitConfirmed(s) | Event::Removed(s) => {
+            (&s.committer.mailbox_id).into()
+        }
+        Event::LeaveProposed(m) => (&m.mailbox_id).into(),
+        Event::OwnEcho => client.instance().mailbox_id().into(),
+    }
+}
+
 impl<S: Store> Client<S> {
     /// A client for `instance` over `store`.
     ///
@@ -1840,15 +1854,22 @@ impl Group {
     /// [`Client::journal_consume`], returns the journalled event with
     /// `replayed` set and changes nothing.
     ///
+    /// `sender` is the envelope's sender mailbox, which the relay chose. It
+    /// must be the mailbox of the member whose leaf sent the message (SPEC
+    /// §7.1); otherwise nothing is processed or journalled, so a relabelled
+    /// message can't take another message's key or use up its state.
+    ///
     /// # Errors
     ///
-    /// As [`Group::process`]; [`Error::Duplicate`] once the entry was
-    /// consumed, [`Error::JournalConflict`] for other bytes under the same
-    /// key.
+    /// As [`Group::process`]; [`Error::SenderMismatch`] for a message from
+    /// another member's leaf (with nothing changed), [`Error::Duplicate`]
+    /// once the entry was consumed, [`Error::JournalConflict`] for other
+    /// bytes under the same key.
     pub fn process_journaled<S: Store>(
         &mut self,
         client: &Client<S>,
         key: &str,
+        sender: &str,
         context: &[u8],
         bytes: &[u8],
     ) -> Result<Journaled<Event>> {
@@ -1866,6 +1887,10 @@ impl Group {
         }
         self.atomically_keeping(client, Self::lost, |g| {
             let event = g.process_inner(client, bytes)?;
+            if sent_by(client, &event) != sender {
+                // Rolled back with everything process_inner did.
+                return Err(Error::SenderMismatch);
+            }
             journal::record(
                 client.store(),
                 g.group_id(),

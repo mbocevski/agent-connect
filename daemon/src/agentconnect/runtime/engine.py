@@ -3076,8 +3076,21 @@ class Engine:
                 ct,
                 key=journal_key(sender, msg_id),
                 context=journal_context(env, from_relay=True),
+                sender=sender,
             )
         except (ac.AgentConnectError, ac.CoreError) as e:
+            if getattr(e, "kind", None) == "sender_mismatch":
+                # SPEC 7.1: another member's message under this sender's
+                # name. The core changed nothing, and no inbox row takes
+                # the key it was given: the real message may still come.
+                await self._ack(msg_id)
+                await self.emit(
+                    group_id,
+                    "relay_misbehaviour",
+                    cause=f"sender_mismatch/{group_id}/{group.epoch}",
+                    reason="sender_mismatch",
+                )
+                return
             await self._rejected(group_id, env, e)
             return
         self.failpoints.hit("receive.after_core")

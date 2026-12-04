@@ -866,6 +866,15 @@ Envelope = {
   so a dropped message consumes no key. An envelope `group_id` that differs
   from the header's raises `relay_misbehaviour` (`group_mismatch`); the
   message is not processed in the envelope's group.
+- `sender` MUST be the mailbox id (§2) of the member whose leaf sent the
+  message: for a commit, the committer. The relay chooses `sender`, and
+  the receiver keys its journal and deduplication by `(sender, msg_id)`,
+  so it checks the two match as part of processing and keeps nothing of a
+  message that fails: no state change, no key used, no journal entry, and
+  no record under that `(sender, msg_id)`. It raises `relay_misbehaviour`
+  (`sender_mismatch`) at most once per group and epoch. A commit is
+  refused too, not merged: the same commit under its real sender is merged
+  when it arrives.
 - The relay MUST refuse (`bad_request`) an envelope that carries a field
   its kind doesn't have above: `to` on `commit`, `proposal` or
   `application`, `epoch` on `welcome_wrapped` or `join_request`, `group_id`
