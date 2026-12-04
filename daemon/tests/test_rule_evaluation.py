@@ -113,8 +113,10 @@ def _expected(
     identity: str,
 ) -> tuple[str | None, bool]:
     """The reference: the rule that approves ``identity`` (or None), and
-    whether the knock is dropped. Every use in the model is at the same
-    time, so both windows hold all of them."""
+    whether the knock is dropped: only when ``open`` rules at a cap matched it
+    and no other rule's anchor held, even one that couldn't approve because it
+    already made a live connection to the identity. Every use in the model is
+    at the same time, so both windows hold all of them."""
     order = sorted(
         rules.values(),
         key=lambda r: (KIND_ORDER.index(r["kind"]), r["name"]),
@@ -127,13 +129,17 @@ def _expected(
         found = FAKES[rule["kind"]](rule["fields"], Request("knock", identity))
         if found is Anchor.UNPROVEN:
             return None, False
-        if found is not Anchor.HOLDS or (name, identity) in live:
+        if found is not Anchor.HOLDS:
+            continue
+        # Someone another rule vouches for never vanishes without notice.
+        trusted = trusted or rule["kind"] != "open"
+        if (name, identity) in live:
             continue
         caps = rule["caps"]
         at_once = sum(1 for r, _ in live if r == name)
         full = min(caps["new_per_hour"], caps["new_per_day"])
         if uses.get(name, 0) >= full or at_once >= caps["open_at_once"]:
-            capped, trusted = True, trusted or rule["kind"] != "open"
+            capped = True
             continue
         return name, False
     return None, capped and not trusted
@@ -197,6 +203,15 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
             *(("request", p, True) for p in IDENTITIES[:3]),
             ("put", "b", "open", False, []),
             ("request", IDENTITIES[3], True),
+        ]
+    )
+    # A peer a pinned rule already connected, past the cap of the open rule
+    # that also matches it: it waits for the human, it isn't dropped.
+    @example(
+        steps=[
+            ("put", "a", "open", True, []),
+            ("put", "b", "pinned", True, [IDENTITIES[1]]),
+            *(("request", IDENTITIES[i], True) for i in (0, 1, 2, 1)),
         ]
     )
     @given(steps=st.lists(STEP, max_size=25))
@@ -515,6 +530,31 @@ def test_a_knock_only_a_capped_open_door_matched_is_dropped(store: Store) -> Non
     # Only a knock: a join request never drops this way.
     join = decide(store, Request("join", PEER, invite_id="i"), active=True, now=NOW)
     assert (join.approval, join.drop) == (None, False)
+
+
+def test_a_peer_a_rule_already_connected_isnt_dropped_at_a_capped_door(store: Store) -> None:
+    """The pinned rule can't approve it again (it holds a live connection),
+    and the open door is full: the knock waits for the human (ADR-007
+    Decision 7, a non-``open`` anchor held)."""
+    store.put_trust_rule(_rule("a-pinned", "pinned", True, [PEER]))
+    store.put_trust_rule(_capped_rule("door", "open", [], new_per_hour=1))
+    store.add_rule_use("door", NOW)
+    store.add_group(_group("g"))
+    store.set_members("g", {ME: ("owner", []), PEER: ("member", [])})
+    store.add_auto_connection(
+        {
+            "group_id": "g",
+            "identity": PEER,
+            "rule": "a-pinned",
+            "anchor": "pinned",
+            "via": "knock",
+            "request_id": "r",
+            "rule_hash": "h",
+            "approved_at": 0,
+        }
+    )
+    got = decide(store, Request("knock", PEER), active=True, now=NOW)
+    assert (got.approval, got.drop, got.capped) == (None, False, [("door", "new_per_hour")])
 
 
 def test_a_relay_quota_reached_caps_every_rule_for_a_while(store: Store) -> None:
