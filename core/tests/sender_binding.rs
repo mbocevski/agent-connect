@@ -94,3 +94,55 @@ fn an_own_echo_under_another_mailbox_is_refused() {
         .unwrap();
     assert!(matches!(got.value, Event::OwnEcho));
 }
+
+#[test]
+fn a_removal_under_another_mailbox_is_refused_and_leaves_the_member_in() {
+    let clock = clock();
+    let (peers, mut groups) = group_of(3, &clock);
+    let (a, b, c) = (&peers[0].client, &peers[1].client, &peers[2].client);
+    let out = groups[0].remove(a, &peers[2].identity.id()).unwrap();
+    groups[0].confirm_pending_commit(a, &out.msg_id).unwrap();
+    let epoch = groups[2].epoch();
+    let claimed = b.instance().mailbox_id();
+    let err = groups[2]
+        .process_journaled(c, &format!("{claimed}/r1"), &claimed, b"", &out.commit)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::SenderMismatch);
+    assert_eq!(groups[2].epoch(), epoch);
+    assert!(groups[2].is_active(), "not removed by the forged copy");
+    assert!(c.journal_pending().unwrap().is_empty());
+    let real = a.instance().mailbox_id();
+    let got = groups[2]
+        .process_journaled(c, &format!("{real}/r1"), &real, b"", &out.commit)
+        .unwrap();
+    assert!(matches!(got.value, Event::Removed(s) if s.committer.mailbox_id == real));
+    assert!(!groups[2].is_active());
+}
+
+#[test]
+fn an_own_pending_commit_under_another_mailbox_is_refused_and_stays_pending() {
+    let clock = clock();
+    let (peers, mut groups) = group_of(2, &clock);
+    let (a, b) = (&peers[0].client, &peers[1].client);
+    let out = groups[0].update(a).unwrap();
+    let epoch = groups[0].epoch();
+    let claimed = b.instance().mailbox_id();
+    let err = groups[0]
+        .process_journaled(a, &format!("{claimed}/o1"), &claimed, b"", &out.commit)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::SenderMismatch);
+    assert_eq!(groups[0].epoch(), epoch, "not merged");
+    assert!(groups[0].has_pending_commit());
+    assert!(a.journal_pending().unwrap().is_empty());
+    let own = a.instance().mailbox_id();
+    let got = groups[0]
+        .process_journaled(a, &format!("{own}/o1"), &own, b"", &out.commit)
+        .unwrap();
+    assert!(matches!(got.value, Event::OwnCommitConfirmed(_)));
+    assert_eq!(groups[0].epoch(), epoch + 1);
+    // Merged now: a relabelled copy is still refused, not an own echo.
+    let again = groups[0]
+        .process_journaled(a, &format!("{claimed}/o2"), &claimed, b"", &out.commit)
+        .unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::SenderMismatch);
+}
