@@ -14,9 +14,16 @@
 //!   redelivers it after a reconnect the engine asks for, and a journal
 //!   entry is replayed). A locked keystore ([`Kind::WaitsUnbounded`]) is
 //!   never counted: it says nothing about the message.
+//! - **A failure that can't be recorded** (its report raises) leaves the
+//!   handling counted, and the frame is given up for now
+//!   (`failure_unrecorded`). Once the handlings run out, the message is
+//!   recorded failed without its report, so no input keeps a frame from
+//!   settling.
 //! - **A replay that stops** at a journal entry ([`Frames::stopped_at`])
 //!   has its give-ups counted against that entry; one given up
-//!   [`MAX_ENTRY_ATTEMPTS`] times fails alone and the replay goes on.
+//!   [`MAX_ENTRY_ATTEMPTS`] times fails alone, or, if even that can't be
+//!   recorded, is settled bare ([`Frames::fail_entry_bare`]), and the
+//!   replay goes on.
 //!
 //! The engine's side of it (what a frame is, how it is dispatched, how a
 //! message or entry fails) is the [`Frames`] trait, so the worker is the
@@ -122,12 +129,27 @@ pub trait Frames {
     /// The journal entry this handling's replay stopped at, if it did.
     fn stopped_at(&self) -> Option<Self::Entry>;
 
-    /// The frame's message fails alone (`_fail_frame`).
-    fn fail_frame<'a>(&'a self, frame: &'a Self::Frame, cause: Cause) -> BoxFuture<'a, ()>;
+    /// The frame's message fails alone (`_fail_frame`); whether it was
+    /// settled. Recording its failure can itself fail: then it isn't, and
+    /// the handling stays counted. Once the handlings are `exhausted`, the
+    /// message is recorded failed without the rest of its report
+    /// (`_fail_bare`), so no input keeps a frame from settling.
+    fn fail_frame<'a>(
+        &'a self,
+        frame: &'a Self::Frame,
+        cause: Cause,
+        exhausted: bool,
+    ) -> BoxFuture<'a, bool>;
 
     /// The entry's message fails alone and the entry is consumed; whether
     /// it went (`_fail_entry`).
     fn fail_entry<'a>(&'a self, entry: &'a Self::Entry, failure: Failure) -> BoxFuture<'a, bool>;
+
+    /// The last resort for an entry whose failure couldn't be recorded:
+    /// its message, if it names one, is marked failed and the entry is
+    /// consumed, with no report; a Welcome the core joined keeps its group
+    /// visible, out of sync (`_fail_entry_bare`). Whether it went.
+    fn fail_entry_bare<'a>(&'a self, entry: &'a Self::Entry) -> BoxFuture<'a, bool>;
 
     /// The frame is given up for now: not caught up, `processing_failed`,
     /// and a reconnect asked for so the relay redelivers it.
@@ -302,13 +324,30 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
         self.counter.uncount(key);
     }
 
+    /// The frame's message fails alone and its count goes; if that
+    /// couldn't be recorded, the handling stays counted and the frame is
+    /// given up for now (`_fail_alone`).
+    async fn fail_alone(
+        &mut self,
+        frame: &F::Frame,
+        cause: Cause,
+        key: Option<&str>,
+        exhausted: bool,
+    ) {
+        if self.frames.fail_frame(frame, cause, exhausted).await {
+            self.uncount(key);
+        } else {
+            self.frames.gave_up(None, "failure_unrecorded").await;
+        }
+    }
+
     /// Handle one frame (`_process_frame`).
     pub async fn process(&mut self, frame: &F::Frame) {
         self.counter.begin();
         let key = self.frames.key(frame);
         if key.is_some() && self.count(key.as_deref()) > MAX_ENTRY_ATTEMPTS {
-            self.frames.fail_frame(frame, Cause::Exhausted).await;
-            self.uncount(key.as_deref());
+            self.fail_alone(frame, Cause::Exhausted, key.as_deref(), true)
+                .await;
             self.backoff.reset();
             return;
         }
@@ -324,9 +363,11 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
             };
             if !failure.retried() {
                 // It would fail the same way every time: it fails alone,
-                // and the frames after it go on.
-                self.frames.fail_frame(frame, Cause::Failed(failure)).await;
-                self.uncount(key.as_deref());
+                // and the frames after it go on. If even that can't be
+                // recorded, the handling stays counted, so the attempts run
+                // out and a bare record settles it.
+                self.fail_alone(frame, Cause::Failed(failure), key.as_deref(), false)
+                    .await;
                 break;
             }
             let stopped = self.frames.stopped_at();
@@ -348,12 +389,14 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
                 // passed: it fails alone now.
                 match stopped {
                     None => {
-                        self.frames.fail_frame(frame, Cause::Failed(failure)).await;
-                        self.uncount(key.as_deref());
+                        self.fail_alone(frame, Cause::Failed(failure), key.as_deref(), true)
+                            .await;
                         break;
                     }
                     Some(entry) => {
-                        if self.frames.fail_entry(&entry, failure.clone()).await {
+                        if self.frames.fail_entry(&entry, failure.clone()).await
+                            || self.frames.fail_entry_bare(&entry).await
+                        {
                             self.uncount(failing.as_deref());
                             attempt = 0;
                             continue; // the rest of the replay goes on
