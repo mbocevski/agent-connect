@@ -125,6 +125,7 @@ POLICY_FIELDS = frozenset(
         "floor_pinned",
         "floor_moderator",
         "max_agent_turns",
+        "freshness",
     }
 )
 ROLES = ("admin", "member")  # what a role change sets; the owner changes by transfer
@@ -147,6 +148,15 @@ def policy_changes(fields: dict[str, Any]) -> dict[str, Any]:
     if "floor" in changes:
         changes.setdefault("floor_pinned", True)
     return changes
+
+
+def _merged(current: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
+    """``changes`` over ``current``. ``freshness: null`` turns it off: the
+    key goes, since a policy never holds ``null`` there (SPEC 9.1)."""
+    merged = {**current, **changes}
+    if "freshness" in merged and merged["freshness"] is None:
+        del merged["freshness"]
+    return merged
 
 
 def may_invite(policy: dict[str, Any], identity: str) -> bool:
@@ -194,7 +204,7 @@ def planned_policy(
             # could hold is require_verified (the API took nothing else).
             # Never the rest of the policy it cached, such as the owner.
             changes = {"require_verified": legacy["require_verified"]}
-        return {**current, **(changes if isinstance(changes, dict) else {})}
+        return _merged(current, changes if isinstance(changes, dict) else {})
     admins = [a for a in current.get("admins") or [] if isinstance(a, str)]
     if t == "owner":
         new_owner, old = str(intent["identity"]), current.get("owner")
@@ -489,7 +499,7 @@ class GroupService:
         """A new group's policy: the SPEC 9.1 defaults with this identity as
         the owner, and the changes ``fields`` ask for (:func:`policy_changes`)."""
         defaults = json.loads(ac.default_group_policy(self._engine.me))
-        return canonical({**defaults, **policy_changes(fields)})
+        return canonical(_merged(defaults, policy_changes(fields)))
 
     def change_policy(self, group_id: str, intent: dict[str, Any]) -> str:
         """Queue the commit of a policy intent (:func:`planned_policy`):
@@ -783,6 +793,7 @@ class GroupService:
             for kind, data in policy_events(summary, current):
                 await e.emit(group_id, kind, **data)
         await e.floor.after_commit(group_id, summary, joined)
+        await e.freshness.after_commit(group_id, summary, joined)
         self._follow_policy(group_id, summary)
         trust = self.trust_state(group_id)
         await e.emit(
@@ -1516,6 +1527,7 @@ class GroupService:
             "policy": group.policy,
             "out_of_sync": group.out_of_sync,
             "out_of_sync_reason": group.out_of_sync_reason,
+            "stale": self._engine.freshness.is_stale(group),
             "adapters": group.adapters,
             "delivers_to": self._engine.adapter_names(group_id),
             "delivery_held": self._engine.unavailable(group_id) is not None,
@@ -1528,6 +1540,7 @@ class GroupService:
                 "max_agent_turns": guard.get("max_agent_turns")
                 if isinstance(guard, dict)
                 else None,
+                "freshness": policy.get("freshness"),
             },
             "floor": e.floor.view(group_id, policy, group.status == "active"),
             "pending_leaves": pending,

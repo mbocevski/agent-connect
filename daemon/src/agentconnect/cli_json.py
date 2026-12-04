@@ -22,6 +22,7 @@ GROUP_VIEW: dict[str, Any] = {
     "epoch": "int",
     "out_of_sync": "bool",
     "out_of_sync_reason": Opt("str"),
+    "stale": "bool",
     "require_verified": "bool",
     "trust_state": {
         "self": "str",
@@ -36,6 +37,7 @@ GROUP_VIEW: dict[str, Any] = {
         "remove": Opt("str"),
         "max_members": Opt("int"),
         "max_agent_turns": Opt("int"),
+        "freshness": Opt({"interval": "int", "identities": "int"}),
     },
     "floor": {
         "mode": Opt("str"),
@@ -295,6 +297,7 @@ SCHEMAS: dict[str, Any] = {
                 "epoch": "int",
                 "members": "int",
                 "out_of_sync": "bool",
+                "stale": "bool",
             }
         ]
     },

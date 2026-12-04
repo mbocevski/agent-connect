@@ -165,7 +165,7 @@ class AgentApi:
             addressee=None if addressee is None else list(addressee),
             instance=instance,
         )
-        return {"msg_id": msg_id, "status": status}
+        return self._engine.send_result(group_id, msg_id, status, kind, "agent")
 
     async def leave(self, group_id: str, *, human: bool = False) -> dict[str, Any]:
         """Leave a group. While the owner's close waits for the human's

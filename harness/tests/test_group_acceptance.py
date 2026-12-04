@@ -466,6 +466,7 @@ async def lifecycle(  # noqa: PLR0915
         "remove": "admins",
         "max_members": 6,
         "max_agent_turns": 20,
+        "freshness": None,
     }
     assert shown["floor"] == {
         "mode": "free",
@@ -841,5 +842,6 @@ async def lifecycle(  # noqa: PLR0915
             "remove": "admins",
             "max_members": 6,
             "max_agent_turns": 12,
+            "freshness": None,
         }
         assert v["pending_leaves"] == []

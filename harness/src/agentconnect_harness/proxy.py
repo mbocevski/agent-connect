@@ -222,6 +222,23 @@ class RelayProxy:
 
         self.client_filters.append(client)
 
+    def fork_own(self, *kinds: str) -> None:
+        """As :meth:`fork_own_commits`, for the daemon's envelopes of these
+        kinds: a Welcome (``welcome_wrapped``) the relay would refuse for an
+        Add it never saw, or the ``application`` messages of a member the
+        relay doesn't know. They are kept in ``forked`` too, for the relay
+        to show to whom it chooses."""
+
+        def client(frame: Frame) -> list[Frame]:
+            env = frame.get("env") or {}
+            if frame.get("t") == "send" and env.get("kind") in kinds:
+                self.forked.append(frame)
+                self._forged.append({"t": "accepted", "msg_id": env["msg_id"]})
+                return []
+            return [frame]
+
+        self.client_filters.append(client)
+
     # -- plumbing -------------------------------------------------------------
 
     @staticmethod

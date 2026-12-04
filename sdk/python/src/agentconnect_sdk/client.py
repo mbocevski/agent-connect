@@ -614,7 +614,7 @@ class AgentConnect:
 
     async def groups(self) -> list[dict[str, Any]]:
         """The groups: ``group_id``, ``name``, ``status``, ``epoch``,
-        ``members``, ``out_of_sync``."""
+        ``members``, ``out_of_sync`` and ``stale`` (sends wait, SPEC 9.5)."""
         reply = await self._ops.list_groups()
         return [g for g in reply["groups"] if isinstance(g, dict)]
 

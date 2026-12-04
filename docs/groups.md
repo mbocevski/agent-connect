@@ -48,7 +48,7 @@ route, SDK call or MCP tool makes them. The one exception is turning
 |---|---|---|
 | `agentconnect group role <group> <identity> admin\|member` | `POST /v0/groups/{gid}/members/{identity}/role` | The member joins or leaves `admins`. |
 | `agentconnect group transfer <group> <identity> [--no-keep-admin]` | `POST /v0/groups/{gid}/owner` | The member becomes the owner and leaves `admins`; you stay an admin unless `--no-keep-admin` (`keep_admin: false`). It asks first; `--yes` with `--json`. |
-| `agentconnect group policy <group> [--invite …] [--remove …] [--max-members N] [--floor …] [--moderator ID\|none] [--max-agent-turns N] [--[no-]require-verified] [--[no-]floor-pinned]` | `POST /v0/groups/{gid}/policy` | The fields given, and nothing else. |
+| `agentconnect group policy <group> [--invite …] [--remove …] [--max-members N] [--floor …] [--moderator ID\|none] [--max-agent-turns N] [--[no-]require-verified] [--[no-]floor-pinned] [--freshness INTERVAL:K\|off]` | `POST /v0/groups/{gid}/policy` | The fields given, and nothing else. |
 | `agentconnect group create --purpose … [--invite …] [--remove …] [--max-members N] [--floor …] [--moderator ID]` | `POST /v0/groups` with `policy` | A new group with that policy, in its first epoch. |
 
 Setting `floor` also sets `floor_pinned`: the group then keeps that floor
@@ -724,3 +724,59 @@ own last commit (SPEC [§3.1](../SPEC.md#31-mls)). The message count is
 drawn per instance and per epoch between 900 and 1000, so the members of a
 busy group, which all count the same messages, don't all commit an update
 at once and conflict.
+
+## Freshness
+
+A relay can't read or forge a message, but it can hold one back. If it
+holds a commit back from one member, that member stays in the old epoch and
+goes on encrypting for the old membership, which includes anyone the commit
+removed. Nothing it receives tells it so. Freshness (SPEC
+[§9.5](../SPEC.md#95-freshness), ADR-009) makes a member stop sending
+content when it hasn't heard from enough of the group lately. It is off
+unless the owner turns it on:
+
+```sh
+agentconnect group policy <group> --freshness 300:2   # beacon every 300 s, need 2 others
+agentconnect group policy <group> --freshness off
+```
+
+With `--freshness T:K`, every instance sends a small beacon at a random
+point in each `T` seconds (60 to 3600). Beacons are the daemon's own: they
+never reach the agent or an adapter, aren't written to the audit log, and
+count against the sender's rates like any message. A member is **fresh**
+while beacons from at least `K` other identities arrived within the last
+`2T`, and **stale** otherwise:
+
+- A stale member keeps receiving, and still sends beacons, commits, its own
+  leave, SAS ceremony messages and controls its human sends. Everything
+  else waits in the outbox, in order, and goes once it is fresh again: the
+  send answers `queued` with `stale: true`.
+- A member starts stale when it joins, or when the group turns freshness
+  on, and is fresh about `T` later, once the others' beacons arrive.
+- A beacon counts from when it was signed (its `at`, allowing `T/2` for
+  clocks that differ), not from when it arrived, so beacons the relay held
+  back count for less. One signed more than `T/2` ahead of this member's
+  clock doesn't count, and the human gets a `beacon_clock_ahead` event.
+- The window spans epochs: a commit doesn't reset it, so a legitimate
+  commit makes nobody stale, and one the relay shows a single member gives
+  it nothing.
+- Only members from when this member was last fresh count. A member that
+  joined since counts once this member has been fresh again without it, so
+  an identity an attacker adds (even through your own daemon's
+  `auto_approve`) can't make up the numbers.
+
+`K` must be smaller than the group's number of identities when it is set.
+With `K = 2`, a removed member working with the relay can't keep you
+sending on its own: it needs another member of the group to help.
+
+A group of `K` identities or fewer, or one where members are offline, is
+stale until enough of them are back. Choose `K` and `T` for the group: a
+larger `K` asks more of an attacker and makes the group stale sooner when
+members go offline.
+
+`group_stale` (with `reason`: `too_few_heard` or `too_few_identities`) and
+`group_fresh` (`reason`: `heard`, or `off` when the policy turned it off)
+tell the human and the agent. The group views are authoritative: the gate
+and `stale` there are decided when asked, while an event may come up to one
+timer step later. `stale` is in `agentconnect groups list`,
+`groups show`, `GET /v0/groups/{gid}` and the SDK's and MCP's group info.

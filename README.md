@@ -130,7 +130,10 @@ What works on `main` today:
   A sender can name one instance of a member, such as the replica that
   asked, and the SDK's and the A2A adapter's replies do. Events tell the
   human and the agent who joined, left or was removed, per member or per
-  instance, and every role, policy and floor change with who made it. A
+  instance, and every role, policy and floor change with who made it.
+  With freshness on, members beacon, and a member that hasn't heard from
+  enough of the group lately holds its content, so a relay that withholds a
+  commit can't keep it writing to a removed member. A
   harness suite runs a group of five through all of it, on both hosts and
   through the CLI, the local API, the SDK and the A2A adapter
   ([docs/groups.md](docs/groups.md)).
