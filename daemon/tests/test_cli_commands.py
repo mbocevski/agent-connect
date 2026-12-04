@@ -1272,6 +1272,86 @@ def test_group_role_and_transfer_use_the_human_token(fake: Fake) -> None:
     assert code == 0
     assert conforms(out, SCHEMAS["group transfer"])
     assert fake.posts("/owner")[-1] == (True, {"identity": BOB, "keep_admin": False})
+
+
+def test_group_succession_commands_use_the_human_token(fake: Fake) -> None:
+    base = f"/v0/groups/{GID}/succession"
+    vote = {"voter": ME, "old_owner": BOB, "new_owner": ME, "expires_at": 1_800_000_000}
+    status = {
+        "group_id": GID,
+        "succession": {"quorum": 2},
+        "round": 3,
+        "owner": BOB,
+        "votes": [vote],
+        "commit_due": 1_800_000_100,
+    }
+    fake.routes[f"GET {base}"] = [
+        status,
+        status,
+        {**status, "succession": None, "votes": []} | {"commit_due": None},
+    ]
+    fake.routes[f"POST {base}/vote"] = {
+        "group_id": GID,
+        "old_owner": BOB,
+        "new_owner": ME,
+        "round": 3,
+        "expires_at": 1_800_000_000,
+        "notice": "stays usable",
+    }
+    fake.routes[f"POST {base}/withdraw"] = {"status": "committing"}
+    fake.routes[f"POST {base}/present"] = {"status": "committing"}
+
+    code, out = fake.json("group", "succession", "status", GID)
+    assert code == 0
+    assert conforms(out, SCHEMAS["group succession status"])
+    text = fake.run("group", "succession", "status", GID).stdout
+    assert "quorum 2" in text
+    assert f"{ME} votes for {ME}" in text
+    assert "this daemon commits at" in text
+    assert "Succession: off" in fake.run("group", "succession", "status", GID).stdout
+
+    # A vote is asked for first, with what it means.
+    assert fake.json("group", "succession", "vote", GID, "--new", ME)[1]["error"]["code"] == (
+        "needs_yes"
+    )
+    result = fake.run("group", "succession", "vote", GID, "--new", ME, input="n\n")
+    assert result.exit_code == 3
+    assert fake.posts("/vote") == []
+    shown = fake.run("group", "succession", "vote", GID, "--new", ME, input="y\n").stdout
+    assert "until you withdraw it or the owner commits" in shown
+    assert "Vote sent" in shown
+    assert fake.posts("/vote")[-1] == (True, {"new_owner": ME})
+    code, out = fake.json("group", "succession", "vote", GID, "--new", ME, "--old", BOB, "--yes")
+    assert code == 0
+    assert conforms(out, SCHEMAS["group succession vote"])
+    assert fake.posts("/vote")[-1] == (True, {"new_owner": ME, "old_owner": BOB})
+
+    for command in ("withdraw", "present"):
+        code, out = fake.json("group", "succession", command, GID)
+        assert code == 0
+        assert conforms(out, SCHEMAS[f"group succession {command}"])
+        assert "policy_changed" in fake.run("group", "succession", command, GID).stdout
+        assert fake.posts(f"/{command}")[-1] == (True, None)
+
+
+def test_group_policy_turns_succession_on_and_warns_about_a_quorum_of_one(fake: Fake) -> None:
+    fake.routes[f"POST /v0/groups/{GID}/policy"] = {"status": "committing"}
+    assert fake.json("group", "policy", GID, "--succession-quorum", "2")[0] == 0
+    assert fake.posts("/policy")[-1] == (True, {"succession": {"quorum": 2}})
+    assert fake.json("group", "policy", GID, "--no-succession")[0] == 0
+    assert fake.posts("/policy")[-1] == (True, {"succession": None})
+    both = fake.json("group", "policy", GID, "--succession-quorum", "2", "--no-succession")
+    assert both[1]["error"]["code"] == "bad_args"
+    # A quorum of 1 gives every admin the owner's powers: said, and asked.
+    one = ("group", "policy", GID, "--succession-quorum", "1")
+    assert fake.json(*one)[1]["error"]["code"] == "needs_yes"
+    calls = len(fake.posts("/policy"))
+    result = fake.run(*one, input="n\n")
+    assert result.exit_code == 3
+    assert "any single admin can take the group" in result.stdout
+    assert len(fake.posts("/policy")) == calls
+    assert fake.run(*one, input="y\n").exit_code == 0
+    assert fake.posts("/policy")[-1] == (True, {"succession": {"quorum": 1}})
     code, out = fake.json("group", "transfer", GID, "ac:v0:nobody", "--yes")
     assert (code, out["error"]["code"]) == (1, "not_found")
 

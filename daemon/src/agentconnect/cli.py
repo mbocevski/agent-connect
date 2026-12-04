@@ -73,6 +73,7 @@ from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLockedError, KeystoreError
 from agentconnect.relay import unb64
+from agentconnect.runtime.succession import QUORUM_ONE_WARNING, VOTE_NOTICE
 from agentconnect.store import SchemaTooNewError
 
 # Pretty tracebacks with locals would print envelopes, plaintext and secrets.
@@ -136,6 +137,13 @@ identity_app = typer.Typer(
 app.add_typer(daemon_app, name="daemon")
 app.add_typer(identity_app, name="identity")
 app.add_typer(listing_app, name="listing")
+group_succession_app = typer.Typer(
+    no_args_is_help=True,
+    help="Owner succession (ADR-008): admins vote to replace an owner that is lost, and a "
+    "quorum of votes replaces it in one commit. HUMAN ONLY: human token.",
+    pretty_exceptions_show_locals=False,
+)
+group_app.add_typer(group_succession_app, name="succession")
 app.add_typer(group_app, name="group")
 app.add_typer(invite_app, name="invite")
 app.add_typer(groups_app, name="groups")
@@ -574,7 +582,7 @@ def _queued(status: str, event: str) -> str:
     "--require-verified on "
     f"alone uses the agent token instead, since it only tightens the gate. {HUMAN_ONLY_HELP}",
 )
-def group_policy(  # noqa: PLR0913, PLR0917
+def group_policy(  # noqa: PLR0912, PLR0913, PLR0917
     group: str,
     invite: InviteOpt = None,
     remove: RemoveOpt = None,
@@ -611,6 +619,18 @@ def group_policy(  # noqa: PLR0913, PLR0917
             "as GROUP, whose K must be at least N (default 2); or off (SPEC 9.5).",
         ),
     ] = None,
+    succession_quorum: Annotated[
+        int | None,
+        typer.Option(
+            "--succession-quorum",
+            min=1,
+            help="Let this many admins' votes replace the owner (owner succession, ADR-008).",
+        ),
+    ] = None,
+    no_succession: Annotated[
+        bool, typer.Option("--no-succession", help="Turn owner succession off.")
+    ] = False,
+    yes: YesOpt = False,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
@@ -622,8 +642,20 @@ def group_policy(  # noqa: PLR0913, PLR0917
             fields["require_verified"] = require_verified
         if floor_pinned is not None:
             fields["floor_pinned"] = floor_pinned
+        if succession_quorum is not None and no_succession:
+            msg = "--succession-quorum and --no-succession contradict each other"
+            raise CliError("bad_args", msg, EXIT_USAGE)
+        if succession_quorum is not None:
+            fields["succession"] = {"quorum": succession_quorum}
+        if no_succession:
+            fields["succession"] = None
         if not fields and freshness is None:
             raise CliError("bad_args", "nothing to change: give at least one option", EXIT_USAGE)
+        if succession_quorum == 1:
+            _require_yes(as_json, yes, "set a succession quorum of 1")
+            _say(f"Warning: {QUORUM_ONE_WARNING}", as_json=as_json)
+            if not _confirm("Set a quorum of 1?", yes=yes, as_json=as_json):
+                raise CliError("declined", "policy not changed", EXIT_REFUSED)
         api = connect(config, human=fields != {"require_verified": True})
         gid = resolve_group(api, group)
         if freshness is not None:
@@ -638,6 +670,107 @@ def group_policy(  # noqa: PLR0913, PLR0917
         else:
             if warning:
                 typer.echo(f"Warning: {warning}.", err=True)
+            typer.echo(_queued(status, "policy_changed"))
+
+
+def _succession_path(api: ApiClient, group: str) -> tuple[str, str]:
+    gid = resolve_group(api, group)
+    return gid, f"/v0/groups/{gid}/succession"
+
+
+@group_succession_app.command(
+    "status",
+    cls=IdArgsCommand,
+    help=f"Show a group's succession setting, its round and the votes kept. {HUMAN_ONLY_HELP}",
+)
+def group_succession_status(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+    with guard(as_json):
+        api = connect(config, human=True)
+        _, path = _succession_path(api, group)
+        info = api.request("GET", path)
+        if as_json:
+            emit_json(info)
+            return
+        quorum = (info["succession"] or {}).get("quorum")
+        typer.echo("Succession: off" if quorum is None else f"Succession: quorum {quorum}")
+        typer.echo(f"Owner: {info['owner']}  round {info['round']}")
+        for v in info["votes"]:
+            typer.echo(
+                f"  {v['voter']} votes for {v['new_owner']}, kept until {_when(v['expires_at'])}"
+            )
+        if info["commit_due"] is not None:
+            typer.echo(f"A quorum is in: this daemon commits at {_when(info['commit_due'])}.")
+
+
+@group_succession_app.command(
+    "vote",
+    cls=IdArgsCommand,
+    help="Vote, as an admin, to replace the group's owner with another admin. If your vote "
+    f"completes the quorum, your daemon commits the succession at once. {HUMAN_ONLY_HELP}",
+)
+def group_succession_vote(  # noqa: PLR0913, PLR0917
+    group: str,
+    new: Annotated[str, typer.Option("--new", help="The admin to make the owner.")],
+    old: Annotated[
+        str | None, typer.Option("--old", help="The owner to replace (checked, if given).")
+    ] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        _require_yes(as_json, yes, "cast a succession vote")
+        api = connect(config, human=True)
+        _, path = _succession_path(api, group)
+        _say(f"Vote to make {new} the owner? {VOTE_NOTICE}", as_json=as_json)
+        if not _confirm("Cast the vote?", yes=yes, as_json=as_json):
+            raise CliError("declined", "no vote cast", EXIT_REFUSED)
+        body = {"new_owner": new} | ({} if old is None else {"old_owner": old})
+        out = api.request("POST", f"{path}/vote", body)
+        if as_json:
+            emit_json(out)
+        else:
+            typer.echo(
+                f"Vote sent: {out['new_owner']} for {out['old_owner']}, kept until "
+                f"{_when(out['expires_at'])}. Withdraw it with "
+                "`agentconnect group succession withdraw`."
+            )
+
+
+@group_succession_app.command(
+    "withdraw",
+    cls=IdArgsCommand,
+    help=f"Withdraw every succession vote you made in a group (a commit). {HUMAN_ONLY_HELP}",
+)
+def group_succession_withdraw(
+    group: str, config: ConfigOpt = None, as_json: JsonOpt = False
+) -> None:
+    with guard(as_json):
+        api = connect(config, human=True)
+        gid, path = _succession_path(api, group)
+        status = api.request("POST", f"{path}/withdraw")["status"]
+        if as_json:
+            emit_json({"group_id": gid, "status": status})
+        else:
+            typer.echo(_queued(status, "policy_changed"))
+
+
+@group_succession_app.command(
+    "present",
+    cls=IdArgsCommand,
+    help="As the owner, show you are still there: a commit that changes only the succession "
+    f"round, so every standing vote is void. {HUMAN_ONLY_HELP}",
+)
+def group_succession_present(
+    group: str, config: ConfigOpt = None, as_json: JsonOpt = False
+) -> None:
+    with guard(as_json):
+        api = connect(config, human=True)
+        gid, path = _succession_path(api, group)
+        status = api.request("POST", f"{path}/present")["status"]
+        if as_json:
+            emit_json({"group_id": gid, "status": status})
+        else:
             typer.echo(_queued(status, "policy_changed"))
 
 

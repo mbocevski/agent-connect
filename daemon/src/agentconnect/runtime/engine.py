@@ -271,6 +271,10 @@ HUMAN_EVENTS = (
             # Who vouched for whom (ADR-007 Decision 5): the rule set's shape.
             "introduction_received",
             "introduction_used",
+            # ADR-008: the human sees votes and who replaced the owner; the
+            # agent sees only the membership that results.
+            "succession_vote",
+            "owner_succeeded",
         }
     )
     | KNOCK_OWNER_EVENTS
@@ -881,6 +885,17 @@ def _introduction_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     return inner if inner_problem(inner) is None else None
 
 
+def _succession_inner(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The inner message of a received ``control.succession_vote``, within
+    the SPEC 7.2 bounds (one outside them is malformed and dropped like any
+    other message)."""
+    plaintext = event.get("plaintext")
+    inner = parse_inner(plaintext) if isinstance(plaintext, bytes | str) else None
+    if inner is None or inner.get("kind") != "control.succession_vote":
+        return None
+    return inner if inner_problem(inner) is None else None
+
+
 def _floor_inner(event: dict[str, Any]) -> dict[str, Any] | None:
     """A received application event's inner message if it is a
     ``control.floor`` within the SPEC 7.2 bounds (one outside them is
@@ -1163,6 +1178,12 @@ class Engine:
         )
 
         self.introductions = IntroductionService(self)
+        # Owner succession by a quorum of admins (ADR-008).
+        from agentconnect.runtime.succession import (  # noqa: PLC0415 - import cycle
+            SuccessionService,
+        )
+
+        self.succession = SuccessionService(self)
         # SAS runs: the commit-then-reveal exchange behind the short code (SPEC 11).
         self.sas = SasService(self)
         # Beacons and whether each group is fresh (SPEC 9.5, ADR-009).
@@ -3237,16 +3258,19 @@ class Engine:
     def _daemon_only(self, group: GroupRow, event: dict[str, Any]) -> bool:
         """Handle a message the daemon keeps to itself, never delivered to
         an adapter, not even as context, and triggering nobody: an
-        introduction (ADR-007 Decision 5) or a SAS ceremony message (SPEC
-        11.5, outside the safety policy's rates, SPEC 11.3). False for any
-        other message."""
+        introduction (ADR-007 Decision 5), a succession vote (ADR-008) or a
+        SAS ceremony message (SPEC 11.5, outside the safety policy's rates,
+        SPEC 11.3). False for any other message."""
         introduction = _introduction_inner(event)
-        ceremony = None if introduction is not None else _ceremony_inner(event)
-        if introduction is None and ceremony is None:
+        vote = None if introduction is not None else _succession_inner(event)
+        ceremony = None if introduction is not None or vote is not None else _ceremony_inner(event)
+        if introduction is None and vote is None and ceremony is None:
             return False
         if not event.get("replayed"):
             if introduction is not None:
                 self.introductions.on_message(group, event, introduction)
+            elif vote is not None:
+                self.succession.on_message(group, event, vote)
             elif ceremony is not None:
                 self.sas.on_message(group, event, ceremony)
         return True
@@ -5640,6 +5664,12 @@ class Engine:
             return self.groups.build_policy_commit(gid, intent)
         if t == "knock_add":
             return self.knocks.build_add(gid, intent)
+        if t == "succession":
+            return self.succession.build_commit(gid)
+        if t == "withdraw_votes":
+            return self.client.withdraw_votes(gid)
+        if t == "present":
+            return self.client.present(gid)
         if t == "add":
             approval = self.store.approval(intent["request_id"])
             invite = None if approval is None else self.store.invite(approval["invite_id"])

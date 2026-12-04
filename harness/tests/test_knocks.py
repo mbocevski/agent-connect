@@ -157,6 +157,8 @@ async def test_knock_approve_and_talk(
     info = k.daemon.group_info(gid)
     assert info["origin"] == {"kind": "knock", "directory": directory.host, "name": name}
     assert info["name"] == name
+    # A knock's new group starts without succession (SPEC 9.2).
+    assert "succession" not in info["policy"]
     assert info["purpose"] == CARD["description"]
     (listed_member,) = [m for m in info["members"] if "listed_as" in m]
     assert listed_member["identity"] == owner.me

@@ -1,0 +1,439 @@
+"""Owner succession (ADR-008, SPEC 7.3 and 9.2): admins vote to replace an
+owner whose identity is lost, and a quorum of their votes replaces it in one
+commit.
+
+A vote is a ``control.succession_vote``, signed with the voter's identity
+key. It stays in the daemon, like an introduction: it is never delivered to
+an adapter, it triggers nobody, and the agent can neither send one nor see
+one. The human casts a vote, withdraws its votes, and (as the owner) makes
+the "present" commit that ends the round, all with the human token.
+
+Each valid vote is kept in the encrypted database until it expires, its round
+ends (an owner commit) or its voter withdraws; every kept vote is checked
+again against the policy after each commit, and one that no longer passes is
+dropped. Expiry decides only what this daemon keeps and commits: members
+accept a succession commit without a clock.
+
+Who commits: the daemon whose own vote completes the quorum commits at once.
+Another admin's daemon that sees a quorum commits only if no succession
+lands within a delay of 30 to 120 seconds, drawn per instance and round (so
+it survives a restart), and two that race are ordered by the relay
+(``epoch_conflict``; the second finds its votes stale and stops).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+from collections import deque
+from typing import TYPE_CHECKING, Any
+
+import agentconnect_core as ac
+from agentconnect import log
+from agentconnect.relay import b64, unb64
+from agentconnect.runtime.errors import ApiError
+
+if TYPE_CHECKING:
+    from agentconnect.runtime.engine import Engine
+    from agentconnect.store import GroupRow, Store
+
+LOG = log.get("agentconnect.succession")
+
+KIND = "control.succession_vote"
+#: A vote this daemon signs is valid this long (the longest SPEC 7.3 allows).
+LIFETIME_SECS = 7 * 86_400
+#: How long another admin's daemon waits, after it sees a quorum, before it
+#: commits the succession itself.
+DELAY_MIN_SECS, DELAY_MAX_SECS = 30, 120
+#: Votes taken from one sender a minute: they don't go through the safety
+#: policy's per-sender rates.
+VOTES_PER_MINUTE = 10
+MINUTE = 60
+#: What a vote's human is told when it casts one.
+VOTE_NOTICE = (
+    "This vote stays usable until you withdraw it or the owner commits anything, "
+    "whatever its expiry: the expiry only decides which votes daemons keep."
+)
+#: What the human is told about a quorum of 1 before it sets one.
+QUORUM_ONE_WARNING = (
+    "With a quorum of 1, any single admin can take the group from its owner, whenever it wants to."
+)
+DELAY_INFO = "agentconnect/succession-delay"
+
+
+def commit_delay(group_id: str, round_: int, instance_id: str) -> int:
+    """Seconds another admin's daemon waits before it commits a quorum it
+    saw: drawn per instance and round in [30, 120]. Derived, so it survives
+    a restart."""
+    digest = hashlib.sha256(
+        json.dumps([DELAY_INFO, group_id, round_, instance_id], separators=(",", ":")).encode()
+    )
+    span = DELAY_MAX_SECS - DELAY_MIN_SECS + 1
+    return DELAY_MIN_SECS + int.from_bytes(digest.digest()[:8], "big") % span
+
+
+def canonical(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def vote_inner(inner: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``vote`` object of a ``control.succession_vote`` inner message, or
+    ``None`` when its body has none."""
+    body = inner.get("body")
+    obj = body.get("vote") if isinstance(body, dict) else None
+    return obj if isinstance(obj, dict) else None
+
+
+class SuccessionService:
+    """Succession votes and commits for one :class:`Engine`."""
+
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+        # Per sender: when its recent votes arrived (in memory: a restart
+        # forgets it, which only resets a minute's window).
+        self._arrivals: dict[str, deque[int]] = {}
+
+    @property
+    def _store(self) -> Store:
+        return self._engine.store
+
+    def _policy(self, gid: bytes) -> tuple[bytes, dict[str, Any]]:
+        raw = self._engine.client.policy(gid)
+        return raw, json.loads(raw)
+
+    def _kv(self, key: str) -> dict[str, Any] | None:
+        raw = self._store.kv_get(key)
+        return None if raw is None else json.loads(raw)
+
+    # -- receiving --------------------------------------------------------------
+
+    def _take(self, sender: str) -> bool:
+        now = self._engine.now()
+        times = self._arrivals.setdefault(sender, deque())
+        while times and now - times[0] >= MINUTE:
+            times.popleft()
+        if len(times) >= VOTES_PER_MINUTE:
+            return False
+        times.append(now)
+        return True
+
+    def _drop(self, group_id: str, sender: str, reason: str) -> None:
+        self._engine.safety.audit(
+            group_id,
+            "in",
+            sender=sender,
+            msg_id="",
+            kind=KIND,
+            size=0,
+            decision="drop",
+            reason=f"succession:{reason}",
+        )
+        LOG.info("succession_vote_dropped", reason=reason)
+
+    def on_message(self, group: GroupRow, event: dict[str, Any], inner: dict[str, Any]) -> None:
+        """A ``control.succession_vote`` from this group (inside the event's
+        transaction): the checks of SPEC 7.3, then kept, shown to the human
+        and audited. The first failure drops it, with an audit row."""
+        group_id, sender = group.group_id, str(event["sender"]["identity"])
+        if not self._take(sender):
+            self._drop(group_id, sender, "rate_limited")
+            return
+        obj = vote_inner(inner)
+        if obj is None:
+            self._drop(group_id, sender, "malformed")
+            return
+        if obj.get("voter") != sender:
+            # SPEC 7.3 check 2: the voter is the authenticated sender.
+            self._drop(group_id, sender, "voter")
+            return
+        try:
+            vote = self._check(unb64(group_id), canonical(obj))
+        except ac.AgentConnectError as e:
+            self._drop(group_id, sender, getattr(e, "kind", "malformed"))
+            return
+        self._keep(group_id, vote, canonical(obj))
+        self._engine.safety.audit(
+            group_id,
+            "in",
+            sender=sender,
+            msg_id="",
+            kind=KIND,
+            size=0,
+            decision="succession_vote",
+            reason=f"for={vote['new_owner']}",
+        )
+        LOG.info("succession_vote_received")
+        self._on_quorum_change(group_id, own=False)
+
+    def _check(self, gid: bytes, data: bytes) -> dict[str, Any]:
+        raw, _ = self._policy(gid)
+        return ac.verify_succession_vote(data, policy=raw, group_id=gid, now=self._engine.now())
+
+    def _keep(self, group_id: str, vote: dict[str, Any], data: bytes) -> None:
+        """Store a checked vote (replacing the voter's earlier one about the
+        same owner) and tell the human."""
+        engine = self._engine
+        self._store.put_succession_vote(
+            {
+                "group_id": group_id,
+                "voter": vote["voter"],
+                "old_owner": vote["old_owner"],
+                "new_owner": vote["new_owner"],
+                "round": int(vote["round"]),
+                "seq": int(vote["seq"]),
+                "expires_at": int(vote["expires_at"]),
+                "vote": data,
+                "received_at": engine.now(),
+            }
+        )
+        parts = [vote[k] for k in ("voter", "round", "seq", "issued_at")]
+        cause = "/".join(map(str, [f"succession={group_id}", *parts]))
+        row = engine._record(
+            group_id,
+            "succession_vote",
+            cause,
+            {
+                "voter": vote["voter"],
+                "old_owner": vote["old_owner"],
+                "new_owner": vote["new_owner"],
+                "expires_at": int(vote["expires_at"]),
+            },
+        )
+        engine._notify_soon([] if row is None else [row])
+
+    # -- the votes that count -----------------------------------------------------
+
+    def valid_votes(self, group_id: str) -> list[dict[str, Any]]:
+        """The kept votes that still pass every check, with the clock: one
+        whose round ended, whose voter withdrew or is no longer an admin, or
+        that expired is dropped here."""
+        gid = unb64(group_id)
+        raw, _ = self._policy(gid)
+        now, out = self._engine.now(), []
+        for row in self._store.succession_votes(group_id):
+            try:
+                ac.verify_succession_vote(bytes(row["vote"]), policy=raw, group_id=gid, now=now)
+            except ac.AgentConnectError:
+                self._store.delete_succession_vote(group_id, row["voter"], row["old_owner"])
+                continue
+            out.append(row)
+        return out
+
+    def quorum(self, group_id: str) -> list[dict[str, Any]] | None:
+        """The valid votes of the pair that reached the quorum, or ``None``.
+        Votes for different new owners count separately."""
+        _, policy = self._policy(unb64(group_id))
+        succession = policy.get("succession")
+        if not isinstance(succession, dict):
+            return None
+        by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in self.valid_votes(group_id):
+            by_pair.setdefault((row["old_owner"], row["new_owner"]), []).append(row)
+        for votes in by_pair.values():
+            if len({v["voter"] for v in votes}) >= int(succession["quorum"]):
+                return votes
+        return None
+
+    def _admin(self, policy: dict[str, Any]) -> bool:
+        me = self._engine.me
+        admins = policy.get("admins") or []
+        return me != policy.get("owner") and me in admins
+
+    def _on_quorum_change(self, group_id: str, *, own: bool) -> None:
+        """After a vote was kept: with a quorum, the daemon whose own vote
+        completed it commits now; another admin's waits for its delay (the
+        group timer)."""
+        _, policy = self._policy(unb64(group_id))
+        if not self._admin(policy) or self.quorum(group_id) is None:
+            return
+        round_ = int(policy.get("succession_round", 0))
+        if own:
+            self._queue(group_id, round_)
+        else:
+            self._engine.groups.wake()
+
+    def _queue(self, group_id: str, round_: int) -> None:
+        queued = self._kv(f"succession/queued/{group_id}")
+        if queued is not None and queued.get("round") == round_:
+            return
+        self._store.kv_set(f"succession/queued/{group_id}", json.dumps({"round": round_}))
+        self._engine._enqueue("commit", group_id, {"intent": {"type": "succession"}})
+        LOG.info("succession_commit_queued")
+
+    def check(self, group_id: str) -> float | None:
+        """The group timer's pass: commit a quorum this admin saw once its
+        delay is over. When the next check is due."""
+        _, policy = self._policy(unb64(group_id))
+        round_ = int(policy.get("succession_round", 0))
+        if not self._admin(policy) or self.quorum(group_id) is None:
+            self._store.kv_delete(f"succession/due/{group_id}")
+            return None
+        queued = self._kv(f"succession/queued/{group_id}")
+        if queued is not None and queued.get("round") == round_:
+            return None
+        key = f"succession/due/{group_id}"
+        due_row = self._kv(key)
+        now = self._engine.now()
+        if due_row is None or due_row.get("round") != round_:
+            delay = commit_delay(group_id, round_, self._engine.instance.instance_id_hex)
+            due_row = {"round": round_, "due": now + delay}
+            self._store.kv_set(key, json.dumps(due_row))
+        if now < int(due_row["due"]):
+            return float(due_row["due"])
+        self._queue(group_id, round_)
+        return None
+
+    def next_expiry(self) -> float | None:
+        """When the next kept vote expires (the timer purges it then)."""
+        at = self._store.next_succession_expiry()
+        return None if at is None else float(at)
+
+    def purge(self) -> None:
+        self._store.purge_succession_votes(self._engine.now())
+
+    def build_commit(self, gid: bytes) -> dict[str, Any]:
+        """The succession commit, from the votes that reach the quorum now;
+        none left (another admin's landed, or the owner ended the round) is
+        :data:`UNCHANGED`, nothing to tell."""
+        from agentconnect.runtime.engine import (  # noqa: PLC0415 - import cycle
+            UNCHANGED,
+            DaemonError,
+        )
+
+        votes = self.quorum(b64(gid))
+        if votes is None:
+            raise DaemonError(UNCHANGED, "no quorum of votes")
+        return self._engine.client.succession_commit(gid, [bytes(v["vote"]) for v in votes])
+
+    async def after_commit(self, group_id: str, summary: dict[str, Any]) -> None:
+        """After any merged commit: a succession is told to the human with
+        the voters it carried, and kept votes that no longer pass go."""
+        previous_raw, policy_raw = summary.get("previous_policy"), summary.get("policy")
+        if summary.get("policy_changed") and previous_raw is not None and policy_raw is not None:
+            previous, policy = json.loads(previous_raw), json.loads(policy_raw)
+            committer = str(summary["committer"]["identity"])
+            old, new = previous.get("owner"), policy.get("owner")
+            succeeded = (
+                old not in (new, committer)
+                and int(policy.get("succession_round", 0))
+                == int(previous.get("succession_round", 0)) + 1
+            )
+            if succeeded:
+                voters = sorted(
+                    {
+                        v["voter"]
+                        for v in self._store.succession_votes(group_id)
+                        if v["old_owner"] == old and v["new_owner"] == new
+                    }
+                )
+                await self._engine.emit(
+                    group_id,
+                    "owner_succeeded",
+                    old_owner=old,
+                    new_owner=new,
+                    by=committer,
+                    voters=voters,
+                    epoch=summary["epoch"],
+                )
+        self.valid_votes(group_id)
+        for key in ("due", "queued"):
+            self._store.kv_delete(f"succession/{key}/{group_id}")
+
+    # -- the human -----------------------------------------------------------------
+
+    def vote(self, group_id: str, new_owner: str, old_owner: str | None = None) -> dict[str, Any]:
+        """The human's vote to replace the owner with ``new_owner``: signed
+        with this identity's key, kept here, and sent to every member. With a
+        quorum it completes, this daemon commits the succession at once."""
+        engine, store = self._engine, self._store
+        group = engine._refuse_if_ending(group_id, held=True)
+        gid = unb64(group.group_id)
+        raw, policy = self._policy(gid)
+        if not isinstance(policy.get("succession"), dict):
+            raise ApiError(409, "not_permitted", "succession is off in this group")
+        if not self._admin(policy):
+            raise ApiError(403, "not_permitted", "only an admin votes")
+        if old_owner is not None and old_owner != policy.get("owner"):
+            raise ApiError(409, "not_permitted", "that identity is not the owner")
+        now = engine.now()
+        try:
+            data = engine.identity.sign_succession_vote(
+                raw, gid, new_owner, issued_at=now, lifetime_secs=LIFETIME_SECS
+            )
+            vote = ac.verify_succession_vote(data, policy=raw, group_id=gid, now=now)
+        except ac.AgentConnectError as e:
+            raise ApiError(409, "not_permitted", f"vote: {e}") from None
+        obj = json.loads(data)
+        inner = engine.inner(KIND, {"vote": obj}, ["*"], origin="human", hop=0)
+        with store.tx():
+            self._keep(group.group_id, vote, data)
+            engine._enqueue(
+                "app", group.group_id, {"inner": inner, "msg_id": b64(secrets.token_bytes(16))}
+            )
+            self._on_quorum_change(group.group_id, own=True)
+        LOG.info("succession_vote_sent")
+        return {
+            "group_id": group.group_id,
+            "old_owner": vote["old_owner"],
+            "new_owner": vote["new_owner"],
+            "round": vote["round"],
+            "expires_at": vote["expires_at"],
+            "notice": VOTE_NOTICE,
+        }
+
+    def _commit(self, group_id: str, intent: str, check: str) -> str:
+        engine = self._engine
+        group = engine._refuse_if_ending(group_id, held=True)
+        _, policy = self._policy(unb64(group.group_id))
+        if not isinstance(policy.get("succession"), dict):
+            raise ApiError(409, "not_permitted", "succession is off in this group")
+        if check == "admin" and not self._admin(policy):
+            raise ApiError(403, "not_permitted", "only an admin withdraws votes")
+        if check == "owner" and policy.get("owner") != engine.me:
+            raise ApiError(403, "not_permitted", "only the owner makes a present commit")
+        engine._enqueue("commit", group.group_id, {"intent": {"type": intent}})
+        return "committing"
+
+    def withdraw(self, group_id: str) -> str:
+        """Withdraw every vote this identity made in the group: a commit that
+        raises its own counter (SPEC 9.2)."""
+        return self._commit(group_id, "withdraw_votes", "admin")
+
+    def present(self, group_id: str) -> str:
+        """The owner's present commit: it ends the round, so every standing
+        vote is void (SPEC 9.2)."""
+        return self._commit(group_id, "present", "owner")
+
+    def status(self, group_id: str) -> dict[str, Any]:
+        """The group's succession settings and the votes this daemon keeps."""
+        group = self._engine._group_or_raise(group_id)
+        _, policy = self._policy(unb64(group.group_id))
+        votes = self.valid_votes(group.group_id)
+        due = self._kv(f"succession/due/{group.group_id}")
+        return {
+            "group_id": group.group_id,
+            "succession": policy.get("succession"),
+            "round": int(policy.get("succession_round", 0)),
+            "owner": policy.get("owner"),
+            "votes": [
+                {
+                    "voter": v["voter"],
+                    "old_owner": v["old_owner"],
+                    "new_owner": v["new_owner"],
+                    "expires_at": int(v["expires_at"]),
+                }
+                for v in votes
+            ],
+            "commit_due": None if due is None else int(due["due"]),
+        }
+
+
+__all__ = [
+    "KIND",
+    "QUORUM_ONE_WARNING",
+    "VOTE_NOTICE",
+    "SuccessionService",
+    "commit_delay",
+    "vote_inner",
+]

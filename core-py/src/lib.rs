@@ -218,6 +218,37 @@ impl Identity {
         })
     }
 
+    /// A succession vote (ADR-008) by this identity, signed with `IK`: to
+    /// replace the owner of `policy` (the group's `ac_group_policy`, JCS)
+    /// with `new_owner`, in the policy's round and at this identity's
+    /// counter there, valid from `issued_at` for `lifetime_secs` (1 s to
+    /// 7 days). Returns the vote's JCS.
+    #[pyo3(signature = (policy, group_id, new_owner, *, issued_at, lifetime_secs))]
+    fn sign_succession_vote<'py>(
+        &self,
+        py: Python<'py>,
+        policy: &[u8],
+        group_id: &[u8],
+        new_owner: &str,
+        issued_at: u64,
+        lifetime_secs: u64,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let gid: [u8; 16] = array(group_id, "group_id")?;
+        let vote = guarded(|| {
+            let policy = core::GroupPolicy::from_json(policy).map_err(err)?;
+            core::succession::SuccessionVote::sign(
+                &self.0,
+                &policy,
+                &gid,
+                new_owner,
+                issued_at,
+                lifetime_secs,
+            )
+            .map_err(err)
+        })?;
+        Ok(PyBytes::new(py, &vote.to_json()))
+    }
+
     fn __repr__(&self) -> PyResult<String> {
         guarded(|| Ok(format!("Identity({})", self.0.id())))
     }
@@ -1606,9 +1637,77 @@ impl Client {
         commit_out(py, &out)
     }
 
+    /// **Tests only**: an unchecked commit carrying `votes` (each a vote's
+    /// JCS, checked for nothing) as its `ac_succession_votes`.
+    #[cfg(feature = "test-hooks")]
+    fn _succession_commit_unchecked_for_testing<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: &[u8],
+        votes: Vec<Vec<u8>>,
+        remove_leaves: Vec<u32>,
+        policy: Option<&[u8]>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = with_client!(self, |c, groups| {
+            let votes = votes
+                .iter()
+                .map(|v| core::succession::SuccessionVote::from_json(v))
+                .collect::<core::Result<Vec<_>>>()?;
+            let json = core::succession::SuccessionVotes { votes }.to_json();
+            group(c, groups, group_id)?.commit_unchecked_with_votes(
+                c,
+                &json,
+                &remove_leaves,
+                policy,
+            )
+        })?;
+        commit_out(py, &out)
+    }
+
     fn update<'py>(&self, py: Python<'py>, group_id: &[u8]) -> PyResult<Bound<'py, PyDict>> {
         let out =
             py.detach(|| with_client!(self, |c, groups| group(c, groups, group_id)?.update(c)))?;
+        commit_out(py, &out)
+    }
+
+    /// Commits a succession (ADR-008) with `votes` (each a vote's JCS):
+    /// only an admin, and only votes that pass on this client's clock.
+    fn succession_commit<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: &[u8],
+        votes: Vec<Vec<u8>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = py.detach(|| {
+            with_client!(self, |c, groups| {
+                let votes = votes
+                    .iter()
+                    .map(|v| core::succession::SuccessionVote::from_json(v))
+                    .collect::<core::Result<Vec<_>>>()?;
+                group(c, groups, group_id)?.succession_commit(c, &votes)
+            })
+        })?;
+        commit_out(py, &out)
+    }
+
+    /// The owner's "present" commit: only the succession round, raised.
+    fn present<'py>(&self, py: Python<'py>, group_id: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+        let out =
+            py.detach(|| with_client!(self, |c, groups| group(c, groups, group_id)?.present(c)))?;
+        commit_out(py, &out)
+    }
+
+    /// An admin withdraws every succession vote it made: its own
+    /// `vote_seq` entry, raised by one.
+    fn withdraw_votes<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: &[u8],
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = py.detach(|| {
+            with_client!(self, |c, groups| group(c, groups, group_id)?
+                .withdraw_votes(c))
+        })?;
         commit_out(py, &out)
     }
 

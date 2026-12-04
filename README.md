@@ -133,7 +133,9 @@ What works on `main` today:
   instance, and every role, policy and floor change with who made it.
   With freshness on, members beacon, and a member that hasn't heard from
   enough of the group lately holds its content, so a relay that withholds a
-  commit can't keep it writing to a removed member. A
+  commit can't keep it writing to a removed member. A group can let a
+  quorum of its admins replace an owner whose identity is lost, in one
+  commit every member checks. A
   harness suite runs a group of five through all of it, on both hosts and
   through the CLI, the local API, the SDK and the A2A adapter
   ([docs/groups.md](docs/groups.md)).

@@ -412,6 +412,22 @@ class Node:
         out = self.daemon.client._commit_unchecked_for_testing(
             gid, adds or [], remove_leaves or [], policy, meta
         )
+        self._send_unchecked(group_id, out)
+        return out
+
+    def unchecked_succession(
+        self, group_id: str, votes: list[bytes], remove_leaves: list[int], policy: bytes
+    ) -> dict[str, Any]:
+        """A succession commit with none of the core's checks, carrying
+        ``votes`` (each a vote's JCS) as its ``ac_succession_votes``, sent
+        like :meth:`unchecked_commit`."""
+        out = self.daemon.client._succession_commit_unchecked_for_testing(
+            unb64(group_id), votes, remove_leaves, policy
+        )
+        self._send_unchecked(group_id, out)
+        return out
+
+    def _send_unchecked(self, group_id: str, out: dict[str, Any]) -> None:
         env = {
             "v": 0,
             "kind": "commit",
@@ -425,7 +441,6 @@ class Node:
         self.daemon._enqueue(
             "frame", None, {"frame": {"t": "send", "env": env}, "msg_id": out["msg_id"]}
         )
-        return out
 
 
 async def serve_api(node: Node, sockdir: Path) -> ApiServer:

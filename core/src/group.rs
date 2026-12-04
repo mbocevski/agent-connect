@@ -2996,6 +2996,28 @@ impl Group {
         })
     }
 
+    /// [`Group::commit_unchecked`] with `votes_json` as the commit's
+    /// `ac_succession_votes` (a succession commit no core check stood
+    /// behind). **Tests only**: only with the `test-hooks` feature.
+    ///
+    /// # Errors
+    ///
+    /// As [`Group::commit_unchecked`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn commit_unchecked_with_votes<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        votes_json: &[u8],
+        remove_leaves: &[u32],
+        policy: Option<&[u8]>,
+    ) -> Result<CommitOut> {
+        self.mls.set_aad(succession_aad(votes_json)?);
+        let out = self.commit_unchecked(client, &[], remove_leaves, None, policy);
+        self.mls.set_aad(Vec::new());
+        out
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     fn commit_unchecked_inner<S: Store>(
         &mut self,
