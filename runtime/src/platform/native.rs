@@ -33,10 +33,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use super::pinned::PinnedTransport;
-use super::transport::{Connection, HttpRequest, HttpResponse, Transport, TransportError};
-
-/// The largest frame or HTTP body read: the relay's frame cap (4 MiB).
-pub const MAX_BODY: usize = 4 << 20;
+use super::transport::{
+    Connection, HttpRequest, HttpResponse, MAX_BODY, Transport, TransportError,
+};
 /// How long a TCP connection may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

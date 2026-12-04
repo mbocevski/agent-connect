@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build runtime-wasm for the browser (ADR-011, phase 4), as spike B measured
 # it: the `wasm` profile, wasm-bindgen, then `wasm-opt -Oz`. Then load it in
-# Node, create a group, and fail if its brotli size passes the budget.
+# Node, create a group, and fail if its brotli size passes the budget. Then
+# run the browser transport's tests in Node against the relay.
 #
 # Needs the wasm32-unknown-unknown target, wasm-bindgen (the same version as
 # the crate in Cargo.lock), wasm-opt (binaryen) and Node.
@@ -22,3 +23,12 @@ wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sig
 	--enable-reference-types --enable-multivalue \
 	-o "$bindings/agentconnect_runtime_wasm_bg.wasm" "$bindings/agentconnect_runtime_wasm_bg.wasm"
 node runtime-wasm/tests/smoke.mjs "$bindings" "$BUDGET"
+
+# The browser transport against the relay's own server and against servers
+# that misbehave (tests/transport.mjs), through the test-only exports.
+testing="$out/runtime-wasm/nodejs-testing"
+cargo build --locked -p agentconnect-runtime-wasm --target "$target" --features testing
+cargo build --locked -p agentconnect-relay
+rm -rf "$testing"
+wasm-bindgen --target nodejs --out-dir "$testing" "$out/$target/debug/agentconnect_runtime_wasm.wasm"
+node runtime-wasm/tests/transport.mjs "$testing" "$out/debug/agentconnect-relay"

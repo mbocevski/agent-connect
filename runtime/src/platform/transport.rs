@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
+/// The largest frame or HTTP body a transport reads: the relay's frame cap
+/// (4 MiB). Every host's transport stops there.
+pub const MAX_BODY: usize = 4 << 20;
+
 /// A transport failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
