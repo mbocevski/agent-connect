@@ -272,9 +272,9 @@ wheels target manylinux 2.28. On macOS the daemon keeps its data under
 `~/Library/Application Support`; set `AC_DATA_DIR` to move it. Windows is
 not supported ([ADR-001](docs/adr/001-stack.md)).
 
-The OpenMLS crypto provider comes from a pinned upstream commit, which fixes
-RUSTSEC-2026-0329, RUSTSEC-2026-0330 and RUSTSEC-2026-0331, until a
-crates.io release ships the fixed libcrux crates
+OpenMLS, its crypto provider included, comes from crates.io as the
+0.10.0-rc.1 release candidate, whose libcrux crates carry the fixes for
+RUSTSEC-2026-0329, RUSTSEC-2026-0330 and RUSTSEC-2026-0331
 ([ADR-001](docs/adr/001-stack.md)).
 
 ## Install
