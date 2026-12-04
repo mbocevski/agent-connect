@@ -263,22 +263,84 @@ fn split<'a>(url: &'a str, what: &str) -> Result<Url<'a>> {
     }
     let parts = urlsplit(url);
     let (open, close) = (parts.netloc.contains('['), parts.netloc.contains(']'));
-    let bracketed_ok = || {
-        let inner = parts
-            .netloc
-            .split_once('[')
-            .and_then(|(_, r)| r.split_once(']'))
-            .map_or("", |(h, _)| h);
-        inner.starts_with('v')
-            || inner
-                .split('%')
-                .next()
-                .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
-    };
-    if open != close || (open && !bracketed_ok()) {
+    if open != close || (open && !bracketed_netloc_ok(parts.netloc)) {
         return refuse(format!("{what} is not a valid URL: {}", py_repr(url)));
     }
     Ok(parts)
+}
+
+/// Python's `urllib.parse._check_bracketed_netloc`, for a netloc that holds
+/// both `[` and `]`: after any userinfo, nothing before the `[`, nothing
+/// but a `:port` after the `]`, and the host one `_check_bracketed_host`
+/// takes.
+fn bracketed_netloc_ok(netloc: &str) -> bool {
+    let hostinfo = netloc.rsplit_once('@').map_or(netloc, |(_, h)| h);
+    let host = match hostinfo.split_once('[') {
+        Some((before, bracketed)) => {
+            let (host, port) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+            if !before.is_empty() || !(port.is_empty() || port.starts_with(':')) {
+                return false;
+            }
+            host
+        }
+        None => hostinfo.split_once(':').map_or(hostinfo, |(h, _)| h),
+    };
+    bracketed_host_ok(host)
+}
+
+/// Python's `urllib.parse._check_bracketed_host`: an `IPvFuture`
+/// (`v<hex>.<anything>`, either case of `v`), or an IPv6 address, its zone
+/// included; an IPv4 address is refused.
+fn bracketed_host_ok(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix(['v', 'V']) {
+        return rest.split_once('.').is_some_and(|(hex, tail)| {
+            !hex.is_empty()
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && !tail.is_empty()
+                && !tail.contains('\n')
+        });
+    }
+    ip_literal(host).is_some_and(|(ip, _)| ip.is_ipv6())
+}
+
+/// An IP literal as Python's `ipaddress.ip_address` reads one: an IPv6
+/// address may have a zone (`%` and a name with no `%` or `/`), which is
+/// said apart (`true`).
+pub(crate) fn ip_literal(host: &str) -> Option<(IpAddr, bool)> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some((ip, false));
+    }
+    let (ip, zone) = host.split_once('%')?;
+    if zone.is_empty() || zone.contains(['%', '/']) {
+        return None;
+    }
+    let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
+    Some((IpAddr::V6(ip), true))
+}
+
+/// A loopback address, an IPv4-mapped one judged as its IPv4 address, as
+/// `agentconnect.config._is_loopback` judges it on every Python.
+pub(crate) fn loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+    }
+}
+
+/// A URL's scheme, host (without brackets) and port, as `urlsplit` reads
+/// them; `None` for a port that isn't a number up to 65535, which Python's
+/// `.port` refuses.
+pub(crate) fn url_endpoint(url: &str) -> Option<(String, String, Option<u16>)> {
+    let parts = urlsplit(url);
+    let (host, port) = parts.host_port();
+    let port = match port {
+        None | Some("") => None,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => Some(p.parse().ok()?),
+        Some(_) => return None,
+    };
+    Some((parts.scheme.clone(), host.to_owned(), port))
 }
 
 impl Url<'_> {
@@ -313,17 +375,10 @@ impl Url<'_> {
     }
 }
 
+/// `localhost` or a loopback literal, a zoned one included
+/// (`agentconnect.config._is_loopback`).
 fn is_loopback(host: &str) -> bool {
-    if host == "localhost" {
-        return true;
-    }
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Err(_) => false,
-    }
+    host == "localhost" || ip_literal(host).is_some_and(|(ip, _)| loopback_ip(ip))
 }
 
 // -- paths --------------------------------------------------------------------------
@@ -819,16 +874,28 @@ fn b64url(text: &str) -> Option<Vec<u8>> {
     (b64(&raw) == text).then_some(raw)
 }
 
+/// A host an `https` directory's requests could never reach: `localhost`,
+/// `*.localhost`, or a literal that isn't public. A zoned IPv6 literal never
+/// is: the core's address check refuses it, and the Python config reads
+/// that refusal as never dialled.
 fn never_dialled(hostname: &str) -> bool {
     if hostname == "localhost" || hostname.ends_with(".localhost") {
         return true;
     }
-    hostname
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| !agentconnect_core::net::is_public_ip(ip))
+    ip_literal(hostname)
+        .is_some_and(|(ip, zoned)| zoned || !agentconnect_core::net::is_public_ip(ip))
 }
 
-fn directory_url(url: &str, host: &str) -> Result<String> {
+/// A directory's base URL checked as `agentconnect.config._directory_url`
+/// checks it, and made `scheme://netloc`: `https`, or `http` for a loopback
+/// host only; a host, and no userinfo, query, fragment or path (a final `/`
+/// is dropped); an `https` host that could be dialled. `host` names the
+/// directory in the messages, which may quote the URL.
+///
+/// # Errors
+///
+/// [`ConfigError`] saying why.
+pub fn directory_url(url: &str, host: &str) -> Result<String> {
     let parts = split(url, "directory.url")?;
     let hostname = parts.hostname();
     let plain = parts.scheme == "http" && hostname.as_deref().is_some_and(is_loopback);
@@ -1323,5 +1390,41 @@ impl Config {
             map.insert(format!("policy_{key}"), Value::from(*value));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split;
+
+    /// `urlsplit`'s bracket rules, for every URL the config splits: the
+    /// directory checks mask some (userinfo, a zone that is never dialled),
+    /// a relay or callback URL doesn't.
+    #[test]
+    fn brackets_are_split_as_urlsplit_splits_them() {
+        for ok in [
+            "wss://[::1]:443",
+            "wss://u@[::1]",
+            "wss://[fe80::1%25lo]",
+            "wss://[v1.fe]",
+            "wss://[V1.fe]",
+        ] {
+            assert!(split(ok, "url").is_ok(), "{ok}");
+        }
+        for bad in [
+            "wss://[::1]@relay.example.org",
+            "wss://[fe80::1%]",
+            "wss://[fe80::1%a%b]",
+            "wss://[v.fe]",
+            "wss://[vz.fe]",
+            "wss://[v1.]",
+            "wss://[1.2.3.4]",
+            "wss://a[::1]",
+            "wss://[::1]x",
+            "wss://[::1",
+            "wss://::1]",
+        ] {
+            assert!(split(bad, "url").is_err(), "{bad}");
+        }
     }
 }
