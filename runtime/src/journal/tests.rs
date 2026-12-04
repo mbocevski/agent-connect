@@ -29,6 +29,9 @@ struct FakeJournal {
     pending_fails: bool,
     /// What `fail_entry` answers.
     entry_goes: bool,
+    /// What `fail_entry_bare` answers.
+    bare_goes: bool,
+    bare: Mutex<Vec<&'static str>>,
     finished: Mutex<Vec<&'static str>>,
     failed: Mutex<Vec<(&'static str, Cause)>>,
 }
@@ -75,6 +78,12 @@ impl Journal for FakeJournal {
     fn fail_entry<'a>(&'a self, entry: &'a Entry, cause: Cause) -> BoxFuture<'a, bool> {
         self.failed.lock().unwrap().push((entry.key, cause));
         let goes = self.entry_goes;
+        Box::pin(async move { goes })
+    }
+
+    fn fail_entry_bare<'a>(&'a self, entry: &'a Entry) -> BoxFuture<'a, bool> {
+        self.bare.lock().unwrap().push(entry.key);
+        let goes = self.bare_goes;
         Box::pin(async move { goes })
     }
 }
@@ -157,7 +166,44 @@ fn an_entry_that_cant_be_failed_stays_counted() {
         .borrow_mut()
         .insert("e1".into(), MAX_ENTRY_ATTEMPTS);
     assert!(run(&journal, &attempts).is_ok());
+    assert_eq!(*journal.bare.lock().unwrap(), ["e1"]);
     assert_eq!(attempts.0.borrow()["e1"], MAX_ENTRY_ATTEMPTS + 1);
+}
+
+#[test]
+fn an_entry_past_its_handlings_whose_failure_cant_be_recorded_is_settled_bare() {
+    let journal = FakeJournal {
+        entries: vec![entry("e1", Ok(())), entry("e2", Ok(()))],
+        bare_goes: true,
+        ..FakeJournal::default()
+    };
+    let attempts = FakeAttempts::default();
+    attempts
+        .0
+        .borrow_mut()
+        .insert("e1".into(), MAX_ENTRY_ATTEMPTS);
+    assert!(run(&journal, &attempts).is_ok());
+    assert_eq!(*journal.failed.lock().unwrap(), [("e1", Cause::Exhausted)]);
+    assert_eq!(*journal.bare.lock().unwrap(), ["e1"]);
+    assert_eq!(*journal.finished.lock().unwrap(), ["e2"]);
+    assert!(attempts.0.borrow().is_empty());
+}
+
+#[test]
+fn an_entry_that_fails_alone_is_never_settled_bare() {
+    let journal = FakeJournal {
+        entries: vec![entry("e1", Err(Kind::Fails))],
+        bare_goes: true,
+        ..FakeJournal::default()
+    };
+    let attempts = FakeAttempts::default();
+    assert!(run(&journal, &attempts).is_ok());
+    assert_eq!(journal.failed.lock().unwrap().len(), 1);
+    assert!(
+        journal.bare.lock().unwrap().is_empty(),
+        "only past its handlings"
+    );
+    assert_eq!(attempts.0.borrow()["e1"], 1, "still counted");
 }
 
 #[test]
