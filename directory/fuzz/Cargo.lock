@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agentconnect-core"
-version = "0.1.0-alpha.5.dev.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "base64ct",
  "ed25519-dalek 3.0.0",
@@ -48,10 +48,8 @@ dependencies = [
  "openmls",
  "openmls_libcrux_crypto",
  "openmls_memory_storage",
- "openmls_sqlite_storage",
  "openmls_traits",
  "rand_chacha 0.10.0",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -63,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "agentconnect-directory"
-version = "0.1.0-alpha.5.dev.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "agentconnect-core",
  "axum",
@@ -903,7 +901,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2249,7 +2247,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f"
 dependencies = [
  "cc",
- "openssl-sys",
  "pkg-config",
  "vcpkg",
 ]
@@ -2595,28 +2592,6 @@ name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
-
-[[package]]
-name = "openssl-src"
-version = "300.6.1+3.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "openssl-sys"
-version = "0.9.117"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b47e7e6bb2c38cd930d25a23b40fa52e068c10e85f3e03a7f5ba5aaca5713695"
-dependencies = [
- "cc",
- "libc",
- "openssl-src",
- "pkg-config",
- "vcpkg",
-]
 
 [[package]]
 name = "p256"
@@ -4453,7 +4428,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

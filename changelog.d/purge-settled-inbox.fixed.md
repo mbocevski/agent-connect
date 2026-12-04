@@ -1,1 +1,0 @@
-- The daemon deletes the record of a received message 7 days after it was delivered, dropped or failed, once the relay can no longer send it again. Before, every message any group member sent stayed in the database for good.

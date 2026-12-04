@@ -1,1 +1,0 @@
-- A message that fails before its sender is checked is no longer reported against the mailbox the relay put on it: `message_failed` and `repeated_violations` name the sender `unverified`, with the claimed mailbox only in `claimed_sender`, so a member who never sent it isn't blamed.

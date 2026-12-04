@@ -69,7 +69,7 @@ the protocol changes. Everything else is measured against
 |---|---|---|
 | High | 1 | Fixed in #67 |
 | Medium | 12 | SR-61 fixed in #72; SR-02 and SR-07 fixed in #71; SR-06 fixed in #74; SR-03 to SR-05 fixed in #73 (SR-05's frame rate limit in #74); SR-11 fixed in #87; SR-12 fixed in #89; SR-09 fixed in #103; SR-08 fixed in #107; SR-10 fixed in #108 |
-| Low | 29 | SR-13 and SR-15 fixed in #74; SR-14 fixed in #74 and #77; SR-16 fixed in #74 and #73; SR-17 and SR-18 fixed in #73; SR-19 fixed in #71; SR-28 fixed in #61; SR-30 fixed in #108 and #113; SR-31 fixed in #117; SR-62 fixed in #115; the rest open, follow-up task |
+| Low | 29 | SR-13 and SR-15 fixed in #74; SR-14 fixed in #74 and #77; SR-16 fixed in #74 and #73; SR-17 and SR-18 fixed in #73; SR-19 fixed in #71; SR-28 fixed in #61; SR-30 fixed in #108 and #113; SR-31 fixed in #117; SR-62 fixed in #115; the others fixed too, each in its row under [Findings: Low](#findings-low) |
 | Info | 20 | Notes; 7 accepted; SR-54 fixed in #87 |
 
 - **SR-01 (High).** The short code is a 39-bit (decimal) or 42-bit (emoji)
@@ -616,7 +616,7 @@ store written the old way.
 |---|---|---|---|
 | SR-41 | relay | Envelope validation is lenient: `to` is accepted unchecked on `application`, `commit`, `proposal` and `join_request`, and `epoch` and `group_id` on kinds that SPEC §7.1 doesn't give them (`proto.rs:229-258`). Receivers check what they act on. | Fixed in #294: each field only on the kinds §7.1 gives it, and a `join_request`'s `to` checked for shape. |
 | SR-42 | relay, directory | `/metrics` is on the public listener (the relay always, the directory unless `AC_DIRECTORY_METRICS_ADDR` is set). No identifiers and only fixed labels; on a quiet relay the counters can be matched to one user's actions. | Fixed: the relay's `/metrics` moved to the operator's listener earlier; the directory's in #285, which serves them only there, `127.0.0.1:9092` by default. |
-| SR-43 | relay | Group rows and memberships are kept indefinitely, which gives a mailbox social graph over time; `overflow` rows are never purged. SPEC §12 doesn't state the retention. | Partly fixed in #71: idle groups and their memberships are deleted after 30 days (SPEC §8.3, §12). `overflow` rows are still kept. |
+| SR-43 | relay | Group rows and memberships are kept indefinitely, which gives a mailbox social graph over time; `overflow` rows are never purged. SPEC §12 doesn't state the retention. | Fixed: idle groups and their memberships are deleted after 30 days (#71; SPEC §8.3, §12), and `overflow` rows with their group or after the message TTL (#291). |
 | SR-44 | relay | The replay check reads the clock twice (`rest.rs:103`, `relay.rs:429`); a request at exactly `ts = now - 300` could be replayed in the microseconds between the reads. | Fixed in #71: the cache checks the timestamp and records the request in one step, at its own forward-only time. |
 | SR-45 | directory | Owner-revocation entries in the withdrawals feed are unsigned JSON written by the directory, so a mirror can't verify them as SPEC §13.2.5 says (`directory.rs:892-906`). Censorship only. | Open (T-45) |
 | SR-46 | directory | Search responses are `Cache-Control: public, max-age=60`, so a CDN in front caches and logs search terms keyed by URL (`http.rs:247`, `http.rs:279`). | Fixed in #285: every response to a search is `private, no-store`. |
@@ -1286,7 +1286,7 @@ What it stores, and for how long:
 | `mailbox_usage`, `group_usage`, `sender_usage`, `sender_group_usage` | byte counters per mailbox queue part, per (mailbox, part, group), per sender and per (sender, group) | while non-zero (since #73) |
 | `welcome_due` | `group_id`, `mailbox`, `added_by`, `expires_at` | until the Welcome, a removal or 7 days (since #73) |
 | `seen` | `sender`, `msg_id`, `expires_at` | 7 days |
-| `overflow` | `mailbox`, `bucket`, `group_id` | until the next enqueue for that group that fits |
+| `overflow` | `mailbox`, `bucket`, `group_id` | until the next enqueue for that group that fits, its group is deleted, or the marker expires (since #291) |
 | `doors` | `door_id`, `owner_mailbox`, `expires_at`, `closed`, `created_at` | until `expires_at` |
 | memory | rate windows, the signed-request cache, live connections | seconds to 1 hour |
 

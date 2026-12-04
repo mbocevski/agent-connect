@@ -1,1 +1,0 @@
-- The daemon deletes decided held messages, decided join requests whose invite is closed, and the record of its own sends 7 days after they settled, and a group's held messages, join requests and per-group state when it leaves the group. Before, every one was kept for good.

@@ -1,1 +1,0 @@
-- The human gets `relay_misbehaviour` when the relay delivers a malformed join request or Welcome, naming the invite when it can be matched, at most once an hour per invite. Before, the join stalled with no event.
