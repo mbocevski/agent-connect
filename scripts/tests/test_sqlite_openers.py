@@ -12,6 +12,7 @@ code that opens an sqlx SQLite pool calls it before connecting.
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,7 +26,16 @@ SOURCES = (
 )
 HELPERS = "core/src/db.rs"
 OPEN = re.compile(r"\bConnection::open")
-POOL = re.compile(r"\bSqlitePoolOptions\b|\bSqlitePool::connect")
+#: Every way production code gets a SQLite connection: rusqlite's constructors,
+#: and sqlx's pools, single connections and the options that connect them.
+ANY_OPEN = re.compile(
+    r"\bConnection::open|\bSqlitePoolOptions::new\b|\bSqlitePool::connect"
+    r"|\bSqliteConnectOptions::(?:new|from_str)\b|\bSqliteConnection::connect"
+)
+#: What would open a connection out of ``ANY_OPEN``'s sight.
+HIDDEN = re.compile(r"\brusqlite::[^;]*\bConnection as (?!_)|\bsqlite3_open")
+FUNCTION = re.compile(r"\n[ \t]*(?:pub(?:\([^)]*\))? )?(?:const )?(?:async )?(?:unsafe )?fn ")
+CALL = "init_sqlite();"
 
 
 def _production(path: Path) -> str:
@@ -49,21 +59,40 @@ def test_rusqlite_connections_open_only_through_the_helpers() -> None:
     assert elsewhere == [], f"open the connection with agentconnect_core::db's helpers: {elsewhere}"
 
 
-def test_each_helper_sets_openssl_up_before_it_opens() -> None:
-    text = _sources()[HELPERS]
-    bodies = re.split(r"\n(?:pub )?fn ", text)
-    opening = [b for b in bodies if OPEN.search(b)]
-    assert opening, "no helper opens a connection"
-    for body in opening:
-        opens = OPEN.search(body)
-        assert opens is not None
-        assert body.index("init_sqlite();") < opens.start(), body[:80]
+def test_init_sqlite_sets_openssl_up_without_its_exit_cleanup() -> None:
+    """The mutation gate can't hold this (.cargo/mutants.toml excludes the
+    function): what it prevents is a crash at exit that happens only now and
+    then. ``openssl_sys::init`` initialises OpenSSL with ``NO_ATEXIT``."""
+    body = _sources()[HELPERS].split("pub fn init_sqlite() {\n", 1)[1].split("\n}\n", 1)[0]
+    code = [line.strip() for line in body.splitlines() if not line.strip().startswith("//")]
+    assert code == ['#[cfg(feature = "sqlite")]', "openssl_sys::init();"]
 
 
-def test_sqlx_pools_open_after_openssl_is_set_up() -> None:
-    missing = [
-        rel
-        for rel, text in _sources().items()
-        if POOL.search(text) and "init_sqlite();" not in text
-    ]
+def _code(text: str) -> str:
+    """The text without its comment lines: a call named in one makes no call."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+
+
+def test_every_path_that_opens_a_connection_sets_openssl_up_first() -> None:
+    opening, missing = [], []
+    for rel, text in _sources().items():
+        for body in FUNCTION.split(_code(text)):
+            found = ANY_OPEN.search(body)
+            if found is None or body.lstrip().startswith(("//", "use ")):
+                continue
+            name = f"{rel}: {body.split('(', 1)[0].strip()}"
+            opening.append(name)
+            if CALL not in body[: found.start()]:
+                missing.append(name)
+    # The helpers, the relay's store and its backup.
+    assert len(opening) >= 4, opening
     assert missing == [], f"call agentconnect_core::db::init_sqlite() before connecting: {missing}"
+
+
+def test_nothing_opens_a_connection_another_way() -> None:
+    assert [rel for rel, text in _sources().items() if HIDDEN.search(_code(text))] == []
+
+
+def test_every_crate_is_looked_at() -> None:
+    members = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    assert {f"{m}/src" for m in members["members"]} <= set(SOURCES)
