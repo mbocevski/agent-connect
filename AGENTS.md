@@ -157,8 +157,10 @@ Python. Don't use `pip install` or global venvs.
   ruleset stops requiring an up-to-date branch, and only `just merge` refuses
   it.
   Merge only with `just merge <pr>` after CI is green: it squash-merges the PR
-  directly, after `just update-branch` if the branch is behind `main` (the
-  ruleset requires an up-to-date branch). If the repository has a merge queue
+  directly, after `just update-branch` if the branch is behind `main`
+  (`just merge` refuses a stale branch unless it is part of a batch that
+  `just merge-train --batch` tested; the ruleset itself doesn't require an
+  up-to-date branch, which a batch could not merge under). If the repository has a merge queue
   on `main` (GitHub offers them to organisation-owned repositories only), it
   puts the PR in the queue instead, which tests it on top of `main` (CI runs on
   the `merge_group` event) and squash-merges it. GitHub enforces the same rules

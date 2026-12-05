@@ -33,8 +33,8 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    branch stacked on another open PR's branch, the title and body come from the
    branch's own first commit (the one after the base PR's head), and
    `just merge` refuses a PR whose title another open PR also has.
-5. If `main` moved on (the ruleset requires an up-to-date branch; with a merge
-   queue it doesn't), or the branch has conflicts, run
+5. If `main` moved on (`just merge` refuses a branch behind `main`, unless
+   it is part of a tested batch or there is a merge queue), or the branch has conflicts, run
    `just update-branch <pr-number>` from the branch's checkout. It rebases
    onto `origin/main`, re-signs every
    commit, checks the signatures and pushes with `--force-with-lease`. It stops
@@ -187,11 +187,17 @@ a GitHub ruleset on `main`:
 | All required CI checks green, every commit verified on GitHub, title OK, no conflicts, up to date with `main` or part of a tested batch whose tree is what lands; then the squash-merge (or, with a merge queue, the PR enters it) | `just merge` (`scripts/merge.sh`) |
 | Rust and Python dependency licences on the allowlist | `just lint`, the CI `rust` job and the `quick-checks` job's `licences` step, nightly audit (`cargo deny`, `scripts/check_licences.py`) |
 | Container images (relay, directory) free of fixable HIGH and CRITICAL vulnerabilities | CI `image` job and nightly `image-scan` job (Trivy, `.github/actions/scan-image`); not part of `ci-ok`; accepted CVEs in `.trivyignore.yaml` |
-| PR required, `ci-ok` green on the PR and up to date with `main` (and again in the merge queue, if the repository has one), squash-only, linear history, signed commits, no force-push or deletion | GitHub ruleset (`.github/rulesets/main.json`) |
+| PR required, `ci-ok` green on the PR (and again in the merge queue, if the repository has one), squash-only, linear history, signed commits, no force-push or deletion | GitHub ruleset (`.github/rulesets/main.json`) |
 
 The required checks are listed in `.github/required-checks.txt`, currently
 only `ci-ok`, which aggregates every CI job. After changing that file or the
 ruleset JSON, run `just apply-ruleset` to sync it to GitHub.
+
+The ruleset doesn't require a branch to be up to date with `main`: GitHub would
+then refuse every PR of a batch but the first. So the server no longer refuses a
+PR whose green checks ran on an older `main`; `just merge`, the only way to
+merge, does, unless the PR comes with a train branch whose tested tree is what
+lands. Don't merge from GitHub's page or with `gh pr merge`.
 
 Never bypass hooks with `--no-verify`. If a hook fails, fix the cause.
 
