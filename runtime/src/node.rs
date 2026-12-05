@@ -88,13 +88,41 @@ pub enum NodeError {
     Rng(String),
 }
 
+/// A data directory's open databases, and its lock: the lock is released
+/// only once both databases have closed, whoever holds them last (its
+/// field comes last, so it is dropped last), as `Engine.stop` closes them
+/// before it releases the lock.
+pub struct Databases {
+    client: Mutex<Client<SqliteStore>>,
+    store: SqlCipherStorage,
+    _lock: DataDirLock,
+}
+
+impl std::fmt::Debug for Databases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Databases")
+    }
+}
+
+impl Databases {
+    /// The runtime database.
+    #[must_use]
+    pub fn store(&self) -> &SqlCipherStorage {
+        &self.store
+    }
+
+    /// The core's client, over the MLS store.
+    #[must_use]
+    pub fn client(&self) -> &Mutex<Client<SqliteStore>> {
+        &self.client
+    }
+}
+
 /// A runtime on one data directory.
 pub struct Node<T: Transport, M: Timer> {
-    lock: Mutex<Option<DataDirLock>>,
     identity: Identity,
     instance: Arc<Instance>,
-    client: Mutex<Client<SqliteStore>>,
-    store: Arc<SqlCipherStorage>,
+    databases: Mutex<Option<Arc<Databases>>>,
     link: Arc<RelayLink<T, M>>,
     frames: Mutex<Option<mpsc::Receiver<Value>>>,
     clock: Arc<dyn Clock>,
@@ -143,11 +171,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         transport: Arc<T>,
         options: Options,
     ) -> Result<Self, NodeError> {
-        // Released by its drop if the rest fails.
+        // Released by its drop if the rest fails: after what was opened,
+        // which `open_locked` dropped as it failed.
         let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
-        let node = Self::open_locked(config, keys, clock, timer, transport, options)?;
-        *lock(&node.lock) = Some(held);
-        Ok(node)
+        Self::open_locked(config, keys, clock, timer, transport, options, held)
     }
 
     fn open_locked(
@@ -157,6 +184,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         timer: Arc<M>,
         transport: Arc<T>,
         options: Options,
+        held: DataDirLock,
     ) -> Result<Self, NodeError> {
         let url = config.relay_ws().ok_or(NodeError::NoRelay)?;
         let identity = load_identity(keys, options.testing)?;
@@ -197,11 +225,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             frames_tx,
         )?;
         Ok(Self {
-            lock: Mutex::new(None),
             identity,
             instance,
-            client: Mutex::new(client),
-            store: Arc::new(daemon),
+            databases: Mutex::new(Some(Arc::new(Databases {
+                client: Mutex::new(client),
+                store: daemon,
+                _lock: held,
+            }))),
             link: Arc::new(link),
             frames: Mutex::new(Some(frames)),
             clock,
@@ -225,16 +255,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self.instance
     }
 
-    /// The runtime database.
+    /// The open databases, until the node stops. A holder keeps them, and
+    /// the data directory's lock, until it lets go.
     #[must_use]
-    pub fn store(&self) -> &Arc<SqlCipherStorage> {
-        &self.store
-    }
-
-    /// The core's client, over the MLS store.
-    #[must_use]
-    pub fn client(&self) -> &Mutex<Client<SqliteStore>> {
-        &self.client
+    pub fn databases(&self) -> Option<Arc<Databases>> {
+        lock(&self.databases).clone()
     }
 
     /// The relay link.
@@ -287,17 +312,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }));
     }
 
-    /// Stop the workers, wait for them to end and release the data
-    /// directory (`Engine.stop`). The databases close when the node is
-    /// dropped.
+    /// Stop the workers and the relay link, wait for the workers to end,
+    /// then let go of the databases (`Engine.stop`): they close, and then
+    /// the data directory is released, unless something still holds them;
+    /// then both wait for it.
     pub async fn stop(&self) {
         self.stop.send_replace(true);
         self.link.stop();
         let mut running = self.running.subscribe();
         let _ = running.wait_for(|n| *n == 0).await;
-        if let Some(mut held) = lock(&self.lock).take() {
-            held.release();
-        }
+        drop(lock(&self.databases).take());
         tracing::info!("daemon_stopped");
     }
 }

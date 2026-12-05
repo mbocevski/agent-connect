@@ -162,6 +162,42 @@ async fn a_node_starts_on_a_new_data_directory() {
     again.stop().await;
 }
 
+/// The data directory stays locked while its databases are open: a node
+/// that stopped while something still holds them keeps the lock until the
+/// last holder lets go, so a second runtime never writes the same files.
+#[tokio::test]
+async fn the_lock_outlives_the_open_databases() {
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let clock = clock();
+    let node = open(&cfg, &keys, &clock).unwrap();
+    let held = node.databases().unwrap();
+    node.stop().await;
+    assert!(
+        matches!(open(&cfg, &keys, &clock), Err(NodeError::Lock(_))),
+        "refused while the databases are open"
+    );
+    drop(node);
+    assert!(matches!(open(&cfg, &keys, &clock), Err(NodeError::Lock(_))));
+    drop(held);
+    open(&cfg, &keys, &clock).unwrap().stop().await;
+}
+
+/// A node dropped without stopping closes its databases before it
+/// releases the directory.
+#[tokio::test]
+async fn a_dropped_node_releases_the_directory_after_its_databases() {
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let clock = clock();
+    let node = open(&cfg, &keys, &clock).unwrap();
+    let held = node.databases().unwrap();
+    drop(node);
+    assert!(matches!(open(&cfg, &keys, &clock), Err(NodeError::Lock(_))));
+    drop(held);
+    assert!(!DataDirLock::probe(dir.path()).unwrap().0);
+}
+
 #[tokio::test]
 async fn a_node_that_cant_open_releases_the_data_directory() {
     let (dir, keys) = fixture();
