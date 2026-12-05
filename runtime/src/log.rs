@@ -12,6 +12,12 @@
 //! Python's processor chain replaces them. A native host writes
 //! [`Record::line`] to its log; the browser and the apps pass the record to
 //! their own logger. With no collector installed, nothing is logged.
+//!
+//! Keep each log call on one line, its tags computed into locals first.
+//! With `tracing`'s `log` feature on (a dependency turns it on), every log
+//! macro expands a second time for the `log` crate, and that copy never
+//! runs: a field on a line of its own then counts as an uncovered line, and
+//! enough of them put the runtime under its coverage ratchet.
 
 use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
