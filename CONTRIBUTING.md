@@ -424,7 +424,10 @@ until the release PR has merged; others may merge after it, before the tag.
    (`scripts/check_release_commit.py`: the `chore: release X.Y.Z` squash on
    `main`'s first-parent history that set the version, with its changelog
    section) and the latest completed nightly of its tree or its base's
-   succeeded (`scripts/check_nightly.py`). The `release` workflow makes the
+   succeeded (`scripts/check_nightly.py`). It also refuses unless `ci` passed on the
+   release commit itself: the latest run of it, `ci-ok` included
+   (`scripts/check_ci.py`); wait for the run the merge started. The `release`
+   workflow makes the
    same checks on a tag before it builds anything, counting nightly runs from
    before the tag. If it fails there, nothing was published: delete the tag,
    fix what it named and tag again.
