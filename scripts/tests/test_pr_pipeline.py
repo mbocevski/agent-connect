@@ -44,7 +44,7 @@ def test_a_newer_push_cancels_a_pull_requests_run_and_nothing_cancels_main(name:
     cancel = re.search(r"cancel-in-progress: (.*)", block[1])
     assert cancel
     expected = (
-        "${{ github.ref != 'refs/heads/main' }}"
+        "${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/train/') }}"
         if name == "ci.yml"
         else "${{ github.event_name == 'pull_request' }}"
     )

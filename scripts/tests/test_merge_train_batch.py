@@ -1,0 +1,867 @@
+"""Tests for batches: `scripts/merge-train.sh --batch` and the train-branch mode of
+`scripts/merge.sh`, together, against a local git repo.
+
+The train script and the merge script are the real ones: the fake `just` runs
+`scripts/merge.sh` for `just merge`. A fake `gh` stands in for GitHub and does
+what GitHub does to the bare `origin` repository: it builds `refs/pull/<n>/merge`
+(its own merge of a PR's head into main), squash-merges onto main, runs "CI" on
+a train branch (red when the branch carries a PR the test marked as breaking) and
+deletes branches. So a test can say what landed on main, and that its tree is
+the one the train branch had.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+TRAIN = SCRIPTS / "merge-train.sh"
+MERGE = SCRIPTS / "merge.sh"
+ROOT = SCRIPTS.parent
+pytestmark = pytest.mark.skipif(
+    not all(shutil.which(t) for t in ("git", "jq", "bash", "python3", "uv")),
+    reason="needs git, jq, bash, python3 and uv",
+)
+
+# Signs like gpg as far as git can tell, so `git commit -S` works without a key.
+FAKE_GPG = """#!/bin/sh
+cat >/dev/null
+echo "[GNUPG:] SIG_CREATED D 22 8 00 0 4 0000000000000000000000000000000000000000" >&2
+printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nnot a signature\\n-----END PGP SIGNATURE-----\\n'
+"""
+
+FAKE = """#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+tool = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+state_path = os.environ["FAKE_STATE"]
+origin = os.environ["FAKE_ORIGIN"]
+with open(state_path, encoding="utf-8") as f:
+    state = json.load(f)
+prs = state["prs"]
+
+
+def log(line):
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
+        f.write(line + "\\n")
+
+
+def save():
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+
+def og(*a, stdin=None, check=True):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "GitHub", "GIT_AUTHOR_EMAIL": "g@example.com",
+           "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "g@example.com"}
+    done = subprocess.run(["git", "--git-dir", origin, *a], input=stdin, capture_output=True,
+                          text=True, env=env)
+    if check and done.returncode != 0:
+        raise SystemExit(f"fake gh: git {a} failed: {done.stderr}")
+    return done
+
+
+def commit_tree(tree, message, *parents):
+    flags = [x for parent in parents for x in ("-p", parent)]
+    return og("commit-tree", tree, *flags, "-m", message).stdout.strip()
+
+
+def rev(name):
+    return og("rev-parse", name).stdout.strip()
+
+
+def merged_tree(pr):
+    done = og("merge-tree", "--write-tree", "refs/heads/main", pr["head"], check=False)
+    return done.stdout.splitlines()[0] if done.returncode == 0 else None
+
+
+def someone_else_merges():
+    # A commit on main that is not the train's: one more file.
+    blob = og("hash-object", "-w", "--stdin", stdin="other\\n").stdout.strip()
+    listing = og("ls-tree", "refs/heads/main").stdout
+    count = int(og("rev-list", "--count", "refs/heads/main").stdout)
+    listing += f"100644 blob {blob}\\tother-{count}.txt\\n"
+    tree = og("mktree", stdin=listing).stdout.strip()
+    commit = commit_tree(tree, "someone else", rev("refs/heads/main"))
+    og("update-ref", "refs/heads/main", commit)
+
+
+def train_of(tip):
+    refs = og("for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads/train").stdout
+    for line in refs.splitlines():
+        sha, name = line.split()
+        if sha == tip:
+            return name
+    return None
+
+
+def flag(name):
+    return args[args.index(name) + 1]
+
+
+if tool == "sleep":
+    log("sleep")
+elif tool == "cargo":
+    if args[:1] == ["metadata"]:
+        print(json.dumps({"packages": [{"name": "alpha"}]}))
+    elif args[:1] != ["clean"]:
+        sys.exit(99)
+elif tool == "just":
+    log("just " + " ".join(args))
+    if args[0] != "merge":
+        sys.exit(99)
+    code = subprocess.run(["bash", os.environ["FAKE_MERGE_SCRIPT"], *args[1:]]).returncode
+    if state.get("race_after_just") == args[1]:
+        someone_else_merges()
+    sys.exit(code)
+elif args[:2] == ["repo", "view"]:
+    print("octo/repo")
+elif args[:2] == ["api", "graphql"]:
+    text = " ".join(args)
+    if "mergeQueue(branch" in text:
+        queue = {"id": "MQ_1"} if state.get("queue") else None
+        print(json.dumps({"data": {"repository": {"mergeQueue": queue}}}))
+    else:
+        valid = {"isValid": True, "state": "VALID"}
+        good = {"commit": {"abbreviatedOid": "aaa", "signature": valid}}
+        print(json.dumps({"data": {"repository": {"pullRequest": {
+            "commits": {"totalCount": 1, "nodes": [good]}}}}}))
+elif args[:3] == ["api", "-X", "DELETE"]:
+    ref = args[3].split("/git/refs/", 1)[1]
+    log(f"delete {ref}")
+    og("update-ref", "-d", f"refs/{ref}")
+elif args[0] == "api" and args[1].endswith("/rules/branches/main"):
+    if state.get("rules") == "unreadable":
+        print("HTTP 502", file=sys.stderr)
+        sys.exit(1)
+    print("true" if state.get("rules") == "strict" else "false")
+elif args[0] == "api" and "/compare/main..." in args[1]:
+    sha = args[1].rsplit("...", 1)[1]
+    print(og("rev-list", "--count", f"{sha}..refs/heads/main").stdout.strip())
+elif args[:2] == ["pr", "list"]:
+    print("[]")
+elif args[:2] == ["pr", "checks"]:
+    print(json.dumps(prs[args[2]].get("checks", [
+        {"name": "ci-ok", "bucket": "pass"}, {"name": "CodeQL", "bucket": "pass"}])))
+elif args[:2] == ["run", "list"]:
+    sha = flag("--commit")
+    if "--workflow" not in args:
+        print("[]")
+        sys.exit(0)
+    pushed = state.pop("push_during_ci", None)
+    if pushed:
+        # Someone pushes to a PR of the batch while its train branch is tested.
+        pr = prs[pushed]
+        commit = commit_tree(rev(pr["head"] + "^{tree}"), "more", pr["head"])
+        og("update-ref", f"refs/heads/{pr['branch']}", commit)
+        pr["head"] = commit
+        save()
+    name = train_of(sha)
+    if name is None or state.get("ci") == "none":
+        print("[]")
+        sys.exit(0)
+    log(f"ci {name}")
+    trailers = "--format=%(trailers:key=Train-PR,valueonly)"
+    carried = og("log", trailers, f"refs/heads/main..{sha}").stdout.split()
+    red = any(int(n) in state.get("red", []) for n in carried)
+    run = {"databaseId": 1, "status": "completed", "conclusion": "failure" if red else "success",
+           "event": "push", "headBranch": name, "url": f"https://example.com/runs/{name}"}
+    if state.get("ci") == "pending":
+        run.update(status="in_progress", conclusion=None)
+    if state.get("ci") == "pull_request":
+        run.update(event="pull_request")
+    print(json.dumps([run]))
+elif args[:2] == ["pr", "view"]:
+    pr = prs[args[2]]
+    fields = flag("--json")
+    if fields == "title":
+        print(pr["title"])
+    elif fields == "mergeable":
+        if pr.get("ref_lag", 0) > 0:
+            # GitHub hasn't rebuilt the merge ref yet: the old one stays.
+            pr["ref_lag"] -= 1
+            save()
+            print("UNKNOWN" if pr.get("lag_says") != "MERGEABLE" else "MERGEABLE")
+            sys.exit(0)
+        tree = merged_tree(pr)
+        if tree is None:
+            print("CONFLICTING")
+            sys.exit(0)
+        commit = commit_tree(tree, "merge", rev("refs/heads/main"), pr["head"])
+        og("update-ref", f"refs/pull/{args[2]}/merge", commit)
+        print("MERGEABLE")
+    else:
+        print(json.dumps({
+            "id": "PR_" + args[2], "state": pr["state"], "isDraft": pr.get("draft", False),
+            "baseRefName": "main", "headRefName": pr["branch"], "headRefOid": pr["head"],
+            "mergeStateStatus": pr.get("merge_state", "CLEAN"), "labels": [],
+            "title": pr["title"], "body": "", "author": {"login": "octocat"},
+        }))
+elif args[:2] == ["pr", "merge"]:
+    n = args[2]
+    pr = prs[n]
+    if flag("--match-head-commit") != pr["head"]:
+        print("Head branch was modified", file=sys.stderr)
+        sys.exit(1)
+    if state.get("race_in_merge") == n:
+        someone_else_merges()
+    tree = merged_tree(pr)
+    if tree is None:
+        print("merge conflict", file=sys.stderr)
+        sys.exit(1)
+    commit = commit_tree(tree, flag("--subject"), rev("refs/heads/main"))
+    og("update-ref", "refs/heads/main", commit)
+    pr["state"] = "MERGED"
+    save()
+    log(f"merged {n}")
+    if state.get("race_after_merge") == n:
+        someone_else_merges()
+else:
+    print(f"unexpected call: {tool} {args}", file=sys.stderr)
+    sys.exit(99)
+"""
+
+
+@dataclass
+class World:
+    repo: Path
+    origin: Path
+    env: dict[str, str]
+    state_path: Path
+    log_path: Path
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        done = subprocess.run(
+            ["git", *args],
+            cwd=cwd or self.repo,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return done.stdout.strip()
+
+    def og(self, *args: str) -> str:
+        return self.git("--git-dir", str(self.origin), *args)
+
+    def branch(self, name: str, file: str, text: str = "x\n") -> str:
+        self.git("switch", "-q", "-c", name, "main")
+        (self.repo / file).write_text(text, encoding="utf-8")
+        self.git("add", file)
+        self.git("commit", "-q", "-m", f"add {file}")
+        self.git("push", "-q", "origin", name)
+        head = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        return head
+
+    def prs(
+        self, *numbers: int, files: dict[int, tuple[str, str]] | None = None, **top: Any
+    ) -> None:
+        """PRs with one commit each: by default each adds a file of its own."""
+        prs: dict[str, Any] = {}
+        for n in numbers:
+            file, text = (files or {}).get(n, (f"file-{n}.txt", f"{n}\n"))
+            prs[str(n)] = {
+                "branch": f"feat-{n}",
+                "head": self.branch(f"feat-{n}", file, text),
+                "state": "OPEN",
+                "title": f"feat(core): change {n}",
+            }
+        self.write({"prs": prs, **top})
+
+    def state(self) -> dict[str, Any]:
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def write(self, state: dict[str, Any]) -> None:
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    def update(self, **top: Any) -> None:
+        self.write({**self.state(), **top})
+
+    def calls(self, prefix: str = "") -> list[str]:
+        if not self.log_path.exists():
+            return []
+        lines = self.log_path.read_text(encoding="utf-8").splitlines()
+        return [line for line in lines if line.startswith(prefix)]
+
+    def merged(self) -> list[str]:
+        return [c.split()[1] for c in self.calls("merged ")]
+
+    def train_branches(self) -> list[str]:
+        return self.og("for-each-ref", "--format=%(refname:short)", "refs/heads/train").split()
+
+    def main_files(self) -> set[str]:
+        return set(self.og("ls-tree", "--name-only", "refs/heads/main").split())
+
+    def train(self, *args: str, timeout: int = 60, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(TRAIN), *args],
+            cwd=self.repo,
+            env={
+                **self.env,
+                "AC_TRAIN_TIMEOUT_SECS": str(timeout),
+                "AC_TRAIN_POLL_SECS": "1",
+                **env,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def merge(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(MERGE), *args],
+            cwd=self.repo,
+            env={**self.env, **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def build_train(self, name: str, *numbers: int, tamper: int | None = None) -> str:
+        """A train branch as the train script builds it, pushed to origin."""
+        self.git("fetch", "-q", "origin")
+        self.git("switch", "-q", "--detach", "origin/main")
+        for n in numbers:
+            head = self.state()["prs"][str(n)]["head"]
+            self.git("merge", "-q", "--squash", "--no-commit", head)
+            if tamper == n:
+                (self.repo / "untested.txt").write_text("x\n", encoding="utf-8")
+                self.git("add", "untested.txt")
+            self.git(
+                "commit",
+                "-q",
+                "-m",
+                f"change {n} (#{n})",
+                "-m",
+                f"Train-PR: {n}\nTrain-Head: {head}",
+            )
+        self.git("push", "-q", "origin", f"HEAD:refs/heads/{name}")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        return tip
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    monkeypatch.setenv("GIT_DIR", "/nonexistent/.git")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("gh", "just", "sleep", "cargo"):
+        path = bin_dir / tool
+        path.write_text(FAKE, encoding="utf-8")
+        path.chmod(0o755)
+    gpg = bin_dir / "fake-gpg"
+    gpg.write_text(FAKE_GPG, encoding="utf-8")
+    gpg.chmod(0o755)
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(
+        "[user]\n\tname = T\n\temail = t@example.com\n\tsigningkey = T\n"
+        f"[gpg]\n\tprogram = {gpg}\n"
+        "[commit]\n\tgpgSign = false\n[init]\n\tdefaultBranch = main\n",
+        encoding="utf-8",
+    )
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "GIT_CONFIG_GLOBAL": str(gitconfig),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "FAKE_STATE": str(tmp_path / "state.json"),
+        "FAKE_LOG": str(tmp_path / "calls.log"),
+        "FAKE_ORIGIN": str(origin),
+        "FAKE_MERGE_SCRIPT": str(MERGE),
+        "AC_MERGE_REF_TIMEOUT_SECS": "0",
+    }
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=env, check=True)
+    subprocess.run(["git", "init", "-q", str(repo)], env=env, check=True)
+    w = World(repo, origin, env, tmp_path / "state.json", tmp_path / "calls.log")
+    (repo / ".github").mkdir()
+    (repo / ".github" / "required-checks.txt").write_text("ci-ok\n", encoding="utf-8")
+    (repo / "scripts").mkdir()
+    shutil.copy(SCRIPTS / "hygiene.py", repo / "scripts" / "hygiene.py")
+    (repo / ".gitignore").write_text("/target/\n", encoding="utf-8")
+    (repo / "f.txt").write_text("base\n", encoding="utf-8")
+    w.git("add", ".")
+    w.git("commit", "-q", "-m", "base")
+    w.git("remote", "add", "origin", str(origin))
+    w.git("push", "-q", "origin", "main")
+    return w
+
+
+# -- the train ---------------------------------------------------------------------
+
+
+def test_a_batch_is_tested_once_and_merged_in_order(world: World) -> None:
+    world.prs(1, 2, 3)
+    result = world.train("--batch", "1", "2", "3")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert world.merged() == ["1", "2", "3"]
+    assert len({c for c in world.calls("ci ")}) == 1
+    assert world.main_files() >= {"file-1.txt", "file-2.txt", "file-3.txt"}
+    assert "merge-train: merged: #1 #2 #3" in result.stdout
+
+
+def test_what_lands_is_the_tree_the_train_branch_had(world: World) -> None:
+    world.prs(1, 2)
+    world.update(keep_trains=True)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 0, result.stderr
+    built = next(line for line in result.stdout.splitlines() if line.startswith("batch train/"))
+    tip = built.split()[2]
+    world.git("fetch", "-q", "origin", "main")
+    assert world.git("rev-parse", "origin/main^{tree}") == world.git("rev-parse", f"{tip}^{{tree}}")
+
+
+def test_each_train_commit_is_signed_and_records_the_pr_and_its_head(world: World) -> None:
+    world.prs(1, 2)
+    heads = {n: pr["head"] for n, pr in world.state()["prs"].items()}
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 0, result.stderr
+    tip = next(
+        line for line in result.stdout.splitlines() if line.startswith("batch train/")
+    ).split()[2]
+    for commit, n in ((f"{tip}~1", "1"), (tip, "2")):
+        raw = world.git("cat-file", "commit", commit)
+        assert "gpgsig " in raw
+        assert f"Train-PR: {n}\nTrain-Head: {heads[n]}" in raw
+        assert f"feat(core): change {n} (#{n})" in raw
+
+
+def test_the_train_branch_is_deleted_after_a_green_batch(world: World) -> None:
+    world.prs(1, 2)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 0, result.stderr
+    assert world.train_branches() == []
+    assert len(world.calls("delete heads/train/")) == 1
+    assert not list((world.repo / "target" / "merge-train").glob("*"))
+
+
+def test_the_push_runs_the_hooks_without_the_checks_made_on_each_pr(world: World) -> None:
+    """The pre-push hooks run on the train branch. The changelog, docs and README
+    checks are per pull request, labels and all, and each PR's own run made them."""
+    world.prs(1)
+    hook = world.repo / ".git" / "hooks" / "pre-push"
+    seen = world.repo.parent / "hook.txt"
+    hook.write_text(
+        "#!/bin/sh\n"
+        f'echo "$1 changelog=$SKIP_CHANGELOG docs=$SKIP_DOCS readme=$SKIP_README" >>"{seen}"\n',
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert seen.read_text(encoding="utf-8") == "origin changelog=true docs=true readme=true\n"
+
+
+def test_a_push_the_hooks_refuse_stops_the_train(world: World) -> None:
+    world.prs(1, 2)
+    hook = world.repo / ".git" / "hooks" / "pre-push"
+    hook.write_text("#!/bin/sh\necho 'just test failed' >&2\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "just test failed" in result.stderr
+    assert "stopped: couldn't push train/" in result.stderr
+    assert world.merged() == []
+    assert world.train_branches() == []
+
+
+def test_a_long_list_goes_in_batches_of_the_size_set(world: World) -> None:
+    world.prs(1, 2, 3)
+    result = world.train("--batch", "1", "2", "3", AC_TRAIN_BATCH_SIZE="2")
+    assert result.returncode == 0, result.stderr
+    assert world.merged() == ["1", "2", "3"]
+    assert len(world.calls("delete heads/train/")) == 2
+
+
+def test_a_pr_is_merged_through_just_merge_with_its_train_branch(world: World) -> None:
+    world.prs(1)
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    (call,) = world.calls("just ")
+    assert call.startswith("just merge 1 train/")
+
+
+def test_a_pr_whose_gates_are_not_green_keeps_the_batch_from_being_built(world: World) -> None:
+    world.prs(1, 2)
+    state = world.state()
+    state["prs"]["2"]["checks"] = [{"name": "ci-ok", "bucket": "fail"}]
+    world.write(state)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "stopped at #2: failed checks: ci-ok" in result.stderr
+    assert world.merged() == []
+    assert world.calls("ci ") == []
+
+
+def test_a_red_batch_is_split_until_the_pr_that_breaks_it_is_alone(world: World) -> None:
+    world.prs(1, 2, 3, 4, red=[3])
+    result = world.train("--batch", "1", "2", "3", "4")
+    assert result.returncode == 1
+    assert world.merged() == ["1", "2"]
+    assert "batch split: #1 #2 | #3 #4" in result.stdout
+    assert "batch split: #3 | #4" in result.stdout
+    assert "stopped: #3 fails CI on top of main: https://example.com/runs/train/" in result.stderr
+    assert "It goes back to its owner" in result.stderr
+    assert "merged: #1 #2" in result.stderr
+    assert "not merged: #3 #4" in result.stderr
+    assert world.train_branches() == []
+
+
+def test_it_stops_splitting_after_the_number_of_failed_runs_allowed(world: World) -> None:
+    world.prs(1, 2, 3, 4, red=[4])
+    result = world.train("--batch", "1", "2", "3", "4", AC_TRAIN_MAX_RED="2")
+    assert result.returncode == 1
+    assert "2 train runs failed; not splitting further. The last batch: #3 #4" in result.stderr
+    assert world.merged() == ["1", "2"]
+    assert world.train_branches() == []
+
+
+def test_a_pr_that_conflicts_with_one_before_it_ends_the_batch_before_it(world: World) -> None:
+    world.prs(1, 2, 3, files={1: ("same.txt", "one\n"), 2: ("same.txt", "two\n")})
+    result = world.train("--batch", "1", "2", "3")
+    assert result.returncode == 1
+    assert world.merged() == ["1"]
+    assert "stopped: #2 conflicts with main or the PRs merged before it" in result.stderr
+    assert "just update-branch 2" in result.stderr
+    assert "not merged: #2 #3" in result.stderr
+    assert world.train_branches() == []
+
+
+def test_a_first_pr_that_conflicts_with_main_stops_before_anything_is_pushed(world: World) -> None:
+    world.prs(1, 2, files={1: ("f.txt", "mine\n")})
+    (world.repo / "f.txt").write_text("theirs\n", encoding="utf-8")
+    world.git("commit", "-q", "-am", "main moves")
+    world.git("push", "-q", "origin", "main")
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "stopped: #1 conflicts with main" in result.stderr
+    assert world.merged() == []
+    assert world.calls("ci ") == []
+    assert world.train_branches() == []
+
+
+def test_if_main_moves_during_the_batch_nothing_more_is_merged(world: World) -> None:
+    """Someone else's merge lands after the first PR of the batch: the tree the
+    second would leave on main is one CI never saw."""
+    world.prs(1, 2, 3, race_after_just="1")
+    result = world.train("--batch", "1", "2", "3")
+    assert result.returncode == 1
+    assert world.merged() == ["1"]
+    assert "main is not where the batch expects it" in result.stderr
+    assert "stopped: just merge refused #2" in result.stderr
+    assert "merged: #1" in result.stderr
+    assert "not merged: #2 #3" in result.stderr
+    assert world.train_branches() == []
+
+
+def test_a_pr_that_merged_while_main_moved_is_counted_as_merged(world: World) -> None:
+    """`just merge` fails after the merge when main is not what it expected: the
+    PR has landed all the same, and the train says so."""
+    world.prs(1, 2, race_after_merge="1")
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert world.merged() == ["1"]
+    assert "main moved during the merge" in result.stderr
+    assert "stopped: #1 merged, but main is not the tree CI tested" in result.stderr
+    assert "merged: #1" in result.stderr
+    assert "not merged: #2" in result.stderr
+    assert world.train_branches() == []
+
+
+def test_if_main_moves_before_the_first_merge_nothing_is_merged(world: World) -> None:
+    world.prs(1, 2)
+    world.update(push_during_ci=None)
+    # Main moves while the train branch is being tested.
+    (world.repo / "late.txt").write_text("x\n", encoding="utf-8")
+    world.git("add", "late.txt")
+    world.git("commit", "-q", "-m", "late")
+    late = world.git("rev-parse", "HEAD")
+    world.git("reset", "-q", "--hard", "HEAD~1")
+    world.update(ci="pending")
+    pending = world.train("--batch", "1", "2", timeout=0)
+    assert "timed out" in pending.stderr
+    # The same, by hand: a tested train branch, then main moves, then the merge.
+    world.update(ci="ok")
+    world.build_train("train/t", 1, 2)
+    world.git("push", "-q", "origin", f"{late}:refs/heads/main")
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "main is not where the batch expects it" in result.stderr
+    assert world.merged() == []
+
+
+def test_a_push_to_a_pr_while_the_batch_is_tested_keeps_it_out(world: World) -> None:
+    world.prs(1, 2, push_during_ci="2")
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert world.merged() == ["1"]
+    assert "#2 was pushed to since the batch was built" in result.stderr
+    assert "not merged: #2" in result.stderr
+
+
+def test_a_train_run_that_never_ends_times_out_and_the_branch_is_deleted(world: World) -> None:
+    world.prs(1, ci="pending")
+    result = world.train("--batch", "1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out after 0s waiting for CI on train/" in result.stderr
+    assert world.merged() == []
+    assert world.train_branches() == []
+
+
+def test_a_run_that_is_not_the_push_of_the_train_branch_doesnt_count(world: World) -> None:
+    world.prs(1, ci="pull_request")
+    result = world.train("--batch", "1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert world.merged() == []
+
+
+@pytest.mark.parametrize(
+    ("rules", "said"),
+    [
+        ("strict", "the ruleset of main requires an up-to-date branch"),
+        ("unreadable", "couldn't read the rules of main"),
+    ],
+)
+def test_no_batch_starts_while_the_ruleset_would_refuse_its_second_pr(
+    world: World, rules: str, said: str
+) -> None:
+    world.prs(1, 2, rules=rules)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert said in result.stderr
+    assert "not merged: #1 #2" in result.stderr
+    assert world.calls("just ") == []
+    assert world.calls("ci ") == []
+
+
+def test_an_interrupted_train_deletes_its_train_branch(world: World) -> None:
+    world.prs(1, ci="pending")
+    proc = subprocess.Popen(
+        ["bash", str(TRAIN), "--batch", "1"],
+        cwd=world.repo,
+        env={**world.env, "AC_TRAIN_TIMEOUT_SECS": "600", "AC_TRAIN_POLL_SECS": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        # The line that says the train branch was pushed; its run never ends.
+        assert proc.stdout.readline().startswith("#1 ")
+        assert proc.stdout.readline().startswith("batch train/")
+        assert len(world.train_branches()) == 1
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=8) == 143
+    finally:
+        proc.kill()
+        proc.communicate()
+    assert world.train_branches() == []
+    assert world.merged() == []
+    assert not list((world.repo / "target" / "merge-train").glob("*"))
+
+
+def test_with_a_merge_queue_batches_are_refused(world: World) -> None:
+    world.prs(1, queue=True)
+    result = world.train("--batch", "1")
+    assert result.returncode == 2
+    assert "merge queue" in result.stderr
+    assert world.calls("just ") == []
+
+
+def test_the_batch_code_never_merges_or_bypasses_anything_itself() -> None:
+    text = TRAIN.read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    for banned in ("gh pr merge", "--admin", "--no-verify", "commit-tree", "--no-gpg-sign"):
+        assert banned not in code
+    assert 'just merge "$pr" "$name"' in code
+    assert "commit -q -S" in code
+
+
+# -- just merge with a train branch --------------------------------------------------
+
+
+def test_a_tested_pr_merges_bound_to_the_recorded_head(world: World) -> None:
+    world.prs(1, 2)
+    world.build_train("train/t", 1, 2)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 0, result.stderr
+    assert "squash-merging #1 as tested on train/t" in result.stdout
+    assert world.merged() == ["1"]
+    result = world.merge("2", "train/t")
+    assert result.returncode == 0, result.stderr
+    assert world.merged() == ["1", "2"]
+
+
+def test_the_second_pr_cant_merge_before_the_first(world: World) -> None:
+    world.prs(1, 2)
+    world.build_train("train/t", 1, 2)
+    result = world.merge("2", "train/t")
+    assert result.returncode == 1
+    assert "main is not where the batch expects it" in result.stderr
+    assert world.merged() == []
+
+
+@pytest.mark.parametrize(
+    ("ci", "said"),
+    [
+        ("none", "its newest ci run: none"),
+        ("pending", "in_progress"),
+        ("pull_request", "pull_request"),
+    ],
+)
+def test_without_a_green_push_run_on_the_train_tip_it_is_refused(
+    world: World, ci: str, said: str
+) -> None:
+    world.prs(1, ci=ci)
+    world.build_train("train/t", 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "CI hasn't passed on train/t" in result.stderr
+    assert said in result.stderr
+    assert world.merged() == []
+
+
+def test_a_red_train_branch_is_refused(world: World) -> None:
+    world.prs(1, red=[1])
+    world.build_train("train/t", 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "CI hasn't passed on train/t" in result.stderr
+    assert world.merged() == []
+
+
+def test_a_pr_that_is_not_in_the_train_branch_is_refused(world: World) -> None:
+    world.prs(1, 2)
+    world.build_train("train/t", 1)
+    result = world.merge("2", "train/t")
+    assert result.returncode == 1
+    assert "#2 is not in train/t" in result.stderr
+    assert world.merged() == []
+
+
+def test_a_head_pushed_since_the_batch_was_built_is_refused(world: World) -> None:
+    """Even when the new commit changes no file, so every tree would still match."""
+    world.prs(1)
+    world.build_train("train/t", 1)
+    state = world.state()
+    old = state["prs"]["1"]["head"]
+    new = world.og("commit-tree", f"{old}^{{tree}}", "-p", old, "-m", "more")
+    world.og("update-ref", "refs/heads/feat-1", new)
+    state["prs"]["1"]["head"] = new
+    world.write(state)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "#1 was pushed to since the batch was built" in result.stderr
+    assert world.merged() == []
+
+
+def test_a_train_branch_whose_tree_is_not_what_github_would_merge_is_refused(world: World) -> None:
+    world.prs(1)
+    world.build_train("train/t", 1, tamper=1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "GitHub's merge of #1 is not the tree CI tested on train/t" in result.stderr
+    assert world.merged() == []
+
+
+def test_a_train_commit_that_records_no_pr_is_refused(world: World) -> None:
+    world.prs(1)
+    world.git("switch", "-q", "--detach", "main")
+    world.git("commit", "-q", "--allow-empty", "-m", "stray")
+    world.git("push", "-q", "origin", "HEAD:refs/heads/train/t")
+    world.git("switch", "-q", "main")
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "records no PR" in result.stderr
+
+
+def test_it_waits_for_github_to_rebuild_its_merge_on_the_new_main(world: World) -> None:
+    """After the first merge the second PR's merge ref is still built on the old
+    main for a while; GitHub may even still call it mergeable."""
+    world.prs(1, 2)
+    world.build_train("train/t", 1, 2)
+    # The stale ref: built before anything merged.
+    world.merge("2", "train/t")
+    assert world.merge("1", "train/t").returncode == 0
+    state = world.state()
+    state["prs"]["2"].update(ref_lag=2, lag_says="MERGEABLE")
+    world.write(state)
+    result = world.merge("2", "train/t", AC_MERGE_REF_TIMEOUT_SECS="60")
+    assert result.returncode == 0, result.stderr
+    assert world.calls("sleep") == ["sleep", "sleep"]
+    assert world.merged() == ["1", "2"]
+
+
+def test_a_merge_ref_that_stays_stale_is_never_acted_on(world: World) -> None:
+    world.prs(1, 2)
+    world.build_train("train/t", 1, 2)
+    world.merge("2", "train/t")
+    assert world.merge("1", "train/t").returncode == 0
+    state = world.state()
+    state["prs"]["2"].update(ref_lag=1000, lag_says="MERGEABLE")
+    world.write(state)
+    result = world.merge("2", "train/t")
+    assert result.returncode == 1
+    assert "GitHub hasn't rebuilt its merge of #2" in result.stderr
+    assert world.merged() == ["1"]
+
+
+def test_a_merge_by_someone_else_during_the_merge_is_reported_loudly(world: World) -> None:
+    world.prs(1, race_in_merge="1")
+    world.build_train("train/t", 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 3
+    assert "is not the tree CI tested on train/t" in result.stderr
+    assert "main moved during the merge" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["main", "feat-1", "train/", "train/a b", "train/../main", "-x"])
+def test_only_a_train_branch_can_be_named(world: World, name: str) -> None:
+    world.prs(1)
+    result = world.merge("1", name)
+    assert result.returncode == 2
+    assert "is not a train branch" in result.stderr
+    assert world.merged() == []
+
+
+def test_with_a_merge_queue_a_train_branch_is_refused(world: World) -> None:
+    world.prs(1, queue=True)
+    world.build_train("train/t", 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "merge queue" in result.stderr
+    assert world.merged() == []
+
+
+def test_without_a_train_branch_a_pr_behind_main_is_refused_whatever_github_says(
+    world: World,
+) -> None:
+    """Without the up-to-date rule GitHub calls a stale branch CLEAN."""
+    world.prs(1, 2)
+    world.build_train("train/t", 1, 2)
+    assert world.merge("1", "train/t").returncode == 0
+    result = world.merge("2")
+    assert result.returncode == 1
+    assert "branch is behind main" in result.stderr
+    assert world.merged() == ["1"]
+
+
+def test_an_up_to_date_pr_still_merges_without_a_train_branch(world: World) -> None:
+    world.prs(1)
+    result = world.merge("1")
+    assert result.returncode == 0, result.stderr
+    assert world.merged() == ["1"]

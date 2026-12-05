@@ -35,6 +35,12 @@ case "$1 $2" in
             echo "Head branch was modified" >&2
             exit 1
         fi ;;
+    "api repos/{owner}/{repo}/compare/main..."*)
+        if [ -n "${FAKE_COMPARE_FAIL:-}" ]; then
+            echo "HTTP 502" >&2
+            exit 1
+        fi
+        echo "${FAKE_BEHIND:-0}" ;;
     "api graphql")
         case "$*" in
             *"mergeQueue(branch"*)
@@ -423,3 +429,35 @@ def test_a_listing_that_may_be_cut_off_refuses_the_merge(tmp_path: Path) -> None
     assert result.returncode != 0
     assert "200 or more open PRs" in result.stderr
     assert "enqueue " not in _calls(tmp_path)
+
+
+def test_without_a_queue_a_stale_branch_is_refused_even_if_github_calls_it_clean(
+    tmp_path: Path,
+) -> None:
+    """GitHub reports BEHIND only while the ruleset requires an up-to-date branch."""
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_QUEUE_JSON=NO_QUEUE,
+        FAKE_BEHIND="2",
+    )
+    assert result.returncode != 0
+    assert "branch is behind main" in result.stderr
+    assert "just merge-train --batch" in result.stderr
+    assert "merge " not in _calls(tmp_path)
+
+
+def test_without_a_queue_a_comparison_that_cant_be_read_is_not_guessed_from(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_QUEUE_JSON=NO_QUEUE,
+        FAKE_COMPARE_FAIL="1",
+    )
+    assert result.returncode != 0
+    assert "couldn't compare the branch with main" in result.stderr
+    assert "merge " not in _calls(tmp_path)

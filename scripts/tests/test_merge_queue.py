@@ -107,4 +107,8 @@ def test_a_push_to_main_doesnt_cancel_the_run_in_progress_but_other_refs_do() ->
     main without a finished verification. A waiting run is still replaced by a newer."""
     block = CI.split("\nconcurrency:\n", 1)[1].split("\n\n", 1)[0]
     assert "group: ci-${{ github.ref }}" in block
-    assert "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}" in block
+    # Nor does a batch's train branch, which is pushed once (test_train_ci.py).
+    assert (
+        "cancel-in-progress: ${{ github.ref != 'refs/heads/main'"
+        " && !startsWith(github.ref, 'refs/heads/train/') }}"
+    ) in block

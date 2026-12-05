@@ -41,13 +41,39 @@
 # nothing about the commits. The train re-runs it, up to three times per wait,
 # and goes on waiting: it still has to pass.
 #
-# usage: scripts/merge-train.sh <pr-number> [<pr-number>...]
+# Batches (`--batch`, without a queue): several PRs for one CI run. For up to
+# AC_TRAIN_BATCH_SIZE (5) PRs at a time, each already green on its own head:
+#   1. the head of each is recorded; a push to a PR after that keeps it out;
+#   2. a train branch, train/<name>, is built in a temporary worktree: main plus
+#      one signed commit per PR, the squash of that head, which records the PR
+#      and the head (`Train-PR`, `Train-Head`);
+#   3. it is pushed, and CI runs every job on it (ci.yml, pushes to train/**);
+#   4. when that run is green, each PR is merged in order with
+#      `just merge <pr> <train-branch>`, which refuses unless what GitHub will
+#      squash is the tree the train branch has for that PR, on the main the
+#      batch expects (scripts/merge.sh). So main moving, by anyone else's merge,
+#      stops the batch before the next merge.
+# The train branch is deleted when the batch ends, however it ends. A PR that
+# conflicts with main or with the PRs before it ends the batch before it: the
+# ones before it are tested and merged, then the train stops at it. A batch
+# whose run fails is split in two and each half tried as a batch of its own;
+# one PR that fails alone is the one that breaks, and the train stops at it and
+# names the run. It gives up after AC_TRAIN_MAX_RED (4) failed runs. A batch that
+# stops part-way leaves main at a step of the tested branch: the push to main
+# tests it, and the train says which PRs landed and which did not.
+#
+# usage: scripts/merge-train.sh [--batch] <pr-number> [<pr-number>...]
 set -euo pipefail
 
 # Hooks and wrappers export these; they would point git at the wrong repo.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
-usage() { echo "usage: just merge-train <pr-number> [<pr-number>...]" >&2; exit 2; }
+usage() { echo "usage: just merge-train [--batch] <pr-number> [<pr-number>...]" >&2; exit 2; }
+batch=0
+if [[ "${1:-}" == "--batch" ]]; then
+    batch=1
+    shift
+fi
 [[ $# -gt 0 ]] || usage
 seen=" "
 for pr in "$@"; do
@@ -65,6 +91,11 @@ remote="${AC_REMOTE:-origin}"
 max_rounds=3
 # How many times one wait may re-run jobs that never got a runner.
 max_reruns=3
+# Batches: how many PRs one train branch carries, and how many failed runs of
+# train branches one invocation puts up with before it stops splitting.
+batch_size="${AC_TRAIN_BATCH_SIZE:-5}"
+max_red="${AC_TRAIN_MAX_RED:-4}"
+[[ "$batch_size" =~ ^[1-9][0-9]*$ && "$max_red" =~ ^[1-9][0-9]*$ ]] || usage
 
 # Resolved now: where this script is, which may not be the repository it works on.
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -84,8 +115,28 @@ remove_temp_worktree() {
         temp_branch=""
     fi
 }
-cleanup() { remove_temp_worktree; rm -f "$log"; }
+# The train branch of the batch under way, once pushed, and its worktree.
+train_branch=""
+train_worktree=""
+# Deletes the train branch on GitHub and the worktree it was built in. Through
+# the API: nothing is pushed, so no hook has anything to check.
+remove_train() {
+    if [[ -n "$train_worktree" ]]; then
+        git worktree remove --force "$train_worktree" >/dev/null 2>&1 || true
+        train_worktree=""
+    fi
+    if [[ -n "$train_branch" ]]; then
+        gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$train_branch" >/dev/null 2>&1 \
+            || echo "merge-train: couldn't delete $train_branch; delete it by hand" >&2
+        git update-ref -d "refs/remotes/$remote/$train_branch" >/dev/null 2>&1 || true
+        train_branch=""
+    fi
+}
+cleanup() { remove_temp_worktree; remove_train; rm -f "$log"; }
 trap cleanup EXIT
+# An interrupted train still runs the cleanup above.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 later=""
 stop() {
@@ -149,6 +200,7 @@ update_branch() {
     fi
     if ! (
         cd "$checkout"
+        # shellcheck disable=SC2030  # meant for this subshell alone
         [[ -z "$temp_worktree" ]] || export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
         # A target shared between checkouts keeps what other (maybe removed)
         # checkouts built there, and the push's tests would run it: forget the
@@ -427,6 +479,217 @@ run_pr_direct() {
     stop "main kept moving; it moved during each of $max_rounds waits"
 }
 
+# -- batches ---------------------------------------------------------------------
+
+merged_prs=""
+unmerged_prs=""
+batches=0
+# Stops a batch train: why, what landed and what did not.
+stop_batch() {
+    echo "merge-train: stopped: $*" >&2
+    [[ -z "$merged_prs" ]] || echo "merge-train: merged:$merged_prs" >&2
+    [[ -z "$unmerged_prs" ]] || echo "merge-train: not merged:$unmerged_prs" >&2
+    exit 1
+}
+# Takes a PR off the list of those not merged yet.
+landed() {
+    local other rest=""
+    merged_prs+=" #$1"
+    for other in $unmerged_prs; do
+        [[ "$other" == "#$1" ]] || rest+=" $other"
+    done
+    unmerged_prs="$rest"
+}
+
+# Waits for the gates of each PR of the batch on its own head, and records that
+# head in pins[<pr>] and its branch in branches[<pr>].
+declare -A pins=() branches=()
+pin_batch() {
+    for pr in "$@"; do
+        view || stop_batch "gh pr view failed for #$pr"
+        [[ "$state" == "OPEN" ]] || stop_batch "#$pr is $state"
+        [[ "$draft" == "false" ]] || stop_batch "#$pr is a draft"
+        [[ "$base" == "main" ]] || stop_batch "#$pr targets $base, not main"
+        [[ "$merge_state" != "DIRTY" ]] || stop_batch "#$pr has merge conflicts with $base; run 'just update-branch $pr' from its checkout to resolve them"
+        if [[ -n "${pins[$pr]:-}" && "${pins[$pr]}" != "$head" ]]; then
+            stop_batch "#$pr was pushed to during the train (head ${head:0:12}, recorded ${pins[$pr]:0:12})"
+        fi
+        expected="$head"
+        rebased=0
+        later=""
+        wait_for_checks
+        step checks green
+        pins[$pr]="$head"
+        branches[$pr]="$branch"
+    done
+}
+
+# Builds the train branch for the PRs given, in a temporary worktree: main plus
+# one signed commit per PR. Sets built to the PRs it holds, conflict to the PR
+# that didn't apply (and ended the batch before it), train_tip to its tip.
+build_train() {
+    local start name dir title pin target
+    built=""
+    conflict=""
+    git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" >"$log" 2>&1 \
+        || { show_log; stop_batch "couldn't fetch main"; }
+    start="$(git rev-parse "refs/remotes/$remote/main")"
+    # The time, which batch of this run it is, and its first PR.
+    batches=$((batches + 1))
+    name="train/$(date -u +%Y%m%d-%H%M%S)-$batches-$1"
+    dir="$root/target/merge-train/${name//\//-}"
+    mkdir -p "$(dirname "$dir")"
+    git worktree add -q --detach "$dir" "$start" >"$log" 2>&1 || { show_log; stop_batch "couldn't make a worktree for $name"; }
+    train_worktree="$dir"
+    for pr in "$@"; do
+        pin="${pins[$pr]}"
+        git fetch --quiet "$remote" "+refs/heads/${branches[$pr]}:refs/remotes/$remote/${branches[$pr]}" >"$log" 2>&1 \
+            || { show_log; stop_batch "couldn't fetch the branch of #$pr"; }
+        [[ "$(git rev-parse "refs/remotes/$remote/${branches[$pr]}")" == "$pin" ]] \
+            || stop_batch "#$pr was pushed to during the train (recorded ${pin:0:12})"
+        title="$(gh pr view "$pr" --json title --jq .title 2>/dev/null)" || stop_batch "couldn't read the title of #$pr"
+        if ! git -C "$dir" merge --squash --no-commit "$pin" >"$log" 2>&1; then
+            git -C "$dir" reset -q --hard >/dev/null 2>&1 || true
+            conflict="$pr"
+            break
+        fi
+        if git -C "$dir" diff --cached --quiet; then
+            stop_batch "#$pr changes nothing on top of main and the PRs before it"
+        fi
+        # An ordinary signed commit: the hooks run on it as on any other.
+        if ! git -C "$dir" commit -q -S -m "$title (#$pr)" -m "Train-PR: $pr
+Train-Head: $pin" >"$log" 2>&1 </dev/null; then
+            show_log
+            stop_batch "couldn't commit #$pr to $name (a hook refused it, or the commit could not be signed); nothing was pushed"
+        fi
+        built+=" $pr"
+    done
+    [[ -n "$built" ]] || return 0
+    train_tip="$(git -C "$dir" rev-parse HEAD)"
+    # As for a rebase: the push's tests never run a binary another checkout
+    # built in a shared target. (Chained: errexit is off inside this `if`.)
+    # shellcheck disable=SC2031  # the caller's value, not the rebase subshell's
+    target="${CARGO_TARGET_DIR:-$root/target}"
+    if ! (
+        cd "$dir" && CARGO_TARGET_DIR="$target" "$here/clean-workspace-artifacts.sh" . || exit 1
+        # shellcheck source=scripts/ssh-keepalive.sh
+        source "$here/ssh-keepalive.sh" || exit 1
+        # The pre-push hooks run. Three of their checks are about one pull
+        # request (its changelog fragment, its docs, its README) and can be
+        # waived by a label on it, which this branch hasn't got: each PR's own
+        # run made them (the `quick-checks` job, part of the required check), so
+        # they are skipped here the way CI skips them on anything but a pull
+        # request. The fast tier still runs.
+        CARGO_TARGET_DIR="$target" SKIP_CHANGELOG=true SKIP_DOCS=true SKIP_README=true \
+            git push "$remote" "HEAD:refs/heads/$name"
+    ) >"$log" 2>&1 </dev/null; then
+        show_log
+        stop_batch "couldn't push $name"
+    fi
+    train_branch="$name"
+    echo "batch $name ${train_tip:0:12} built on ${start:0:12}:${built// / #}"
+}
+
+# Polls the `ci` run of the push of the train tip. Succeeds when it passed,
+# fails when it didn't (train_run is then its URL); stops on a timeout.
+wait_for_train() {
+    local start="$SECONDS" runs newest
+    while :; do
+        if runs="$(gh run list --commit "$train_tip" --workflow ci --limit 50 \
+            --json databaseId,status,conclusion,event,headBranch,url 2>/dev/null)"; then
+            newest="$(jq -r --arg b "$train_branch" '[.[] | select(.event == "push" and .headBranch == $b)]
+                | if length == 0 then "" else max_by(.databaseId)
+                | [.status, (.conclusion // ""), (.url // "")] | @tsv end' <<<"$runs" 2>/dev/null || true)"
+            if [[ "$newest" == completed$'\t'* ]]; then
+                train_run="${newest##*$'\t'}"
+                [[ "$newest" == completed$'\t'success$'\t'* ]]
+                return
+            fi
+        fi
+        if ((SECONDS - start >= timeout_secs)); then
+            stop_batch "timed out after ${timeout_secs}s waiting for CI on $train_branch"
+        fi
+        sleep "$poll_secs"
+    done
+}
+
+# One batch: build, test, merge. Succeeds when every PR given has merged; fails
+# when the train branch's run failed (nothing merged). Anything else stops.
+try_batch() {
+    local name
+    pin_batch "$@"
+    build_train "$@"
+    if [[ -z "$built" ]]; then
+        remove_train
+        stop_batch "#$conflict conflicts with main; run 'just update-branch $conflict' from its checkout to resolve it"
+    fi
+    name="$train_branch"
+    if ! wait_for_train; then
+        echo "batch $name checks: failed ($train_run)"
+        remove_train
+        return 1
+    fi
+    echo "batch $name checks: green"
+    # shellcheck disable=SC2086  # a list of PR numbers
+    for pr in $built; do
+        head="${pins[$pr]}"
+        if ! just merge "$pr" "$name" >"$log" 2>&1 </dev/null; then
+            show_log
+            # It may have merged and then found main somewhere else.
+            if view && [[ "$state" == "MERGED" ]]; then
+                landed "$pr"
+                stop_batch "#$pr merged, but main is not the tree CI tested on $name: check the ci run of the last push to main before merging anything else"
+            fi
+            stop_batch "just merge refused #$pr of $name; main is at a step of the tested branch if a PR of this batch merged before it"
+        fi
+        landed "$pr"
+        step merge merged
+    done
+    remove_train
+    if [[ -n "$conflict" ]]; then
+        stop_batch "#$conflict conflicts with main or the PRs merged before it; run 'just update-branch $conflict' from its checkout to resolve it"
+    fi
+}
+
+# The whole list, in batches. A failed batch is split in two.
+run_batches() {
+    local -a groups=()
+    local group reds=0 half strict
+    local -a members
+    unmerged_prs="$(printf ' #%s' "$@")"
+    # While the ruleset requires an up-to-date branch GitHub refuses every PR of
+    # a batch but the first, after the first has merged: don't start one.
+    strict="$(gh api "repos/{owner}/{repo}/rules/branches/main" --jq \
+        '[.[] | select(.type == "required_status_checks") | .parameters.strict_required_status_checks_policy] | any' \
+        2>/dev/null)" || stop_batch "couldn't read the rules of main"
+    case "$strict" in
+        false) ;;
+        true) stop_batch "the ruleset of main requires an up-to-date branch, so GitHub would refuse a batch after its first PR; apply the ruleset that doesn't (just apply-ruleset), or run the train without --batch" ;;
+        *) stop_batch "couldn't read the rules of main" ;;
+    esac
+    while (($# > 0)); do
+        groups+=("${*:1:batch_size}")
+        shift "$(($# < batch_size ? $# : batch_size))"
+    done
+    while ((${#groups[@]} > 0)); do
+        group="${groups[0]}"
+        groups=("${groups[@]:1}")
+        read -r -a members <<<"$group"
+        if try_batch "${members[@]}"; then
+            continue
+        fi
+        reds=$((reds + 1))
+        if ((${#members[@]} == 1)); then
+            stop_batch "#${members[0]} fails CI on top of main: $train_run. It goes back to its owner"
+        fi
+        ((reds < max_red)) || stop_batch "$reds train runs failed; not splitting further. The last batch:$(printf ' #%s' "${members[@]}") ($train_run)"
+        half=$(((${#members[@]} + 1) / 2))
+        echo "batch split:$(printf ' #%s' "${members[@]:0:half}") |$(printf ' #%s' "${members[@]:half}")"
+        groups=("${members[*]:0:half}" "${members[*]:half}" "${groups[@]}")
+    done
+    echo "merge-train: merged:$merged_prs"
+}
+
 # Whether main has a merge queue, asked once: it doesn't change during a run.
 set +e
 "$here/has-merge-queue.sh"
@@ -440,6 +703,12 @@ case "$queue_status" in
         exit 1
         ;;
 esac
+
+if [[ "$batch" == 1 ]]; then
+    [[ "$queue_status" == 1 ]] || { echo "merge-train: main has a merge queue, which batches itself; run it without --batch" >&2; exit 2; }
+    run_batches "$@"
+    exit 0
+fi
 
 remaining=("$@")
 for ((i = 0; i < ${#remaining[@]}; i++)); do

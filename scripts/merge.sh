@@ -14,14 +14,45 @@
 # settings). Being behind main is not refused then: the queue is what keeps
 # main's history tested. It doesn't wait; the train (`just merge-train`) does.
 #
-# Without a queue it merges directly, and refuses a branch that is behind main
-# (the ruleset requires an up-to-date branch): it squash-merges with the title
-# and an empty body, bound to the head that was checked.
+# Without a queue it merges directly, and refuses a branch that is behind main:
+# it squash-merges with the title and an empty body, bound to the head that was
+# checked. A batch can't merge while the ruleset requires an up-to-date branch,
+# and where it doesn't, this script is what refuses a stale one: it asks GitHub
+# how the commits compare and never relies on the merge state alone.
 #
-# usage: scripts/merge.sh <pr-number>
+# The one way a branch behind main merges is as part of a tested batch
+# (`just merge-train --batch`), named by its train branch. A train branch is
+# main plus one commit per PR, each recording the PR and the head it was built
+# from, and CI has run on its tip. The merge is refused unless all of this
+# holds, so that what lands is a tree CI has passed or a step towards it:
+#   - the newest `ci` run on the train tip is a push run that succeeded;
+#   - the PR's head is the one the batch recorded;
+#   - main is where the batch expects it: the batch's start plus exactly the
+#     PRs before this one, with the tree the train branch has at that point;
+#   - GitHub's own merge of the PR (refs/pull/<n>/merge) is built on that main
+#     and on that head, and its tree is the train branch's tree for this PR.
+#     GitHub computes that ref some time after main moves: this waits for it,
+#     for up to AC_MERGE_REF_TIMEOUT_SECS (120), and never acts on a stale one.
+# After the merge it checks that main is the old main plus one commit with that
+# tree, and fails loudly if not (exit 3): a merge by someone else in between is
+# the one thing this can't prevent without the up-to-date rule.
+#
+# usage: scripts/merge.sh <pr-number> [<train-branch>]
 set -euo pipefail
 
-pr="${1:?usage: just merge <pr-number>}"
+# Hooks and wrappers export these; they would point git at the wrong repo.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+pr="${1:?usage: just merge <pr-number> [<train-branch>]}"
+train="${2:-}"
+[[ $# -le 2 ]] || { echo "usage: just merge <pr-number> [<train-branch>]" >&2; exit 2; }
+[[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo "merge refused: '$pr' is not a PR number" >&2; exit 2; }
+if [[ -n "$train" && ! "$train" =~ ^train/[A-Za-z0-9._-]+$ ]]; then
+    echo "merge refused: '$train' is not a train branch (train/<name>)" >&2
+    exit 2
+fi
+remote="${AC_REMOTE:-origin}"
+merge_ref_timeout="${AC_MERGE_REF_TIMEOUT_SECS:-120}"
 # Resolved now: where this script is, which may not be the repository it works on.
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(git rev-parse --show-toplevel)"
@@ -49,15 +80,27 @@ case "$queue_status" in
     *) fail "couldn't find out whether main has a merge queue" ;;
 esac
 
+[[ -z "$train" || "$queue" == 0 ]] || fail "main has a merge queue, which tests batches itself; run 'just merge $pr' without a train branch"
+
 # Conflicts are for a signed local rebase (GitHub's Update branch drops the
-# signatures). Behind main is for the queue to handle, or for the same rebase
-# when there is no queue.
+# signatures). Behind main is for the queue to handle; without one, for the same
+# rebase or for a tested batch. GitHub reports BEHIND only while the ruleset
+# requires an up-to-date branch, so the commits are compared as well, and a
+# comparison that can't be read is not guessed from.
+head="$(field .headRefOid)"
+behind_hint="run 'just update-branch $pr' (a signed local rebase; GitHub's Update branch drops the signatures and the ruleset then blocks the merge), or merge it in a batch (just merge-train --batch)"
 case "$(field .mergeStateStatus)" in
     DIRTY) fail "branch has merge conflicts; run 'just update-branch $pr' to resolve them" ;;
     BEHIND)
-        [[ "$queue" == 1 ]] || fail "branch is behind main; run 'just update-branch $pr' (a signed local rebase; GitHub's Update branch drops the signatures and the ruleset then blocks the merge)"
+        [[ "$queue" == 1 || -n "$train" ]] || fail "branch is behind main; $behind_hint"
         ;;
 esac
+if [[ "$queue" == 0 && -z "$train" ]]; then
+    behind="$(gh api "repos/{owner}/{repo}/compare/main...$head" --jq .behind_by 2>/dev/null)" \
+        || fail "couldn't compare the branch with main"
+    [[ "$behind" =~ ^[0-9]+$ ]] || fail "couldn't compare the branch with main"
+    [[ "$behind" == 0 ]] || fail "branch is behind main; $behind_hint"
+fi
 
 # The ruleset requires verified signatures. GitHub's own rebase/update-branch
 # strips them, so check here rather than failing at the merge API.
@@ -113,7 +156,98 @@ while IFS= read -r check; do
 done <"$root/.github/required-checks.txt"
 [[ "$missing" -eq 0 ]] || fail "required checks are not all green"
 
+# A PR of a tested batch: everything the header lists. Sets main_before to the
+# main it checked and landing_tree to the tree the merge has to leave there.
+check_train() {
+    local tip start commits commit recorded position=0 found="" index=0 landed runs newest
+    local deadline mergeable merged
+
+    git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" \
+        "+refs/heads/$train:refs/remotes/$remote/$train" 2>/dev/null \
+        || fail "couldn't fetch main and $train from $remote"
+    tip="$(git rev-parse --verify --quiet "refs/remotes/$remote/$train^{commit}")" || fail "$train has no commit"
+    main_before="$(git rev-parse --verify --quiet "refs/remotes/$remote/main^{commit}")" || fail "main has no commit"
+    start="$(git merge-base "$tip" "$main_before")" || fail "$train doesn't start from main"
+    [[ -z "$(git rev-list --merges "$start..$tip")" ]] || fail "$train has a merge commit; a train branch is one commit per PR"
+
+    # CI passed on the tip: the newest `ci` run on that commit, a push to this branch.
+    runs="$(gh run list --commit "$tip" --workflow ci --limit 50 \
+        --json databaseId,status,conclusion,event,headBranch 2>/dev/null)" || fail "couldn't list the CI runs of $train"
+    newest="$(jq -r 'if length == 0 then "none" else max_by(.databaseId)
+        | [.event, .headBranch, .status, (.conclusion // "")] | join(" ") end' <<<"$runs")" \
+        || fail "couldn't read the CI runs of $train"
+    [[ "$newest" == "push $train completed success" ]] \
+        || fail "CI hasn't passed on $train at ${tip:0:12} (its newest ci run: $newest)"
+
+    # The PR's commit on the train branch, and the head it was built from.
+    commits="$(git rev-list --reverse --first-parent "$start..$tip")"
+    for commit in $commits; do
+        index=$((index + 1))
+        recorded="$(git log -1 --format='%(trailers:key=Train-PR,valueonly)' "$commit" | tr -d '[:space:]')"
+        [[ -n "$recorded" ]] || fail "$train has a commit that records no PR (${commit:0:12})"
+        if [[ "$recorded" == "$pr" ]]; then
+            [[ -z "$found" ]] || fail "$train has #$pr twice"
+            found="$commit"
+            position="$index"
+        fi
+    done
+    [[ -n "$found" ]] || fail "#$pr is not in $train"
+    recorded="$(git log -1 --format='%(trailers:key=Train-Head,valueonly)' "$found" | tr -d '[:space:]')"
+    [[ "$recorded" == "$head" ]] \
+        || fail "#$pr was pushed to since the batch was built (head ${head:0:12}, the batch has ${recorded:0:12}); what CI tested is not what would merge"
+
+    # Main is the batch's start plus the PRs before this one, and nothing else.
+    landed="$(git rev-list --count "$start..$main_before")"
+    [[ "$landed" == $((position - 1)) ]] \
+        || fail "main is not where the batch expects it: $landed commits since the batch started, and #$pr is number $position in it; main moved or the PRs before it have not merged"
+    [[ "$(git rev-parse "$main_before^{tree}")" == "$(git rev-parse "$found~1^{tree}")" ]] \
+        || fail "main's tree is not the one the batch has before #$pr; main moved during the batch"
+    landing_tree="$(git rev-parse "$found^{tree}")"
+
+    # What GitHub will squash: its own merge of the head into main. It lags
+    # behind a push to main, so wait until it is built on this main and head.
+    deadline=$((SECONDS + merge_ref_timeout))
+    while :; do
+        mergeable="$(gh pr view "$pr" --json mergeable --jq .mergeable 2>/dev/null || true)"
+        [[ "$mergeable" != "CONFLICTING" ]] || fail "GitHub can't merge #$pr into main without conflicts"
+        if [[ "$mergeable" == "MERGEABLE" ]] \
+            && git fetch --quiet "$remote" "+refs/pull/$pr/merge:refs/remotes/$remote/pull-merge/$pr" 2>/dev/null; then
+            merged="refs/remotes/$remote/pull-merge/$pr"
+            if [[ "$(git rev-parse --verify --quiet "$merged^1" || true)" == "$main_before" \
+                && "$(git rev-parse --verify --quiet "$merged^2" || true)" == "$head" ]]; then
+                break
+            fi
+        fi
+        ((SECONDS < deadline)) || fail "GitHub hasn't rebuilt its merge of #$pr on main at ${main_before:0:12} within ${merge_ref_timeout}s; nothing was merged"
+        sleep 5
+    done
+    [[ "$(git rev-parse "$merged^{tree}")" == "$landing_tree" ]] \
+        || fail "GitHub's merge of #$pr is not the tree CI tested on $train; nothing was merged"
+}
+
+# After a batch merge: main is the main that was checked plus one commit, with
+# the tested tree. Anything else means an untested tree is on main.
+confirm_landing() {
+    local now
+    git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" 2>/dev/null \
+        || { echo "merge: #$pr merged, but main couldn't be fetched to confirm what landed" >&2; exit 3; }
+    now="$(git rev-parse "refs/remotes/$remote/main")"
+    if [[ "$(git rev-parse --verify --quiet "$now~1" || true)" != "$main_before" \
+        || "$(git rev-parse "$now^{tree}")" != "$landing_tree" ]]; then
+        echo "merge: #$pr merged, but main at ${now:0:12} is not the tree CI tested on $train: main moved during the merge. Check the ci run of that push to main before merging anything else." >&2
+        exit 3
+    fi
+}
+
 if [[ "$queue" == 0 ]]; then
+    if [[ -n "$train" ]]; then
+        check_train
+        echo "all gates passed; squash-merging #$pr as tested on $train"
+        gh pr merge "$pr" --squash --delete-branch --subject "$title (#$pr)" --body "" \
+            --match-head-commit "$head"
+        confirm_landing
+        exit 0
+    fi
     echo "all gates passed; squash-merging #$pr"
     # Empty body: GitHub's default squash body would concatenate every branch
     # commit message. Bound to the head that was checked, so a push in between

@@ -75,6 +75,7 @@ just pr [label…] # push branch, open/refresh PR, with labels: just pr skip-cha
 just update-branch <n> # branch behind main or in conflict: signed local rebase + push (never GitHub's Update branch)
 just merge <n>  # the ONLY way to merge: refuses unless every required check is green, then squash-merges (or queues the PR, if main has a merge queue)
 just merge-train <n>... # in order: update-branch if behind, wait for checks, merge (with a queue: no rebase, wait for it to land); stops at the first failure
+just merge-train --batch <n>... # several PRs, one CI run: a train branch tested once, then each PR merged only if what lands is the tested tree
 ```
 
 Testing rules, tiers, coverage thresholds and the harness are in `TESTING.md`.

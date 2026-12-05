@@ -291,11 +291,11 @@ pr *labels:
 update-branch pr:
     scripts/update-branch.sh {{ pr }}
 
-# Gated merge: refuses unless every required check is green, then puts the PR in the merge queue
-merge pr:
-    scripts/merge.sh {{ pr }}
+# Gated merge: refuses unless every required check is green, then puts the PR in the merge queue (a train branch: a PR of a tested batch)
+merge pr train="":
+    scripts/merge.sh {{ pr }} {{ train }}
 
-# Merge PRs in order: wait for checks, queue each and wait for it to land; stops at the first failure
+# Merge PRs in order: wait for checks, queue each and wait for it to land; stops at the first failure (--batch: several PRs for one CI run)
 merge-train +prs:
     scripts/merge-train.sh {{ prs }}
 
