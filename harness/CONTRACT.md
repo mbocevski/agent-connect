@@ -19,10 +19,10 @@ stay as they are and every runtime runs them.
     storage without OPFS.
 
   A smaller set runs in a headless browser (`just test-browser`,
-  `harness/browser/tests`), outside `just test`: runtime-wasm in Chromium
-  against the harness relay, today the relay link over the browser's
-  WebSocket and the transport's refusals. The real OPFS storage joins it
-  with the browser storage; Firefox and WebKit join it later.
+  `harness/browser/tests`), outside `just test`: runtime-wasm in Chromium,
+  Firefox and WebKit against the harness relay, today the relay link over
+  the browser's WebSocket, the transport's refusals and the keystore on
+  real IndexedDB. The real OPFS storage joins it with the browser storage.
 
 - **The contract tests in `daemon/tests`**, the `[contract]` table of
   [`daemon/tests/contract.toml`](../daemon/tests/contract.toml). Each takes
