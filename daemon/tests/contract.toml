@@ -1259,6 +1259,7 @@
 "test_local_transport_multiuser.py::test_the_cli_refuses_another_users_configured_socket" = ""
 "test_log.py::test_a_forced_exception_logs_no_locals" = ""
 "test_log.py::test_levels_filter" = ""
+"test_log.py::test_secret_and_content_fields_are_redacted" = ""
 "test_mcp.py::test_a_failed_ack_loses_nothing" = ""
 "test_mcp.py::test_a_failed_reconnect_is_retried" = ""
 "test_mcp.py::test_a_gone_daemon_is_waited_for_not_taken_over" = ""

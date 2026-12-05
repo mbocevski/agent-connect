@@ -14,6 +14,11 @@
 //!
 //! Each suite also names the events it must have logged, so the check
 //! can't pass on nothing.
+//!
+//! It catches verbatim leaks only: a value hex-encoded, re-cased, re-encoded
+//! or cut shorter than [`MIN_PART`] passes it. The guarantee rests on the
+//! field discipline the log calls keep (tags, error types, reason codes and
+//! names, never a value as received); this check is the net under it.
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};

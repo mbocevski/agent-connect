@@ -79,7 +79,10 @@ pub struct Failure {
     pub kind: Kind,
     /// The group it is reported against, if any.
     pub group_id: Option<String>,
-    /// Why, as reported (`processing_failed`).
+    /// Why, as reported (`processing_failed`): a code, such as an error's
+    /// type name or a refusal's code, never an error's text or anything a
+    /// peer sent. It reaches the human's `processing_failed` event and the
+    /// logs (`inbound_transient`).
     pub reason: String,
 }
 

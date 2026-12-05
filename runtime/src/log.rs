@@ -23,15 +23,19 @@ use crate::pyjson::{self, Json};
 
 /// The fields whose name suggests content: their values are never logged
 /// (`log.REDACTED_FIELDS`).
-pub const REDACTED_FIELDS: [&str; 17] = [
+pub const REDACTED_FIELDS: [&str; 21] = [
     "body",
     "card",
+    "content",
     "ct",
+    "db_key",
     "delivery",
     "env",
     "frame",
     "inner",
+    "invite_secret",
     "key",
+    "nonce",
     "payload",
     "plaintext",
     "raw",
@@ -264,6 +268,21 @@ mod tests {
             ]
         );
         assert!(!r.line("t").contains("hello"));
+    }
+
+    #[test]
+    fn secret_and_content_fields_are_redacted() {
+        let records = captured(Level::INFO, || {
+            tracing::info!(
+                nonce = "n",
+                invite_secret = "s",
+                db_key = "k",
+                content = "c",
+                "redacted"
+            );
+        });
+        let values: Vec<_> = records[0].fields.iter().map(|(_, v)| v.clone()).collect();
+        assert_eq!(values, vec![Value::String(REDACTED.into()); 4]);
     }
 
     #[test]
