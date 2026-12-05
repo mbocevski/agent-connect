@@ -1,6 +1,14 @@
 # Run with prek (`just setup` installs all hook types). Compatible with pre-commit.
 default_install_hook_types: [pre-commit, commit-msg, pre-push]
 default_stages: [pre-commit]
+# Stop at the first failing hook.
+fail_fast: true
+# `priority` orders the pre-commit hooks (prek only; lower runs first, equal
+# values run in parallel: https://prek.j178.dev/reference/configuration/#priority).
+#   0-5   hooks that rewrite files, one at a time
+#   10    read-only checks of single files and small scripts, in parallel
+#   20    ty (syncs the project, which builds the native module)
+#   30-34 the Cargo hooks, one at a time: they share a target directory
 
 repos:
   - repo: builtin
@@ -8,63 +16,82 @@ repos:
       # Vendored vectors stay byte-for-byte as published (testdata/MANIFEST.json),
       # and so do the fixture data directory's databases.
       - id: trailing-whitespace
+        priority: 0
         exclude: ^testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)
       - id: end-of-file-fixer
+        priority: 1
         exclude: ^testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)
       - id: check-yaml
+        priority: 10
       - id: check-toml
+        priority: 10
       - id: check-json
+        priority: 10
       - id: check-merge-conflict
+        priority: 10
       - id: check-case-conflict
+        priority: 10
       - id: check-added-large-files
+        priority: 10
         # A data directory the Python runtime made, which the Rust runtime
         # must open (ADR-011): an encrypted database is as large as its
         # pages, and those don't compress.
         exclude: ^testdata/data-dir/
       - id: check-executables-have-shebangs
+        priority: 10
       - id: check-shebang-scripts-are-executable
+        priority: 10
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.6
     hooks:
       - id: ruff-check
+        priority: 2
         args: [--fix]
       - id: ruff-format
+        priority: 3
 
   - repo: https://github.com/ComPWA/taplo-pre-commit
     rev: v0.9.3
     hooks:
       - id: taplo-format
+        priority: 4
       # Default schema catalogs fail to parse with taplo 0.10 (SchemaStore format
       # change), so lint syntax/structure only.
       - id: taplo-lint
+        priority: 10
         args: []
 
   - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: v0.11.0.1
     hooks:
       - id: shellcheck
+        priority: 10
 
   - repo: https://github.com/Mateusz-Grzelinski/actionlint-py
     rev: v1.7.12.25
     hooks:
       - id: actionlint
+        priority: 10
 
   - repo: https://github.com/crate-ci/typos
     rev: v1.52.2
     hooks:
       - id: typos
+        priority: 5
 
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1
     hooks:
       - id: gitleaks
+        priority: 10
 
   # Docs: Markdown lint, offline link check, prose rules (CONTRIBUTING.md).
   - repo: https://github.com/rvben/rumdl-pre-commit
     rev: v0.3.7
     hooks:
       - id: rumdl-check
+        priority: 10
 
   # lychee's own hook script finds its install directory with git, which breaks
   # when git exports GIT_DIR to hooks (worktrees). Build the pinned release
@@ -72,6 +99,7 @@ repos:
   - repo: local
     hooks:
       - id: lychee
+        priority: 10
         name: lychee (offline)
         language: rust
         additional_dependencies: ["cli:lychee:0.24.2"]
@@ -85,6 +113,7 @@ repos:
     rev: v3.29.0
     hooks:
       - id: vale
+        priority: 10
         types: [markdown]
 
   - repo: https://github.com/compilerla/conventional-pre-commit
@@ -110,12 +139,14 @@ repos:
   - repo: local
     hooks:
       - id: cargo-fmt
+        priority: 30
         name: cargo fmt
         language: system
         entry: cargo fmt --all --check
         types: [rust]
         pass_filenames: false
       - id: cargo-clippy
+        priority: 32
         name: cargo clippy
         language: system
         entry: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -124,36 +155,42 @@ repos:
       # The core and the runtime without their native parts (`sqlite`,
       # `native`), as the browser build takes them (ADR-011).
       - id: cargo-clippy-no-default
+        priority: 33
         name: cargo clippy (no default features)
         language: system
         entry: cargo clippy -p agentconnect-core -p agentconnect-runtime --no-default-features --locked -- -D warnings
         types: [rust]
         pass_filenames: false
       - id: cargo-doc
+        priority: 34
         name: cargo doc (deny warnings)
         language: system
         entry: env RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --locked --quiet
         types: [rust]
         pass_filenames: false
       - id: cargo-shear
+        priority: 31
         name: cargo shear (unused dependencies)
         language: system
         entry: cargo shear
         files: (Cargo\.toml|\.rs)$
         pass_filenames: false
       - id: cargo-patch
+        priority: 10
         name: provider patch in every workspace, full revs, no affected libcrux
         language: system
         entry: uv run --no-project python scripts/check_cargo_patch.py check
         files: (Cargo\.(toml|lock)|check_cargo_patch\.py)$
         pass_filenames: false
       - id: classify-tests
+        priority: 10
         name: daemon/tests classified for the runtime contract (harness/CONTRACT.md)
         language: system
         entry: uv run --no-project python scripts/classify_tests.py
         files: ^(daemon/tests/.*\.(py|toml)|scripts/classify_tests\.py)$
         pass_filenames: false
       - id: ty
+        priority: 20
         name: ty check
         language: system
         entry: uv run --all-packages --frozen ty check
@@ -161,6 +198,7 @@ repos:
         pass_filenames: false
 
       - id: no-tool-refs
+        priority: 10
         name: no AI-tool attribution / tooling references
         language: system
         entry: uv run --no-project python scripts/hygiene.py files
