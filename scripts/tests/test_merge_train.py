@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -186,15 +187,19 @@ class Train:
         )
         return result.stdout.strip()
 
-    def branch(self, name: str, file: str | None = None, text: str = "x\n") -> str:
-        """A pushed branch with one commit, not checked out anywhere."""
+    def branch(
+        self, name: str, file: str | None = None, text: str = "x\n", *, push: bool = True
+    ) -> str:
+        """A branch with one commit, pushed unless the caller pushes it, and not
+        checked out anywhere."""
         self.git("switch", "-q", "-c", name, "main")
         path = self.repo / (file or f"{name}.txt")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         self.git("add", str(path.relative_to(self.repo)))
         self.git("commit", "-q", "-m", f"add {path.name}")
-        self.git("push", "-q", "origin", name)
+        if push:
+            self.git("push", "-q", "origin", name)
         head = self.git("rev-parse", "HEAD")
         self.git("switch", "-q", "main")
         return head
@@ -202,10 +207,14 @@ class Train:
     def prs(self, **prs: dict[str, Any]) -> None:
         """Set the state of PRs named p<number>; each gets its own branch."""
         state: dict[str, dict[str, Any]] = {}
+        unpushed: list[str] = []
         for key, overrides in prs.items():
             n = key.removeprefix("p")
             branch = overrides.pop("branch", f"feat-{n}")
-            head = overrides.pop("head", None) or self.branch(branch)
+            head = overrides.pop("head", None)
+            if head is None:
+                head = self.branch(branch, push=False)
+                unpushed.append(branch)
             state[n] = {
                 "branch": branch,
                 "head": head,
@@ -214,6 +223,8 @@ class Train:
                 "queue": [["MERGED", False]],
                 **overrides,
             }
+        if unpushed:  # one push for them all: a push is several processes
+            self.git("push", "-q", "origin", *unpushed)
         self.state_path.write_text(json.dumps(state), encoding="utf-8")
 
     def state(self) -> dict[str, dict[str, Any]]:
@@ -239,44 +250,71 @@ class Train:
         )
 
 
-@pytest.fixture
-def train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Train:
-    # As inside a git hook: a stray GIT_* must not point at the wrong repo.
-    monkeypatch.setenv("GIT_DIR", "/nonexistent/.git")
-    monkeypatch.setenv("GIT_WORK_TREE", "/nonexistent")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for tool in ("gh", "just", "sleep"):
-        path = bin_dir / tool
-        path.write_text(FAKE, encoding="utf-8")
-        path.chmod(0o755)
-    gitconfig = tmp_path / "gitconfig"
+def _git_env(gitconfig: Path) -> dict[str, str]:
+    return {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "GIT_CONFIG_GLOBAL": str(gitconfig),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The base repository and its origin, made once and copied by each test:
+    the module's tests are mostly process starts, which cost several times more
+    on a macOS runner than on Linux."""
+    root = tmp_path_factory.mktemp("train-template")
+    gitconfig = root / "gitconfig"
     gitconfig.write_text(
         "[user]\n\tname = T\n\temail = t@example.com\n"
         "[commit]\n\tgpgSign = false\n[init]\n\tdefaultBranch = main\n",
         encoding="utf-8",
     )
-    env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-        "GIT_CONFIG_GLOBAL": str(gitconfig),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "FAKE_STATE": str(tmp_path / "state.json"),
-        "FAKE_LOG": str(tmp_path / "calls.log"),
-    }
-    origin = tmp_path / "origin.git"
-    repo = tmp_path / "repo"
+    env = _git_env(gitconfig)
+    origin = root / "origin.git"
+    repo = root / "repo"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=env, check=True)
     subprocess.run(["git", "init", "-q", str(repo)], env=env, check=True)
-    t = Train(repo, env, tmp_path / "state.json", tmp_path / "calls.log")
     (repo / ".github").mkdir()
     (repo / ".github" / "required-checks.txt").write_text("# comment\nci-ok\n", encoding="utf-8")
     (repo / ".gitignore").write_text("/target/\n", encoding="utf-8")
     (repo / "f.txt").write_text("base\n", encoding="utf-8")
-    t.git("add", ".")
-    t.git("commit", "-q", "-m", "base")
-    t.git("remote", "add", "origin", str(origin))
-    t.git("push", "-q", "origin", "main")
+    for args in (
+        ["add", "."],
+        ["commit", "-q", "-m", "base"],
+        ["remote", "add", "origin", str(origin)],
+        ["push", "-q", "origin", "main"],
+    ):
+        subprocess.run(["git", *args], cwd=repo, env=env, check=True)
+    return root
+
+
+@pytest.fixture
+def train(tmp_path: Path, template: Path, monkeypatch: pytest.MonkeyPatch) -> Train:
+    # As inside a git hook: a stray GIT_* must not point at the wrong repo.
+    monkeypatch.setenv("GIT_DIR", "/nonexistent/.git")
+    monkeypatch.setenv("GIT_WORK_TREE", "/nonexistent")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # This interpreter directly, without `env` and the site packages: the train
+    # calls the fakes dozens of times, and they need the standard library only.
+    fake = f"#!{sys.executable} -IS\n" + FAKE.split("\n", 1)[1]
+    for tool in ("gh", "just", "sleep"):
+        path = bin_dir / tool
+        path.write_text(fake, encoding="utf-8")
+        path.chmod(0o755)
+    gitconfig = template / "gitconfig"
+    env = {
+        **_git_env(gitconfig),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_STATE": str(tmp_path / "state.json"),
+        "FAKE_LOG": str(tmp_path / "calls.log"),
+    }
+    for name in ("origin.git", "repo"):
+        shutil.copytree(template / name, tmp_path / name, symlinks=True)
+    repo = tmp_path / "repo"
+    t = Train(repo, env, tmp_path / "state.json", tmp_path / "calls.log")
+    t.git("remote", "set-url", "origin", str(tmp_path / "origin.git"))
     return t
 
 
