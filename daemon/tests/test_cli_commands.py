@@ -1233,6 +1233,19 @@ def test_group_policy_sets_and_clears_freshness(fake: Fake) -> None:
     assert len(fake.posts("/policy")) == sent
 
 
+def test_require_verified_with_freshness_uses_the_human_token(fake: Fake) -> None:
+    """Only ``--require-verified`` alone takes the agent token: with
+    ``--freshness`` too, a change only the human may make, the human's."""
+    fake.routes[f"POST /v0/groups/{GID}/policy"] = {"status": "committing"}
+    fake.json("group", "policy", GID, "--require-verified", "--freshness", "300:2")
+    assert fake.posts("/policy")[-1] == (
+        True,
+        {"require_verified": True, "freshness": {"interval": 300, "identities": 2}},
+    )
+    fake.json("group", "policy", GID, "--require-verified", "--freshness", "off")
+    assert fake.posts("/policy")[-1] == (True, {"require_verified": True, "freshness": None})
+
+
 def test_turning_require_verified_on_alone_uses_the_agent_token(fake: Fake) -> None:
     fake.routes[f"POST /v0/groups/{GID}/policy"] = {"status": "unchanged"}
     assert "Nothing to change" in fake.run("group", "policy", GID, "--require-verified").stdout
