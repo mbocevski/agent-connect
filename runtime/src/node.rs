@@ -277,7 +277,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (`Engine.start`).
     pub fn start(self: &Arc<Self>, spawn: &dyn Spawn) {
         let link = Arc::clone(&self.link);
-        self.supervise(spawn, "relay_link", move || {
+        self.spawn_worker(spawn, "relay_link", move || {
             let link = Arc::clone(&link);
             Box::pin(async move { link.run().await })
         });
@@ -288,8 +288,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         );
     }
 
-    /// Run `worker` on `spawn`, under [`supervised`], until the node stops.
-    fn supervise(
+    /// Run `worker` on `spawn`, under [`supervised`], until the node stops:
+    /// [`Node::stop`] waits for it to end, so what its tasks hold (the
+    /// databases) is let go before the data directory is released.
+    ///
+    /// # Panics
+    ///
+    /// Never: the supervisor's backoff settings are constants.
+    pub fn spawn_worker(
         self: &Arc<Self>,
         spawn: &dyn Spawn,
         name: &'static str,

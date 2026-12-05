@@ -183,6 +183,63 @@ async fn the_lock_outlives_the_open_databases() {
     open(&cfg, &keys, &clock).unwrap().stop().await;
 }
 
+/// Stop waits for every worker to end before it lets go of the databases:
+/// a worker still holding them would keep them open past the release.
+#[tokio::test(flavor = "current_thread")]
+async fn stop_waits_for_the_workers_before_it_releases_the_directory() {
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let clock = clock();
+    let node = Arc::new(open(&cfg, &keys, &clock).unwrap());
+    let databases = node.databases().unwrap();
+    node.spawn_worker(
+        &TokioSpawn::new(tokio::runtime::Handle::current()),
+        "holder",
+        move || {
+            let held = Arc::clone(&databases);
+            Box::pin(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            })
+        },
+    );
+    tokio::task::yield_now().await; // the worker runs, holding them
+    node.stop().await;
+    assert!(!DataDirLock::probe(dir.path()).unwrap().0, "released");
+    open(&cfg, &keys, &clock).unwrap().stop().await;
+}
+
+/// The review's probe: a stopped node can't write any more, and another
+/// opens the directory and writes; while the first runs, none can open it.
+#[tokio::test]
+async fn a_stopped_node_hands_the_directory_over() {
+    use agentconnect_runtime::platform::Storage as _;
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let clock = clock();
+    let first = open(&cfg, &keys, &clock).unwrap();
+    assert!(matches!(open(&cfg, &keys, &clock), Err(NodeError::Lock(_))));
+    first.stop().await;
+    assert!(
+        first.databases().is_none(),
+        "a stopped node holds no databases"
+    );
+    let second = open(&cfg, &keys, &clock).unwrap();
+    second
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO kv (key, value) VALUES ('probe/442', 'second')",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    second.stop().await;
+}
+
 /// A node dropped without stopping closes its databases before it
 /// releases the directory.
 #[tokio::test]
