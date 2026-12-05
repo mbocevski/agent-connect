@@ -1,9 +1,11 @@
-"""Contract vector ``testdata/runtime-groups.json``: what the Python
-runtime's group path answers for a set of inputs, which the Rust runtime must
-answer too (``runtime/tests/groups_vectors.rs``, ADR-011). This test
-recomputes every answer from the Python modules, so the file can't drift
-from them: after a change to the store's groups, members or cards, or to
-what forgetting a group deletes, run ``scripts/gen_group_vectors.py``."""
+"""Contract vectors ``testdata/runtime-groups.json`` and
+``testdata/runtime-invites.json``: what the Python runtime's group path
+answers for a set of inputs, which the Rust runtime must answer too
+(``runtime/tests/groups_vectors.rs``, ``runtime/tests/invites_vectors.rs``,
+ADR-011). This test recomputes every answer from the Python modules, so the
+files can't drift from them: after a change to the store's groups, members,
+cards, invites, join approvals, join ledger or joins, or to what forgetting
+a group deletes, run ``scripts/gen_group_vectors.py``."""
 
 from __future__ import annotations
 
