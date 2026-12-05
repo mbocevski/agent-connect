@@ -1505,6 +1505,19 @@ mod tests {
         dir.path().join("state.db")
     }
 
+    /// What a flush itself does can't be seen without a power cut; that it is
+    /// tried, and its failure passed on, can.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cant_be_flushed_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        sync_dir(&db(&dir)).unwrap();
+        // A bare name's directory is the current one.
+        sync_dir(Path::new("store.db")).unwrap();
+        let gone = dir.path().join("gone").join("store.db");
+        assert!(matches!(sync_dir(&gone), Err(Error::Storage(_))));
+    }
+
     // --- openmls#2322: an open that dies while migrating ---
 
     /// The handover fixture's MLS store (`testdata/data-dir/`), made by an
