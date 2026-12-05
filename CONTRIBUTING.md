@@ -104,10 +104,15 @@ several PRs with one CI run instead of one run each. For up to five at a time
 `just merge` with a train branch is the one way a PR behind `main` merges. It
 refuses unless the train branch's newest `ci` run is a green push run, the PR's
 head is the recorded one, `main` is the batch's start plus exactly the PRs
-before this one, and GitHub's own merge of the PR (`refs/pull/<n>/merge`), built
-on that `main`, has the tree the train branch has for it. GitHub rebuilds that
-merge some time after `main` moves; `just merge` waits for it (up to two
-minutes) and never uses a stale one. So each merge leaves `main` at a tree of
+before this one, and the merge of that head into that `main`, which `just merge`
+computes itself (`git merge-tree`), has the tree the train branch has for it.
+That is the tree a squash leaves. GitHub's own test merge of the PR
+(`refs/pull/<n>/merge`) can't be used for this: GitHub builds it when the PR is
+pushed and doesn't rebuild it when `main` moves. When it happens to be built on
+the same `main` and head it has to agree; otherwise it is ignored, and it is
+never a reason to merge. After each merge `just merge` checks that `main` is the
+old `main` plus one commit with the tested tree, which is also where a squash
+that differed from the computed merge would show (status 3, below). So each merge leaves `main` at a tree of
 the tested branch, and the last one at the tree CI ran on. The steps before the
 last were tested as part of the whole, not one by one, as in a merge queue's
 batch; the push to `main` still runs CI on each.

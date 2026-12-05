@@ -3,8 +3,10 @@
 
 The train script and the merge script are the real ones: the fake `just` runs
 `scripts/merge.sh` for `just merge`. A fake `gh` stands in for GitHub and does
-what GitHub does to the bare `origin` repository: it builds `refs/pull/<n>/merge`
-(its own merge of a PR's head into main), squash-merges onto main, runs "CI" on
+what GitHub does to the bare `origin` repository: it keeps `refs/pull/<n>/head`
+and builds `refs/pull/<n>/merge` (its own merge of a PR's head into main) when
+the PR is pushed and, as on GitHub, not again when main moves; it squash-merges
+onto main, runs "CI" on
 a train branch (red when the branch carries a PR the test marked as breaking) and
 deletes branches. So a test can say what landed on main, and that its tree is
 the one the train branch had.
@@ -201,6 +203,7 @@ elif args[:2] == ["run", "list"]:
         pr = prs[pushed]
         commit = commit_tree(rev(pr["head"] + "^{tree}"), "more", pr["head"])
         og("update-ref", f"refs/heads/{pr['branch']}", commit)
+        og("update-ref", f"refs/pull/{pushed}/head", commit)
         pr["head"] = commit
         save()
     name = train_of(sha)
@@ -238,19 +241,10 @@ elif args[:2] == ["pr", "view"]:
         print("\t".join(["true" if pr.get("fork") else "false", bot, login]))
         print(pr["title"])
     elif fields == "mergeable":
-        if pr.get("ref_lag", 0) > 0:
-            # GitHub hasn't rebuilt the merge ref yet: the old one stays.
-            pr["ref_lag"] -= 1
-            save()
-            print("UNKNOWN" if pr.get("lag_says") != "MERGEABLE" else "MERGEABLE")
-            sys.exit(0)
-        tree = merged_tree(pr)
-        if tree is None:
-            print("CONFLICTING")
-            sys.exit(0)
-        commit = commit_tree(tree, "merge", rev("refs/heads/main"), pr["head"])
-        og("update-ref", f"refs/pull/{args[2]}/merge", commit)
-        print("MERGEABLE")
+        # Nothing asks any more: GitHub says MERGEABLE of a merge ref it has not
+        # rebuilt, so the answer says nothing about the main of the moment.
+        print("unexpected: mergeable was asked for", file=sys.stderr)
+        sys.exit(99)
     else:
         print(json.dumps({
             "id": "PR_" + args[2], "state": pr["state"], "isDraft": pr.get("draft", False),
@@ -270,6 +264,11 @@ elif args[:2] == ["pr", "merge"]:
     if tree is None:
         print("merge conflict", file=sys.stderr)
         sys.exit(1)
+    if state.get("squash_differs") == n:
+        # GitHub's squash is not the merge git computes locally.
+        blob = og("hash-object", "-w", "--stdin", stdin="github\\n").stdout.strip()
+        listing = og("ls-tree", tree).stdout + f"100644 blob {blob}\\tgithub-only.txt\\n"
+        tree = og("mktree", stdin=listing).stdout.strip()
     commit = commit_tree(tree, flag("--subject"), rev("refs/heads/main"))
     og("update-ref", "refs/heads/main", commit)
     pr["state"] = "MERGED"
@@ -323,13 +322,26 @@ class World:
         prs: dict[str, Any] = {}
         for n in numbers:
             file, text = (files or {}).get(n, (f"file-{n}.txt", f"{n}\n"))
+            head = self.branch(f"feat-{n}", file, text)
             prs[str(n)] = {
                 "branch": f"feat-{n}",
-                "head": self.branch(f"feat-{n}", file, text),
+                "head": head,
                 "state": "OPEN",
                 "title": f"feat(core): change {n}",
             }
+            # As GitHub does when a PR is pushed, and not again when main moves.
+            self.og("update-ref", f"refs/pull/{n}/head", head)
+            self.github_merge_ref(n, head)
         self.write({"prs": prs, **top})
+
+    def github_merge_ref(self, n: int, head: str, tree: str | None = None) -> str:
+        """Build `refs/pull/<n>/merge` on main as it is now: GitHub's own merge of
+        the head into it, or a merge commit with the tree given."""
+        main = self.og("rev-parse", "refs/heads/main")
+        tree = tree or self.og("merge-tree", "--write-tree", main, head).splitlines()[0]
+        commit = self.og("commit-tree", tree, "-p", main, "-p", head, "-m", "merge")
+        self.og("update-ref", f"refs/pull/{n}/merge", commit)
+        return commit
 
     def state(self) -> dict[str, Any]:
         return json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -434,7 +446,6 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
         "FAKE_LOG": str(tmp_path / "calls.log"),
         "FAKE_ORIGIN": str(origin),
         "FAKE_MERGE_SCRIPT": str(MERGE),
-        "AC_MERGE_REF_TIMEOUT_SECS": "0",
     }
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=env, check=True)
     subprocess.run(["git", "init", "-q", str(repo)], env=env, check=True)
@@ -671,7 +682,11 @@ def test_the_train_shows_every_check_just_merge_made(world: World) -> None:
     assert "its newest ci run (1, attempt 1) is a push run that succeeded" in out
     assert f"{name}: #2 is commit 2 of 2 ({tip}), built from head {heads['2']}" in out
     assert ", 1 commits after the start, with the train's tree before #2 (" in out
-    assert f"(main) and {heads['2']} (head) and the train's tree for #2 (" in out
+    assert f"{name}: merging head {heads['2']} into main " in out
+    assert " gives the tree " in out
+    assert ", the train's tree for #2" in out
+    assert f"{name}: GitHub's own merge of #2 (" in out
+    assert "not on this main and this head: not used" in out
     world.git("fetch", "-q", "origin", "main")
     main = world.git("rev-parse", "--short=12", "origin/main")
     tree = world.git("rev-parse", "--short=12", "origin/main^{tree}")
@@ -1054,13 +1069,13 @@ def test_a_head_pushed_since_the_batch_was_built_is_refused(world: World) -> Non
     assert world.merged() == []
 
 
-def test_a_train_branch_whose_tree_is_not_what_github_would_merge_is_refused(world: World) -> None:
+def test_a_train_branch_whose_tree_is_not_what_the_merge_gives_is_refused(world: World) -> None:
     world.prs(1)
     world.build_train("train/t", 1, tamper=1)
     result = world.merge("1", "train/t")
     assert result.returncode == 1
-    assert "GitHub's merge of #1 (" in result.stderr
-    assert "is not the tree CI tested on train/t" in result.stderr
+    assert "merging #1 into main at " in result.stderr
+    assert "not the tree CI tested on train/t" in result.stderr
     assert "nothing was merged" in result.stderr
     assert world.merged() == []
 
@@ -1076,35 +1091,115 @@ def test_a_train_commit_that_records_no_pr_is_refused(world: World) -> None:
     assert "records no PR" in result.stderr
 
 
-def test_it_waits_for_github_to_rebuild_its_merge_on_the_new_main(world: World) -> None:
-    """After the first merge the second PR's merge ref is still built on the old
-    main for a while; GitHub may even still call it mergeable."""
+def test_githubs_merge_ref_on_an_older_main_is_neither_needed_nor_used(world: World) -> None:
+    """GitHub builds `refs/pull/<n>/merge` when a PR is pushed and doesn't rebuild
+    it when main moves, whatever it says about the PR being mergeable. After the
+    first merge the second PR's is a merge into the old main: the merge is
+    computed here instead, without waiting and without asking GitHub."""
     world.prs(1, 2)
     world.build_train("train/t", 1, 2)
-    # The stale ref: built before anything merged.
-    world.merge("2", "train/t")
     assert world.merge("1", "train/t").returncode == 0
-    state = world.state()
-    state["prs"]["2"].update(ref_lag=2, lag_says="MERGEABLE")
-    world.write(state)
-    result = world.merge("2", "train/t", AC_MERGE_REF_TIMEOUT_SECS="60")
+    result = world.merge("2", "train/t")
     assert result.returncode == 0, result.stderr
-    assert world.calls("sleep") == ["sleep", "sleep"]
+    assert "train/t: merging head " in result.stdout
+    assert "the train's tree for #2" in result.stdout
+    assert "GitHub's own merge of #2 (" in result.stdout
+    assert "not on this main and this head: not used" in result.stdout
+    assert world.calls("sleep") == []
     assert world.merged() == ["1", "2"]
 
 
-def test_a_merge_ref_that_stays_stale_is_never_acted_on(world: World) -> None:
+def test_a_stale_merge_ref_is_never_a_reason_to_merge(world: World) -> None:
+    """The train branch's tree for the PR is not what the merge gives, and
+    GitHub's stale merge ref happens to have that very tree: still refused."""
     world.prs(1, 2)
-    world.build_train("train/t", 1, 2)
-    world.merge("2", "train/t")
+    tip = world.build_train("train/t", 1, 2, tamper=2)
     assert world.merge("1", "train/t").returncode == 0
-    state = world.state()
-    state["prs"]["2"].update(ref_lag=1000, lag_says="MERGEABLE")
-    world.write(state)
+    head = world.state()["prs"]["2"]["head"]
+    # On the main of before the first merge, with the train branch's tree for #2.
+    old_main = world.og("rev-parse", "refs/heads/main~1")
+    tree = world.og("rev-parse", f"{tip}^{{tree}}")
+    stale = world.og("commit-tree", tree, "-p", old_main, "-p", head, "-m", "merge")
+    world.og("update-ref", "refs/pull/2/merge", stale)
     result = world.merge("2", "train/t")
     assert result.returncode == 1
-    assert "GitHub hasn't rebuilt its merge of #2" in result.stderr
+    assert "merging #2 into main at " in result.stderr
+    assert "not the tree CI tested on train/t" in result.stderr
     assert world.merged() == ["1"]
+
+
+def test_githubs_merge_ref_on_this_main_and_head_has_to_agree(world: World) -> None:
+    world.prs(1)
+    world.build_train("train/t", 1)
+    head = world.state()["prs"]["1"]["head"]
+    # The same parents as the merge computed here, and another tree: main's own.
+    world.github_merge_ref(1, head, tree=world.og("rev-parse", "refs/heads/main^{tree}"))
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "GitHub's own merge of #1 (" in result.stderr
+    assert "is built on this main and this head, and is not the tree CI tested" in result.stderr
+    assert world.merged() == []
+
+
+def test_githubs_merge_ref_that_is_current_and_agrees_is_said_so(world: World) -> None:
+    world.prs(1)
+    world.build_train("train/t", 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 0, result.stderr
+    assert "is built on this main and this head, and has that tree too" in result.stdout
+    assert world.merged() == ["1"]
+
+
+def test_without_a_merge_ref_of_githubs_the_local_merge_decides(world: World) -> None:
+    world.prs(1)
+    world.build_train("train/t", 1)
+    world.og("update-ref", "-d", "refs/pull/1/merge")
+    result = world.merge("1", "train/t")
+    assert result.returncode == 0, result.stderr
+    assert "GitHub has no merge of #1 to compare: not used" in result.stdout
+    assert world.merged() == ["1"]
+
+
+def test_the_head_github_has_for_the_pr_must_be_the_one_it_reports(world: World) -> None:
+    world.prs(1)
+    world.build_train("train/t", 1)
+    world.og("update-ref", "refs/pull/1/head", world.og("rev-parse", "refs/heads/main"))
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "the head of #1 on GitHub (" in result.stderr
+    assert "is not the one the PR reports" in result.stderr
+    assert world.merged() == []
+
+
+def test_a_head_that_cant_be_fetched_is_refused(world: World) -> None:
+    world.prs(1)
+    world.build_train("train/t", 1)
+    world.og("update-ref", "-d", "refs/pull/1/head")
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "couldn't fetch the head of #1" in result.stderr
+    assert world.merged() == []
+
+
+def test_a_squash_by_github_that_differs_from_the_merge_here_is_an_incident(
+    world: World,
+) -> None:
+    """The merge is computed here, and GitHub does the squash. If the two ever
+    differ, an untested tree is on main: the check after the merge says so."""
+    world.prs(1, 2, squash_differs="1")
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "INCIDENT: an untested tree may have landed on main; stop all merges." in result.stderr
+    assert world.merged() == ["1"]
+    assert "not merged: #2" in result.stderr
+
+
+def test_the_merge_script_doesnt_ask_github_whether_a_pr_is_mergeable() -> None:
+    text = MERGE.read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert "mergeable" not in code
+    assert "AC_MERGE_REF_TIMEOUT_SECS" not in text
+    assert 'git merge-tree --write-tree --no-messages "$main_before" "$head"' in code
 
 
 def test_a_merge_by_someone_else_during_the_merge_is_reported_loudly(world: World) -> None:
