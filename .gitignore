@@ -40,3 +40,5 @@ lcov.info
 *.db-shm
 *.db-journal
 *.db.clean-shutdown
+# The copy of the hook config CI's lint job runs.
+.prek-ci.yaml

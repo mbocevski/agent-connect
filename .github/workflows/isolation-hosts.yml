@@ -16,6 +16,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels its run; a run by hand has a group of
+# its own.
+concurrency:
+  group: isolation-hosts-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   UV_FROZEN: "1"
@@ -34,7 +40,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         include:
           - os: macos-15

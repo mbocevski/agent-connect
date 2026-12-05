@@ -19,7 +19,9 @@ def test_every_run_restores_and_only_main_saves() -> None:
         "- if: github.ref == 'refs/heads/main' && steps.prek-cache.outputs.cache-hit != 'true'\n"
         "        uses: actions/cache/save@" in body
     )
-    assert body.index("prek run --all-files") < body.index("uses: actions/cache/save@")
+    assert body.index("prek run --config .prek-ci.yaml --all-files") < body.index(
+        "uses: actions/cache/save@"
+    )
 
 
 def test_both_steps_name_the_same_cache() -> None:
