@@ -351,14 +351,17 @@ class Node:
 
     async def wait(self, predicate: Any, within: float = WAIT) -> None:
         """Wait until ``predicate`` holds. It may read any node's state, so
-        any node's change pulse wakes it, not only this node's. Then wait
+        any node's change pulse wakes it, not only this node's, and so does a
+        frame through any node's proxy (what a filter recorded). Then wait
         until the adapters have the events recorded so far (each adapter's
         own worker hands them over), as far as they take them."""
 
         async def loop() -> None:
             while True:
-                engines = [n.daemon for n in {id(n): n for n in (self, *self.peers)}.values()]
+                nodes = list({id(n): n for n in (self, *self.peers)}.values())
+                engines = [n.daemon for n in nodes]
                 pulses = [e._changed for e in engines if hasattr(e, "_changed")]
+                pulses += [n.proxy.changed for n in nodes]
                 for pulse in pulses:  # clear before checking: no pulse is lost
                     pulse.clear()
                 if predicate():
