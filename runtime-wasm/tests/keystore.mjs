@@ -9,10 +9,12 @@
 
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-const [dir] = process.argv.slice(2);
-assert.ok(dir, "usage: keystore.mjs <bindings dir>");
+const [given] = process.argv.slice(2);
+assert.ok(given, "usage: keystore.mjs <bindings dir>");
+// Against the working directory, as smoke.mjs does.
+const dir = resolve(given);
 const wasm = createRequire(import.meta.url)(join(dir, "agentconnect_runtime_wasm.js"));
 let n = 0;
 const fresh = () => `keystore-test-${n++}`;
