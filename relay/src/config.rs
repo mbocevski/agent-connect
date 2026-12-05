@@ -58,9 +58,14 @@ pub struct Config {
     /// `/healthz`, on loopback by default. The public listener has no
     /// `/metrics`.
     pub metrics_addr: SocketAddr,
+    /// `AC_RELAY_QUEUE_BYTES`: per-mailbox queue for group traffic.
+    pub queue_max_bytes: u64,
     /// `AC_RELAY_NON_MEMBER_QUEUE_BYTES`: per-mailbox queue for traffic
     /// from non-members.
     pub non_member_queue_max_bytes: u64,
+    /// `AC_RELAY_HANDSHAKE_RESERVE_BYTES`: per-mailbox reserve for
+    /// handshake messages once their part is full.
+    pub handshake_reserve_bytes: u64,
     /// `AC_RELAY_SENDER_BUDGET_BYTES`: undelivered bytes one sender may
     /// have stored.
     pub sender_max_bytes: u64,
@@ -302,10 +307,16 @@ impl Config {
             ws,
             server,
             metrics_addr,
+            queue_max_bytes: bytes(&get, "AC_RELAY_QUEUE_BYTES", limits.queue_max_bytes)?,
             non_member_queue_max_bytes: bytes(
                 &get,
                 "AC_RELAY_NON_MEMBER_QUEUE_BYTES",
                 limits.non_member_queue_max_bytes,
+            )?,
+            handshake_reserve_bytes: bytes(
+                &get,
+                "AC_RELAY_HANDSHAKE_RESERVE_BYTES",
+                limits.handshake_reserve_bytes,
             )?,
             sender_max_bytes: bytes(
                 &get,
@@ -325,7 +336,9 @@ impl Config {
     #[must_use]
     pub fn limits(&self) -> Limits {
         Limits {
+            queue_max_bytes: self.queue_max_bytes,
             non_member_queue_max_bytes: self.non_member_queue_max_bytes,
+            handshake_reserve_bytes: self.handshake_reserve_bytes,
             sender_max_bytes: self.sender_max_bytes,
             storage_high_water: self.storage_high_water,
             ..Limits::default()
@@ -470,7 +483,14 @@ mod tests {
         );
         assert_eq!(c.limits().sender_max_bytes, d.sender_max_bytes);
         assert_eq!(c.limits().storage_high_water, d.storage_high_water);
+        assert_eq!(c.limits().queue_max_bytes, d.queue_max_bytes);
+        assert_eq!(
+            c.limits().handshake_reserve_bytes,
+            d.handshake_reserve_bytes
+        );
         let c = Config::from_lookup(lookup(&[
+            ("AC_RELAY_QUEUE_BYTES", "4000"),
+            ("AC_RELAY_HANDSHAKE_RESERVE_BYTES", "5000"),
             ("AC_RELAY_NON_MEMBER_QUEUE_BYTES", "1000"),
             ("AC_RELAY_SENDER_BUDGET_BYTES", "2000"),
             ("AC_RELAY_STORAGE_HIGH_WATER_BYTES", " 3000 "),
@@ -485,7 +505,7 @@ mod tests {
             ),
             (1000, 2000, 3000)
         );
-        assert_eq!(l.queue_max_bytes, d.queue_max_bytes);
+        assert_eq!((l.queue_max_bytes, l.handshake_reserve_bytes), (4000, 5000));
         let err =
             Config::from_lookup(lookup(&[("AC_RELAY_SENDER_BUDGET_BYTES", "1G")])).unwrap_err();
         assert_eq!(err, "AC_RELAY_SENDER_BUDGET_BYTES is not a byte count: 1G");

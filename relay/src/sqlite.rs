@@ -9,7 +9,8 @@
 //!
 //! Every quota is a counter kept in the transaction that changes what it
 //! counts (`mailbox_usage` and `group_usage` for the queue parts and each
-//! group's share of them, `sender_usage` and `sender_group_usage` for the
+//! group's share of them, `reserve_usage` for each committer's use of the
+//! handshake reserve, `sender_usage` and `sender_group_usage` for the
 //! sender budget), so no check scans a queue. Deleted rows are overwritten
 //! (`secure_delete`), and the periodic purge deletes in batches bounded by
 //! bytes, then checkpoints and truncates the WAL, so acked ciphertext
@@ -24,7 +25,7 @@ use sqlx::sqlite::{
 };
 use sqlx::{Row, SqlitePool};
 
-use crate::proto::{Kind, ServerFrame};
+use crate::proto::{Kind, Lost, ServerFrame};
 use crate::store::{
     CloseDoorOutcome, ConsumeOutcome, CreateDoorOutcome, CreateGroupOutcome, CreateInviteOutcome,
     DeleteWhen, DirectOutcome, DoorRecord, GroupOutcome, GroupSend, GroupState, IdleGroup,
@@ -139,7 +140,7 @@ impl SqliteStore {
     }
 }
 
-/// The two parts of a mailbox's queue quota (SPEC §8.3, "Limits").
+/// The parts of a mailbox's queue quota (SPEC §8.3, "Limits").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Bucket {
     /// Traffic of a group the mailbox has sent in.
@@ -147,6 +148,8 @@ enum Bucket {
     /// Welcomes, join requests, knocks, and traffic of a group the mailbox
     /// hasn't sent in yet.
     NonMember,
+    /// Handshake messages whose part was full (ADR-013 B).
+    Reserve,
 }
 
 impl Bucket {
@@ -154,14 +157,15 @@ impl Bucket {
         match self {
             Bucket::Member => 0,
             Bucket::NonMember => 1,
+            Bucket::Reserve => 2,
         }
     }
 
     fn of_code(code: i64) -> Self {
-        if code == 0 {
-            Bucket::Member
-        } else {
-            Bucket::NonMember
+        match code {
+            0 => Bucket::Member,
+            2 => Bucket::Reserve,
+            _ => Bucket::NonMember,
         }
     }
 
@@ -169,6 +173,7 @@ impl Bucket {
         match self {
             Bucket::Member => limits.queue_max_bytes,
             Bucket::NonMember => limits.non_member_queue_max_bytes,
+            Bucket::Reserve => limits.handshake_reserve_bytes,
         }
     }
 }
@@ -466,6 +471,8 @@ struct Outgoing<'a> {
     group_id: &'a str,
     /// The sender the payload is charged to (`''` for none).
     charged: &'a str,
+    /// A handshake message, which the reserve takes when its part is full.
+    handshake: bool,
 }
 
 async fn insert_payload(
@@ -541,6 +548,77 @@ async fn has_room(
             <= share(cap))
 }
 
+/// True if `size` more bytes of `sender`'s handshake message in `group_id`
+/// fit `mailbox`'s handshake reserve: within the reserve, within the
+/// group's share of it (half) and within the committer's share of that
+/// (half again), so neither a busy group nor a looping committer can take
+/// it all (ADR-013 B).
+async fn has_reserve_room(
+    tx: &mut SqliteConnection,
+    mailbox: &str,
+    group_id: &str,
+    sender: &str,
+    size: u64,
+    limits: &Limits,
+) -> StoreResult<bool> {
+    let group_share = share(limits.handshake_reserve_bytes);
+    if !has_room(tx, mailbox, Bucket::Reserve, group_id, size, limits).await? {
+        return Ok(false);
+    }
+    let used = counter(
+        tx,
+        "SELECT bytes FROM reserve_usage WHERE mailbox = ? AND group_id = ? AND sender = ?",
+        &[mailbox, group_id, sender],
+        None,
+    )
+    .await?;
+    Ok(used.saturating_add(size) <= share(group_share))
+}
+
+/// Add `delta` to a committer's use of a group's share of a mailbox's
+/// reserve; a counter that reaches zero goes.
+async fn charge_reserve(
+    tx: &mut SqliteConnection,
+    mailbox: &str,
+    group_id: &str,
+    sender: &str,
+    delta: i64,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO reserve_usage (mailbox, group_id, sender, bytes) VALUES (?, ?, ?, ?) \
+         ON CONFLICT (mailbox, group_id, sender) DO UPDATE SET bytes = bytes + excluded.bytes",
+    )
+    .bind(mailbox)
+    .bind(group_id)
+    .bind(sender)
+    .bind(delta)
+    .execute(&mut *tx)
+    .await?;
+    if delta < 0 {
+        sqlx::query(
+            "DELETE FROM reserve_usage \
+             WHERE mailbox = ? AND group_id = ? AND sender = ? AND bytes <= 0",
+        )
+        .bind(mailbox)
+        .bind(group_id)
+        .bind(sender)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Where a fan-out puts a message for one recipient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// In the recipient's part: the usual case.
+    Part,
+    /// In the handshake reserve: its part is full (ADR-013 B).
+    Reserve,
+    /// Nowhere: dropped, and reported in the episode's marker.
+    Dropped,
+}
+
 /// Queue a message for each recipient, storing its payload once, and
 /// record its idempotency key.
 ///
@@ -560,30 +638,46 @@ async fn enqueue_all(
     let size = len_of(&msg.json);
     let ttl = u64::try_from(limits.message_ttl.as_millis()).unwrap_or(u64::MAX);
     let expires = i64_of(now_ms.saturating_add(ttl));
-    let mut room = Vec::with_capacity(recipients.len());
+    let mut places = Vec::with_capacity(recipients.len());
     for (r, bucket) in recipients {
-        let fits = has_room(tx, r, *bucket, out.group_id, size, limits).await?;
-        if !fits && marker.is_none() {
+        let place = if has_room(tx, r, *bucket, out.group_id, size, limits).await? {
+            Place::Part
+        } else if out.handshake
+            && marker.is_some()
+            && has_reserve_room(tx, r, out.group_id, out.charged, size, limits).await?
+        {
+            Place::Reserve
+        } else if marker.is_none() {
             return Ok(None);
-        }
-        room.push(fits);
+        } else {
+            Place::Dropped
+        };
+        places.push(place);
     }
+    let lost_now = if out.handshake {
+        Lost::Handshake
+    } else {
+        Lost::Application
+    };
     let mut fanout = Fanout {
         delivered: Vec::new(),
         overflowed: Vec::new(),
     };
     let mut payload = None;
-    for ((r, bucket), fits) in recipients.iter().zip(room) {
-        let flagged =
-            sqlx::query("SELECT 1 FROM overflow WHERE mailbox = ? AND bucket = ? AND group_id = ?")
-                .bind(r)
-                .bind(bucket.code())
-                .bind(out.group_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_some();
-        if fits {
-            if flagged {
+    for ((r, bucket), place) in recipients.iter().zip(places) {
+        // The episode of this (mailbox, part, group), and what it has
+        // reported lost so far.
+        let episode: Option<i64> = sqlx::query_scalar(
+            "SELECT lost FROM overflow WHERE mailbox = ? AND bucket = ? AND group_id = ?",
+        )
+        .bind(r)
+        .bind(bucket.code())
+        .bind(out.group_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let flagged = episode.is_some();
+        if place != Place::Dropped {
+            if place == Place::Part && flagged {
                 // The group's share has room again: the episode is over.
                 sqlx::query(
                     "DELETE FROM overflow WHERE mailbox = ? AND bucket = ? AND group_id = ?",
@@ -603,7 +697,11 @@ async fn enqueue_all(
             };
             let row = QueueRow {
                 mailbox: r,
-                bucket: *bucket,
+                bucket: if place == Place::Reserve {
+                    Bucket::Reserve
+                } else {
+                    *bucket
+                },
                 group_id: out.group_id,
                 msg_id: &msg.msg_id,
                 payload: id,
@@ -612,12 +710,21 @@ async fn enqueue_all(
                 expires,
             };
             insert_row(tx, &row).await?;
+            if place == Place::Reserve {
+                charge_reserve(tx, r, out.group_id, out.charged, i64_of(size)).await?;
+            }
             fanout.delivered.push(r.clone());
-        } else if !flagged
-            && let Some(info) = marker
-            && queue_marker(tx, (r, *bucket), &msg.msg_id, info, limits, expires).await?
-        {
-            fanout.overflowed.push(r.clone());
+        } else if let Some(info) = marker {
+            // A new episode gets its marker; one that reported only
+            // application messages gets a second when it loses a
+            // handshake message.
+            let escalate = episode == Some(0) && lost_now == Lost::Handshake;
+            let lost = Some(lost_now);
+            if (!flagged || escalate)
+                && queue_marker(tx, (r, *bucket), &msg.msg_id, info, lost, limits, expires).await?
+            {
+                fanout.overflowed.push(r.clone());
+            }
         }
     }
     sqlx::query("INSERT INTO seen (sender, msg_id, expires_at) VALUES (?, ?, ?)")
@@ -629,15 +736,18 @@ async fn enqueue_all(
     Ok(Some(fanout))
 }
 
-/// Start an overflow episode of `info`'s group for the recipient and queue
-/// its marker, naming the first dropped message. Markers are exempt from
-/// the caps and charged to nobody, up to [`MARKER_RESERVE`] above the
-/// part's cap; past that the drop goes unmarked and `false` is returned.
+/// Start an overflow episode of `info`'s group for the recipient, or
+/// escalate one that reported only application messages, and queue its
+/// marker, naming the dropped message and what the episode has lost.
+/// Markers are exempt from the caps and charged to nobody, up to
+/// [`MARKER_RESERVE`] above the part's cap; past that the drop goes
+/// unmarked and `false` is returned.
 async fn queue_marker(
     tx: &mut SqliteConnection,
     (mailbox, bucket): (&str, Bucket),
     msg_id: &str,
     info: &MarkerInfo<'_>,
+    lost: Option<Lost>,
     limits: &Limits,
     expires: i64,
 ) -> StoreResult<bool> {
@@ -645,6 +755,7 @@ async fn queue_marker(
         group_id: info.group_id.to_owned(),
         msg_id: msg_id.to_owned(),
         epoch: Some(info.epoch),
+        lost,
     }
     .to_json();
     let frame_size = len_of(&frame);
@@ -656,14 +767,21 @@ async fn queue_marker(
     {
         return Ok(false);
     }
-    // The episode lasts as long as its marker: the purge ends it then.
-    sqlx::query("INSERT INTO overflow (mailbox, bucket, group_id, expires_at) VALUES (?, ?, ?, ?)")
-        .bind(mailbox)
-        .bind(bucket.code())
-        .bind(info.group_id)
-        .bind(expires)
-        .execute(&mut *tx)
-        .await?;
+    // The episode lasts as long as its latest marker: the purge ends it
+    // then.
+    let lost_code = i64::from(lost != Some(Lost::Application));
+    sqlx::query(
+        "INSERT INTO overflow (mailbox, bucket, group_id, expires_at, lost) VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT (mailbox, bucket, group_id) \
+         DO UPDATE SET expires_at = excluded.expires_at, lost = excluded.lost",
+    )
+    .bind(mailbox)
+    .bind(bucket.code())
+    .bind(info.group_id)
+    .bind(expires)
+    .bind(lost_code)
+    .execute(&mut *tx)
+    .await?;
     let id = insert_payload(tx, "", info.group_id, &frame).await?;
     let row = QueueRow {
         mailbox,
@@ -696,6 +814,19 @@ async fn release(tx: &mut SqliteConnection, rows: &[Released]) -> StoreResult<()
     }
     for ((mailbox, bucket, group_id), bytes) in per_group {
         charge_mailbox(tx, mailbox, Bucket::of_code(bucket), group_id, -bytes).await?;
+    }
+    // A row in the reserve also gives back its committer's use of it.
+    for (mailbox, bucket, group_id, size, payload) in rows {
+        if Bucket::of_code(*bucket) == Bucket::Reserve {
+            let sender: Option<String> =
+                sqlx::query_scalar("SELECT sender FROM payloads WHERE id = ?")
+                    .bind(payload)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(sender) = sender {
+                charge_reserve(tx, mailbox, group_id, &sender, -size).await?;
+            }
+        }
     }
     for id in payloads {
         // The deleted rows may have been the last charged ones.
@@ -1270,6 +1401,7 @@ impl Store for SqliteStore {
             msg: send.msg,
             group_id: send.group_id,
             charged: send.sender,
+            handshake: send.kind.is_handshake(),
         };
         let Some(fanout) =
             enqueue_all(&mut tx, &recipients, &out, limits, now_ms, marker.as_ref()).await?
@@ -1339,6 +1471,7 @@ impl Store for SqliteStore {
             msg,
             group_id: "",
             charged,
+            handshake: false,
         };
         if enqueue_all(&mut tx, &recipients, &out, limits, now_ms, None)
             .await?
