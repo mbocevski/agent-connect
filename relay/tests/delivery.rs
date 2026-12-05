@@ -623,7 +623,7 @@ async fn overflow_marker_is_sent_once_per_episode_and_delivery_resumes_after_dra
 }
 
 #[tokio::test]
-async fn an_overflowed_commit_still_advances_the_group() {
+async fn an_overflowed_commit_still_advances_the_group_and_queues_in_the_reserve() {
     let h = small_queue_harness().await;
     let mut a = h.client(1).await;
     let b = h.client(2).await;
@@ -635,12 +635,203 @@ async fn an_overflowed_commit_still_advances_the_group() {
     assert_eq!(a.send(&c).await["t"], "accepted");
     let g = h.relay.store().get_group(&gid).await.unwrap().unwrap();
     assert_eq!(g.current_epoch, 2);
+    // ADR-013 B: the application share is full, and the commit is queued
+    // anyway, after the marker that says only application messages went.
+    let q = queued(&h, &b.mailbox).await;
+    let markers: Vec<&Value> = q.iter().filter(|e| is_marker(e)).collect();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["lost"], "application");
+    assert_eq!(
+        q.last().unwrap()["msg_id"],
+        c["msg_id"],
+        "the commit is queued last"
+    );
+}
+
+/// A harness whose handshake reserve holds `commits` commit envelopes of
+/// `size` bytes in all: a group's share is half of it, a committer's share
+/// half of that.
+async fn reserve_harness(size: u64, commits: u64) -> Harness {
+    Harness::with_limits(Limits {
+        queue_max_bytes: 3000,
+        non_member_queue_max_bytes: 3000,
+        handshake_reserve_bytes: size * commits,
+        sends_per_sec: 100_000,
+        ..Limits::default()
+    })
+    .await
+}
+
+/// The size of a commit envelope as the relay stores it.
+fn commit_size(c: &Client, gid: &str) -> u64 {
+    serde_json::to_string(&commit(c, gid, 1, &[], &[]))
+        .unwrap()
+        .len() as u64
+}
+
+/// Send a commit at the group's current epoch; returns it.
+async fn commit_now(h: &Harness, c: &mut Client, gid: &str) -> Value {
+    let epoch = h
+        .relay
+        .store()
+        .get_group(gid)
+        .await
+        .unwrap()
+        .unwrap()
+        .current_epoch;
+    let m = commit(c, gid, epoch, &[], &[]);
+    assert_eq!(c.send(&m).await["t"], "accepted");
+    m
+}
+
+/// The `msg_id`s of the queued messages, markers left out (a marker names
+/// the message it stands for).
+fn queued_ids(q: &[Value]) -> Vec<String> {
+    q.iter()
+        .filter(|e| !is_marker(e))
+        .map(|e| e["msg_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_looping_committer_fills_only_its_share_of_the_reserve() {
+    // Each committer's share holds one commit (a reserve of four), with
+    // room to spare for the envelopes' small differences in size.
+    let probe = Harness::start().await;
+    let size = commit_size(&probe.client(9).await, &fresh_id()) + 16;
+    let h = reserve_harness(size, 4).await;
+    let mut a = h.client(1).await;
+    let b = h.client(2).await;
+    let mut c = h.client(3).await;
+    let gid = make_group(&mut a, &[&b, &c]).await;
+    fill(&mut a, &gid, 30).await;
+    // a commits in a loop: the first goes into the reserve, the rest are
+    // dropped, and the episode's marker says so once.
+    let first = commit_now(&h, &mut a, &gid).await;
+    let second = commit_now(&h, &mut a, &gid).await;
+    let third = commit_now(&h, &mut a, &gid).await;
+    // c's commit still has c's share.
+    let theirs = commit_now(&h, &mut c, &gid).await;
+    let q = queued(&h, &b.mailbox).await;
+    let ids = queued_ids(&q);
+    assert!(ids.contains(&first["msg_id"].as_str().unwrap().to_owned()));
+    assert!(!ids.contains(&second["msg_id"].as_str().unwrap().to_owned()));
+    assert!(!ids.contains(&third["msg_id"].as_str().unwrap().to_owned()));
+    assert!(ids.contains(&theirs["msg_id"].as_str().unwrap().to_owned()));
+    let lost: Vec<&Value> = q
+        .iter()
+        .filter(|e| is_marker(e))
+        .map(|e| &e["lost"])
+        .collect();
+    assert_eq!(
+        lost,
+        ["application", "handshake"],
+        "one marker, then one escalation"
+    );
+    let escalation = q.iter().filter(|e| is_marker(e)).nth(1).unwrap();
+    assert_eq!(
+        escalation["msg_id"], second["msg_id"],
+        "it names the first dropped commit"
+    );
+}
+
+#[tokio::test]
+async fn one_group_cannot_take_another_groups_share_of_the_reserve() {
+    let probe = Harness::start().await;
+    let size = commit_size(&probe.client(9).await, &fresh_id()) + 16;
+    // A group's share holds two commits, a committer's one.
+    let h = reserve_harness(size, 4).await;
+    let mut a = h.client(1).await;
+    let b = h.client(2).await;
+    let mut c = h.client(3).await;
+    let mut d = h.client(4).await;
+    let mut e = h.client(5).await;
+    let busy = make_group(&mut a, &[&b, &c, &d]).await;
+    let other = make_group(&mut e, &[&b]).await;
+    fill(&mut a, &busy, 30).await;
+    fill(&mut e, &other, 30).await;
+    commit_now(&h, &mut a, &busy).await;
+    commit_now(&h, &mut c, &busy).await;
+    // The busy group's share is full: a third committer's commit there is
+    // dropped though its own share is free, and the other group still has
+    // its share.
+    let third = commit_now(&h, &mut d, &busy).await;
+    let elsewhere = commit_now(&h, &mut e, &other).await;
+    let ids = queued_ids(&queued(&h, &b.mailbox).await);
+    assert!(!ids.contains(&third["msg_id"].as_str().unwrap().to_owned()));
+    assert!(ids.contains(&elsewhere["msg_id"].as_str().unwrap().to_owned()));
+}
+
+#[tokio::test]
+async fn one_member_in_several_groups_cannot_take_another_groups_reserve() {
+    let probe = Harness::start().await;
+    let size = commit_size(&probe.client(9).await, &fresh_id()) + 16;
+    // Each committer's share holds one commit, over all its groups.
+    let h = reserve_harness(size, 4).await;
+    let mut a = h.client(1).await;
+    let b = h.client(2).await;
+    let mut c = h.client(3).await;
+    let mut groups = Vec::new();
+    for _ in 0..4 {
+        groups.push(make_group(&mut a, &[&b]).await);
+    }
+    let honest = make_group(&mut c, &[&b]).await;
+    fill(&mut a, &groups[0], 30).await;
+    fill(&mut a, &groups[1], 30).await;
+    // One commit in each of a's four groups: without the bound over groups,
+    // each would take a quarter of b's reserve.
+    for g in &groups {
+        commit_now(&h, &mut a, g).await;
+    }
+    let theirs = commit_now(&h, &mut c, &honest).await;
+    let q = queued(&h, &b.mailbox).await;
+    assert!(queued_ids(&q).contains(&theirs["msg_id"].as_str().unwrap().to_owned()));
     assert!(
-        !queued(&h, &b.mailbox)
-            .await
-            .iter()
-            .any(|e| e["msg_id"] == c["msg_id"]),
-        "the dropped commit is not in B's queue"
+        !q.iter()
+            .any(|e| is_marker(e) && e["group_id"] == honest.as_str()),
+        "the honest group lost nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_ack_gives_the_reserve_back() {
+    let probe = Harness::start().await;
+    let size = commit_size(&probe.client(9).await, &fresh_id()) + 16;
+    let h = reserve_harness(size, 4).await;
+    let mut a = h.client(1).await;
+    let mut b = h.client(2).await;
+    let gid = make_group(&mut a, &[&b]).await;
+    fill(&mut a, &gid, 30).await;
+    commit_now(&h, &mut a, &gid).await;
+    let dropped = commit_now(&h, &mut a, &gid).await;
+    assert!(
+        !queued_ids(&queued(&h, &b.mailbox).await)
+            .contains(&dropped["msg_id"].as_str().unwrap().to_owned())
+    );
+    // b drains everything: the reserve and a's use of it are free again.
+    let ids: Vec<String> = queued(&h, &b.mailbox)
+        .await
+        .iter()
+        .map(|e| e["msg_id"].as_str().unwrap().to_owned())
+        .collect();
+    b.ack_and_sync(&ids).await;
+    assert!(queued(&h, &b.mailbox).await.is_empty());
+    let epoch = h
+        .relay
+        .store()
+        .get_group(&gid)
+        .await
+        .unwrap()
+        .unwrap()
+        .current_epoch;
+    for _ in 0..30 {
+        let m = a.envelope("application", &gid, epoch);
+        assert_eq!(a.send(&m).await["t"], "accepted");
+    }
+    let again = commit_now(&h, &mut a, &gid).await;
+    assert!(
+        queued_ids(&queued(&h, &b.mailbox).await)
+            .contains(&again["msg_id"].as_str().unwrap().to_owned())
     );
 }
 

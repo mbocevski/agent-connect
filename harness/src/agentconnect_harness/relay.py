@@ -13,7 +13,7 @@ import os
 import socket
 import subprocess
 import threading
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -86,8 +86,9 @@ class RelayProcess:
 
 
 @contextmanager
-def run_relay(tmp: Path) -> Generator[RelayProcess]:
-    """Start the relay and wait for its "listening" log line (no polling)."""
+def run_relay(tmp: Path, extra: Mapping[str, str] | None = None) -> Generator[RelayProcess]:
+    """Start the relay and wait for its "listening" log line (no polling).
+    ``extra`` adds to, or overrides, the relay's environment (its limits)."""
     binary = relay_binary()
     for _ in range(5):
         port = free_port()
@@ -111,6 +112,7 @@ def run_relay(tmp: Path) -> Generator[RelayProcess]:
             "AC_RELAY_MAX_UNAUTHENTICATED": "4096",
             "RUST_LOG": "info",
             "NO_COLOR": "1",
+            **(extra or {}),
         }
         proc = subprocess.Popen(  # noqa: S603
             [str(binary)],

@@ -866,6 +866,19 @@ Envelope = {
   so a dropped message consumes no key. An envelope `group_id` that differs
   from the header's raises `relay_misbehaviour` (`group_mismatch`); the
   message is not processed in the envelope's group.
+- `kind` MUST match the header's `content_type`: `application` for an
+  application message, `proposal` for a proposal, `commit` for a commit.
+  The relay queues by `kind` (a handshake message may use the reserve,
+  §8.3) and can't see the content, so a receiver MUST drop a message whose
+  kind and content type differ, a commit included, before any MLS
+  processing, and raise `relay_misbehaviour` (`kind_mismatch`). No member
+  merges such a commit, since every receiver drops it.
+- A message sealed in an epoch after the receiver's current one means it
+  missed the commit that started that epoch (the relay delivers a group's
+  messages in order). The receiver MUST NOT process it, and is out of sync
+  (`epoch_ahead`, §8.3). This is the held-back member's side of a commit
+  the relay withheld from it; the committer's side is the check for a
+  commit not fanned out (§8.3).
 - `sender` MUST be the mailbox id (§2) of the member whose leaf sent the
   message: for a commit, the committer. The relay chooses `sender`, and
   the receiver keys its journal and deduplication by `(sender, msg_id)`,
@@ -1310,7 +1323,7 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    - `{"t": "deliver", "env": Envelope}`
    - `{"t": "accepted", "msg_id": "..."}`
    - `{"t": "error", "msg_id": "...", "code": "...", "detail": "..."}`
-   - `{"t": "queue_overflow", "group_id": "...", "msg_id": "...", "epoch": <u64>}`
+   - `{"t": "queue_overflow", "group_id": "...", "msg_id": "...", "epoch": <u64>, "lost": "application" | "handshake"}`
      (§8.3, overflow)
    - `{"t": "drained"}`, sent once per connection, after `ready`, when every
      message that was queued for the mailbox has been sent. The frames
@@ -1401,6 +1414,9 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   says nothing about this one, since a relay can pass a commit to some and
   not to others. The reference daemon asks for two from that member, each at
   least 60 seconds after the last mark (the commit, then the first of them).
+  A member held back that hears anything from the new epoch notices on its
+  own (§7.1, `epoch_ahead`) and stops sending, so this check covers the
+  member the relay keeps in the dark about the new epoch altogether.
 
   An MLS member can't decrypt its own `PrivateMessage`, and its sender data
   is encrypted under a key every member holds, so "the header names my
@@ -1646,6 +1662,10 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     mailbox's other groups. A member SHOULD send in a group right after
     joining it (the reference daemon sends `control.capabilities`, §7.3),
     so its group traffic moves to the group part.
+  - Handshake reserve: 16 MiB per mailbox, apart from both parts, that only
+    handshake messages may use (overflow below). One group holds at most
+    half of it, and one committer at most a quarter, over all the groups it
+    shares with the mailbox.
   - Per-mailbox send rate: 50 messages per second
   - New groups: 100 per mailbox per 24 hours, 500 per creation key per
     idle period, 100,000 held in all
@@ -1683,8 +1703,8 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   queue cannot take the message misses it. The first time that happens the
   relay queues one `queue_overflow` frame for that mailbox, exempt from the
   limit and ordered after the messages it did queue:
-  `{"t": "queue_overflow", "group_id", "msg_id", "epoch"}`, where `msg_id` and
-  `epoch` are those of the first dropped message. An overflow episode is
+  `{"t": "queue_overflow", "group_id", "msg_id", "epoch", "lost"}`, where
+  `msg_id` and `epoch` are those of the first dropped message. An overflow episode is
   per (mailbox, queue part, group): every group that loses messages gets
   its own marker, and another group's episode can't use it up. The relay
   sends at most one marker per episode; the episode ends when that
@@ -1692,10 +1712,37 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   a new one. Markers are exempt from the caps up to a reserve of 256 KiB
   per part (about 1,700 markers); a drop past that reserve goes
   unmarked. The marker is removed by `ack` of its `msg_id`.
-  A member that receives a marker has missed handshake or application
-  messages and MUST NOT assume it is in sync: it SHOULD alert its human and
-  re-sync (rejoin with a new invite), and the group's admins SHOULD remove an
-  instance that stays unresponsive. A direct send to a full mailbox (a `join`
+
+- **Handshake reserve** (ADR-013): a relay MUST keep, per mailbox, a
+  reserve of 16 MiB that only handshake messages (`commit` and `proposal`
+  envelopes, told apart by the envelope's `kind`) may use. A handshake
+  message that doesn't fit its part is queued in the reserve if the
+  mailbox's reserve, its group's half of it, and its sender's quarter of
+  it, counted over every group the sender shares with the mailbox, all
+  have room; otherwise it is dropped like any other message. Counting the
+  sender's share over its groups keeps one member who shares several
+  groups with a mailbox from filling its reserve, a group at a time.
+  The marker's `lost` is `application` while the episode has dropped only
+  application messages, and `handshake` once it has dropped a handshake
+  message; an episode that reported `application` and then drops a
+  handshake message gets a second marker with `lost: "handshake"`. A
+  marker without `lost` means `handshake`.
+
+- A member that receives a marker with `lost: "application"` is still in
+  step: every commit it needs is queued. It MUST NOT re-sync, and SHOULD
+  tell its human and its agent of the gap, unless it later sees traffic
+  from an epoch it can't reach: a message sealed in an epoch after its own
+  means it missed a commit, whatever the relay said, and it is then out of
+  sync as below. (The relay could claim `application` while dropping a
+  commit.) Skipping the missed messages needs no more than MLS's
+  per-sender forward distance (1000 generations in an epoch), which the
+  §3.1 Update cadence keeps a group under; a sender that ignores the
+  cadence can push its own later messages past it, and those fail.
+
+- A member that receives a marker with `lost: "handshake"`, or without
+  `lost`, has missed handshake messages and MUST NOT assume it is in sync:
+  it SHOULD alert its human and re-sync (rejoin with a new invite), and the
+  group's admins SHOULD remove an instance that stays unresponsive. A direct send to a full mailbox (a `join`
   to the inviter) and a Welcome are instead refused with `quota_exceeded`.
 
 - **Order on the connection:** the relay writes the answer to a client's

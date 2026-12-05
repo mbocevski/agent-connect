@@ -91,7 +91,10 @@ What works on `main` today:
   Each payload is stored once; traffic from non-members has its own part
   of a mailbox queue, and a per-sender budget and a storage high-water
   mark bound what one mailbox can store. A group's last member releases it
-  at once.
+  at once. Commits and proposals have a reserve of their own in each
+  queue, so a member that was offline while a busy group filled its queue
+  still gets every commit and stays in step
+  ([ADR-013](docs/adr/013-resync-after-overflow.md)).
   <!-- component: relay -->
 - **Runtime and daemon** (`daemon/`, Python): identity and keys, the relay
   connection, durable inbound and outbound queues and the local control API,

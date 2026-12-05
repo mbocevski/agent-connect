@@ -61,6 +61,11 @@ pub struct Limits {
     /// Maximum queued bytes per mailbox for group traffic: the groups the
     /// mailbox has sent in.
     pub queue_max_bytes: u64,
+    /// Bytes per mailbox that only handshake messages (`commit` and
+    /// `proposal` envelopes) may use once their part is full (ADR-013 B,
+    /// SPEC §8.3): one group holds at most half of it, and one committer
+    /// at most a quarter, over all the groups it shares with the mailbox.
+    pub handshake_reserve_bytes: u64,
     /// Maximum queued bytes per mailbox for traffic from non-members:
     /// Welcomes, join requests, knocks, and the traffic of a group the
     /// mailbox hasn't sent in yet. Kept apart so it never displaces group
@@ -103,6 +108,7 @@ impl Default for Limits {
             frame_max: DEFAULT_FRAME_MAX,
             group_max: 50,
             queue_max_bytes: 64 << 20,
+            handshake_reserve_bytes: 16 << 20,
             non_member_queue_max_bytes: 16 << 20,
             sender_max_bytes: 128 << 20,
             storage_high_water: 4 << 30,

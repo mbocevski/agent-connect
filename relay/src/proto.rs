@@ -201,6 +201,25 @@ pub enum Kind {
     Knock,
 }
 
+impl Kind {
+    /// A handshake message: one the handshake reserve takes (ADR-013 B,
+    /// SPEC §8.3). The relay tells it by the envelope's kind alone.
+    #[must_use]
+    pub fn is_handshake(self) -> bool {
+        matches!(self, Kind::Commit | Kind::Proposal)
+    }
+}
+
+/// What an overflow episode dropped (ADR-013 B, SPEC §8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lost {
+    /// Only application messages: the member is still in step.
+    Application,
+    /// A handshake message too: the member can't follow the group.
+    Handshake,
+}
+
 /// Fan-out table hints on a commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Routing {
@@ -466,6 +485,11 @@ pub enum ServerFrame {
         /// sets it (Welcomes are refused rather than dropped).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u64>,
+        /// What the episode has dropped so far (ADR-013 B). Optional on
+        /// the wire, where its absence means `handshake`; this relay always
+        /// sets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lost: Option<Lost>,
     },
     /// Every message that was queued for the mailbox when it authenticated
     /// has been sent (SPEC §8.2): the end of the reconnect drain.
@@ -1039,11 +1063,24 @@ mod tests {
             group_id: "g".into(),
             msg_id: "m".into(),
             epoch: None,
+            lost: None,
         };
         assert_eq!(
             f.to_json(),
             r#"{"t":"queue_overflow","group_id":"g","msg_id":"m"}"#
         );
+        let f = ServerFrame::QueueOverflow {
+            group_id: "g".into(),
+            msg_id: "m".into(),
+            epoch: Some(3),
+            lost: Some(Lost::Application),
+        };
+        assert_eq!(
+            f.to_json(),
+            r#"{"t":"queue_overflow","group_id":"g","msg_id":"m","epoch":3,"lost":"application"}"#
+        );
+        assert!(Kind::Commit.is_handshake() && Kind::Proposal.is_handshake());
+        assert!(!Kind::Application.is_handshake() && !Kind::WelcomeWrapped.is_handshake());
         let f = ServerFrame::Deliver {
             env: Box::new(env(Kind::Application)),
         };

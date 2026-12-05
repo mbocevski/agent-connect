@@ -581,3 +581,35 @@ async def test_a_malformed_welcome_names_only_a_join_it_opens_with(cluster: Clus
     assert b.daemon._malformed_invite("join_request", b"{}") is None
     b.daemon.keystore.delete(f"join/{join['invite_id']}")
     assert b.daemon._malformed_invite("welcome_wrapped", b"not a welcome") is None
+
+
+@pytest.mark.parametrize(
+    ("content", "label"), [("application", "proposal"), ("commit", "application")]
+)
+async def test_an_envelope_whose_kind_isnt_its_content_is_dropped(
+    group: GroupFixture, malicious_relay: Proxy, content: str, label: str
+) -> None:
+    """SPEC 7.1: the relay queues by kind (a handshake message may use its
+    reserve, 8.3), so an application message labelled a proposal must not
+    reach the agent, and a commit labelled an application message is merged
+    by nobody."""
+    (a, b), gid = await group(2)
+
+    def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") == "deliver" and env.get("kind") == content:
+            env["kind"] = label
+        return [frame]
+
+    malicious_relay(b).server_filters.append(relabel)
+    epoch = b.daemon.client.epoch(raw(gid))
+    if content == "application":
+        a.daemon.send_message(gid, {"text": "under another kind"})
+    else:
+        a.daemon.update(gid)
+    await b.adapter.wait_for(lambda: bool(b.adapter.of_type("relay_misbehaviour")))
+    (alert,) = b.adapter.of_type("relay_misbehaviour")
+    assert alert.data["reason"] == "kind_mismatch"
+    await b.idle()
+    assert b.adapter.texts(gid) == []
+    assert b.daemon.client.epoch(raw(gid)) == epoch
