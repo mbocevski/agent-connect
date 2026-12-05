@@ -10,6 +10,7 @@ members = ["core-py", "daemon", "harness", "sdk/python"]
 agentconnect-core = { "build-args" = "--features test-hooks --locked" }
 
 [dependency-groups]
+browser = ["playwright>=1.65.3"]
 dev = [
     "hypothesis>=6.170.17",
     "pytest>=9.2.0",

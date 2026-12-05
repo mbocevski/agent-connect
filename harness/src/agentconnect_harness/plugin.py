@@ -3,7 +3,8 @@
 * ``relay``: the real relay binary on a random port (one per session);
 * ``directory``: the real directory binary, listing that relay (one per module);
 * ``cluster``: runtimes with recording adapters on a shared FakeClock,
-  once per host (``daemon``, ``embedded``, ``rust``: harness/CONTRACT.md);
+  once per host (``daemon``, ``embedded``, ``rust``, ``browser``:
+  harness/CONTRACT.md);
   ``@pytest.mark.hosts(...)`` keeps a scenario to some;
 * ``runtime_api``: the public surface of the runtime under test, once per
   runtime (``python``, ``rust``), for daemon/tests' contract tests;
@@ -33,7 +34,13 @@ from types import ModuleType
 import pytest
 import pytest_asyncio
 
-from agentconnect_harness.cluster import HOSTS, Cluster, Node, RustRuntimeMissingError
+from agentconnect_harness.cluster import (
+    HOSTS,
+    BrowserRuntimeMissingError,
+    Cluster,
+    Node,
+    RustRuntimeMissingError,
+)
 from agentconnect_harness.directory import DirectoryProcess, run_directory
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, run_relay
@@ -53,7 +60,17 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if "harness" in item.path.parts and item.get_closest_marker("timeout") is None:
             item.add_marker(pytest.mark.timeout(HARNESS_TIMEOUT_SECS))
         (kept if _runs_on_its_host(item) else deselected).append(item)
-        if _host_of(item) == "rust" or item.get_closest_marker("differential") is not None:
+        if _host_of(item) == "browser":
+            # ADR-011 phase 4: expected to fail until the browser member runs
+            # the scenario, and only for the missing runtime.
+            item.add_marker(
+                pytest.mark.xfail(
+                    raises=BrowserRuntimeMissingError,
+                    strict=True,
+                    reason="ADR-011: the browser member isn't built yet",
+                )
+            )
+        elif _host_of(item) == "rust" or item.get_closest_marker("differential") is not None:
             # ADR-011 phase 0: expected to fail until the path is ported, and
             # only for the missing runtime: another failure, or a pass, shows.
             item.add_marker(
@@ -108,8 +125,9 @@ def directory(relay: RelayProcess, session_seed: int) -> Iterator[DirectoryProce
 async def cluster(
     request: pytest.FixtureRequest, relay: RelayProcess, tmp_path: Path, rng: random.Random
 ) -> AsyncIterator[Cluster]:
-    """Runs each scenario once per host: ``daemon``, ``embedded`` and
-    ``rust`` (expected to fail until ADR-011 ports the runtime)."""
+    """Runs each scenario once per host: ``daemon``, ``embedded``, ``rust``
+    (expected to fail until ADR-011 ports the runtime) and ``browser``
+    (expected to fail until the browser member runs it)."""
     c = Cluster(relay, tmp_path, rng, host=str(request.param))
     try:
         yield c
