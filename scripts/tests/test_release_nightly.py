@@ -174,13 +174,15 @@ class Checkout:
         signer = tmp_path / "signer"
         signer.write_text(
             "#!/usr/bin/env bash\n"
+            # git pipes the payload in, to sign and to verify: a signer that
+            # exits without reading it makes git fail on a broken pipe.
+            "cat >/dev/null\n"
             'if [[ " $* " == *" --verify "* ]]; then\n'
             '    [ -z "${FAKE_BAD_SIGNATURE:-}" ] || exit 1\n'
             "    printf '[GNUPG:] NEWSIG\\n[GNUPG:] GOODSIG 0 test\\n"
             "[GNUPG:] TRUST_ULTIMATE 0 pgp\\n'\n"
             "    exit 0\n"
             "fi\n"
-            "cat >/dev/null\n"
             'echo "[GNUPG:] SIG_CREATED " >&2\n'
             "printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n",
             encoding="utf-8",
