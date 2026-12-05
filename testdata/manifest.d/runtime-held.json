@@ -1,0 +1,4 @@
+{
+  "description": "The Python runtime's held-message expiry (Engine.expire_held, with _drop_hold, _task_holds, _audit_hold and _held_event, SPEC 10.2) against a stand-in engine: held items in and out past or within their window, task updates held behind a first one, inbox rows still held, items decided elsewhere first, events the adapter already has, and the store failing at a given call (a transaction rolls back): every call in order, transactions included, each item's status after and whether the pass failed. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/held_vectors.rs).",
+  "suites": ["rust", "python"]
+}
