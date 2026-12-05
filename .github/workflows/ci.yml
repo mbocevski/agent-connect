@@ -148,7 +148,12 @@ jobs:
       - run: uv tool install prek==0.5.5
       - env:
           SKIP: ${{ steps.scope.outputs.code == 'false' && 'ruff-check,ruff-format,cargo-fmt,cargo-clippy,cargo-doc,cargo-shear,cargo-patch,ty' || '' }}
-        run: prek run --all-files --show-diff-on-failure
+        # One run reports every failing hook: the config's `fail_fast`, for
+        # the local loop, is left out of the copy run here. The copy sits
+        # beside the config, since prek takes a config's directory as its root.
+        run: |
+          grep -v '^fail_fast:' .pre-commit-config.yaml > .prek-ci.yaml
+          prek run --config .prek-ci.yaml --all-files --show-diff-on-failure
       - if: github.ref == 'refs/heads/main' && steps.prek-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

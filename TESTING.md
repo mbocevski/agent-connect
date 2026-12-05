@@ -77,6 +77,9 @@ doesn't start the heavy jobs.
 Coverage, with its gate and ratchet, is measured on 3.14 only (`just cov-py`);
 the others run the same tests without it (`just test-py`).
 
+CI's `lint` job runs every hook and reports all that fail, also where the
+hook config stops a local run at the first.
+
 In a pull request's runs, a matrix stops its other jobs once one fails
 (`fail-fast`), and a newer push cancels the run before it. Pushes to `main`,
 the nightly run and releases run every job to the end.

@@ -52,3 +52,11 @@ def test_a_newer_push_cancels_a_pull_requests_run_and_nothing_cancels_main(name:
     if name != "ci.yml":
         # Outside pull requests every run has its own group: none waits for another.
         assert "|| github.run_id }}" in block[1]
+
+
+def test_the_lint_job_reports_every_failing_hook() -> None:
+    """A ``fail_fast`` in the config is for the local loop; the job runs a
+    copy without it, made beside the config."""
+    job = _text("ci.yml").split("\n  lint:\n", 1)[1].split("\n  rust:\n", 1)[0]
+    assert "grep -v '^fail_fast:' .pre-commit-config.yaml > .prek-ci.yaml\n" in job
+    assert "prek run --config .prek-ci.yaml --all-files --show-diff-on-failure\n" in job
