@@ -8,6 +8,10 @@ can be checked against them.
   or refuses them, ``narrows``, the caps, profile and purpose checks,
   ``_lifetime``, ``widens``, the notes, and ``rule_hash`` and the change
   preview's hash over canonical JSON (``runtime/tests/trust_rules_vectors.rs``).
+* ``testdata/runtime-trust-anchors.json``: each kind's anchor check
+  (``match``) over seeded connection requests, knocks and joins, as the
+  rules' fields and the requests' verified facts vary
+  (``runtime/tests/trust_anchors_vectors.rs``).
 * ``testdata/runtime-trust-tier.json``: the restricted profile
   (``agentconnect.runtime.tier``): ``restricted_limits`` over changes in and
   out of range, and ``clamp_settings`` over groups' settings and their
@@ -42,6 +46,7 @@ from agentconnect.runtime.tier import LIMITS, clamp_settings, restricted_limits
 ROOT = Path(__file__).resolve().parents[1]
 TIER_OUT = ROOT / "testdata" / "runtime-trust-tier.json"
 RULES_OUT = ROOT / "testdata" / "runtime-trust-rules.json"
+ANCHORS_OUT = ROOT / "testdata" / "runtime-trust-anchors.json"
 SEED = 2026_12_07
 
 # Names no limit has, spelled as `repr` writes them in interesting ways: a
@@ -717,6 +722,80 @@ def rules_vectors() -> dict[str, Any]:
     }
 
 
+# -- anchors (trust.KindSpec.match) ------------------------------------------
+
+
+OWNER_CHECKS: tuple[Any, ...] = (None, "vouches", "revoked", "not_listed", "failed", "")
+
+
+def _introduced(rng: random.Random, people: list[str]) -> trust.Introduced:
+    return trust.Introduced(
+        intro_id=b64(rng.randbytes(16)),
+        introducer=rng.choice(people),
+        origin=rng.choice(["human", "human", "agent"]),
+        verified=rng.random() < 0.6,
+        eligible=rng.random() < 0.75,
+    )
+
+
+def _request(rng: random.Random, people: list[str], rule: dict[str, Any]) -> trust.Request:
+    """A request built to land near ``rule``'s anchor: often its identity,
+    domain or listing, now and then not."""
+    via = rng.choice(["knock", "join"])
+    identity = rng.choice(people)
+    fields = rule["fields"]
+    directory = name = owner_domain = None
+    if rule["kind"] == "open" and rng.random() < 0.7:
+        directory, name = fields["directory"], fields["name"]
+        if rng.random() < 0.2:
+            name = name + "x"
+    elif rng.random() < 0.5:
+        directory, name = "directory.example.org", rng.choice(["my-agent", "other"])
+    if rule["kind"] == "owner_domain" and rng.random() < 0.7:
+        owner_domain = rng.choice(fields["domains"])
+    elif rng.random() < 0.3:
+        owner_domain = rng.choice([*DOMAINS, "Example.org"])
+    return trust.Request(
+        via=via,
+        identity=identity,
+        directory=directory,
+        name=name,
+        invite_id=b64(rng.randbytes(16)) if via == "join" else None,
+        group_id=b64(rng.randbytes(16)) if via == "join" and rng.random() < 0.5 else None,
+        pinned_only=rng.random() < 0.5,
+        owner_domain=owner_domain,
+        owner_check=rng.choice(OWNER_CHECKS),
+        or_introduced=rng.random() < 0.5,
+        introductions=tuple(_introduced(rng, people) for _ in range(rng.randint(0, 3))),
+    )
+
+
+def anchors_vectors() -> dict[str, Any]:
+    rng = random.Random(SEED + 2)  # noqa: S311 - test vectors, not secrets
+    people = [_identity(rng) for _ in range(5)]
+    cases = []
+    for _ in range(600):
+        kind = rng.choice(trust.KIND_ORDER)
+        spec = trust.KINDS[kind]
+        rule = {"kind": kind, "fields": _valid_fields(rng, kind, people)}
+        request = _request(rng, people, rule)
+        if spec.match is None:
+            continue
+        cases.append(
+            {
+                "kind": kind,
+                "fields": rule["fields"],
+                "request": dataclasses.asdict(request),
+                "anchor": spec.match(rule["fields"], request).value,
+            }
+        )
+    return {
+        "anchors": [a.value for a in trust.Anchor],
+        "not_introducers": sorted(trust.NOT_INTRODUCERS),
+        "cases": cases,
+    }
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -742,7 +821,11 @@ def _compact(value: Any) -> str:
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {TIER_OUT: render(tier_vectors()), RULES_OUT: render(rules_vectors())}
+    return {
+        TIER_OUT: render(tier_vectors()),
+        RULES_OUT: render(rules_vectors()),
+        ANCHORS_OUT: render(anchors_vectors()),
+    }
 
 
 def main(argv: list[str]) -> int:
