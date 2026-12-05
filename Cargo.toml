@@ -3,7 +3,7 @@ resolver = "3"
 members = ["core", "core-py", "directory", "relay", "runtime", "runtime-wasm"]
 
 [workspace.package]
-version = "0.1.0-alpha.6.dev.0"
+version = "0.1.0-alpha.6"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
