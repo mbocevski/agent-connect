@@ -36,7 +36,7 @@ use crate::pyjson::{self, Json};
 /// The events only the human sees, never an adapter (`HUMAN_EVENTS`): the
 /// safety policy's own, the rule set's shape, a knock until its group is
 /// the agent's, the short-code ceremony's, and where deliveries stand.
-pub const HUMAN_EVENTS: [&str; 36] = [
+pub const HUMAN_EVENTS: [&str; 38] = [
     "adapter_available",
     "adapter_unavailable",
     "auto_approved",
@@ -61,6 +61,7 @@ pub const HUMAN_EVENTS: [&str; 36] = [
     "message_held",
     "owner_domain_check_failed",
     "owner_domain_revoked",
+    "owner_succeeded",
     "repeated_violations",
     "rule_cap_reached",
     "rule_changed",
@@ -71,6 +72,7 @@ pub const HUMAN_EVENTS: [&str; 36] = [
     "sas_requested",
     "sas_stopped",
     "sas_unpaired",
+    "succession_vote",
     "tier_budget_exhausted",
     "verifications_reset",
 ];

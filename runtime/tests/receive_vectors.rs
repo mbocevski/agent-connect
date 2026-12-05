@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use agentconnect_core::group::{MessageHeader, MessageKind};
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
 use agentconnect_runtime::receive::{
-    BeforeCore, Finishing, Lookups, Refused, Route, before_core, finish, header_cause,
-    proposal_cause, refused, route,
+    BeforeCore, Finishing, Lookups, Refused, Route, before_core, epoch_ahead_cause, finish,
+    header_cause, proposal_cause, refused, route,
 };
 use serde_json::Value;
 
@@ -111,6 +111,13 @@ fn before_calls(
         BeforeCore::Malformed => vec!["malformed:ct".into()],
         BeforeCore::Rejected => vec!["rejected".into()],
         BeforeCore::Dropped(reason) => dropped(reason, header_cause(group, reason, epoch)),
+        BeforeCore::EpochAhead => vec![
+            "ack".to_owned(),
+            format!(
+                "out_of_sync:epoch_ahead:{}",
+                epoch_ahead_cause(group, epoch)
+            ),
+        ],
         BeforeCore::OutOfEpoch { flagged } => [
             flag(flagged),
             dropped("epoch_mismatch", proposal_cause(group, epoch)),
@@ -176,7 +183,7 @@ fn the_checks_before_the_core_answer_as_the_python() {
         let group = env["group_id"].as_str().unwrap();
         assert_eq!(
             before_calls(
-                before_core(env, &group_id, peek, || core_epoch),
+                before_core(env, &group_id, core_epoch, peek, || core_epoch),
                 group,
                 core_epoch,
                 case["core_error"].as_str(),

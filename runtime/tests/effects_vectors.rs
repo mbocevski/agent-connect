@@ -65,6 +65,17 @@ impl Effects for Runtime<'_> {
         Ok(())
     }
 
+    fn heard<'a>(
+        &'a self,
+        mailbox_id: &'a str,
+        epoch: u64,
+        replayed: bool,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let py = if replayed { "True" } else { "False" };
+        self.record_call(format!("heard:{mailbox_id}:{epoch}:{py}"));
+        Box::pin(async { Ok(()) })
+    }
+
     fn daemon_only(&self, _: &Value) -> Result<bool, Failure> {
         self.record_call("daemon_only".into());
         Ok(self.case["daemon_only"].as_bool().unwrap_or(false))
