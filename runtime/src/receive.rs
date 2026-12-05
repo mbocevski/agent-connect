@@ -1,0 +1,426 @@
+//! Receiving a delivered envelope (SPEC §7.1, ADR-004): where each one goes
+//! (`Engine._handle_env_inner`).
+//!
+//! [`route`] decides, from the envelope and three lookups, what handling an
+//! envelope takes; the engine then does it. A malformed envelope is dropped
+//! before the core sees it. One recorded already (a replay, or a redelivery
+//! after a reconnect) is only settled and acked. A knock, a join request
+//! and a Welcome have handlers of their own. A group message goes to its
+//! group if this instance holds the group and it is active; one for a group
+//! this instance may be about to join is parked until the Welcome arrives;
+//! anything else is acked with no inbox row: nothing checked its sender,
+//! and the key may be another message's (SPEC §7.1).
+
+use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::group::{MessageHeader, MessageKind};
+use serde_json::Value;
+
+use crate::envelope;
+use crate::inbound::{BoxFuture, Failure, Kind};
+
+/// Where a delivered envelope goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Malformed (the reason): dropped before the core sees it.
+    Malformed(&'static str),
+    /// Recorded already, in this state: settled and acked.
+    Recorded(String),
+    /// A knock on one of this owner's doors.
+    Knock,
+    /// A join request for one of this instance's invites; acked after.
+    JoinRequest,
+    /// A Welcome.
+    Welcome,
+    /// For a group this instance may be about to join: held, unacked.
+    Park(String),
+    /// A message of an active group this instance holds.
+    Group(String),
+    /// Acked, with no inbox row: nothing checked its sender, so the
+    /// `(sender, msg_id)` key may be another message's (SPEC §7.1).
+    Dropped,
+}
+
+/// What [`route`] asks the runtime.
+pub trait Lookups {
+    /// The inbox state of `sender`'s message `msg_id`, if recorded.
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String>;
+
+    /// The status of the group `group_id`, if this instance holds it.
+    fn group_status(&self, group_id: &str) -> Option<String>;
+
+    /// Whether a join this instance started may still complete.
+    fn may_join(&self) -> bool;
+}
+
+fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
+    env.get(key).and_then(Value::as_str)
+}
+
+/// Where `env` goes (`_handle_env_inner`).
+#[must_use]
+pub fn route(env: &Value, lookups: &dyn Lookups) -> Route {
+    if let Some(problem) = envelope::problem(env) {
+        return Route::Malformed(problem);
+    }
+    // Well formed: the ids and the kind are strings. A Welcome, a join
+    // request and a knock are keyed in their own key spaces.
+    let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
+    if let Some(state) = lookups.inbox_state(&sender, &msg_id) {
+        return Route::Recorded(state);
+    }
+    match text(env, "kind").unwrap_or_default() {
+        "knock" => Route::Knock,
+        "join_request" => Route::JoinRequest,
+        "welcome_wrapped" => Route::Welcome,
+        "application" | "commit" | "proposal" => {
+            let group_id = text(env, "group_id").unwrap_or_default();
+            match lookups.group_status(group_id) {
+                Some(status) if status == "active" => Route::Group(group_id.to_owned()),
+                None if lookups.may_join() => Route::Park(group_id.to_owned()),
+                _ => Route::Dropped,
+            }
+        }
+        _ => Route::Dropped,
+    }
+}
+
+/// What the checks before the core make of a group message
+/// (`Engine._on_group_message`, up to `client.process`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeforeCore {
+    /// Its ciphertext doesn't decode: malformed (`ct`).
+    Malformed,
+    /// Its MLS header doesn't parse: the core refused it.
+    Rejected,
+    /// Its envelope disagrees with its header, and it isn't a commit or the
+    /// kinds disagree (`kind_mismatch`): acked with no inbox row, and
+    /// `relay_misbehaviour` ([`header_cause`]).
+    Dropped {
+        /// Why: the mismatch.
+        reason: &'static str,
+        /// A `commit` envelope at this instance's epoch whose content is
+        /// no commit (`kind_mismatch`): the relay accepted it as one and
+        /// moved on, and no member can merge it, so the group is also marked
+        /// out of sync (`kind_mismatch`, [`kind_mismatch_cause`]). One
+        /// for an earlier epoch is only the alert.
+        out_of_sync: bool,
+    },
+    /// A message other than a commit, sealed in an epoch after the one this
+    /// instance holds: acked with no inbox row, and the group marked out of
+    /// sync (`epoch_ahead`, [`epoch_ahead_cause`]).
+    EpochAhead,
+    /// A proposal whose epoch isn't the group's: acked with no inbox row,
+    /// acked, and `relay_misbehaviour` (`epoch_mismatch`). `flagged`: its
+    /// header, a commit's, named another group, reported first.
+    OutOfEpoch {
+        /// Whether `group_mismatch` is reported first.
+        flagged: bool,
+    },
+    /// Processed by the core. `flagged`: a commit whose header names
+    /// another group, reported (`relay_misbehaviour`, `group_mismatch`)
+    /// before the core refuses it.
+    Process {
+        /// The ciphertext.
+        ct: Vec<u8>,
+        /// Whether `group_mismatch` is reported first.
+        flagged: bool,
+        /// The sender the core checks the MLS sender against (SPEC §7.1).
+        sender: String,
+    },
+}
+
+/// How a group envelope disagrees with its MLS header, or `None`
+/// (`_header_mismatch`).
+fn header_mismatch(env: &Value, group_id: &[u8], head: &MessageHeader) -> Option<&'static str> {
+    if head.group_id != group_id {
+        return Some("group_mismatch");
+    }
+    let content = match head.content_type {
+        MessageKind::Application => "application",
+        MessageKind::Proposal => "proposal",
+        MessageKind::Commit => "commit",
+    };
+    if text(env, "kind") != Some(content) {
+        // The relay queues by kind (a handshake message may use its
+        // reserve, SPEC §8.3) and can't see the content: they must agree.
+        return Some("kind_mismatch");
+    }
+    (env.get("epoch").and_then(Value::as_u64) != Some(head.epoch)).then_some("epoch_mismatch")
+}
+
+/// The checks before the core (`_dropped_before_core`), for a message of
+/// the group `group_id` (its id's bytes) at `group_epoch`, the epoch this
+/// instance holds: the store's group row's epoch (`GroupRow.epoch`), not
+/// the core's, as the Python compares against and names in causes, with
+/// `peek` reading the unprotected MLS header and
+/// `core_epoch` the group's epoch in the core (asked only for a proposal).
+pub fn before_core<E>(
+    env: &Value,
+    group_id: &[u8],
+    group_epoch: u64,
+    peek: impl FnOnce(&[u8]) -> Result<MessageHeader, E>,
+    core_epoch: impl Fn() -> u64,
+) -> BeforeCore {
+    // SPEC §7.1: canonical unpadded base64url, nothing else.
+    let Ok(ct) = b64_decode(text(env, "ct").unwrap_or_default(), "ct") else {
+        return BeforeCore::Malformed;
+    };
+    // Peeking uses no key, so a dropped message consumes none.
+    let Ok(head) = peek(&ct) else {
+        return BeforeCore::Rejected;
+    };
+    let mismatch = header_mismatch(env, group_id, &head);
+    if let Some(reason) = mismatch
+        && (reason == "kind_mismatch" || head.content_type != MessageKind::Commit)
+    {
+        // An application message or a proposal is dropped unprocessed. So
+        // is a commit whose envelope names another kind: every member drops
+        // it, so nobody merges it. Any other commit is still processed
+        // (dropping an authenticated commit would fork this instance).
+        let moved = reason == "kind_mismatch"
+            && text(env, "kind") == Some("commit")
+            && env.get("epoch").and_then(Value::as_u64) == Some(core_epoch());
+        return BeforeCore::Dropped {
+            reason,
+            out_of_sync: moved,
+        };
+    }
+    // A commit of another group is reported here, and the core refuses it.
+    let flagged = mismatch == Some("group_mismatch");
+    if head.content_type != MessageKind::Commit && head.epoch > group_epoch {
+        // Sealed in an epoch after this instance's, so it missed the commit
+        // that started it (the relay delivers in order): not processed, no
+        // inbox row. A commit from ahead is refused by the core.
+        return BeforeCore::EpochAhead;
+    }
+    if text(env, "kind") == Some("proposal")
+        && env.get("epoch").and_then(Value::as_u64) != Some(core_epoch())
+    {
+        return BeforeCore::OutOfEpoch { flagged };
+    }
+    BeforeCore::Process {
+        ct,
+        flagged,
+        sender: text(env, "sender").unwrap_or_default().to_owned(),
+    }
+}
+
+/// The alert's cause for a group envelope that disagrees with its MLS
+/// header (`header_mismatch/{group}/{mismatch}/{epoch}`, SPEC §7.1): from
+/// the group and the epoch this instance holds, never the message.
+#[must_use]
+pub fn header_cause(group_id: &str, mismatch: &str, epoch: u64) -> String {
+    format!("header_mismatch/{group_id}/{mismatch}/{epoch}")
+}
+
+/// The out-of-sync mark's cause for a `commit` envelope at this instance's
+/// epoch whose content is no commit
+/// (`out_of_sync/{group}/kind_mismatch/{epoch}`, the envelope's epoch).
+#[must_use]
+pub fn kind_mismatch_cause(group_id: &str, epoch: u64) -> String {
+    format!("out_of_sync/{group_id}/kind_mismatch/{epoch}")
+}
+
+/// The out-of-sync mark's cause for a message from an epoch ahead
+/// (`out_of_sync/{group}/epoch_ahead/{epoch}`), from the epoch this
+/// instance holds.
+#[must_use]
+pub fn epoch_ahead_cause(group_id: &str, epoch: u64) -> String {
+    format!("out_of_sync/{group_id}/epoch_ahead/{epoch}")
+}
+
+/// The alert's cause for a proposal of another epoch
+/// (`proposal_epoch/{group}/{epoch}`).
+#[must_use]
+pub fn proposal_cause(group_id: &str, epoch: u64) -> String {
+    format!("proposal_epoch/{group_id}/{epoch}")
+}
+
+/// What a message the core refused means (`_on_group_message`, around
+/// `client.process`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Another member's message under the envelope's sender (SPEC §7.1):
+    /// the core changed nothing; acked, `relay_misbehaviour`
+    /// (`sender_mismatch`) with this cause, and no inbox row, so the real
+    /// message may still come.
+    SenderMismatch {
+        /// `sender_mismatch/{group}/{epoch}`, from the epoch this instance
+        /// holds.
+        cause: String,
+    },
+    /// Any other refusal (`_rejected`).
+    Rejected,
+}
+
+/// What the core's refusal of kind `kind` means for a message of the group
+/// `group_id`, at the epoch this instance holds.
+#[must_use]
+pub fn refused(kind: Option<&str>, group_id: &str, epoch: u64) -> Refused {
+    if kind == Some("sender_mismatch") {
+        return Refused::SenderMismatch {
+            cause: format!("sender_mismatch/{group_id}/{epoch}"),
+        };
+    }
+    Refused::Rejected
+}
+
+/// The runtime's side of finishing a processed group message.
+pub trait Finishing {
+    /// The inbox state of `sender`'s message `msg_id`, if recorded.
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String>;
+
+    /// Finish what follows a recorded message's effects
+    /// (`_settle_recorded`, [`crate::settle::settle_recorded`]);
+    /// idempotent.
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()>;
+
+    /// Whether this instance holds the group and it is active.
+    fn group_active(&self, group_id: &str) -> bool;
+
+    /// In one transaction (`_apply`): record the message as dropped.
+    ///
+    /// # Errors
+    ///
+    /// The transaction's failure.
+    fn apply_dropped(&self, path: &str, env: &Value) -> Result<String, Failure>;
+
+    /// In one transaction (`_apply`): the message's effects (`_effects`);
+    /// the inbox state recorded.
+    ///
+    /// # Errors
+    ///
+    /// The effects' failure; they rolled back.
+    fn apply_effects(&self, path: &str, env: &Value, from_relay: bool) -> Result<String, Failure>;
+
+    /// The cached view follows the core again (`_refresh`), whatever fails.
+    fn refresh(&self, group_id: &str);
+
+    /// The message fails alone (`_fail_message`); the state recorded.
+    fn fail_message<'a>(
+        &'a self,
+        env: &'a Value,
+        failure: Failure,
+    ) -> BoxFuture<'a, Result<String, Failure>>;
+
+    /// Consume the message's journal entry (the core's refusals ignored).
+    ///
+    /// # Errors
+    ///
+    /// Any other failure.
+    fn consume(&self, env: &Value) -> Result<(), Failure>;
+
+    /// Wake the delivery workers.
+    fn wake_delivery(&self);
+
+    /// Whether the group's pending messages are past their limits.
+    fn pending_over(&self, group_id: &str) -> bool;
+
+    /// Keep the relay's copy of the message until later.
+    fn mark_unacked(&self, sender: &str, msg_id: &str);
+
+    /// Ack the relay's copy.
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
+
+    /// Tell whoever waits on the runtime that something happened.
+    fn pulse(&self);
+}
+
+/// A message is recorded in `state`: the relay's copy can go, unless it is
+/// pending while its group's pending messages are past their limits; then
+/// it stays at the relay until delivered or drained (`_ack_recorded`).
+pub async fn ack_recorded<F: Finishing + ?Sized>(
+    f: &F,
+    sender: &str,
+    msg_id: &str,
+    group_id: Option<&str>,
+    state: Option<&str>,
+) {
+    if state == Some("pending")
+        && let Some(group_id) = group_id
+        && f.pending_over(group_id)
+    {
+        f.mark_unacked(sender, msg_id);
+        f.wake_delivery();
+        return;
+    }
+    f.ack(msg_id).await;
+}
+
+/// Record what a processed group message means, once, then consume its
+/// journal entry and ack the relay (`Engine._finish`, ADR-004). The inbox
+/// row is written in the same transaction as every other effect, so it
+/// marks the entry as applied: a replay after a crash that followed that
+/// transaction only consumes the entry.
+///
+/// # Errors
+///
+/// A transient failure of the effects (the entry stays pending: retried,
+/// or replayed), or one recording the message failed.
+pub async fn finish<F: Finishing + ?Sized>(
+    f: &F,
+    env: &Value,
+    from_relay: bool,
+    path: &str,
+) -> Result<(), Failure> {
+    let (group_id, sender, msg_id) = (
+        text(env, "group_id").unwrap_or_default(),
+        text(env, "sender").unwrap_or_default(),
+        text(env, "msg_id").unwrap_or_default(),
+    );
+    let mut state = f.inbox_state(sender, msg_id);
+    if state.is_some() {
+        f.settle_recorded(env).await;
+    } else if !f.group_active(group_id) {
+        state = Some(f.apply_dropped(path, env)?);
+    } else {
+        state = Some(match f.apply_effects(path, env, from_relay) {
+            Ok(state) => state,
+            Err(failure) => {
+                // The effects rolled back, but the cached view must follow
+                // the core now: local decisions use it.
+                f.refresh(group_id);
+                if matches!(failure.kind, Kind::Transient | Kind::WaitsUnbounded) {
+                    return Err(failure);
+                }
+                // It would fail the same way on every retry and replay.
+                f.fail_message(env, failure).await?
+            }
+        });
+    }
+    f.consume(env)?;
+    if state.as_deref() == Some("pending") {
+        f.wake_delivery();
+    }
+    if from_relay {
+        ack_recorded(f, sender, msg_id, Some(group_id), state.as_deref()).await;
+    }
+    f.pulse();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct None_;
+
+    impl Lookups for None_ {
+        fn inbox_state(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn group_status(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn may_join(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_group_message_for_a_group_not_held_and_no_join_is_dropped() {
+        let env = serde_json::json!({"v": 0, "kind": "proposal", "msg_id": "m",
+            "sender": "s", "ct": "", "group_id": "g", "epoch": 1});
+        assert_eq!(route(&env, &None_), Route::Dropped);
+    }
+}

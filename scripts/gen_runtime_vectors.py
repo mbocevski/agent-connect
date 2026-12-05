@@ -25,7 +25,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
 import agentconnect_core as ac
 from agentconnect.backoff import Backoff
@@ -76,6 +76,23 @@ JSON_OUT = ROOT / "testdata" / "runtime-json.json"
 BASE64URL_OUT = ROOT / "testdata" / "base64url.json"
 CONFIG_OUT = ROOT / "testdata" / "runtime-config.json"
 INBOX_OUT = ROOT / "testdata" / "runtime-inbox.json"
+EVENTS_OUT = ROOT / "testdata" / "runtime-events.json"
+QUEUE_OUT = ROOT / "testdata" / "runtime-queue.json"
+INBOUND_OUT = ROOT / "testdata" / "runtime-inbound.json"
+ENVELOPES_OUT = ROOT / "testdata" / "runtime-envelopes.json"
+JOURNAL_OUT = ROOT / "testdata" / "runtime-journal.json"
+BARE_OUT = ROOT / "testdata" / "runtime-bare.json"
+RECEIVE_OUT = ROOT / "testdata" / "runtime-receive.json"
+SETTLE_OUT = ROOT / "testdata" / "runtime-settle.json"
+EFFECTS_OUT = ROOT / "testdata" / "runtime-effects.json"
+MAKE_OUT = ROOT / "testdata" / "runtime-make.json"
+DELIVER_OUT = ROOT / "testdata" / "runtime-deliver.json"
+EMIT_OUT = ROOT / "testdata" / "runtime-emit.json"
+NOTIFY_OUT = ROOT / "testdata" / "runtime-notify.json"
+RETENTION_OUT = ROOT / "testdata" / "runtime-retention.json"
+VIOLATIONS_OUT = ROOT / "testdata" / "runtime-violations.json"
+FORGET_OUT = ROOT / "testdata" / "runtime-forget.json"
+SAFETY_PURGE_OUT = ROOT / "testdata" / "runtime-safety-purge.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -1289,6 +1306,8 @@ def _json_case(text: str) -> dict[str, Any]:
         case["value"] = loads(text)
         # What the store writes for it (``json.dumps``' defaults).
         case["dumped"] = json.dumps(case["value"])
+        # ... and with its keys sorted, as the feed and the adapters' queue keep it.
+        case["dumped_sorted"] = json.dumps(case["value"], sort_keys=True)
     except ValueError:
         case["refused"] = True
     if text.startswith("{"):
@@ -1314,7 +1333,8 @@ def json_vectors() -> dict[str, Any]:
             "and paired surrogates, each alone, in an array and in an object, and in random "
             "documents. refused is true where loads refuses; otherwise value is what it parsed, "
             "and dumped is what json.dumps writes for it, as the store keeps JSON (key order, "
-            "separators, ASCII escapes, float spellings). inner is parse_inner's answer for an "
+            "separators, ASCII escapes, float spellings), dumped_sorted the same with sort_keys. "
+            "inner is parse_inner's answer for an "
             "object. The Rust runtime must answer the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
@@ -2038,6 +2058,2705 @@ def _inbox_op(  # noqa: PLR0911, PLR0912, PLR0915 - one branch per store call
     return {"op": "hops", "args": args, "result": store.inbox_hops(**args)}
 
 
+def _events_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        "events": [list(r) for r in db.execute("SELECT * FROM events ORDER BY seq")],
+        "event_acks": [
+            list(r) for r in db.execute("SELECT * FROM event_acks ORDER BY event_id, adapter")
+        ],
+        "kv": [
+            list(r)
+            for r in db.execute(
+                "SELECT key, value FROM kv WHERE key LIKE 'events/%' "
+                "OR key = 'schema/agent_seq' ORDER BY key"
+            )
+        ],
+    }
+
+
+EVENT_KINDS = ["member_joined", "epoch_changed", "message_held", "send_failed", "joined"]
+
+
+def _events_op(  # noqa: PLR0911, PLR0912 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on the events tables, with random arguments, and what
+    it answered."""
+    group = rng.choice([GROUP, "g2AAAAAAAAAAAAAAAAAAAA", None])
+    adapters = ["a", "b"]
+    event_id = f"e{rng.randint(0, 50)}"
+    hidden = rng.sample(EVENT_KINDS, rng.randint(0, 2))
+    after = rng.randint(0, 30)
+    limit = rng.choice([1, 5, 200])
+    op = rng.choice(
+        ["add"] * 8
+        + ["mark"] * 3
+        + [
+            "number",
+            "release",
+            "visible",
+            "unnotified",
+            "notified",
+            "mark_notified",
+            "purge",
+            "purged",
+            "restricted_purged",
+            "read",
+            "unnotified_groups",
+            "settle_unseen",
+            "unnotified_for",
+            "settle",
+            "marked",
+            "all",
+            "agent",
+            "restricted",
+            "reset_numbering",
+        ]
+    )
+    if op == "add":
+        data = {"n": rng.randint(0, 9), "x": _value(rng, 0, 2)}
+        args = {
+            "group_id": group,
+            "kind": rng.choice(EVENT_KINDS),
+            "data": json.dumps(data),  # as text: its key order is stored
+            "now": now,
+            "event_id": event_id,
+            "agent": rng.random() < 0.6,
+            "restricted": rng.random() < 0.3,
+        }
+        result = store.add_event(
+            group,
+            args["kind"],
+            data,
+            now,
+            event_id,
+            agent=args["agent"],
+            restricted=args["restricted"],
+        )
+        return {"op": op, "args": args, "result": result}
+    if op == "number":
+        store.number_agent_events(frozenset(hidden))
+        return {"op": op, "args": {"hidden": hidden}, "result": None}
+    if op == "reset_numbering":
+        store.kv_set("schema/agent_seq", "0")
+        return {"op": op, "args": {}, "result": None}
+    if op == "release":
+        args = {"group_id": group or GROUP, "hidden": hidden, "restricted": rng.random() < 0.3}
+        out = store.release_agent_events(
+            args["group_id"], frozenset(hidden), restricted=args["restricted"]
+        )
+        return {"op": op, "args": args, "result": out}
+    if op == "visible":
+        return {"op": op, "args": {"event_id": event_id}, "result": store.agent_visible(event_id)}
+    if op == "unnotified":
+        return {"op": op, "args": {}, "result": store.unnotified_events()}
+    if op == "notified":
+        args = {"event_id": event_id}
+        return {"op": op, "args": args, "result": store.event_notified(event_id)}
+    if op == "mark_notified":
+        store.mark_notified(event_id)
+        return {"op": op, "args": {"event_id": event_id}, "result": None}
+    if op == "purge":
+        args = {"before": now - rng.randint(0, 200), "keep": rng.choice([3, 10, 1000])}
+        store.events_purge(**args)
+        return {"op": op, "args": args, "result": None}
+    if op == "purged":
+        return {"op": op, "args": {}, "result": list(store.events_purged())}
+    if op == "restricted_purged":
+        return {"op": op, "args": {}, "result": store.restricted_purged()}
+    if op == "read":
+        store.events_read(after)
+        return {"op": op, "args": {"seq": after}, "result": None}
+    if op == "unnotified_groups":
+        return {"op": op, "args": {}, "result": sorted(store.unnotified_groups(), key=str)}
+    if op == "settle_unseen":
+        return {"op": op, "args": {}, "result": store.settle_unseen_events()}
+    if op == "unnotified_for":
+        args = {"group_id": group, "adapter": rng.choice(adapters), "limit": limit}
+        return {"op": op, "args": args, "result": store.unnotified_for(**args)}
+    if op == "settle":
+        args = {"group_id": group, "targets": rng.sample(adapters, rng.randint(0, 2))}
+        return {"op": op, "args": args, "result": store.settle_events(**args)}
+    if op == "marked":
+        args = {"event_id": event_id, "adapter": rng.choice(adapters)}
+        return {"op": op, "args": args, "result": store.event_marked(**args)}
+    if op == "mark":
+        args = {"event_id": event_id, "adapter": rng.choice(adapters)}
+        store.mark_event(**args)
+        return {"op": op, "args": args, "result": None}
+    reader = {
+        "all": store.events,
+        "agent": store.agent_events,
+        "restricted": store.restricted_events,
+    }
+    args = {"after": after, "limit": limit, "group_id": group}
+    return {"op": op, "args": args, "result": reader[op](**args)}
+
+
+def events_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s event calls on a copy of the data-directory
+    fixture, for ``testdata/runtime-events.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 5)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            for i in range(400):
+                step = _events_op(rng, store, START + 10 * i)
+                if i % 25 == 24:
+                    step["tables"] = _events_tables(store)
+                steps.append(step)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _events_tables(store)})
+        finally:
+            store.close()
+    return {
+        "description": (
+            "The Python store's event calls (agentconnect.store: add_event, the agent's and the "
+            "restricted tier's sequences, release_agent_events, notification and per-adapter "
+            "acks, events_purge and its marks, and the three readers) in a seeded random order "
+            "on a copy of testdata/data-dir/daemon.sqlite3: each call's arguments (an event's "
+            "data as its JSON text) and answer, and every 25 calls the rows of events, "
+            "event_acks and the events' kv keys as stored. The Rust store must answer and store "
+            "the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "steps": steps,
+    }
+
+
+def _queue_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        "adapter_events": [
+            list(r) for r in db.execute("SELECT * FROM adapter_events ORDER BY seq")
+        ],
+        "handled": [list(r) for r in db.execute("SELECT * FROM handled ORDER BY seq")],
+        "feed": [list(r) for r in db.execute("SELECT * FROM feed ORDER BY seq")],
+        "feed_restricted": [
+            list(r) for r in db.execute("SELECT * FROM feed_restricted ORDER BY seq")
+        ],
+        "kv": [
+            list(r)
+            for r in db.execute("SELECT key, value FROM kv WHERE key LIKE 'feed_%' ORDER BY key")
+        ],
+    }
+
+
+def _queue_payload(rng: random.Random, group: str | None, identity: str) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "sender": {"identity": identity, "instance_id": rng.choice(["i1", "i2", "i3"])},
+        "x": _value(rng, 0, 2),
+    }
+    if group is not None:
+        payload["group"] = {"id": group, "name": "g"}
+    return payload
+
+
+def _queue_op(  # noqa: PLR0911, PLR0912 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on the delivery queue, the handled ids or a feed,
+    with random arguments, and what it answered."""
+    group = rng.choice([GROUP, "g2AAAAAAAAAAAAAAAAAAAA", None])
+    adapter = rng.choice(["a", "b"])
+    identity = rng.choice(["ac:v0:alice", "ac:v0:bob"])
+    instances = rng.choice([None, ["i1"], ["i2", "i3"]])
+    audience = rng.choice(["agent", "restricted"])
+    key = f"k{rng.randint(0, 40)}"
+    seqs = [s for (s,) in store._db.execute("SELECT seq FROM adapter_events")] or [0]
+    seq = rng.choice([*seqs, max(seqs) + 1])
+    keep = rng.choice([4, 10_000])
+    op = rng.choice(
+        ["add"] * 6
+        + ["feed_add"] * 6
+        + [
+            "of",
+            "groups",
+            "done",
+            "rows",
+            "withdraw",
+            "finish",
+            "handled_has",
+            "handled_add",
+            "feed_purge",
+            "feed_purged",
+            "feed_withdraw",
+            "feed_since",
+            "feed_last",
+        ]
+    )
+    if op == "add":
+        payload = _queue_payload(rng, group, identity)
+        args = {
+            "adapter": adapter,
+            "event_id": key,
+            "payload": json.dumps(payload),
+            "keep": keep,
+            "addressed": rng.random() < 0.4,
+        }
+        result = store.adapter_event_add(adapter, key, payload, keep, addressed=args["addressed"])
+        return {"op": op, "args": args, "result": result}
+    if op == "of":
+        args = {"adapter": adapter, "group_id": group, "limit": rng.choice([1, 100])}
+        return {"op": op, "args": args, "result": store.adapter_events(**args)}
+    if op == "groups":
+        return {
+            "op": op,
+            "args": {"adapter": adapter},
+            "result": store.adapter_event_groups(adapter),
+        }
+    if op == "done":
+        store.adapter_event_done(seq)
+        return {"op": op, "args": {"seq": seq}, "result": None}
+    if op == "rows":
+        args = {
+            "adapter": adapter,
+            "group_id": group,
+            "skip": rng.sample(seqs, min(len(seqs), rng.randint(0, 2))),
+            "limit": rng.choice([1, 3, 100]),
+            "addressed": rng.random() < 0.4,
+            "before": rng.choice([None, seq]),
+        }
+        return {"op": op, "args": args, "result": store.queue_rows(**args)}
+    if op == "withdraw":
+        args = {"adapter": adapter, "group_id": group or GROUP, "identity": identity}
+        result = store.adapter_events_withdraw(**args, instances=instances)
+        return {"op": op, "args": {**args, "instances": instances}, "result": result}
+    if op == "finish":
+        args = {"adapter": adapter, "seq": seq}
+        return {"op": op, "args": args, "result": store.adapter_event_finish(**args)}
+    if op == "handled_has":
+        return {"op": op, "args": {"key": key}, "result": store.handled_has(key)}
+    if op == "handled_add":
+        args = {"key": key, "keep": rng.choice([3, 50])}
+        store.handled_add(**args)
+        return {"op": op, "args": args, "result": None}
+    if op == "feed_add":
+        payload = _queue_payload(rng, group, identity)
+        args = {
+            "audience": audience,
+            "key": key,
+            "group_id": group,
+            "payload": json.dumps(payload),
+            "now": now,
+            "keep": keep,
+        }
+        result = store.feed_add(key, group, payload, now, keep, audience=audience)
+        return {"op": op, "args": args, "result": result}
+    if op == "feed_purge":
+        args = {"audience": audience, "before": now - rng.randint(0, 100)}
+        return {
+            "op": op,
+            "args": args,
+            "result": store.feed_purge(args["before"], audience=audience),
+        }
+    if op == "feed_purged":
+        args = {"audience": audience}
+        return {"op": op, "args": args, "result": store.feed_purged(audience=audience)}
+    if op == "feed_withdraw":
+        args = {"audience": audience, "group_id": group or GROUP, "identity": identity}
+        result = store.feed_withdraw(args["group_id"], identity, instances, audience=audience)
+        return {"op": op, "args": {**args, "instances": instances}, "result": result}
+    if op == "feed_since":
+        args = {
+            "audience": audience,
+            "after": rng.randint(0, 20),
+            "group_id": group,
+            "limit": rng.choice([1, 100]),
+        }
+        result = store.feed_since(args["after"], group, args["limit"], audience=audience)
+        return {"op": op, "args": args, "result": result}
+    return {
+        "op": "feed_last",
+        "args": {"audience": audience},
+        "result": store.feed_last(audience=audience),
+    }
+
+
+def queue_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s delivery queue, handled ids and feeds on a
+    copy of the data-directory fixture, for ``testdata/runtime-queue.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 6)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            for i in range(400):
+                step = _queue_op(rng, store, START + 10 * i)
+                if i % 25 == 24:
+                    step["tables"] = _queue_tables(store)
+                steps.append(step)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _queue_tables(store)})
+        finally:
+            store.close()
+    return {
+        "description": (
+            "The Python store's in-process adapters' queue (adapter_event_add, queue_rows, "
+            "adapter_events_withdraw, adapter_event_finish and the rest), its handled ids, and "
+            "each audience's SSE feed (feed_add, feed_purge, feed_withdraw, feed_since, "
+            "feed_last) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: "
+            "each call's arguments (a payload as its JSON text) and answer, and every 25 calls "
+            "the rows of adapter_events, handled, feed, feed_restricted and the feeds' kv keys "
+            "as stored. The Rust store must answer and store the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "steps": steps,
+    }
+
+
+def _envelope_base(rng: random.Random, kind: str) -> dict[str, Any]:
+    env: dict[str, Any] = {
+        "v": 0,
+        "kind": kind,
+        "msg_id": "m" * rng.choice([1, 8, 64]),
+        "sender": "ac:v0:" + "a" * rng.choice([1, 8]),
+        "ct": "Y3Q",
+    }
+    if kind == "knock":
+        env["door_id"] = b64(bytes(rng.getrandbits(8) for _ in range(16)))
+        return env
+    if kind != "join_request" or rng.random() < 0.5:
+        env["group_id"] = "g" * rng.choice([1, 8, 64])
+    if kind in ("commit", "proposal", "application"):
+        env["epoch"] = rng.randint(0, 2**40)
+    if rng.random() < 0.4:
+        env["to"] = ["t" * rng.choice([1, 64]) for _ in range(rng.randint(0, 2))]
+    if kind == "commit" and rng.random() < 0.5:
+        env["routing"] = {k: ["r"] for k in rng.sample(["add", "remove"], rng.randint(0, 2))}
+    return env
+
+
+ENVELOPE_ODD_VALUES: list[Any] = [
+    None,
+    True,
+    False,
+    0,
+    -1,
+    1,
+    0.0,
+    1.5,
+    "",
+    "x",
+    "x" * 64,
+    "x" * 65,
+    "é" * 64,
+    "é" * 65,
+    [],
+    ["x"],
+    [""],
+    ["x" * 65],
+    [1],
+    {},
+    {"add": ["x"]},
+    {"add": "x"},
+    {"remove": [1]},
+    {"other": 1},
+    2**63,
+    "AAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAB",
+    "AAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAA+A",
+    "AAAAAAAAAAAAAAAAAAAA=A",
+]
+
+
+def envelope_vectors() -> dict[str, Any]:
+    """``Engine._envelope_problem`` on envelopes of each kind, each field
+    swapped for odd values and removed, and random envelopes, for
+    ``testdata/runtime-envelopes.json``."""
+    from agentconnect.runtime.engine import _envelope_problem  # noqa: PLC0415 - the vectors' subject
+
+    rng = random.Random(SEED + 7)  # noqa: S311 - test vectors, not secrets
+    kinds = sorted(
+        ["commit", "proposal", "application", "welcome_wrapped", "join_request", "knock"]
+    )
+    fields = ["v", "kind", "msg_id", "sender", "ct", "door_id", *GROUP_FIELDS_ALL]
+    envs: list[Any] = []
+    for kind in [*kinds, "other"]:
+        base = _envelope_base(rng, kind if kind != "other" else "commit")
+        if kind == "other":
+            base["kind"] = "other"
+        envs.append(base)
+        for f in fields:
+            envs.append({k: v for k, v in base.items() if k != f})
+            envs.extend({**base, f: value} for value in _odd_values(f))
+    for _ in range(150):
+        env = _envelope_base(rng, rng.choice(kinds))
+        for _ in range(rng.randint(0, 2)):
+            f = rng.choice(fields)
+            env[f] = rng.choice(_odd_values(f))
+        envs.append(env)
+    return {
+        "description": (
+            "Engine._envelope_problem, why a delivered envelope is malformed (SPEC 7.1), on "
+            "envelopes of each kind with each field removed or swapped for odd values (types, "
+            "lengths in characters, ids that aren't canonical base64url of 16 bytes) and on "
+            "random envelopes: problem is the reason, or null. The Rust runtime must answer the "
+            "same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "envelopes": [{"env": e, "problem": _envelope_problem(e)} for e in envs],
+        "senders": _sender_vectors(),
+    }
+
+
+def _sender_vectors() -> list[dict[str, Any]]:
+    """The key spaces (SPEC 7.1): what ``inbox_sender``,
+    ``unchecked_sender`` and ``journal_key`` make of an envelope of each
+    kind, and of one with no kind."""
+    from agentconnect.runtime.engine import (  # noqa: PLC0415
+        ENVELOPE_KINDS,
+        inbox_sender,
+        journal_key,
+        unchecked_sender,
+    )
+
+    envs: list[dict[str, Any]] = [
+        {"kind": kind, "sender": "ac:v0:s", "msg_id": "m"}
+        for kind in [*sorted(ENVELOPE_KINDS), "other"]
+    ]
+    envs.append({"sender": "ac:v0:s", "msg_id": "m"})
+    return [
+        {
+            "env": env,
+            "inbox_sender": inbox_sender(env),
+            "unchecked_sender": unchecked_sender(env),
+            "journal_key": journal_key(inbox_sender(env), str(env["msg_id"])),
+        }
+        for env in envs
+    ]
+
+
+GROUP_FIELDS_ALL = ["group_id", "epoch", "to", "routing"]
+
+
+def _replay_step(context: bytes, welcome: bool, key: str = "k") -> dict[str, Any]:
+    """What ``Engine._replay_entry`` does with an entry: the call it makes,
+    and its arguments, recorded by a stand-in engine."""
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    done: list[dict[str, Any]] = []
+
+    async def finish_knock(env: dict[str, Any], knock_id: str, _gid: bytes, *, sender: str) -> None:
+        done.append({"knock_welcome": {"env": env, "knock_id": knock_id, "sender": sender}})
+
+    async def finish_welcome(
+        env: dict[str, Any], invite_id: str, _gid: bytes, *, sender: str
+    ) -> None:
+        done.append({"welcome": {"env": env, "invite_id": invite_id, "sender": sender}})
+
+    async def finish(
+        env: dict[str, Any], event: dict[str, Any], *, from_relay: bool, path: str
+    ) -> None:
+        if event.get("replayed") is not True:
+            raise ValueError(event)
+        done.append({"message": {"env": env, "from_relay": from_relay, "path": path}})
+
+    engine = SimpleNamespace(
+        client=SimpleNamespace(journal_consume=lambda *_: done.append({"drop": True})),
+        knocks=SimpleNamespace(finish_welcome=finish_knock),
+        _finish_welcome=finish_welcome,
+        _finish=finish,
+    )
+    entry = {"key": key, "welcome": welcome, "group_id": b"g", "context": context, "event": {}}
+    asyncio.run(Engine._replay_entry(cast("Engine", engine), entry))
+    if len(done) != 1:
+        raise ValueError(done)
+    return done[0]
+
+
+def journal_vectors() -> dict[str, Any]:
+    """``Engine._replay_entry``'s reading of journal contexts, for
+    ``testdata/runtime-journal.json``."""
+    from agentconnect.runtime.engine import journal_context  # noqa: PLC0415
+
+    rng = random.Random(SEED + 8)  # noqa: S311 - test vectors, not secrets
+    texts: list[str] = []
+    for kind in ["application", "commit", "welcome_wrapped", "join_request", "knock"]:
+        env = _envelope_base(rng, kind)
+        for from_relay in (True, False):
+            texts.append(journal_context(env, from_relay=from_relay).decode())
+            texts.append(journal_context(env, from_relay=from_relay, invite_id="inv").decode())
+            texts.append(journal_context(env, from_relay=from_relay, knock_id="kn").decode())
+    base = json.loads(texts[0])
+    odd: list[Any] = [True, False, None, 0, 1, 2.5, "", "x", [], ["x"], {}, {"a": 1}]
+    for value in odd:
+        texts.append(json.dumps({**base, "from_relay": value}))
+        texts.append(json.dumps({**base, "invite_id": value}))
+        texts.append(json.dumps({**base, "knock_id": value}))
+        texts.append(json.dumps({**base, "env": value}))
+    texts.append(json.dumps({k: v for k, v in base.items() if k != "from_relay"}))
+    texts.append(json.dumps({k: v for k, v in base.items() if k != "env"}))
+    texts.append(json.dumps({**base, "env": {**base["env"], "kind": "other"}}))
+    texts.append(json.dumps({**base, "env": {**base["env"], "ct": 5}}))
+    texts += ["[]", "1", "null", "{", "NaN", '{"env": {}}', "[1e400]"]
+    cases = []
+    for text in texts:
+        for welcome in (False, True):
+            if (
+                any(isinstance(json.loads(text).get(f), list | dict) for f in ("invite_id",))
+                if text.startswith("{") and _parses(text)
+                else False
+            ):
+                continue  # str() of a list or an object: no runtime writes one there
+            for key in _entry_keys(text) if welcome else ["k"]:
+                cases.append(
+                    {
+                        "context": text,
+                        "welcome": welcome,
+                        "key": key,
+                        "step": _replay_step(text.encode(), welcome, key),
+                    }
+                )
+    return {
+        "description": (
+            "Engine._replay_entry's reading of a journal entry's context (ADR-004): contexts "
+            "journal_context writes for envelopes of each kind, from the relay or confirmed, "
+            "with an invite or a knock, and contexts with each field swapped for odd values or "
+            "missing, and ones that aren't JSON objects; for a Welcome's entry and a message's. "
+            "step is the call it made: drop (the entry consumed), knock_welcome, welcome or "
+            "message, with the arguments it passed. The Rust runtime must read them the same "
+            "(ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "contexts": cases,
+    }
+
+
+def _entry_keys(text: str) -> list[str]:
+    """The keys a Welcome's entry is tried under: one no runtime writes,
+    the envelope's own (``inbox_sender``) and an older daemon's (the
+    envelope's sender alone, ``entry_sender``'s legacy case)."""
+    from agentconnect.runtime.engine import inbox_sender, journal_key  # noqa: PLC0415
+
+    keys = ["k"]
+    ctx = json.loads(text) if _parses(text) else None
+    env = ctx.get("env") if isinstance(ctx, dict) else None
+    if isinstance(env, dict):
+        msg_id = str(env.get("msg_id"))
+        keys.append(journal_key(inbox_sender(env), msg_id))
+        keys.append(journal_key(str(env.get("sender")), msg_id))
+    return list(dict.fromkeys(keys))
+
+
+def _receive_calls(
+    env: dict[str, Any], inbox_state: str | None, group_status: str | None, may_join: bool
+) -> list[str]:
+    """The engine calls ``Engine._handle_env_inner`` makes for ``env``, in
+    order, recorded by a stand-in engine answering the three lookups."""
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    calls: list[str] = []
+
+    def call(name: str) -> Any:
+        async def record(*_args: Any) -> None:
+            calls.append(name)
+
+        return record
+
+    async def malformed(_env: dict[str, Any], problem: str) -> None:
+        calls.append(f"malformed:{problem}")
+
+    async def ack_recorded(_s: str, _m: str, _g: Any, state: str) -> None:
+        calls.append(f"ack_recorded:{state}")
+
+    async def settle(_env: dict[str, Any]) -> None:
+        calls.append("settle")
+
+    async def ack(_msg_id: str) -> None:
+        calls.append("ack")
+
+    async def on_group(group: Any, _env: dict[str, Any]) -> None:
+        calls.append(f"group:{group.group_id}")
+
+    def record_inbox(_s: str, _m: str, _g: Any, state: str, _now: int) -> None:
+        calls.append(f"record_inbox:{state}")
+
+    def group(gid: str) -> Any:
+        return None if group_status is None else SimpleNamespace(group_id=gid, status=group_status)
+
+    engine = SimpleNamespace(
+        _malformed=malformed,
+        _settle_recorded=settle,
+        _ack_recorded=ack_recorded,
+        _ack=ack,
+        now=lambda: START,
+        knocks=SimpleNamespace(on_knock=call("knock")),
+        _on_join_request=call("join_request"),
+        _on_welcome_env=call("welcome"),
+        _may_join=lambda: may_join,
+        _park=lambda gid, _env: calls.append(f"park:{gid}"),
+        _on_group_message=on_group,
+        store=SimpleNamespace(
+            inbox_state=lambda s, _m: calls.append(f"inbox_state:{s}") or inbox_state,
+            group=group,
+            record_inbox=record_inbox,
+        ),
+    )
+    asyncio.run(Engine._handle_env_inner(cast("Engine", engine), env))
+    return calls
+
+
+def _before_core_calls(
+    env: dict[str, Any],
+    head: dict[str, Any] | None,
+    core_epoch: int,
+    core_error: str | None = None,
+) -> list[str]:
+    """The engine calls ``Engine._on_group_message`` makes up to and around
+    ``client.process``, with the MLS header peek answering ``head`` (``None``:
+    it fails), recorded by a stand-in engine."""
+    import asyncio  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    import agentconnect_core as ac  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    calls: list[str] = []
+
+    def peek(_ct: bytes) -> dict[str, Any]:
+        if head is None:
+            raise ac.AgentConnectError("unparsable")
+        return {**head, "group_id": bytes.fromhex(head["group_id"])}
+
+    async def malformed(_env: dict[str, Any], problem: str) -> None:
+        calls.append(f"malformed:{problem}")
+
+    async def rejected(_g: str, _env: dict[str, Any], _e: Exception) -> None:
+        calls.append("rejected")
+
+    async def ack(_m: str) -> None:
+        calls.append("ack")
+
+    async def emit(_g: Any, kind: str, *, cause: str | None = None, **data: Any) -> None:
+        calls.append(f"emit:{kind}:{data.get('reason')}:{cause}")
+
+    def process(_gid: bytes, ct: bytes, **kw: Any) -> dict[str, Any]:
+        calls.append(f"process:{ct.hex()}:{kw['sender']}")
+        if core_error is not None:
+            error = ac.AgentConnectError(core_error)
+            error.kind = core_error
+            raise error
+        return {}
+
+    async def finish(*_a: Any, **_kw: Any) -> None:
+        calls.append("finish")
+
+    def record_inbox(_s: str, _m: str, _g: Any, state: str, _now: int) -> None:
+        calls.append(f"record_inbox:{state}")
+
+    async def mark_out_of_sync(_g: str, reason: str, *, cause: str | None = None) -> None:
+        calls.append(f"out_of_sync:{reason}:{cause}")
+
+    engine = SimpleNamespace(
+        mark_out_of_sync=mark_out_of_sync,
+        _malformed=malformed,
+        _rejected=rejected,
+        _ack=ack,
+        emit=emit,
+        now=lambda: START,
+        _core_epoch=lambda _gid: core_epoch,
+        failpoints=SimpleNamespace(hit=lambda _n: None),
+        client=SimpleNamespace(process=process),
+        _finish=finish,
+        store=SimpleNamespace(record_inbox=record_inbox),
+    )
+    engine._dropped_before_core = MethodType(Engine._dropped_before_core, engine)
+    engine._labelled_commit_moved_the_relay = MethodType(
+        Engine._labelled_commit_moved_the_relay, engine
+    )
+    group = SimpleNamespace(group_id=env["group_id"], epoch=core_epoch)
+    with mock.patch.object(ac, "peek_header", peek):
+        asyncio.run(Engine._on_group_message(cast("Engine", engine), cast("Any", group), env))
+    return calls
+
+
+def before_core_vectors(rng: random.Random) -> list[dict[str, Any]]:
+    """The checks before the core, for ``testdata/runtime-receive.json``."""
+    gid = bytes(rng.getrandbits(8) for _ in range(16))
+    other = bytes(rng.getrandbits(8) for _ in range(16))
+    cases = []
+    for kind in ("application", "proposal", "commit"):
+        for ct in ("Y3Q", "AAA", "A", "é", "Y3!Q"):
+            for head_kind in (None, "application", "proposal", "commit"):
+                for head_gid in (gid, other):
+                    for head_epoch in (5, 6):
+                        for core_epoch in (5, 4):
+                            env = {
+                                "v": 0,
+                                "kind": kind,
+                                "msg_id": "m",
+                                "sender": "s",
+                                "group_id": b64(gid),
+                                "epoch": 5,
+                                "ct": ct,
+                            }
+                            head = (
+                                None
+                                if head_kind is None
+                                else {
+                                    "group_id": head_gid.hex(),
+                                    "epoch": head_epoch,
+                                    "content_type": head_kind,
+                                }
+                            )
+                            cases.append(
+                                {
+                                    "env": env,
+                                    "head": head,
+                                    "core_epoch": core_epoch,
+                                    "calls": _before_core_calls(env, head, core_epoch),
+                                }
+                            )
+                            if head_kind is None:
+                                break
+                        if head_kind is None:
+                            break
+    # A commit-labelled envelope whose content is no commit, at an epoch
+    # before the core's (the relay replaying old relabelled traffic: only the
+    # alert) and at the core's (the relay moved past every member).
+    for core_epoch in (5, 4):
+        for head_kind in ("application", "proposal"):
+            env = {
+                "v": 0,
+                "kind": "commit",
+                "msg_id": "m",
+                "sender": "s",
+                "group_id": b64(gid),
+                "epoch": 4,
+                "ct": "Y3Q",
+            }
+            head = {"group_id": gid.hex(), "epoch": 4, "content_type": head_kind}
+            cases.append(
+                {
+                    "env": env,
+                    "head": head,
+                    "core_epoch": core_epoch,
+                    "calls": _before_core_calls(env, head, core_epoch),
+                }
+            )
+    # The core refuses a message that passed the checks: another member's
+    # message under the envelope's sender (SPEC 7.1), or any other refusal.
+    for kind in ("application", "proposal", "commit"):
+        for core_error in ("sender_mismatch", "unauthorized"):
+            env = {
+                "v": 0,
+                "kind": kind,
+                "msg_id": "m",
+                "sender": "s",
+                "group_id": b64(gid),
+                "epoch": 5,
+                "ct": "Y3Q",
+            }
+            head = {"group_id": gid.hex(), "epoch": 5, "content_type": kind}
+            cases.append(
+                {
+                    "env": env,
+                    "head": head,
+                    "core_epoch": 5,
+                    "core_error": core_error,
+                    "calls": _before_core_calls(env, head, 5, core_error),
+                }
+            )
+    return cases
+
+
+def _finish_calls(
+    recorded: str | None,
+    group_status: str | None,
+    outcome: str,
+    *,
+    from_relay: bool,
+    pending_over: bool,
+) -> list[str]:
+    """The engine calls ``Engine._finish`` makes (with the real
+    ``_ack_recorded``), recorded by a stand-in engine. ``outcome`` is the
+    state the effects record, or ``transient``/``fails`` for their failure."""
+    import asyncio  # noqa: PLC0415
+    import contextlib  # noqa: PLC0415
+    import functools  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine, TransientError  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    async def apply(_path: str, body: Any) -> str:
+        calls.append("apply")
+        return str(await body())
+
+    async def effects(*_a: Any, **_kw: Any) -> str:
+        calls.append("effects")
+        if outcome == "transient":
+            raise TransientError("g", "x")
+        if outcome == "fails":
+            raise ValueError("x")
+        return outcome
+
+    async def settle(_env: dict[str, Any]) -> None:
+        calls.append("settle")
+
+    async def fail_message(_env: Any, e: Exception, _event: Any) -> str:
+        calls.append(f"fail_message:{type(e).__name__}")
+        return "failed"
+
+    async def ack(_m: str) -> None:
+        calls.append("ack")
+
+    def record_inbox(_s: str, _m: str, _g: Any, state: str, _now: int) -> None:
+        calls.append(f"record_inbox:{state}")
+
+    def group(_g: str) -> Any:
+        return None if group_status is None else SimpleNamespace(group_id="g", status=group_status)
+
+    engine = SimpleNamespace(
+        store=SimpleNamespace(
+            inbox_state=lambda _s, _m: recorded,
+            group=group,
+            record_inbox=record_inbox,
+            mark_unacked=lambda _s, _m: calls.append("mark_unacked"),
+        ),
+        _settle_recorded=settle,
+        _causing=lambda _scope: contextlib.nullcontext(),
+        _apply=apply,
+        _effects=effects,
+        _refresh=lambda _g: calls.append("refresh"),
+        _fail_message=fail_message,
+        client=SimpleNamespace(journal_consume=lambda *_: calls.append("consume")),
+        failpoints=SimpleNamespace(hit=lambda _n: None),
+        _delivery_wake=SimpleNamespace(set=lambda: calls.append("wake")),
+        _pending_over=lambda _g: pending_over,
+        _ack=ack,
+        _pulse=lambda: calls.append("pulse"),
+        now=lambda: START,
+    )
+    engine._ack_recorded = functools.partial(Engine._ack_recorded, cast("Engine", engine))
+    env = {"group_id": "Zw", "sender": "s", "msg_id": "m"}
+    try:
+        asyncio.run(
+            Engine._finish(cast("Engine", engine), env, {}, from_relay=from_relay, path="receive")
+        )
+    except TransientError:
+        calls.append("raised")
+    return calls
+
+
+def finish_vectors() -> list[dict[str, Any]]:
+    """``Engine._finish`` across its inputs, for ``testdata/runtime-receive.json``."""
+    cases = []
+    for recorded in (None, "done", "pending"):
+        for group_status in (None, "left", "active"):
+            for outcome in ("pending", "done", "dropped", "transient", "fails"):
+                for from_relay in (True, False):
+                    for pending_over in (False, True):
+                        calls = _finish_calls(
+                            recorded,
+                            group_status,
+                            outcome,
+                            from_relay=from_relay,
+                            pending_over=pending_over,
+                        )
+                        cases.append(
+                            {
+                                "recorded": recorded,
+                                "group_status": group_status,
+                                "outcome": outcome,
+                                "from_relay": from_relay,
+                                "pending_over": pending_over,
+                                "calls": calls,
+                            }
+                        )
+    return cases
+
+
+def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:  # noqa: PLR0915
+    """The calls ``Engine._effects`` makes for one case, and the state it
+    returns, recorded by a stand-in engine answering from the case."""
+    import asyncio  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.policy import Decision, Verdict  # noqa: PLC0415
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    async def emit(_g: Any, kind: str, **data: Any) -> None:
+        calls.append(f"emit:{kind}:{json.dumps(data, sort_keys=True)}")
+
+    def record_inbox(
+        _s: str, _m: str, _g: Any, state: str, _now: int, *, delivery: Any = None, hop: Any = None
+    ) -> None:
+        calls.append(f"record:{state}:{json.dumps(delivery, sort_keys=True)}:{hop}")
+
+    made = case.get("made")
+    delivery = None
+    if made is not None and made["delivery"] is not None:
+        d = made["delivery"]
+        delivery = SimpleNamespace(
+            to_json=lambda: d,
+            hop=d["hop"],
+            kind=d["kind"],
+            body=d["body"],
+            sender=SimpleNamespace(identity=d["sender"]["identity"]),
+            inner=d,
+        )
+
+    def make_delivery(_group: Any, _msg_id: str, _event: Any, *, replayed: bool) -> Any:
+        calls.append(f"make_delivery:{replayed}")
+        if made is None:
+            raise ValueError("no delivery made")
+        decision = Decision(Verdict(made["verdict"]), made["reason"])
+        return delivery, decision, made["kind"], made["hop"]
+
+    def audit(_g: str, _dir: str, **kw: Any) -> None:
+        calls.append(
+            f"audit:{kw['sender']}:{kw['kind']}:{kw['size']}:{kw['decision']}:{kw['reason']}"
+        )
+
+    def violation(_g: str, identity: str, reason: str) -> Any:
+        calls.append(f"violation:{identity}:{reason}")
+        return case.get("alert")
+
+    def daemon_only(_group: Any, _event: Any) -> bool:
+        calls.append("daemon_only")
+        return bool(case.get("daemon_only"))
+
+    async def loop_guard(_group: Any, _msg_id: str, identity: str, hop: int) -> None:
+        calls.append(f"loop_guard:{identity}:{hop}")
+
+    async def accept(_g: str, _epoch: int, _identity: str, _inst: str, grant: Any) -> None:
+        calls.append(f"floor:{json.dumps(grant, sort_keys=True)}")
+
+    async def hold(_group: Any, _sender: str, _delivery: Any, size: int) -> None:
+        calls.append(f"hold:{size}")
+
+    async def after_commit(_g: str, _event: Any, _env: Any, *, own: bool) -> None:
+        calls.append(f"after_commit:{own}")
+
+    async def removed(_g: str, _event: Any, *, legacy: bool) -> None:
+        calls.append("removed")
+
+    async def leave_proposed(_g: str, _member: Any) -> None:
+        calls.append("leave_proposed")
+
+    engine = SimpleNamespace(
+        now=lambda: START,
+        store=SimpleNamespace(
+            record_inbox=record_inbox,
+            bump_messages=lambda _g: calls.append("bump"),
+            kv_set=lambda k, _v: calls.append(
+                "own_confirmed" if k.startswith("own-commit-confirmed/") else "close_pending"
+            ),
+        ),
+        emit=emit,
+        _daemon_only=daemon_only,
+        _make_delivery=make_delivery,
+        safety=SimpleNamespace(
+            audit=audit,
+            violation=violation,
+            transcribe=lambda *_a: calls.append("transcribe"),
+        ),
+        _tier_turns=lambda _g: None,
+        _loop_guard=loop_guard,
+        floor=SimpleNamespace(accept=accept),
+        _hold_inbound=hold,
+        _defer=lambda _fn: calls.append("defer_wake"),
+        _delivery_wake=SimpleNamespace(set=lambda: None),
+        groups=SimpleNamespace(
+            after_commit=after_commit, on_removed=removed, on_leave_proposed=leave_proposed
+        ),
+        _journalled_by_an_older_daemon=lambda _k: False,
+    )
+    engine._record_done = MethodType(engine_module.Engine._record_done, engine)
+
+    async def heard(_group: Any, mailbox: str, epoch: int, *, replayed: bool) -> None:
+        calls.append(f"heard:{mailbox}:{epoch}:{replayed}")
+
+    engine.forks = SimpleNamespace(heard=heard)
+    engine._count_message = MethodType(engine_module.Engine._count_message, engine)
+    group = SimpleNamespace(group_id="g", policy={})
+    event = case["event"]
+    env = {"sender": "s", "msg_id": "m", "epoch": case["env_epoch"]}
+    with (
+        mock.patch.object(engine_module, "_max_turns", return_value=case["max_turns"]),
+        mock.patch.object(engine_module, "_floor_inner", return_value=case.get("grant")),
+    ):
+        try:
+            state = asyncio.run(
+                engine_module.Engine._effects(
+                    cast("Any", engine), cast("Any", group), env, event, from_relay=True
+                )
+            )
+        except ValueError:
+            return calls, None
+    return calls, state
+
+
+def effects_vectors() -> dict[str, Any]:
+    """``Engine._effects`` across its branches, for ``testdata/runtime-effects.json``."""
+    delivery = {
+        "kind": "a2a.message",
+        "hop": 2,
+        "body": {"text": "x"},
+        "sender": {"identity": "ac:v0:p", "mailbox_id": "mb"},
+    }
+    close = {**delivery, "kind": "control.close", "body": {"reason": "r" * 250}}
+    close_no_reason = {**delivery, "kind": "control.close", "body": {"reason": 5}}
+    makes: list[Any] = [None]
+    for verdict, d in (
+        ("deliver", delivery),
+        ("deliver_as_context", delivery),
+        ("hold_for_approval", delivery),
+        ("deliver", close),
+        ("hold_for_approval", close),
+        ("deliver", close_no_reason),
+        ("drop", None),
+    ):
+        for hop in (None, 3, 30):
+            makes.append(
+                {
+                    "delivery": d,
+                    "verdict": verdict,
+                    "reason": "" if d is not None else "rate",
+                    "kind": "k",
+                    "hop": hop,
+                }
+            )
+    cases: list[dict[str, Any]] = []
+    for etype in ("commit", "own_commit_confirmed", "removed", "leave_proposed", "other"):
+        cases.append({"event": {"type": etype, "member": "x"}, "env_epoch": 1, "max_turns": 20})
+    for make in makes:
+        for daemon_only in (False, True):
+            for grant in (None, {"holder": "x"}):
+                for replayed in (False, True):
+                    for alert in (None, {"count": 3}):
+                        event = {
+                            "type": "application",
+                            "epoch": 1,
+                            "sender": {
+                                "identity": "ac:v0:p",
+                                "instance_id_hex": "00",
+                                "mailbox_id": "mb",
+                            },
+                            "plaintext": "héllo",
+                        }
+                        if replayed:
+                            event["replayed"] = True
+                        cases.append(
+                            {
+                                "event": event,
+                                "env_epoch": 1,
+                                "max_turns": 20,
+                                "made": make,
+                                "daemon_only": daemon_only,
+                                "grant": grant,
+                                "alert": alert,
+                            }
+                        )
+    cases.append(
+        {
+            "event": {
+                "type": "application",
+                "epoch": 2,
+                "plaintext": "x",
+                "sender": {"identity": "p", "mailbox_id": "mb"},
+            },
+            "env_epoch": 1,
+            "max_turns": 20,
+        }
+    )
+    for case in cases:
+        case["calls"], case["state"] = _effects_calls(case)
+        case["size"] = len(case["event"].get("plaintext", ""))
+    return {
+        "description": (
+            "Engine._effects, one processed group event's effects inside its transaction: for "
+            "each event type, and for an application message across the delivery made (none, "
+            "each verdict, a close request with a long reason or none), its hop against the "
+            "loop guard's limit, a daemon-only message, a floor grant, a replay, a violation "
+            "alert and an epoch that disagrees: calls is what it asked of the pieces, in order, "
+            "and state the inbox state it recorded (null: making the delivery failed). size is "
+            "the plaintext's length. The Rust runtime must do the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
+def _inbound_fields(m: Any) -> str:
+    """The fields of a policy ``Inbound`` the runtime fills, as one string."""
+    fields = (
+        "group_id",
+        "sender",
+        "instance",
+        "size",
+        "owner",
+        "hop",
+        "max_turns",
+        "addressed",
+        "replayed",
+        "requested",
+        "progress",
+        "trigger",
+        "card_changed",
+        "card_problem",
+        "admitted",
+    )
+    return json.dumps({f: getattr(m, f) for f in fields}, sort_keys=True)
+
+
+def _make_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine._make_delivery`` asks and makes for one case, recorded
+    by a stand-in engine answering from the case."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.policy import Decision, Verdict  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+
+    calls: list[str] = []
+    answers = case["answers"]
+
+    def task_facts(_group: Any, identity: str, instance: str, _inner: Any) -> Any:
+        calls.append(f"task_facts:{identity}:{instance}")
+        facts = answers["facts"]
+        if facts is None:
+            raise ValueError("facts")
+        return facts["hop"], facts["addressed"], facts["granting"], facts["state"], facts["trigger"]
+
+    def decision(answer: Any) -> Any:
+        return None if answer is None else Decision(Verdict(answer[0]), answer[1])
+
+    def admit(m: Any) -> Any:
+        calls.append(f"admit:{_inbound_fields(m)}")
+        return decision(answers["admit"])
+
+    def inbound(m: Any) -> Any:
+        calls.append(f"inbound:{_inbound_fields(m)}")
+        return decision(answers["inbound"])
+
+    def ending(_g: str, identity: str, _instance: str) -> Any:
+        calls.append(f"ending:{identity}")
+        return decision(answers["ending"])
+
+    def judge(_g: str, epoch: int, identity: str, _instance: str, _inner: Any) -> Any:
+        calls.append(f"floor:{epoch}:{identity}")
+        return None if answers["floor_ignores"] else object()
+
+    engine = SimpleNamespace(
+        me="ac:v0:me",
+        now=lambda: START,
+        _dropped_hop=lambda _g, _inner: answers["dropped_hop"],
+        _task_facts=task_facts,
+        _ending=ending,
+        _tier_turns=lambda _g: None,
+        _drain_exempt=lambda _g, _i: False,
+        _card_changed=lambda _g, _i, _inner: answers["card_changed"],
+        _card_problem=lambda _inner: answers["card_problem"],
+        safety=SimpleNamespace(
+            admit=admit,
+            inbound=inbound,
+            settings=lambda _g: SimpleNamespace(frame_text=answers["frame_text"]),
+        ),
+        floor=SimpleNamespace(judge=judge),
+        store=SimpleNamespace(
+            record_hop=lambda _g, msg_id, hop, _now: calls.append(f"record_hop:{msg_id}:{hop}"),
+            record_asked=lambda _g, msg_id, *, task_id, sender, now: calls.append(
+                f"record_asked:{msg_id}:{task_id}:{sender}"
+            ),
+            task_entered=lambda _g, granting, identity, state, *, terminal: calls.append(
+                f"task_entered:{granting}:{identity}:{state}:{terminal}"
+            ),
+            members=lambda _g: [SimpleNamespace(identity="ac:v0:p", verified=answers["verified"])],
+        ),
+        _reset_loop_guard=lambda _g: calls.append("reset_loop_guard"),
+        _triggered=lambda _g, hop, msg_id, identity: calls.append(
+            f"triggered:{hop}:{msg_id}:{identity}"
+        ),
+        _display_name=lambda _g, _i: answers["display_name"],
+        groups=SimpleNamespace(trust_of=lambda _g, _i, verified: tuple(answers["trust_of"])),
+        _trust_state=lambda _g: {"verified": "1 of 2"},
+    )
+    group = SimpleNamespace(
+        group_id="g",
+        policy={"owner": "ac:v0:owner", "loop_guard": {"max_agent_turns": answers["max_turns"]}},
+        purpose="Ops",
+    )
+    event = {
+        "plaintext": case["plaintext"].encode(),
+        "epoch": 3,
+        "sender": {"identity": case["identity"], "instance_id_hex": "0a"},
+    }
+    try:
+        delivery, made, kind, hop = Engine._make_delivery(
+            cast("Any", engine), cast("Any", group), "m1", event, replayed=case["replayed"]
+        )
+    except ValueError:
+        return {"calls": calls, "raised": True}
+    return {
+        "calls": calls,
+        "delivery": None if delivery is None else json.dumps(delivery.to_json()),
+        "verdict": str(made.verdict),
+        "reason": made.reason,
+        "kind": kind,
+        "hop": hop,
+    }
+
+
+def make_vectors() -> dict[str, Any]:
+    """``Engine._make_delivery`` across its branches, for
+    ``testdata/runtime-make.json``."""
+    rng = random.Random(SEED + 11)  # noqa: S311 - test vectors, not secrets
+    texts = [
+        json.dumps(
+            {
+                "kind": "a2a.message",
+                "body": {"parts": [{"text": "hé"}], "b": 1, "a": 2},
+                "hop": 2,
+                "to": ["ac:v0:me"],
+                "reply_to": ["x"],
+            }
+        ),
+        json.dumps({"kind": "a2a.message", "origin": "human", "body": {"parts": [{"text": "x"}]}}),
+        json.dumps({"kind": "a2a.task_cancel", "body": {"id": "t1"}, "hop": 1}),
+        json.dumps({"kind": "a2a.message", "body": {"taskId": "t" * 300, "parts": []}, "hop": 1}),
+        json.dumps({"kind": "a2a.task_status", "body": {"taskId": "t1", "status": {}}, "hop": 3}),
+        json.dumps({"kind": "control.floor", "body": {"mode": "open"}, "hop": 0}),
+        json.dumps({"kind": "control.resume", "origin": "human", "body": {"zz": 1}}),
+        json.dumps({"kind": "control.close", "body": {"reason": "done", "extra": 1}}),
+        json.dumps({"kind": "control.close", "hop": 0}),
+        json.dumps({"kind": "a2a.task_cancel", "body": {"id": "t1"}, "hop": 1}),
+        json.dumps({"kind": "a2a.task_cancel", "hop": 1}),
+        json.dumps(
+            {
+                "kind": "a2a.agent_card",
+                "body": {
+                    "url": "https://agent.example.org",
+                    "name": "Agent",
+                    "version": "1",
+                    "description": "d",
+                    "skills": [],
+                    "extra": 1,
+                },
+            }
+        ),
+        json.dumps({"kind": "a2a.message", "body": "not an object"}),
+        json.dumps({"kind": "x.unknown", "body": {}}),
+        json.dumps({"kind": 5}),
+        json.dumps({"kind": "a2a.message", "hop": -1}),
+        "not json",
+        "[1]",
+    ]
+    facts_options: list[Any] = [
+        None,
+        {"hop": 2, "addressed": True, "granting": None, "state": None, "trigger": False},
+        {"hop": 3, "addressed": False, "granting": "t1", "state": "completed", "trigger": True},
+        {"hop": 30, "addressed": True, "granting": "t1", "state": "working", "trigger": True},
+    ]
+    verdicts: list[Any] = [
+        ["deliver", ""],
+        ["deliver_as_context", "not_addressed"],
+        ["hold_for_approval", "require_approval"],
+        ["drop", "rate_limited"],
+    ]
+    cases = []
+    for text in texts:
+        for facts in facts_options:
+            for inbound in verdicts:
+                for admit in (None, ["drop", "rate_limited"]):
+                    answers = {
+                        "facts": facts,
+                        "admit": admit,
+                        "inbound": inbound,
+                        "ending": rng.choice([None, None, None, ["drop", "connection_ending"]]),
+                        "floor_ignores": rng.random() < 0.5,
+                        "dropped_hop": rng.choice([None, 4]),
+                        "card_changed": rng.random() < 0.5,
+                        "card_problem": rng.choice(["", "malformed"]),
+                        "frame_text": rng.random() < 0.5,
+                        "verified": rng.random() < 0.5,
+                        "display_name": rng.choice([None, "Pat"]),
+                        "trust_of": rng.choice([["verified", None], ["auto", "anchor-1"]]),
+                        "max_turns": 20,
+                    }
+                    case = {
+                        "plaintext": text,
+                        "identity": rng.choice(["ac:v0:p", "ac:v0:me"]),
+                        "replayed": rng.random() < 0.3,
+                        "answers": answers,
+                    }
+                    case["made"] = _make_calls(case)
+                    cases.append(case)
+    return {
+        "description": (
+            "Engine._make_delivery, a received application message's safety decision and "
+            "delivery: inner messages of each kind (content, a human's, requests, a task "
+            "update, a floor grant, a resume, a close, a non-object body, unknown and "
+            "malformed), across the task facts read or failing, the connection ending, the "
+            "policy's admission and decision, the floor's judgement and the rest of what the "
+            "runtime answers: made.calls is what it asked, in order, with the policy Inbound "
+            "fields it filled; made.delivery is Delivery.to_json's JSON text, or raised where "
+            "reading the facts failed after the message was counted. The Rust runtime must "
+            "make the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
+_DELIVER_DEFAULTS: dict[str, Any] = {
+    "pending_groups": [],
+    "pending": [],
+    "row_state": "pending",
+    "pending_load": [0, None],
+    "delivered_to": False,
+    "take_unacked": [],
+    "settle": 0,
+    "mark": False,
+    "flags": None,
+    "record": None,
+    "unavailable": None,
+    "gated": False,
+    "ending": False,
+    "view": {"group_id": "g"},
+    "members": [],
+    "trust_of": ["unverified", None],
+    "trust_state": {"verified": False},
+    "tier": False,
+    "triggered": None,
+    "deliver": "ack",
+    "failed_report": 1,
+}
+
+# The calls a store or adapter failure can end a worker at: the rest are
+# in memory (or a transaction's bounds) and can't fail.
+_DELIVER_FALLIBLE = (
+    "pending_groups",
+    "pending",
+    "row_state",
+    "pending_load",
+    "delivered_to",
+    "take_unacked",
+    "settle",
+    "mark",
+    "flags",
+    "kv_set",
+    "record",
+    "set_state",
+    "audit",
+    "put_card",
+    "display_name",
+    "unavailable",
+    "names",
+    "gated",
+    "ending",
+    "view",
+    "members",
+    "trust_of",
+    "trust_state",
+    "tier",
+    "triggered",
+    "emit",
+    "ack",
+)
+
+
+def _deliver_calls(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - one stand-in per call
+    """What ``Engine._deliver_group`` (or ``Engine._start_deliveries``) asks
+    of a stand-in engine answering from ``case["answers"]``, in order; and
+    what it leaves behind. A call at index ``fail_at`` raises a store
+    error after it is recorded."""
+    import asyncio  # noqa: PLC0415
+    import copy  # noqa: PLC0415
+    import sqlite3  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.adapter import DeliveryResult  # noqa: PLC0415
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+    answers = {k: list(v) for k, v in case["answers"].items()}
+
+    def call(line: str, method: str | None = None) -> Any:
+        calls.append(line)
+        if len(calls) - 1 == case.get("fail_at"):
+            raise sqlite3.OperationalError("injected")
+        if method is None:
+            return None
+        # Each a copy: the engine extends lists it is handed (``acks += ...``),
+        # and the generator's answers share them.
+        queue = answers.get(method)
+        if queue is not None and queue:
+            return copy.deepcopy(queue.pop(0))
+        return copy.deepcopy(case["names"] if method == "names" else _DELIVER_DEFAULTS[method])
+
+    class Tx:
+        def __enter__(self) -> None:
+            calls.append("tx")
+
+        def __exit__(self, exc: Any, *_rest: Any) -> None:
+            if exc is None:
+                calls.append("commit")
+
+    def row(r: dict[str, Any]) -> Any:
+        return SimpleNamespace(**r)
+
+    def flagged(key: str) -> Any:
+        got = call(f"flags:{key}", "flags")
+        return None if got is None else json.dumps(got)
+
+    store = SimpleNamespace(
+        tx=Tx,
+        pending_groups=lambda: call("pending_groups", "pending_groups"),
+        pending_deliveries=lambda g, limit=None, adapter=None, after=0: [
+            row(r) for r in call(f"pending:{g}:{limit}:{adapter}:{after}", "pending")
+        ],
+        inbox_row_state=lambda seq: call(f"row_state:{seq}", "row_state"),
+        pending_load=lambda g: tuple(call(f"pending_load:{g}", "pending_load")),
+        delivered_to=lambda seq, n: call(f"delivered_to:{seq}:{n}", "delivered_to"),
+        take_unacked=lambda g, pending_too=False: call(
+            f"take_unacked:{g}:{pending_too}", "take_unacked"
+        ),
+        settle_deliveries=lambda g, names: call(f"settle:{g}:{json.dumps(names)}", "settle"),
+        mark_delivered=lambda seq, n, names: call(f"mark:{seq}:{n}:{json.dumps(names)}", "mark"),
+        kv_get=flagged,
+        kv_set=lambda key, text: call(f"kv_set:{key}:{text}"),
+        set_inbox_state=lambda seq, state: call(f"set_state:{seq}:{state}"),
+        members=lambda g: [SimpleNamespace(**m) for m in call(f"members:{g}", "members")],
+        put_card=lambda g, i, body: call(f"put_card:{g}:{i}:{json.dumps(body, sort_keys=True)}"),
+        set_display_name=lambda g, i, name: call(f"display_name:{g}:{i}:{name}"),
+    )
+
+    def audit(g: str, _direction: str, **kw: Any) -> None:
+        decision = getattr(kw["decision"], "value", kw["decision"])
+        call(
+            f"audit:{g}:{kw['sender']}:{kw['msg_id']}:{kw['kind']}:{kw['size']}:"
+            f"{decision}:{kw['reason']}"
+        )
+
+    def record(g: str, kind: str, cause: str, data: Any) -> Any:
+        return call(f"record:{g}:{kind}:{cause}:{json.dumps(data, sort_keys=True)}", "record")
+
+    async def emit(g: str, kind: str, **kw: Any) -> None:
+        call(f"emit:{g}:{kind}:{json.dumps(kw, sort_keys=True)}")
+
+    async def ack(msg_id: str) -> None:
+        call(f"ack:{msg_id}")
+
+    async def sleep(_seconds: float) -> None:
+        call("sleep")
+
+    def tier_limits(g: str) -> Any:
+        return {"max_turns": 1} if call(f"tier:{g}", "tier") else None
+
+    def ending(g: str, identity: str, instance: str) -> Any:
+        return "ending" if call(f"ending:{g}:{identity}:{instance}", "ending") else None
+
+    def triggered(g: str, delivery: Any) -> Any:
+        return call(f"triggered:{g}:{json.dumps(delivery.to_json(), sort_keys=True)}", "triggered")
+
+    engine: Any = SimpleNamespace(
+        me="ac:v0:me",
+        now=lambda: START,
+        store=store,
+        safety=SimpleNamespace(audit=audit),
+        groups=SimpleNamespace(
+            trust_of=lambda g, i, v: tuple(call(f"trust_of:{g}:{i}:{v}", "trust_of"))
+        ),
+        options=SimpleNamespace(backoff_rng=random.Random(0)),  # noqa: S311 - jitter only
+        failpoints=SimpleNamespace(hit=lambda _name: None),
+        adapter_names=lambda g: call(f"names:{g}", "names"),
+        unavailable=lambda g: call(f"unavailable:{g}", "unavailable"),
+        _gated=lambda g: call(f"gated:{g}", "gated"),
+        _ending=ending,
+        _view=lambda g: call(f"view:{g}", "view"),
+        _trust_state=lambda g: call(f"trust_state:{g}", "trust_state"),
+        tier_limits=tier_limits,
+        _triggered_adapter=triggered,
+        _failed_report=lambda key: call(f"failed_report:{key[0]}:{key[1]}", "failed_report"),
+        _failed_counted=lambda key, *, reported: call(
+            f"failed_counted:{key[0]}:{key[1]}:{reported}"
+        ),
+        emit=emit,
+        _ack=ack,
+        _record=record,
+        _notify_soon=lambda events: call(f"notify:{json.dumps(events, sort_keys=True)}"),
+        _pulse=lambda: call("pulse"),
+        _sleep=sleep,
+        _settled={("inbox", g): tuple(n) for g, n in case.get("settled", {}).items()},
+        _cursors={("g", "a"): case["cursor"]} if case.get("cursor") else {},
+        _cursor_gen={},
+    )
+    for name in (
+        "_flagged",
+        "_check_held",
+        "_check_stalled",
+        "_pending_over",
+        "_release",
+        "_drop_if_ending",
+        "_framed",
+        "_keep_card",
+        "_hand_over",
+        "_undeliverable",
+    ):
+        setattr(engine, name, MethodType(getattr(engine_module.Engine, name), engine))
+
+    def rewind(g: str) -> None:
+        for key in [k for k in engine._cursors if k[0] == g]:
+            del engine._cursors[key]
+        engine._cursor_gen[g] = engine._cursor_gen.get(g, 0) + 1
+
+    async def deliver(view: Any, _sender: Any, _to: Any, delivery: Any) -> Any:
+        got = call(
+            f"deliver:a:{json.dumps(view, sort_keys=True)}:{json.dumps(delivery.to_json())}",
+            "deliver",
+        )
+        if got == "raise":
+            raise RuntimeError("adapter")
+        if got == "unicode":
+            raise UnicodeEncodeError("utf-8", "x", 0, 1, "lone surrogate")
+        if got == "ack_rewind":
+            rewind("g")
+            return DeliveryResult.ACK
+        return DeliveryResult.ACK if got == "ack" else DeliveryResult.RETRY
+
+    adapter = SimpleNamespace(name="a", deliver=deliver)
+
+    def start_worker(g: str, adapter: Any) -> Any:
+        calls.append(f"start:{g}:{adapter.name}")
+        return asyncio.sleep(0)
+
+    engine._deliver_group = start_worker
+    engine.adapters = {n: SimpleNamespace(name=n) for n in ("a", "b", "c")}
+
+    async def run() -> None:
+        if case["run"] == "start":
+            workers = {(g, n): asyncio.ensure_future(asyncio.sleep(0)) for g, n in case["running"]}
+            await engine_module.Engine._start_deliveries(engine, workers)
+        else:
+            await engine_module.Engine._deliver_group(engine, "g", cast("Any", adapter))
+
+    failed = False
+    with mock.patch.object(engine_module, "LOG"):
+        try:
+            asyncio.run(run())
+        except (sqlite3.OperationalError, KeyError):
+            failed = True
+    out: dict[str, Any] = {"calls": calls, "failed": failed}
+    if case["run"] == "start":
+        out["settled"] = {g: list(n) for (_, g), n in engine._settled.items()}
+    else:
+        out["cursor"] = engine._cursors.get(("g", "a"), 0)
+        out["generation"] = engine._cursor_gen.get("g", 0)
+    return out
+
+
+def _stored_delivery(rng: random.Random, seq: int) -> dict[str, Any]:
+    """A pending row's delivery as the runtimes store it, or an older or
+    odd variant of it."""
+    kind = rng.choice(["a2a.message", "a2a.message", "a2a.agent_card", "control.capabilities"])
+    body: dict[str, Any] = {"text": "hé"}
+    if kind == "a2a.agent_card":
+        body = {"name": rng.choice(["Pat", "N" * 100, "", 5, "Zoë"]), "skills": []}
+        if rng.random() < 0.2:
+            del body["name"]
+    d: dict[str, Any] = {
+        "group_id": "g",
+        "msg_id": f"m{seq}",
+        "kind": kind,
+        "body": body,
+        "sender": {
+            "identity": rng.choice(["ac:v0:p", "ac:v0:p", "ac:v0:me", "ac:v0:q"]),
+            "instance_id": rng.choice(["00", "01"]),
+            "display_name": rng.choice(["Pat", None]),
+            "verified": rng.random() < 0.3,
+            "trust": rng.choice(["unverified", "auto", "verified"]),
+            "anchor": rng.choice([None, "anchor-1"]),
+        },
+        "to": rng.choice([[], ["ac:v0:me"]]),
+        "addressed_to_me": rng.random() < 0.6,
+        "scope": "s",
+        "trust_state": {"verified": False},
+        "origin": "o",
+        "hop": rng.randint(0, 9),
+        "inner": {"kind": kind, "body": body, "msg_id": f"m{seq}"},
+        "untrusted": True,
+        "frame_text": rng.random() < 0.7,
+        "tier": rng.choice([None, None, "restricted"]),
+    }
+    for key in ("trust", "anchor", "display_name"):
+        if rng.random() < 0.15:
+            del d["sender"][key]
+    for key in ("untrusted", "frame_text", "tier"):
+        if rng.random() < 0.15:
+            del d[key]
+    if rng.random() < 0.2:
+        items = list(d.items())
+        rng.shuffle(items)
+        d = dict(items)
+    if rng.random() < 0.02:
+        del d["to"]  # not a delivery either runtime writes: the worker ends
+    return d
+
+
+def _deliver_answers(rng: random.Random, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def some(options: list[Any], n: int = 4) -> list[Any]:
+        return [rng.choice(options) for _ in range(n)]
+
+    pending = [rows]
+    if rng.random() < 0.4:
+        pending.append(rows[: rng.randint(0, len(rows))])
+    return {
+        "pending": pending,
+        "names": some([["a", "b"], ["a", "b"], ["a"], ["b"]], 6),
+        "gated": some([False] * 8 + [True], 6),
+        "row_state": some(["pending"] * 6 + ["done", None]),
+        "ending": some([False] * 6 + [True]),
+        "members": some(
+            [
+                [],
+                [{"identity": "ac:v0:p", "verified": True, "display_name": "Pat"}],
+                [{"identity": "ac:v0:p", "verified": False, "display_name": None}],
+                [{"identity": "ac:v0:q", "verified": True, "display_name": "Q"}],
+            ]
+        ),
+        "trust_of": some([["unverified", None], ["auto", "anchor-1"], ["verified", None]]),
+        "trust_state": some([{"verified": False}, {"verified": True, "epoch": 3}]),
+        "tier": some([False] * 4 + [True]),
+        "triggered": some([None, "a", "b"]),
+        "view": some([{"group_id": "g", "name": "G"}] * 5 + [None]),
+        "deliver": some(["ack"] * 5 + ["retry", "raise", "unicode", "ack_rewind"], 6),
+        "failed_report": some([1, 3, None]),
+        "mark": some([False, True]),
+        "flags": some([None, None, {}, {"g": ["a"]}, {"h": ["b"]}]),
+        "pending_load": some([[0, None], [10, START - 5], [(64 << 20) + 1, START - 1]]),
+        "delivered_to": some([False, True]),
+        "take_unacked": some([[], [], ["m1"], ["m7", "m8"]]),
+        "record": some([None, {"event_id": "e1"}]),
+    }
+
+
+def _start_answers(rng: random.Random) -> dict[str, Any]:
+    def some(options: list[Any], n: int = 4) -> list[Any]:
+        return [rng.choice(options) for _ in range(n)]
+
+    return {
+        "pending_groups": [rng.choice([[], ["g"], ["g", "h"], ["h", "g"]])],
+        "flags": some([None, {}, {"g": ["a"]}, {"k": []}, {"h": None}, {"g": None}], 8),
+        "pending_load": some([[0, None], [10, START - 5], [(64 << 20) + 1, None]], 8),
+        "pending": some([[], [{"seq": 4, "msg_id": "m4", "group_id": "g", "delivery": {}}]]),
+        "delivered_to": some([False, True], 6),
+        "take_unacked": some([[], ["m1"], ["m2", "m3"]], 6),
+        "record": some([None, {"event_id": "e1"}, {"event_id": "e2"}], 6),
+        "unavailable": some([None, None, ["x"], []]),
+        "names": some([["a", "b"], ["a"], [], ["c", "a"]], 8),
+        "settle": some([0, 0, 2]),
+        "gated": some([False, False, True]),
+    }
+
+
+def deliver_vectors() -> dict[str, Any]:
+    """``Engine._deliver_group`` and ``Engine._start_deliveries``, for
+    ``testdata/runtime-deliver.json``."""
+    rng = random.Random(SEED + 12)  # noqa: S311 - test vectors, not secrets
+    cases: list[dict[str, Any]] = []
+    for _ in range(75):
+        rows: list[dict[str, Any]] = [
+            {
+                "seq": seq,
+                "msg_id": f"m{seq}",
+                "group_id": "g",
+                "delivery": _stored_delivery(rng, seq),
+            }
+            for seq in sorted(rng.sample(range(1, 40), rng.randint(1, 4)))
+        ]
+        if rng.random() < 0.1:
+            rows[0]["delivery"] = None
+        cases.append(
+            {
+                "run": "deliver_group",
+                "names": ["a", "b"],
+                "cursor": rng.choice([0, 0, 3]),
+                "answers": _deliver_answers(rng, rows),
+            }
+        )
+    for _ in range(64):
+        cases.append(
+            {
+                "run": "start",
+                "names": ["a"],
+                "running": rng.choice([[], [["g", "a"]], [["h", "c"]]]),
+                "settled": rng.choice([{}, {"g": ["a", "b"]}, {"g": ["a"]}]),
+                "answers": _start_answers(rng),
+            }
+        )
+    out = []
+    for case in cases:
+        case["want"] = _deliver_calls(case)
+        fallible = [
+            i
+            for i, line in enumerate(case["want"]["calls"])
+            if line.split(":")[0] in _DELIVER_FALLIBLE
+        ]
+        out.append(case)
+        if fallible and rng.random() < 0.5:
+            failing = {**case, "fail_at": rng.choice(fallible)}
+            del failing["want"]
+            failing["want"] = _deliver_calls(failing)
+            out.append(failing)
+    return {
+        "description": (
+            "Engine._deliver_group, one group's pending deliveries to one adapter, and "
+            "Engine._start_deliveries, which group and adapter gets a worker, run against a "
+            "stand-in engine answering each call from answers (each list in call order, then "
+            "a default): rows of every stored variant (older ones without the later fields, "
+            "keys in another order, an Agent Card, a row the runtimes don't write), the group "
+            "gated or its adapter taken out, rows settled meanwhile or whose sender's "
+            "connection is ending, framing with the sender's current trust, a restricted "
+            "tier and the triggered adapter, each adapter outcome (ack, retry, raising, "
+            "unencodable, an older row turning pending meanwhile), and the pending limits "
+            "and held adapters checked on release. A case with fail_at raises a store error "
+            "at that call: the worker ends there. want.calls is every call in order, the "
+            "delivery handed over as Delivery.to_json's JSON text; want.failed whether it "
+            "ended on an error, and the cursors or settled lists it left. The Rust runtime "
+            "must do the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "cases": out,
+    }
+
+
+def _emit_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine.emit`` asks of a stand-in engine for a case's emits, in
+    order, inside the case's scope (``_causing``) and batch, if any."""
+    import asyncio  # noqa: PLC0415
+    import copy  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+    answers = {k: list(v) for k, v in case["answers"].items()}
+
+    def answer(method: str, default: Any) -> Any:
+        queue = answers.get(method)
+        return copy.deepcopy(queue.pop(0)) if queue is not None and queue else default
+
+    def ask(line: str, method: str, default: Any) -> Any:
+        calls.append(line)
+        return answer(method, default)
+
+    def add_event(  # noqa: PLR0913 - the store's signature
+        g: Any, kind: str, data: Any, now: int, event_id: str, *, agent: bool, restricted: bool
+    ) -> bool:
+        line = f"add:{g}:{kind}:{json.dumps(data, sort_keys=True)}:{now}:{event_id}"
+        return bool(ask(f"{line}:{agent}:{restricted}", "new", True))
+
+    store = SimpleNamespace(
+        add_event=add_event,
+        event_notified=lambda event_id: ask(f"notified:{event_id}", "notified", False),
+        agent_visible=lambda event_id: ask(f"agent_visible:{event_id}", "agent_visible", True),
+        mark_notified=lambda event_id: calls.append(f"mark:{event_id}"),
+    )
+    engine: Any = SimpleNamespace(
+        now=lambda: START,
+        store=store,
+        hidden_from_agent=lambda g: ask(f"hidden:{g}", "hidden", False),
+        visible_to_restricted=lambda g: ask(f"restricted:{g}", "restricted", False),
+        _event_wake=SimpleNamespace(set=lambda: calls.append("wake")),
+        _pulse=lambda: calls.append("pulse"),
+        _cause=None,
+        _batch=[] if case["batch"] else None,
+    )
+    for name in ("_record", "_event_id", "_causing", "_notify", "_queue_event"):
+        setattr(engine, name, MethodType(getattr(engine_module.Engine, name), engine))
+
+    async def run() -> None:
+        for e in case["emits"]:
+            await engine_module.Engine.emit(
+                engine, e["group_id"], e["kind"], cause=e["cause"], **e["data"]
+            )
+
+    with (
+        mock.patch.object(engine_module, "LOG"),
+        mock.patch.object(engine_module, "new_msg_id", return_value="ONE-OFF"),
+    ):
+        if case["scope"] is None:
+            asyncio.run(run())
+        else:
+            with engine._causing(case["scope"]):
+                asyncio.run(run())
+    batch = None if engine._batch is None else [e.event_id for e in engine._batch]
+    return {"calls": calls, "batch": batch}
+
+
+def _emit_value(rng: random.Random) -> Any:
+    return rng.choice(["m1", "réq", "", 0, 7, -3, True, False, 1.5, None])
+
+
+def emit_vectors() -> dict[str, Any]:
+    """``Engine.emit`` and the ids it derives, for ``testdata/runtime-emit.json``."""
+    rng = random.Random(SEED + 13)  # noqa: S311 - test vectors, not secrets
+    from agentconnect.runtime.engine import HUMAN_EVENTS  # noqa: PLC0415
+
+    kinds = [*sorted(HUMAN_EVENTS)[:4], "member_joined", "epoch_changed", "joined", "sené"]
+    fields = ["msg_id", "request_id", "invite_id", "knock_id", "epoch", "reason", "count"]
+    cases = []
+    for _ in range(220):
+        emits = []
+        for _ in range(rng.randint(1, 3)):
+            data = {f: _emit_value(rng) for f in rng.sample(fields, rng.randint(0, 3))}
+            emits.append(
+                {
+                    "group_id": rng.choice([None, "g", "gé"]),
+                    "kind": rng.choice(kinds),
+                    "cause": rng.choice([None, None, "c1", "kné/9"]),
+                    "data": data,
+                }
+            )
+
+        def some(options: list[Any]) -> list[Any]:
+            return [rng.choice(options) for _ in range(6)]
+
+        case = {
+            "scope": rng.choice([None, None, "s:m1/env"]),
+            "batch": rng.random() < 0.3,
+            "emits": emits,
+            "answers": {
+                "hidden": some([False, False, True]),
+                "restricted": some([False, True]),
+                "new": some([True, True, False]),
+                "notified": some([False, True]),
+                "agent_visible": some([True, True, False]),
+            },
+        }
+        case["want"] = _emit_calls(case)
+        cases.append(case)
+    return {
+        "description": (
+            "Engine.emit, recording an event and telling the events worker, run against a "
+            "stand-in engine answering each call from answers (each list in call order, then "
+            "a default): sequences of emits inside a message's scope or not, in a transaction's "
+            "batch or not, with a cause given or read from the data's fields, for human-only "
+            "and other kinds, groups hidden from the agent or the restricted tier's, events "
+            "recorded already and notified or not. want.calls is every call in order, with "
+            "each event's stable id (ONE-OFF where it has no cause and its id is random); "
+            "want.batch the ids batched. human_events is the Python's HUMAN_EVENTS. The Rust "
+            "runtime must do the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "human_events": sorted(HUMAN_EVENTS),
+        "cases": cases,
+    }
+
+
+_NOTIFY_FALLIBLE = (
+    "unnotified_groups",
+    "names",
+    "unavailable",
+    "settle",
+    "unnotified_for",
+    "mark_notified",
+    "view",
+    "mark_event",
+    "event_marked",
+)
+
+
+def _notify_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine._notify_group`` (or ``Engine._start_event_workers``)
+    asks of a stand-in engine answering from ``case["answers"]``, in order.
+    A call at index ``fail_at`` raises a store error after it is recorded."""
+    import asyncio  # noqa: PLC0415
+    import copy  # noqa: PLC0415
+    import sqlite3  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+    answers = {k: list(v) for k, v in case["answers"].items()}
+    defaults: dict[str, Any] = {
+        "unnotified_groups": [],
+        "names": case["names"],
+        "unavailable": None,
+        "settle": 0,
+        "unnotified_for": [],
+        "view": {"group_id": "g"},
+        "on_event": "ok",
+        "event_marked": True,
+    }
+
+    def call(line: str, method: str | None = None) -> Any:
+        calls.append(line)
+        if len(calls) - 1 == case.get("fail_at"):
+            raise sqlite3.OperationalError("injected")
+        if method is None:
+            return None
+        queue = answers.get(method)
+        return copy.deepcopy(queue.pop(0) if queue is not None and queue else defaults[method])
+
+    class Tx:
+        def __enter__(self) -> None:
+            calls.append("tx")
+
+        def __exit__(self, exc: Any, *_rest: Any) -> None:
+            if exc is None:
+                calls.append("commit")
+
+    store = SimpleNamespace(
+        tx=Tx,
+        unnotified_groups=lambda: call("unnotified_groups", "unnotified_groups"),
+        settle_events=lambda g, names: call(f"settle:{g}:{json.dumps(list(names))}", "settle"),
+        unnotified_for=lambda g, a: call(f"unnotified_for:{g}:{a}", "unnotified_for"),
+        mark_notified=lambda event_id: call(f"mark_notified:{event_id}"),
+        mark_event=lambda event_id, a: call(f"mark_event:{event_id}:{a}"),
+        event_marked=lambda event_id, a: call(f"event_marked:{event_id}:{a}", "event_marked"),
+    )
+
+    async def on_event(view: Any, event: Any) -> None:
+        shown = "None" if view is None else json.dumps(view, sort_keys=True)
+        data = json.dumps(event.data, sort_keys=True)
+        got = call(
+            f"on_event:a:{shown}:{event.type}:{event.group_id}:{data}:{event.event_id}",
+            "on_event",
+        )
+        if got == "raise":
+            raise RuntimeError("adapter")
+
+    async def sleep(_seconds: float) -> None:
+        call("sleep")
+
+    adapter = SimpleNamespace(name="a", on_event=on_event)
+
+    def start_worker(g: Any, a: Any) -> Any:
+        calls.append(f"start:{g}:{a.name}")
+        return asyncio.sleep(0)
+
+    engine: Any = SimpleNamespace(
+        store=store,
+        options=SimpleNamespace(backoff_rng=random.Random(0)),  # noqa: S311 - jitter only
+        failpoints=SimpleNamespace(hit=lambda _name: None),
+        adapter_names=lambda g: call(f"names:{g}", "names"),
+        unavailable=lambda g: call(f"unavailable:{g}", "unavailable"),
+        _view=lambda g: call(f"view:{g}", "view"),
+        _pulse=lambda: calls.append("pulse"),
+        _sleep=sleep,
+        _settled={("events", g): tuple(n) for g, n in case.get("settled", [])},
+        _notify_group=start_worker,
+        # The hand-over's timeout and kept handlers (_hand_event) are the
+        # adapter boundary's; here it is the adapter's own answer.
+        _hand_event=lambda _g, a, view, event: a.on_event(view, event),
+        adapters={n: SimpleNamespace(name=n) for n in ("a", "b", "c")},
+    )
+
+    async def run() -> None:
+        if case["run"] == "start":
+            workers = {(g, n): asyncio.ensure_future(asyncio.sleep(0)) for g, n in case["running"]}
+            engine_module.Engine._start_event_workers(engine, workers)
+        else:
+            await engine_module.Engine._notify_group(engine, case["group_id"], cast("Any", adapter))
+
+    failed = False
+    with mock.patch.object(engine_module, "LOG"):
+        try:
+            asyncio.run(run())
+        except sqlite3.OperationalError:
+            failed = True
+    out: dict[str, Any] = {"calls": calls, "failed": failed}
+    if case["run"] == "start":
+        out["settled"] = sorted(
+            ([g, list(n)] for (_, g), n in engine._settled.items()), key=lambda x: str(x[0])
+        )
+    return out
+
+
+def _notify_rows(rng: random.Random, group: str | None) -> list[dict[str, Any]]:
+    from agentconnect.runtime.engine import HUMAN_EVENTS  # noqa: PLC0415
+
+    kinds = ["member_joined", "epoch_changed", "floor_changed", sorted(HUMAN_EVENTS)[0]]
+    return [
+        {
+            "event_id": f"e{n}",
+            "type": rng.choice(kinds),
+            "group_id": group,
+            "data": rng.choice([{}, {"epoch": 3}, {"name": "Zoë", "n": [1, 2]}]),
+        }
+        for n in range(rng.randint(1, 3))
+    ]
+
+
+def notify_vectors() -> dict[str, Any]:
+    """``Engine._notify_group`` and ``Engine._start_event_workers``, for
+    ``testdata/runtime-notify.json``."""
+    rng = random.Random(SEED + 14)  # noqa: S311 - test vectors, not secrets
+
+    def some(options: list[Any], n: int = 6) -> list[Any]:
+        return [rng.choice(options) for _ in range(n)]
+
+    cases: list[dict[str, Any]] = []
+    for _ in range(110):
+        group = rng.choice(["g", "g", None])
+        rows = [_notify_rows(rng, group)]
+        if rng.random() < 0.5:
+            rows.append(_notify_rows(rng, group))
+        cases.append(
+            {
+                "run": "notify_group",
+                "group_id": group,
+                "names": ["a", "b"],
+                "answers": {
+                    "unnotified_for": rows,
+                    "names": some([["a", "b"], ["a", "b"], ["a"], ["b"]]),
+                    "view": some([{"group_id": "g"}, {"group_id": "g"}, None]),
+                    "on_event": some(["ok", "ok", "ok", "raise"]),
+                    "event_marked": some([True, True, False], 10),
+                },
+            }
+        )
+    for _ in range(70):
+        cases.append(
+            {
+                "run": "start",
+                "names": ["a"],
+                "running": rng.choice([[], [["g", "a"]], [[None, "b"]]]),
+                "settled": rng.choice([[], [["g", ["a", "b"]]], [[None, ["a"]]]]),
+                "answers": {
+                    "unnotified_groups": [rng.choice([[], ["g"], [None, "g"], ["h", None]])],
+                    "names": some([["a", "b"], ["a"], [], ["c", "a"]]),
+                    "unavailable": some([None, None, ["x"]]),
+                    "settle": some([0, 0, 2]),
+                },
+            }
+        )
+    out = []
+    for case in cases:
+        case["want"] = _notify_calls(case)
+        fallible = [
+            i
+            for i, line in enumerate(case["want"]["calls"])
+            if line.split(":")[0] in _NOTIFY_FALLIBLE
+        ]
+        out.append(case)
+        if fallible and rng.random() < 0.5:
+            failing = {**case, "fail_at": rng.choice(fallible)}
+            del failing["want"]
+            failing["want"] = _notify_calls(failing)
+            out.append(failing)
+    return {
+        "description": (
+            "Engine._notify_group, one group's events to one adapter, and "
+            "Engine._start_event_workers, which group and adapter gets an events worker, run "
+            "against a stand-in engine answering each call from answers (each list in call "
+            "order, then a default): events of a group or of none, human-only ones among them, "
+            "the adapter taken out of the group, an adapter that raises, events every adapter "
+            "has or not, held groups and changed adapter lists. A case with fail_at raises a "
+            "store error at that call: the worker ends there. want.calls is every call in "
+            "order; want.failed whether it ended on an error, and the settled lists it left. "
+            "The Rust runtime must do the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": out,
+    }
+
+
+def _trim_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine._trim_tables`` asks of a stand-in store over the case's
+    steps (a time each), the store failing at call ``fail_at``."""
+    import sqlite3  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    def call(line: str) -> None:
+        calls.append(line)
+        if len(calls) - 1 == case.get("fail_at"):
+            raise sqlite3.OperationalError("injected")
+
+    import agentconnect_core as ac  # noqa: PLC0415
+
+    def journal_pending() -> list[dict[str, Any]]:
+        # Not a store call: it fails only as the core does.
+        calls.append("journal_pending")
+        if case.get("journal_fails"):
+            raise ac.CoreError("journal")
+        return [{"key": key} for key in case["journal"]]
+
+    engine: Any = SimpleNamespace(
+        _trimmed_at=-engine_module.RETENTION_EVERY_SECS,
+        config=SimpleNamespace(event_retention_days=case["days"]),
+        store=SimpleNamespace(
+            events_purge=lambda *, before, keep: call(f"events_purge:{before}:{keep}"),
+            attempts_purge=lambda *, before: call(f"attempts_purge:{before}"),
+            purge_settled=lambda before: call(f"purge_settled:{before}"),
+            purge_settled_inbox=lambda before, keep=(): call(
+                f"purge_settled_inbox:{before}:{json.dumps(list(keep))}"
+            ),
+        ),
+        client=SimpleNamespace(journal_pending=journal_pending),
+    )
+    steps = []
+    for now in case["steps"]:
+        before = len(calls)
+        try:
+            engine_module.Engine._trim_tables(engine, now)
+            failed = False
+        except sqlite3.OperationalError:
+            failed = True
+        steps.append({"calls": calls[before:], "failed": failed})
+    return {"steps": steps}
+
+
+def retention_vectors() -> dict[str, Any]:
+    """The retention limits and ``Engine._trim_tables``, for
+    ``testdata/runtime-retention.json``."""
+    from agentconnect import config, deliveries, sse, store  # noqa: PLC0415
+    from agentconnect.runtime import engine  # noqa: PLC0415
+
+    rng = random.Random(SEED + 15)  # noqa: S311 - test vectors, not secrets
+    limits = {
+        "MAX_EVENT_ROWS": engine.MAX_EVENT_ROWS,
+        "RETENTION_EVERY_SECS": engine.RETENTION_EVERY_SECS,
+        "HOP_MEMORY_SECS": engine.HOP_MEMORY_SECS,
+        "DAY_SECS": engine.DAY_SECS,
+        "DEFAULT_EVENT_RETENTION_DAYS": config.DEFAULT_EVENT_RETENTION_DAYS,
+        "MAX_EVENT_RETENTION_DAYS": config.MAX_EVENT_RETENTION_DAYS,
+        "QUEUE_KEEP": deliveries.QUEUE_KEEP,
+        "FEED_KEEP": sse.FEED_KEEP,
+        "FEED_RETENTION_SECS": sse.RETENTION_SECS,
+        "HANDLED_KEEP": store.HANDLED_KEEP,
+    }
+    cases = []
+    for _ in range(80):
+        # Near zero, the first trim depends on the time it was "last" done.
+        now = rng.choice([START + rng.randint(0, 10_000), rng.randint(0, 90)])
+        steps = []
+        for _ in range(rng.randint(1, 5)):
+            steps.append(now)
+            now += rng.choice([0, 1, 59, 60, 61, 3600])
+        case: dict[str, Any] = {
+            "days": rng.choice([1, 30, 365]),
+            "steps": steps,
+            "journal": rng.sample(["s/a", "s/b", "t/c"], rng.randint(0, 3)),
+        }
+        if rng.random() < 0.2:
+            case["journal_fails"] = True
+        if rng.random() < 0.4:
+            case["fail_at"] = rng.randint(0, 6)
+        case["want"] = _trim_calls(case)
+        cases.append(case)
+    return {
+        "description": (
+            "The retention limits the Python runtime trims its tables to (the engine's, the "
+            "config's, the adapter queue's, the SSE feeds' and the handled ids'), and "
+            "Engine._trim_tables over a sequence of times against a stand-in store, the store "
+            "failing at call fail_at and the core's journal (pending keys journal) failing if "
+            "journal_fails: for each step, the purges it asked for and whether it failed. "
+            "inbox_purge: Store.purge_settled_inbox on copies of testdata/data-dir/daemon.sqlite3 "
+            "after recording inbox rows of each state around the cutoff, some unacked and some "
+            "with adapter acks: the rows purged and the inbox and inbox_acks rows left. "
+            "settled_purge: Store.purge_settled on copies of the fixture after setting up held "
+            "messages, join approvals and outbox rows around the cutoff (setup: SQL and its "
+            "arguments, run as is): the rows left. The "
+            "Rust runtime must keep the same limits and trim the same way (ADR-011). Written "
+            "by scripts/gen_runtime_vectors.py."
+        ),
+        "limits": limits,
+        "cases": cases,
+        "inbox_purge": _inbox_purge_vectors(rng),
+        "settled_purge": _settled_purge_vectors(rng),
+        "settled_dumps": SETTLED_DUMPS,
+    }
+
+
+def _settled_purge_vectors(rng: random.Random) -> list[dict[str, Any]]:
+    """``Store.purge_settled`` on copies of the data-directory fixture:
+    held messages, join approvals and outbox rows of each state around the
+    cutoff, with open and closed invites, a connection naming one request
+    and a floor grant waiting on one send. Each case's setup (SQL and its
+    arguments, run as is by both runtimes) and the rows left."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    cutoff = START + 1000
+    out = []
+    for _ in range(10):
+        ats = [cutoff - 3600, cutoff - 1, cutoff, cutoff + 1]
+        setup: list[list[Any]] = [
+            [
+                "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, "
+                "status) "
+                "VALUES (?, 'g', 0, 1, 0, ?)",
+                [name, status],
+            ]
+            for name, status in (("inv-open", "open"), ("inv-closed", "closed"))
+        ]
+        for i in range(rng.randint(3, 8)):
+            setup.append(
+                [
+                    "INSERT INTO held (hold_id, group_id, direction, sender, msg_id, kind, size, "
+                    "created_at, expires_at, status) "
+                    "VALUES (?, 'g', 'in', 's', ?, 'k', 1, ?, 0, ?)",
+                    [
+                        f"h{i}",
+                        f"m{i}",
+                        rng.choice(ats),
+                        rng.choice(["pending", "delivered", "expired", "dropped"]),
+                    ],
+                ]
+            )
+        requests = [f"r{i}" for i in range(rng.randint(3, 8))]
+        for request in requests:
+            setup.append(
+                [
+                    "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, "
+                    "display_name, mailbox_id, received_at, status) "
+                    "VALUES (?, ?, 'g', '{}', 'i', 'n', 'mb', ?, ?)",
+                    [
+                        request,
+                        rng.choice(["inv-open", "inv-closed", "inv-gone"]),
+                        rng.choice(ats),
+                        rng.choice(["pending", "approved", "rejected", "expired", "failed"]),
+                    ],
+                ]
+            )
+        setup.append(
+            [
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
+                "rule_hash, approved_at) VALUES ('g', 'i', 'r', 'a', 'v', ?, 'h', 0)",
+                [rng.choice(requests)],
+            ]
+        )
+        setup.append(
+            [
+                "INSERT INTO floor_state (group_id, holder, state) VALUES ('g', NULL, ?)",
+                [json.dumps({"pending": {"f1": {}}})],
+            ]
+        )
+        for _ in range(rng.randint(3, 8)):
+            msg = rng.choice(["f1", "o2", None])
+            payload = json.dumps({} if msg is None else {"msg_id": msg})
+            setup.append(
+                [
+                    "INSERT INTO outbox (kind, group_id, payload, state, created_at) "
+                    "VALUES ('k', 'g', ?, ?, ?)",
+                    [payload, rng.choice(["queued", "sent", "failed"]), rng.choice(ats)],
+                ]
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                with store.tx():
+                    for sql, args in setup:
+                        store._db.execute(sql, args)
+                store.purge_settled(cutoff)
+                left = {
+                    table: [list(r) for r in store._db.execute(sql).fetchall()]
+                    for table, sql in SETTLED_DUMPS.items()
+                }
+            finally:
+                store.close()
+        out.append({"setup": setup, "before": cutoff, "left": left})
+    return out
+
+
+#: What the settled-purge vectors read back, per table.
+SETTLED_DUMPS = {
+    "held": "SELECT hold_id, status, created_at FROM held ORDER BY hold_id",
+    "approvals": (
+        "SELECT request_id, invite_id, status, received_at FROM approvals ORDER BY request_id"
+    ),
+    "outbox": "SELECT seq, payload, state, created_at FROM outbox ORDER BY seq",
+}
+
+
+def _inbox_purge_vectors(rng: random.Random) -> list[dict[str, Any]]:
+    """``Store.purge_settled_inbox`` on copies of the data-directory
+    fixture: inbox rows of each state, received around the cutoff, some
+    still to be acked at the relay and some with adapter acks; then the
+    purge, with some rows' journal keys kept. Each case's steps and the
+    inbox and inbox_acks rows left."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    out = []
+    for _ in range(12):
+        cutoff = START + 1000
+        steps: list[list[Any]] = []
+        names = [(f"s{i % 3}", f"m{i}") for i in range(rng.randint(4, 14))]
+        for sender, msg_id in names:
+            state = rng.choice(["pending", "held", "done", "dropped", "failed"])
+            at = cutoff + rng.choice([-3600, -1, 0, 1, 60])
+            steps.append(["record", sender, msg_id, rng.choice([GROUP, None]), state, at])
+            if rng.random() < 0.3:
+                steps.append(["unacked", sender, msg_id])
+            if rng.random() < 0.4:
+                steps.append(["ack", sender, msg_id, rng.choice(["a", "b"])])
+        # Most often a row the purge would take, so keeping it shows.
+        unacked = {(st[1], st[2]) for st in steps if st[0] == "unacked"}
+        purgeable = [
+            (st[1], st[2])
+            for st in steps
+            if st[0] == "record"
+            and st[4] in ("done", "dropped", "failed")
+            and st[5] < cutoff
+            and (st[1], st[2]) not in unacked
+        ]
+        picked = rng.sample(purgeable, min(len(purgeable), rng.randint(0, 2)))
+        picked += rng.sample(names, rng.randint(0, 1))
+        keep = list(dict.fromkeys(f"{s}/{m}" for s, m in picked))
+        steps.append(["purge", cutoff, keep])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                purged = None
+                for step in steps:
+                    if step[0] == "record":
+                        store.record_inbox(*step[1:])
+                    elif step[0] == "unacked":
+                        store.mark_unacked(step[1], step[2])
+                    elif step[0] == "ack":
+                        with store.tx():
+                            store._db.execute(
+                                "INSERT OR IGNORE INTO inbox_acks (inbox_seq, adapter) "
+                                "SELECT seq, ? FROM inbox WHERE sender = ? AND msg_id = ?",
+                                (step[3], step[1], step[2]),
+                            )
+                    else:
+                        purged = store.purge_settled_inbox(step[1], keep=step[2])
+                inbox = [
+                    list(r)
+                    for r in store._db.execute(
+                        "SELECT sender, msg_id, state, received_at, unacked FROM inbox ORDER BY seq"
+                    ).fetchall()
+                ]
+                acks = [
+                    list(r)
+                    for r in store._db.execute(
+                        "SELECT inbox_seq, adapter FROM inbox_acks ORDER BY inbox_seq, adapter"
+                    ).fetchall()
+                ]
+            finally:
+                store.close()
+        out.append({"steps": steps, "purged": purged, "inbox": inbox, "acks": acks})
+    return out
+
+
+class _Retaining(_Overrides):
+    """The policy's settings, and the retention it runs (as no-ops)."""
+
+    def task_states_purge(self, _before: int) -> None:
+        pass
+
+    def audit_purge(self, _before: int, _keep: int) -> None:
+        pass
+
+    def transcript_groups(self) -> list[str]:
+        return []
+
+
+def _violation_state(policy: Any) -> list[list[Any]]:
+    return [
+        [g, s, list(times), policy._alerted.get((g, s))]
+        for (g, s), times in policy._violations.items()
+    ]
+
+
+def violations_vectors() -> dict[str, Any]:
+    """Sequences of ``SafetyPolicy.violation``, ``.violations``,
+    ``.forget_group`` and ``.purge`` on two groups, for
+    ``testdata/runtime-violations.json``."""
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect import policy as policy_module  # noqa: PLC0415
+
+    rng = random.Random(SEED + 16)  # noqa: S311 - test vectors, not secrets
+    reasons = [*sorted(policy_module.VIOLATIONS), "rate", "duplicate", "unknown"]
+    sequences = []
+    for _ in range(40):
+        max_tracked = rng.choice([policy_module.MAX_TRACKED, 2, 3])
+        clock = FakeClock()
+        store = _Retaining()
+        steps: list[dict[str, Any]] = []
+        with mock.patch.object(policy_module, "MAX_TRACKED", max_tracked):
+            policy = SafetyPolicy(Settings(), cast("Store", store), clock)
+            start = policy._now()
+            for group in ("g", "h"):
+                change = {
+                    "violation_threshold": rng.randint(1, 4),
+                    "violation_window_secs": rng.choice([60, 61, 120, 600]),
+                }
+                policy.update(group, change)
+                steps.append({"advance": 0, "op": "update", "group": group, "change": change})
+            for _ in range(60):
+                advance = rng.choice([0, 0, 0, 1, 20, 59, 60, 61, 119, 600])
+                clock.advance(advance)
+                group = rng.choice(["g", "h"])
+                sender = rng.choice(["ac:v0:a", "ac:v0:b", "ac:v0:c", "ac:v0:d"])
+                roll = rng.random()
+                step: dict[str, Any] = {"advance": advance, "group": group, "sender": sender}
+                if roll < 0.65:
+                    reason = rng.choice(reasons)
+                    alert = policy.violation(group, sender, reason)
+                    step |= {"op": "violation", "reason": reason, "alert": alert}
+                elif roll < 0.8:
+                    step |= {"op": "violations", "count": policy.violations(group, sender)}
+                elif roll < 0.85:
+                    policy.forget_group(group)
+                    step |= {"op": "forget_group"}
+                else:
+                    pruned: list[bool] = []
+                    real = policy._prune_violations
+
+                    def prune(now: int, real: Any = real, pruned: list[bool] = pruned) -> None:
+                        pruned.append(True)
+                        real(now)
+
+                    with mock.patch.object(policy, "_prune_violations", prune):
+                        policy.purge()
+                    step |= {"op": "purge", "ran": bool(pruned)}
+                step["state"] = _violation_state(policy)
+                steps.append(step)
+        sequences.append({"max_tracked": max_tracked, "start": start, "steps": steps})
+    return {
+        "description": (
+            "SafetyPolicy's violation counters (SPEC 10.2): sequences of violation, "
+            "violations, forget_group and purge on two groups with their own threshold and "
+            "window, the clock moving between steps, some with MAX_TRACKED lowered so "
+            "counters are evicted. Each step has its answer (the repeated_violations alert, "
+            "the count, whether purge ran its pruning) and state, every counter oldest "
+            "counted first with its times and last alert. violations and max_tracked are the "
+            "Python's VIOLATIONS and MAX_TRACKED, purge_every_secs its PURGE_EVERY_SECS. The "
+            "Rust runtime must count, alert and forget the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "violations": sorted(policy_module.VIOLATIONS),
+        "max_tracked": policy_module.MAX_TRACKED,
+        "purge_every_secs": policy_module.PURGE_EVERY_SECS,
+        "sequences": sequences,
+    }
+
+
+#: The hop-memory tables, each with its columns and the order to read it in.
+HOP_MEMORY_TABLES: dict[str, tuple[list[str], str]] = {
+    "hops": (["group_id", "msg_id", "hop", "at"], "group_id, msg_id"),
+    "sent_via": (["group_id", "msg_id", "adapter", "at"], "group_id, msg_id"),
+    "task_requests": (
+        ["group_id", "msg_id", "task_id", "asked", "instance", "at"],
+        "group_id, msg_id",
+    ),
+    "answered_tasks": (["group_id", "task_id", "msg_id", "at"], "group_id, task_id"),
+    "asked_requests": (
+        ["group_id", "msg_id", "task_id", "sender", "sent", "ended", "at"],
+        "group_id, msg_id",
+    ),
+    "request_tasks": (
+        ["group_id", "msg_id", "responder", "instance", "task_id", "triggered", "ended", "at"],
+        "group_id, msg_id, responder",
+    ),
+    "a2a_agent_tasks": (
+        ["task_id", "group_id", "requester", "instance", "msg_id", "at"],
+        "task_id",
+    ),
+}
+
+
+def _hop_rows(rng: random.Random, before: int) -> dict[str, list[list[Any]]]:
+    rows: dict[str, list[list[Any]]] = {}
+    for table, (columns, _) in HOP_MEMORY_TABLES.items():
+        rows[table] = []
+        for n in range(rng.randint(1, 4)):
+            at = rng.choice([before - 1, before, before + 1, before - 86_400, before + 60])
+            row: list[Any] = []
+            for column in columns:
+                if column == "at":
+                    row.append(at)
+                elif column in ("hop", "ended"):
+                    row.append(rng.randint(0, 3))
+                elif column in ("sent", "triggered"):
+                    row.append("[]")
+                else:
+                    row.append(f"{column}-{n}")
+            rows[table].append(row)
+    return rows
+
+
+def _hop_tables(store: Any) -> dict[str, list[list[Any]]]:
+    tables = {}
+    for table, (cols, order) in HOP_MEMORY_TABLES.items():
+        query = f"SELECT {', '.join(cols)} FROM {table} ORDER BY {order}"  # noqa: S608 - fixed names
+        tables[table] = [list(r) for r in store._all(query)]
+    return tables
+
+
+def _forget_old_calls(case: dict[str, Any]) -> dict[str, Any]:
+    """What ``Engine._forget_old`` asks of a stand-in store and core."""
+    import sqlite3  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    def forget_hops(before: int) -> None:
+        calls.append(f"forget_hops:{before}")
+        if case["store_fails"]:
+            raise sqlite3.OperationalError("injected")
+
+    def journal_purge(before: int) -> int:
+        calls.append(f"journal_purge:{before}")
+        if case["core_fails"]:
+            raise engine_module.ac.CoreError("injected")
+        return 0
+
+    engine: Any = SimpleNamespace(
+        store=SimpleNamespace(forget_hops=forget_hops),
+        client=SimpleNamespace(journal_purge=journal_purge),
+    )
+    try:
+        engine_module.Engine._forget_old(engine, case["now"])
+        failed = False
+    except sqlite3.OperationalError:
+        failed = True
+    return {"calls": calls, "failed": failed}
+
+
+def forget_vectors() -> dict[str, Any]:
+    """``Store.forget_hops`` on the data-directory fixture, and
+    ``Engine._forget_old``, for ``testdata/runtime-forget.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 17)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    stores = []
+    for _ in range(8):
+        before = START + rng.randint(0, 10_000)
+        rows = _hop_rows(rng, before)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                for table, table_rows in rows.items():
+                    columns = HOP_MEMORY_TABLES[table][0]
+                    marks = ", ".join("?" for _ in columns)
+                    for row in table_rows:
+                        store._db.execute(
+                            f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({marks})",  # noqa: S608 - fixed names
+                            row,
+                        )
+                store.forget_hops(before)
+                kept = _hop_tables(store)
+            finally:
+                store.close()
+        stores.append({"before": before, "rows": rows, "kept": kept})
+    steps = []
+    for store_fails in (False, True):
+        for core_fails in (False, True):
+            case = {"now": START, "store_fails": store_fails, "core_fails": core_fails}
+            case["want"] = _forget_old_calls(case)
+            steps.append(case)
+    return {
+        "description": (
+            "Store.forget_hops on copies of testdata/data-dir/daemon.sqlite3: rows put in each "
+            "hop-memory table (hops, sent_via, task_requests, answered_tasks, asked_requests, "
+            "request_tasks, a2a_agent_tasks) stamped around before, and the rows kept after "
+            "(tables lists each table's columns and order). And Engine._forget_old against a "
+            "stand-in store and core, either failing: the calls made and whether it failed "
+            "(a core failure is suppressed). The Rust runtime must forget the same (ADR-011). "
+            "Written by scripts/gen_runtime_vectors.py."
+        ),
+        "tables": {t: {"columns": c, "order": o} for t, (c, o) in HOP_MEMORY_TABLES.items()},
+        "stores": stores,
+        "forget_old": steps,
+    }
+
+
+def receive_vectors() -> dict[str, Any]:
+    """``Engine._handle_env_inner``'s routing of delivered envelopes, for
+    ``testdata/runtime-receive.json``."""
+    rng = random.Random(SEED + 9)  # noqa: S311 - test vectors, not secrets
+    kinds = ["application", "commit", "proposal", "welcome_wrapped", "join_request", "knock"]
+    envs: list[dict[str, Any]] = [_envelope_base(rng, k) for k in kinds for _ in range(2)]
+    envs += [{**_envelope_base(rng, "application"), "v": 1}, {"v": 0, "kind": "commit"}]
+    cases = []
+    for env in envs:
+        for inbox_state in (None, "done", "pending"):
+            for group_status in (None, "active", "left"):
+                for may_join in (False, True):
+                    calls = _receive_calls(env, inbox_state, group_status, may_join)
+                    cases.append(
+                        {
+                            "env": env,
+                            "inbox_state": inbox_state,
+                            "group_status": group_status,
+                            "may_join": may_join,
+                            "calls": calls,
+                        }
+                    )
+    before = before_core_vectors(rng)
+    finishes = finish_vectors()
+    return {
+        "description": (
+            "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004): "
+            "envelopes of each kind and malformed ones, with the message recorded already or "
+            "not, the group held active, held and ended or not held, and a join pending or "
+            "not; calls is what the engine was asked to do, in order (malformed, settle and "
+            "ack_recorded, knock, join_request then ack, welcome, park, group, or record_inbox "
+            "then ack). before_core: Engine._on_group_message's checks before the core, for "
+            "each kind, ciphertexts that decode or don't, an MLS header that doesn't parse or "
+            "names the group and epoch or not, and the core's epoch: the calls it made "
+            "(malformed, rejected, record_inbox and ack and emit, or process then finish). "
+            "finish: Engine._finish (with the real _ack_recorded) for a message recorded or "
+            "not, its group held active, ended or not, its effects recording each state or "
+            "failing transiently or for good, from the relay or not, and its group's pending "
+            "messages over their limits or not: the calls it made. The "
+            "Rust runtime must route them the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+        "before_core": before,
+        "finish": finishes,
+    }
+
+
+def _parses(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _odd_values(field: str) -> list[Any]:
+    """The odd values a field is swapped for. Not a list or an object for
+    ``kind``: the Python check raises on those rather than answering."""
+    if field == "kind":
+        return [v for v in ENVELOPE_ODD_VALUES if not isinstance(v, list | dict)]
+    return ENVELOPE_ODD_VALUES
+
+
 def inbox_vectors() -> dict[str, Any]:
     """``agentconnect.store``'s inbox calls on a copy of the data-directory
     fixture, for ``testdata/runtime-inbox.json``."""
@@ -2073,6 +4792,987 @@ def inbox_vectors() -> dict[str, Any]:
     }
 
 
+class _Kept(Exception):  # noqa: N818 - named for the Rust kind it stands for
+    """A failure kept for another try though it isn't transient: the
+    bookkeeping of a Welcome the core has joined (``Engine._retried``)."""
+
+
+INBOUND_KINDS = ("fails", "transient", "waits_unbounded", "kept")
+
+
+def _inbound_error(kind: str) -> Exception:
+    """An exception of each kind the inbound worker tells apart."""
+    from agentconnect.keystore import KeystoreError  # noqa: PLC0415 - only these vectors
+    from agentconnect.runtime.engine import TransientError  # noqa: PLC0415
+
+    if kind == "transient":
+        return TransientError("g", "transient")
+    if kind == "waits_unbounded":
+        return KeystoreError("locked")
+    if kind == "kept":
+        return _Kept()
+    return ValueError("fails")
+
+
+def _inbound_kind(e: BaseException) -> str:
+    """The kind an exception from :func:`_inbound_error` stands for, or
+    ``exhausted`` for the worker's own :class:`RetriesExhausted`."""
+    from agentconnect.keystore import KeystoreError  # noqa: PLC0415 - only these vectors
+    from agentconnect.runtime.engine import RetriesExhausted, TransientError  # noqa: PLC0415
+
+    if isinstance(e, RetriesExhausted):
+        return "exhausted"
+    if isinstance(e, TransientError):
+        return "transient"
+    if isinstance(e, KeystoreError):
+        return "waits_unbounded"
+    return "kept" if isinstance(e, _Kept) else "fails"
+
+
+def _inbound_case(case: dict[str, Any]) -> dict[str, Any]:
+    """Run the real ``Engine._process_frame`` (and ``_fail_alone``,
+    ``_count``, ``_uncount``, ``_stopped_at``) on one frame against a
+    stand-in engine: ``case`` says what each handling meets, what the
+    handlings were counted at before, and which failure records succeed.
+    Returns ``case`` with the calls made and the counts after."""
+    import asyncio  # noqa: PLC0415 - only these vectors run the worker
+    import types  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    replay = case["frame"] == "replay"
+    key = None if replay else "message"
+    counts: dict[str, int] = {"entry" if replay else "message": case["count"]}
+    script = list(case["script"])
+    calls: list[list[Any]] = []
+    stop: dict[str, str | None] = {"at": "entry" if replay else None}
+
+    def attempt(k: str, _now: int) -> int:
+        counts[k] = counts.get(k, 0) + 1
+        return counts[k]
+
+    def clear(k: str) -> None:
+        counts.pop(k, None)
+
+    async def dispatch(_frame: dict[str, Any]) -> None:
+        calls.append(["dispatch"])
+        if script:
+            failure = _inbound_error(script.pop(0))
+            if stop["at"] is not None:
+                engine._replaying = {"key": stop["at"], "welcome": False}
+            raise failure
+
+    async def sleep(_seconds: float) -> None:
+        calls.append(["sleep"])
+
+    async def fail_frame(_frame: dict[str, Any], e: Exception, *, exhausted: bool = False) -> bool:
+        calls.append(["fail_frame", _inbound_kind(e), exhausted])
+        if not case["report_fails"]:
+            return True
+        if not exhausted:
+            return False
+        calls.append(["bare"])
+        return not case["bare_fails"]
+
+    def consumed(goes: bool) -> bool:
+        if goes:
+            stop["at"] = None  # the replay goes on past it
+        return goes
+
+    async def fail_entry(entry: dict[str, Any], e: Exception) -> bool:
+        calls.append(["fail_entry", str(entry["key"]), _inbound_kind(e)])
+        return consumed(case["entry_goes"])
+
+    async def fail_entry_bare(entry: dict[str, Any]) -> bool:
+        calls.append(["fail_entry_bare", str(entry["key"])])
+        return consumed(case["entry_bare_goes"])
+
+    async def unsettled(group_id: str | None, reason: str) -> None:
+        calls.append(["gave_up", group_id, reason])
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            attempt=attempt, attempt_count=lambda k: counts.get(k, 0), attempt_clear=clear
+        ),
+        now=lambda: START,
+        _counted=set(),
+        _replaying=None,
+        _frame_key=lambda _f: key,
+        _dispatch_frame=dispatch,
+        _retried=lambda _f, e: eng._transient(e) or isinstance(e, _Kept),
+        _sleep=sleep,
+        _fail_frame=fail_frame,
+        _fail_entry=fail_entry,
+        _fail_entry_bare=fail_entry_bare,
+        _unsettled=unsettled,
+    )
+    for name in ("_count", "_uncount", "_stopped_at", "_fail_alone"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    backoff = types.SimpleNamespace(next=lambda: 1.0, reset=lambda: None)
+    frame = {"t": eng.REPLAY_JOURNAL} if replay else {"t": "deliver", "env": {}}
+    asyncio.run(eng.Engine._process_frame(cast("eng.Engine", engine), frame, cast("Any", backoff)))
+    return {**case, "calls": calls, "counts": dict(sorted(counts.items()))}
+
+
+def inbound_vectors() -> dict[str, Any]:
+    """``Engine._process_frame``'s failure rules, for
+    ``testdata/runtime-inbound.json``."""
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415 - only these vectors
+
+    most = eng.MAX_ENTRY_ATTEMPTS
+    rng = random.Random(SEED + 40)  # noqa: S311 - test vectors, not secrets
+    flags = ("report_fails", "bare_fails", "entry_goes", "entry_bare_goes")
+    cases = [
+        _inbound_case(
+            {
+                "frame": frame,
+                "count": count,
+                "script": script,
+                **dict(zip(flags, settles, strict=True)),
+            }
+        )
+        for frame in ("message", "replay")
+        for count in (0, most - 1, most)
+        for script in ([], ["fails"], ["kept"], ["transient"] * eng.MAX_TRANSIENT_RETRIES)
+        for settles in itertools.product((False, True), repeat=4)
+    ]
+    for _ in range(200):
+        cases.append(
+            _inbound_case(
+                {
+                    "frame": rng.choice(("message", "replay")),
+                    "count": rng.choice((0, 1, most - 2, most - 1, most, most + 1)),
+                    "script": [rng.choice(INBOUND_KINDS) for _ in range(rng.randint(0, 12))],
+                    **{flag: rng.random() < 0.5 for flag in flags},
+                }
+            )
+        )
+    return {
+        "description": (
+            "The Python runtime's inbound worker (Engine._process_frame with its _fail_alone, "
+            "_count, _uncount and _stopped_at) on one frame against a stand-in engine: a "
+            "delivered message (counted as 'message') or a journal replay that stops at the "
+            "entry 'entry' while it fails. 'count' is the handlings counted before; 'script' "
+            "is what each handling meets, in order, then success; the flags say whether "
+            "recording a failure's report fails, whether its bare record does too, and "
+            "whether failing the entry, and failing it bare, consume it. 'calls' is every "
+            "call the worker made, in order, and 'counts' the handlings counted after. "
+            "'failures' is the group and reason each kind is given up with (_retry_reason). "
+            "The Rust worker must make the same calls (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "max_entry_attempts": most,
+        "max_transient_retries": eng.MAX_TRANSIENT_RETRIES,
+        "failures": {kind: list(eng._retry_reason(_inbound_error(kind))) for kind in INBOUND_KINDS},
+        "cases": cases,
+    }
+
+
+class _World:
+    """A stand-in engine's state for settling journal entries: the inbox
+    (``sender/msg_id`` to state), the groups, the core's journal and what
+    was done, with the named operations failing. A transaction rolls the
+    inbox, the groups and the finished joins back if it raises."""
+
+    def __init__(
+        self,
+        fails: list[str],
+        inbox: dict[str, str],
+        groups: dict[str, dict[str, Any]],
+        journal: list[dict[str, Any]],
+    ) -> None:
+        self.fails = set(fails)
+        self.inbox = dict(inbox)
+        self.groups = {g: dict(row) for g, row in groups.items()}
+        self.journal = list(journal)
+        self.joins: list[list[str]] = []
+        self.consumed: list[list[Any]] = []
+        self.forgets = 0
+
+    def fail(self, op: str) -> None:
+        if op in self.fails:
+            raise RuntimeError(op)
+
+    def tx(self) -> Any:
+        import contextlib  # noqa: PLC0415 - only these vectors
+
+        world = self
+
+        @contextlib.contextmanager
+        def tx() -> Any:
+            saved = (
+                dict(world.inbox),
+                {g: dict(r) for g, r in world.groups.items()},
+                list(world.joins),
+            )
+            try:
+                yield
+            except BaseException:
+                world.inbox, world.groups, world.joins = saved
+                raise
+
+        return tx()
+
+    def state(self) -> dict[str, Any]:
+        """A copy of the state, as the vectors record it."""
+        state = {
+            "inbox": dict(sorted(self.inbox.items())),
+            "groups": dict(sorted(self.groups.items())),
+            "joins": self.joins,
+            "journal": [str(e["key"]) for e in self.journal],
+            "consumed": self.consumed,
+            "forgets": self.forgets,
+        }
+        return json.loads(json.dumps(state))
+
+
+def _world_engine(world: _World) -> Any:
+    """A stand-in engine over ``world`` with the real ``_fail_entry_bare``,
+    ``_joined`` and ``_record_failed``."""
+    import types  # noqa: PLC0415 - only these vectors
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    def record_inbox(sender: str, msg_id: str, _group: Any, state: str, _now: int) -> None:
+        world.fail("record_inbox")
+        world.inbox[f"{sender}/{msg_id}"] = state
+
+    def group(group_id: str) -> Any:
+        row = world.groups.get(group_id)
+        return None if row is None else types.SimpleNamespace(**row)
+
+    def consume(key: str, group_id: bytes | None = None) -> None:
+        world.fail("consume")
+        world.journal = [e for e in world.journal if e["key"] != key]
+        world.consumed.append([key, None if group_id is None else b64(group_id)])
+
+    async def apply(_path: str, body: Any) -> str:
+        with world.tx():
+            return str(await body())
+
+    async def joined_out_of_sync(group_id: str, invite_id: str | None) -> None:
+        world.fail("out_of_sync")
+        if group_id in world.groups:
+            world.groups[group_id]["out_of_sync"] = "welcome_failed"
+        else:
+            world.groups[group_id] = {"status": "active", "out_of_sync": "welcome_failed"}
+        if invite_id is not None:
+            world.joins.append([invite_id, group_id])
+
+    def forget() -> None:
+        world.fail("forget")
+        world.forgets += 1
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            inbox_state=lambda s, m: world.inbox.get(f"{s}/{m}"),
+            record_inbox=record_inbox,
+            tx=world.tx,
+            group=group,
+        ),
+        client=types.SimpleNamespace(journal_consume=consume),
+        now=lambda: START,
+        _apply=apply,
+        _joined_out_of_sync=joined_out_of_sync,
+        _forget_join_secrets=forget,
+    )
+    for name in ("_fail_entry_bare", "_joined", "_record_failed"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    return engine
+
+
+def _bare_contexts() -> list[tuple[str, bool, str]]:
+    """Journal entries to settle bare: a name, whether it is a Welcome's,
+    and its context."""
+    from agentconnect.runtime.engine import journal_context  # noqa: PLC0415
+
+    message = {
+        "v": 0,
+        "kind": "application",
+        "msg_id": "m",
+        "sender": "s",
+        "group_id": "Zw",
+        "epoch": 3,
+    }
+    welcome = {"v": 0, "kind": "welcome_wrapped", "msg_id": "w", "sender": "s"}
+    return [
+        ("message", False, journal_context(message, from_relay=True).decode()),
+        ("message_unnamed", False, json.dumps({"env": {**message, "msg_id": 5}})),
+        ("message_unread", False, "[]"),
+        (
+            "welcome_invite",
+            True,
+            journal_context(welcome, from_relay=True, invite_id="inv").decode(),
+        ),
+        ("welcome_knock", True, journal_context(welcome, from_relay=True, knock_id="kn").decode()),
+        (
+            "welcome_unnamed",
+            True,
+            json.dumps({"env": {"kind": "welcome_wrapped"}, "invite_id": "inv"}),
+        ),
+        ("welcome_unread", True, "{"),
+    ]
+
+
+BARE_FAILS = ("record_inbox", "out_of_sync", "consume", "forget")
+
+
+class _SettleWorld(_World):
+    """A :class:`_World` that also keeps what settling a recorded message
+    does: the relay acks, the groups deleted in the core and the delivery
+    wake-ups. The core's operations fail as the core does (``CoreError``),
+    the store's with ``ValueError``."""
+
+    CORE_OPS = frozenset({"pending", "consume", "delete"})
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.acked: list[str] = []
+        self.deleted: list[str] = []
+        self.wakes = 0
+
+    @override
+    def fail(self, op: str) -> None:
+        if op in self.fails:
+            raise ac.CoreError(op) if op in self.CORE_OPS else ValueError(op)
+
+    @override
+    def state(self) -> dict[str, Any]:
+        state = super().state()
+        state.update(acked=list(self.acked), deleted=list(self.deleted), wakes=self.wakes)
+        return state
+
+
+def _settle_engine(world: _SettleWorld) -> Any:
+    """:func:`_world_engine` with the real ``_settle_recorded``,
+    ``_unrecorded_join``, ``_journal_entry`` and ``_fail_bare``."""
+    import types  # noqa: PLC0415 - only these vectors
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    engine = _world_engine(world)
+
+    def pending() -> list[dict[str, Any]]:
+        world.fail("pending")
+        return list(world.journal)
+
+    def delete(group_id: bytes) -> None:
+        world.fail("delete")
+        world.deleted.append(b64(group_id))
+
+    def wake() -> None:
+        world.wakes += 1
+
+    async def ack(msg_id: str) -> None:
+        world.acked.append(msg_id)
+
+    engine.client.journal_pending = pending
+    engine.client.delete_group = delete
+    engine._delivery_wake = types.SimpleNamespace(set=wake)
+    engine._ack = ack
+    for name in ("_settle_recorded", "_unrecorded_join", "_journal_entry", "_fail_bare"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    return engine
+
+
+SETTLE_GROUP = b"settle-group"
+SETTLE_FAILS = ("pending", "consume", "record_inbox", "out_of_sync", "forget", "delete")
+
+
+def _settle_messages() -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+    """Messages a recorded or failing frame carries: a name, its envelope
+    and its journal entry."""
+    from agentconnect.runtime.engine import (  # noqa: PLC0415
+        inbox_sender,
+        journal_context,
+        journal_key,
+    )
+
+    gid = b64(SETTLE_GROUP)
+    message = {
+        "v": 0,
+        "kind": "application",
+        "msg_id": "m",
+        "sender": "s",
+        "group_id": gid,
+        "epoch": 3,
+    }
+    welcome = {"v": 0, "kind": "welcome_wrapped", "msg_id": "w", "sender": "s"}
+    named = {
+        "message": (message, journal_context(message, from_relay=True)),
+        "message_odd_group": (
+            {**message, "group_id": "Zw="},
+            journal_context(message, from_relay=True),
+        ),
+        "welcome_invite": (welcome, journal_context(welcome, from_relay=True, invite_id="inv")),
+        "welcome_knock": (welcome, journal_context(welcome, from_relay=True, knock_id="kn")),
+        # Journalled by an older daemon, under the envelope's sender alone.
+        "welcome_legacy": (welcome, journal_context(welcome, from_relay=True, invite_id="inv")),
+    }
+    return {
+        name: (
+            env,
+            {
+                "key": journal_key(
+                    str(env["sender"]) if name == "welcome_legacy" else inbox_sender(env),
+                    str(env["msg_id"]),
+                ),
+                "welcome": env["kind"] == "welcome_wrapped",
+                "group_id": SETTLE_GROUP,
+                "context": context,
+                "event": None,
+            },
+        )
+        for name, (env, context) in named.items()
+    }
+
+
+def _settle_case(name: str, start: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run ``steps`` (``fail_bare``: the frame's bare record;
+    ``fail_entry_bare``: the replay's, skipped once the entry is consumed;
+    ``settle_recorded``: a redelivery found recorded), each with its own
+    failing operations, on one message from ``start``; the answers and the
+    state after each."""
+    import asyncio  # noqa: PLC0415 - only these vectors
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    env, entry = _settle_messages()[start["message"]]
+    key = str(entry["key"])
+    inbox = {key: "done"} if start["recorded"] else {}
+    groups = (
+        {}
+        if start["group"] is None
+        else {b64(SETTLE_GROUP): {"status": start["group"], "out_of_sync": None}}
+    )
+    world = _SettleWorld([], inbox, groups, [entry] if start["pending"] else [])
+    before = world.state()
+    engine = _settle_engine(world)
+    done = []
+    for step in steps:
+        world.fails = set(step["fails"])
+        answer: Any = None
+        if step["op"] == "fail_bare":
+            answer = asyncio.run(eng.Engine._fail_bare(engine, env))
+        elif step["op"] == "fail_entry_bare":
+            if any(e["key"] == key for e in world.journal):
+                answer = asyncio.run(eng.Engine._fail_entry_bare(engine, entry))
+            else:
+                answer = "skipped"
+        else:
+            asyncio.run(eng.Engine._settle_recorded(engine, env))
+        world.fails = set()
+        done.append({**step, "answer": answer, "after": world.state()})
+    return {
+        "name": name,
+        "start": start,
+        "env": env,
+        "entry": {
+            **entry,
+            "group_id": b64(SETTLE_GROUP),
+            "context": bytes(entry["context"]).decode(),
+        },
+        "before": before,
+        "steps": done,
+    }
+
+
+def settle_vectors() -> dict[str, Any]:
+    """``Engine._fail_bare``, ``Engine._settle_recorded`` and the replay's
+    ``_fail_entry_bare``, alone and in turn, for
+    ``testdata/runtime-settle.json``."""
+    rng = random.Random(SEED + 42)  # noqa: S311 - test vectors, not secrets
+    ops = ("fail_bare", "fail_entry_bare", "settle_recorded")
+
+    def start(
+        message: str, *, pending: bool = True, recorded: bool = False, group: str | None = None
+    ) -> dict[str, Any]:
+        return {"message": message, "pending": pending, "recorded": recorded, "group": group}
+
+    def step(op: str, *fails: str) -> dict[str, Any]:
+        return {"op": op, "fails": list(fails)}
+
+    cases = [
+        # The frame path of a Welcome the core joined (its redelivery given
+        # up too often): settled through its entry, the group visible.
+        _settle_case("frame_path_welcome", start("welcome_invite"), [step("fail_bare")]),
+        _settle_case("frame_path_welcome_knock", start("welcome_knock"), [step("fail_bare")]),
+        # After a reconnect the relay's redelivery and the journal's replay
+        # race to the bare record: either first, the message settles once.
+        _settle_case(
+            "race_redelivery_first",
+            start("message"),
+            [step("fail_bare", "record_inbox"), step("fail_entry_bare"), step("settle_recorded")],
+        ),
+        _settle_case(
+            "race_replay_first", start("message"), [step("fail_entry_bare"), step("fail_bare")]
+        ),
+        _settle_case(
+            "race_welcome_redelivery_first",
+            start("welcome_invite"),
+            [step("fail_bare", "out_of_sync"), step("fail_entry_bare"), step("settle_recorded")],
+        ),
+        _settle_case(
+            "race_welcome_replay_first",
+            start("welcome_invite"),
+            [step("fail_entry_bare"), step("fail_bare"), step("settle_recorded")],
+        ),
+        # A Welcome found recorded is never consumed without its group.
+        _settle_case(
+            "welcome_recorded_no_group",
+            start("welcome_invite", recorded=True),
+            [step("settle_recorded", "out_of_sync"), step("settle_recorded")],
+        ),
+        _settle_case(
+            "welcome_journal_unreadable",
+            start("welcome_invite", recorded=True),
+            [step("settle_recorded", "pending"), step("settle_recorded")],
+        ),
+    ]
+    messages = list(_settle_messages())
+    for op in ops:
+        for message in messages:
+            for pending, recorded, group in itertools.product(
+                (False, True), (False, True), (None, "active", "left")
+            ):
+                cases.append(
+                    _settle_case(
+                        f"{op}/{message}",
+                        start(message, pending=pending, recorded=recorded, group=group),
+                        [step(op)],
+                    )
+                )
+    for i in range(150):
+        cases.append(
+            _settle_case(
+                f"random/{i}",
+                start(
+                    rng.choice(messages),
+                    pending=rng.random() < 0.8,
+                    recorded=rng.random() < 0.3,
+                    group=rng.choice((None, None, "active", "left")),
+                ),
+                [
+                    step(rng.choice(ops), *[f for f in SETTLE_FAILS if rng.random() < 0.2])
+                    for _ in range(rng.randint(1, 4))
+                ],
+            )
+        )
+    return {
+        "description": (
+            "The Python runtime's last resorts for a recorded or failing message, on a stand-in "
+            "world (the inbox, the groups, the core's journal, finished joins, forgotten "
+            "secrets, relay acks, groups deleted in the core and delivery wake-ups): "
+            "Engine._fail_bare (a frame's bare record, settled through its journal entry when "
+            "the core journalled it), Engine._fail_entry_bare (the replay's) and "
+            "Engine._settle_recorded with _unrecorded_join (a redelivery found recorded: a "
+            "Welcome the core joined is never consumed while its group has no row, nor while "
+            "the journal can't be read), alone and in turn, as a redelivery and a replay race "
+            "after a reconnect; each step with its own failing operations (core ones failing "
+            "as CoreError, store ones as ValueError), its answer and the state after it. The "
+            "Rust runtime must leave the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
+def _bare_case(  # noqa: PLR0913, PLR0917 - one vector case
+    name: str, welcome: bool, context: str, recorded: bool, held: bool, fails: list[str]
+) -> dict[str, Any]:
+    """The real ``Engine._fail_entry_bare`` on one entry in a stand-in world."""
+    import asyncio  # noqa: PLC0415 - only these vectors
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    gid = b"bare-group"
+    key = "s/w" if welcome else "s/m"
+    entry = {
+        "key": key,
+        "welcome": welcome,
+        "group_id": gid,
+        "context": context.encode(),
+        "event": None,
+    }
+    inbox = {key: "done"} if recorded else {}
+    groups = {b64(gid): {"status": "active", "out_of_sync": None}} if held else {}
+    world = _World(fails, inbox, groups, [entry])
+    before = world.state()
+    went = asyncio.run(eng.Engine._fail_entry_bare(_world_engine(world), entry))
+    return {
+        "name": name,
+        "key": key,
+        "welcome": welcome,
+        "group_id": b64(gid),
+        "context": context,
+        "fails": fails,
+        "before": before,
+        "went": went,
+        "after": world.state(),
+    }
+
+
+def _replay_case(case: dict[str, Any]) -> dict[str, Any]:
+    """The real ``Engine._replay_journal`` (with ``_count`` and
+    ``_uncount``) against stand-in entries: each one's handling meets its
+    ``answer``, and failing it (plainly or bare) goes or not."""
+    import asyncio  # noqa: PLC0415 - only these vectors
+    import types  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    counts: dict[str, int] = {e["key"]: int(e["count"]) for e in case["entries"] if e["count"]}
+    calls: list[list[Any]] = []
+    by_key = {e["key"]: e for e in case["entries"]}
+
+    def pending() -> list[dict[str, Any]]:
+        if case["pending_fails"]:
+            raise eng.TransientError(None, "core")
+        return [{"key": e["key"], "welcome": e["welcome"]} for e in case["entries"]]
+
+    async def replay_entry(entry: dict[str, Any]) -> None:
+        calls.append(["finish", entry["key"]])
+        answer = by_key[entry["key"]]["answer"]
+        if answer != "ok":
+            raise _inbound_error(answer)
+
+    async def fail_entry(entry: dict[str, Any], e: Exception) -> bool:
+        calls.append(["fail_entry", entry["key"], _inbound_kind(e)])
+        return bool(by_key[entry["key"]]["entry_goes"])
+
+    async def fail_entry_bare(entry: dict[str, Any]) -> bool:
+        calls.append(["fail_entry_bare", entry["key"]])
+        return bool(by_key[entry["key"]]["bare_goes"])
+
+    def attempt(k: str, _now: int) -> int:
+        counts[k] = counts.get(k, 0) + 1
+        return counts[k]
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            attempt=attempt,
+            attempt_count=lambda k: counts.get(k, 0),
+            attempt_clear=lambda k: counts.pop(k, None) and None,
+        ),
+        client=types.SimpleNamespace(journal_pending=pending),
+        now=lambda: START,
+        _counted=set(),
+        _replaying=None,
+        _replay_entry=replay_entry,
+        _fail_entry=fail_entry,
+        _fail_entry_bare=fail_entry_bare,
+    )
+    for name in ("_count", "_uncount"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    result: Any = "ok"
+    try:
+        asyncio.run(eng.Engine._replay_journal(cast("eng.Engine", engine)))
+    except Exception as e:
+        at = engine._replaying
+        kind = _inbound_kind(e)
+        if at is not None and at["welcome"] and kind == "fails":
+            kind = "kept"  # the worker retries a Welcome's entry (_retried)
+        result = ["stopped", None if at is None else at["key"], kind]
+    return {**case, "calls": calls, "result": result, "counts": dict(sorted(counts.items()))}
+
+
+def bare_vectors() -> dict[str, Any]:
+    """``Engine._replay_journal``'s fallbacks and ``Engine._fail_entry_bare``,
+    for ``testdata/runtime-bare.json``."""
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415 - only these vectors
+
+    most = eng.MAX_ENTRY_ATTEMPTS
+    rng = random.Random(SEED + 41)  # noqa: S311 - test vectors, not secrets
+    answers = ("ok", "fails", "transient", "waits_unbounded")
+
+    def entry(  # noqa: PLR0913, PLR0917 - one vector entry
+        i: int, welcome: bool, count: int, answer: str, goes: bool, bare: bool
+    ) -> dict[str, Any]:
+        return {
+            "key": f"e{i}",
+            "welcome": welcome,
+            "count": count,
+            "answer": answer,
+            "entry_goes": goes,
+            "bare_goes": bare,
+        }
+
+    replays = [
+        _replay_case({"pending_fails": False, "entries": [entry(0, *combo)]})
+        for combo in itertools.product(
+            (False, True), (0, most), answers, (False, True), (False, True)
+        )
+    ]
+    replays.append(
+        _replay_case({"pending_fails": True, "entries": [entry(0, False, 0, "ok", True, True)]})
+    )
+    for _ in range(200):
+        entries = [
+            entry(
+                i,
+                rng.random() < 0.3,
+                rng.choice((0, 1, most - 1, most, most + 1)),
+                rng.choice(answers),
+                rng.random() < 0.5,
+                rng.random() < 0.5,
+            )
+            for i in range(rng.randint(1, 4))
+        ]
+        replays.append(_replay_case({"pending_fails": rng.random() < 0.05, "entries": entries}))
+    bare = [
+        _bare_case(
+            name,
+            welcome,
+            context,
+            recorded,
+            held,
+            [f for f, on in zip(BARE_FAILS, mask, strict=True) if on],
+        )
+        for name, welcome, context in _bare_contexts()
+        for recorded in (False, True)
+        for held in (False, True)
+        for mask in itertools.product((False, True), repeat=len(BARE_FAILS))
+    ]
+    return {
+        "description": (
+            "The Python runtime's journal replay (Engine._replay_journal with _count and "
+            "_uncount) against stand-in entries: each entry's handlings counted before, what "
+            "finishing it meets, and whether failing it, and failing it bare, consume it; every "
+            "call made, how the replay ended (stopped at an entry, as the inbound worker sees "
+            "the failure) and the counts after. And Engine._fail_entry_bare (with _joined and "
+            "_record_failed) on journal entries of each shape in a stand-in world: the inbox, "
+            "the groups, the core's journal, the finished joins and the secrets forgotten "
+            "before and after, with each of record_inbox, out_of_sync (making a joined group "
+            "visible), consume and forget failing or not, and a transaction rolling back what "
+            "it wrote if it raised. The Rust runtime must do the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "max_entry_attempts": most,
+        "failures": {kind: list(eng._retry_reason(_inbound_error(kind))) for kind in INBOUND_KINDS},
+        "replays": replays,
+        "bare": bare,
+    }
+
+
+class _Purging(_Overrides):
+    """The policy's settings, and its retention's store calls, recorded,
+    with the call ``fail_at`` raising a store error."""
+
+    def __init__(self, calls: list[str], groups: list[str], fail_at: int | None) -> None:
+        super().__init__()
+        self.calls, self.tgroups, self.fail_at = calls, groups, fail_at
+
+    def _call(self, line: str) -> None:
+        import sqlite3  # noqa: PLC0415 - only these vectors
+
+        self.calls.append(line)
+        if len(self.calls) - 1 == self.fail_at:
+            raise sqlite3.OperationalError("injected")
+
+    def task_states_purge(self, before: int) -> None:
+        self._call(f"task_states_purge:{before}")
+
+    def audit_purge(self, before: int, keep: int) -> None:
+        self._call(f"audit_purge:{before}:{keep}")
+
+    def transcript_groups(self) -> list[str]:
+        self._call("transcript_groups")
+        return list(self.tgroups)
+
+    def transcript_purge(self, group_id: str, before: int) -> None:
+        self._call(f"transcript_purge:{group_id}:{before}")
+
+
+def _purge_steps(rng: random.Random) -> list[dict[str, Any]]:
+    """``SafetyPolicy.purge`` over a sequence of times against a recording
+    store: the calls each step made, whether it ran and whether it failed."""
+    import sqlite3  # noqa: PLC0415 - only these vectors
+
+    out = []
+    for _ in range(60):
+        clock = FakeClock()
+        calls: list[str] = []
+        groups = rng.sample(["g", "h", "k"], rng.randint(0, 3))
+        fail_at = rng.randint(0, 5) if rng.random() < 0.4 else None
+        store = _Purging(calls, groups, fail_at)
+        audit_days = rng.choice([1, 30, 365])
+        policy = SafetyPolicy(
+            Settings(), cast("Store", store), clock, audit_retention_days=audit_days
+        )
+        days: dict[str, int] = {}
+        for group in ("g", "h"):
+            days[group] = rng.choice([1, 7, 30, 365])
+            policy.update(group, {"transcript_retention_days": days[group]})
+        steps = []
+        for _ in range(rng.randint(1, 5)):
+            advance = rng.choice([0, 1, 59, 60, 61, 3600])
+            clock.advance(advance)
+            before = len(calls)
+            ran: list[bool] = []
+            real = policy._prune_violations
+
+            def prune(now: int, real: Any = real, ran: list[bool] = ran) -> None:
+                ran.append(True)
+                real(now)
+
+            policy._prune_violations = prune  # type: ignore[method-assign]
+            try:
+                policy.purge()
+                failed = False
+            except sqlite3.OperationalError:
+                failed = True
+            policy._prune_violations = real  # type: ignore[method-assign]
+            steps.append(
+                {
+                    "advance": advance,
+                    "now": policy._now(),
+                    "ran": bool(ran),
+                    "calls": calls[before:],
+                    "failed": failed,
+                }
+            )
+        out.append(
+            {
+                "audit_retention_days": audit_days,
+                "groups": groups,
+                "transcript_retention_days": days,
+                "fail_at": fail_at,
+                "steps": steps,
+            }
+        )
+    return out
+
+
+#: What the policy store vectors read back, per table.
+POLICY_DUMPS = {
+    "task_decisions": (
+        "SELECT group_id, sender, task_id, state, at FROM task_decisions "
+        "ORDER BY group_id, sender, task_id"
+    ),
+    "audit": "SELECT seq, class, at FROM audit ORDER BY seq",
+    "audit_suppressed": (
+        "SELECT group_id, sender, decision, last_at FROM audit_suppressed "
+        "ORDER BY group_id, sender, decision"
+    ),
+    "transcript": "SELECT seq, group_id, at, size FROM transcript ORDER BY seq",
+    "transcript_bytes": "SELECT group_id, bytes FROM transcript_bytes ORDER BY group_id",
+}
+
+
+def _policy_store_cases(rng: random.Random) -> list[dict[str, Any]]:
+    """The policy's store purges on copies of the data-directory fixture:
+    decided and pending tasks, audit rows of each class, suppressed counts
+    and two groups' transcripts around the cutoff (setup: SQL and its
+    arguments, run as is), then task_states_purge, audit_purge and each
+    group's transcript_purge; the groups found and the rows left."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    cutoff = START + 1000
+    ats = [cutoff - 3600, cutoff - 1, cutoff, cutoff + 1]
+    out = []
+    for _ in range(10):
+        setup: list[list[Any]] = []
+        for i in range(rng.randint(2, 6)):
+            setup.append(
+                [
+                    "INSERT INTO task_decisions (group_id, sender, task_id, state, at) "
+                    "VALUES ('g', 's', ?, ?, ?)",
+                    [f"t{i}", rng.choice(["pending", "accepted", "declined"]), rng.choice(ats)],
+                ]
+            )
+        for i in range(rng.randint(3, 12)):
+            setup.append(
+                [
+                    "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, "
+                    "decision, reason, class) VALUES (?, ?, 'in', 's', ?, 'k', 1, 'drop', 'r', ?)",
+                    [
+                        rng.choice(["g", "h"]),
+                        rng.choice(ats),
+                        f"m{i}",
+                        rng.choice(["decision", "security", "volume"]),
+                    ],
+                ]
+            )
+        for i in range(rng.randint(0, 3)):
+            setup.append(
+                [
+                    "INSERT INTO audit_suppressed (group_id, sender, decision, count, "
+                    "first_at, last_at) VALUES ('g', ?, 'drop', 1, 0, ?)",
+                    [f"s{i}", rng.choice(ats)],
+                ]
+            )
+        sizes: dict[str, int] = {}
+        for i in range(rng.randint(0, 8)):
+            group, size = rng.choice(["g", "h"]), rng.randint(1, 50)
+            sizes[group] = sizes.get(group, 0) + size
+            setup.append(
+                [
+                    "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, "
+                    "inner, size) VALUES (?, ?, 'in', 's', ?, 'k', '{}', ?)",
+                    [group, rng.choice(ats), f"x{i}", size],
+                ]
+            )
+        for group, total in sizes.items():
+            setup.append(
+                ["INSERT INTO transcript_bytes (group_id, bytes) VALUES (?, ?)", [group, total]]
+            )
+        keep = rng.choice([1, 2, 3, 100])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                with store.tx():
+                    for sql, args in setup:
+                        store._db.execute(sql, args)
+                with store.tx():
+                    store.task_states_purge(cutoff)
+                    store.audit_purge(cutoff, keep)
+                    groups = store.transcript_groups()
+                    for group in groups:
+                        store.transcript_purge(group, cutoff)
+                left = {
+                    table: [list(r) for r in store._db.execute(sql).fetchall()]
+                    for table, sql in POLICY_DUMPS.items()
+                }
+            finally:
+                store.close()
+        out.append({"setup": setup, "before": cutoff, "keep": keep, "groups": groups, "left": left})
+    return out
+
+
+def safety_purge_vectors() -> dict[str, Any]:
+    """``SafetyPolicy.purge`` and the store purges it asks for, for
+    ``testdata/runtime-safety-purge.json``."""
+    from agentconnect import policy as policy_module  # noqa: PLC0415
+
+    rng = random.Random(SEED + 43)  # noqa: S311 - test vectors, not secrets
+    return {
+        "description": (
+            "The Python runtime's safety policy retention (SafetyPolicy.purge, SPEC 10): "
+            "steps, sequences of purges over time against a recording store (groups with "
+            "transcripts, each group's transcript_retention_days, audit_retention_days, the "
+            "store failing at call fail_at): whether each ran (at most every "
+            "PURGE_EVERY_SECS), the store calls it made and whether it failed. store: the "
+            "store's task_states_purge, audit_purge, transcript_groups and transcript_purge "
+            "on copies of testdata/data-dir/daemon.sqlite3 after setting up rows around the "
+            "cutoff (setup SQL run as is by both runtimes): the groups found and the rows "
+            "left. The Rust runtime must purge the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "limits": {
+            "PURGE_EVERY_SECS": policy_module.PURGE_EVERY_SECS,
+            "MAX_AUDIT_ROWS": policy_module.MAX_AUDIT_ROWS,
+            "TASK_DECISION_DAYS": policy_module.TASK_DECISION_DAYS,
+            "DAY_SECS": policy_module.DAY_SECS,
+        },
+        "steps": _purge_steps(rng),
+        "store": _policy_store_cases(rng),
+        "dumps": POLICY_DUMPS,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -2083,6 +5783,23 @@ def outputs() -> dict[Path, str]:
         BASE64URL_OUT: render(base64url_vectors()),
         CONFIG_OUT: render(config_vectors()),
         INBOX_OUT: render(inbox_vectors()),
+        EVENTS_OUT: render(events_vectors()),
+        QUEUE_OUT: render(queue_vectors()),
+        INBOUND_OUT: render(inbound_vectors()),
+        ENVELOPES_OUT: render(envelope_vectors()),
+        JOURNAL_OUT: render(journal_vectors()),
+        BARE_OUT: render(bare_vectors()),
+        RECEIVE_OUT: render(receive_vectors()),
+        SETTLE_OUT: render(settle_vectors()),
+        EFFECTS_OUT: render(effects_vectors()),
+        MAKE_OUT: render(make_vectors()),
+        DELIVER_OUT: render(deliver_vectors()),
+        EMIT_OUT: render(emit_vectors()),
+        NOTIFY_OUT: render(notify_vectors()),
+        RETENTION_OUT: render(retention_vectors()),
+        VIOLATIONS_OUT: render(violations_vectors()),
+        FORGET_OUT: render(forget_vectors()),
+        SAFETY_PURGE_OUT: render(safety_purge_vectors()),
     }
 
 

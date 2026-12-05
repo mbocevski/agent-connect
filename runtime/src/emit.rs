@@ -1,0 +1,366 @@
+//! Recording an event, as the Python runtime does (`Engine.emit`,
+//! `Engine._record`, `Engine._event_id`, `Engine._queue_event`; ADR-004,
+//! SPEC §10.2): its stable id, who may see it, and what the events worker
+//! is told.
+//!
+//! - **A stable id.** An event's id is derived from its cause: the one
+//!   given; else the message being handled and the event's place among
+//!   those it caused ([`Causes`]); else an id in its data (a `msg_id`,
+//!   `request_id`, `invite_id`, `knock_id` or `epoch`). So an event raised
+//!   again after a crash has the same id, and an adapter that has it isn't
+//!   told again. Without a cause it is a one-off, with a random id.
+//! - **Who may see it.** The events in [`HUMAN_EVENTS`] are the human's
+//!   only; any other is the agent's unless its group is hidden from the
+//!   agent, and the restricted tier's agent's when its group is that tier's.
+//! - **Recorded first.** An event is recorded (in the transaction under
+//!   way, if any) before the events worker hands it to the adapters; one the
+//!   human alone sees, or the agent can't, is marked notified at once.
+//!
+//! A cause read from a field of the data is that field's `str()` in the
+//! Python. Every caller puts a string, an int or a bool there: ids this
+//! runtime makes, the core's epochs, and an envelope's `msg_id` and
+//! `epoch`, which the envelope check typed before (SPEC §7.1). A list or an
+//! object there would be Python's `repr`, which this doesn't reproduce, so
+//! it is refused (and a debug build stops): a caller passing one fails
+//! loudly, never with an id the Python wouldn't make.
+//!
+//! The store and the engine's answers are the [`Recording`] trait.
+
+use agentconnect_core::encoding::b64;
+use agentconnect_core::rng::Rng;
+use sha2::{Digest, Sha256};
+
+use crate::inbound::{Failure, Kind};
+use crate::pyjson::{self, Json};
+
+/// The events only the human sees, never an adapter (`HUMAN_EVENTS`): the
+/// safety policy's own, the rule set's shape, a knock until its group is
+/// the agent's, the short-code ceremony's, and where deliveries stand.
+pub const HUMAN_EVENTS: [&str; 38] = [
+    "adapter_available",
+    "adapter_unavailable",
+    "auto_approved",
+    "auto_connection_end_failed",
+    "auto_connection_ended",
+    "beacon_clock_ahead",
+    "close_requested",
+    "delivery_resumed",
+    "delivery_stalled",
+    "group_rejoined",
+    "held_expired",
+    "introduction_received",
+    "introduction_used",
+    "invite_flooded",
+    "join_ledger_full",
+    "knock_approval_failed",
+    "knock_approved",
+    "knock_expired",
+    "knock_received",
+    "knock_rejected",
+    "message_failed",
+    "message_held",
+    "owner_domain_check_failed",
+    "owner_domain_revoked",
+    "owner_succeeded",
+    "repeated_violations",
+    "rule_cap_reached",
+    "rule_changed",
+    "rules_inert",
+    "sas_aborted",
+    "sas_code",
+    "sas_paired",
+    "sas_requested",
+    "sas_stopped",
+    "sas_unpaired",
+    "succession_vote",
+    "tier_budget_exhausted",
+    "verifications_reset",
+];
+
+/// The data fields an event's cause is read from, in order, when it has
+/// no other.
+const CAUSE_FIELDS: [&str; 5] = ["msg_id", "request_id", "invite_id", "knock_id", "epoch"];
+
+/// Whether `kind` is the human's alone.
+#[must_use]
+pub fn human_only(kind: &str) -> bool {
+    HUMAN_EVENTS.contains(&kind)
+}
+
+/// A recorded event (`agentconnect.adapter.Event`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    /// Its type.
+    pub kind: String,
+    /// The group it is about, if any.
+    pub group_id: Option<String>,
+    /// Its data.
+    pub data: Json,
+    /// Its stable id.
+    pub event_id: String,
+}
+
+/// The message being handled, whose events take their ids from it in the
+/// order they are raised (`Engine._cause`, `Engine._causing`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Causes {
+    current: Option<(String, u64)>,
+}
+
+impl Causes {
+    /// Events raised from now take their ids from `scope`, numbered from
+    /// zero. Returns what to [`Causes::restore`] after.
+    pub fn enter(&mut self, scope: &str) -> Option<(String, u64)> {
+        self.current.replace((scope.to_owned(), 0))
+    }
+
+    /// Back to what [`Causes::enter`] returned.
+    pub fn restore(&mut self, saved: Option<(String, u64)>) {
+        self.current = saved;
+    }
+
+    /// The next event's cause in the scope, if one is entered.
+    fn next(&mut self) -> Option<String> {
+        let (scope, n) = self.current.as_mut()?;
+        let cause = format!("{scope}#{n}");
+        *n += 1;
+        Some(cause)
+    }
+}
+
+/// `str()` of a data field's value, as a cause; `None` for a list or an
+/// object (the module's docs).
+fn py_str(value: &Json) -> Option<String> {
+    match value {
+        Json::String(s) => Some(s.clone()),
+        Json::Bool(true) => Some("True".into()),
+        Json::Bool(false) => Some("False".into()),
+        // An int's digits, a float's repr.
+        Json::Number(_) => Some(pyjson::dumps(value)),
+        Json::Null | Json::Array(_) | Json::Object(_) => None,
+    }
+}
+
+/// The cause in the first of [`CAUSE_FIELDS`] the data holds.
+fn from_data(data: &Json) -> Result<Option<String>, Failure> {
+    for field in CAUSE_FIELDS {
+        match data.get(field) {
+            None | Some(Json::Null) => {}
+            Some(value) => {
+                let value = py_str(value).ok_or_else(|| not_a_cause(field))?;
+                return Ok(Some(format!("{field}={value}")));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// `canonical([group_id, kind, cause])`: compact JSON, non-ASCII as is.
+fn canonical(group_id: Option<&str>, kind: &str, cause: &str) -> String {
+    let s = |v: &str| serde_json::to_string(v).unwrap_or_default();
+    let group = group_id.map_or_else(|| "null".to_owned(), s);
+    format!("[{group},{},{}]", s(kind), s(cause))
+}
+
+fn not_a_cause(field: &str) -> Failure {
+    debug_assert!(false, "an event's {field} is a list or an object");
+    Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: format!("an event's {field} is a list or an object"),
+    }
+}
+
+fn no_randomness() -> Failure {
+    Failure {
+        kind: Kind::Transient,
+        group_id: None,
+        reason: "the random source failed".into(),
+    }
+}
+
+/// An event's stable id (`Engine._event_id`).
+///
+/// # Errors
+///
+/// A [`Failure`] if the random source fails for a one-off's id, or if the
+/// field the cause is read from holds a list or an object (a debug build
+/// panics).
+pub fn event_id(
+    group_id: Option<&str>,
+    kind: &str,
+    cause: Option<&str>,
+    data: &Json,
+    causes: &mut Causes,
+    rng: &Rng,
+) -> Result<String, Failure> {
+    let cause = match cause {
+        Some(cause) => Some(cause.to_owned()),
+        None => match causes.next() {
+            Some(cause) => Some(cause),
+            None => from_data(data)?,
+        },
+    };
+    let Some(cause) = cause else {
+        // No cause to derive from: a one-off event (`new_msg_id`).
+        return rng
+            .array::<16>()
+            .map(|bytes| b64(&bytes))
+            .map_err(|_| no_randomness());
+    };
+    let digest = Sha256::digest(canonical(group_id, kind, &cause).as_bytes());
+    Ok(b64(&digest[..16]))
+}
+
+/// The runtime's side of recording an event.
+pub trait Recording {
+    /// The time, in seconds.
+    fn now(&self) -> i64;
+
+    /// Whether the agent can't see the group (`hidden_from_agent`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure>;
+
+    /// Whether the restricted tier's agent may see the group
+    /// (`visible_to_restricted`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure>;
+
+    /// Record the event; whether it is new (`store.add_event`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    #[allow(clippy::too_many_arguments)] // the Python's columns
+    fn add_event(
+        &self,
+        group_id: Option<&str>,
+        kind: &str,
+        data: &Json,
+        now: i64,
+        event_id: &str,
+        agent: bool,
+        restricted: bool,
+    ) -> Result<bool, Failure>;
+
+    /// Whether every adapter has the event (`store.event_notified`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn event_notified(&self, event_id: &str) -> Result<bool, Failure>;
+
+    /// Whether an agent may see the event (`store.agent_visible`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn agent_visible(&self, event_id: &str) -> Result<bool, Failure>;
+
+    /// Mark the event notified (`store.mark_notified`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn mark_notified(&self, event_id: &str) -> Result<(), Failure>;
+
+    /// Wake the events worker (`_event_wake.set`).
+    fn wake_events(&self);
+
+    /// Something changed (`_pulse`).
+    fn pulse(&self);
+}
+
+/// Record an event; the event for the events worker, or `None` when the
+/// adapters have it already (`Engine._record`).
+///
+/// # Errors
+///
+/// The store's failure, or the random source's for a one-off's id.
+pub fn record(
+    host: &dyn Recording,
+    group_id: Option<&str>,
+    kind: &str,
+    cause: Option<&str>,
+    data: &Json,
+    causes: &mut Causes,
+    rng: &Rng,
+) -> Result<Option<Event>, Failure> {
+    let event_id = event_id(group_id, kind, cause, data, causes, rng)?;
+    let agent = !human_only(kind) && !host.hidden_from_agent(group_id)?;
+    let restricted = match group_id {
+        Some(group) if !human_only(kind) => host.visible_to_restricted(group)?,
+        _ => false,
+    };
+    let new = host.add_event(
+        group_id,
+        kind,
+        data,
+        host.now(),
+        &event_id,
+        agent,
+        restricted,
+    )?;
+    if !new && host.event_notified(&event_id)? {
+        return Ok(None); // raised again after a crash; the adapters have it
+    }
+    if agent {
+        host.wake_events();
+    }
+    Ok(Some(Event {
+        kind: kind.to_owned(),
+        group_id: group_id.map(str::to_owned),
+        data: data.clone(),
+        event_id,
+    }))
+}
+
+/// Hand a recorded event to the events worker, unless no adapter may have
+/// it: one the human alone sees, or the agent can't, is marked notified now
+/// (`Engine._queue_event`).
+///
+/// # Errors
+///
+/// The store's failure.
+pub fn queue(host: &dyn Recording, event: &Event) -> Result<(), Failure> {
+    if human_only(&event.kind) || !host.agent_visible(&event.event_id)? {
+        host.mark_notified(&event.event_id)?;
+        host.pulse();
+        return Ok(());
+    }
+    host.wake_events();
+    Ok(())
+}
+
+/// Record an event, then tell the adapters: at once, or, inside a
+/// transaction (`batch`), once it commits (`Engine.emit`).
+///
+/// # Errors
+///
+/// The store's failure, or the random source's for a one-off's id.
+#[allow(clippy::too_many_arguments)] // the Python's arguments
+pub fn emit(
+    host: &dyn Recording,
+    group_id: Option<&str>,
+    kind: &str,
+    cause: Option<&str>,
+    data: &Json,
+    causes: &mut Causes,
+    rng: &Rng,
+    batch: Option<&mut Vec<Event>>,
+) -> Result<(), Failure> {
+    let Some(event) = record(host, group_id, kind, cause, data, causes, rng)? else {
+        return Ok(());
+    };
+    match batch {
+        Some(batch) => batch.push(event),
+        None => queue(host, &event)?,
+    }
+    Ok(())
+}
