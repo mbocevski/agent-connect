@@ -47,3 +47,16 @@ def test_only_the_demos_build_the_demo_image() -> None:
     assert "agentconnect-relay --locked --run-ignored only" in stores
     assert "agentconnect-directory --locked --run-ignored only" in stores
     assert "pytest -q integration/tests" in demos
+
+
+def test_the_demos_run_without_building_the_core_on_the_host() -> None:
+    """The image builds the core; the tests that drive it need only the test
+    tools and the daemon's clock, from source."""
+    _needs, demos = _recipe("test-int-demos")
+    assert "--all-packages" not in demos
+    assert "uv run --frozen --only-group dev pytest" in demos
+    assert "AC_TESTS_WITHOUT_HARNESS=1 PYTHONPATH=daemon/src" in demos
+    job = _job()
+    for step in ("rustup show active-toolchain", "uses: Swatinem/rust-cache@"):
+        before = job[: job.index(step)].rstrip().rsplit("\n      -", 1)[-1]
+        assert "if: matrix.half == 'stores'" in before, step

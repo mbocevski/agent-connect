@@ -109,8 +109,10 @@ test-int-stores:
         cargo nextest run -p agentconnect-directory --locked --run-ignored only
 
 # The integration tier's docker demos and the malicious relay double
+# The tests only drive docker: the test tools alone, with the daemon's clock
+# from source, so the native core isn't built a second time on the host.
 test-int-demos: demo-image
-    uv run --all-packages --frozen pytest -q integration/tests
+    AC_TESTS_WITHOUT_HARNESS=1 PYTHONPATH=daemon/src uv run --frozen --only-group dev pytest -q integration/tests
 
 # The image every demo service runs (demo/Dockerfile); never pushed
 demo-image:
