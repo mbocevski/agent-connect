@@ -1,5 +1,5 @@
 """The browser member's headless-browser set (ADR-011 phase 4): runtime-wasm
-in headless Chromium, against the harness relay. `just test-browser` builds
+in headless Chromium, Firefox and WebKit, against the harness relay. `just test-browser` builds
 the module for the web (`AC_WASM_WEB` names the directory) and installs the
 browser; it needs the `browser` dependency group, so `just test` never
 collects these (they are outside its test paths).
@@ -32,7 +32,10 @@ PAGE = """<!doctype html>
 <script type="module">
 import init, * as wasm from "./agentconnect_runtime_wasm.js";
 await init();
-window.call = async (name, ...args) => JSON.parse(await wasm[name](...args));
+window.call = async (name, ...args) => {
+  const out = await wasm[name](...args);
+  try { return JSON.parse(out); } catch { return out; }
+};
 window.ready = true;
 </script>
 """
@@ -65,10 +68,19 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         server.shutdown()
 
 
-@pytest.fixture
-async def page(site: str) -> AsyncIterator[Page]:
+ENGINES = ("chromium", "firefox", "webkit")
+
+
+@pytest.fixture(params=ENGINES)
+async def page(request: pytest.FixtureRequest, site: str) -> AsyncIterator[Page]:
+    """The page in each engine. `AC_BROWSERS` (comma-separated) narrows the
+    set, for a machine with only some of them installed."""
+    engine = str(request.param)
+    wanted = os.environ.get("AC_BROWSERS", ",".join(ENGINES)).split(",")
+    if engine not in wanted:
+        pytest.skip(f"{engine} is not in AC_BROWSERS")
     async with async_playwright() as p:
-        browser = await p.chromium.launch()
+        browser = await getattr(p, engine).launch()
         try:
             page = await browser.new_page()
             await page.goto(site)
@@ -76,6 +88,11 @@ async def page(site: str) -> AsyncIterator[Page]:
             yield page
         finally:
             await browser.close()
+
+
+async def reload(page: Page) -> None:
+    await page.reload()
+    await page.wait_for_function("window.ready === true")
 
 
 async def call(page: Page, name: str, *args: object) -> Any:
@@ -100,3 +117,28 @@ async def test_plain_ws_off_this_machine_is_refused_in_the_browser(page: Page) -
     assert "bad_relay_url" in read["connect"]
     sent = await call(page, "transportRequest", "GET", "http://relay.example.org/v0/x", "{}")
     assert "bad_relay_url" in sent["error"]
+
+
+async def test_the_keystore_keeps_its_keys_in_indexeddb_across_a_reload(page: Page) -> None:
+    """ADR-011 phase 4b: made once, durable after a flush, the same after the
+    page reloads; and the stored wrapping key gives up no bytes."""
+    made = await call(page, "keystoreRoundTrip", "member", False)
+    assert made["unflushed_before_flush"] is True
+    assert (made["same_identity"], made["same_instance"], made["same_db_key"]) == (True, True, True)
+    await reload(page)
+    again = await call(page, "keystoreRoundTrip", "member", False)
+    assert again["unflushed_before_flush"] is False, "nothing new was made: the keys were kept"
+    refusals = await call(page, "keystoreRefusals", "member", False)
+    assert refusals["exportable"] is False
+    assert "keeps no" in refusals["human"]
+
+
+async def test_the_browser_host_waits_for_the_keys_to_be_durable(page: Page) -> None:
+    gate = await call(page, "keystoreGate", "gate", False)
+    assert all("unflushed" in e for e in gate["before"])
+    assert gate["after"] == [None, None]
+
+
+async def test_a_lost_wrapping_key_is_reported_not_made_again(page: Page) -> None:
+    said = await call(page, "keystoreDamaged", "lost", False, "forget_key")
+    assert "lost state: the wrapping key is gone" in said
