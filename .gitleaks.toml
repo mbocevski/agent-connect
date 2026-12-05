@@ -20,3 +20,10 @@ description = "generated test vectors"
 paths = [
     '''^testdata/(instance-cert|invite-kdf|invite-urls|padding-vectors|relay-auth|sas-commit-reveal|listings|listing-tokens|withdrawals|owner-files|knocks|introductions|identity-export|join-requests)\.json$''',
 ]
+
+# The listing drafts' vectors hold signed listing tokens, issued by a
+# directory key and with token ids from the seeds the file records
+# (scripts/gen_discovery_vectors.py): test inputs, not credentials.
+[[allowlists]]
+description = "runtime listing-draft vectors"
+paths = ['''^testdata/runtime-drafts\.json$''']

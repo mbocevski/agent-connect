@@ -130,6 +130,21 @@ def test_directory_key_round_trip(keys: tuple[ac.DirectoryKey, ac.Identity, byte
     assert len(ac.DirectoryKey.generate().public_key) == 32
 
 
+def test_a_seeded_token_is_the_same_every_time(
+    keys: tuple[ac.DirectoryKey, ac.Identity, bytes], rng: random.Random
+) -> None:
+    dk, ik, _ = keys
+    seed = rng.getrandbits(64)
+    args = (DIRECTORY, "release-planner", ik.id, T0, T0 + 86_400)
+    token = dk._issue_token_for_testing(seed, *args, owner_domain="example.com")
+    assert token == dk._issue_token_for_testing(seed, *args, owner_domain="example.com")
+    assert token != dk._issue_token_for_testing(seed ^ 1, *args, owner_domain="example.com")
+    fields = ac.verify_listing_token(token, DIRECTORY, [dk.public_key], T0)
+    assert (fields["name"], fields["owner_domain"]) == ("release-planner", "example.com")
+    with pytest.raises(ac.AgentConnectError, match="lifetime"):
+        dk._issue_token_for_testing(seed, DIRECTORY, "release-planner", ik.id, T0, T0 + 91 * 86_400)
+
+
 def test_owner_file_helpers(keys: tuple[ac.DirectoryKey, ac.Identity, bytes]) -> None:
     _, ik, _ = keys
     data = json.dumps({"v": 0, "identities": [{"identity": ik.id}], "notes": "x"}).encode()

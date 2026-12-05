@@ -13,6 +13,10 @@ be checked against them.
 * ``testdata/runtime-listings.json``: the store's listings and doors
   (``agentconnect.store``), call by call on a copy of the data-directory
   fixture, with the rows as stored (``runtime/tests/listings_vectors.rs``).
+* ``testdata/runtime-drafts.json``: the owner's listing drafts
+  (``agentconnect.runtime.listing``): ``_draft`` and ``preview`` through a
+  stand-in engine and store, ``trust.says_human_approves``, and the API's
+  error statuses (``runtime/tests/drafts_vectors.rs``).
 
 ``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
 files can't drift from the Python.
@@ -34,13 +38,14 @@ import random
 import shutil
 import sys
 import tempfile
+import types
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
 import agentconnect_core as ac
-from agentconnect.config import ConfigError, DirectoryConfig, _directory_url
+from agentconnect.config import Config, ConfigError, DirectoryConfig, _directory_url
 from agentconnect.directory_client import (
     DIRECTORY_CODES,
     MAX_ANSWER_BYTES,
@@ -55,9 +60,13 @@ from agentconnect.directory_client import (
 from agentconnect.ownerfile import (
     FETCH_TIMEOUT_SECS,
     HTTPS_PORT,
+    OwnerFetch,
     OwnerFileFetcher,
     public_addresses,
 )
+from agentconnect.runtime.errors import ERROR_STATUS, ApiError
+from agentconnect.runtime.listing import HOLDING, ListingManager
+from agentconnect.runtime.trust import says_human_approves
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -66,6 +75,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY_OUT = ROOT / "testdata" / "runtime-directory.json"
 OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
 LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
+DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 SEED = 2026_12_04
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 
@@ -891,6 +901,299 @@ def listings_vectors() -> dict[str, Any]:
     return {"steps": steps}
 
 
+# -- the owner's listing: drafts and previews -----------------------------------
+
+DRAFT_DIRECTORY = "directory.example.org"
+OTHER_DIRECTORY = "other.example.org"
+DRAFT_RELAY = "relay.example.org"
+DRAFT_NOW = START + 30 * 86_400
+DRAFT_SEEDS = {"identity": SEED + 3, "key": SEED + 4, "stranger": SEED + 5, "other": SEED + 6}
+CARD: dict[str, Any] = {
+    "name": "Release planner",
+    "description": "Plans release trains.",
+    "version": "1.0.0",
+    "defaultInputModes": ["text/plain"],
+    "defaultOutputModes": ["text/plain"],
+    "skills": [{"id": "plan", "name": "Planning", "description": "Plans.", "tags": ["planning"]}],
+}
+PROVIDER = {"organization": "Example Ltd", "url": "https://example.com"}
+
+
+class _DraftWorld:
+    """A stand-in for the listing manager's engine and store, around the
+    real ``ListingManager`` methods (bound with ``types.MethodType``)."""
+
+    def __init__(self) -> None:
+        self.identity = ac.Identity._generate_for_testing(DRAFT_SEEDS["identity"])
+        self.key = ac.DirectoryKey._generate_for_testing(DRAFT_SEEDS["key"])
+        self.stranger = ac.DirectoryKey._generate_for_testing(DRAFT_SEEDS["stranger"])
+        self.other = ac.Identity._generate_for_testing(DRAFT_SEEDS["other"])
+        self.directories = (
+            DirectoryConfig(host=DRAFT_DIRECTORY, keys=(self.key.public_key,), url="https://d"),
+            DirectoryConfig(
+                host=OTHER_DIRECTORY, keys=(self.stranger.public_key,), url="https://o"
+            ),
+        )
+        config = types.SimpleNamespace(directories=self.directories, relay_host=DRAFT_RELAY)
+        config.directory = types.MethodType(Config.directory, config)
+        engine = types.SimpleNamespace(config=config, me=self.identity.id, identity=self.identity)
+        self.listings: list[dict[str, Any]] = []
+        self.groups: list[Any] = []
+        self.rules: list[dict[str, Any]] = []
+        self.fetched = OwnerFetch(None, "unreachable")
+        world = self
+
+        class _Store:
+            def listings(self) -> list[dict[str, Any]]:
+                return world.listings
+
+            def groups(self) -> list[Any]:
+                return world.groups
+
+            def trust_rules(self) -> list[dict[str, Any]]:
+                return world.rules
+
+        class _Fetcher:
+            async def fetch(self, domain: str) -> OwnerFetch:
+                world.asked.append(domain)
+                return world.fetched
+
+        self.asked: list[str] = []
+        self.issued = 0
+        self.manager = types.SimpleNamespace(
+            _engine=engine, _store=_Store(), _fetcher=_Fetcher(), _now=lambda: DRAFT_NOW
+        )
+        for method in ("_draft", "_single", "_warnings", "_owner_file_warning", "preview"):
+            setattr(
+                self.manager,
+                method,
+                types.MethodType(getattr(ListingManager, method), self.manager),
+            )
+
+    def token(self, *, key: Any = None, **over: Any) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "directory": DRAFT_DIRECTORY,
+            "name": "planner",
+            "identity": self.identity.id,
+            "issued_at": DRAFT_NOW - 86_400,
+            "expires_at": DRAFT_NOW + 60 * 86_400,
+        } | over
+        # A token id from a seed of its own, so the file is the same every run.
+        self.issued += 1
+        token = (key or self.key)._issue_token_for_testing(SEED + 100 + self.issued, **fields)
+        return json.loads(token)
+
+
+def _api_outcome(call: Any) -> dict[str, Any]:
+    try:
+        return {"ok": call()}
+    except ApiError as e:
+        return {"error": {"status": e.status, "code": e.code, "message": str(e)}}
+
+
+def _draft_json(draft: Any) -> dict[str, Any]:
+    info = draft.token_info
+    return {
+        "directory": draft.entry.host,
+        "name": draft.name,
+        "token": draft.token.decode(),
+        "content": draft.content.decode(),
+        "owner_domain": draft.owner_domain,
+        "sha256": draft.sha256,
+        "token_id": _b64(info["token_id"]),
+        "expires_at": info["expires_at"],
+    }
+
+
+def _draft_bodies(w: _DraftWorld) -> list[dict[str, Any]]:
+    """Publish requests: each check of ``_draft`` at its refusal, in order,
+    and the bodies it takes."""
+    good = {"directory": DRAFT_DIRECTORY, "card": CARD, "token": w.token()}
+    pinned = w.token(owner_domain="example.com")
+    malformed = {k: v for k, v in w.token().items() if k != "sig"}
+    bodies: list[dict[str, Any]] = [
+        good,
+        good | {"directory": "DIRECTORY.Example.org."},
+        good | {"owner_domain": "example.com"},
+        good | {"owner_domain": None},
+        good | {"token": pinned},
+        good | {"token": pinned, "owner_domain": "example.com"},
+        good | {"token": pinned, "owner_domain": "other.example"},
+        good | {"card": CARD | {"provider": PROVIDER}, "owner_domain": "example.com"},
+        good | {"card": CARD | {"provider": PROVIDER}},
+        good | {"card": CARD | {"skills": []}},
+        good | {"card": CARD | {"url": "https://x", "signatures": []}},
+        good | {"card": CARD | {"name": ""}},
+        good | {"card": CARD | {"name": "x\u202ey"}},
+        good | {"card": CARD | {"description": "A human approves every connection."}},
+        {"card": CARD, "token": w.token()},
+        good | {"directory": 7},
+        good | {"card": [CARD]},
+        good | {"token": "token"},
+        {"directory": DRAFT_DIRECTORY, "card": CARD},
+        good | {"owner_domain": 3},
+        good | {"directory": "nowhere.example.org"},
+        good | {"directory": "not a host"},
+        good | {"token": w.token(key=w.stranger)},
+        good
+        | {
+            "directory": OTHER_DIRECTORY,
+            "token": w.token(key=w.stranger, directory=OTHER_DIRECTORY),
+        },
+        good | {"token": malformed},
+        good | {"token": w.token() | {"v": 9}},
+        good | {"token": w.token() | {"name": "someone-else"}},
+        good | {"token": w.token(expires_at=DRAFT_NOW - 1)},
+        good | {"token": w.token(issued_at=DRAFT_NOW + 86_400)},
+        good | {"token": w.token(directory=OTHER_DIRECTORY)},
+        good | {"token": w.token(identity=w.other.id)},
+        good | {"token": w.token(expires_at=DRAFT_NOW + 13 * 86_400)},
+    ]
+    return bodies
+
+
+def draft_cases(w: _DraftWorld) -> list[dict[str, Any]]:
+    return [
+        {"body": body, **_api_outcome(lambda b=body: _draft_json(w.manager._draft(b)))}
+        for body in _draft_bodies(w)
+    ]
+
+
+def _group(status: str) -> Any:
+    return types.SimpleNamespace(status=status)
+
+
+def preview_cases(w: _DraftWorld) -> list[dict[str, Any]]:
+    """``preview``: the one-listing rule, every warning and each owner-file
+    answer."""
+    good = {"directory": DRAFT_DIRECTORY, "card": CARD, "token": w.token()}
+    vouching = json.dumps(
+        {
+            "v": 0,
+            "identities": [
+                {
+                    "identity": w.identity.id,
+                    "fingerprint": w.identity.fingerprint,
+                    "listings": [f"{DRAFT_DIRECTORY}/a/planner"],
+                }
+            ],
+        }
+    ).encode()
+    others = json.dumps({"v": 0, "identities": [{"identity": w.other.id}]}).encode()
+    human = good | {"card": CARD | {"description": "Approved by a Human, always."}}
+    row = {"directory": DRAFT_DIRECTORY, "name": "planner"}
+    elsewhere = {"directory": OTHER_DIRECTORY, "name": "planner"}
+    scenes: list[tuple[dict[str, Any], dict[str, Any]]] = [
+        (good, {}),
+        (good, {"listings": [row | {"state": "published"}]}),
+        (
+            good,
+            {"listings": [elsewhere | {"state": "withdrawn"}, elsewhere | {"state": "expired"}]},
+        ),
+        *((good, {"listings": [elsewhere | {"state": s}]}) for s in sorted(HOLDING)),
+        (good, {"groups": ["active", "active", "left"]}),
+        (good, {"groups": ["left"]}),
+        (good, {"groups": ["active"]}),
+        (human, {}),
+        (human, {"rules": [{"enabled": False}]}),
+        (human, {"rules": [{"enabled": False}, {"enabled": True}]}),
+        (good | {"token": w.token(expires_at=DRAFT_NOW + 14 * 86_400 - 1)}, {}),
+        (good | {"token": w.token(expires_at=DRAFT_NOW + 14 * 86_400)}, {}),
+        (good | {"owner_domain": "example.com"}, {}),
+        (good | {"owner_domain": "example.com"}, {"fetched": [None, "blocked"]}),
+        (good | {"owner_domain": "example.com"}, {"fetched": [vouching, None]}),
+        (good | {"owner_domain": "example.com"}, {"fetched": [others, None]}),
+        (good | {"owner_domain": "example.com"}, {"fetched": [b"{not json", None]}),
+        (good | {"token": w.token(owner_domain="example.com")}, {"fetched": [vouching, None]}),
+        (good | {"directory": 1}, {}),
+    ]
+    cases = []
+    for body, scene in scenes:
+        w.listings = scene.get("listings", [])
+        w.groups = [_group(s) for s in scene.get("groups", [])]
+        w.rules = scene.get("rules", [])
+        data, failure = scene.get("fetched", [None, "unreachable"])
+        w.fetched = OwnerFetch(data, failure)
+        w.asked = []
+        outcome = _api_outcome(lambda b=body: asyncio.run(w.manager.preview(b)))
+        state = {
+            "listings": w.listings,
+            "groups": scene.get("groups", []),
+            "rules": w.rules,
+            "fetched": {"data": None if data is None else data.decode(), "failure": failure},
+        }
+        cases.append({"body": body, "state": state, **outcome, "asked": w.asked})
+    return cases
+
+
+def human_approves_cases() -> list[dict[str, Any]]:
+    """``trust.says_human_approves``: the phrases in strings of a JSON
+    document (values, not keys) or in plain text, through case folding and
+    every spacing the pattern reads as one space."""
+    texts = [
+        "A human approves every knock.",
+        "HUMAN APPROVES",
+        "human\xa0approves",
+        "human \t\n approves",
+        "human\u2010approves",
+        "human\u2015approves",
+        "human\u2212approves",
+        "human--approves",
+        "human_approves",
+        "human\u001capproves",
+        "approved by a human",
+        "Approved-By-A-Human",
+        "human approved",
+        "human approve\u017f",
+        "human approve\u017f",
+        "HUMAN APPROVE\u1e9e",
+        "human approve\ufb06t",
+        "a human approve\ufb05",
+        "huma\u0149 approves",
+        "\u1e96uman approves",
+        "approved b\u1e99 a human",
+        "approved by \u1e9a human",
+        "human appro\ufb00ves",
+        "humanapproves",
+        "huma n approves",
+        "nothing to see",
+        "",
+        "\u0130 human approves",
+        "hUmAn ApPrOvEd",
+        "human\u200bapproves",
+    ]
+    docs = [json.dumps({"description": t}) for t in texts]
+    docs += [
+        json.dumps({"human approves": "no"}),
+        json.dumps({"a": [{"b": ["x", "human approves"]}]}),
+        json.dumps(["human approved"]),
+        json.dumps("human approved"),
+        json.dumps(5),
+        "{not json: human approves",
+        "plain text, approved by a human",
+    ]
+    return [{"text": t, "says": says_human_approves(t)} for t in texts + docs]
+
+
+def drafts_vectors() -> dict[str, Any]:
+    w = _DraftWorld()
+    return {
+        "error_status": ERROR_STATUS,
+        "context": {
+            "now": DRAFT_NOW,
+            "relay": DRAFT_RELAY,
+            "seeds": DRAFT_SEEDS,
+            "directories": [
+                {"host": d.host, "keys": [_b64(k) for k in d.keys]} for d in w.directories
+            ],
+            "identity": w.identity.id,
+        },
+        "human_approves": human_approves_cases(),
+        "drafts": draft_cases(w),
+        "previews": preview_cases(w),
+    }
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -921,6 +1224,7 @@ def outputs() -> dict[Path, str]:
         DIRECTORY_OUT: render(directory_vectors()),
         OWNERFILE_OUT: render(ownerfile_vectors()),
         LISTINGS_OUT: render(listings_vectors()),
+        DRAFTS_OUT: render(drafts_vectors()),
     }
 
 
