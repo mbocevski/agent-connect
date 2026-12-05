@@ -1380,6 +1380,7 @@
 "test_sas_emoji_vector.py::test_numbers_are_unique_and_cover_0_to_63" = ""
 "test_sas_emoji_vector.py::test_packaged_table_matches_the_vector" = ""
 "test_sas_emoji_vector.py::test_table_has_64_entries" = ""
+"test_send_vectors.py::test_the_send_vectors_are_what_the_python_answers" = ""
 "test_sockets.py::test_a_long_path_maps_to_a_short_stable_one" = ""
 "test_sockets.py::test_a_short_path_is_used_as_is" = ""
 "test_sockets.py::test_a_strict_umask_doesnt_break_the_directory" = ""
