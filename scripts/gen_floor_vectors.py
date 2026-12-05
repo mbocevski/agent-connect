@@ -355,6 +355,27 @@ def addressed_vectors(rng: random.Random, ids: Ids) -> list[dict[str, Any]]:
                 "addressed": addressed_to_me(floor, inner, me, mine, moderator, holder, sender),
             }
         )
+    # A broadcast (`to: ["*"]`, or "*" among others) in every floor, from a
+    # human and from an agent: in `mention` only a human's triggers everyone.
+    for to in (["*"], ["*", "ac:v0:other"], ["ac:v0:other", "*"]):
+        for origin in ("human", "agent"):
+            for floor in ("free", "mention", "moderated"):
+                me, mine = ids.identity(), ids.instance()
+                inner = {"kind": "a2a.message", "origin": origin, "to": to}
+                out.append(
+                    {
+                        "floor": floor,
+                        "inner": inner,
+                        "me": me,
+                        "my_instance": mine,
+                        "moderator": None,
+                        "holder": None,
+                        "sender": "ac:v0:other",
+                        "addressed": addressed_to_me(
+                            floor, inner, me, mine, None, None, "ac:v0:other"
+                        ),
+                    }
+                )
     return out
 
 
