@@ -1,13 +1,13 @@
 # The browser member's headless-browser set (ADR-011 phase 4, the harness's
-# browser host): runtime-wasm in headless Chromium against the harness relay
-# (just test-browser). Called from nightly.yml; also runs on a pull request
-# that changes the set itself, and on demand. Non-gating, and not part of the
-# PR pipeline's required checks.
+# browser host): runtime-wasm in headless Chromium, Firefox and WebKit against
+# the harness relay (just test-browser). Called from nightly.yml; also runs on
+# a pull request that changes the set itself, and on demand. Non-gating, and
+# not part of the PR pipeline's required checks.
 #
 # Playwright comes from the `browser` dependency group, its version locked
-# (and its wheel hash-checked) in uv.lock; it downloads the Chromium build
-# that version names from its CDN over HTTPS. Nothing checks a digest of that
-# archive: accepted, since this runs test code only, with a read-only token
+# (and its wheel hash-checked) in uv.lock; it downloads the browser builds
+# that version names from its CDN over HTTPS. Nothing checks a digest of those
+# archives: accepted, since this runs test code only, with a read-only token
 # and no secrets.
 name: browser-tests
 
@@ -30,12 +30,13 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
-  # This job runs a third-party binary (the Chromium build above), so it
+  # This job runs third-party binaries (the browser builds above), so it
   # writes no caches: one saved on main would be restored by other jobs, a
   # release among them. setup-uv's cache is off; rust-cache restores the
-  # Rust cache, which this job can't change, and never saves it
+  # Rust cache, which this job can't change, and never saves it. rust-cache
+  # keys by the job's id, so no other workflow has a job with this one
   # (scripts/tests/test_browser_tests_cache.py).
-  chromium:
+  browsers:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -53,5 +54,5 @@ jobs:
         with:
           tool: just,wasm-bindgen@0.2.129
       # The system libraries Chromium needs, from the runner's apt sources.
-      - run: uv run --all-packages --group browser playwright install-deps chromium
+      - run: uv run --all-packages --group browser playwright install-deps chromium firefox webkit
       - run: just test-browser

@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
 
 use crate::browser::DateClock;
+use crate::host::BrowserHost;
+use crate::keystore::BrowserKeyStore;
 use crate::transport::{BrowserSpawn, BrowserTimer, BrowserTransport};
 
 fn js(e: impl std::fmt::Display) -> JsError {
@@ -236,4 +238,236 @@ pub async fn transport_request(
         }
         .to_string(),
     )
+}
+
+// -- the browser keystore (phase 4b) ----------------------------------------
+
+/// Make a member's keys in keystore `name`, flush, close and open it again:
+/// whether the same keys come back.
+#[wasm_bindgen(js_name = keystoreRoundTrip)]
+pub async fn keystore_round_trip(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::identity::{DB_KEY, load_db_key, load_identity, load_instance};
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let keys = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let identity = load_identity(&keys, None).map_err(js)?;
+    let instance = load_instance(&keys, &identity, None, &DateClock).map_err(js)?;
+    let db_key = load_db_key(&keys, &[]).map_err(js)?;
+    let unflushed = keys.has_unflushed_writes();
+    keys.flush().await.map_err(js)?;
+    keys.close();
+    let again = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let same_identity = load_identity(&again, None).map_err(js)?.id() == identity.id();
+    let same_instance = load_instance(&again, &identity, None, &DateClock)
+        .map_err(js)?
+        .mailbox_id()
+        == instance.mailbox_id();
+    let same_db_key = again
+        .get(DB_KEY)
+        .map_err(js)?
+        .is_some_and(|k| k.as_slice() == db_key.as_slice());
+    Ok(json!({
+        "unflushed_before_flush": unflushed,
+        "same_identity": same_identity,
+        "same_instance": same_instance,
+        "same_db_key": same_db_key,
+        "unflushed_after_reopen": again.has_unflushed_writes(),
+    })
+    .to_string())
+}
+
+/// Two opens of a new keystore at once, as two tabs would: both end up with
+/// the one wrapping key that was stored, so each one's secrets open after a
+/// reopen. `{opened, kept_first, kept_second}`, or `{opened: <error>}`.
+#[wasm_bindgen(js_name = keystoreFirstKeyRace)]
+pub async fn keystore_first_key_race(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    getrandom::fill(&mut a).map_err(js)?;
+    getrandom::fill(&mut b).map_err(js)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let other = name.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = tx.send(BrowserKeyStore::open_in(&other, in_memory).await);
+    });
+    let first = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let second = rx.await.map_err(js)?.map_err(js)?;
+    first.put("db_key_first", &a).map_err(js)?;
+    second.put("db_key_second", &b).map_err(js)?;
+    first.flush().await.map_err(js)?;
+    second.flush().await.map_err(js)?;
+    first.close();
+    second.close();
+    Ok(match BrowserKeyStore::open_in(&name, in_memory).await {
+        Ok(again) => {
+            let kept = |n: &str, v: &[u8; 32]| -> Result<bool, JsError> {
+                Ok(again
+                    .get(n)
+                    .map_err(js)?
+                    .is_some_and(|k| k.as_slice() == v.as_slice()))
+            };
+            json!({
+                "opened": true,
+                "kept_first": kept("db_key_first", &a)?,
+                "kept_second": kept("db_key_second", &b)?,
+            })
+        }
+        Err(e) => json!({"opened": e.to_string()}),
+    }
+    .to_string())
+}
+
+/// A secret changed while a flush is writing it: the flush writes the value
+/// it started with, the name stays unflushed, and the next flush writes the
+/// newer value. `{dirty_after_first, dirty_after_second, kept_newer}`.
+#[wasm_bindgen(js_name = keystoreFlushRace)]
+pub async fn keystore_flush_race(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::identity::DB_KEY;
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let (mut first, mut newer) = ([0u8; 32], [0u8; 32]);
+    getrandom::fill(&mut first).map_err(js)?;
+    getrandom::fill(&mut newer).map_err(js)?;
+    let keys = std::rc::Rc::new(
+        BrowserKeyStore::open_in(&name, in_memory)
+            .await
+            .map_err(js)?,
+    );
+    keys.put(DB_KEY, &first).map_err(js)?;
+    // Runs once the flush below waits on WebCrypto for the first value.
+    let during = std::rc::Rc::clone(&keys);
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = during.put(DB_KEY, &newer);
+    });
+    keys.flush().await.map_err(js)?;
+    let dirty_after_first = keys.has_unflushed_writes();
+    keys.flush().await.map_err(js)?;
+    let dirty_after_second = keys.has_unflushed_writes();
+    keys.close();
+    let again = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let kept_newer = again
+        .get(DB_KEY)
+        .map_err(js)?
+        .is_some_and(|k| k.as_slice() == newer.as_slice());
+    Ok(json!({
+        "dirty_after_first": dirty_after_first,
+        "dirty_after_second": dirty_after_second,
+        "kept_newer": kept_newer,
+    })
+    .to_string())
+}
+
+/// The host refuses to connect while the keystore has unflushed writes, and
+/// connects once they are flushed.
+#[wasm_bindgen(js_name = keystoreGate)]
+pub async fn keystore_gate(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::identity::{load_identity, load_instance};
+
+    let keys = Arc::new(
+        BrowserKeyStore::open_in(&name, in_memory)
+            .await
+            .map_err(js)?,
+    );
+    let identity = load_identity(keys.as_ref(), None).map_err(js)?;
+    let instance = Arc::new(load_instance(keys.as_ref(), &identity, None, &DateClock).map_err(js)?);
+    let host = BrowserHost::new(Arc::clone(&keys));
+    let link = |host: &BrowserHost| -> Result<(), String> {
+        let (frames, _) = mpsc::channel(FRAME_QUEUE);
+        let backoff = Backoff::new(0.1, 1.0, 2.0, Rng::os().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        host.relay_link(
+            "ws://127.0.0.1:9/v0/ws",
+            "127.0.0.1:9",
+            Arc::clone(&instance),
+            Arc::new(DateClock),
+            backoff,
+            frames,
+        )
+        .map(drop)
+        .map_err(|e| e.to_string())
+    };
+    let rest = |host: &BrowserHost| {
+        host.relay_rest(
+            "http://127.0.0.1:9",
+            "127.0.0.1:9",
+            Arc::clone(&instance),
+            Arc::new(DateClock),
+            0,
+        )
+        .map(drop)
+        .map_err(|e| e.to_string())
+    };
+    let before = (link(&host).err(), rest(&host).err());
+    keys.flush().await.map_err(js)?;
+    let after = (link(&host).err(), rest(&host).err());
+    Ok(json!({"before": [before.0, before.1], "after": [after.0, after.1]}).to_string())
+}
+
+/// What opening keystore `name` says after a test hook damaged it:
+/// `"forget_key"` deletes its wrapping key, `"swap"` swaps two wrapped
+/// secrets' blobs.
+#[wasm_bindgen(js_name = keystoreDamaged)]
+pub async fn keystore_damaged(
+    name: String,
+    in_memory: bool,
+    damage: String,
+) -> Result<String, JsError> {
+    use agentconnect_runtime::identity::{load_identity, load_instance};
+
+    let keys = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let identity = load_identity(&keys, None).map_err(js)?;
+    load_instance(&keys, &identity, None, &DateClock).map_err(js)?;
+    keys.flush().await.map_err(js)?;
+    let (records, _) = keys.handles().ok_or_else(|| JsError::new("closed"))?;
+    let (hook, first, second) = match damage.as_str() {
+        "swap" => ("swapForTesting", "identity", "instance"),
+        "forget_key" => ("forgetKeyForTesting", "", ""),
+        // A stored wrapping key this keystore never makes.
+        kind => ("replaceKeyForTesting", kind, ""),
+    };
+    let hook = js_sys::Function::from(
+        js_sys::Reflect::get(&records, &hook.into()).map_err(|_| JsError::new("no hook"))?,
+    );
+    let promise = hook
+        .call2(&records, &first.into(), &second.into())
+        .map_err(|_| JsError::new("hook failed"))?;
+    wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise))
+        .await
+        .map_err(|_| JsError::new("hook failed"))?;
+    keys.close();
+    Ok(match BrowserKeyStore::open_in(&name, in_memory).await {
+        Ok(_) => "opened".to_owned(),
+        Err(e) => e.to_string(),
+    })
+}
+
+/// What the keystore says to an entry a browser member doesn't keep, after
+/// close, and whether its wrapping key gives up its bytes.
+#[wasm_bindgen(js_name = keystoreRefusals)]
+pub async fn keystore_refusals(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let keys = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let human = keys
+        .put("human_identity", b"x")
+        .err()
+        .map(|e| e.to_string());
+    let exportable = keys.exportable().await;
+    keys.put("identity", b"held").map_err(js)?;
+    keys.close();
+    let after_close = keys.get("identity").err().map(|e| e.to_string());
+    Ok(json!({"human": human, "exportable": exportable, "after_close": after_close}).to_string())
 }

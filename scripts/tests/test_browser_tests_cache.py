@@ -10,7 +10,27 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "browser-tests.yml"
+import pytest
+
+WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+WORKFLOW = WORKFLOWS / "browser-tests.yml"
+# rust-cache keys its cache by the job's id: no other job may have it.
+JOB = "browsers"
+
+
+def _job_ids_in(text: str) -> list[str]:
+    """The ids of the jobs a workflow's `text` defines, with `jobs` a block
+    mapping (test_workflows_keep_the_shape_the_job_ids_are_read_in)."""
+    jobs = re.search(r"^jobs:\n(.*)", text, re.M | re.S)
+    if not jobs:
+        return []
+    # Bare or quoted, with or without a comment after it.
+    ids = re.findall(r"""^  (["']?)([A-Za-z0-9_-]+)\1:[ \t]*(?:#.*)?$""", str(jobs[1]), re.M)
+    return [str(j) for _, j in ids]
+
+
+def _job_ids(path: Path) -> list[str]:
+    return _job_ids_in(path.read_text(encoding="utf-8"))
 
 
 def _steps() -> list[str]:
@@ -33,3 +53,55 @@ def test_rust_cache_never_saves() -> None:
 def test_no_other_cache_action() -> None:
     for step in _steps():
         assert "uses: actions/cache" not in step, step
+
+
+def test_its_job_id_is_its_own() -> None:
+    """A job elsewhere with the same id would share its Rust cache key."""
+    assert _job_ids(WORKFLOW) == [JOB]
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        if path != WORKFLOW:
+            assert JOB not in _job_ids(path), path.name
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["  browsers:", "  browsers:  # a comment", '  "browsers":', "  'browsers':"],
+)
+def test_a_job_id_is_read_however_it_is_written(line: str) -> None:
+    """GitHub reads each of these as the job id `browsers`."""
+    text = f"on: push\njobs:\n{line}\n    runs-on: ubuntu-24.04\n"
+    assert _job_ids_in(text) == [JOB]
+
+
+def _shape_problems(text: str) -> list[str]:
+    """What in a workflow's `text` would hide a job id from `_job_ids_in`: a
+    `jobs` that isn't a block mapping (`jobs: {...}`), an anchor or alias, or
+    a merge key."""
+    problems = []
+    if not re.search(r"^jobs:[ \t]*(#.*)?$", text, re.M):
+        problems.append("jobs isn't a block mapping")
+    if re.search(r"(:|^\s*-)\s+[&*][A-Za-z0-9_-]+(\s|$)", text, re.M):
+        problems.append("an anchor or alias")
+    if re.search(r"^\s*<<:", text, re.M):
+        problems.append("a merge key")
+    return problems
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "jobs: {browsers: {runs-on: x}}\n",
+        "jobs:\n  a: &shared\n    runs-on: x\n  browsers: *shared\n",
+        "jobs:\n  a:\n    env: &e {X: 1}\n",
+        "jobs:\n  a:\n    <<: {runs-on: x}\n",
+    ],
+)
+def test_the_shape_check_sees_what_would_hide_a_job_id(text: str) -> None:
+    assert _shape_problems(text)
+
+
+def test_workflows_keep_the_shape_the_job_ids_are_read_in() -> None:
+    """The job ids are read as the keys of a block mapping; this checks the
+    workflows are written that way, rather than assuming it."""
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        assert not _shape_problems(path.read_text(encoding="utf-8")), path.name
