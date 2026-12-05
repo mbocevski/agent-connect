@@ -89,13 +89,22 @@ pub enum NodeError {
 }
 
 /// A data directory's open databases, and its lock: the lock is released
-/// only once both databases have closed, whoever holds them last (its
-/// field comes last, so it is dropped last), as `Engine.stop` closes them
-/// before it releases the lock.
+/// only once both databases have closed, whoever holds them last, as
+/// `Engine.stop` closes them before it releases the lock. The order is
+/// [`Drop`]'s, not the fields': both are closed there, then the lock goes.
 pub struct Databases {
-    client: Mutex<Client<SqliteStore>>,
-    store: SqlCipherStorage,
-    _lock: DataDirLock,
+    // `Some` until dropped: `Drop` takes them out to close them first.
+    client: Option<Mutex<Client<SqliteStore>>>,
+    store: Option<SqlCipherStorage>,
+    lock: DataDirLock,
+}
+
+impl Drop for Databases {
+    fn drop(&mut self) {
+        drop(self.client.take());
+        drop(self.store.take());
+        self.lock.release();
+    }
 }
 
 impl std::fmt::Debug for Databases {
@@ -108,13 +117,17 @@ impl Databases {
     /// The runtime database.
     #[must_use]
     pub fn store(&self) -> &SqlCipherStorage {
-        &self.store
+        self.store
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("open until dropped"))
     }
 
     /// The core's client, over the MLS store.
     #[must_use]
     pub fn client(&self) -> &Mutex<Client<SqliteStore>> {
-        &self.client
+        self.client
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("open until dropped"))
     }
 }
 
@@ -228,9 +241,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             identity,
             instance,
             databases: Mutex::new(Some(Arc::new(Databases {
-                client: Mutex::new(client),
-                store: daemon,
-                _lock: held,
+                client: Some(Mutex::new(client)),
+                store: Some(daemon),
+                lock: held,
             }))),
             link: Arc::new(link),
             frames: Mutex::new(Some(frames)),
@@ -291,6 +304,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Run `worker` on `spawn`, under [`supervised`], until the node stops:
     /// [`Node::stop`] waits for it to end, so what its tasks hold (the
     /// databases) is let go before the data directory is released.
+    ///
+    /// A worker must yield: one that blocks without awaiting keeps `stop`
+    /// waiting. And it must not hand [`Node::databases`] to a task outside
+    /// the supervisor: `stop` can't wait for that task, so the databases,
+    /// and the data directory's lock with them, would stay held until it
+    /// ends (safe, since the lock is kept, but a leak).
     ///
     /// # Panics
     ///
