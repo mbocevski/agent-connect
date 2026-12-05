@@ -385,11 +385,8 @@ pub async fn fail_entry_bare<B: Bare>(host: &B, entry: &B::Entry) -> bool {
         None => named.into_iter().collect::<Vec<_>>(),
     };
     let unsettled = |error: &str| {
-        tracing::error!(
-            error,
-            entry = %crate::log::hid_str(Some(&host.key(entry))),
-            "journal_entry_unsettled"
-        );
+        let tag = crate::log::hid_str(Some(&host.key(entry)));
+        tracing::error!(error, entry = %tag, "journal_entry_unsettled");
         false
     };
     if !writes.is_empty() && host.atomically(writes).await.is_err() {

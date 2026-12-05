@@ -474,11 +474,8 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
             } else {
                 // One left running already: wait for this one, unless the
                 // runner ends its workers meanwhile; then it is kept too.
-                tracing::warn!(
-                    group = %crate::log::hid_str(Some(group)),
-                    adapter = self.adapter.name(),
-                    "handler_ignores_cancel"
-                );
+                let (tag, adapter) = (crate::log::hid_str(Some(group)), self.adapter.name());
+                tracing::warn!(group = %tag, adapter, "handler_ignores_cancel");
                 tokio::select! {
                     () = &mut stopped => false,
                     () = gate.ending() => true,
@@ -490,11 +487,8 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
                 }
             };
             if keep {
-                tracing::warn!(
-                    group = %crate::log::hid_str(Some(group)),
-                    adapter = self.adapter.name(),
-                    "handler_ignored_cancel"
-                );
+                let (tag, adapter) = (crate::log::hid_str(Some(group)), self.adapter.name());
+                tracing::warn!(group = %tag, adapter, "handler_ignored_cancel");
                 self.adapter.ignored_cancel(group);
                 self.keep(group, stopped);
             }

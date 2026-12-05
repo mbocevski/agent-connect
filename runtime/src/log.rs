@@ -145,10 +145,10 @@ impl Fields {
     fn put(&mut self, field: &Field, value: Value) {
         let name = field.name();
         if name == "message" {
-            self.event = Some(match value {
-                Value::String(s) => s,
-                other => other.to_string(),
-            });
+            // Always text: a message comes through `record_debug`.
+            if let Value::String(text) = value {
+                self.event = Some(text);
+            }
             return;
         }
         let value = if redacted(name) {
@@ -275,22 +275,22 @@ mod tests {
     #[test]
     fn secret_and_content_fields_are_redacted() {
         let records = captured(Level::INFO, || {
-            tracing::info!(
-                nonce = "n",
-                invite_secret = "s",
-                db_key = "k",
-                content = "c",
-                "redacted"
-            );
+            tracing::info!(nonce = "n", invite_secret = "s", "x");
+            tracing::info!(db_key = "k", content = "c", "y");
         });
-        let values: Vec<_> = records[0].fields.iter().map(|(_, v)| v.clone()).collect();
+        let values: Vec<_> = records
+            .iter()
+            .flat_map(|r| r.fields.iter().map(|(_, v)| v.clone()))
+            .collect();
         assert_eq!(values, vec![Value::String(REDACTED.into()); 4]);
     }
 
     #[test]
     fn spans_are_ignored() {
         let records = captured(Level::TRACE, || {
-            let span = tracing::info_span!("step", secret = "s");
+            let span = tracing::info_span!("step", secret = tracing::field::Empty);
+            span.record("secret", "s");
+            span.follows_from(tracing::info_span!("before").id());
             let _entered = span.enter();
             tracing::info!(f = 1.5_f64, n = -1_i64, "inside");
         });
@@ -301,6 +301,22 @@ mod tests {
                 ("f".into(), serde_json::json!(1.5)),
                 ("n".into(), serde_json::json!(-1)),
             ]
+        );
+    }
+
+    /// A host may hand any JSON to a record: lists and objects render as the
+    /// Python renders them, keys sorted.
+    #[test]
+    fn structured_values_render_as_the_python_renders_them() {
+        let record = Record {
+            level: Level::INFO,
+            logger: "t".into(),
+            event: "e".into(),
+            fields: vec![("n".into(), serde_json::json!([1, {"b": 2, "a": [true]}]))],
+        };
+        assert_eq!(
+            record.line("t"),
+            r#"{"event": "e", "level": "info", "logger": "t", "n": [1, {"a": [true], "b": 2}], "timestamp": "t"}"#
         );
     }
 
