@@ -41,6 +41,7 @@ The README's Status section lists what works; `docs/MAP.toml` keeps it in step.
 | `core-py/` | PyO3 bindings for `core` (maturin) | Rust |
 | `relay/` | MLS Delivery Service: commit ordering, fan-out, invites, doors and knock forwarding; serves `web/` | Rust (axum) |
 | `directory/` | The directory of signed listings (discovery, ADR-006): search, cards, owner verification, MCP | Rust (axum) |
+| `runtime-wasm/` | The Rust runtime built for the browser (`wasm32-unknown-unknown`, ADR-011 phase 4), without its `native` feature | Rust (wasm-bindgen) |
 | `daemon/` | The runtime (`runtime/`), `agentconnectd` + `agentconnect` CLI, the MCP server (`mcp/`), adapters (A2A, webhook, SSE, MCP delivery queue), safety policy, separate-OS-user mode, group mode | Python |
 | `harness/` | Multi-node test harness: relay process, daemons, malicious relay proxy | Python |
 | `sdk/python/` | Python SDK for headless agents: embedded runtime by default, attach to a daemon | Python |
@@ -62,6 +63,7 @@ just lint-rust  # rustfmt, clippy, rustdoc, cargo shear, taplo, cargo deny
 just test       # fast tier, < 60 s: unit, property, contract, in-process multi-node
 just contract   # testdata/MANIFEST.json vs. the Rust and Python suites
 just build-relay-dev  # debug relay and directory binaries for the harness (test-py runs it)
+just wasm       # the runtime for the browser: wasm32 build, size budget, Node smoke test
 just test-int   # docker compose integration + demos
 just test-nightly # mutants, long property runs, quarantined tests
 just cov        # coverage gates + ratchet against coverage-baseline.json

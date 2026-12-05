@@ -230,6 +230,13 @@ _cov-rust-run:
 build-relay-dev:
     cargo build --quiet --locked -p agentconnect-relay -p agentconnect-directory
 
+# The runtime as WebAssembly for the browser: build it as spike B did, load it
+# in Node, create a group and check its size budget (scripts/wasm.sh; needs
+# wasm-bindgen, wasm-opt and Node)
+wasm:
+    rustup target add wasm32-unknown-unknown
+    scripts/wasm.sh
+
 _cov-py-run: build-relay-dev
     mkdir -p target/cov
     scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --cov --cov-report=term-missing --cov-report=json:target/cov/python.json --cov-fail-under={{ cov_python }}

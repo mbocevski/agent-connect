@@ -1,0 +1,35 @@
+[package]
+name = "agentconnect-runtime-wasm"
+description = "The AgentConnect runtime as WebAssembly for the browser (ADR-011, phase 4): the runtime without its native pieces, behind wasm-bindgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Everything is for the browser target only: a native build of the workspace
+# compiles this crate empty and never unifies these features into the
+# native crates.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+agentconnect-core.workspace = true
+agentconnect-runtime.workspace = true
+# The browser's randomness (crypto.getRandomValues), and OpenMLS's time.
+getrandom = { workspace = true, features = ["wasm_js"] }
+js-sys.workspace = true
+openmls = { workspace = true, features = ["js"] }
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+
+[package.metadata.cargo-shear]
+# Here for their features only, which no code names: getrandom's `wasm_js`
+# selects the browser's randomness for every crate that asks getrandom, and
+# OpenMLS's `js` reads the time from the browser (`SystemTime::now()`
+# panics on this target).
+ignored = ["getrandom", "openmls"]
+
+[lints]
+workspace = true

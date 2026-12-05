@@ -55,11 +55,19 @@ def test_python_only() -> None:
 
 def test_rust_only_runs_the_python_job_too_but_not_the_licence_check() -> None:
     got = ran("relay/src/lib.rs")
-    assert got == {"rust", "python", "contract", "platforms", "image", "integration"}
+    assert got == {"rust", "python", "contract", "platforms", "image", "integration", "wasm"}
     assert "licences" not in got
     assert ran("Cargo.lock") == got
     assert ran("core-py/src/lib.rs") == got
     assert ran("core/fuzz/Cargo.toml") == got
+    assert ran("runtime/src/relay.rs") == got
+    assert ran("runtime-wasm/src/browser.rs") == got
+
+
+def test_the_browser_build_runs_only_for_rust() -> None:
+    assert "wasm" in ran("core/src/group.rs")
+    assert "wasm" not in ran("daemon/src/agentconnect/cli.py")
+    assert "wasm" not in ran("docs/adr/011-runtime-in-rust.md")
 
 
 def test_testdata_runs_both_languages() -> None:
@@ -276,7 +284,7 @@ def _jobs(text: str) -> dict[str, str]:
 
 
 # Filtered checks that are steps of the always-running `quick-checks` job.
-FOLDED = {"licences": "quick-checks", "contract": "quick-checks"}
+FOLDED = {"licences": "quick-checks", "contract": "quick-checks", "wasm": "quick-checks"}
 # Filtered jobs that also wait for `lint` (the heavy, non-required ones).
 AFTER_LINT = {"platforms", "image", "integration"}
 

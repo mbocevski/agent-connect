@@ -43,6 +43,8 @@ DIRS: dict[str, frozenset[str]] = {
     "core-py": frozenset({"rust"}),
     "relay": frozenset({"rust"}),
     "directory": frozenset({"rust"}),
+    "runtime": frozenset({"rust"}),
+    "runtime-wasm": frozenset({"rust"}),
     "testdata": frozenset({"rust", "python"}),
     # `relay` embeds web/static/invite.css; the Dockerfiles copy it.
     "web": frozenset({"rust", "images"}),
@@ -108,6 +110,8 @@ JOB_GROUPS: dict[str, frozenset[str]] = {
     "platforms": frozenset({"rust", "python"}),
     "image": frozenset({"rust", "images"}),
     "integration": frozenset({"rust", "python", "images"}),
+    # The browser build (runtime-wasm) builds the core and the runtime.
+    "wasm": frozenset({"rust"}),
 }
 
 # Documents with sections that scripts/gen_reference.py generates from the

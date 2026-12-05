@@ -53,6 +53,7 @@ jobs:
       run_platforms: ${{ steps.classify.outputs.run_platforms }}
       run_image: ${{ steps.classify.outputs.run_image }}
       run_integration: ${{ steps.classify.outputs.run_integration }}
+      run_wasm: ${{ steps.classify.outputs.run_wasm }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,7 +73,7 @@ jobs:
           # fails the step; only a clean "the base has no such file" runs
           # everything.
           everything() {
-            for job in rust python licences contract platforms image integration; do
+            for job in rust python licences contract platforms image integration wasm; do
               echo "run_$job=true"
             done | tee -a "$GITHUB_OUTPUT"
           }
@@ -244,6 +245,29 @@ jobs:
       - name: contract
         if: ${{ !cancelled() && needs.changes.outputs.run_contract == 'true' }}
         run: just contract
+      # The browser build (ADR-011, phase 4): the core and the runtime for
+      # wasm32-unknown-unknown, its size budget and a smoke test in Node
+      # (scripts/wasm.sh). wasm-bindgen is the version of the crate in
+      # Cargo.lock; wasm-opt is binaryen's release, checked against its digest.
+      - name: wasm tools
+        if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: wasm-bindgen@0.2.129
+      - name: wasm
+        if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
+        env:
+          BINARYEN: version_133
+          BINARYEN_SHA256: 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
+        run: |
+          set -euo pipefail
+          tarball="binaryen-$BINARYEN-x86_64-linux.tar.gz"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$tarball" \
+            "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$tarball"
+          echo "$BINARYEN_SHA256  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/binaryen-$BINARYEN/bin:$PATH"
+          just wasm
       - name: changelog
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
