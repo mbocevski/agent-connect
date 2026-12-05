@@ -1,15 +1,9 @@
-"""Contract vectors ``testdata/runtime-directory.json``,
-``testdata/runtime-ownerfile.json``, ``testdata/runtime-listings.json`` and
-``testdata/runtime-drafts.json``:
-what the Python runtime's discovery modules answer for a set of inputs, which
-the Rust runtime must answer too (``runtime/tests/directory_vectors.rs``,
-``runtime/tests/ownerfile_vectors.rs``, ``runtime/tests/listings_vectors.rs``,
-``runtime/tests/drafts_vectors.rs``,
-ADR-011). This test recomputes every answer from the Python modules, so the
-files can't drift from them: after a change to
-``agentconnect.directory_client``, ``agentconnect.ownerfile``, the store's
-listings and doors, or the listing manager's drafts, run
-``scripts/gen_discovery_vectors.py``."""
+"""Contract vectors of the discovery port (ADR-011, phase 2f): what the
+Python runtime's discovery modules answer for a set of inputs, which the
+Rust runtime must answer too. ``scripts/gen_discovery_vectors.py`` writes
+them (its docstring lists each file and the Rust test that reads it); this
+test recomputes every answer from the Python, so the files can't drift from
+it: after a change to a module they record, run the script."""
 
 from __future__ import annotations
 
@@ -29,7 +23,18 @@ _spec.loader.exec_module(gen)
 
 
 def test_the_discovery_vectors_are_what_the_python_answers() -> None:
-    """The four discovery vector files."""
+    """Every discovery vector file."""
     for path, text in gen.outputs().items():
         committed = path.read_text(encoding="utf-8")
         assert committed == text, f"{path.name} is stale: run scripts/gen_discovery_vectors.py"
+
+
+def test_the_script_writes_every_discovery_vector_file() -> None:
+    """The files the script owns, each read by its Rust test."""
+    assert sorted(p.name for p in gen.outputs()) == [
+        "runtime-directory.json",
+        "runtime-drafts.json",
+        "runtime-listings.json",
+        "runtime-owner-domains.json",
+        "runtime-ownerfile.json",
+    ]

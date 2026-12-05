@@ -1170,6 +1170,7 @@
 "test_config_webhook.py::test_invalid_webhook_settings_are_rejected" = ""
 "test_config_webhook.py::test_loopback_callbacks_are_allowed" = ""
 "test_discovery_vectors.py::test_the_discovery_vectors_are_what_the_python_answers" = ""
+"test_discovery_vectors.py::test_the_script_writes_every_discovery_vector_file" = ""
 "test_entry.py::test_a_path_option_must_be_absolute_only_once_the_process_has_moved" = ""
 "test_entry.py::test_a_relative_path_from_the_environment_stops_the_command_after_the_move" = ""
 "test_entry.py::test_a_searchable_working_directory_is_kept" = ""

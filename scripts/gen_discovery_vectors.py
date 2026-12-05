@@ -17,6 +17,10 @@ be checked against them.
   (``agentconnect.runtime.listing``): ``_draft`` and ``preview`` through a
   stand-in engine and store, ``trust.says_human_approves``, and the API's
   error statuses (``runtime/tests/drafts_vectors.rs``).
+* ``testdata/runtime-owner-domains.json``: the door owner's owner-domain
+  checks (``agentconnect.runtime.owner_domains``) and the store's
+  owner-domain tables, call by call on a copy of the data-directory fixture
+  (``runtime/tests/owner_domains_vectors.rs``).
 
 ``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
 files can't drift from the Python.
@@ -40,7 +44,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
@@ -66,16 +70,27 @@ from agentconnect.ownerfile import (
 )
 from agentconnect.runtime.errors import ERROR_STATUS, ApiError
 from agentconnect.runtime.listing import HOLDING, ListingManager
+from agentconnect.runtime.owner_domains import (
+    CHECK_TTL_SECS,
+    FAILURE_GRACE_SECS,
+    FAILURE_NOTICE_SECS,
+    MAX_FETCHES,
+    RECHECK_SECS,
+    OwnerDomainChecks,
+)
 from agentconnect.runtime.trust import says_human_approves
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from agentconnect.runtime.engine import Engine
 
 ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY_OUT = ROOT / "testdata" / "runtime-directory.json"
 OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
 LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
+OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 SEED = 2026_12_04
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 
@@ -1194,6 +1209,167 @@ def drafts_vectors() -> dict[str, Any]:
     }
 
 
+# -- the door owner's owner-domain checks ---------------------------------------
+
+DOMAIN_TABLES = {
+    "owner_domain_fetches": "domain",
+    "owner_domain_history": "domain, identity, directory, name",
+}
+DOMAINS = ("example.com", "owner.example")
+
+
+def _domain_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        t: [[_cell(v) for v in row] for row in db.execute(f"SELECT * FROM {t} ORDER BY {order}")]  # noqa: S608
+        for t, order in DOMAIN_TABLES.items()
+    }
+
+
+def _owner_files() -> tuple[list[bytes], list[tuple[str, str, str]]]:
+    """The owner files of ``testdata/owner-files.json`` (vouching, not
+    vouching, revoked, malformed), and the listings they speak of."""
+    data = json.loads((ROOT / "testdata" / "owner-files.json").read_text(encoding="utf-8"))
+    files: list[bytes] = [str(f["file"]).encode() for f in data["files"]]
+    listings: list[tuple[str, str, str]] = sorted(
+        {(r["identity"], r["directory"], r["name"]) for f in data["files"] for r in f["results"]}
+    )
+    return files, listings
+
+
+def _domain_op(  # noqa: PLR0911, PLR0913, PLR0917 - one branch per call
+    rng: random.Random,
+    checks: Any,
+    store: Any,
+    now: int,
+    files: list[bytes],
+    listings: list[tuple[str, str, str]],
+) -> dict[str, Any]:
+    """One call, store or ``OwnerDomainChecks``, with random arguments, and
+    what it answered."""
+    domain = rng.choice(DOMAINS)
+    identity, directory, name = rng.choice(listings)
+    key = (domain, identity, directory, name)
+    op = rng.choice(
+        ["put_fetch"] * 3
+        + ["check"] * 3
+        + ["standing"] * 3
+        + ["revoked", "mark_told", "history", "told_failure"]
+    )
+    listing = {"domain": domain, "identity": identity, "directory": directory, "name": name}
+    if op == "put_fetch":
+        # The first file vouches for most of the listings: picked more often.
+        data = rng.choice([files[0], files[0], files[0], *files, None])
+        failure = None if data is not None else rng.choice(["blocked", "timeout", "status"])
+        at = now - rng.choice([0, 0, 0, 10, 120, 299, 300, 301, 7200])
+        store.put_owner_domain_fetch(domain, at, data, failure)
+        args = {
+            "domain": domain,
+            "at": at,
+            "data": None if data is None else data.decode(),
+            "failure": failure,
+        }
+        return {"op": op, "args": args, "result": None}
+    if op == "told_failure":
+        store.told_owner_domain_failure(domain, now)
+        return {"op": op, "args": {"domain": domain, "at": now}, "result": None}
+    if op == "check":
+        result = checks.check(domain, identity, directory, name, now)
+        return {"op": op, "args": listing | {"now": now}, "result": result}
+    if op == "standing":
+        result = checks.standing(domain, identity, directory, name, now)
+        return {"op": op, "args": listing | {"now": now}, "result": result}
+    if op == "mark_told":
+        at = rng.choice([now, None])
+        checks.mark_told(key, at)
+        return {"op": op, "args": listing | {"at": at}, "result": None}
+    if op == "history":
+        seen = checks.history(key)
+        return {
+            "op": op,
+            "args": listing,
+            "result": seen or None,
+            "negative": checks.negative(seen),
+        }
+    # revoked: its callers ask only once a fetch made a history.
+    if not checks.history(key):
+        return {"op": "history", "args": listing, "result": None, "negative": None}
+    return {"op": op, "args": listing | {"now": now}, "result": checks.revoked(key, now)}
+
+
+def _domain_edges(
+    checks: Any, store: Any, vouching: bytes, listings: list[tuple[str, str, str]]
+) -> list[dict[str, Any]]:
+    """Each bound at its edge, before the random calls: a fetch fresh at
+    299 seconds and stale at 300, and a connection whose last vouching fetch
+    is 7 days old to the second (revoked) or a second younger (not)."""
+    domain, (identity, directory, name) = "edge.example", listings[0]
+    key = (domain, identity, directory, name)
+    listing = {"domain": domain, "identity": identity, "directory": directory, "name": name}
+    steps: list[dict[str, Any]] = []
+
+    def put(at: int, data: bytes | None) -> None:
+        failure = None if data is not None else "timeout"
+        store.put_owner_domain_fetch(domain, at, data, failure)
+        args = {"domain": domain, "at": at, "data": None if data is None else data.decode()}
+        steps.append({"op": "put_fetch", "args": args | {"failure": failure}, "result": None})
+
+    def call(op: str, now: int) -> None:
+        if op == "revoked":
+            result = checks.revoked(key, now)
+        else:
+            result = getattr(checks, op)(domain, identity, directory, name, now)
+        steps.append({"op": op, "args": listing | {"now": now}, "result": result})
+
+    put(START, vouching)
+    call("check", START + 300)
+    call("check", START + 299)
+    put(START + 1, None)
+    for now in (START + FAILURE_GRACE_SECS - 1, START + FAILURE_GRACE_SECS):
+        call("revoked", now)
+        call("standing", now)
+    return steps
+
+
+def owner_domain_vectors() -> dict[str, Any]:
+    """``OwnerDomainChecks``' verdicts and history, and the store's
+    owner-domain calls, on a copy of the data-directory fixture."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 7)  # noqa: S311 - test vectors, not secrets
+    files, listings = _owner_files()
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        # The checks these vectors call use the store only; nothing is fetched.
+        engine = cast("Engine", types.SimpleNamespace(store=store))
+        checks = OwnerDomainChecks(engine, OwnerFileFetcher())
+        steps = _domain_edges(checks, store, files[0], listings)
+        now = START + 30 * 86_400
+        try:
+            for i in range(400):
+                now += rng.choice([0, 0, 0, 10, 30, 120, 301, 3600, FAILURE_GRACE_SECS])
+                step = _domain_op(rng, checks, store, now, files, listings)
+                if i % 25 == 24:
+                    step["tables"] = _domain_tables(store)
+                steps.append(step)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _domain_tables(store)})
+        finally:
+            store.close()
+    return {
+        "limits": {
+            "check_ttl_secs": CHECK_TTL_SECS,
+            "recheck_secs": RECHECK_SECS,
+            "failure_grace_secs": FAILURE_GRACE_SECS,
+            "max_fetches": MAX_FETCHES,
+            "failure_notice_secs": FAILURE_NOTICE_SECS,
+        },
+        "steps": steps,
+    }
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -1225,6 +1401,7 @@ def outputs() -> dict[Path, str]:
         OWNERFILE_OUT: render(ownerfile_vectors()),
         LISTINGS_OUT: render(listings_vectors()),
         DRAFTS_OUT: render(drafts_vectors()),
+        OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
     }
 
 
