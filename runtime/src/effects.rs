@@ -36,6 +36,19 @@ pub trait Effects {
     /// The store's failure.
     fn bump_messages(&self) -> Result<(), Failure>;
 
+    /// The fork watch hears that the message's sender is in the message's
+    /// epoch (`forks.heard`, the second half of `_count_message`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn heard<'a>(
+        &'a self,
+        mailbox_id: &'a str,
+        epoch: u64,
+        replayed: bool,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
     /// Handle a message the runtime keeps to itself (an introduction, a
     /// SAS ceremony message); whether it was one.
     ///
@@ -200,15 +213,26 @@ async fn application<E: Effects + ?Sized>(
         .await?;
         return Ok("dropped".into());
     }
+    // Counted, whatever the policy decides for it later (`_count_message`):
+    // toward the key update cadence, and as its sender's epoch.
     e.bump_messages()?;
-    if e.daemon_only(event)? {
-        e.record("done", None, None)?;
-        return Ok("done".into());
-    }
     let replayed = event
         .get("replayed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    e.heard(
+        text(event, &["sender", "mailbox_id"]),
+        event
+            .get("epoch")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        replayed,
+    )
+    .await?;
+    if e.daemon_only(event)? {
+        e.record("done", None, None)?;
+        return Ok("done".into());
+    }
     let made = e.make_delivery(event, replayed)?;
     let identity = text(event, &["sender", "identity"]);
     e.audit(identity, &made.kind, size, &made.decision)?;

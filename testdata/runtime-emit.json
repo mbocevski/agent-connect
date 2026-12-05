@@ -25,6 +25,7 @@
 "message_held",
 "owner_domain_check_failed",
 "owner_domain_revoked",
+"owner_succeeded",
 "repeated_violations",
 "rule_cap_reached",
 "rule_changed",
@@ -35,6 +36,7 @@
 "sas_requested",
 "sas_stopped",
 "sas_unpaired",
+"succession_vote",
 "tier_budget_exhausted",
 "verifications_reset"
 ],

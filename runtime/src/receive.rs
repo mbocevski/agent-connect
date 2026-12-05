@@ -96,6 +96,10 @@ pub enum BeforeCore {
     /// commit: acked with no inbox row, and `relay_misbehaviour`
     /// ([`header_cause`]).
     Dropped(&'static str),
+    /// A message other than a commit, sealed in an epoch after the one this
+    /// instance holds: acked with no inbox row, and the group marked out of
+    /// sync (`epoch_ahead`, [`epoch_ahead_cause`]).
+    EpochAhead,
     /// A proposal whose epoch isn't the group's: acked with no inbox row,
     /// acked, and `relay_misbehaviour` (`epoch_mismatch`). `flagged`: its
     /// header, a commit's, named another group, reported first.
@@ -122,15 +126,27 @@ fn header_mismatch(env: &Value, group_id: &[u8], head: &MessageHeader) -> Option
     if head.group_id != group_id {
         return Some("group_mismatch");
     }
+    let content = match head.content_type {
+        MessageKind::Application => "application",
+        MessageKind::Proposal => "proposal",
+        MessageKind::Commit => "commit",
+    };
+    if text(env, "kind") != Some(content) {
+        // The relay queues by kind (a handshake message may use its
+        // reserve, SPEC §8.3) and can't see the content: they must agree.
+        return Some("kind_mismatch");
+    }
     (env.get("epoch").and_then(Value::as_u64) != Some(head.epoch)).then_some("epoch_mismatch")
 }
 
-/// The checks before the core, for a message of the group `group_id`
-/// (its id's bytes), with `peek` reading the unprotected MLS header and
+/// The checks before the core (`_dropped_before_core`), for a message of
+/// the group `group_id` (its id's bytes) at `group_epoch`, the epoch this
+/// instance holds, with `peek` reading the unprotected MLS header and
 /// `core_epoch` the group's epoch in the core (asked only for a proposal).
 pub fn before_core<E>(
     env: &Value,
     group_id: &[u8],
+    group_epoch: u64,
     peek: impl FnOnce(&[u8]) -> Result<MessageHeader, E>,
     core_epoch: impl FnOnce() -> u64,
 ) -> BeforeCore {
@@ -144,15 +160,22 @@ pub fn before_core<E>(
     };
     let mismatch = header_mismatch(env, group_id, &head);
     if let Some(reason) = mismatch
-        && head.content_type != MessageKind::Commit
+        && (reason == "kind_mismatch" || head.content_type != MessageKind::Commit)
     {
-        // An application message or a proposal is dropped unprocessed; a
-        // commit is still processed (dropping an authenticated commit
-        // would fork this instance).
+        // An application message or a proposal is dropped unprocessed. So
+        // is a commit whose envelope names another kind: every member drops
+        // it, so nobody merges it. Any other commit is still processed
+        // (dropping an authenticated commit would fork this instance).
         return BeforeCore::Dropped(reason);
     }
     // A commit of another group is reported here, and the core refuses it.
     let flagged = mismatch == Some("group_mismatch");
+    if head.content_type != MessageKind::Commit && head.epoch > group_epoch {
+        // Sealed in an epoch after this instance's, so it missed the commit
+        // that started it (the relay delivers in order): not processed, no
+        // inbox row. A commit from ahead is refused by the core.
+        return BeforeCore::EpochAhead;
+    }
     if text(env, "kind") == Some("proposal")
         && env.get("epoch").and_then(Value::as_u64) != Some(core_epoch())
     {
@@ -171,6 +194,14 @@ pub fn before_core<E>(
 #[must_use]
 pub fn header_cause(group_id: &str, mismatch: &str, epoch: u64) -> String {
     format!("header_mismatch/{group_id}/{mismatch}/{epoch}")
+}
+
+/// The out-of-sync mark's cause for a message from an epoch ahead
+/// (`out_of_sync/{group}/epoch_ahead/{epoch}`), from the epoch this
+/// instance holds.
+#[must_use]
+pub fn epoch_ahead_cause(group_id: &str, epoch: u64) -> String {
+    format!("out_of_sync/{group_id}/epoch_ahead/{epoch}")
 }
 
 /// The alert's cause for a proposal of another epoch
