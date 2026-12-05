@@ -137,6 +137,16 @@ lto = "fat"
 opt-level = "z"
 panic = "abort"
 
+# The build cargo-mutants tests (.cargo/mutants.toml). Dependencies are
+# optimised once, which cuts the core suite's run, paid by every mutant, to
+# about a tenth (the crypto dominates it). Workspace crates build as in `test`.
+[profile.mutants]
+inherits = "test"
+debug = false
+
+[profile.mutants.package."*"]
+opt-level = 2
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
