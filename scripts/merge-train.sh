@@ -552,18 +552,29 @@ admit() {
         || stop_batch "#$pr changes files under .github/ and can't be part of a batch; $serial_hint"
 }
 
+# The head and the branch recorded for each PR of a batch: one line per PR,
+# "<pr> <head> <branch>". (No associative array: macOS has bash 3.2.)
+pinned=""
+pin_of() { awk -v n="$1" '$1 == n { print $2 }' <<<"$pinned"; }
+branch_of() { awk -v n="$1" '$1 == n { print $3 }' <<<"$pinned"; }
+record_pin() {
+    pinned="$(awk -v n="$1" '$1 != n && NF' <<<"$pinned")
+$1 $2 $3"
+}
+
 # Waits for the gates of each PR of the batch on its own head, and records that
-# head in pins[<pr>] and its branch in branches[<pr>].
-declare -A pins=() branches=()
+# head and its branch (pin_of, branch_of).
 pin_batch() {
+    local recorded
     for pr in "$@"; do
         view || stop_batch "gh pr view failed for #$pr"
         [[ "$state" == "OPEN" ]] || stop_batch "#$pr is $state"
         [[ "$draft" == "false" ]] || stop_batch "#$pr is a draft"
         [[ "$base" == "main" ]] || stop_batch "#$pr targets $base, not main"
         [[ "$merge_state" != "DIRTY" ]] || stop_batch "#$pr has merge conflicts with $base; run 'just update-branch $pr' from its checkout to resolve them"
-        if [[ -n "${pins[$pr]:-}" && "${pins[$pr]}" != "$head" ]]; then
-            stop_batch "#$pr was pushed to during the train (head ${head:0:12}, recorded ${pins[$pr]:0:12})"
+        recorded="$(pin_of "$pr")"
+        if [[ -n "$recorded" && "$recorded" != "$head" ]]; then
+            stop_batch "#$pr was pushed to during the train (head ${head:0:12}, recorded ${recorded:0:12})"
         fi
         expected="$head"
         rebased=0
@@ -572,8 +583,7 @@ pin_batch() {
         step checks green
         # Again, on the head that is recorded: the one the batch is built from.
         admit
-        pins[$pr]="$head"
-        branches[$pr]="$branch"
+        record_pin "$pr" "$head" "$branch"
     done
 }
 
@@ -581,7 +591,7 @@ pin_batch() {
 # one signed commit per PR. Sets built to the PRs it holds, conflict to the PR
 # that didn't apply (and ended the batch before it), train_tip to its tip.
 build_train() {
-    local start name dir title pin target
+    local start name dir title pin from target
     built=""
     conflict=""
     git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" >"$log" 2>&1 \
@@ -595,10 +605,12 @@ build_train() {
     git worktree add -q --detach "$dir" "$start" >"$log" 2>&1 || { show_log; stop_batch "couldn't make a worktree for $name"; }
     train_worktree="$dir"
     for pr in "$@"; do
-        pin="${pins[$pr]}"
-        git fetch --quiet "$remote" "+refs/heads/${branches[$pr]}:refs/remotes/$remote/${branches[$pr]}" >"$log" 2>&1 \
+        pin="$(pin_of "$pr")"
+        from="$(branch_of "$pr")"
+        [[ -n "$pin" && -n "$from" ]] || stop_batch "#$pr has no recorded head"
+        git fetch --quiet "$remote" "+refs/heads/$from:refs/remotes/$remote/$from" >"$log" 2>&1 \
             || { show_log; stop_batch "couldn't fetch the branch of #$pr"; }
-        [[ "$(git rev-parse "refs/remotes/$remote/${branches[$pr]}")" == "$pin" ]] \
+        [[ "$(git rev-parse "refs/remotes/$remote/$from")" == "$pin" ]] \
             || stop_batch "#$pr was pushed to during the train (recorded ${pin:0:12})"
         title="$(gh pr view "$pr" --json title --jq .title 2>/dev/null)" || stop_batch "couldn't read the title of #$pr"
         if ! git -C "$dir" merge --squash --no-commit "$pin" >"$log" 2>&1; then
@@ -711,7 +723,7 @@ try_batch() {
     echo "batch $name checks: green ($train_run)"
     # shellcheck disable=SC2086  # a list of PR numbers
     for pr in $built; do
-        head="${pins[$pr]}"
+        head="$(pin_of "$pr")"
         if ! just merge "$pr" "$name" >"$log" 2>&1 </dev/null; then
             show_log
             # It may have merged and then found main somewhere else.
@@ -759,7 +771,12 @@ run_batches() {
     done
     while ((${#groups[@]} > 0)); do
         group="${groups[0]}"
-        groups=("${groups[@]:1}")
+        # (An empty array's "${a[@]}" is an unbound variable before bash 4.4.)
+        if ((${#groups[@]} > 1)); then
+            groups=("${groups[@]:1}")
+        else
+            groups=()
+        fi
         read -r -a members <<<"$group"
         if try_batch "${members[@]}"; then
             continue
@@ -771,7 +788,11 @@ run_batches() {
         ((reds < max_red)) || stop_batch "$reds train runs failed; not splitting further. The last batch:$(printf ' #%s' "${members[@]}") ($train_run)"
         half=$(((${#members[@]} + 1) / 2))
         echo "batch split:$(printf ' #%s' "${members[@]:0:half}") |$(printf ' #%s' "${members[@]:half}")"
-        groups=("${members[*]:0:half}" "${members[*]:half}" "${groups[@]}")
+        if ((${#groups[@]} > 0)); then
+            groups=("${members[*]:0:half}" "${members[*]:half}" "${groups[@]}")
+        else
+            groups=("${members[*]:0:half}" "${members[*]:half}")
+        fi
     done
     echo "merge-train: merged:$merged_prs"
 }
