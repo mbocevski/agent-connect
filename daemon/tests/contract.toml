@@ -1177,6 +1177,7 @@
 "test_entry.py::test_an_unsearchable_working_directory_is_left_for_the_root" = ""
 "test_facade_multiuser.py::test_only_a_listed_user_reaches_the_facade" = ""
 "test_failpoints.py::test_points_fire_as_armed" = ""
+"test_floor_vectors.py::test_the_floor_vectors_are_what_the_python_answers" = ""
 "test_groups.py::test_departed_roles_cleanup_can_be_turned_off" = ""
 "test_groups.py::test_the_leave_timeout_can_only_be_shortened" = ""
 "test_human_only_routes.py::test_no_mcp_tool_changes_a_role_or_the_policy" = ""
