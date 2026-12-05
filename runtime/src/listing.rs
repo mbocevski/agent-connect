@@ -10,6 +10,8 @@
 //! the token's pinned owner domain, the card's extra field names, and the
 //! core's reason for a token or card it refuses.
 
+pub mod plan;
+
 use agentconnect_core::Identity;
 use agentconnect_core::encoding::b64;
 use agentconnect_core::identity::canonical_relay_host;

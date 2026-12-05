@@ -29,8 +29,9 @@
 //! and what its answers mean (`agentconnect.directory_client`);
 //! [`ownerfile`], the checks on an answer from a host that untrusted text
 //! names (`agentconnect.ownerfile`); and [`listing`], the human's listing
-//! drafts and their preview (`agentconnect.runtime.listing`), with the API
-//! errors they answer with ([`errors`]); and [`owner_domains`], the door
+//! drafts, their preview and what each later step makes of the listing
+//! (`agentconnect.runtime.listing`), with the API errors they answer with
+//! ([`errors`]); and [`owner_domains`], the door
 //! owner's verdicts on an owner-domain claim
 //! (`agentconnect.runtime.owner_domains`).
 //!
