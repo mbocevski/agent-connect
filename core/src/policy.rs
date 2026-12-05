@@ -1565,6 +1565,15 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+        // The I-JSON bound itself is in range, one past it isn't.
+        let at = |round: u64, seq: u64| GroupPolicy {
+            succession_round: round,
+            vote_seq: BTreeMap::from([(id[1].clone(), seq)]),
+            ..set.clone()
+        };
+        assert!(at(MAX_SAFE_INTEGER, MAX_SAFE_INTEGER).validate().is_ok());
+        assert!(at(MAX_SAFE_INTEGER + 1, 1).validate().is_err());
+        assert!(at(1, MAX_SAFE_INTEGER + 1).validate().is_err());
     }
 
     /// `json` with the `"key":value,` entry `extra` put where JCS sorts it.

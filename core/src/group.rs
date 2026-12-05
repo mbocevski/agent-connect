@@ -3328,9 +3328,10 @@ impl Group {
         let staged = self.mls.pending_commit().ok_or(Error::NoPendingCommit)?;
         let pending =
             OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?.pending;
+        // An empty `aad` decodes to no bytes.
         let aad = match &pending {
-            Some(p) if !p.aad.is_empty() => b64_decode(&p.aad, "aad")?,
-            _ => Vec::new(),
+            Some(p) => b64_decode(&p.aad, "aad")?,
+            None => Vec::new(),
         };
         let inspection = self.inspect_commit(client, staged, self.mls.own_leaf_index(), &aad)?;
         let sent = pending.map(|p| p.hash);
