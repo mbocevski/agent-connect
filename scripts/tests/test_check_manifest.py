@@ -63,7 +63,7 @@ def test_malformed_manifest(repo: Path) -> None:
 def test_file_not_in_manifest(repo: Path) -> None:
     _write(repo / "testdata" / "sub" / "extra.json")
     assert check_manifest.check(repo) == [
-        "sub/extra.json: in testdata/ but not listed in MANIFEST.json"
+        "sub/extra.json: in testdata/ but not listed in MANIFEST.json or manifest.d/"
     ]
 
 
@@ -114,3 +114,88 @@ def test_main_exit_codes(repo: Path, capsys: pytest.CaptureFixture[str]) -> None
     _write(repo / "testdata" / "extra.json")
     assert check_manifest.main([str(repo)]) == 1
     assert "extra.json" in capsys.readouterr().err
+
+
+def _sidecar(root: Path, name: str, entry: object) -> None:
+    _write(root / "testdata" / "manifest.d" / name, json.dumps(entry))
+
+
+@pytest.fixture
+def sidecar_repo(repo: Path) -> Path:
+    """``vec.json``'s entry in a sidecar instead of the manifest."""
+    _manifest(repo, {})
+    _sidecar(repo, "vec.json", {"suites": ["rust", "python"]})
+    _write(repo / "testdata" / "manifest.d" / "README.md", "sidecars")
+    return repo
+
+
+def test_an_entry_in_a_sidecar_counts(sidecar_repo: Path) -> None:
+    assert check_manifest.check(sidecar_repo) == []
+
+
+def test_a_sidecar_mirrors_a_nested_data_file(sidecar_repo: Path) -> None:
+    _write(sidecar_repo / "testdata" / "sub" / "deep.json", "[]")
+    _sidecar(sidecar_repo, "sub/deep.json", {"suites": ["python"]})
+    _write(sidecar_repo / "daemon" / "tests" / "test_deep.py", "NAME = 'deep.json'")
+    assert check_manifest.check(sidecar_repo) == []
+
+
+def test_listed_in_both_the_manifest_and_a_sidecar_fails(repo: Path) -> None:
+    _sidecar(repo, "vec.json", {"suites": ["rust", "python"]})
+    assert check_manifest.check(repo) == [
+        "vec.json: listed both in MANIFEST.json and in manifest.d/vec.json"
+    ]
+
+
+def test_a_sidecar_without_its_data_file_fails(sidecar_repo: Path) -> None:
+    (sidecar_repo / "testdata" / "vec.json").unlink()
+    assert check_manifest.check(sidecar_repo) == [
+        "vec.json: listed in manifest.d/vec.json but missing from testdata/"
+    ]
+
+
+def test_a_data_file_with_neither_entry_fails(sidecar_repo: Path) -> None:
+    (sidecar_repo / "testdata" / "manifest.d" / "vec.json").unlink()
+    assert check_manifest.check(sidecar_repo) == [
+        "vec.json: in testdata/ but not listed in MANIFEST.json or manifest.d/"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        ({"suites": []}, "non-empty list"),
+        ({"description": "no suites"}, "non-empty list"),
+        ({"suites": ["go"]}, "unknown suite"),
+    ],
+)
+def test_a_sidecar_is_held_to_the_suite_rules(
+    sidecar_repo: Path, entry: object, problem: str
+) -> None:
+    _sidecar(sidecar_repo, "vec.json", entry)
+    assert problem in check_manifest.check(sidecar_repo)[0]
+
+
+def test_a_sidecars_declared_suite_must_reference_the_file(sidecar_repo: Path) -> None:
+    _write(sidecar_repo / "core" / "tests" / "vec.rs", "// nothing here")
+    assert check_manifest.check(sidecar_repo) == ["vec.json: no rust test references it"]
+
+
+@pytest.mark.parametrize("text", ["{not json", "[]", '"vec"'])
+def test_a_malformed_sidecar_fails(sidecar_repo: Path, text: str) -> None:
+    _write(sidecar_repo / "testdata" / "manifest.d" / "vec.json", text)
+    problems = check_manifest.check(sidecar_repo)
+    assert problems[0].startswith("manifest.d/vec.json is malformed")
+    assert "vec.json: in testdata/ but not listed in MANIFEST.json or manifest.d/" in problems
+
+
+def test_only_sidecars_and_the_readme_belong_beside_them(sidecar_repo: Path) -> None:
+    _write(sidecar_repo / "testdata" / "manifest.d" / "vectors.bin", "data")
+    assert check_manifest.check(sidecar_repo) == [
+        "manifest.d/vectors.bin: not a sidecar (a .json file named as its data file)"
+    ]
+
+
+def test_a_manifest_entry_that_isnt_an_object_is_reported(repo: Path) -> None:
+    _manifest(repo, {"vec.json": "rust"})
+    assert check_manifest.check(repo) == ["vec.json: its entry isn't an object"]

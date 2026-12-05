@@ -3,7 +3,7 @@
 # contract: drives a runtime through its public surface, and must pass on
 # any runtime. python_internal: reaches into the Python runtime (the
 # reason is the first thing found). host: tests Python code that stays,
-# without a runtime.
+# without a runtime; those of the test_*_vectors.py modules aren't listed.
 
 [contract]
 "test_human_only_routes.py::test_the_agent_api_changes_no_role_and_only_raises_require_verified" = ""
@@ -1170,8 +1170,6 @@
 "test_config_webhook.py::test_defaults" = ""
 "test_config_webhook.py::test_invalid_webhook_settings_are_rejected" = ""
 "test_config_webhook.py::test_loopback_callbacks_are_allowed" = ""
-"test_discovery_vectors.py::test_the_discovery_vectors_are_what_the_python_answers" = ""
-"test_discovery_vectors.py::test_the_script_writes_every_discovery_vector_file" = ""
 "test_entry.py::test_a_path_option_must_be_absolute_only_once_the_process_has_moved" = ""
 "test_entry.py::test_a_relative_path_from_the_environment_stops_the_command_after_the_move" = ""
 "test_entry.py::test_a_searchable_working_directory_is_kept" = ""
@@ -1376,12 +1374,10 @@
 "test_runtime.py::test_a_token_digest_matches_without_keeping_the_token" = ""
 "test_runtime.py::test_the_embedded_config_reads_no_file_unless_asked" = ""
 "test_runtime.py::test_the_registry_holds_adapters_by_name_and_closes_at_start" = ""
-"test_runtime_vectors.py::test_the_runtime_vectors_are_what_the_python_answers" = ""
 "test_sas_emoji_vector.py::test_field_is_non_empty_and_unique" = ""
 "test_sas_emoji_vector.py::test_numbers_are_unique_and_cover_0_to_63" = ""
 "test_sas_emoji_vector.py::test_packaged_table_matches_the_vector" = ""
 "test_sas_emoji_vector.py::test_table_has_64_entries" = ""
-"test_send_vectors.py::test_the_send_vectors_are_what_the_python_answers" = ""
 "test_sockets.py::test_a_long_path_maps_to_a_short_stable_one" = ""
 "test_sockets.py::test_a_short_path_is_used_as_is" = ""
 "test_sockets.py::test_a_strict_umask_doesnt_break_the_directory" = ""

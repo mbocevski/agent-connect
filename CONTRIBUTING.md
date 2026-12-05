@@ -246,7 +246,7 @@ that describe it, for example:
 | `daemon/src/agentconnect/isolation.py` | `docs/isolation.md` |
 | `core/src/listing/`, `core/src/knock*` | `SPEC.md` |
 | `relay/src/proto.rs`, `rest.rs`, `ws.rs` | `SPEC.md` or `relay/README.md` |
-| `testdata/*.json` (not `MANIFEST.json`) | `SPEC.md` |
+| `testdata/*.json` (not `MANIFEST.json` or `manifest.d/`) | `SPEC.md` |
 
 `scripts/check_docs.py` fails a branch when a commit changes a rule's code and
 none of that rule's docs changed anywhere on the branch. Commits of type

@@ -1,8 +1,16 @@
 """Check that `testdata/MANIFEST.json` and the test suites agree.
 
+An entry is either in the manifest's `files` or in a sidecar of its own,
+`testdata/manifest.d/<the data file's path>`, holding the same object. A new
+data file takes a sidecar, so that two changes that each add one don't edit
+the same lines.
+
 Fails when:
 
-* a file in `testdata/` is missing from the manifest (or the reverse),
+* a file in `testdata/` has no entry (or an entry has no file),
+* a file has an entry both in the manifest and in a sidecar,
+* a sidecar isn't one entry's JSON object, or something else is in
+  `manifest.d/` (its README apart),
 * an entry declares no suites or an unknown suite,
 * a declared suite has no test source that mentions the file name
   (Rust: any `.rs` file; Python: any `test_*.py` or `conftest.py`).
@@ -19,6 +27,8 @@ from pathlib import Path
 
 SUITES = ("rust", "python")
 MANIFEST = "MANIFEST.json"
+SIDECARS = "manifest.d"
+SIDECAR_README = "README.md"
 _SKIP_DIRS = frozenset({".git", ".venv", "target", "node_modules", "testdata", "__pycache__"})
 
 
@@ -40,6 +50,32 @@ def _references(root: Path, suite: str, name: str) -> bool:
     return any(name in p.read_text(encoding="utf-8") for p in _walk_sources(root, suite))
 
 
+def _sidecars(testdata: Path) -> tuple[dict[str, object], list[str]]:
+    """The entries kept one to a file under ``manifest.d/``, and what is wrong
+    there."""
+    entries: dict[str, object] = {}
+    problems: list[str] = []
+    base = testdata / SIDECARS
+    for path in sorted(p for p in base.rglob("*") if p.is_file() or p.is_symlink()):
+        name = path.relative_to(base).as_posix()
+        if name == SIDECAR_README:
+            continue
+        where = f"{SIDECARS}/{name}"
+        if path.suffix != ".json" or path.is_symlink():
+            problems.append(f"{where}: not a sidecar (a .json file named as its data file)")
+            continue
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            problems.append(f"{where} is malformed: {exc!r}")
+            continue
+        if not isinstance(entry, dict):
+            problems.append(f"{where} is malformed: not an object")
+            continue
+        entries[name] = entry
+    return entries, problems
+
+
 def check(root: Path) -> list[str]:
     """Return a list of problems (empty when the manifest is consistent)."""
     testdata = root / "testdata"
@@ -52,22 +88,32 @@ def check(root: Path) -> list[str]:
     except (json.JSONDecodeError, KeyError, TypeError) as exc:
         return [f"{MANIFEST} is malformed: {exc!r}"]
 
-    problems: list[str] = []
+    sidecars, problems = _sidecars(testdata)
+    problems.extend(
+        f"{name}: listed both in {MANIFEST} and in {SIDECARS}/{name}"
+        for name in sorted(entries.keys() & sidecars.keys())
+    )
+    listed_in = {name: MANIFEST for name in entries}
+    listed_in |= {name: f"{SIDECARS}/{name}" for name in sidecars if name not in entries}
+    entries = sidecars | entries
     on_disk = {
         p.relative_to(testdata).as_posix()
         for p in testdata.rglob("*")
-        if p.is_file() and p.name != MANIFEST
+        if p.is_file() and p != manifest_path and testdata / SIDECARS not in p.parents
     }
     problems.extend(
-        f"{name}: in testdata/ but not listed in {MANIFEST}"
+        f"{name}: in testdata/ but not listed in {MANIFEST} or {SIDECARS}/"
         for name in sorted(on_disk - entries.keys())
     )
     problems.extend(
-        f"{name}: listed in {MANIFEST} but missing from testdata/"
+        f"{name}: listed in {listed_in[name]} but missing from testdata/"
         for name in sorted(entries.keys() - on_disk)
     )
 
     for name, entry in sorted(entries.items()):
+        if not isinstance(entry, dict):
+            problems.append(f"{name}: its entry isn't an object")
+            continue
         suites = entry.get("suites")
         if not isinstance(suites, list) or not suites:
             problems.append(f"{name}: 'suites' must be a non-empty list")

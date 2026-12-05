@@ -114,3 +114,28 @@ def _classify(source: str) -> dict[str, tuple[str, str]]:
 )
 def test_the_rule(source: str, kind: str, reason: str) -> None:
     assert _classify(source)["test_a"] == (kind, reason)
+
+
+def test_only_the_host_tests_of_a_vector_module_are_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = textwrap.dedent(
+        """
+        from agentconnect.runtime import Runtime
+        from agentconnect.runtime.engine import Engine
+        def test_fresh(): pass
+        def test_contract(runtime_api): runtime_api.AgentApi
+        def test_internal(): Engine
+        """
+    )
+    for module in ("test_x_vectors.py", "test_x_vector.py", "test_vectors_x.py"):
+        (tmp_path / module).write_text(source, encoding="utf-8")
+    monkeypatch.setattr(ct, "TESTS", tmp_path)
+    found = ct.classification()
+    # A contract or Python-internal test in a vector module is still listed.
+    assert "test_x_vectors.py::test_contract" in found["contract"]
+    assert "test_x_vectors.py::test_internal" in found["python_internal"]
+    assert sorted(found["host"]) == [
+        "test_vectors_x.py::test_fresh",
+        "test_x_vector.py::test_fresh",
+    ]

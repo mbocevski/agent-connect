@@ -152,7 +152,7 @@ root. A release always runs it, on the commit being released.
 | Rust unit tests | inline `#[cfg(test)] mod tests` in the file under test |
 | Rust integration tests | `<crate>/tests/*.rs` |
 | Python tests | `<package>/tests/` (`core-py/tests`, `daemon/tests`, `harness/tests`, `sdk/python/tests`, `scripts/tests`) |
-| Shared vectors and schemas | `testdata/`, listed in `testdata/MANIFEST.json` |
+| Shared vectors and schemas | `testdata/`, listed in `testdata/MANIFEST.json` or `testdata/manifest.d/` |
 | Multi-node harness (phase 2) | `harness/src` (fixtures), `harness/tests` (scenarios) |
 
 `conftest.py` at the repository root is shared by every Python test directory.
@@ -227,12 +227,16 @@ root. A release always runs it, on the commit being released.
 ## Contract tests
 
 `testdata/` holds the wire formats and vectors that Rust and Python must both
-honour. `testdata/MANIFEST.json` lists every file, the suites (`rust`,
-`python`) that must consume it and, for vendored files, the provenance (source
-URL, commit, checksum, licence). `scripts/check_manifest.py` (`just contract`,
+honour. Every file has one entry: the suites (`rust`, `python`) that must
+consume it, a description and, for vendored files, the provenance (source URL,
+commit, checksum, licence). The entry is in `testdata/MANIFEST.json` or, for a
+new file, in a sidecar of its own under
+[`testdata/manifest.d/`](testdata/manifest.d/README.md), so that changes that
+each add a file don't conflict. `scripts/check_manifest.py` (`just contract`,
 part of `just test` and a CI job) fails when:
 
-- a file in `testdata/` is not in the manifest, or an entry has no file;
+- a file in `testdata/` has no entry, or an entry has no file;
+- a file has an entry both in the manifest and in a sidecar;
 - a declared suite has no test source that mentions the file name.
 
 Vendored vectors are kept byte-for-byte; the pre-commit hooks exempt them from
@@ -240,8 +244,11 @@ the end-of-file fixer, the typo check and the attribution scan. First vector: `t
 emoji table (64 entries, Apache-2.0) used by SPEC section 11. It is checked
 by `core/tests/sas_emoji_vector.rs` and `daemon/tests/test_sas_emoji_vector.py`.
 
-To add a vector: add the file, add its manifest entry, write the Rust and
-Python tests that load it, run `just contract`.
+To add a vector: add the file, add its sidecar, write the Rust and Python
+tests that load it, run `just contract`. A generator named
+`scripts/gen_<what>_vectors.py` is run by `just vectors`, and a runtime's
+vectors named `testdata/runtime-<what>.json` are already exempt from the typo
+check.
 
 The `core` vectors (`invite-kdf.json`, `sas-commit-reveal.json`,
 `padding-vectors.json`, `instance-cert.json`, `invite-urls.json`) are

@@ -16,6 +16,10 @@ It is:
 * ``host`` otherwise: it tests code that stays in Python (configuration, the
   CLI's parsing, adapters, sockets) without a runtime.
 
+The list leaves out one thing: the ``host`` tests of the modules named
+``test_*_vectors.py``, which check that committed vectors are what the Python
+code answers. Every port adds one, at the same place in the list.
+
 ``python scripts/classify_tests.py --write`` writes ``daemon/tests/contract.toml``;
 ``--check`` (the default) fails if the committed file differs.
 """
@@ -25,11 +29,14 @@ from __future__ import annotations
 import ast
 import sys
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / "daemon" / "tests"
 OUT = TESTS / "contract.toml"
+#: The modules whose ``host`` tests aren't listed (see the module docs).
+VECTOR_MODULES = "test_*_vectors.py"
 
 #: The runtime's leaf modules: ported to Rust with the engine (ADR-011,
 #: section 1 and phase 1), so a test that reaches into one tests Python code
@@ -256,13 +263,20 @@ def tests_of(m: Module) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDe
     return out
 
 
+def listed(module: str, kind: str) -> bool:
+    """Whether a test of ``kind`` in the module file ``module`` is written to
+    the list: all but the ``host`` tests of a vector module."""
+    return not (kind == "host" and fnmatchcase(module, VECTOR_MODULES))
+
+
 def classification() -> dict[str, dict[str, str]]:
     out: dict[str, dict[str, str]] = {"contract": {}, "python_internal": {}, "host": {}}
     for path in sorted(TESTS.glob("test_*.py")):
         m = load(path)
         for name, test in tests_of(m):
             kind, reason = classify(m, test)
-            out[kind][f"{path.name}::{name}"] = reason
+            if listed(path.name, kind):
+                out[kind][f"{path.name}::{name}"] = reason
     return out
 
 
@@ -276,7 +290,7 @@ def render(c: dict[str, dict[str, str]]) -> str:
         "# contract: drives a runtime through its public surface, and must pass on",
         "# any runtime. python_internal: reaches into the Python runtime (the",
         "# reason is the first thing found). host: tests Python code that stays,",
-        "# without a runtime.",
+        "# without a runtime; those of the test_*_vectors.py modules aren't listed.",
     ]
     for kind in ("contract", "python_internal", "host"):
         lines.append("")
