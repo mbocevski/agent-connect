@@ -21,6 +21,8 @@ be checked against them.
   checks (``agentconnect.runtime.owner_domains``) and the store's
   owner-domain tables, call by call on a copy of the data-directory fixture
   (``runtime/tests/owner_domains_vectors.rs``).
+* ``testdata/runtime-listing-plans.json``: what each step of the listing
+  manager writes and raises (``runtime/tests/listing_plans_vectors.rs``).
 
 ``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
 files can't drift from the Python.
@@ -68,6 +70,8 @@ from agentconnect.ownerfile import (
     OwnerFileFetcher,
     public_addresses,
 )
+from agentconnect.relay import RelayError
+from agentconnect.runtime.engine import canonical
 from agentconnect.runtime.errors import ERROR_STATUS, ApiError
 from agentconnect.runtime.listing import HOLDING, ListingManager
 from agentconnect.runtime.owner_domains import (
@@ -91,6 +95,7 @@ OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
 LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
+PLANS_OUT = ROOT / "testdata" / "runtime-listing-plans.json"
 SEED = 2026_12_04
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 
@@ -1378,6 +1383,546 @@ def owner_domain_vectors() -> dict[str, Any]:
     }
 
 
+# -- the owner's listing: what each step makes of it ----------------------------
+
+PLAN_NOW = DRAFT_NOW + 5 * 86_400
+PLAN_DIRECTORY = DRAFT_DIRECTORY
+PLAN_NAME = "planner"
+
+
+class _PlanStore:
+    """A stand-in store: the listing rows and doors a case starts from, and
+    every write the manager makes to them."""
+
+    def __init__(self, rows: list[dict[str, Any]], doors: list[dict[str, Any]]) -> None:
+        self.rows, self.door_rows = rows, doors
+        self.writes: list[Any] = []
+
+    def listings(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self.rows]
+
+    def listing(self, host: str, name: str) -> dict[str, Any] | None:
+        return next(
+            (dict(r) for r in self.rows if (r["directory"], r["name"]) == (host, name)), None
+        )
+
+    def doors(self, host: str | None = None, name: str | None = None) -> list[dict[str, Any]]:
+        return [
+            dict(d)
+            for d in sorted(self.door_rows, key=lambda d: (d["created_at"], d["door_id"]))
+            if host in (None, d["directory"]) and name in (None, d["name"])
+        ]
+
+    def update_listing(self, host: str, name: str, **fields: Any) -> None:
+        self.writes.append(["listing", host, name, {k: _cell(v) for k, v in fields.items()}])
+
+    def update_door(self, door_id: str, **fields: Any) -> None:
+        self.writes.append(["door", door_id, fields["state"]])
+
+    def delete_door(self, door_id: str) -> None:
+        self.writes.append(["delete_door", door_id])
+
+    def drop_door_secret(self, door_id: str, state: str) -> None:
+        self.writes.append(["drop_door_secret", door_id, state])
+
+
+class _PlanWorld:
+    """Real signed listings and tokens from seeds, and a stand-in manager
+    around the real ``ListingManager`` methods."""
+
+    def __init__(self) -> None:
+        self.drafts = _DraftWorld()
+        self.identity = self.drafts.identity
+        self.rng = random.Random(SEED + 8)  # noqa: S311 - test vectors, not secrets
+
+    def door(self, expires_at: int) -> Any:
+        return ac.Door._derive_for_testing(
+            self.rng.randbytes(16), self.rng.randbytes(32), expires_at
+        )
+
+    def signed(self, *, seq: int, issued_at: int, door: Any, owner_domain: str | None) -> Any:
+        token = (
+            self.drafts.token(owner_domain=owner_domain)
+            if owner_domain is not None
+            else self.drafts.token()
+        )
+        content = ac.canonical_listing_content(canonical(CARD))
+        return ac.sign_listing_content(
+            content,
+            self.identity,
+            directory=PLAN_DIRECTORY,
+            relay=DRAFT_RELAY,
+            seq=seq,
+            issued_at=issued_at,
+            token_json=canonical(token),
+            door=door,
+            owner_domain=owner_domain,
+        ), token
+
+    def row(self, **over: Any) -> dict[str, Any]:
+        token = self.drafts.token()
+        row: dict[str, Any] = {
+            "directory": PLAN_DIRECTORY,
+            "name": PLAN_NAME,
+            "state": "published",
+            "content": ac.canonical_listing_content(canonical(CARD)).decode(),
+            "token": canonical(token).decode(),
+            "token_expires_at": int(token["expires_at"]),
+            "owner_domain": None,
+            "seq": 0,
+            "max_signed_seq": 0,
+            "published": None,
+            "published_sha256": None,
+            "published_at": None,
+            "pending": None,
+            "pending_door": None,
+            "owner_state": None,
+            "next_renewal_at": None,
+            "retry_at": None,
+            "attempts": 0,
+            "failing_since": None,
+            "stale_since": None,
+            "last_error": None,
+            "token_warned": 0,
+            "restore_state": None,
+            "restore_renewal_at": None,
+            "created_at": PLAN_NOW - 86_400,
+            "updated_at": PLAN_NOW - 3600,
+        }
+        return row | over
+
+    def manager(
+        self, store: _PlanStore, events: list[Any], close: dict[str, str] | None = None
+    ) -> Any:
+        """The manager, its writes going to ``store`` and its events to
+        ``events``; the relay closes each door or answers ``close[door_id]``."""
+        config = self.drafts.manager._engine.config
+
+        async def close_door(door_id: str) -> None:
+            code = (close or {}).get(door_id)
+            if code is not None:
+                raise RelayError(code, "no")
+
+        async def commit(effects: Any, raised: list[Any]) -> None:
+            effects()
+            events.extend([kind, cause, json.dumps(data)] for kind, cause, data in raised)
+
+        engine = types.SimpleNamespace(
+            config=config,
+            me=self.identity.id,
+            identity=self.identity,
+            rest=types.SimpleNamespace(close_door=close_door),
+        )
+        m = types.SimpleNamespace(
+            _engine=engine,
+            _store=store,
+            _now=lambda: PLAN_NOW,
+            _close_retry={},
+            _doors={},
+            _commit=commit,
+        )
+        for name in (
+            "_refresh", "_retry_later", "_restored", "_restore", "_stop_renewing",
+            "_current_expiry", "_published", "_expire", "_closing", "_close_door",
+            "_token_warning", "_door_checks", "_key_still_pinned", "_withdrawable",
+            "status", "_next_due", "_close_due", "_latest",
+        ):  # fmt: skip
+            setattr(m, name, types.MethodType(getattr(ListingManager, name), m))
+        return m
+
+
+def _door_row(door_id: str, state: str, expires_at: int, created_at: int) -> dict[str, Any]:
+    return {
+        "door_id": door_id,
+        "directory": PLAN_DIRECTORY,
+        "name": PLAN_NAME,
+        "expires_at": expires_at,
+        "created_at": created_at,
+        "state": state,
+    }
+
+
+def _run_plan(
+    w: _PlanWorld, rows: list[dict[str, Any]], doors: list[dict[str, Any]], call: Any
+) -> dict[str, Any]:
+    store = _PlanStore(rows, doors)
+    events: list[Any] = []
+    m = w.manager(store, events)
+    result = call(m)
+    if asyncio.iscoroutine(result):
+        result = asyncio.run(result)
+    return {"writes": store.writes, "events": events, "result": result}
+
+
+def _rows_json(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: _cell(v) for k, v in r.items()} for r in rows]
+
+
+def plan_cases(w: _PlanWorld) -> dict[str, list[dict[str, Any]]]:  # noqa: PLR0912, PLR0915 - one block per step
+    rng = random.Random(SEED + 9)  # noqa: S311 - test vectors, not secrets
+    now = PLAN_NOW
+    current = _door_row("door-current", "current", now + 3 * 86_400, now - 86_400)
+    retiring = _door_row("door-old", "current", now + 86_400, now - 4 * 86_400)
+    out: dict[str, list[dict[str, Any]]] = {}
+
+    cases = []
+    for _ in range(40):
+        row = w.row(
+            state=rng.choice(["publishing", "published", "stale", "withdrawing", "refused"]),
+            attempts=rng.choice([0, 1, 5, 16, 20]),
+            failing_since=rng.choice(
+                [None, now, now - 3599, now - 3600, now - 7 * 86_400 + 1, now - 7 * 86_400]
+            ),
+            stale_since=rng.choice([None, now - 7200]),
+        )
+        doors = rng.choice([[], [current], [retiring, current]])
+        code, report = rng.choice(["timeout", "conflict", "stale_ts"]), rng.random() < 0.3
+        got = _run_plan(
+            w, [row], doors, lambda m, r=row, c=code, p=report: m._retry_later(r, c, report=p)
+        )
+        cases.append(
+            {"row": _rows_json([row])[0], "doors": doors, "code": code, "report": report} | got
+        )
+    # A withdrawal failing an hour, to the second, and a second less.
+    for failing in (3599, 3600):
+        row = w.row(state="withdrawing", attempts=1, failing_since=now - failing)
+        got = _run_plan(w, [row], [], lambda m, r=row: m._retry_later(r, "timeout"))
+        cases.append(
+            {"row": _rows_json([row])[0], "doors": [], "code": "timeout", "report": False} | got
+        )
+    out["retry_later"] = cases
+
+    door = w.door(now + 4 * 86_400)
+    published, _ = w.signed(
+        seq=now - 86_400, issued_at=now - 86_400, door=door, owner_domain="example.com"
+    )
+    cases = []
+    for i, restore_state in enumerate(
+        [None, "published", "stale", "withdrawn", "refused", "expired"]
+    ):
+        for with_published in (False, True):
+            for renewal in (None, now + 3600) if i < 2 else (now + 3600,):
+                row = w.row(
+                    state="publishing",
+                    restore_state=restore_state,
+                    restore_renewal_at=renewal,
+                    published=published.bytes if with_published else None,
+                    pending=b"pending",
+                    pending_door="door-x",
+                    attempts=3,
+                    failing_since=now - 60,
+                )
+                got = _run_plan(w, [row], [], lambda m, r=row: m._restore(r, "bad_listing"))
+                cases.append({"row": _rows_json([row])[0], "code": "bad_listing"} | got)
+    out["restore"] = cases
+
+    cases = []
+    for stale_since in (None, now - 7200):
+        for doors in ([], [current], [retiring, current]):
+            row = w.row(state="published", stale_since=stale_since)
+            got = _run_plan(w, [row], doors, lambda m, r=row: m._stop_renewing(r, "token_revoked"))
+            cases.append(
+                {"row": _rows_json([row])[0], "doors": doors, "code": "token_revoked"} | got
+            )
+    out["stop_renewing"] = cases
+
+    cases = []
+    # Each pairing of state and owner domain once, with the directory's
+    # answers in turn: none, a known owner state, an unknown one, no state.
+    answers = iter([{}, {"owner_state": "verified"}, {"owner_state": "Odd"}, {"seq": 1}] * 2)
+    for state in ("publishing", "published", "stale"):
+        for owner in (None, "example.com"):
+            fresh_door = w.door(now + 4 * 86_400)
+            signed, _ = w.signed(seq=now, issued_at=now - 10, door=fresh_door, owner_domain=owner)
+            pending = _door_row("door-new", "registered", now + 4 * 86_400, now - 10)
+            for answer in (next(answers),):
+                row = w.row(
+                    state=state, pending=signed.bytes, pending_door="door-new",
+                    owner_state="checking", stale_since=now - 1, last_error="x",
+                    restore_state="published", attempts=2,
+                )  # fmt: skip
+                # A door that isn't current doesn't retire.
+                waiting = _door_row("door-wait", "registering", now + 86_400, now - 20)
+                doors = [retiring, current, waiting, pending]
+                got = _run_plan(
+                    w, [row], doors, lambda m, r=row, d=pending, a=answer: m._published(r, d, a)
+                )
+                cases.append(
+                    {"row": _rows_json([row])[0], "door": pending, "doors": doors, "answer": answer}
+                    | got
+                )
+    out["published"] = cases
+
+    cases = []
+    for state in ("publishing", "published", "stale"):
+        row = w.row(state=state, pending=b"p", restore_state="published")
+        got = _run_plan(w, [row], [], lambda m, r=row: m._expire(r))
+        cases.append({"row": _rows_json([row])[0]} | got)
+    out["expire"] = cases
+
+    cases = []
+    window = 14 * 86_400
+    for warned in (0, 1):
+        for expires in (now + window + 1, now + window, now + window - 1, now):
+            row = w.row(token_warned=warned, token_expires_at=expires)
+            got = _run_plan(w, [row], [], lambda m, r=row: m._token_warning(r, PLAN_NOW))
+            cases.append({"row": _rows_json([row])[0]} | got)
+    out["token_warning"] = cases
+
+    cases = []
+    for state in ("publishing", "published", "stale"):
+        for stale_since in (None, now - 600):
+            for expires in (None, now - 1, now, now + 1, now + 86_399, now + 86_400):
+                doors = (
+                    []
+                    if expires is None
+                    else [retiring, _door_row("d-last", "current", expires, now - 100)]
+                )
+                row = w.row(state=state, stale_since=stale_since)
+                got = _run_plan(w, [row], doors, lambda m, r=row: m._door_checks(r))
+                cases.append({"row": _rows_json([row])[0], "doors": doors} | got)
+    out["door_checks"] = cases
+
+    pinned_key = _b64(hashlib.sha256(w.drafts.key.public_key).digest()[:16])
+    cases = []
+    for directory in (PLAN_DIRECTORY, "DIRECTORY.example.org", "nowhere.example.org"):
+        for token in (
+            json.dumps({"key_id": pinned_key}),
+            json.dumps({"key_id": "AAAAAAAAAAAAAAAAAAAAAA"}),
+            json.dumps({"key_id": 5}),
+            json.dumps({}),
+            json.dumps(["key_id"]),
+            "not json",
+        ):
+            row = w.row(directory=directory, token=token)
+            got = _run_plan(w, [row], [], lambda m, r=row: m._key_still_pinned(r))
+            cases.append({"row": _rows_json([row])[0]} | got)
+    out["key_still_pinned"] = cases
+    out["withdraw_target"] = _withdraw_target_cases(w)
+    out["withdrawn"] = _withdrawn_cases(w)
+    out["status"] = _status_cases(w)
+    out["next_due"] = _next_due_cases(w)
+    return out
+
+
+def _with_withdraw(w: _PlanWorld, store: _PlanStore, events: list[Any]) -> tuple[Any, list[Any]]:
+    """The manager with ``withdraw`` bound and its round stubbed: what the
+    round was given is recorded, and nothing is sent."""
+    m = w.manager(store, events)
+    picked: list[Any] = []
+
+    async def round_(row: dict[str, Any], **_: Any) -> dict[str, Any]:
+        picked.append([row["directory"], row["name"], row["state"]])
+        return {}
+
+    m._withdraw_round = round_
+    m._lock = asyncio.Lock()
+    m._wake = asyncio.Event()
+    m.withdraw = types.MethodType(ListingManager.withdraw, m)
+    return m, picked
+
+
+def _withdraw_target_cases(w: _PlanWorld) -> list[dict[str, Any]]:
+    """``withdraw``'s checks: who may force, what can be withdrawn, and the
+    row a withdrawal starts from."""
+    other = "other.example.org"
+    sets = [
+        [],
+        [w.row(state="refused", max_signed_seq=0)],
+        [w.row(state="refused", max_signed_seq=4)],
+        [w.row(state="published")],
+        [w.row(state="withdrawn"), w.row(directory=other, state="published")],
+        [w.row(state="withdrawing", attempts=2)],
+        [w.row(state="withdraw_failed")],
+        [w.row(state="expired")],
+        [w.row(state="withdrawn_locally")],
+    ]
+    cases = []
+    for rows in sets:
+        for force, human in ((False, False), (True, False), (True, True), (False, True)):
+            store, events = _PlanStore(rows, []), []
+            m, picked = _with_withdraw(w, store, events)
+            case: dict[str, Any] = {"rows": _rows_json(rows), "force": force, "human": human}
+            try:
+                asyncio.run(m.withdraw(force=force, human=human))
+                case |= {"picked": picked[0], "writes": store.writes}
+            except ApiError as e:
+                case["error"] = {"status": e.status, "code": e.code, "message": str(e)}
+            cases.append(case)
+    return cases
+
+
+def _withdrawn_cases(w: _PlanWorld) -> list[dict[str, Any]]:
+    """``_withdraw_round`` to its end: the doors closed (or not), the
+    withdrawal sent (or forced, or nothing signed), and the directory's
+    answer, which either ends it or leaves it to a retry."""
+    now = PLAN_NOW
+    cases = []
+    for seq in (0, 5):
+        for force in (False, True):
+            for outcome in (None, "not_found", "wrong_identity", "stale_ts", "timeout"):
+                for close in (None, "auth_failed"):
+                    if (seq == 0 or force) and outcome is not None:
+                        continue  # nothing is sent
+                    doors = [_door_row("d1", "current", now + 86_400, now - 600)]
+                    row = w.row(state="withdrawing", max_signed_seq=seq, attempts=1)
+                    store, events = _PlanStore([row], doors), []
+                    m = w.manager(store, events, close={"d1": close} if close else None)
+
+                    async def send(_row: dict[str, Any], o: str | None = outcome) -> int:
+                        if o is not None:
+                            raise DirectoryError(o, 503 if o == "timeout" else 400)
+                        return 7
+
+                    m._send_withdrawal = send
+                    m._engine.failpoints = types.SimpleNamespace(hit=lambda _: None)
+                    m._withdraw_round = types.MethodType(ListingManager._withdraw_round, m)
+                    answer = asyncio.run(m._withdraw_round(dict(row), force=force, now=True))
+                    cases.append(
+                        {
+                            "row": _rows_json([row])[0],
+                            "doors": doors,
+                            "force": force,
+                            "outcome": outcome,
+                            "close": close,
+                            "writes": store.writes,
+                            "events": events,
+                            "result": answer,
+                        }
+                    )
+    return cases
+
+
+def _status_cases(w: _PlanWorld) -> list[dict[str, Any]]:
+    """``status``: the listing it shows (the one held, else the latest), its
+    current door, its last error and whether it is retrying."""
+    now, other = PLAN_NOW, "other.example.org"
+    doors = [
+        _door_row("d-old", "retiring", now + 3600, now - 9000),
+        _door_row("d-gone", "retiring", now, now - 8000),
+        _door_row("d-now", "current", now + 86_399, now - 100),
+        _door_row("d-wait", "registered", now + 9 * 86_400, now - 10),
+    ]
+    sets: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = [
+        ([], []),
+        ([w.row(state="published", seq=9, published_at=now - 50)], doors),
+        ([w.row(state="published")], doors[:2]),
+        (
+            [
+                w.row(directory=other, state="withdrawn", last_error='{"code": "x", "at": 1}'),
+                w.row(
+                    state="publishing",
+                    failing_since=now - 30,
+                    last_error='{"code": "timeout", "at": 3}',
+                ),
+            ],
+            doors,
+        ),
+        ([w.row(state="withdrawing", failing_since=now - 30, last_error="")], []),
+        ([w.row(state="withdrawing", failing_since=now - 30)], []),
+        (
+            [
+                w.row(
+                    state="refused",
+                    last_error='{"code": "bad_card", "at": 2}',
+                    owner_domain="example.com",
+                )
+            ],
+            [],
+        ),
+        ([w.row(state="stale", owner_state="verified", next_renewal_at=now + 60)], doors[2:3]),
+        ([w.row(state="published")], [_door_row("d-day", "current", now + 86_400, now - 1)]),
+    ]
+    cases = []
+    for rows, ds in sets:
+        got = _run_plan(w, rows, ds, lambda m: m.status())
+        cases.append({"rows": _rows_json(rows), "doors": ds, "result": got["result"]})
+    return cases
+
+
+def _next_due_cases(w: _PlanWorld) -> list[dict[str, Any]]:
+    """``_next_due`` over doors in every state (a closing door with and
+    without a close retry) and listings in every state."""
+    rng = random.Random(SEED + 10)  # noqa: S311 - test vectors, not secrets
+    now = PLAN_NOW
+    states = ["publishing", "published", "stale", "withdrawing", "withdrawn", "refused", "expired"]
+    cases = []
+    # Each bound at its edge: a current door's warning or expiry falling on
+    # now (not counted), and a publish with no renewal time (due at once).
+    edges = [
+        ([_door_row("e1", "current", now + 86_400, now)], []),
+        ([_door_row("e2", "current", now, now)], []),
+        ([], [w.row(state="publishing", next_renewal_at=None, retry_at=None)]),
+        ([], [w.row(state="publishing", next_renewal_at=None, retry_at=now + 30)]),
+        # A withdrawal's retry_at of 0 is none, as the Python's `or` reads it.
+        ([], [w.row(state="withdrawing", retry_at=0)]),
+    ]
+    for doors, rows in edges:
+        store, events = _PlanStore(rows, doors), []
+        due = w.manager(store, events)._next_due()
+        cases.append(
+            {
+                "rows": _rows_json(rows),
+                "doors": doors,
+                "close_retry": {},
+                "result": None if due is None else int(due),
+            }
+        )
+    for i in range(30):
+        doors = [
+            _door_row(
+                f"d{j}",
+                rng.choice(["registering", "registered", "current", "retiring", "closing"]),
+                now + rng.choice([-7200, -1, 0, 1, 3600, 86_399, 86_400, 9 * 86_400]),
+                now - j,
+            )
+            for j in range(rng.randint(0, 4))
+        ]
+        rows = [
+            w.row(
+                directory=f"d{j}.example.org",
+                state=rng.choice(states),
+                token_warned=rng.choice([0, 1]),
+                token_expires_at=now + rng.choice([-1, 60, 14 * 86_400, 30 * 86_400]),
+                next_renewal_at=rng.choice([None, now - 5, now + 600]),
+                retry_at=rng.choice([None, now + 30, now + 9000]),
+            )
+            for j in range(rng.randint(0, 3) if i else 0)
+        ]
+        retry = {
+            d["door_id"]: [now + rng.choice([-10, 100, 99_999]), 1]
+            for d in doors
+            if rng.random() < 0.5
+        }
+        store, events = _PlanStore(rows, doors), []
+        m = w.manager(store, events)
+        m._close_retry = {k: tuple(v) for k, v in retry.items()}
+        due = m._next_due()
+        cases.append(
+            {
+                "rows": _rows_json(rows),
+                "doors": doors,
+                "close_retry": retry,
+                "result": None if due is None else int(due),
+            }
+        )
+    return cases
+
+
+def plans_vectors() -> dict[str, Any]:
+    w = _PlanWorld()
+    return {
+        "context": {
+            "now": PLAN_NOW,
+            "seeds": DRAFT_SEEDS,
+            "directories": [
+                {"host": d.host, "keys": [_b64(k) for k in d.keys]} for d in w.drafts.directories
+            ],
+        },
+        **plan_cases(w),
+    }
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -1410,6 +1955,7 @@ def outputs() -> dict[Path, str]:
         LISTINGS_OUT: render(listings_vectors()),
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
+        PLANS_OUT: render(plans_vectors()),
     }
 
 
