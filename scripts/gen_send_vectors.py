@@ -10,6 +10,12 @@ against them.
   ``_app_messages_held``, ``_postpone``, ``_refused_for_now``,
   ``_pause_outbox``, ``_outbox_idle``) over a stand-in engine and a real store
   (``runtime/tests/outbox_schedule_vectors.rs``).
+* ``testdata/runtime-send-app.json``: sealing and sending an application
+  message's row, through the engine's own methods (``Engine._run_app``,
+  ``_cadence_update``, ``_sas_unsealable``, ``_refused_for_now``) over a
+  recording stand-in engine: every call it makes, in order, with what it
+  passed and was answered, and how the run ended
+  (``runtime/tests/send_app_vectors.rs``).
 
 ``daemon/tests/test_send_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
@@ -24,6 +30,7 @@ usage: gen_send_vectors.py [--check]
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import random
@@ -37,6 +44,7 @@ from typing import Any, override
 ROOT = Path(__file__).resolve().parents[1]
 OUTBOX_OUT = ROOT / "testdata" / "runtime-outbox.json"
 SCHEDULE_OUT = ROOT / "testdata" / "runtime-outbox-schedule.json"
+SEND_APP_OUT = ROOT / "testdata" / "runtime-send-app.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -687,6 +695,285 @@ _RELAY_CODES = (
 )
 
 
+# -- sealing and sending an application message -----------------------------------
+
+APP_GROUP = GROUP
+MAILBOX = "mbox-self"
+SEND_CODES = (
+    "epoch_conflict",
+    "epoch_conflict",
+    "internal",
+    "rate_limited",
+    "storage_full",
+    "over_budget",
+    "unknown_group",
+    "not_member",
+    "bad_request",
+)
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+class _Script:
+    """A case's answers, taken in order, and the calls made, as text both
+    runtimes write the same way."""
+
+    def __init__(self, case: dict[str, Any]) -> None:
+        self.case = case
+        self.calls: list[str] = []
+        self.taken: dict[str, int] = {}
+
+    def next(self, key: str) -> Any:
+        i = self.taken.get(key, 0)
+        self.taken[key] = i + 1
+        answers = self.case[key]
+        return answers[min(i, len(answers) - 1)]
+
+    def call(self, text: str) -> None:
+        self.calls.append(text)
+
+
+def _app_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per piece
+    """A stand-in engine whose pieces answer from ``script`` and record
+    each call, with the real methods of the send path bound to it."""
+    from agentconnect.relay import NotConnectedError, RelayError  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine, TransientError  # noqa: PLC0415
+
+    case = script.case
+    rows: dict[int, Any] = {}
+
+    class Tx:
+        def __enter__(self) -> None:
+            script.call("tx")
+
+        def __exit__(self, kind: Any, *_: Any) -> None:
+            script.call("tx_end" if kind is None else "tx_rollback")
+
+    def update_outbox(seq: int, payload: Any = None, state: Any = None) -> None:
+        text = None if payload is None else json.dumps(payload)
+        script.call(f"update_outbox:{seq}:{text}:{state}")
+
+    def enqueue(kind: str, group_id: str, payload: Any, now: int) -> int:
+        seq = case["update_seq"]
+        script.call(f"enqueue:{kind}:{group_id}:{json.dumps(payload)}:{now}")
+        return int(seq)
+
+    def outbox_row(seq: int) -> Any:
+        from agentconnect.store import OutboxRow  # noqa: PLC0415
+
+        state = case["update_state"]
+        script.call(f"outbox_row:{seq}")
+        if state is None:
+            return None
+        return OutboxRow(seq, "commit", APP_GROUP, {"intent": {"type": "update"}}, state)
+
+    def group(group_id: str) -> Any:
+        script.call(f"group:{group_id}")
+        return None if case["group_after"] is None else _app_group(case["group_after"])
+
+    def bump(group_id: str) -> None:
+        script.call(f"bump_messages:{group_id}")
+
+    store = types.SimpleNamespace(
+        tx=Tx,
+        update_outbox=update_outbox,
+        enqueue=enqueue,
+        outbox_row=outbox_row,
+        group=group,
+        bump_messages=bump,
+    )
+
+    def epoch(gid: bytes) -> int:
+        e = script.next("epochs")
+        script.call(f"epoch:{_b64(gid)}:{e}")
+        return int(e)
+
+    def pending(gid: bytes) -> bool:
+        p = case["pending"]
+        script.call(f"has_pending_proposals:{_b64(gid)}:{p}")
+        return bool(p)
+
+    def seal(gid: bytes, inner: bytes) -> bytes:
+        script.call(f"seal:{_b64(gid)}:{inner.decode()}")
+        if case["seal_fails"]:
+            raise TransientError(None, "seal")
+        return hashlib.sha256(inner).digest()[:8]
+
+    client = types.SimpleNamespace(epoch=epoch, has_pending_proposals=pending, seal=seal)
+
+    def update_due(g: Any) -> bool:
+        due = script.next("update_due")
+        script.call(f"update_due:{g.group_id}:{g.epoch}:{due}")
+        return bool(due)
+
+    def defer(group_id: str) -> bool:
+        d = case["defer"]
+        script.call(f"sas_defer:{group_id}:{d}")
+        return bool(d)
+
+    def stale(meta: Any, e: int) -> bool:
+        st = case["stale"]
+        script.call(f"sas_stale:{json.dumps(meta)}:{e}:{st}")
+        return bool(st)
+
+    def on_sealed(meta: Any) -> None:
+        script.call(f"sas_on_sealed:{json.dumps(meta)}")
+
+    def on_sent(meta: Any) -> None:
+        script.call(f"sas_on_sent:{json.dumps(meta)}")
+
+    sas = types.SimpleNamespace(defer=defer, stale=stale, on_sealed=on_sealed, on_sent=on_sent)
+
+    def floor_seal(group_id: str, payload: Any, e: int) -> Any:
+        script.call(f"floor_seal:{group_id}:{json.dumps(payload)}:{e}")
+        payload["inner"]["body"]["counter"] = e + 1
+        return case["floor_event"]
+
+    def confirmed(group_id: str, msg_id: str) -> None:
+        script.call(f"floor_confirmed:{group_id}:{msg_id}")
+
+    floor = types.SimpleNamespace(seal=floor_seal, confirmed=confirmed)
+
+    def fresh_seal(inner: Any, e: int) -> None:
+        script.call(f"freshness_seal:{json.dumps(inner)}:{e}")
+        if inner.get("kind") == "beacon":
+            inner["body"] = {"epoch": e, "at": START}
+
+    groups = types.SimpleNamespace(update_due=update_due)
+
+    async def notify(event: Any) -> None:
+        script.call(f"notify:{json.dumps(event)}")
+
+    async def request(frame: Any, msg_id: Any) -> Any:
+        answer = script.next("answers")
+        script.call(f"request:{json.dumps(frame)}:{msg_id}:{answer}")
+        if answer == "not_connected":
+            raise NotConnectedError
+        if answer != "ok":
+            raise RelayError(answer)
+        return {}
+
+    async def run_commit(row: Any, g: Any) -> str:
+        outcome = case["commit"]
+        script.call(f"run_commit:{row.seq}:{g.group_id}:{outcome}")
+        if outcome == "transient":
+            raise TransientError(g.group_id, "commit")
+        return str(outcome)
+
+    async def on_group_refused(group_id: str, code: str) -> None:
+        script.call(f"on_group_refused:{group_id}:{code}")
+
+    e = types.SimpleNamespace(
+        store=store,
+        client=client,
+        groups=groups,
+        sas=sas,
+        floor=floor,
+        freshness=types.SimpleNamespace(seal=fresh_seal),
+        mailbox=MAILBOX,
+        now=lambda: START,
+        _notify=notify,
+        _request=request,
+        _run_commit=run_commit,
+        on_group_refused=on_group_refused,
+        _fail_codes={},
+        _refusals=dict(case["refusals"]),
+    )
+    e._cadence_update = types.MethodType(Engine._cadence_update, e)
+    e._sas_unsealable = types.MethodType(Engine._sas_unsealable, e)
+    e._refused_for_now = types.MethodType(Engine._refused_for_now, e)
+    del rows
+    return e
+
+
+def _app_group(g: dict[str, Any]) -> Any:
+    from agentconnect.store import GroupRow  # noqa: PLC0415
+
+    return GroupRow(
+        APP_GROUP, "n", "", {}, "", "active", g["out_of_sync"], None, g["epoch"], 0, 0, 0
+    )
+
+
+def _app_case(rng: random.Random) -> dict[str, Any]:
+    """A row, a group and every answer the run may need."""
+    payload: dict[str, Any] = {"msg_id": rng.choice(["m1", "m2"])}
+    kind = rng.choice(["a2a.message", "a2a.message", "beacon", "control.floor"])
+    inner: dict[str, Any] = {
+        "kind": kind,
+        "seq": rng.randint(1, 9),
+        "body": {"text": rng.choice(["hi", 'ü\\n"x"' + chr(0x2028), "\U0001f600", "\x01\x1f\x7f"])},
+        "a": rng.choice([1, 1.5, True, None, [1, {"z": 0, "b": 1}]]),
+    }
+    if rng.random() < 0.5:
+        inner = dict(reversed(inner.items()))
+    payload["inner"] = inner
+    if kind == "control.floor" or rng.random() < 0.1:
+        payload["floor"] = rng.choice([True, 1, 0, False])
+    if rng.random() < 0.25:
+        payload["sas"] = rng.choice([{"run": "r", "kind": "commit", "epoch": 3}, None])
+    if rng.random() < 0.2:
+        payload["update_row"] = rng.choice([7, None])
+    if rng.random() < 0.15:
+        payload["env"] = {"v": 0, "kind": "application", "msg_id": payload["msg_id"], "ct": "AA"}
+    answers = [rng.choice(["ok", "ok", *SEND_CODES]) for _ in range(rng.randint(1, 9))]
+    if rng.random() < 0.1:
+        answers = ["epoch_conflict"] * 9
+    if rng.random() < 0.05:
+        answers.insert(rng.randrange(len(answers)), "not_connected")
+    return {
+        "payload": payload,
+        "group": {"out_of_sync": rng.random() < 0.08, "epoch": rng.randint(1, 5)},
+        "update_due": [rng.random() < 0.3 for _ in range(rng.randint(1, 3))],
+        "defer": rng.random() < 0.2,
+        "epochs": [rng.randint(1, 6) for _ in range(rng.randint(1, 3))],
+        "stale": rng.random() < 0.2,
+        "pending": rng.random() < 0.2,
+        "seal_fails": rng.random() < 0.08,
+        "floor_event": rng.choice([None, None, {"type": "floor_changed", "n": 1}]),
+        "answers": answers,
+        # The message's own row's "not now" count, and the cadence Update's.
+        "refusals": [[seq, n] for seq in (1, 7) for n in [rng.choice([0, 0, 3, 6, 7])] if n],
+        "update_seq": 7,
+        "update_state": rng.choice(["queued", "queued", "done", None]),
+        "commit": rng.choice(["done", "done", "failed", "transient"]),
+        "group_after": rng.choice([None, {"out_of_sync": False, "epoch": rng.randint(1, 6)}]),
+    }
+
+
+def _app_run(case: dict[str, Any]) -> dict[str, Any]:
+    """Run ``Engine._run_app`` on ``case``: its calls and how it ended."""
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+    from agentconnect.store import OutboxRow  # noqa: PLC0415
+
+    script = _Script(case)
+    e = _app_engine(script)
+    row = OutboxRow(1, "app", APP_GROUP, case["payload"], "queued")
+    try:
+        state = asyncio.run(Engine._run_app(e, row, _app_group(case["group"])))
+        ended = {"state": state, "code": e._fail_codes.get(1)}
+    except Exception as exc:
+        ended = {"raised": type(exc).__name__}
+    return {"calls": script.calls, "ended": ended, "refusals": sorted(e._refusals.items())}
+
+
+def send_app_vectors() -> dict[str, Any]:
+    """``Engine._run_app`` over seeded cases, for ``testdata/runtime-send-app.json``."""
+    rng = random.Random(SEED + 3)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for _ in range(170):
+        case = _app_case(rng)
+        # Key order matters to what is sealed and stored: the payload and
+        # the floor's event are kept as their JSON text too.
+        texts = {
+            "payload_text": json.dumps(case["payload"]),
+            "floor_event_text": json.dumps(case["floor_event"]),
+        }
+        cases.append({"case": {**case, **texts}, **_app_run(json.loads(json.dumps(case)))})
+    return {"cases": cases}
+
+
 # -- writing the files ----------------------------------------------------------
 
 
@@ -717,6 +1004,7 @@ def outputs() -> dict[Path, str]:
     return {
         OUTBOX_OUT: render(outbox_vectors()),
         SCHEDULE_OUT: render(schedule_vectors()),
+        SEND_APP_OUT: render(send_app_vectors()),
     }
 
 
