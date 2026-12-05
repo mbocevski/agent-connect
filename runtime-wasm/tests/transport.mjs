@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -211,7 +212,14 @@ try {
   console.error(e);
   process.exitCode = 1;
 } finally {
-  relay?.kill();
+  // The relay writes its database into `scratch` until it has exited.
+  if (relay && relay.exitCode === null && relay.signalCode === null) {
+    const exited = once(relay, "exit");
+    relay.kill();
+    const stuck = setTimeout(() => relay.kill("SIGKILL"), 5000);
+    await exited;
+    clearTimeout(stuck);
+  }
   for (const s of servers) s.closeAllConnections();
   rmSync(scratch, { recursive: true, force: true });
   // Sockets the servers or fetch keep alive would hold the event loop open.
