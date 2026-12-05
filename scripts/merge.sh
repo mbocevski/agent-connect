@@ -230,11 +230,11 @@ check_train() {
 confirm_landing() {
     local now
     git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" 2>/dev/null \
-        || { echo "merge: #$pr merged, but main couldn't be fetched to confirm what landed" >&2; exit 3; }
+        || { echo "INCIDENT: an untested tree may have landed on main; stop all merges. #$pr merged, but main couldn't be fetched to confirm what landed." >&2; exit 3; }
     now="$(git rev-parse "refs/remotes/$remote/main")"
     if [[ "$(git rev-parse --verify --quiet "$now~1" || true)" != "$main_before" \
         || "$(git rev-parse "$now^{tree}")" != "$landing_tree" ]]; then
-        echo "merge: #$pr merged, but main at ${now:0:12} is not the tree CI tested on $train: main moved during the merge. Check the ci run of that push to main before merging anything else." >&2
+        echo "INCIDENT: an untested tree may have landed on main; stop all merges. #$pr merged, but main at ${now:0:12} is not the tree CI tested on $train: main moved during the merge. The ci run of that push to main decides whether main is good or needs a revert." >&2
         exit 3
     fi
 }

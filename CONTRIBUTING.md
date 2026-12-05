@@ -134,7 +134,8 @@ between its check and GitHub's squash, which would leave an untested tree on
 `main`. That is acceptable only because `just merge` is the only way anything
 merges here, by one person or one train at a time; nothing else may merge while
 a batch runs. If it happens anyway, `just merge` finds it right after the merge
-and exits with status 3. Treat that as an incident: whoever runs the train must
+and exits with status 3 and a message that starts with `INCIDENT:` (the train
+repeats it when it stops). Treat that as an incident: whoever runs the train must
 be told at once, nothing else merges, and the `ci` run of that push to `main`
 decides whether `main` is good or needs a revert.
 

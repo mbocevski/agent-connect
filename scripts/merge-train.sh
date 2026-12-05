@@ -674,7 +674,7 @@ try_batch() {
             # It may have merged and then found main somewhere else.
             if view && [[ "$state" == "MERGED" ]]; then
                 landed "$pr"
-                stop_batch "#$pr merged, but main is not the tree CI tested on $name: check the ci run of the last push to main before merging anything else"
+                stop_batch "INCIDENT: an untested tree may have landed on main; stop all merges. #$pr merged, but main is not the tree CI tested on $name: the ci run of the last push to main decides whether main is good or needs a revert"
             fi
             stop_batch "just merge refused #$pr of $name; main is at a step of the tested branch if a PR of this batch merged before it"
         fi

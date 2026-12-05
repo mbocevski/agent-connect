@@ -601,7 +601,8 @@ def test_a_pr_that_merged_while_main_moved_is_counted_as_merged(world: World) ->
     assert result.returncode == 1
     assert world.merged() == ["1"]
     assert "main moved during the merge" in result.stderr
-    assert "stopped: #1 merged, but main is not the tree CI tested" in result.stderr
+    incident = "INCIDENT: an untested tree may have landed on main; stop all merges. #1 merged"
+    assert f"merge-train: stopped: {incident}" in result.stderr
     assert "merged: #1" in result.stderr
     assert "not merged: #2" in result.stderr
     assert world.train_branches() == []
@@ -905,6 +906,9 @@ def test_a_merge_by_someone_else_during_the_merge_is_reported_loudly(world: Worl
     world.build_train("train/t", 1)
     result = world.merge("1", "train/t")
     assert result.returncode == 3
+    assert result.stderr.startswith(
+        "INCIDENT: an untested tree may have landed on main; stop all merges. #1 merged"
+    )
     assert "is not the tree CI tested on train/t" in result.stderr
     assert "main moved during the merge" in result.stderr
 
