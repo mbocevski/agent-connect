@@ -26,7 +26,7 @@ pub use agentconnect_core::clock::{Clock, FakeClock, SystemClock};
 pub use failpoints::{Action, ArmedFailpoints, FailpointError, Failpoints, NoFailpoints};
 pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
 #[cfg(feature = "native")]
-pub use native::{MAX_BODY, NativeConnection, NativeTransport};
+pub use native::{NativeConnection, NativeTransport};
 pub use pinned::{MemoryPinnedTransport, PinnedRequest, PinnedTransport};
 #[cfg(feature = "native")]
 pub use spawn::TokioSpawn;
@@ -38,6 +38,6 @@ pub use storage::{MemoryStorage, SqlCipherStorage};
 pub use timer::TokioTimer;
 pub use timer::{ManualTimer, Timer};
 pub use transport::{
-    Connection, HttpRequest, HttpResponse, MemoryConnection, MemoryTransport, Peer, Transport,
-    TransportError,
+    Connection, HttpRequest, HttpResponse, MAX_BODY, MemoryConnection, MemoryTransport, Peer,
+    Transport, TransportError,
 };

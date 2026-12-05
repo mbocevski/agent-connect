@@ -246,8 +246,9 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.run_contract == 'true' }}
         run: just contract
       # The browser build (ADR-011, phase 4): the core and the runtime for
-      # wasm32-unknown-unknown, its size budget and a smoke test in Node
-      # (scripts/wasm.sh). wasm-bindgen is the version of the crate in
+      # wasm32-unknown-unknown, its size budget and a smoke test in Node, then
+      # the browser transport's tests in Node against a debug build of the
+      # relay (scripts/wasm.sh). wasm-bindgen is the version of the crate in
       # Cargo.lock; wasm-opt is binaryen's release, checked against its digest.
       - name: wasm tools
         if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}

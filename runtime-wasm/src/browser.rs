@@ -12,8 +12,9 @@ use wasm_bindgen::prelude::*;
 
 /// The browser's clock: `Date.now()`. `SystemTime::now()` panics on
 /// `wasm32-unknown-unknown`, so the core's `SystemClock` can't be used.
+/// The browser's clock: `Date.now()`.
 #[derive(Debug, Clone, Copy, Default)]
-struct DateClock;
+pub(crate) struct DateClock;
 
 impl Clock for DateClock {
     fn now(&self) -> SystemTime {

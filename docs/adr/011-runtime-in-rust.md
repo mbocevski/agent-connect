@@ -289,6 +289,15 @@ contract.
     the fast tier, a headless browser for a smaller set). They depend only
     on the phase-1 seams, and spike B showed the core and encrypted storage
     work in WebAssembly, so they don't wait for the cut-over.
+    The transport is in `runtime-wasm`: `BrowserTransport` is the browser's
+    `WebSocket` and `fetch`, with `BrowserTimer` (`setTimeout`) and
+    `BrowserSpawn` (the event loop). It refuses what `NativeTransport`
+    refuses (plain `ws://` and `http://` off this machine, frames and
+    bodies past the 4 MiB cap, redirects), and the relay client runs over
+    it in Node against the relay's own server
+    (`runtime-wasm/tests/transport.mjs`). Owner-file fetches
+    (`PinnedTransport`) stay native: a browser can't choose the address a
+    request goes to.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.
