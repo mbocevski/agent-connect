@@ -167,10 +167,12 @@ dependencies = [
  "js-sys",
  "openmls",
  "serde_json",
+ "thiserror",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zeroize",
 ]
 
 [[package]]

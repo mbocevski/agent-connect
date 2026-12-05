@@ -32,3 +32,4 @@ cargo build --locked -p agentconnect-relay
 rm -rf "$testing"
 wasm-bindgen --target nodejs --out-dir "$testing" "$out/$target/debug/agentconnect_runtime_wasm.wasm"
 node runtime-wasm/tests/transport.mjs "$testing" "$out/debug/agentconnect-relay"
+node runtime-wasm/tests/keystore.mjs "$testing"
