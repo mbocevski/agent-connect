@@ -15,7 +15,12 @@
 //! remain (site data cleared, a profile half restored) is lost state,
 //! reported, never made again over them. A plaintext crosses into page
 //! JavaScript only inside WebCrypto's calls (`js/keystore.js`), which
-//! overwrites its copies; nothing the module exports returns a secret. It
+//! overwrites its copies, and nothing the module exports returns a secret.
+//! That is no barrier to page code: the wrapping key is non-extractable,
+//! not unusable, so any code in the page's origin can open the store and
+//! decrypt it, runtime running or not (SPEC §12). The wrapping covers a
+//! reader of the stored records alone. Nor does it stop a rollback: whoever
+//! can write the store can put older blobs back under the same names. It
 //! holds only an agent's identity, never a human's `IK` (ADR-011 §7): the
 //! module can't import one.
 

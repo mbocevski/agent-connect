@@ -162,12 +162,17 @@ Rejected:
   indexes readable, and breaks queries on encrypted columns.
 
 **What the keys at rest protect, honestly.** The database key is wrapped by
-a non-extractable WebCrypto key kept in IndexedDB. That stops page scripts
-(and an XSS) from exporting the key. It does **not** protect against someone
+a non-extractable WebCrypto key kept in IndexedDB. Non-extractable means the
+key can't be copied out; it can still be used. So it does **not** protect
+against code running in the page's origin, at any time, whether the runtime
+runs or not (an XSS, an extension's content script): that code can open the
+same store and decrypt every secret with the stored key. Nor against someone
 who copies the browser profile: the wrapping key lives in the same profile
-on disk. Against that attacker a browser member is weaker than a daemon
-whose key is in the OS keyring, and the threat model (SPEC §12) must say so.
-Native apps (ADR-012) use the platform keystore and don't have this gap.
+on disk. What the wrapping covers is a reader of the stored records that has
+neither the origin nor the profile's key material. Against the others a
+browser member is weaker than a daemon whose key is in the OS keyring, and
+the threat model (SPEC §12) says so. Native apps (ADR-012) use the platform
+keystore and don't have these gaps.
 
 **Storage can vanish.** Safari deletes script-writable storage, OPFS
 included, after 7 days without the person interacting with the site, unless
