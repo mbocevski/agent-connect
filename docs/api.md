@@ -193,13 +193,15 @@ tokens see it. Its `reason` is, for example, `routing_mismatch`,
 `commit_not_fanned_out` (your commit moved you to a new epoch and the others
 went on in the old one: compare short codes with `identity`,
 [groups.md](groups.md#a-commit-the-group-never-followed)),
-`refused_delivered_commit`: the relay refused a commit it also delivered,
+`kind_mismatch` (an envelope whose kind isn't its content, dropped), `refused_delivered_commit`: the relay refused a commit it also delivered,
 with the refusal's `code`, and the commit stands
 ([groups.md](groups.md#a-commit-the-relay-refused-after-delivering-it)),
 or `sender_mismatch`: a message whose envelope names another member than
 the one that sent it. That copy is dropped with nothing recorded, and the
 copy under its real sender is still delivered; the alert is raised once
-per group and epoch, however many copies the relay sends (SPEC §7.1).
+per group and epoch, however many copies the relay sends (SPEC §7.1). `application_gap` (`msg_id`, `epoch`) says this member missed
+application messages while its relay queue was full, but no commit: it is
+still in step ([groups.md](groups.md#messages-missed-while-offline)).
 
 Membership changes raise `member_joined`, `instance_joined`,
 `member_leaving`, `member_left`, `member_removed`, `instance_left`,

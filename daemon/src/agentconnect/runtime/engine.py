@@ -813,6 +813,10 @@ def _header_mismatch(env: dict[str, Any], group_id: bytes, head: dict[str, Any])
     None. ``head`` is ``agentconnect_core.peek_header`` of its ``ct``."""
     if head["group_id"] != group_id:
         return "group_mismatch"
+    if head["content_type"] != env["kind"]:
+        # The relay queues by kind (a handshake message may use its reserve,
+        # SPEC 8.3) and can't see the content, so they must agree.
+        return "kind_mismatch"
     if head["epoch"] != env["epoch"]:
         return "epoch_mismatch"
     return None
@@ -2490,7 +2494,21 @@ class Engine:
             self.groups.wake()
         elif t == "queue_overflow":
             group_id = str(frame.get("group_id", ""))
-            if self.store.group(group_id) is not None:
+            group = self.store.group(group_id)
+            if group is not None and frame.get("lost") == "application":
+                # SPEC 8.3: only application messages were dropped; every
+                # commit is still queued, so this member stays in step. Told
+                # once per group and epoch. Should the relay have lied, a
+                # message from an epoch it never reached marks it out of sync
+                # (epoch_ahead).
+                await self.emit(
+                    group_id,
+                    "application_gap",
+                    cause=f"application_gap/{group_id}/{group.epoch}",
+                    msg_id=frame.get("msg_id"),
+                    epoch=frame.get("epoch"),
+                )
+            elif group is not None:
                 await self.mark_out_of_sync(
                     group_id, "queue_overflow", msg_id=frame.get("msg_id"), epoch=frame.get("epoch")
                 )
@@ -3118,6 +3136,66 @@ class Engine:
         except Exception as e:
             LOG.warning("loop_guard_failed", group=log.hid(group.group_id), error=type(e).__name__)
 
+    async def _dropped_before_core(
+        self, group: GroupRow, env: dict[str, Any], gid: bytes, head: dict[str, Any]
+    ) -> bool:
+        """SPEC 7.1: the checks of a group message against its unprotected
+        MLS header, before any MLS processing. Whether it was dropped (acked,
+        reported, with no inbox row)."""
+        group_id, msg_id = group.group_id, str(env["msg_id"])
+        mismatch = _header_mismatch(env, gid, head)
+        if mismatch is not None and (
+            mismatch == "kind_mismatch" or head["content_type"] != "commit"
+        ):
+            # An application message or a proposal is dropped unprocessed,
+            # with no inbox row: its sender is unchecked, and the key may be
+            # another message's (SPEC 7.1). So is a commit whose envelope
+            # names another kind: every member drops it, so nobody merges
+            # it. Otherwise a commit is still processed (dropping an
+            # authenticated commit would fork us); its epoch mismatch is
+            # flagged in _after_commit.
+            await self._ack(msg_id)
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
+                reason=mismatch,
+            )
+            return True
+        if mismatch == "group_mismatch":
+            # A commit of another group: flagged here, rejected by the core.
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
+                reason=mismatch,
+            )
+        if head["content_type"] != "commit" and int(head["epoch"]) > group.epoch:
+            # SPEC 7.1: sealed in an epoch after ours, so this member missed
+            # the commit that started it (the relay delivers in order),
+            # whatever a queue_overflow marker said (SPEC 8.3). Not
+            # processed; no inbox row. A commit from ahead is refused by the
+            # core, which marks it (commit_rejected).
+            await self._ack(msg_id)
+            await self.mark_out_of_sync(
+                group_id, "epoch_ahead", cause=f"out_of_sync/{group_id}/epoch_ahead/{group.epoch}"
+            )
+            return True
+        if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch(gid):
+            # SPEC 7.1: a proposal is only valid in the current epoch, so an
+            # envelope epoch that differs is dropped, unprocessed and with no
+            # inbox row (commits are merged and flagged instead, see
+            # _after_commit).
+            await self._ack(msg_id)
+            await self.emit(
+                group_id,
+                "relay_misbehaviour",
+                cause=f"proposal_epoch/{group_id}/{group.epoch}",
+                reason="epoch_mismatch",
+            )
+            return True
+        return False
+
     async def _on_group_message(self, group: GroupRow, env: dict[str, Any]) -> None:
         group_id, sender, msg_id = group.group_id, str(env["sender"]), str(env["msg_id"])
         gid = unb64(group_id)
@@ -3133,41 +3211,7 @@ class Engine:
         except (ac.AgentConnectError, ac.CoreError) as e:
             await self._rejected(group_id, env, e)
             return
-        mismatch = _header_mismatch(env, gid, head)
-        if mismatch is not None and head["content_type"] != "commit":
-            # An application message or a proposal is dropped unprocessed,
-            # with no inbox row: its sender is unchecked, and the key may be
-            # another message's (SPEC 7.1). A commit is still processed
-            # (dropping an authenticated commit would fork us); its epoch
-            # mismatch is flagged in _after_commit.
-            await self._ack(msg_id)
-            await self.emit(
-                group_id,
-                "relay_misbehaviour",
-                cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
-                reason=mismatch,
-            )
-            return
-        if mismatch == "group_mismatch":
-            # A commit of another group: flagged here, rejected by the core.
-            await self.emit(
-                group_id,
-                "relay_misbehaviour",
-                cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
-                reason=mismatch,
-            )
-        if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch(gid):
-            # SPEC 7.1: a proposal is only valid in the current epoch, so an
-            # envelope epoch that differs is dropped, unprocessed and with no
-            # inbox row (commits are merged and flagged instead, see
-            # _after_commit).
-            await self._ack(msg_id)
-            await self.emit(
-                group_id,
-                "relay_misbehaviour",
-                cause=f"proposal_epoch/{group_id}/{group.epoch}",
-                reason="epoch_mismatch",
-            )
+        if await self._dropped_before_core(group, env, gid, head):
             return
         self.failpoints.hit("receive.before_core")
         try:

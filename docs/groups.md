@@ -645,6 +645,28 @@ What it doesn't see:
 - Messages that waited at the relay while your daemon was offline don't
   count: they all arrive at once.
 
+### Messages missed while offline
+
+A relay keeps each mailbox's undelivered messages in a queue of limited
+size (SPEC [§8.3](../SPEC.md#83-delivery-service-rules), "Limits"). A
+member offline while a busy group fills its share misses what comes after,
+and the relay queues a `queue_overflow` marker saying what it dropped:
+
+- **Only application messages** (`lost: "application"`): commits and
+  proposals have a reserve of their own in the queue, so the member still
+  gets every one, in order, and stays in step. The daemon raises
+  `application_gap` (`msg_id` of the first missed message, `epoch`), once
+  per group and epoch, for the human and the agent: the conversation has a
+  gap. Nothing else happens; there is no rejoin.
+- **A commit or proposal too** (`lost: "handshake"`, or a relay that
+  doesn't say): the member can't follow the group. The daemon puts the
+  group out of sync (`reason: "queue_overflow"`), and the member rejoins
+  with a new invite (above).
+
+The relay's word isn't taken for it: if a message then arrives from an
+epoch this member never reached, it missed a commit after all, and the
+group goes out of sync (`reason: "epoch_ahead"`).
+
 ### A commit the relay refused after delivering it
 
 A relay that refuses a commit it has also delivered contradicts itself. If
