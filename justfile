@@ -228,7 +228,7 @@ _cov-rust-run:
 
 # Debug relay and directory binaries for the multi-node harness (a no-op when up to date)
 build-relay-dev:
-    cargo build --quiet --locked -p agentconnect-relay -p agentconnect-directory
+    uv run --all-packages --frozen python -m agentconnect_harness.binaries
 
 # The runtime as WebAssembly for the browser: build it as spike B did, load it
 # in Node, create a group and check its size budget (scripts/wasm.sh; needs
