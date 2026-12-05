@@ -1,0 +1,7 @@
+{
+  "description": "The Python runtime's listing withdrawal and worker (agentconnect.runtime.listing.ListingManager.withdraw and step), case by case on a copy of the data-directory fixture, with the relay and the directory scripted as for runtime-listing-rounds.json: who may withdraw or force it, the doors closed, the signed withdrawal and each answer (taken, retried, not found, refused, stale_seq retried once at the seq listed if it is this identity's and higher), and the worker's passes at given times (renewals and retries when due, an expired token, the token and door warnings, a withdrawal retried, closing doors retried with their backoff and dropped once expired, keys deleted after the door's grace) with when each pass says the next thing is due. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/listing_rounds_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
