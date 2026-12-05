@@ -245,8 +245,18 @@ def test_a_listed_peer_goes_with_its_group(tmp_path: Path, rng: random.Random) -
     s.close()
 
 
+def _unsynced(store: Store) -> Store:
+    """``store`` without an fsync per commit, for the tests that commit by the
+    thousand. What they check is read back from a running or reopened store,
+    never after a power cut; on a loaded disk the syncs alone take them past
+    the test timeout."""
+    store._db.executescript("PRAGMA synchronous=OFF;")
+    return store
+
+
 def test_listings_seen_keep_the_newest_1024_of_90_days(tmp_path: Path, rng: random.Random) -> None:
     _, _, s = _store(tmp_path, rng)
+    _unsynced(s)
     for i in range(MAX_LISTINGS_SEEN + 5):
         s.put_listing_seen({"directory": "d", "name": f"n{i}", "seen_at": 1000 + i}, keep_since=0)
     assert s.listing_seen("d", "n0") is None
@@ -255,6 +265,17 @@ def test_listings_seen_keep_the_newest_1024_of_90_days(tmp_path: Path, rng: rand
     assert s.listing_seen("d", f"n{MAX_LISTINGS_SEEN + 4}") is None
     assert s.listing_seen("d", "new") is not None
     s.close()
+
+
+@pytest.fixture(scope="module")
+def migrated(tmp_path_factory: pytest.TempPathFactory, session_seed: int) -> tuple[bytes, bytes]:
+    """A key and an empty, migrated database under it, made once: making one
+    per example is most of the property's time on a disk, one sync per
+    migration step."""
+    key = random.Random(f"{session_seed}:migrated").randbytes(32)  # noqa: S311 - a test key
+    path = tmp_path_factory.mktemp("migrated") / "d.sqlite3"
+    Store(path, key).close()
+    return key, path.read_bytes()
 
 
 @settings(max_examples=40, deadline=None)
@@ -273,14 +294,17 @@ def test_listings_seen_keep_the_newest_1024_of_90_days(tmp_path: Path, rng: rand
         max_size=30,
     )
 )
-def test_the_ledger_and_its_table_agree_with_a_reference(steps: list[tuple[Any, ...]]) -> None:
+def test_the_ledger_and_its_table_agree_with_a_reference(
+    migrated: tuple[bytes, bytes], steps: list[tuple[Any, ...]]
+) -> None:
     """``ReplayLedger`` with the ``knock_ledger`` table, as the knock service
     uses them, against a model: a knock id or KeyPackageRef seen and not yet
     past its ``forget_after`` is always a replay, across restarts (the ledger
     is rebuilt from the table) and rolled-back transactions."""
     with tempfile.TemporaryDirectory() as tmp:
-        key = random.Random(len(steps)).randbytes(32)  # noqa: S311 - a test database key
-        store = Store(Path(tmp) / "d.sqlite3", key)
+        key, empty = migrated
+        (Path(tmp) / "d.sqlite3").write_bytes(empty)
+        store = _unsynced(Store(Path(tmp) / "d.sqlite3", key))
         ledger = ac.ReplayLedger()
         model: dict[str, tuple[str, int]] = {}  # knock id -> (ref, forget_after)
         clock = 0
@@ -316,7 +340,7 @@ def test_the_ledger_and_its_table_agree_with_a_reference(steps: list[tuple[Any, 
             else:  # a restart: the ledger is rebuilt from the table
                 clock = max(clock, step[1])
                 store.close()
-                store = Store(Path(tmp) / "d.sqlite3", key)
+                store = _unsynced(Store(Path(tmp) / "d.sqlite3", key))
                 ledger = ac.ReplayLedger()
                 for kid, ref, until in store.ledger_rows(clock):
                     ledger.insert(_id(kid), _id(ref), until)
