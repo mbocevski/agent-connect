@@ -205,6 +205,12 @@ DAY_SECS = 86_400
 MAX_FAILED_TRACKED = 10_000
 TRANSFER_TIMEOUT_SECS = 10.0  # owner hand-over before a SAS-mismatch exit
 REBUILD_WAIT_SECS = 60.0
+#: How many refusals as out of date in a row, with no winning commit coming
+#: (each after :data:`REBUILD_WAIT_SECS` connected and drained), mark a group
+#: out of sync (SPEC 8.3). A conforming relay delivers the winner before it
+#: refuses, so one miss can be a slow disk or a reconnect; three mean no
+#: member will ever send it.
+NO_WINNER_LIMIT = 3
 MAX_COMMIT_ATTEMPTS = 8
 # An own commit the relay accepted is merged only after every frame the relay
 # delivered before that answer has been handled (ADR-004, "Changes after
@@ -806,6 +812,12 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
         ):
             return "routing"
     return None
+
+
+def no_winner_key(group_id: str) -> str:
+    """Where a group's count of epoch refusals with no winning commit is kept
+    (``Store.GROUP_KEYS``)."""
+    return f"no-winner/{group_id}"
 
 
 def _header_mismatch(env: dict[str, Any], group_id: bytes, head: dict[str, Any]) -> str | None:
@@ -3161,6 +3173,8 @@ class Engine:
                 cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
                 reason=mismatch,
             )
+            if mismatch == "kind_mismatch":
+                await self._labelled_commit_moved_the_relay(env, gid)
             return True
         if mismatch == "group_mismatch":
             # A commit of another group: flagged here, rejected by the core.
@@ -3195,6 +3209,18 @@ class Engine:
             )
             return True
         return False
+
+    async def _labelled_commit_moved_the_relay(self, env: dict[str, Any], gid: bytes) -> None:
+        """A dropped ``commit`` envelope at our epoch whose content is no
+        commit: the relay accepted it as one and moved on, and no member can
+        merge it, so nobody can follow (SPEC 7.1). One for an earlier epoch
+        is only the alert: a copy of old traffic pushes nobody out."""
+        if env["kind"] != "commit" or int(env["epoch"]) != self._core_epoch(gid):
+            return
+        group_id = str(env["group_id"])
+        await self.mark_out_of_sync(
+            group_id, "kind_mismatch", cause=f"out_of_sync/{group_id}/kind_mismatch/{env['epoch']}"
+        )
 
     async def _on_group_message(self, group: GroupRow, env: dict[str, Any]) -> None:
         group_id, sender, msg_id = group.group_id, str(env["sender"]), str(env["msg_id"])
@@ -5807,7 +5833,7 @@ class Engine:
                             self._refused_for_now(row.seq, group.group_id, e.code)
                             break
                         if not merged:
-                            ended = await self._discard_refused(row, group, payload, e.code)
+                            ended = await self._discard_refused(row, group, payload, e)
                             if ended is None:
                                 continue  # built again
                             return ended
@@ -5835,12 +5861,12 @@ class Engine:
         return "failed"
 
     async def _discard_refused(
-        self, row: OutboxRow, group: GroupRow, payload: dict[str, Any], code: str
+        self, row: OutboxRow, group: GroupRow, payload: dict[str, Any], refusal: RelayError
     ) -> str | None:
         """The relay refused the row's commit for good: discard it (SPEC 8.3).
         ``None`` after an epoch conflict, once the commit may be built again;
         else the row's result."""
-        intent, env = payload["intent"], payload["env"]
+        intent, env, code = payload["intent"], payload["env"], refusal.code
         with contextlib.suppress(ac.AgentConnectError):
             self.client.discard_pending_commit(unb64(group.group_id))
         built_epoch = int(env["epoch"])
@@ -5857,6 +5883,8 @@ class Engine:
         # In the row: every lane waits, usually only until the winning commit
         # (already on its way) is processed.
         await self._await_epoch(group.group_id, built_epoch)
+        if (refusal.current_epoch or 0) > built_epoch:
+            await self._count_missing_winner(group.group_id, built_epoch)
         current = self.store.outbox_row(row.seq)
         if current is None or current.state != "queued":
             # Failed from outside meanwhile (a removal the human abandoned,
@@ -5864,6 +5892,32 @@ class Engine:
             self._fail_codes[row.seq] = BENIGN
             return "failed" if current is None else current.state
         return None
+
+    async def _count_missing_winner(self, group_id: str, built_epoch: int) -> None:
+        """After the wait for the commit that won ``built_epoch``: if none
+        came although this member is connected and drained, count it, across
+        commits and restarts, until the group's epoch moves. At
+        :data:`NO_WINNER_LIMIT` the group is out of sync (SPEC 8.3): the
+        relay's epoch has passed every commit this member can get."""
+        group = self.store.group(group_id)
+        if (
+            group is None
+            or group.status != "active"
+            or group.out_of_sync
+            or group.epoch > built_epoch
+            or not self.drained()
+        ):
+            return
+        missed = int(self.store.kv_get(no_winner_key(group_id)) or "0") + 1
+        LOG.warning("no_winning_commit", group=log.hid(group_id), count=missed)
+        with self.store.tx():
+            self.store.kv_set(no_winner_key(group_id), str(missed))
+        if missed >= NO_WINNER_LIMIT:
+            await self.mark_out_of_sync(
+                group_id,
+                "no_winning_commit",
+                cause=f"out_of_sync/{group_id}/no_winning_commit/{built_epoch}",
+            )
 
     def _own_commit_landed(self, env: dict[str, Any]) -> bool:
         """Whether the core merged this own commit: its confirmation was

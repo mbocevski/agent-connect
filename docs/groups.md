@@ -671,6 +671,26 @@ The relay's word isn't taken for it: if a message then arrives from an
 epoch this member never reached, it missed a commit after all, and the
 group goes out of sync (`reason: "epoch_ahead"`).
 
+### A relay that has moved past everyone
+
+The relay counts a group's epoch from the envelopes' labels, so it can end
+up past every member. Rather than leave each later commit to be refused for
+ever, the daemon puts the group out of sync, and the member rejoins with a
+new invite:
+
+- **A message labelled `commit` that holds none** (`reason:
+  "kind_mismatch"`), at the member's current epoch: the relay took it as a
+  commit and moved on. A relay that relabelled it, or a member whose
+  software sent it so, can cause this. The daemon also raises
+  `relay_misbehaviour` (`kind_mismatch`) and drops the message; the same
+  for an earlier epoch only raises the alert.
+- **Commits refused with no winner** (`reason: "no_winning_commit"`): the
+  relay says another commit won, but none arrives. After three such
+  refusals, each followed by a minute connected and caught up, the daemon
+  stops trying. The count is kept across commits and restarts and starts
+  again once the group's epoch moves. This also catches a commit the member
+  never got although the relay said only application messages were lost.
+
 ### A commit the relay refused after delivering it
 
 A relay that refuses a commit it has also delivered contradicts itself. If

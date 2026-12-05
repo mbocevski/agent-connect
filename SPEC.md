@@ -871,8 +871,13 @@ Envelope = {
   The relay queues by `kind` (a handshake message may use the reserve,
   §8.3) and can't see the content, so a receiver MUST drop a message whose
   kind and content type differ, a commit included, before any MLS
-  processing, and raise `relay_misbehaviour` (`kind_mismatch`). No member
-  merges such a commit, since every receiver drops it.
+  processing, and raise `relay_misbehaviour` (`kind_mismatch`), which a
+  relay that relabelled it or a member whose software sent it so can cause.
+  No member merges such a commit, since every receiver drops it. One whose
+  envelope epoch is the receiver's current one means the relay accepted it
+  and moved on, so no member can follow: the receiver MUST also mark the
+  group out of sync (`kind_mismatch`). One for an earlier epoch moves
+  nothing.
 - A message sealed in an epoch after the receiver's current one means it
   missed the commit that started that epoch (the relay delivers a group's
   messages in order). The receiver MUST NOT process it, and is out of sync
@@ -1445,7 +1450,13 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 
 - **On `epoch_conflict`,** the sender MUST discard its pending commit, process
   the winning commit from its queue, and then rebuild and resend its own
-  commit if it is still needed.
+  commit if it is still needed. A conforming relay delivers the winner before
+  it refuses, so a sender whose refusals name a later epoch while no commit
+  comes, connected and with its queue handled, SHOULD count them across
+  commits and restarts until its epoch moves, and after a few mark the group
+  out of sync: no member will ever send that commit. The reference daemon
+  waits 60 seconds after each refusal and marks it at the third
+  (`no_winning_commit`).
 
 - **A refused commit that was delivered:** a sender may already have merged
   its commit from the fan-out copy when the relay's `error` for it arrives.

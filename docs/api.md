@@ -193,7 +193,9 @@ tokens see it. Its `reason` is, for example, `routing_mismatch`,
 `commit_not_fanned_out` (your commit moved you to a new epoch and the others
 went on in the old one: compare short codes with `identity`,
 [groups.md](groups.md#a-commit-the-group-never-followed)),
-`kind_mismatch` (an envelope whose kind isn't its content, dropped), `refused_delivered_commit`: the relay refused a commit it also delivered,
+`kind_mismatch` (an envelope whose kind isn't its content, dropped; a relay
+that relabelled it or a member whose software sent it so,
+[groups.md](groups.md#a-relay-that-has-moved-past-everyone)), `refused_delivered_commit`: the relay refused a commit it also delivered,
 with the refusal's `code`, and the commit stands
 ([groups.md](groups.md#a-commit-the-relay-refused-after-delivering-it)),
 or `sender_mismatch`: a message whose envelope names another member than
