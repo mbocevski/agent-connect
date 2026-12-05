@@ -23,10 +23,17 @@
 # (CARGO_TARGET_DIR) are cleaned, so the push's tests never run a binary another
 # checkout built (scripts/clean-workspace-artifacts.sh).
 #
+# The wait is for the gates, not for every check: the required checks
+# (.github/required-checks.txt) and the code scanning ones (`CodeQL` and each
+# `Analyze (<language>)`) have to pass, and `CodeQL` has to have reported. A
+# check that is neither, such as the platform, image and integration jobs,
+# doesn't hold the merge while it is still running: the push to main runs it
+# again. One that has failed or was cancelled by then still stops the train.
+#
 # Two waits are shorter, both for pending CodeQL checks that scan nothing the
-# PR changes: for a PR that changes only documents, none are waited for; for one
-# that changes no Rust, `Analyze (rust)` isn't. A failed one still stops the
-# train.
+# PR changes: for a PR that changes only documents, none are waited for and
+# `CodeQL` needn't have reported; for one that changes no Rust, `Analyze (rust)`
+# isn't. A failed one still stops the train.
 #
 # A job that never started (GitHub gave it no runner and cancelled it) says
 # nothing about the commits. The train re-runs it, up to three times per wait,
@@ -195,14 +202,22 @@ classify_change() {
     python3 -I -c "$script" classify <<<"$paths" 2>/dev/null
 }
 
-# Sets unawaited to the pattern of the check names whose pending state doesn't
-# hold the merge, and says so. Anything not established waits for every check.
+# The code scanning checks: the result check and one per language analysed.
+scans='^(CodeQL|Analyze \([a-z-]+\))$'
+# The check that says code scanning has reported on the head.
+scan_result='CodeQL'
+
+# Sets unawaited to the pattern of the code scanning checks whose pending state
+# doesn't hold the merge, and says so; sets scan_needed to 0 when the scan
+# needn't have reported at all. Anything not established waits for all of them.
 choose_unawaited() {
     local flags
     unawaited='^$'
+    scan_needed=1
     flags="$(classify_change)" || return 0
     if grep -q '^run_[a-z]*=false$' <<<"$flags" && ! grep -q '^run_[a-z]*=true$' <<<"$flags"; then
-        unawaited='^(CodeQL|Analyze \([a-z-]+\))$'
+        unawaited="$scans"
+        scan_needed=0
         step checks "documents only: not waiting for pending CodeQL"
     elif grep -qx 'rust=false' <<<"$flags"; then
         unawaited='^Analyze \(rust\)$'
@@ -257,12 +272,16 @@ rerun_unstarted() {
     done
 }
 
-# Polls until every check has finished, every required one passed and nothing
-# failed. Right after a push GitHub may still show the old head, or only some
-# of the new one's checks, so green alone isn't enough.
+# Polls until the gates are green and nothing has failed: every required check
+# passed, code scanning reported and none of its checks is pending. Other checks
+# may still be running, and are named. Right after a push GitHub may still show
+# the old head, or only some of the new one's checks, so green alone isn't
+# enough.
 wait_for_checks() {
     local start="$SECONDS" checks failed pending required missing check bucket
-    local unawaited reruns=0 rerun_asked=""
+    local unawaited scan_needed gate running reruns=0 rerun_asked=""
+    gate="$(jq -Rn '[inputs | select(length > 0 and (startswith("#") | not))]' <"$root/.github/required-checks.txt")" \
+        || stop "couldn't read .github/required-checks.txt"
     choose_unawaited
     while :; do
         if view; then
@@ -277,8 +296,12 @@ wait_for_checks() {
                 if [[ -n "$failed" ]]; then
                     rerun_unstarted "$checks" || stop "failed checks: $failed"
                 fi
-                pending="$(jq -r --arg skip "$unawaited" \
-                    '[.[] | select(.bucket == "pending" and (.name | test($skip) | not))] | length' <<<"$checks")"
+                # What holds the merge while pending: a required check, or a
+                # code scanning one that scans something the PR changes.
+                pending="$(jq -r --arg skip "$unawaited" --arg scans "$scans" --argjson gate "$gate" \
+                    '[.[] | select(.bucket == "pending" and (.name as $n
+                        | ($gate | index($n) != null) or (($n | test($scans)) and ($n | test($skip) | not))))]
+                     | length' <<<"$checks")"
                 missing=0
                 required=0
                 while IFS= read -r check; do
@@ -287,7 +310,14 @@ wait_for_checks() {
                     bucket="$(jq -r --arg n "$check" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
                     [[ "$bucket" == "pass" ]] || missing=1
                 done <"$root/.github/required-checks.txt"
+                if [[ "$scan_needed" == 1 ]]; then
+                    bucket="$(jq -r --arg n "$scan_result" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
+                    [[ "$bucket" == "pass" ]] || missing=1
+                fi
                 if [[ -z "$failed" && "$pending" == 0 && "$missing" == 0 && "$required" == 1 ]]; then
+                    running="$(jq -r --arg scans "$scans" \
+                        '[.[] | select(.bucket == "pending" and (.name | test($scans) | not)) | .name] | join(", ")' <<<"$checks")"
+                    [[ -z "$running" ]] || step checks "not waiting for what the gates don't need: $running"
                     return 0
                 fi
             fi
