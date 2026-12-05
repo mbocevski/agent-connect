@@ -715,7 +715,9 @@ pub fn next_due(
     }
     for row in listings {
         if row.state == "withdrawing" {
-            times.push(row.retry_at.unwrap_or(now + RETRY_BASE_SECS));
+            // `retry_at or now + 60`: a 0 is none, as the Python reads it.
+            let retry_at = row.retry_at.filter(|&at| at != 0);
+            times.push(retry_at.unwrap_or(now + RETRY_BASE_SECS));
         }
         if !LIVE.contains(&row.state.as_str()) {
             continue;

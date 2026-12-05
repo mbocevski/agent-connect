@@ -1210,7 +1210,7 @@ class ListingManager:
         if now >= int(row["token_expires_at"]):
             await self._expire(row)
             return
-        await self._token_warning(row)
+        await self._token_warning(row, now)
         await self._door_checks(row)
         row = self._refresh(row)
         if not _due(row["retry_at"], now):
@@ -1219,10 +1219,10 @@ class ListingManager:
         if row["state"] == "publishing" or (renew_at is not None and now >= renew_at):
             await self._round(row, interactive=False)
 
-    async def _token_warning(self, row: dict[str, Any]) -> None:
+    async def _token_warning(self, row: dict[str, Any], now: int) -> None:
         """Once, 14 days before the token expires, the human is told to ask
         for a new one."""
-        host, name, now = str(row["directory"]), str(row["name"]), self._now()
+        host, name = str(row["directory"]), str(row["name"])
         expires_at = int(row["token_expires_at"])
         if not row["token_warned"] and now >= expires_at - TOKEN_WARNING_SECS:
             await self._commit(
