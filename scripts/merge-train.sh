@@ -25,10 +25,12 @@
 #
 # The wait is for the gates, not for every check: the required checks
 # (.github/required-checks.txt) and the code scanning ones (`CodeQL` and each
-# `Analyze (<language>)`) have to pass, and `CodeQL` has to have reported. A
-# check that is neither, such as the platform, image and integration jobs,
-# doesn't hold the merge while it is still running: the push to main runs it
-# again. One that has failed or was cancelled by then still stops the train.
+# `Analyze (<language>)`) have to pass, and `CodeQL` has to have reported; the
+# integration jobs (`integration (<half>)`) are waited for as well, since they
+# test security behaviour end to end (the malicious relay among it). A check
+# that is none of these, the platform and image jobs, doesn't hold the merge
+# while it is still running: the push to main runs it again. One that has
+# failed or was cancelled by then still stops the train.
 #
 # Two waits are shorter, both for pending CodeQL checks that scan nothing the
 # PR changes: for a PR that changes only documents, none are waited for and
@@ -206,6 +208,8 @@ classify_change() {
 scans='^(CodeQL|Analyze \([a-z-]+\))$'
 # The check that says code scanning has reported on the head.
 scan_result='CodeQL'
+# Checks the ruleset doesn't require and the train waits for all the same.
+waited='^integration \(.+\)$'
 
 # Sets unawaited to the pattern of the code scanning checks whose pending state
 # doesn't hold the merge, and says so; sets scan_needed to 0 when the scan
@@ -296,11 +300,13 @@ wait_for_checks() {
                 if [[ -n "$failed" ]]; then
                     rerun_unstarted "$checks" || stop "failed checks: $failed"
                 fi
-                # What holds the merge while pending: a required check, or a
-                # code scanning one that scans something the PR changes.
-                pending="$(jq -r --arg skip "$unawaited" --arg scans "$scans" --argjson gate "$gate" \
+                # What holds the merge while pending: a required check, an
+                # integration job, or a code scanning check that scans
+                # something the PR changes.
+                pending="$(jq -r --arg skip "$unawaited" --arg scans "$scans" --arg waited "$waited" --argjson gate "$gate" \
                     '[.[] | select(.bucket == "pending" and (.name as $n
-                        | ($gate | index($n) != null) or (($n | test($scans)) and ($n | test($skip) | not))))]
+                        | ($gate | index($n) != null) or ($n | test($waited))
+                          or (($n | test($scans)) and ($n | test($skip) | not))))]
                      | length' <<<"$checks")"
                 missing=0
                 required=0
@@ -315,8 +321,8 @@ wait_for_checks() {
                     [[ "$bucket" == "pass" ]] || missing=1
                 fi
                 if [[ -z "$failed" && "$pending" == 0 && "$missing" == 0 && "$required" == 1 ]]; then
-                    running="$(jq -r --arg scans "$scans" \
-                        '[.[] | select(.bucket == "pending" and (.name | test($scans) | not)) | .name] | join(", ")' <<<"$checks")"
+                    running="$(jq -r --arg scans "$scans" --arg waited "$waited" \
+                        '[.[] | select(.bucket == "pending" and (.name | (test($scans) or test($waited)) | not)) | .name] | join(", ")' <<<"$checks")"
                     [[ -z "$running" ]] || step checks "not waiting for what the gates don't need: $running"
                     return 0
                 fi

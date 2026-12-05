@@ -57,9 +57,11 @@ To merge several PRs, use `just merge-train <pr-number> [<pr-number>...]`. It
 takes them in order: `just update-branch` if the PR is behind, a wait for its
 gates of up to 90 minutes (only the newest run of each workflow counts, so a
 run that a newer one replaced doesn't stop it), then `just merge`. The gates are
-the required check (`ci-ok`) and code scanning: `CodeQL` has to have reported
-and passed, and no `Analyze (<language>)` check may be pending. A check that is
-neither, such as the platform, image and integration jobs, doesn't hold the
+the required check (`ci-ok`), code scanning (`CodeQL` has to have reported
+and passed, and no `Analyze (<language>)` check may be pending) and the
+integration jobs (`integration (stores)` and `integration (demos)`, which test
+security behaviour end to end). A check that is none of these, the platform and
+image jobs, doesn't hold the
 merge while it is still running (the train names the ones it didn't wait for,
 and the push to `main` runs them again); one that has failed or was cancelled
 by then stops the train. With a merge

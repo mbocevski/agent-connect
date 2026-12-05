@@ -872,16 +872,54 @@ MAC_PENDING = {"name": "platforms / test (macos-arm64)", "bucket": "pending"}
 
 
 def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> None:
-    """The required check and code scanning are the gates; the push to main runs
-    the platform, image and integration jobs again."""
-    running = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pending"}]
+    """The required check, code scanning and the integration jobs are the gates;
+    the push to main runs the platform and image jobs again."""
+    running = [
+        *GREEN,
+        MAC_PENDING,
+        {"name": "image (relay, amd64)", "bucket": "pending"},
+        {"name": "integration (demos)", "bucket": "pass"},
+    ]
     train.prs(p1={"checks": [running]})
     result = train.run("1", timeout=0)
     assert result.returncode == 0, result.stderr
     assert (
         "checks: not waiting for what the gates don't need: "
-        "platforms / test (macos-arm64), integration (demos)"
+        "platforms / test (macos-arm64), image (relay, amd64)"
     ) in result.stdout
+    assert train.recipes() == ["merge 1"]
+
+
+@pytest.mark.parametrize("half", ["demos", "stores"])
+def test_a_running_integration_job_holds_the_merge(train: Train, half: str) -> None:
+    """It tests security behaviour end to end, the malicious relay among it."""
+    name = f"integration ({half})"
+    running = [*GREEN, MAC_PENDING, {"name": name, "bucket": "pending"}]
+    train.prs(p1={"checks": [running]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+def test_it_merges_once_the_integration_jobs_have_passed(train: Train) -> None:
+    waiting = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pending"}]
+    done = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pass"}]
+    train.prs(p1={"checks": [waiting, waiting, done]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.calls().count("sleep") == 2
+    assert "not waiting for what the gates don't need: platforms / test (macos-arm64)" in (
+        result.stdout
+    )
+    assert train.recipes() == ["merge 1"]
+
+
+def test_integration_jobs_the_change_doesnt_need_dont_hold_the_merge(train: Train) -> None:
+    skipped = [*GREEN, {"name": "integration (demos)", "bucket": "skipping"}]
+    train.prs(p1={"checks": [skipped]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 0, result.stderr
     assert train.recipes() == ["merge 1"]
 
 
