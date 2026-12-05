@@ -522,7 +522,7 @@ landed() {
 # keeps the PR out.
 serial_hint="merge it with the train without --batch, which tests it as a pull request"
 admit() {
-    local who paths
+    local who path changed=0 workflow=0
     who="$(gh pr view "$pr" --json isCrossRepository,author \
         --jq '[(.isCrossRepository | tostring), (.author.is_bot | tostring), (.author.login // "")] | @tsv' 2>/dev/null)" \
         || stop_batch "couldn't read where #$pr comes from"
@@ -537,13 +537,19 @@ admit() {
         || { show_log; stop_batch "couldn't fetch main and the branch of #$pr"; }
     [[ "$(git rev-parse "refs/remotes/$remote/$branch")" == "$head" ]] \
         || stop_batch "the branch of #$pr is not at the head GitHub reports (${head:0:12})"
-    # --no-renames lists both paths of a rename.
-    paths="$(git diff --no-renames --name-only "refs/remotes/$remote/main...$head" 2>/dev/null)" \
+    # --no-renames lists both paths of a rename. -z gives each path as it is,
+    # ended by a NUL: without it git puts a path with a non-ASCII byte, a quote,
+    # a backslash or a control character in quotes, and it would no longer
+    # start with `.github/`.
+    git diff --no-renames --name-only -z "refs/remotes/$remote/main...$head" >/dev/null 2>&1 \
         || stop_batch "couldn't list what #$pr changes"
-    [[ -n "$paths" ]] || stop_batch "#$pr changes nothing"
-    if grep -q '^\.github/' <<<"$paths"; then
-        stop_batch "#$pr changes files under .github/ and can't be part of a batch; $serial_hint"
-    fi
+    while IFS= read -r -d '' path; do
+        changed=1
+        [[ "$path" != .github/* ]] || workflow=1
+    done < <(git diff --no-renames --name-only -z "refs/remotes/$remote/main...$head" 2>/dev/null)
+    [[ "$changed" == 1 ]] || stop_batch "#$pr changes nothing"
+    [[ "$workflow" == 0 ]] \
+        || stop_batch "#$pr changes files under .github/ and can't be part of a batch; $serial_hint"
 }
 
 # Waits for the gates of each PR of the batch on its own head, and records that

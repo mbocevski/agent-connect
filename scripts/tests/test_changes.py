@@ -113,6 +113,34 @@ def test_the_generated_docs_are_the_ones_gen_reference_writes() -> None:
     assert written == set(ch.GENERATED_DOCS)
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize(
+    "name",
+    ["docs/r\u00e9.md", 'docs/a"b.md', "docs/tab\tx.md", "docs/back\\slash.md", "r\u00e9.md"],
+    ids=["non-ascii", "quote", "tab", "backslash", "root"],
+)
+def test_a_path_git_lists_in_quotes_runs_everything(tmp_path: Path, name: str) -> None:
+    """`git diff --name-only` puts such a path in quotes, so no rule places it:
+    a document with an unusual name is tested as code, never the other way round."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def git(*args: str) -> str:
+        done = subprocess.run(
+            ["git", *args], cwd=tmp_path, env=env, check=True, capture_output=True, text=True
+        )
+        return done.stdout
+
+    git("init", "-q")
+    (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / name).write_text("x\n", encoding="utf-8")
+    git("add", "-A")
+    listed = git("diff", "--cached", "--no-renames", "--name-only").splitlines()
+    assert len(listed) == 1
+    assert listed[0].startswith('"')
+    assert ran(*listed) == set(JOBS)
+
+
 def test_an_unknown_path_runs_everything() -> None:
     assert ran("brand-new-dir/file.txt") == set(JOBS)
     assert ran("docs/api.md", "mystery") == set(JOBS)

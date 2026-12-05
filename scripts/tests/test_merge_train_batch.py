@@ -587,7 +587,18 @@ def test_a_bots_pr_cant_be_part_of_a_batch(world: World, fields: dict[str, Any])
 
 @pytest.mark.parametrize(
     "file",
-    [".github/workflows/ci.yml", ".github/actions/x/action.yml", ".github/required-checks.txt"],
+    [
+        ".github/workflows/ci.yml",
+        ".github/actions/x/action.yml",
+        ".github/required-checks.txt",
+        # git puts these in quotes when it lists them one per line.
+        ".github/workflows/r\u00e9.yml",
+        '.github/workflows/a"b.yml',
+        ".github/workflows/tab\tx.yml",
+        ".github/workflows/back\\slash.yml",
+        ".github/workflows/line\nbreak.yml",
+    ],
+    ids=["workflow", "action", "file", "non-ascii", "quote", "tab", "backslash", "newline"],
 )
 def test_a_pr_that_changes_github_files_cant_be_part_of_a_batch(world: World, file: str) -> None:
     world.prs(1, 2, files={2: (file, "x\n")})
@@ -597,8 +608,13 @@ def test_a_pr_that_changes_github_files_cant_be_part_of_a_batch(world: World, fi
     _nothing_happened(world)
 
 
-def test_a_file_that_only_looks_like_one_under_github_is_no_reason(world: World) -> None:
-    world.prs(1, files={1: ("docs/.github-notes.md", "x\n")})
+@pytest.mark.parametrize(
+    "file",
+    ["docs/.github-notes.md", "docs/.github/notes.md", ".githubx/r\u00e9.md", "x\n.github/y.md"],
+    ids=["name", "nested", "other-directory", "after-a-newline"],
+)
+def test_a_file_that_only_looks_like_one_under_github_is_no_reason(world: World, file: str) -> None:
+    world.prs(1, files={1: (file, "x\n")})
     result = world.train("--batch", "1")
     assert result.returncode == 0, result.stderr
     assert world.merged() == ["1"]
