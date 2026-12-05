@@ -2,6 +2,12 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Local debug builds keep line tables only, as CI's test-build-profile does:
+# backtraces keep their lines, links are faster and target directories much
+# smaller. Your own CARGO_PROFILE_DEV_DEBUG wins; in CI each job decides (the
+# Rust coverage job keeps Cargo's default, `true`).
+export CARGO_PROFILE_DEV_DEBUG := env("CARGO_PROFILE_DEV_DEBUG", if env("CI", "") == "" { "line-tables-only" } else { "true" })
+
 # Coverage gates (see TESTING.md)
 cov_core := "90"
 cov_runtime := "90"
@@ -63,7 +69,7 @@ licences:
     uv run --no-project python scripts/check_licences.py target/licences/report.json
 
 # Fast test tier (< 60 s): unit, property, contract
-test: test-rust test-py contract
+test: contract test-rust test-py
 
 test-rust:
     cargo nextest run --workspace --exclude agentconnect-core-py --locked
@@ -243,8 +249,8 @@ docs-check base="origin/main":
 docs-gen:
     uv run --all-packages --frozen python scripts/gen_reference.py
 
-# Everything PR CI runs
-ci: lint test cov changelog-check docs-check
+# Everything PR CI runs (coverage runs both test suites)
+ci: lint contract cov changelog-check docs-check
 
 # Run the relay locally (AC_RELAY_ADDR, default 127.0.0.1:8080)
 relay:
