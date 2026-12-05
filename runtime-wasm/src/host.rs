@@ -4,8 +4,12 @@
 //! IndexedDB would leave the database it protects unreadable, and a
 //! connection could commit the member to state it can't keep. So the host
 //! connects to the relay, and opens storage (the browser storage, phase
-//! 4a, opens through here too), only while the keystore has no unflushed
-//! writes.
+//! 4a, will open through here too), only while the keystore has no
+//! unflushed writes.
+//!
+//! The gate keeps the runtime from getting ahead of its own keys. It is a
+//! check inside the runtime, not a boundary: page code can call the
+//! transport, or read the keystore's records, without it (SPEC §12).
 
 use std::sync::Arc;
 
