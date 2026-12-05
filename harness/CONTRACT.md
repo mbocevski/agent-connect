@@ -10,7 +10,19 @@ stay as they are and every runtime runs them.
 - **The harness scenarios** (`harness/tests`). Each runs once per host:
   - `daemon`: the Python runtime as `agentconnectd` runs it;
   - `embedded`: the Python runtime under the SDK's embedded host;
-  - `rust`: the Rust runtime.
+  - `rust`: the Rust runtime;
+  - `browser`: the Rust runtime as WebAssembly, a browser member (ADR-011
+    phase 4). Every scenario is expected to fail on it
+    (`BrowserRuntimeMissingError`, strict) until the browser member runs it,
+    so one that starts passing as phases 2 and 4 land shows up, and its mark
+    comes off. In the fast tier it will run as WebAssembly in Node, on a test
+    storage without OPFS.
+
+  A smaller set runs in a headless browser (`just test-browser`,
+  `harness/browser/tests`), outside `just test`: runtime-wasm in Chromium,
+  Firefox and WebKit against the harness relay, today the relay link over
+  the browser's WebSocket, the transport's refusals and the keystore on
+  real IndexedDB. The real OPFS storage joins it with the browser storage.
 
 - **The contract tests in `daemon/tests`**, the `[contract]` table of
   [`daemon/tests/contract.toml`](../daemon/tests/contract.toml). Each takes

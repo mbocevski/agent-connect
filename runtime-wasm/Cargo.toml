@@ -22,6 +22,7 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 js-sys.workspace = true
 openmls = { workspace = true, features = ["js"] }
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
@@ -40,6 +41,7 @@ web-sys = { workspace = true, features = [
     "Response",
     "WebSocket",
 ] }
+zeroize.workspace = true
 
 [features]
 # The exports tests/transport.mjs drives: test builds only, never the
@@ -47,11 +49,11 @@ web-sys = { workspace = true, features = [
 testing = []
 
 [package.metadata.cargo-shear]
-# Here for their features only, which no code names: getrandom's `wasm_js`
-# selects the browser's randomness for every crate that asks getrandom, and
-# OpenMLS's `js` reads the time from the browser (`SystemTime::now()`
-# panics on this target).
-ignored = ["getrandom", "openmls"]
+# Here for its feature only, which no code names: OpenMLS's `js` reads the
+# time from the browser (`SystemTime::now()` panics on this target).
+# (getrandom's `wasm_js` selects the browser's randomness for every crate
+# that asks getrandom; the keystore's randomness check uses it too.)
+ignored = ["openmls"]
 
 [lints]
 workspace = true

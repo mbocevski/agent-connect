@@ -1,0 +1,122 @@
+//! The browser host's gate (ADR-011 phase 4b): what it may do only once its
+//! keys are durable. The browser keystore writes behind
+//! ([`BrowserKeyStore::flush`]); a database key that never reached
+//! IndexedDB would leave the database it protects unreadable, and a
+//! connection could commit the member to state it can't keep. So the host
+//! connects to the relay, and opens storage (the browser storage, phase
+//! 4a, will open through here too), only while the keystore has no
+//! unflushed writes.
+//!
+//! The gate keeps the runtime from getting ahead of its own keys. It is a
+//! check inside the runtime, not a boundary: page code can call the
+//! transport, or read the keystore's records, without it (SPEC §12).
+
+use std::sync::Arc;
+
+use agentconnect_core::Instance;
+use agentconnect_core::clock::Clock;
+use agentconnect_runtime::backoff::Backoff;
+use agentconnect_runtime::relay::{RelayError, RelayLink, RelayRest};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::keystore::BrowserKeyStore;
+use crate::transport::{BrowserTimer, BrowserTransport};
+
+/// Why the host refused.
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    /// The keystore has changes that aren't in IndexedDB yet: flush it.
+    #[error("the keystore has unflushed writes: flush it first")]
+    Unflushed,
+    /// The relay client refused (a bad relay URL).
+    #[error(transparent)]
+    Relay(#[from] RelayError),
+}
+
+/// A browser member's host: its keystore, and what depends on it.
+#[derive(Debug)]
+pub struct BrowserHost {
+    keys: Arc<BrowserKeyStore>,
+}
+
+impl BrowserHost {
+    /// A host over `keys`.
+    #[must_use]
+    pub fn new(keys: Arc<BrowserKeyStore>) -> Self {
+        Self { keys }
+    }
+
+    /// The keystore.
+    #[must_use]
+    pub fn keys(&self) -> &BrowserKeyStore {
+        &self.keys
+    }
+
+    /// Whether everything the keystore holds is durable.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Unflushed`] otherwise.
+    pub fn ready(&self) -> Result<(), HostError> {
+        if self.keys.has_unflushed_writes() {
+            return Err(HostError::Unflushed);
+        }
+        Ok(())
+    }
+
+    /// The relay link (see [`RelayLink::new`]), once the keys are durable.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Unflushed`], or the link's own refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relay_link(
+        &self,
+        url: impl Into<String>,
+        host: impl Into<String>,
+        instance: Arc<Instance>,
+        clock: Arc<dyn Clock>,
+        backoff: Backoff,
+        frames: mpsc::Sender<Value>,
+    ) -> Result<RelayLink<BrowserTransport, BrowserTimer>, HostError> {
+        self.ready()?;
+        Ok(RelayLink::new(
+            url,
+            host,
+            instance,
+            clock,
+            Arc::new(BrowserTimer),
+            Arc::new(BrowserTransport),
+            backoff,
+            frames,
+        )?)
+    }
+
+    /// Signed REST calls to the relay (see [`RelayRest::new`]), once the
+    /// keys are durable.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Unflushed`], or the client's own refusal.
+    pub fn relay_rest(
+        &self,
+        base: &str,
+        host: impl Into<String>,
+        instance: Arc<Instance>,
+        clock: Arc<dyn Clock>,
+        last_ts: u64,
+    ) -> Result<RelayRest<BrowserTransport, BrowserTimer>, HostError> {
+        self.ready()?;
+        Ok(RelayRest::new(
+            base,
+            host,
+            instance,
+            clock,
+            Arc::new(BrowserTimer),
+            Arc::new(BrowserTransport),
+            last_ts,
+            None,
+        )?)
+    }
+}

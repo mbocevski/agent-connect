@@ -1,0 +1,50 @@
+# The browser member's headless-browser set (ADR-011 phase 4, the harness's
+# browser host): runtime-wasm in headless Chromium, Firefox and WebKit against
+# the harness relay (just test-browser). Called from nightly.yml; also runs on
+# a pull request that changes the set itself, and on demand. Non-gating, and not part of the
+# PR pipeline's required checks.
+#
+# Playwright comes from the `browser` dependency group, its version locked
+# (and its wheel hash-checked) in uv.lock; it downloads the browser builds
+# that version names from its CDN over HTTPS. Nothing checks a digest of those
+# archives: accepted, since this runs test code only, with a read-only token
+# and no secrets.
+name: browser-tests
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "harness/browser/**"
+      - "scripts/browser-tests.sh"
+      - ".github/workflows/browser-tests.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  UV_FROZEN: "1"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: just,wasm-bindgen@0.2.129
+      # The system libraries Chromium needs, from the runner's apt sources.
+      - run: uv run --all-packages --group browser playwright install-deps chromium firefox webkit
+      - run: just test-browser

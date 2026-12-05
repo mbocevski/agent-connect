@@ -155,10 +155,12 @@ def describe_tasks(loop: asyncio.AbstractEventLoop) -> str:
 
 
 #: The runtimes a scenario runs on: the Python runtime under ``agentconnectd``
-#: (``daemon``) and under the embedded SDK (``embedded``), and the Rust runtime
-#: ADR-011 ports it to (``rust``). Every scenario is expected to fail on
-#: ``rust`` until its path is ported (harness/CONTRACT.md).
-HOSTS = ("daemon", "embedded", "rust")
+#: (``daemon``) and under the embedded SDK (``embedded``), the Rust runtime
+#: ADR-011 ports it to (``rust``), and that runtime as WebAssembly, a browser
+#: member (``browser``). Every scenario is expected to fail on ``rust`` until
+#: its path is ported, and on ``browser`` until the browser member runs it
+#: (harness/CONTRACT.md).
+HOSTS = ("daemon", "embedded", "rust", "browser")
 
 
 class RustRuntimeMissingError(NotImplementedError):
@@ -167,6 +169,14 @@ class RustRuntimeMissingError(NotImplementedError):
 
     def __init__(self) -> None:
         super().__init__("ADR-011: the Rust runtime isn't built yet")
+
+
+class BrowserRuntimeMissingError(NotImplementedError):
+    """The ``browser`` host has no runtime yet (ADR-011, phase 4): a scenario
+    on it fails with this, which the plugin expects (``xfail``, strict)."""
+
+    def __init__(self) -> None:
+        super().__init__("ADR-011: the browser member isn't built yet")
 
 
 class EmbeddedTap(RecordingAdapter):
@@ -628,6 +638,8 @@ class Cluster:
         otherwise. ``options`` adds Options seams to each start."""
         if (host or self.host) == "rust":
             raise RustRuntimeMissingError
+        if (host or self.host) == "browser":
+            raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
