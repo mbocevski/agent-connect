@@ -806,7 +806,9 @@ pub fn widens(before: &Value, after: &Value, spec: &KindSpec) -> bool {
 
 // -- canonical JSON and the hashes --------------------------------------------------
 
-fn sorted(value: &Json) -> Json {
+/// `value` with every object's members sorted by key, at every depth
+/// (`sort_keys=True`).
+pub(crate) fn sorted(value: &Json) -> Json {
     match value {
         Json::Array(items) => Json::Array(items.iter().map(sorted).collect()),
         Json::Object(members) => {
