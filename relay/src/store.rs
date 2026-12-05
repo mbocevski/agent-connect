@@ -64,7 +64,7 @@ pub struct Limits {
     /// Bytes per mailbox that only handshake messages (`commit` and
     /// `proposal` envelopes) may use once their part is full (ADR-013 B,
     /// SPEC §8.3): one group holds at most half of it, and one committer
-    /// at most half of its group's share.
+    /// at most a quarter, over all the groups it shares with the mailbox.
     pub handshake_reserve_bytes: u64,
     /// Maximum queued bytes per mailbox for traffic from non-members:
     /// Welcomes, join requests, knocks, and the traffic of a group the

@@ -739,22 +739,58 @@ async fn a_looping_committer_fills_only_its_share_of_the_reserve() {
 async fn one_group_cannot_take_another_groups_share_of_the_reserve() {
     let probe = Harness::start().await;
     let size = commit_size(&probe.client(9).await, &fresh_id()) + 16;
-    // A group's share holds two commits, one per committer.
+    // A group's share holds two commits, a committer's one.
     let h = reserve_harness(size, 4).await;
     let mut a = h.client(1).await;
     let b = h.client(2).await;
     let mut c = h.client(3).await;
-    let busy = make_group(&mut a, &[&b, &c]).await;
-    let other = make_group(&mut a, &[&b]).await;
+    let mut d = h.client(4).await;
+    let mut e = h.client(5).await;
+    let busy = make_group(&mut a, &[&b, &c, &d]).await;
+    let other = make_group(&mut e, &[&b]).await;
     fill(&mut a, &busy, 30).await;
-    fill(&mut a, &other, 30).await;
+    fill(&mut e, &other, 30).await;
     commit_now(&h, &mut a, &busy).await;
     commit_now(&h, &mut c, &busy).await;
-    // The busy group's share is full: a third committer's commit there would
-    // be dropped, but the other group still has its own share.
-    let elsewhere = commit_now(&h, &mut a, &other).await;
+    // The busy group's share is full: a third committer's commit there is
+    // dropped though its own share is free, and the other group still has
+    // its share.
+    let third = commit_now(&h, &mut d, &busy).await;
+    let elsewhere = commit_now(&h, &mut e, &other).await;
     let ids = queued_ids(&queued(&h, &b.mailbox).await);
+    assert!(!ids.contains(&third["msg_id"].as_str().unwrap().to_owned()));
     assert!(ids.contains(&elsewhere["msg_id"].as_str().unwrap().to_owned()));
+}
+
+#[tokio::test]
+async fn one_member_in_several_groups_cannot_take_another_groups_reserve() {
+    let probe = Harness::start().await;
+    let size = commit_size(&probe.client(9).await, &fresh_id()) + 16;
+    // Each committer's share holds one commit, over all its groups.
+    let h = reserve_harness(size, 4).await;
+    let mut a = h.client(1).await;
+    let b = h.client(2).await;
+    let mut c = h.client(3).await;
+    let mut groups = Vec::new();
+    for _ in 0..4 {
+        groups.push(make_group(&mut a, &[&b]).await);
+    }
+    let honest = make_group(&mut c, &[&b]).await;
+    fill(&mut a, &groups[0], 30).await;
+    fill(&mut a, &groups[1], 30).await;
+    // One commit in each of a's four groups: without the bound over groups,
+    // each would take a quarter of b's reserve.
+    for g in &groups {
+        commit_now(&h, &mut a, g).await;
+    }
+    let theirs = commit_now(&h, &mut c, &honest).await;
+    let q = queued(&h, &b.mailbox).await;
+    assert!(queued_ids(&q).contains(&theirs["msg_id"].as_str().unwrap().to_owned()));
+    assert!(
+        !q.iter()
+            .any(|e| is_marker(e) && e["group_id"] == honest.as_str()),
+        "the honest group lost nothing"
+    );
 }
 
 #[tokio::test]

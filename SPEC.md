@@ -1659,7 +1659,8 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     so its group traffic moves to the group part.
   - Handshake reserve: 16 MiB per mailbox, apart from both parts, that only
     handshake messages may use (overflow below). One group holds at most
-    half of it, and one committer at most half of its group's share.
+    half of it, and one committer at most a quarter, over all the groups it
+    shares with the mailbox.
   - Per-mailbox send rate: 50 messages per second
   - New groups: 100 per mailbox per 24 hours, 500 per creation key per
     idle period, 100,000 held in all
@@ -1711,8 +1712,11 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   reserve of 16 MiB that only handshake messages (`commit` and `proposal`
   envelopes, told apart by the envelope's `kind`) may use. A handshake
   message that doesn't fit its part is queued in the reserve if the
-  mailbox's reserve, its group's half of it, and its sender's half of that
-  share all have room; otherwise it is dropped like any other message.
+  mailbox's reserve, its group's half of it, and its sender's quarter of
+  it, counted over every group the sender shares with the mailbox, all
+  have room; otherwise it is dropped like any other message. Counting the
+  sender's share over its groups keeps one member who shares several
+  groups with a mailbox from filling its reserve, a group at a time.
   The marker's `lost` is `application` while the episode has dropped only
   application messages, and `handshake` once it has dropped a handshake
   message; an episode that reported `application` and then drops a

@@ -550,9 +550,10 @@ async fn has_room(
 
 /// True if `size` more bytes of `sender`'s handshake message in `group_id`
 /// fit `mailbox`'s handshake reserve: within the reserve, within the
-/// group's share of it (half) and within the committer's share of that
-/// (half again), so neither a busy group nor a looping committer can take
-/// it all (ADR-013 B).
+/// group's share of it (half), and within the committer's share (a
+/// quarter), counted over all the groups it shares with the mailbox, so
+/// neither a busy group nor one committer, in a loop or across several
+/// groups, can take it all (ADR-013 B).
 async fn has_reserve_room(
     tx: &mut SqliteConnection,
     mailbox: &str,
@@ -567,8 +568,8 @@ async fn has_reserve_room(
     }
     let used = counter(
         tx,
-        "SELECT bytes FROM reserve_usage WHERE mailbox = ? AND group_id = ? AND sender = ?",
-        &[mailbox, group_id, sender],
+        "SELECT COALESCE(SUM(bytes), 0) FROM reserve_usage WHERE mailbox = ? AND sender = ?",
+        &[mailbox, sender],
         None,
     )
     .await?;

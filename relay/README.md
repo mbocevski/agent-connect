@@ -55,7 +55,7 @@ argument is refused (exit 2).
 | `AC_RELAY_TRUSTED_PROXIES` | none | Comma-separated address blocks (`127.0.0.1/32`, `::1`) of the reverse proxies whose header is believed. Blocks broader than /8 (IPv4) or /32 (IPv6) are refused. Needs `AC_RELAY_CLIENT_IP_HEADER`. |
 | `AC_RELAY_PROXY_HOPS` | `1` | How many proxies append to the header. Walking from the right through at most this many entries, the client is the first one that isn't in `AC_RELAY_TRUSTED_PROXIES`, else the entry this many places from the right. Above 1, list every hop's address in `AC_RELAY_TRUSTED_PROXIES`, not just the connecting proxy: an unlisted hop is taken for the client and every client behind it shares its limits (the relay logs a warning once). Needs `AC_RELAY_CLIENT_IP_HEADER`. |
 | `AC_RELAY_QUEUE_BYTES` | `67108864` (64 MiB) | Per-mailbox queue for group traffic (below). |
-| `AC_RELAY_HANDSHAKE_RESERVE_BYTES` | `16777216` (16 MiB) | Per-mailbox reserve that only commits and proposals may use once their part is full; one group holds at most half of it, and one committer at most half of its group's share (below). |
+| `AC_RELAY_HANDSHAKE_RESERVE_BYTES` | `16777216` (16 MiB) | Per-mailbox reserve that only commits and proposals may use once their part is full; one group holds at most half of it, and one committer at most a quarter, over all its groups (below). |
 | `AC_RELAY_NON_MEMBER_QUEUE_BYTES` | `16777216` (16 MiB) | Per-mailbox queue for traffic from non-members, kept apart from the 64 MiB queue for group traffic (below). |
 | `AC_RELAY_SENDER_BUDGET_BYTES` | `134217728` (128 MiB) | Bytes of undelivered messages one sender may have stored, and half of it in one group. Each payload counts once, however many mailboxes it goes to, until the last of them acks it, is removed from the group, or it expires. |
 | `AC_RELAY_STORAGE_HIGH_WATER_BYTES` | `4294967296` (4 GiB) | Storage high-water mark, in bytes of database pages in use. Set it below the free space of the database's volume, less the 64 MiB reserve for commits that add nobody and room for the WAL and a migration. |
@@ -458,8 +458,9 @@ nothing else: no door key, no listing, no card text.
   its part goes to the mailbox's handshake reserve
   (`AC_RELAY_HANDSHAKE_RESERVE_BYTES`, ADR-013), which application
   messages can't use. One group holds at most half of the reserve, and one
-  committer at most half of its group's share, so a busy group or a
-  committer in a loop can't take it all. A member whose application share
+  committer at most a quarter, counted over all the groups it shares with
+  the mailbox, so neither a busy group nor a committer, in a loop or across
+  several groups, can take it all. A member whose application share
   overflowed still gets every commit, in order, and stays in step.
 - A recipient without room gets one `queue_overflow` frame per overflow
   episode, and an episode is per (mailbox, part, group), so every group
