@@ -10,9 +10,10 @@
 //! the agent's `send_failed` for its own send. The events are handed to the
 //! adapters after the transaction commits.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::inbound::{BoxFuture, Failure};
+use crate::pyjson::Json;
 
 /// A held item, as the store keeps it (`held_items`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +110,7 @@ pub trait Holding {
         group_id: &str,
         kind: &str,
         cause: &str,
-        data: &Value,
+        data: &Json,
     ) -> Result<Option<Value>, Failure>;
 
     /// Wake the held-items timer.
@@ -135,18 +136,31 @@ fn task_holds<H: Holding + ?Sized>(host: &H, item: &Held) -> Result<Vec<Held>, F
         .collect())
 }
 
-/// A held item's event data: metadata only, the human reads the content
-/// with the human token (`_held_event`).
-fn held_event(item: &Held) -> Value {
-    json!({
-        "hold_id": item.hold_id,
-        "direction": item.direction,
-        "sender": item.sender,
-        "msg_id": item.msg_id,
-        "size": item.size,
-        "expires_at": item.expires_at,
-        "message_kind": item.kind,
-    })
+fn object(members: Vec<(&str, Json)>) -> Json {
+    Json::Object(
+        members
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
+fn text(value: &str) -> Json {
+    Json::String(value.to_owned())
+}
+
+/// A held item's event data, its keys in the Python's order: metadata
+/// only, the human reads the content with the human token (`_held_event`).
+fn held_event(item: &Held) -> Json {
+    object(vec![
+        ("hold_id", text(&item.hold_id)),
+        ("direction", text(&item.direction)),
+        ("sender", text(&item.sender)),
+        ("msg_id", text(&item.msg_id)),
+        ("size", Json::Number(item.size.into())),
+        ("expires_at", Json::Number(item.expires_at.into())),
+        ("message_kind", text(&item.kind)),
+    ])
 }
 
 /// The body of [`drop_hold`], inside its transaction.
@@ -182,7 +196,11 @@ fn drop_in_tx<H: Holding + ?Sized>(
         events.extend(host.record(&item.group_id, "held_expired", &cause, &held_event(item))?);
     }
     if item.direction == "out" {
-        let data = json!({"msg_id": item.msg_id, "hold_id": item.hold_id, "code": code});
+        let data = object(vec![
+            ("msg_id", text(&item.msg_id)),
+            ("hold_id", text(&item.hold_id)),
+            ("code", text(code)),
+        ]);
         let cause = format!("hold={}/{status}", item.hold_id);
         events.extend(host.record(&item.group_id, "send_failed", &cause, &data)?);
     }

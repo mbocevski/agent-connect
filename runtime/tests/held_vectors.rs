@@ -10,6 +10,7 @@ use std::path::Path;
 
 use agentconnect_runtime::held::{self, Held, Holding};
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::{Value, json};
 
 /// The Python generator's stand-in engine.
@@ -55,22 +56,6 @@ fn held_of(v: &Value) -> Held {
         task_id: v["task_id"].as_str().map(str::to_owned),
         inbox_seq: v["inbox_seq"].as_i64(),
         expires_at: v["expires_at"].as_i64().unwrap(),
-    }
-}
-
-/// Python's `json.dumps(data, sort_keys=True)`.
-fn dumps_sorted(v: &Value) -> String {
-    match v {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let members: Vec<String> = keys
-                .into_iter()
-                .map(|k| format!("{}: {}", json!(k), dumps_sorted(&map[k])))
-                .collect();
-            format!("{{{}}}", members.join(", "))
-        }
-        other => other.to_string(),
     }
 }
 
@@ -150,11 +135,12 @@ impl Holding for Engine<'_> {
         group_id: &str,
         kind: &str,
         cause: &str,
-        data: &Value,
+        data: &Json,
     ) -> Result<Option<Value>, Failure> {
+        // Unsorted: the event's text keeps the Python's key order.
         self.call(format!(
             "record:{group_id}:{kind}:{cause}:{}",
-            dumps_sorted(data)
+            pyjson::dumps(data)
         ))?;
         if self.listed("known_events", cause) {
             return Ok(None);

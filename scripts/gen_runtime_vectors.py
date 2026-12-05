@@ -6272,7 +6272,7 @@ def _held_case(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
         inbox[str(seq)] = state
 
     def record(group_id: str, kind: str, cause: str, data: dict[str, Any]) -> Any:
-        call(f"record:{group_id}:{kind}:{cause}:{json.dumps(data, sort_keys=True)}")
+        call(f"record:{group_id}:{kind}:{cause}:{json.dumps(data)}")
         if cause in case["known_events"]:
             return None
         return {"kind": kind, "cause": cause}
