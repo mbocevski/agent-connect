@@ -67,6 +67,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        # No cache on a release's path, however the run was started: the
+        # default restores what other runs on `main` saved.
+        with:
+          enable-cache: false
       - run: rustup show active-toolchain || rustup toolchain install
       - name: Reproducible build environment
         run: |
