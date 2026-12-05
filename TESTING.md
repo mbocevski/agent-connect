@@ -73,6 +73,14 @@ doesn't start the heavy jobs.
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
 
+**Python versions.** The `python` job runs on 3.12, 3.13, 3.14 and 3.15.
+Coverage, with its gate and ratchet, is measured on 3.14 only (`just cov-py`);
+the others run the same tests without it (`just test-py`).
+
+In a pull request's runs, a matrix stops its other jobs once one fails
+(`fail-fast`), and a newer push cancels the run before it. Pushes to `main`,
+the nightly run and releases run every job to the end.
+
 A docs-only pull request therefore runs `changes`, `lint`, `quick-checks` (its
 `changelog`, `docs` and `hygiene` steps) and `ci-ok`, and nothing else. Its `lint` job also skips
 `uv sync` and the hooks for code (ruff, ty, rustfmt, Clippy, rustdoc, cargo

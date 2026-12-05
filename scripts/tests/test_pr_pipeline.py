@@ -1,0 +1,54 @@
+"""The pull-request pipeline: which Python version measures coverage, and which
+runs stop early (TESTING.md)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+#: Workflows a pull request runs. ``platform-tests`` is called by ``ci`` and by
+#: the nightly run; ``repro`` by pull requests, pushes and releases.
+PULL_REQUEST = ("ci.yml", "platform-tests.yml", "repro.yml", "isolation-hosts.yml")
+
+
+def _text(name: str) -> str:
+    return (WORKFLOWS / name).read_text(encoding="utf-8")
+
+
+def test_coverage_is_measured_on_one_python_version_and_the_others_only_test() -> None:
+    job = _text("ci.yml").split("\n  python:\n", 1)[1].split("\n  quick-checks:", 1)[0]
+    assert 'python: ["3.12", "3.13", "3.14", "3.15"]' in job
+    assert "- if: matrix.python == '3.14'\n        run: just cov-py\n" in job
+    assert "- if: matrix.python != '3.14'\n        run: just test-py\n" in job
+
+
+@pytest.mark.parametrize("name", PULL_REQUEST)
+def test_a_matrix_stops_early_only_in_a_pull_requests_run(name: str) -> None:
+    settings = re.findall(r"^ +fail-fast: (.*)$", _text(name), re.MULTILINE)
+    assert settings
+    assert set(settings) == {"${{ github.event_name == 'pull_request' }}"}
+
+
+@pytest.mark.parametrize("name", ["nightly.yml", "release.yml"])
+def test_nightly_and_release_matrices_run_to_the_end(name: str) -> None:
+    assert set(re.findall(r"^ +fail-fast: (.*)$", _text(name), re.MULTILINE)) == {"false"}
+
+
+@pytest.mark.parametrize("name", ["ci.yml", "repro.yml", "isolation-hosts.yml"])
+def test_a_newer_push_cancels_a_pull_requests_run_and_nothing_cancels_main(name: str) -> None:
+    block = re.search(r"^concurrency:\n((?:  .*\n)+)", _text(name), re.MULTILINE)
+    assert block, name
+    cancel = re.search(r"cancel-in-progress: (.*)", block[1])
+    assert cancel
+    expected = (
+        "${{ github.ref != 'refs/heads/main' }}"
+        if name == "ci.yml"
+        else "${{ github.event_name == 'pull_request' }}"
+    )
+    assert cancel[1] == expected
+    if name != "ci.yml":
+        # Outside pull requests every run has its own group: none waits for another.
+        assert "|| github.run_id }}" in block[1]

@@ -31,6 +31,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels its run. Nothing else is cancelled or
+# queued: every other run, a release's call included, has a group of its own.
+concurrency:
+  group: repro-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   UV_FROZEN: "1"
@@ -44,7 +50,7 @@ jobs:
   build:
     name: build (${{ matrix.arch }}-${{ matrix.attempt }})
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         arch: [x86_64, aarch64]
         attempt: [a, b]
@@ -106,7 +112,7 @@ jobs:
     name: compare (${{ matrix.arch }})
     needs: build
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         arch: [x86_64, aarch64]
     runs-on: ubuntu-24.04
