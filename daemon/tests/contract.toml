@@ -799,6 +799,7 @@
 "test_store.py::test_an_invite_from_before_replica_invites_is_a_plain_one" = "uses Store from agentconnect.store"
 "test_store.py::test_an_update_keeps_a_live_tasks_requester_past_the_hop_memory" = "uses Store from agentconnect.store"
 "test_store.py::test_attempts_are_counted_per_key_and_forgotten" = "uses Store from agentconnect.store"
+"test_store.py::test_deleting_a_groups_data_forgets_its_succession_votes" = "uses Store from agentconnect.store"
 "test_store.py::test_events_are_kept_for_their_retention_and_bounded" = "uses Store from agentconnect.store"
 "test_store.py::test_events_are_notified_per_adapter" = "uses Store from agentconnect.store"
 "test_store.py::test_existing_groups_follow_the_config_after_the_upgrade" = "uses Store from agentconnect.store"

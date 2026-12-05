@@ -1633,7 +1633,8 @@ class Store:
 
     def delete_group_data(self, group_id: str) -> None:
         """Forget a group's members, cards, safety settings, held messages,
-        join approvals and per-group keys (:data:`GROUP_KEYS`); its held
+        succession votes, join approvals and per-group keys
+        (:data:`GROUP_KEYS`); its held
         inbox rows are dropped. Audit rows, transcript entries and the ended
         connections rules made stay until their retention ends (the human's
         ``approvals list``), and so do the approvals those connections name;
@@ -1659,6 +1660,8 @@ class Store:
                 "sas_answered",
                 "sas_sent",
                 "sas_warnings",
+                # Signed votes naming the voter and both owners.
+                "succession_votes",
             ):
                 db.execute(f"DELETE FROM {table} WHERE group_id = ?", (group_id,))  # noqa: S608
             db.execute(
