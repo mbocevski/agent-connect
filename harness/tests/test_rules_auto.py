@@ -580,28 +580,33 @@ async def test_a_delivery_that_meets_an_ending_connection_on_its_way_out_is_drop
     """The check on the way to the adapter, for a pending row the end's own
     sweep didn't see: it is dropped there, not handed over.
 
-    The drop signals no change, so the wait for it polls and lets retries run.
-    ``late`` holds the worker between its retry and the drop until the wait is
-    already under way, as a slow relay can."""
+    The mark lands while the worker backs off from a hand-over the adapter
+    refused. The drop signals no change, so the wait for it polls, and lets
+    that backoff run. ``late`` holds the worker between its backoff and the
+    drop until the wait is already under way, as a slow relay can."""
     a, b, gid = await _connected_by_rule(cluster, monkeypatch)
     monkeypatch.setattr(a.daemon.rules, "end_due", lambda: None)  # no sweep of its own
-    gate = asyncio.Event()
+    msg_id = await _pending_from_bob(a, b, gid)
+    # Pending is not yet tried: the worker must be past its first hand-over.
+    await cluster.until_passing(lambda: a.adapter.retry_next < 1_000_000)
+    held, gate = asyncio.Event(), asyncio.Event()
     if late:
         release = a.daemon._release
 
-        async def held(group_id: str) -> None:
+        async def hold(group_id: str) -> None:
+            held.set()
             await gate.wait()
             await release(group_id)
 
-        monkeypatch.setattr(a.daemon, "_release", held)
-    msg_id = await _pending_from_bob(a, b, gid)
+        monkeypatch.setattr(a.daemon, "_release", hold)
     a.daemon.store.set_auto_ending(gid, b.me, "revoked")  # the mark alone, no sweep
     a.adapter.retry_next = 0
 
     def dropped() -> bool:
         return a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
 
-    await cluster.advance(600)
+    if late:
+        await cluster.until_passing(held.is_set)
     waiting = asyncio.ensure_future(cluster.until_passing(dropped))
     if late:
         for _ in range(20):
