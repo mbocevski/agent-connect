@@ -426,7 +426,9 @@ until the release PR has merged; others may merge after it, before the tag.
    section) and the latest completed nightly of its tree or its base's
    succeeded (`scripts/check_nightly.py`). It also refuses unless `ci` passed on the
    release commit itself: the latest run of it, `ci-ok` included
-   (`scripts/check_ci.py`); wait for the run the merge started. The `release`
+   (`scripts/check_ci.py`); wait for the run the merge started. A re-run's
+   result counts (the newest attempt of the newest run), so a job that failed
+   on its own can be run again. The `release`
    workflow makes the
    same checks on a tag before it builds anything, counting nightly runs from
    before the tag. If it fails there, nothing was published: delete the tag,
