@@ -13,6 +13,16 @@
 //! and caches nothing. Owner-file fetches (`PinnedTransport`) stay native:
 //! a browser can't choose the address a request goes to.
 //!
+//! Two differences from the native transport stay, both the browser's:
+//! - `fetch` decodes a compressed body itself. A response the native
+//!   transport hands over still encoded (`content-encoding: gzip`), which
+//!   the owner-file readers refuse, arrives here decoded. [`MAX_BODY`]
+//!   caps the decoded body all the same.
+//! - A header value is a byte string to `fetch`, each byte one character
+//!   (Latin-1), where the native transport reads UTF-8 first. A value with
+//!   bytes past ASCII reads differently; only values compared with ASCII
+//!   words are read, and such a value matches none of them either way.
+//!
 //! The seams' futures are `Send`, and a browser's objects aren't. So no
 //! future here holds one: each socket lives in a registry on this (the only)
 //! thread, keyed by a number, and what a future awaits is a channel its
