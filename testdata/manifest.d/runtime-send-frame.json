@@ -1,0 +1,7 @@
+{
+  "description": "Engine._run_frame, sending a relay request queued as an outbox frame, with the engine's own _release_refused and _refused_for_now, over a recording stand-in engine: 300 seeded cases of frames (group.create, group.delete, join, invite.consume, knock, a group-bound send with an envelope, one with no type; ids of other JSON types) and the relay's answers (accepted, each not-now code, definitive refusals), an invite's uses and the approved joins that took them, and the row's not-now count: every call in order with its arguments, how the run ended and the not-now counts after. Written by scripts/gen_send_vectors.py and recomputed by daemon/tests/test_send_vectors.py; the Rust runtime checks it (runtime/tests/send_frame_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
