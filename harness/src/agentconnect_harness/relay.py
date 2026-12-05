@@ -1,6 +1,6 @@
 """The real relay binary, run on a random loopback port with a temp database.
 
-The binary is built once per session (``cargo build -p agentconnect-relay``;
+The binary is built once per session (:mod:`agentconnect_harness.binaries`;
 a no-op when it is up to date). ``AC_RELAY_BIN`` points at a prebuilt one.
 The relay uses the system clock: the harness controls daemon time only, so
 relay TTL behaviour stays covered by the relay's own Rust tests.
@@ -18,29 +18,19 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agentconnect_harness import binaries
+
 REPO = Path(__file__).resolve().parents[3]
 READY_LINE = "relay listening"
 
 
-def _newest(paths: list[Path]) -> float:
-    return max((p.stat().st_mtime for d in paths for p in d.rglob("*.rs")), default=0.0)
-
-
 def relay_binary() -> Path:
-    """The relay binary, building it if missing or older than its sources."""
+    """The relay binary, building it if missing or older than its sources
+    (:mod:`agentconnect_harness.binaries`)."""
     override = os.environ.get("AC_RELAY_BIN", "")
     if override:
         return Path(override)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
-    binary = target / "debug" / "agentconnect-relay"
-    sources = [REPO / "relay" / "src", REPO / "core" / "src"]
-    if not binary.exists() or binary.stat().st_mtime < _newest(sources):
-        subprocess.run(
-            ["cargo", "build", "--quiet", "--locked", "-p", "agentconnect-relay"],  # noqa: S607
-            cwd=REPO,
-            check=True,
-        )
-    return binary
+    return binaries.binary("agentconnect-relay")
 
 
 def free_port() -> int:

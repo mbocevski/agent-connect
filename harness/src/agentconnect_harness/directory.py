@@ -22,26 +22,19 @@ from pathlib import Path
 
 import agentconnect_core as ac
 from agentconnect.config import DirectoryConfig
-from agentconnect_harness.relay import REPO, _newest, free_port
+from agentconnect_harness import binaries
+from agentconnect_harness.relay import free_port
 
 READY_LINE = "directory listening"
 
 
 def directory_binary() -> Path:
-    """The directory binary, building it if missing or older than its sources."""
+    """The directory binary, building it if missing or older than its
+    sources (:mod:`agentconnect_harness.binaries`)."""
     override = os.environ.get("AC_DIRECTORY_BIN", "")
     if override:
         return Path(override)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
-    binary = target / "debug" / "agentconnect-directory"
-    sources = [REPO / "directory" / "src", REPO / "core" / "src"]
-    if not binary.exists() or binary.stat().st_mtime < _newest(sources):
-        subprocess.run(
-            ["cargo", "build", "--quiet", "--locked", "-p", "agentconnect-directory"],  # noqa: S607
-            cwd=REPO,
-            check=True,
-        )
-    return binary
+    return binaries.binary("agentconnect-directory")
 
 
 @dataclass
