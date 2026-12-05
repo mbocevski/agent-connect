@@ -102,3 +102,13 @@ def test_cheap_hooks_run_first_and_the_cargo_hooks_last_one_at_a_time() -> None:
     assert max(numbered[n] for n in rewriting) < min(rest.values())
     assert max(rest.values()) < min(numbered[n] for n in cargo)
     assert [numbered[n] for n in cargo] == sorted(numbered[n] for n in cargo)
+
+
+@pytest.mark.parametrize("recipe", ["test-py", "_cov-py-run", "nightly-py"])
+def test_the_python_suite_keeps_its_temporary_files_in_ram(recipe: str) -> None:
+    """The stores commit every write; on a disk the syncs alone take tests
+    past their timeout (TESTING.md)."""
+    body = re.search(rf"^{recipe}:.*\n((?:    .*\n)+)", JUSTFILE, re.MULTILINE)
+    assert body, recipe
+    (suite,) = [line for line in body[1].splitlines() if " pytest " in line]
+    assert "scripts/ram-tmp.sh uv run " in suite

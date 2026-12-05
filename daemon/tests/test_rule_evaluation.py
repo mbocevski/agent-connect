@@ -175,6 +175,10 @@ def test_evaluation_follows_the_rules_in_order_and_never_verifies(
     """The example count is the Hypothesis profile's (conftest.py): the
     gating tiers run a short derandomized one, the nightly tier a long one."""
     store = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
+    # No fsync per commit: the nightly profile's thousands of examples commit
+    # without end, and on a disk the syncs alone take the test past its
+    # timeout. Nothing here is read back after a power cut.
+    store._db.executescript("PRAGMA synchronous=OFF;")
 
     peer = IDENTITIES[0]
 

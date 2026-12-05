@@ -210,7 +210,8 @@ root. A release always runs it, on the commit being released.
   10 s, terminated after 30 s (`.config/nextest.toml`). A timeout is a failure.
   An intermittent one is usually a hang, not slowness: don't raise the limit.
   The other usual cause is the disk: the stores commit every write, so
-  `just test-py` and `just cov-py` put temporary files in `/dev/shm` where it
+  `just test-py`, `just cov-py` and the nightly's `just nightly-py` put
+  temporary files in `/dev/shm` where it
   exists (unless `TMPDIR` is set; `scripts/ram-tmp.sh`, which prints how much
   the run left there). A passing test's `tmp_path` is removed when it ends
   (`tmp_path_retention_policy = "failed"`), which keeps a whole run near
