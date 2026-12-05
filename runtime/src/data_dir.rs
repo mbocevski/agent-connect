@@ -1,14 +1,15 @@
-//! A data directory the Python runtime made, opened as it is (ADR-011,
-//! phase 1b): the same two files, the same keys, no data migration.
+//! A data directory, opened as the Python runtime opens it (ADR-011, phase
+//! 1b): the same two files, the same keys, made if missing.
 //!
 //! - `mls.sqlite3` (ADR-002) is the core's: [`SqliteStore`] opens it under
 //!   the keystore's `db_key`, as the Python runtime's core client does. Its
 //!   OpenMLS migrations are the core's code in both runtimes, and their
 //!   runner refuses a file with a migration this build doesn't have.
 //! - `daemon.sqlite3` (ADR-003) is the runtime's [`SqlCipherStorage`],
-//!   under the key derived from `db_key` with [`DAEMON_DB_INFO`]. The
-//!   Python store owns its migrations for now, so the runtime opens only
-//!   [`DAEMON_SCHEMA_VERSION`] and refuses any other.
+//!   under the key derived from `db_key` with [`DAEMON_DB_INFO`]. It is
+//!   made and migrated as the Python store makes and migrates it
+//!   ([`schema`]), so either runtime can start on a new data directory
+//!   or one the other left; a newer version is refused.
 //!
 //! [`DataDirLock`] is the data directory's lock (`daemon.lock`), as
 //! `agentconnect.keystore.DataDirLock` takes it: one runtime per data
@@ -20,7 +21,8 @@ use std::path::Path;
 use agentconnect_core::db::DAEMON_DB_INFO;
 use agentconnect_core::{DbKey, SqliteStore};
 
-use crate::platform::{KeyStore, SqlCipherStorage, StorageError};
+use crate::platform::{KeyStore, SqlCipherStorage, StorageError, private_file};
+use crate::store::schema;
 
 /// The MLS store's file in a data directory.
 pub const MLS_DB: &str = "mls.sqlite3";
@@ -29,7 +31,7 @@ pub const DAEMON_DB: &str = "daemon.sqlite3";
 pub use crate::identity::DB_KEY;
 /// The daemon database's schema version this runtime reads and writes:
 /// `agentconnect.store.SCHEMA_VERSION` (`testdata/store-schema.json`).
-pub const DAEMON_SCHEMA_VERSION: i64 = 2;
+pub const DAEMON_SCHEMA_VERSION: i64 = schema::SCHEMA_VERSION;
 
 /// Both databases of a data directory, open.
 pub struct DataDir {
@@ -50,38 +52,28 @@ fn backend(e: impl std::fmt::Display) -> StorageError {
 }
 
 impl DataDir {
-    /// Opens the data directory `dir` with the keys in `keys`. The daemon
-    /// database's version is checked first, so a refused directory is left
-    /// as it was.
+    /// Opens the data directory `dir` with the keys in `keys`, as the Python
+    /// runtime opens it: a missing database is created (mode 0600), and an
+    /// older `daemon.sqlite3` is migrated to [`DAEMON_SCHEMA_VERSION`]
+    /// ([`schema::prepare`]). The daemon database comes first, so a
+    /// directory refused for its version is left as it was.
     ///
     /// # Errors
     ///
-    /// - [`StorageError::UnknownSchema`] if `daemon.sqlite3` isn't at
-    ///   [`DAEMON_SCHEMA_VERSION`] (0: a file the Python store hasn't opened
-    ///   since it began recording the version).
+    /// - [`StorageError::UnknownSchema`] if `daemon.sqlite3` is at a newer
+    ///   version than [`DAEMON_SCHEMA_VERSION`] (a downgrade since).
     /// - [`StorageError::WrongKey`] if `db_key` doesn't open the files.
-    /// - [`StorageError::Backend`] if a file or the key is missing, or the
-    ///   MLS store's migrations refuse the file.
+    /// - [`StorageError::Backend`] if the key is missing, a file can't be
+    ///   made, or the MLS store's migrations refuse the file.
     pub fn open(dir: &Path, keys: &dyn KeyStore) -> Result<Self, StorageError> {
         let raw = keys.get(DB_KEY).map_err(backend)?.ok_or_else(|| {
             StorageError::Backend("the database key is missing from the keystore".into())
         })?;
         let root = DbKey::from_bytes(&raw).map_err(backend)?;
-        let daemon = SqlCipherStorage::open(&dir.join(DAEMON_DB), &root.derive(DAEMON_DB_INFO))?;
-        let found = daemon.schema_version()?;
-        if found != DAEMON_SCHEMA_VERSION {
-            return Err(StorageError::UnknownSchema {
-                found,
-                known: DAEMON_SCHEMA_VERSION,
-            });
-        }
+        let daemon = SqlCipherStorage::create(&dir.join(DAEMON_DB), &root.derive(DAEMON_DB_INFO))?;
+        schema::prepare(&daemon)?;
         let mls_path = dir.join(MLS_DB);
-        if !mls_path.is_file() {
-            return Err(StorageError::Backend(format!(
-                "no database at {}",
-                mls_path.display()
-            )));
-        }
+        private_file(&mls_path).map_err(backend)?;
         let mls = SqliteStore::open(&mls_path, &root).map_err(|e| match e {
             agentconnect_core::Error::StorageKey => StorageError::WrongKey,
             other => backend(other),

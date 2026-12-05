@@ -1,0 +1,155 @@
+//! Contract vector `testdata/runtime-store-schema.json`: the runtime makes
+//! and migrates `daemon.sqlite3` as the Python store does (ADR-011). Each
+//! case runs its setup on a new file, then `schema::prepare`, and the file
+//! must hold what the Python store left: the same version, the same
+//! `sqlite_master` rows and the same table rows; a newer file is refused
+//! and left as it was. The Python side is
+//! `daemon/tests/test_runtime_vectors.py`.
+
+use std::path::Path;
+
+use agentconnect_core::DbKey;
+use agentconnect_core::encoding::b64;
+use agentconnect_runtime::platform::{SqlCipherStorage, SqlValue, Storage, StorageError};
+use agentconnect_runtime::store::schema::{self, SCHEMA, SCHEMA_VERSION};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+fn vectors() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-store-schema.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn value(v: SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(n) => json!(n),
+        SqlValue::Real(f) => json!(f),
+        SqlValue::Text(t) => json!(t),
+        SqlValue::Blob(b) => json!({"blob": b64(&b)}),
+    }
+}
+
+fn query(db: &SqlCipherStorage, sql: &str) -> Vec<Vec<Value>> {
+    db.transaction(|tx| tx.query(sql, &[]))
+        .unwrap()
+        .into_iter()
+        .map(|r| r.into_iter().map(value).collect())
+        .collect()
+}
+
+fn master(db: &SqlCipherStorage) -> Vec<Vec<Value>> {
+    query(
+        db,
+        "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+    )
+}
+
+/// What the file holds, as the generator's `_store_state` and `_against`
+/// read it: its schema as it differs from a new file's (`fresh`).
+fn state(db: &SqlCipherStorage, fresh: &[Value]) -> Value {
+    let master = master(db);
+    let mut rows = serde_json::Map::new();
+    for row in &master {
+        let name = row[1].as_str().unwrap();
+        if row[0] == "table" && !name.starts_with("sqlite_") {
+            let found = query(db, &format!("SELECT * FROM {name} ORDER BY rowid"));
+            if !found.is_empty() {
+                rows.insert(name.to_owned(), json!(found));
+            }
+        }
+    }
+    let as_json: Vec<Value> = master.iter().map(|r| json!(r)).collect();
+    let extra: Vec<&Value> = as_json.iter().filter(|r| !fresh.contains(r)).collect();
+    let missing: Vec<Value> = fresh
+        .iter()
+        .filter(|f| !master.iter().any(|r| r[0] == f[0] && r[1] == f[1]))
+        .map(|f| json!([f[0], f[1]]))
+        .collect();
+    json!({
+        "user_version": db.schema_version().unwrap(),
+        "master_extra": extra,
+        "master_missing": missing,
+        "rows": rows,
+    })
+}
+
+#[test]
+fn the_schema_is_the_python_stores() {
+    let v = vectors();
+    assert_eq!(SCHEMA, v["schema"].as_str().unwrap());
+    assert_eq!(SCHEMA_VERSION, v["version"].as_i64().unwrap());
+}
+
+#[test]
+fn files_are_made_and_migrated_as_the_python_store_makes_them() {
+    let v = vectors();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 15);
+    let fresh = v["fresh_master"].as_array().unwrap();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let label = case["key_label"].as_str().unwrap();
+        let key = DbKey::from_bytes(&Sha256::digest(label.as_bytes())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite3");
+        let base = match case["base"].as_str() {
+            Some(base) => v["bases"][base].as_array().unwrap().clone(),
+            None => Vec::new(),
+        };
+        let setup: Vec<Value> = base
+            .into_iter()
+            .chain(case["setup"].as_array().unwrap().iter().cloned())
+            .collect();
+        if !setup.is_empty() {
+            let db = SqlCipherStorage::create(&path, &key).unwrap();
+            for sql in setup {
+                db.execute_batch(sql.as_str().unwrap()).unwrap();
+            }
+        }
+        let db = SqlCipherStorage::create(&path, &key).unwrap();
+        match (schema::prepare(&db), &case["refused"]) {
+            (Ok(()), Value::Null) => {}
+            (Err(StorageError::UnknownSchema { found, known }), refused) => {
+                assert_eq!(json!({"found": found, "known": known}), *refused, "{name}");
+            }
+            (got, want) => panic!("{name}: {got:?}, want {want}"),
+        }
+        assert_eq!(state(&db, fresh), case["after"], "{name}");
+    }
+}
+
+/// A new file's schema is the one `testdata/store-schema.json` records for
+/// this version.
+#[test]
+fn a_new_files_schema_has_the_recorded_hash() {
+    let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/store-schema.json");
+    let recorded: Value = serde_json::from_str(&std::fs::read_to_string(raw).unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = DbKey::from_bytes(&Sha256::digest(b"agentconnect/test/store-schema")).unwrap();
+    let db = SqlCipherStorage::create(&dir.path().join("daemon.sqlite3"), &key).unwrap();
+    schema::prepare(&db).unwrap();
+    let master = master(&db);
+    let hash =
+        agentconnect_core::encoding::hex(&Sha256::digest(serde_json::to_string(&master).unwrap()));
+    assert_eq!(
+        hash,
+        recorded["versions"][SCHEMA_VERSION.to_string()]
+            .as_str()
+            .unwrap()
+    );
+}
+
+/// A new file is private: 0600, in a directory made 0700.
+#[test]
+fn a_new_file_is_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data/daemon.sqlite3");
+    let key = DbKey::from_bytes(&Sha256::digest(b"agentconnect/test/private")).unwrap();
+    drop(SqlCipherStorage::create(&path, &key).unwrap());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+}

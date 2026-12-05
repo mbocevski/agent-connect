@@ -1,0 +1,4 @@
+{
+  "description": "The Python store's creation and migrations of daemon.sqlite3 (Store.__init__ and the migrations it runs): its SCHEMA and version, and for each case (a new file, a version 1 file, development files missing later columns and indexes, current and newer files) the setup run on a new file and what the file holds after the Python store opened it: version, sqlite_master and every table's rows, or the refusal of a newer file. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime makes and migrates the same (runtime/tests/store_schema_vectors.rs).",
+  "suites": ["rust", "python"]
+}

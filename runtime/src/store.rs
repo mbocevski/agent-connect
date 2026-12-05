@@ -2,12 +2,12 @@
 //! Python store (`agentconnect.store`) defines them, read and written
 //! through the [`Storage`] seam (ADR-011, phase 2).
 //!
-//! The schema is the Python store's and stays frozen while both runtimes
-//! exist: this module never creates or migrates a table, it reads and
-//! writes the columns the Python store made (`testdata/store-schema.json`;
-//! [`crate::data_dir::DataDir`] refuses any other version). Each engine path
-//! adds its own tables here as it is ported, with the Python store's names,
-//! column lists and encodings (JSON in TEXT columns, booleans as 0 and 1).
+//! The schema is the Python store's: [`schema`] makes and migrates it as
+//! the Python store does, word for word (`testdata/runtime-store-schema.json`),
+//! and a change to it is made in both in the same change. Each engine path
+//! adds its table functions here as it is ported, with the Python store's
+//! names, column lists and encodings (JSON in TEXT columns, booleans as 0
+//! and 1); the tables themselves are all in [`schema::SCHEMA`] already.
 //!
 //! Every table has free functions over a [`Tx`], so a path composes reads
 //! and writes in one transaction (ADR-004), and [`Store`] wraps each in a

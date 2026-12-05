@@ -1,7 +1,7 @@
 //! The Rust runtime opens a data directory the Python runtime made
-//! (`testdata/data-dir/`, written by `scripts/gen_data_dir_fixture.py`),
-//! with the same keys and no migration, and refuses one it doesn't know
-//! (ADR-011, phase 1b). `testdata/data-dir.json` lists what is in it.
+//! (`testdata/data-dir/`, written by `scripts/gen_data_dir_fixture.py`)
+//! with the same keys, makes a new one, migrates an older daemon database
+//! and refuses a newer one (ADR-011, phase 1b). `testdata/data-dir.json` lists what is in it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +12,9 @@ use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::provider::open_keyed;
 use agentconnect_core::{Client, DbKey, Identity, Rng};
 use agentconnect_runtime::data_dir::{DAEMON_DB, DAEMON_SCHEMA_VERSION, DB_KEY, DataDir, MLS_DB};
-use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlValue, Storage, StorageError};
+use agentconnect_runtime::platform::{
+    KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Storage, StorageError,
+};
 use rusqlite::OpenFlags;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -121,25 +123,64 @@ fn it_reads_both_databases_and_writes_in_a_transaction() {
 }
 
 #[test]
-fn it_refuses_a_daemon_database_at_another_schema_version() {
-    for found in [0, DAEMON_SCHEMA_VERSION + 1] {
-        let (dir, keys) = fixture();
-        let data = DataDir::open(dir.path(), &keys).unwrap();
+fn it_migrates_an_older_daemon_database_and_refuses_a_newer_one() {
+    // Older: migrated, as the Python store migrates it, and stamped.
+    let (dir, keys) = fixture();
+    let set = |data: &DataDir, version: i64| {
         data.daemon
             .transaction(|tx| {
-                tx.execute(&format!("PRAGMA user_version = {found}"), &[])
+                tx.execute(&format!("PRAGMA user_version = {version}"), &[])
                     .map(drop)
             })
             .unwrap();
-        drop(data);
-        assert_eq!(
-            DataDir::open(dir.path(), &keys).err(),
-            Some(StorageError::UnknownSchema {
-                found,
-                known: DAEMON_SCHEMA_VERSION
-            })
-        );
+    };
+    let data = DataDir::open(dir.path(), &keys).unwrap();
+    set(&data, 0);
+    drop(data);
+    let data = DataDir::open(dir.path(), &keys).unwrap();
+    assert_eq!(data.daemon.schema_version().unwrap(), DAEMON_SCHEMA_VERSION);
+    // Newer (a downgrade since): refused, and left at its version.
+    set(&data, DAEMON_SCHEMA_VERSION + 1);
+    drop(data);
+    assert_eq!(
+        DataDir::open(dir.path(), &keys).err(),
+        Some(StorageError::UnknownSchema {
+            found: DAEMON_SCHEMA_VERSION + 1,
+            known: DAEMON_SCHEMA_VERSION
+        })
+    );
+    let raw = SqlCipherStorage::open(
+        &dir.path().join(DAEMON_DB),
+        &DbKey::from_bytes(&Sha256::digest(DB_KEY_LABEL))
+            .unwrap()
+            .derive(agentconnect_core::db::DAEMON_DB_INFO),
+    )
+    .unwrap();
+    assert_eq!(raw.schema_version().unwrap(), DAEMON_SCHEMA_VERSION + 1);
+}
+
+/// A new data directory is made: both files, private, the daemon database
+/// at the current version.
+#[test]
+fn a_new_data_directory_is_made() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys = MemoryKeyStore::new();
+    keys.put(DB_KEY, &Sha256::digest(b"agentconnect/test/new-data-dir"))
+        .unwrap();
+    let data = DataDir::open(dir.path(), &keys).unwrap();
+    assert_eq!(data.daemon.schema_version().unwrap(), DAEMON_SCHEMA_VERSION);
+    drop(data);
+    for name in [MLS_DB, DAEMON_DB] {
+        let mode = std::fs::metadata(dir.path().join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
     }
+    // And opened again as it is.
+    DataDir::open(dir.path(), &keys).unwrap();
 }
 
 #[test]
@@ -191,14 +232,12 @@ fn it_needs_the_files_and_the_key() {
         Err(StorageError::Backend(_))
     ));
 
+    // A missing file is made, as the Python runtime makes it.
     for name in [MLS_DB, DAEMON_DB] {
         let (dir, keys) = fixture();
         std::fs::remove_file(dir.path().join(name)).unwrap();
-        assert!(matches!(
-            DataDir::open(dir.path(), &keys),
-            Err(StorageError::Backend(m)) if m.starts_with("no database at")
-        ));
-        assert!(!dir.path().join(name).exists(), "nothing was created");
+        DataDir::open(dir.path(), &keys).unwrap();
+        assert!(dir.path().join(name).is_file(), "{name}");
     }
 }
 
