@@ -127,6 +127,14 @@
       "description": "What the Python runtime's safety policy (agentconnect.policy) answers, the held queue left out: setting checks with their messages, override and settings sequences with the limits they make, task-state helpers, knock verdicts, and inbound and outbound decision sequences with their rate windows. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/policy_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-sas-leaves.json": {
+      "description": "The Python runtime's SAS run (agentconnect.runtime.sas, SPEC 11): its limits, the ceremony kinds, the human-only events, the aborts that are warnings and the ends that never are, and the texts the human reads; and its checks on what a peer sends, for seeded bytes of several sizes and near misses (other sizes, padding, the standard alphabet, trailing bits that aren't zero, whitespace, non-ASCII, values that aren't text): _canonical_b64 at the size asked and at 32 bytes, canonical_identity behind the right and wrong prefixes, and label for instance ids of any length. Written by scripts/gen_sas_vectors.py and recomputed by daemon/tests/test_sas_vectors.py; the Rust runtime checks it (runtime/tests/sas_leaves_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-sas-store.json": {
+      "description": "The Python store's SAS calls (agentconnect.store: sas_answered, add_sas_answered, forget_sas_answered, add_sas_sent, forget_sas_sent, forget_sas_sent_before, forget_all_sas_sent, sas_sent, sas_warnings and set_sas_warnings) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3, over two groups and three peers (one with a non-ASCII identity), with commitments already stored or new, warning counts of zero and below, and committer lists longer than the 16 kept: each call's arguments and answer (bytes as hex), and every 20 calls the rows of sas_answered, sas_sent and sas_warnings as stored. Written by scripts/gen_sas_vectors.py and recomputed by daemon/tests/test_sas_vectors.py; the Rust store replays it (runtime/tests/sas_store_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-schemas.json": {
       "description": "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the bodies of the controls, Agent Cards and task cancellations, and what limits.content_problem says of a message with each: every cap at its edge (characters, list lengths, canonical JSON bytes), counter bounds, instance ids, card-name whitespace, control words accepted and refused (pause reasons, adapter names, accepted part kinds: [a-z0-9._/-]{1,64}), and bodies changed at random from valid ones. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/schemas_vectors.rs).",
       "suites": ["rust", "python"]

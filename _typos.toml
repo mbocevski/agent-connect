@@ -34,6 +34,9 @@ extend-exclude = [
     "testdata/runtime-listings.json",
     "testdata/runtime-drafts.json",
     "testdata/runtime-owner-domains.json",
+    # Random bytes and identities (scripts/gen_sas_vectors.py).
+    "testdata/runtime-sas-leaves.json",
+    "testdata/runtime-sas-store.json",
     "testdata/data-dir/",
     "testdata/identity-export.json",
     "core/fuzz/Cargo.lock",

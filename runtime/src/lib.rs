@@ -25,6 +25,10 @@
 //! store's tables through the storage seam, typed, one table at a time as
 //! each path is ported.
 //!
+//! SAS runs (phase 2d): [`sas`], the run's limits, texts and checks on what
+//! a peer sends (`agentconnect.runtime.sas`), and [`store::sas`], what a
+//! run keeps in the store.
+//!
 //! Discovery (phase 2f): [`directory`], the requests to a pinned directory
 //! and what its answers mean (`agentconnect.directory_client`);
 //! [`ownerfile`], the checks on an answer from a host that untrusted text
@@ -91,5 +95,6 @@ pub mod platform;
 pub mod policy;
 pub mod pyjson;
 pub mod relay;
+pub mod sas;
 pub mod schemas;
 pub mod store;
