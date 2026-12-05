@@ -765,10 +765,22 @@ async fn shutdown_returns_after_the_grace_even_with_a_stalled_request() {
     ));
     let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
     stalled
-        .write_all(b"POST /v0/doors HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{")
+        .write_all(
+            b"POST /v0/doors HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\
+              Content-Length: 100\r\n\r\n",
+        )
         .await
         .unwrap();
-    settle(&h, "agentconnect_relay_http_connections_open", 1).await;
+    // The interim answer is sent once the handler asks for the body: the
+    // request is in flight. (An accepted connection whose head is still
+    // unread is idle, and a stop closes it at once.)
+    let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    tokio::time::timeout(GUARD, stalled.read_exact(&mut interim))
+        .await
+        .expect("the handler asked for the body")
+        .unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stalled.write_all(b"{").await.unwrap();
     stop_tx.send(()).unwrap();
     yields(200).await;
     assert!(!serving.is_finished(), "waits for the request in flight");
