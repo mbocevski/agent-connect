@@ -11,9 +11,12 @@
 //! refuses to connect or open storage: a database key that never reached
 //! IndexedDB would make the database unreadable.
 //!
-//! A wrapping key is made once. One that is gone while wrapped secrets
+//! A wrapping key is made once, and when two tabs make one at once, the one
+//! stored first is the one both use. One that is gone while wrapped secrets
 //! remain (site data cleared, a profile half restored) is lost state,
-//! reported, never made again over them. A plaintext crosses into page
+//! reported, never made again over them. A stored key this keystore never
+//! makes (extractable, another algorithm, more usages) is refused, not
+//! used. A plaintext crosses into page
 //! JavaScript only inside WebCrypto's calls (`js/keystore.js`), which
 //! overwrites its copies, and nothing the module exports returns a secret.
 //! That is no barrier to page code: the wrapping key is non-extractable,
@@ -49,6 +52,8 @@ extern "C" {
         iv: &JsValue,
         ct: &JsValue,
     ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = ksKeyIsSound)]
+    fn ks_key_is_sound(key: &JsValue) -> bool;
     #[cfg(feature = "testing")]
     #[wasm_bindgen(js_name = ksExportable)]
     async fn ks_exportable(key: &JsValue) -> JsValue;
@@ -175,12 +180,19 @@ impl BrowserKeyStore {
                     stored.length()
                 )));
             }
-            let key = ks_new_key().await.map_err(|e| js_failure(&e))?;
-            call(&records, "saveKey", std::slice::from_ref(&key)).await?;
-            key
+            let made = ks_new_key().await.map_err(|e| js_failure(&e))?;
+            // The key stored: this one, or one another tab stored first.
+            call(&records, "saveKey", std::slice::from_ref(&made)).await?
         } else {
             key
         };
+        // One this keystore never makes (extractable, another algorithm,
+        // more usages) is refused, not used.
+        if !ks_key_is_sound(&key) {
+            return Err(backend(
+                "the stored wrapping key isn't one this keystore makes: refused",
+            ));
+        }
         let mut secrets = BTreeMap::new();
         for entry in stored.iter() {
             let entry: Array = entry.dyn_into().map_err(|e| js_failure(&e))?;

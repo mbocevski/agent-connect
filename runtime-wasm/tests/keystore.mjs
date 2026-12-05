@@ -40,6 +40,22 @@ assert.match(
   /lost state: the wrapping key is gone, but 2 wrapped secrets remain/,
 );
 assert.match(await wasm.keystoreDamaged(fresh(), true, "swap"), /lost state: a wrapped secret doesn't open/);
+// A stored wrapping key this keystore never makes is refused, not used.
+for (const kind of ["extractable_key", "wrong_algorithm", "wrong_usages"]) {
+  assert.match(
+    await wasm.keystoreDamaged(fresh(), true, kind),
+    /the stored wrapping key isn't one this keystore makes/,
+    kind,
+  );
+}
+
+// Two opens of a new keystore at once (two tabs): one wrapping key is
+// stored, and both use it.
+assert.deepEqual(JSON.parse(await wasm.keystoreFirstKeyRace(fresh(), true)), {
+  opened: true,
+  kept_first: true,
+  kept_second: true,
+});
 
 const refusals = JSON.parse(await wasm.keystoreRefusals(fresh(), true));
 assert.match(refusals.human, /keeps no "human_identity"/);
