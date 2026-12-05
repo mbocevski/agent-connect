@@ -7,6 +7,14 @@ inputs, so the Rust runtime (ADR-011, phase 2e) can be checked against them.
   ``add_floor_write``, ``delete_floor_write``, ``drop_floor_writes``), call
   by call on a copy of the data-directory fixture, with the rows as stored
   (``runtime/tests/floor_store_vectors.rs``).
+* ``testdata/runtime-floor-register.json``: the register itself
+  (``FloorService``): seeded scenarios of grants received and sealed,
+  confirmed and taken back, copies, commits that move the epoch, change the
+  floor, remove and add instances, and the start-up reconcile, run on the
+  real ``FloorService`` over a stand-in engine and the real store's floor
+  tables. Each step records what the service asked the engine and the
+  core, what it queued and told, its answer and the tables after it
+  (``runtime/tests/floor_register_vectors.rs``).
 * ``testdata/runtime-floor-rules.json``: the rules every member computes the
   same: ``effective_moderator``, ``facts_of``, ``may_grant``, the register
   write a ``control.floor`` makes (``floor_write`` after the schema's
@@ -26,19 +34,23 @@ usage: gen_floor_vectors.py [--check]
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import random
 import shutil
 import sys
 import tempfile
+import types
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
+from agentconnect.relay import b64
 from agentconnect.runtime.engine import MAX_ID_LEN, addressed_to_me
 from agentconnect.runtime.floor import (
     FLOOR_KIND,
     PAST_EPOCHS,
+    FloorService,
     effective_moderator,
     facts_of,
     floor_event,
@@ -47,10 +59,15 @@ from agentconnect.runtime.floor import (
     may_grant,
 )
 from agentconnect.schemas import MAX_COUNTER, MAX_FLOOR_COUNTER, normalize
+from agentconnect.store import MemberRow
+
+if TYPE_CHECKING:
+    from agentconnect.runtime.engine import Engine
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES_OUT = ROOT / "testdata" / "runtime-floor-rules.json"
 STORE_OUT = ROOT / "testdata" / "runtime-floor-store.json"
+REGISTER_OUT = ROOT / "testdata" / "runtime-floor-register.json"
 SEED = 2026_12_05
 CASES = 240
 
@@ -540,6 +557,719 @@ def _store_story(store: Any) -> list[dict[str, Any]]:
     return steps
 
 
+# -- the register (FloorService) -------------------------------------------
+
+
+class World:
+    """What the core and the rest of the store say about one group while a
+    scenario runs: the epoch, the policy, the core's members (one per
+    instance) and the store's (with each instance's ``joined_epoch``), the
+    group's status and the outbox rows' states. The stand-in engine answers
+    from it, and each step that changes it records it for the Rust side."""
+
+    def __init__(self, rng: random.Random, ids: Ids) -> None:
+        self.rng = rng
+        self.ids = ids
+        self.group = b64(rng.randbytes(16))
+        self.me = ids.identity()
+        self.my_instance = ids.instance()
+        self.mailbox = "mb-" + self.my_instance
+        self.epoch = rng.choice([0, 1, 4])
+        self.my_join = self.epoch if rng.random() < 0.35 else 0
+        # None: the store no longer has the group.
+        self.status: str | None = "active"
+        self.outbox: dict[str, str | None] = {}
+        # The last copy accepted, to send again with the same rank.
+        self.last_copy: dict[str, Any] | None = None
+        self.leaf = 0
+        # identity -> [(instance id, mailbox, leaf index, joined epoch)]
+        self.instances: dict[str, list[tuple[str, str, int, int]]] = {}
+        # A row from before joined_epoch was kept (-1: none) reads as 0.
+        mine = -1 if self.my_join == 0 and rng.random() < 0.3 else self.my_join
+        sibling = ids.instance() if rng.random() < 0.4 else None
+        if sibling is not None and rng.random() < 0.5:
+            self._add(self.me, sibling, "mb-" + sibling, 0)  # below this instance
+            sibling = None
+        self._add(self.me, self.my_instance, self.mailbox, mine)
+        if sibling is not None:
+            self._add(self.me, sibling, "mb-" + sibling, 0)
+        others = [ids.identity() for _ in range(rng.randint(2, 3))]
+        for other in others:
+            for _ in range(rng.randint(1, 2)):
+                inst = ids.instance()
+                self._add(other, inst, "mb-" + inst, rng.randint(0, self.epoch))
+        owner = rng.choice([self.me, self.me, *others])
+        moderator = rng.choice([None, self.me, *others, ids.identity()])
+        self.policy: dict[str, Any] = {
+            "owner": owner,
+            "admins": [],
+            "floor": rng.choice(["moderated"] * 6 + ["free", "mention"]),
+            "floor_moderator": moderator,
+        }
+
+    def _add(self, identity: str, inst: str, mailbox: str, joined: int) -> None:
+        self.instances.setdefault(identity, []).append((inst, mailbox, self.leaf, joined))
+        self.leaf += 1
+
+    def identities(self) -> list[str]:
+        return sorted(self.instances)
+
+    def client_members(self) -> list[dict[str, Any]]:
+        out = [
+            {"identity": identity, "mailbox_id": mb, "leaf_index": leaf}
+            for identity, insts in self.instances.items()
+            for _, mb, leaf, _ in insts
+        ]
+        return sorted(out, key=lambda m: m["leaf_index"])
+
+    def store_members(self) -> list[MemberRow]:
+        return [
+            MemberRow(
+                identity=identity,
+                display_name=None,
+                role="member",
+                verified=False,
+                instances=[
+                    {"instance_id": i, "mailbox_id": mb, "joined_epoch": j}
+                    if j >= 0
+                    else {"instance_id": i, "mailbox_id": mb}
+                    for i, mb, _, j in self.instances[identity]
+                ],
+            )
+            for identity in self.identities()
+        ]
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "epoch": self.epoch,
+            "policy": json.dumps(self.policy),
+            "client_members": self.client_members(),
+            "members": [
+                {"identity": m.identity, "instances": m.instances} for m in self.store_members()
+            ],
+            "status": self.status,
+        }
+
+
+class FakeClient:
+    def __init__(self, world: World) -> None:
+        self.w = world
+
+    def _ours(self, gid: bytes) -> None:
+        if b64(gid) != self.w.group:
+            msg = "a call about another group"
+            raise ValueError(msg)
+
+    def policy(self, gid: bytes) -> str:
+        self._ours(gid)
+        return json.dumps(self.w.policy)
+
+    def members(self, gid: bytes) -> list[dict[str, Any]]:
+        self._ours(gid)
+        return self.w.client_members()
+
+    def epoch(self, gid: bytes) -> int:
+        self._ours(gid)
+        return self.w.epoch
+
+
+class StandInEngine:
+    """The engine as FloorService sees it: identity, core, store; and what
+    it queues, records and emits, written to ``calls`` (the data and bodies
+    as ``json.dumps`` text: their key order is what goes out)."""
+
+    def __init__(self, world: World, store: Any) -> None:
+        self.w = world
+        self.me = world.me
+        self.mailbox = world.mailbox
+        self.instance = types.SimpleNamespace(instance_id_hex=world.my_instance)
+        self.client = FakeClient(world)
+        self.store = store
+        self.calls: list[list[Any]] = []
+        self.queued = 0
+        store.members = lambda g: world.store_members() if g == world.group else []
+        # status None: the store no longer has the group.
+        store.group = lambda g: (
+            types.SimpleNamespace(group_id=g, status=world.status)
+            if g == world.group and world.status is not None
+            else None
+        )
+        store.groups = lambda: (
+            []
+            if world.status is None
+            else [types.SimpleNamespace(group_id=world.group, status=world.status)]
+        )
+        store.outbox_state_of = world.outbox.get
+
+    async def emit(self, group_id: str, kind: str, **data: Any) -> None:
+        self.calls.append(["emit", group_id, kind, json.dumps(data)])
+
+    def _record(self, group_id: str, kind: str, cause: str, data: dict[str, Any]) -> Any:
+        self.calls.append(["record", group_id, kind, cause, json.dumps(data)])
+        return {"recorded": cause}
+
+    def queue_message(self, group_id: str, body: dict[str, Any], **kw: Any) -> tuple[str, str]:
+        self.queued += 1
+        msg_id = f"q{self.queued}"
+        flags = sorted(k for k, v in kw.items() if v is True)
+        call = ["queue", group_id, json.dumps(body), kw.get("to"), kw.get("kind"), flags, msg_id]
+        self.calls.append(call)
+        return msg_id, "queued"
+
+
+def _register_tables(store: Any, group: str) -> dict[str, Any]:
+    db = store._db  # the vectors read the rows as stored
+    state = db.execute(
+        "SELECT holder, state FROM floor_state WHERE group_id = ?", (group,)
+    ).fetchall()
+    writes = db.execute(
+        "SELECT epoch, counter, sender, instance, kind, holder FROM floor_writes "
+        "WHERE group_id = ? ORDER BY epoch, counter, sender, instance",
+        (group,),
+    ).fetchall()
+    return {"state": [list(r) for r in state], "writes": [list(r) for r in writes]}
+
+
+def _grant_inner(rng: random.Random, w: World) -> dict[str, Any]:
+    members = w.identities()
+    body: dict[str, Any] = {
+        "holder": rng.choice([*members, *members, None, w.ids.identity()]),
+        "counter": rng.choice([1, 1, 2, 3, 5]),
+    }
+    if rng.random() < 0.05:
+        body["counter"] = "x"
+    return {"kind": FLOOR_KIND, "body": body}
+
+
+def _copy_inner(rng: random.Random, w: World, store: Any) -> dict[str, Any]:
+    kept = [list(r[:4]) for r in store.floor_writes(w.group)]
+    if kept and rng.random() < 0.6:
+        epoch, counter, sender, instance = rng.choice(kept)
+    else:
+        epoch = rng.randint(max(w.epoch - 2, 0), w.epoch)
+        sender = rng.choice(w.identities())
+        instance = rng.choice(w.instances[sender])[0]
+        counter = rng.randint(1, 3)
+        if rng.random() < 0.2:
+            sender, instance, counter = "", "", 0
+    members = w.identities()
+    copy = {
+        "epoch": epoch,
+        "sender": sender,
+        "instance": instance,
+        "join": rng.choice([w.my_join, w.my_join, w.epoch, w.my_join + 1]),
+        "seq": rng.randint(1, 3),
+    }
+    body = {"holder": rng.choice([*members, None]), "counter": counter, "copy": copy}
+    return {"kind": FLOOR_KIND, "body": body}
+
+
+def _commit(  # noqa: PLR0912, PLR0915 - one branch per change a commit makes
+    rng: random.Random, w: World, *, floor_change: bool = False
+) -> tuple[dict[str, Any], list[str]]:
+    """Move the world to the next epoch and give the commit's summary and
+    the identities it added instances of. ``floor_change``: the commit
+    changes the floor mode."""
+    previous = json.dumps(w.policy)
+    w.epoch += 1
+    others = [i for i in w.identities() if i != w.me]
+    committer = rng.choice([w.me, *others])
+    changed = False
+    if floor_change:
+        changed = True
+        modes = ["moderated", "free", "mention"]
+        w.policy["floor"] = rng.choice([m for m in modes if m != w.policy.get("floor")])
+    elif rng.random() < 0.3:
+        changed = True
+        if rng.random() < 0.5:
+            w.policy["floor"] = rng.choice(["moderated", "moderated", "free", "mention"])
+        else:
+            w.policy["floor_moderator"] = rng.choice([None, *w.identities(), w.ids.identity()])
+    if rng.random() < 0.1:
+        changed = True  # a policy change elsewhere (the admins)
+        w.policy["admins"] = rng.sample(w.identities(), 1)
+    removed: list[dict[str, Any]] = []
+    if others and rng.random() < 0.3:
+        gone = rng.choice(others)
+        insts = w.instances[gone]
+        out = insts if rng.random() < 0.6 or len(insts) == 1 else insts[:1]
+        for inst, mb, _, _ in out:
+            removed.append({"identity": gone, "instance_id": inst, "mailbox_id": mb})
+        rest = [x for x in insts if x not in out]
+        if rest:
+            w.instances[gone] = rest
+        else:
+            del w.instances[gone]
+    added: list[dict[str, Any]] = []
+    joined: list[str] = []
+    if not floor_change and rng.random() < 0.1:
+        # A new moderator, named and added in one commit: none of its
+        # instances was there before, so the owner's copies.
+        changed = True
+        newcomer = w.ids.identity()
+        w.policy["floor_moderator"] = newcomer
+        w.policy["floor"] = "moderated"
+        inst = w.ids.instance()
+        w._add(newcomer, inst, "mb-" + inst, w.epoch)
+        added.append({"identity": newcomer, "instance_id": inst, "mailbox_id": "mb-" + inst})
+        joined.append(newcomer)
+    elif rng.random() < 0.5:
+        who = rng.choice([w.ids.identity(), *w.identities()])
+        moderator = w.policy.get("floor_moderator")
+        if isinstance(moderator, str) and moderator not in w.instances and rng.random() < 0.5:
+            who = moderator  # the moderator joins: not the copier yet
+        if who == w.me:
+            who = w.ids.identity()
+        for _ in range(rng.randint(1, 2)):
+            inst = w.ids.instance()
+            w._add(who, inst, "mb-" + inst, w.epoch)
+            added.append({"identity": who, "instance_id": inst, "mailbox_id": "mb-" + inst})
+        joined.append(who)
+    summary: dict[str, Any] = {
+        "epoch": w.epoch,
+        "committer": {"identity": committer},
+        "policy_changed": changed,
+        "removed": removed,
+        "added": added,
+    }
+    if changed and rng.random() < 0.7:
+        summary["previous_policy"] = previous
+    return summary, joined
+
+
+def _register_op(  # noqa: PLR0911, PLR0912, PLR0915 - one branch per FloorService call
+    rng: random.Random, w: World, e: StandInEngine, floor: FloorService, *, first: bool = False
+) -> tuple[str, dict[str, Any], Any]:
+    """One FloorService call. ``first`` on a group with no floor row: a
+    commit that changes the floor, so its summary's previous policy is all
+    that tells the change (no facts of the epoch before are kept)."""
+    store = e.store
+    if w.status is None or (w.status != "active" and rng.random() < 0.5):
+        w.status = "active"  # a gone or left group lasts a step or so
+    row = store.floor(w.group)
+    pending = sorted((row[1].get("pending") or {}) if row else {})
+    op = rng.choice(
+        ["accept"] * 5
+        + ["seal"] * 4
+        + ["commit"] * 3
+        + ["copy", "copy", "confirmed", "confirmed", "unsent"]
+        + [
+            "reconcile",
+            "ensure",
+            "holder",
+            "triggers",
+            "view",
+            "judge",
+            "copy_again",
+            "reset_copy",
+            "seed_copy",
+            "unsent_gone",
+        ]
+    )
+    if op == "unsent_gone":
+        if pending:
+            # The group is gone: an own grant still pending isn't taken back.
+            w.status = None
+            msg_id = rng.choice(pending)
+            w.outbox[msg_id] = "failed"
+            with store.tx():
+                got = floor.unsent(w.group, msg_id)
+            return "unsent", {"msg_id": msg_id}, got
+        op = "seal"
+    if op == "seed_copy":
+        # A newcomer's first copy (seq 8): someone holds the floor, so a
+        # later copy of a reset (seq 9) can clear it.
+        granters = [x for x in (w.policy.get("floor_moderator"), w.policy.get("owner")) if x]
+        sender = rng.choice(granters or w.identities())
+        known = w.instances.get(sender)
+        instance = rng.choice(known)[0] if known is not None else w.ids.instance()
+        holder = rng.choice(w.identities())
+        copy = {
+            "epoch": max(w.epoch - 1, 0),
+            "sender": sender,
+            "instance": instance,
+            "join": w.my_join,
+            "seq": 8,
+        }
+        inner = {"kind": FLOOR_KIND, "body": {"holder": holder, "counter": 1, "copy": copy}}
+        args = {"epoch": w.epoch, "sender": sender, "instance": instance, "inner": inner}
+        asyncio.run(floor.accept(w.group, w.epoch, sender, instance, inner))
+        return "accept", args, None
+    if op == "reset_copy":
+        # A copy of a commit's reset (sender and instance empty, counter
+        # 0): taken by an instance that joined in its join epoch, it
+        # clears the holder, told as this instance's doing.
+        granters = [x for x in (w.policy.get("floor_moderator"), w.policy.get("owner")) if x]
+        sender = rng.choice(granters or w.identities())
+        known = w.instances.get(sender)
+        instance = rng.choice(known)[0] if known is not None else w.ids.instance()
+        copy = {"epoch": w.epoch, "sender": "", "instance": "", "join": w.my_join, "seq": 9}
+        inner = {"kind": FLOOR_KIND, "body": {"holder": None, "counter": 0, "copy": copy}}
+        args = {"epoch": w.epoch, "sender": sender, "instance": instance, "inner": inner}
+        asyncio.run(floor.accept(w.group, w.epoch, sender, instance, inner))
+        return "accept", args, None
+    if first:
+        previous = json.dumps(w.policy)
+        summary, joined = _commit(rng, w, floor_change=True)
+        summary["previous_policy"] = previous
+        asyncio.run(floor.after_commit(w.group, summary, joined))
+        return "after_commit", {"summary": summary, "joined": joined}, None
+    if op == "copy_again":
+        if w.last_copy is None:
+            op = "copy"
+        else:
+            # The same copy's rank (seq, sender) with another holder: the
+            # first one taken stays the base.
+            args = json.loads(json.dumps(w.last_copy))
+            args["inner"]["body"]["holder"] = rng.choice([*w.identities(), None])
+            inner = args["inner"]
+            asyncio.run(
+                floor.accept(w.group, args["epoch"], args["sender"], args["instance"], inner)
+            )
+            return "accept", args, None
+    if op in {"accept", "judge", "copy"}:
+        members = w.identities()
+        granters = [x for x in (w.policy.get("floor_moderator"), w.policy.get("owner")) if x]
+        sender = rng.choice([*granters, *granters, *members])
+        known = w.instances.get(sender)
+        instance = rng.choice(known)[0] if known is not None else w.ids.instance()
+        epoch = rng.choice([w.epoch, w.epoch, w.epoch, max(w.epoch - 1, 0), max(w.epoch - 2, 0)])
+        inner = _copy_inner(rng, w, store) if op == "copy" else _grant_inner(rng, w)
+        args = {"epoch": epoch, "sender": sender, "instance": instance, "inner": inner}
+        if op == "copy":
+            w.last_copy = json.loads(json.dumps(args))
+        if op == "judge":
+            got = floor.judge(w.group, epoch, sender, instance, inner)
+            return op, args, None if got is None else [list(got[0]), got[1]]
+        asyncio.run(floor.accept(w.group, epoch, sender, instance, inner))
+        return "accept", args, None
+    if op == "seal":
+        msg_id = rng.choice([*pending, f"s{rng.randint(0, 99)}"])
+        body: dict[str, Any] = {"holder": rng.choice([*w.identities(), None]), "counter": 0}
+        if rng.random() < 0.05:
+            body["copy"] = {"epoch": 0, "sender": "", "instance": "", "join": 1, "seq": 1}
+        payload = {"inner": {"kind": FLOOR_KIND, "body": body}, "msg_id": msg_id, "floor": True}
+        epoch = w.epoch if rng.random() < 0.9 else max(w.epoch - 1, 0)
+        args = {"payload": json.loads(json.dumps(payload)), "epoch": epoch}
+        got = floor.seal(w.group, payload, epoch)
+        w.outbox.setdefault(msg_id, "queued")
+        return op, args, {"event": got, "counter": body["counter"]}
+    if op == "commit":
+        summary, joined = _commit(rng, w)
+        asyncio.run(floor.after_commit(w.group, summary, joined))
+        return "after_commit", {"summary": summary, "joined": joined}, None
+    if op in ("confirmed", "unsent"):
+        msg_id = rng.choice([*pending, *pending, "s-none"])
+        if op == "confirmed":
+            w.outbox[msg_id] = "done"
+            floor.confirmed(w.group, msg_id)
+            return op, {"msg_id": msg_id}, None
+        if pending and rng.random() < 0.4:
+            w.status = None  # the group is gone: nothing to take back
+            msg_id = rng.choice(pending)
+        w.outbox[msg_id] = "failed"
+        with store.tx():
+            got = floor.unsent(w.group, msg_id)
+        return op, {"msg_id": msg_id}, got
+    if op == "reconcile":
+        for m in pending:
+            w.outbox[m] = rng.choice(["done", "failed", None, "queued", "sending"])
+        if rng.random() < 0.3:
+            w.status = rng.choice(["left", "active", None])
+        states = {m: w.outbox.get(m) for m in pending}
+        return op, {"outbox": states}, floor.reconcile()
+    if op == "ensure":
+        floor.ensure(w.group)
+        return op, {}, None
+    if op == "holder":
+        return op, {}, floor.holder(w.group)
+    if op == "triggers":
+        return op, {}, list(floor.triggers(w.group, w.policy))
+    active = rng.random() < 0.8
+    policy = {**w.policy, "floor_pinned": rng.choice([True, False, None])}
+    return op, {"policy": policy, "active": active}, floor.view(w.group, policy, active)
+
+
+class Recorder:
+    """Writes a scenario's steps as the Rust replay reads them: the world
+    when it changed, the call, its answer, what was told and queued, and
+    the tables when they changed."""
+
+    def __init__(self, w: World, e: StandInEngine) -> None:
+        self.w, self.e = w, e
+        self.world: dict[str, Any] | None = None
+        self.tables = self.first = _register_tables(e.store, w.group)
+        self.steps: list[dict[str, Any]] = []
+
+    def add(self, op: str, args: dict[str, Any], result: Any) -> None:
+        # What the core and the store answered during the step: an op
+        # changes the world before its FloorService call, and no
+        # FloorService call changes it.
+        now = self.w.snapshot()
+        step: dict[str, Any] = {}
+        if now != self.world:
+            step["world"] = self.world = now
+        step.update({"op": op, "args": args, "result": result, "calls": self.e.calls})
+        self.e.calls = []
+        after = _register_tables(self.e.store, self.w.group)
+        if after != self.tables:
+            step["tables"] = self.tables = after
+        self.steps.append(step)
+
+    def scenario(self) -> dict[str, Any]:
+        start = {
+            "group_id": self.w.group,
+            "me": self.w.me,
+            "instance": self.w.my_instance,
+            "mailbox": self.w.mailbox,
+        }
+        return {"start": start, "tables": self.first, "steps": self.steps}
+
+
+def _story_world(rng: random.Random, ids: Ids, epoch: int, my_join: int) -> World:
+    """A world with no members but this instance, to build a story on."""
+    w = World.__new__(World)
+    w.rng, w.ids = rng, ids
+    w.group = b64(rng.randbytes(16))
+    w.me, w.my_instance = ids.identity(), ids.instance()
+    w.mailbox = "mb-" + w.my_instance
+    w.epoch, w.my_join = epoch, my_join
+    w.status, w.outbox, w.last_copy = "active", {}, None
+    w.leaf, w.instances = 0, {}
+    w._add(w.me, w.my_instance, w.mailbox, my_join)
+    w.policy = {"owner": w.me, "admins": [], "floor": "moderated", "floor_moderator": None}
+    return w
+
+
+def _member(w: World) -> str:
+    identity, inst = w.ids.identity(), w.ids.instance()
+    w._add(identity, inst, "mb-" + inst, 0)
+    return identity
+
+
+def _seal(rec: Recorder, floor: FloorService, msg_id: str, holder: str | None) -> None:
+    w = rec.w
+    body: dict[str, Any] = {"holder": holder, "counter": 0}
+    payload = {"inner": {"kind": FLOOR_KIND, "body": body}, "msg_id": msg_id, "floor": True}
+    args = {"payload": json.loads(json.dumps(payload)), "epoch": w.epoch}
+    got = floor.seal(w.group, payload, w.epoch)
+    rec.add("seal", args, {"event": got, "counter": body["counter"]})
+
+
+def _confirmed(rec: Recorder, floor: FloorService, msg_id: str) -> None:
+    rec.w.outbox[msg_id] = "done"
+    floor.confirmed(rec.w.group, msg_id)
+    rec.add("confirmed", {"msg_id": msg_id}, None)
+
+
+def _reconcile(rec: Recorder, floor: FloorService, outbox: dict[str, str | None]) -> None:
+    rec.w.outbox.update(outbox)
+    rec.add("reconcile", {"outbox": outbox}, floor.reconcile())
+
+
+def _accept_copy(  # noqa: PLR0913, PLR0917
+    rec: Recorder,
+    floor: FloorService,
+    sender: str,
+    copy: dict[str, Any],
+    holder: str | None,
+    counter: int,
+) -> None:
+    w = rec.w
+    instance = w.instances[sender][0][0]
+    inner = {"kind": FLOOR_KIND, "body": {"holder": holder, "counter": counter, "copy": copy}}
+    args = {"epoch": w.epoch, "sender": sender, "instance": instance, "inner": inner}
+    asyncio.run(floor.accept(w.group, w.epoch, sender, instance, inner))
+    rec.add("accept", json.loads(json.dumps(args)), None)
+
+
+def _story_copies(rng: random.Random, ids: Ids, store: Any) -> dict[str, Any]:
+    """The owner (this instance, the lowest of its identity's two) copies
+    the floor to a newcomer at its join, then again when its own grant from
+    before the join is confirmed (seq 2); a grant of the join's epoch isn't
+    copied."""
+    w = _story_world(rng, ids, 2, 0)
+    sibling = ids.instance()
+    w._add(w.me, sibling, "mb-" + sibling, 0)  # above this instance
+    p, q = _member(w), _member(w)
+    e = StandInEngine(w, store)
+    floor = FloorService(cast("Engine", e))
+    floor.ensure(w.group)
+    rec = Recorder(w, e)
+    _seal(rec, floor, "m0", p)
+    _confirmed(rec, floor, "m0")
+    _seal(rec, floor, "m1", q)
+    w.epoch += 1
+    newcomer, inst = ids.identity(), ids.instance()
+    w._add(newcomer, inst, "mb-" + inst, w.epoch)
+    summary = {
+        "epoch": w.epoch,
+        "committer": {"identity": w.me},
+        "policy_changed": False,
+        "removed": [],
+        "added": [{"identity": newcomer, "instance_id": inst, "mailbox_id": "mb-" + inst}],
+    }
+    asyncio.run(floor.after_commit(w.group, summary, [newcomer]))
+    rec.add("after_commit", {"summary": summary, "joined": [newcomer]}, None)
+    _confirmed(rec, floor, "m1")
+    _seal(rec, floor, "m2", None)
+    _confirmed(rec, floor, "m2")
+    return rec.scenario()
+
+
+def _story_reconcile(rng: random.Random, ids: Ids, store: Any) -> dict[str, Any]:
+    """At start: a failed own grant is taken back and a done one is final;
+    a left group's grants are left alone; a grant whose row is gone is
+    taken back."""
+    w = _story_world(rng, ids, 1, 0)
+    p = _member(w)
+    e = StandInEngine(w, store)
+    floor = FloorService(cast("Engine", e))
+    floor.ensure(w.group)
+    rec = Recorder(w, e)
+    _seal(rec, floor, "m1", p)
+    _seal(rec, floor, "m2", None)
+    _reconcile(rec, floor, {"m1": "failed", "m2": "done"})
+    _seal(rec, floor, "m3", p)
+    w.status = "left"
+    _reconcile(rec, floor, {"m3": "failed"})
+    w.status = "active"
+    _reconcile(rec, floor, {"m3": None})
+    return rec.scenario()
+
+
+def _story_reset_copy(rng: random.Random, ids: Ids, store: Any) -> dict[str, Any]:
+    """An instance that joined in epoch 3 takes the owner's copy of a grant
+    (seq 8), then its copy of a reset (seq 9): nobody holds the floor, and
+    floor_changed names this instance, as a reset has no sender."""
+    w = _story_world(rng, ids, 3, 3)
+    owner, p = _member(w), _member(w)
+    w.policy["owner"] = owner
+    e = StandInEngine(w, store)
+    floor = FloorService(cast("Engine", e))
+    rec = Recorder(w, e)
+    o_inst = w.instances[owner][0][0]
+    grant = {"epoch": 2, "sender": owner, "instance": o_inst, "join": 3, "seq": 8}
+    _accept_copy(rec, floor, owner, grant, p, 1)
+    reset = {"epoch": 3, "sender": "", "instance": "", "join": 3, "seq": 9}
+    _accept_copy(rec, floor, owner, reset, None, 0)
+    return rec.scenario()
+
+
+def _story_edges(rng: random.Random, ids: Ids, store: Any) -> dict[str, Any]:
+    """Calls on a group with no floor row yet (a confirmation and the start's
+    reconcile leave it alone; ensure makes one); a newcomer joining when
+    nothing is settled (no copy); another member's grant in the current
+    epoch, its facts not kept yet; grants enough in one epoch that the older
+    ones are pruned; and an own grant sealed with no counter yet."""
+    w = _story_world(rng, ids, 2, 0)
+    p = _member(w)
+    w.policy["owner"] = p
+    e = StandInEngine(w, store)
+    floor = FloorService(cast("Engine", e))
+    rec = Recorder(w, e)
+    floor.confirmed(w.group, "m0")
+    rec.add("confirmed", {"msg_id": "m0"}, None)
+    _reconcile(rec, floor, {})
+    floor.ensure(w.group)
+    rec.add("ensure", {}, None)
+    p_inst = w.instances[p][0][0]
+    inner = {"kind": FLOOR_KIND, "body": {"holder": p, "counter": 1}}
+    args = {"epoch": w.epoch, "sender": p, "instance": p_inst, "inner": inner}
+    asyncio.run(floor.accept(w.group, w.epoch, p, p_inst, inner))
+    rec.add("accept", json.loads(json.dumps(args)), None)
+    w.policy["owner"] = w.me  # this instance copies to the newcomer
+    w.epoch += 1
+    newcomer, inst = ids.identity(), ids.instance()
+    w._add(newcomer, inst, "mb-" + inst, w.epoch)
+    summary = {
+        "epoch": w.epoch,
+        "committer": {"identity": p},
+        "policy_changed": False,
+        "removed": [],
+        "added": [{"identity": newcomer, "instance_id": inst, "mailbox_id": "mb-" + inst}],
+    }
+    asyncio.run(floor.after_commit(w.group, summary, [newcomer]))
+    rec.add("after_commit", {"summary": summary, "joined": [newcomer]}, None)
+    w.policy["owner"] = p
+    for counter in range(1, 5):
+        inner = {
+            "kind": FLOOR_KIND,
+            "body": {"holder": rng.choice([p, newcomer]), "counter": counter},
+        }
+        args = {"epoch": w.epoch, "sender": p, "instance": p_inst, "inner": inner}
+        asyncio.run(floor.accept(w.group, w.epoch, p, p_inst, inner))
+        rec.add("accept", json.loads(json.dumps(args)), None)
+    payload = {
+        "inner": {"kind": FLOOR_KIND, "body": {"holder": None}},
+        "msg_id": "m1",
+        "floor": True,
+    }
+    args = {"payload": json.loads(json.dumps(payload)), "epoch": w.epoch}
+    got = floor.seal(w.group, payload, w.epoch)
+    rec.add("seal", args, {"event": got, "counter": payload["inner"]["body"]["counter"]})
+    # The core moved on before the commit's bookkeeping: a grant of the new
+    # epoch is judged on facts read now, and kept for that epoch.
+    w.epoch += 1
+    inner = {"kind": FLOOR_KIND, "body": {"holder": p, "counter": 1}}
+    args = {"epoch": w.epoch, "sender": p, "instance": p_inst, "inner": inner}
+    asyncio.run(floor.accept(w.group, w.epoch, p, p_inst, inner))
+    rec.add("accept", json.loads(json.dumps(args)), None)
+    # A policy with no owner: nobody's copy is expected by the newcomer.
+    w.policy["owner"] = None
+    w.epoch += 1
+    late, late_inst = ids.identity(), ids.instance()
+    w._add(late, late_inst, "mb-" + late_inst, w.epoch)
+    summary = {
+        "epoch": w.epoch,
+        "committer": {"identity": p},
+        "policy_changed": True,
+        "removed": [],
+        "added": [{"identity": late, "instance_id": late_inst, "mailbox_id": "mb-" + late_inst}],
+    }
+    asyncio.run(floor.after_commit(w.group, summary, [late]))
+    rec.add("after_commit", {"summary": summary, "joined": [late]}, None)
+    return rec.scenario()
+
+
+STORIES = (_story_copies, _story_reconcile, _story_reset_copy, _story_edges)
+
+
+def register_vectors() -> dict[str, Any]:
+    """Scenarios on the real FloorService, for
+    ``testdata/runtime-floor-register.json``: seeded random ones, then the
+    stories, which reach paths random ones seldom do."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 2)  # noqa: S311 - test vectors, not secrets
+    ids = Ids(rng)
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    scenarios = []
+    for i in range(26 + len(STORIES)):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                if i >= 26:
+                    scenarios.append(STORIES[i - 26](rng, ids, store))
+                    continue
+                w = World(rng, ids)
+                e = StandInEngine(w, store)
+                floor = FloorService(cast("Engine", e))
+                ensured = rng.random() < 0.7
+                if ensured:
+                    floor.ensure(w.group)
+                rec = Recorder(w, e)
+                for n in range(rng.randint(15, 35)):
+                    opening = n == 0 and not ensured and rng.random() < 0.6
+                    rec.add(*_register_op(rng, w, e, floor, first=opening))
+                scenarios.append(rec.scenario())
+            finally:
+                store.close()
+    return {"scenarios": scenarios}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -564,7 +1294,11 @@ def _compact(value: Any) -> str:
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {RULES_OUT: render(rules_vectors()), STORE_OUT: render(store_vectors())}
+    return {
+        RULES_OUT: render(rules_vectors()),
+        STORE_OUT: render(store_vectors()),
+        REGISTER_OUT: render(register_vectors()),
+    }
 
 
 def main(argv: list[str]) -> int:

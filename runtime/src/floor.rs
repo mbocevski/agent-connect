@@ -17,13 +17,21 @@
 //! identity has no instance writes a drop, both at (new epoch, 0)
 //! ([`WriteKind`]). [`fold`] is the register's value after a run of writes.
 //!
+//! [`register`] keeps each group's register: what received and sealed
+//! grants, copies, outbox answers and merged commits do to it
+//! (`FloorService`).
+//!
 //! `testdata/runtime-floor-rules.json` holds the Python's answers for these
 //! rules (`scripts/gen_floor_vectors.py`); `tests/floor_rules_vectors.rs`
-//! checks this module against them.
+//! checks this module against them, and `tests/floor_register_vectors.rs`
+//! replays the Python register's scenarios
+//! (`testdata/runtime-floor-register.json`).
 
 use serde_json::{Map, Value};
 
 use crate::pyjson::Json;
+
+pub mod register;
 use crate::schemas::normalize;
 
 /// The kind of a floor grant, and of the copy of the floor sent to members
