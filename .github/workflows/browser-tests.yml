@@ -30,6 +30,11 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
+  # This job runs a third-party binary (the Chromium build above), so it
+  # writes no caches: one saved on main would be restored by other jobs, a
+  # release among them. setup-uv's cache is off; rust-cache restores the
+  # Rust cache, which this job can't change, and never saves it
+  # (scripts/tests/test_browser_tests_cache.py).
   chromium:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -38,10 +43,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: just,wasm-bindgen@0.2.129
