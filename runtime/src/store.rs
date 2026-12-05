@@ -103,6 +103,7 @@ fn assignments(
 pub mod doors;
 pub mod inbox;
 pub mod listings;
+pub mod membership;
 pub mod owner_domains;
 
 /// The `kv` table: small values the runtime keeps by name.

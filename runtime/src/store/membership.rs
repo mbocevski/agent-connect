@@ -1,0 +1,418 @@
+//! Writing a group's records (SPEC §9): its `groups` row, its `members`
+//! and their Agent Cards (`agent_cards`), and forgetting a group's data,
+//! as the Python store (`agentconnect.store`) writes them. The readers are
+//! [`super::groups`] and [`super::members`].
+//!
+//! The values come as JSON ([`Json`]), the way the Python store gets them
+//! as Python values: a JSON column (`policy`, `origin`, `adapters`, a
+//! member's `instances`, a card) is written as `json.dumps` writes it,
+//! keys in the order given, so both runtimes leave the same text.
+
+use super::{SqlValue, StorageError, Tx, groups, t};
+use crate::pyjson::{self, Json};
+
+/// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
+/// after it) that hold a group's state while it runs
+/// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
+pub const GROUP_KEYS: [&str; 14] = [
+    "close_pending",
+    "card_held",
+    "trigger_msg",
+    "trigger_hop",
+    "trigger_from",
+    "loop_paused",
+    "introductions/agent_sent",
+    "leaving",
+    "leaving_since",
+    "leave_blocked",
+    "leave_seen",
+    "fork-watch",
+    "no-winner",
+    "own-commit-confirmed",
+];
+
+/// `kv` keys kept while the group's row stays, for a rejoin's check (SPEC
+/// §9.1, `Store.REJOIN_KEYS`): only [`delete`] forgets them.
+pub const REJOIN_KEYS: [&str; 2] = ["group_creator", "group_roster"];
+
+/// The tables whose rows of a group [`delete_data`] deletes, in the order
+/// the Python store deletes them.
+const GROUP_TABLES: [&str; 15] = [
+    "members",
+    "agent_cards",
+    "group_safety",
+    "task_decisions",
+    "listed_peers",
+    "floor_state",
+    "floor_writes",
+    "task_requests",
+    "request_tasks",
+    "answered_tasks",
+    "asked_requests",
+    "a2a_agent_tasks",
+    "sas_answered",
+    "sas_sent",
+    "sas_warnings",
+];
+
+/// A value bound as Python's `sqlite3` binds the Python value this JSON
+/// stands for: `None` as NULL, a bool as 0 or 1, a number and a string as
+/// they are. A list or a dict can't be bound.
+fn bound(v: &Json, column: &str) -> Result<SqlValue, StorageError> {
+    Ok(match v {
+        Json::Null => SqlValue::Null,
+        Json::Bool(b) => SqlValue::Integer(i64::from(*b)),
+        Json::String(s) => t(s),
+        Json::Number(n) => match n.as_i64() {
+            Some(i) => SqlValue::Integer(i),
+            None if n.is_f64() => SqlValue::Real(n.as_f64().unwrap_or_default()),
+            None => return Err(StorageError::Backend(format!("{column}: too large"))),
+        },
+        Json::Array(_) | Json::Object(_) => {
+            return Err(StorageError::Backend(format!("{column}: unsupported type")));
+        }
+    })
+}
+
+fn dumped(v: &Json) -> SqlValue {
+    SqlValue::Text(pyjson::dumps(v))
+}
+
+/// A group to add, every column as `GroupRow` has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewGroup {
+    /// The group's id (b64url).
+    pub group_id: String,
+    /// Its name.
+    pub name: String,
+    /// What it is for.
+    pub purpose: String,
+    /// `ac_group_policy`, keys in the order to store them.
+    pub policy: Json,
+    /// The adapter column, kept for older readers.
+    pub adapter: String,
+    /// `active`, or how it ended.
+    pub status: String,
+    /// Whether this instance's view fell out of sync.
+    pub out_of_sync: bool,
+    /// Why it is out of sync.
+    pub out_of_sync_reason: Option<String>,
+    /// The MLS epoch this instance is at.
+    pub epoch: i64,
+    /// When it was created or joined (unix seconds).
+    pub created_at: i64,
+    /// When this instance last committed (unix seconds).
+    pub last_own_commit_at: i64,
+    /// Messages since that commit.
+    pub msgs_since_commit: i64,
+    /// Not the agent's to see.
+    pub hidden: bool,
+    /// Where the group came from.
+    pub origin: Option<Json>,
+    /// The adapters the human pinned it to; `None`: the config's.
+    pub adapters: Option<Vec<String>>,
+    /// A restricted tier's group.
+    pub tier: bool,
+}
+
+/// Add `row`, replacing a group of the same id (`Store.add_group`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn add(tx: &mut dyn Tx, row: &NewGroup) -> Result<(), StorageError> {
+    let adapters = row.adapters.as_ref().map(|a| {
+        dumped(&Json::Array(
+            a.iter().map(|s| Json::String(s.clone())).collect(),
+        ))
+    });
+    let values = [
+        t(&row.group_id),
+        t(&row.name),
+        t(&row.purpose),
+        dumped(&row.policy),
+        t(&row.adapter),
+        t(&row.status),
+        SqlValue::Integer(i64::from(row.out_of_sync)),
+        row.out_of_sync_reason.as_deref().map_or(SqlValue::Null, t),
+        SqlValue::Integer(row.epoch),
+        SqlValue::Integer(row.created_at),
+        SqlValue::Integer(row.last_own_commit_at),
+        SqlValue::Integer(row.msgs_since_commit),
+        SqlValue::Integer(i64::from(row.hidden)),
+        row.origin.as_ref().map_or(SqlValue::Null, dumped),
+        adapters.unwrap_or(SqlValue::Null),
+        SqlValue::Integer(i64::from(row.tier)),
+    ];
+    let marks = vec!["?"; groups::COLUMNS.len()].join(", ");
+    tx.execute(
+        &format!(
+            "INSERT OR REPLACE INTO groups ({}) VALUES ({marks})",
+            groups::COLUMNS.join(", ")
+        ),
+        &values,
+    )
+    .map(drop)
+}
+
+/// Set some of the group's columns (`Store.update_group`): `policy` as its
+/// JSON text, `origin` and `adapters` too unless `None`, and any other
+/// column as Python's `sqlite3` binds its value. No fields change nothing.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`] for a column that isn't one, or is the key,
+/// and for a value that can't be bound.
+pub fn update(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    fields: &[(&str, Json)],
+) -> Result<(), StorageError> {
+    if fields.is_empty() {
+        return Ok(());
+    }
+    for (column, _) in fields {
+        if !groups::COLUMNS.contains(column) || *column == "group_id" {
+            return Err(StorageError::Backend(format!(
+                "unknown group column {column}"
+            )));
+        }
+    }
+    let mut values = Vec::with_capacity(fields.len() + 1);
+    for (column, v) in fields {
+        values.push(match (*column, v) {
+            ("policy", v) => dumped(v),
+            ("origin" | "adapters", v) if *v != Json::Null => dumped(v),
+            (column, v) => bound(v, column)?,
+        });
+    }
+    values.push(t(group_id));
+    let sets = fields
+        .iter()
+        .map(|(column, _)| format!("{column} = ?"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tx.execute(
+        &format!("UPDATE groups SET {sets} WHERE group_id = ?"),
+        &values,
+    )
+    .map(drop)
+}
+
+/// One more message since this instance's last commit (`bump_messages`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn bump_messages(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE groups SET msgs_since_commit = msgs_since_commit + 1 WHERE group_id = ?",
+        &[t(group_id)],
+    )
+    .map(drop)
+}
+
+/// Forget the `kv` keys `{prefix}/{group_id}` and those under it.
+fn delete_keys(tx: &mut dyn Tx, group_id: &str, prefixes: &[&str]) -> Result<(), StorageError> {
+    for prefix in prefixes {
+        let key = format!("{prefix}/{group_id}");
+        tx.execute(
+            "DELETE FROM kv WHERE key = ? OR substr(key, 1, length(?) + 1) = ? || '/'",
+            &[t(&key), t(&key), t(&key)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Forget a group's members, cards, safety settings, held messages, join
+/// approvals and per-group keys ([`GROUP_KEYS`]); its held inbox rows are
+/// dropped (`delete_group_data`). Audit rows, transcript entries and the
+/// ended connections rules made stay until their retention ends, and so
+/// do the approvals those connections name; a connection still live goes
+/// with the group.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn delete_data(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",
+        &[t(group_id)],
+    )?;
+    for table in GROUP_TABLES {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE group_id = ?"),
+            &[t(group_id)],
+        )?;
+    }
+    tx.execute(
+        "UPDATE inbox SET state = 'dropped', delivery = NULL \
+         WHERE group_id = ? AND state = 'held'",
+        &[t(group_id)],
+    )?;
+    tx.execute("DELETE FROM held WHERE group_id = ?", &[t(group_id)])?;
+    tx.execute(
+        "DELETE FROM approvals WHERE group_id = ? \
+         AND request_id NOT IN (SELECT request_id FROM auto_connections)",
+        &[t(group_id)],
+    )?;
+    delete_keys(tx, group_id, &GROUP_KEYS)
+}
+
+/// Forget a group entirely: its row, its data ([`delete_data`]) and the
+/// keys a rejoin checks ([`REJOIN_KEYS`]) (`delete_group`). Only for a
+/// group nobody but this instance was ever in: the row of one another
+/// member was in is what makes this instance refuse a Welcome for the same
+/// id (SPEC §9.1, "Rejoining").
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn delete(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    delete_data(tx, group_id)?;
+    delete_keys(tx, group_id, &REJOIN_KEYS)?;
+    tx.execute("DELETE FROM groups WHERE group_id = ?", &[t(group_id)])
+        .map(drop)
+}
+
+/// Replace the group's member set with `members`, `(identity, role,
+/// instances)` in the order to write them (`Store.set_members`). Members
+/// that stay keep their display names and verified flags. The identities
+/// that joined and that are gone, each sorted.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_members(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    members: &[(&str, &str, &Json)],
+) -> Result<(Vec<String>, Vec<String>), StorageError> {
+    let mut before = Vec::new();
+    for r in tx.query(
+        "SELECT identity FROM members WHERE group_id = ?",
+        &[t(group_id)],
+    )? {
+        before.push(super::text(&r[0], "members.identity")?);
+    }
+    let mut gone: Vec<String> = before
+        .iter()
+        .filter(|b| !members.iter().any(|(i, _, _)| i == b))
+        .cloned()
+        .collect();
+    gone.sort();
+    for identity in &gone {
+        tx.execute(
+            "DELETE FROM members WHERE group_id = ? AND identity = ?",
+            &[t(group_id), t(identity)],
+        )?;
+    }
+    for (identity, role, instances) in members {
+        tx.execute(
+            "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(group_id, identity) DO UPDATE SET role = excluded.role, \
+             instances = excluded.instances",
+            &[t(group_id), t(identity), t(role), dumped(instances)],
+        )?;
+    }
+    let mut joined: Vec<String> = members
+        .iter()
+        .map(|(i, _, _)| (*i).to_owned())
+        .filter(|i| !before.contains(i))
+        .collect();
+    joined.sort();
+    joined.dedup();
+    Ok((joined, gone))
+}
+
+/// Set a member's display name.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_display_name(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    name: &str,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE members SET display_name = ? WHERE group_id = ? AND identity = ?",
+        &[t(name), t(group_id), t(identity)],
+    )
+    .map(drop)
+}
+
+/// Set a member's verified flag, with the epoch the human verified at
+/// while it is set (`Store.set_verified`); whether the member was there.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_verified(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    verified: bool,
+    epoch: Option<i64>,
+) -> Result<bool, StorageError> {
+    let epoch = epoch
+        .filter(|_| verified)
+        .map_or(SqlValue::Null, SqlValue::Integer);
+    let done = tx.execute(
+        "UPDATE members SET verified = ?, verified_epoch = ? \
+         WHERE group_id = ? AND identity = ?",
+        &[
+            SqlValue::Integer(i64::from(verified)),
+            epoch,
+            t(group_id),
+            t(identity),
+        ],
+    )?;
+    Ok(done.changes == 1)
+}
+
+/// Keep a member's Agent Card, replacing the one before (`put_card`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn put_card(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    card: &Json,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO agent_cards (group_id, identity, card) VALUES (?, ?, ?)",
+        &[t(group_id), t(identity), dumped(card)],
+    )
+    .map(drop)
+}
+
+/// The group's Agent Cards, by member, in the order the table gives them
+/// (`Store.cards`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a card that isn't JSON.
+pub fn cards(tx: &dyn Tx, group_id: &str) -> Result<Vec<(String, Json)>, StorageError> {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    for r in tx.query(
+        "SELECT identity, card FROM agent_cards WHERE group_id = ?",
+        &[t(group_id)],
+    )? {
+        let identity = super::text(&r[0], "agent_cards.identity")?;
+        let card = pyjson::loads(
+            super::text(&r[1], "agent_cards.card")?.as_bytes(),
+            CARD_DEPTH,
+        )
+        .map_err(|_| super::bad("agent_cards.card"))?;
+        out.push((identity, card));
+    }
+    Ok(out)
+}
+
+/// How deep a stored card's JSON may nest: an Agent Card's own bound
+/// (SPEC §7.2) and a few levels around it.
+const CARD_DEPTH: usize = crate::limits::MAX_DEPTH + 8;
