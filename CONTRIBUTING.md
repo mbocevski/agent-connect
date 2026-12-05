@@ -55,12 +55,20 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
 
 To merge several PRs, use `just merge-train <pr-number> [<pr-number>...]`. It
 takes them in order: `just update-branch` if the PR is behind, a wait for its
-checks of up to 90 minutes (only the newest run of each workflow counts, so a
-run that a newer one replaced doesn't stop it), then `just merge`. With a merge
+gates of up to 90 minutes (only the newest run of each workflow counts, so a
+run that a newer one replaced doesn't stop it), then `just merge`. The gates are
+the required check (`ci-ok`), code scanning (`CodeQL` has to have reported
+and passed, and no `Analyze (<language>)` check may be pending) and the
+integration jobs (`integration (stores)` and `integration (demos)`, which test
+security behaviour end to end). A check that is none of these, the platform and
+image jobs, doesn't hold the
+merge while it is still running (the train names the ones it didn't wait for,
+and the push to `main` runs them again); one that has failed or was cancelled
+by then stops the train. With a merge
 queue it rebases nothing, and after `just merge` it waits for the PR to land in
 the queue (up to another 90 minutes). For a PR that
 changes only documents (the base branch's `scripts/changes.py` finds no job to
-run) it doesn't wait for pending CodeQL checks, and for one that changes no Rust
+run) it doesn't wait for code scanning at all, and for one that changes no Rust
 (`rust=false` from the same script) it doesn't wait for a pending
 `Analyze (rust)`, since nothing they scan has changed; a failed one still stops
 it, the scan still runs on the PR and the push to `main` is scanned. The train

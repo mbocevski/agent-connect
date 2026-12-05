@@ -164,7 +164,8 @@ else:
     sys.exit(99)
 """
 
-GREEN = [{"name": "ci-ok", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}]
+SCANNED = {"name": "CodeQL", "bucket": "pass"}
+GREEN = [{"name": "ci-ok", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}, SCANNED]
 PENDING = [{"name": "ci-ok", "bucket": "pending"}, {"name": "lint", "bucket": "pass"}]
 FAILED = [{"name": "ci-ok", "bucket": "pending"}, {"name": "lint", "bucket": "fail"}]
 
@@ -462,7 +463,7 @@ def test_a_cancelled_superseded_run_doesnt_stop_the_train(train: Train) -> None:
     train.prs(
         p1={
             "runs": [[run_of(2), run_of(1)]],
-            "checks": [superseded, superseded, [check_of("ci-ok", "pass", 2)]],
+            "checks": [superseded, superseded, [check_of("ci-ok", "pass", 2), SCANNED]],
         }
     )
     result = train.run("1")
@@ -475,7 +476,7 @@ def test_a_failure_in_a_superseded_run_doesnt_stop_the_train(train: Train) -> No
     train.prs(
         p1={
             "runs": [[run_of(1), run_of(2)]],
-            "checks": [[check_of("lint", "fail", 1), check_of("ci-ok", "pass", 2)]],
+            "checks": [[check_of("lint", "fail", 1), check_of("ci-ok", "pass", 2), SCANNED]],
         }
     )
     result = train.run("1")
@@ -567,8 +568,8 @@ def actions(*attempts: list[dict[str, Any]], **overrides: Any) -> dict[str, Any]
 
 
 MAC = "platforms / test (macos-arm64)"
-LOST = [check_of("ci-ok", "pass", 7), check_of(MAC, "cancel", 7)]
-FOUND = [check_of("ci-ok", "pass", 7), check_of(MAC, "pass", 7)]
+LOST = [check_of("ci-ok", "pass", 7), check_of(MAC, "cancel", 7), SCANNED]
+FOUND = [check_of("ci-ok", "pass", 7), check_of(MAC, "pass", 7), SCANNED]
 PASSED = [job("ci-ok", "success"), job(MAC, "success")]
 NEVER = [job("ci-ok", "success"), unstarted(MAC)]
 
@@ -622,7 +623,10 @@ def test_a_required_job_that_never_started_takes_the_gates_failure_with_it(train
     first = [job("ci-ok", "failure"), unstarted("python (3.14)")]
     second = [job("ci-ok", "success"), job("python (3.14)", "success")]
     train.prs(
-        p1={"checks": [lost, [check_of("ci-ok", "pass", 7)]], "actions": actions(first, second)}
+        p1={
+            "checks": [lost, [check_of("ci-ok", "pass", 7), SCANNED]],
+            "actions": actions(first, second),
+        }
     )
     result = train.run("1")
     assert result.returncode == 0, result.stderr
@@ -800,12 +804,12 @@ def test_a_failed_codeql_check_still_stops_a_documents_only_pr(train: Train, nam
 
 
 @pytest.mark.parametrize("name", ["lint", "build (x86_64-a)", "Analyze everything"])
-def test_a_documents_only_pr_still_waits_for_every_other_check(train: Train, name: str) -> None:
+def test_a_documents_only_pr_is_stopped_by_any_other_failed_check(train: Train, name: str) -> None:
     with_classifier(train)
-    docs_pr(train, checks=[[GREEN[0], {"name": name, "bucket": "pending"}]])
+    docs_pr(train, checks=[[GREEN[0], {"name": name, "bucket": "fail"}]])
     result = train.run("1", timeout=0)
     assert result.returncode == 1
-    assert "timed out" in result.stderr
+    assert f"failed checks: {name}" in result.stderr
     assert train.recipes() == []
 
 
@@ -841,10 +845,11 @@ def test_a_pr_without_rust_doesnt_wait_for_the_rust_analysis(train: Train, file:
     assert train.recipes() == ["merge 1"]
 
 
-@pytest.mark.parametrize("name", ["Analyze (python)", "Analyze (actions)", "CodeQL", "lint"])
-def test_a_pr_without_rust_still_waits_for_every_other_check(train: Train, name: str) -> None:
+@pytest.mark.parametrize("name", ["Analyze (python)", "Analyze (actions)", "CodeQL"])
+def test_a_pr_without_rust_still_waits_for_every_other_scan(train: Train, name: str) -> None:
     with_classifier(train)
-    docs_pr(train, "daemon/x.py", checks=[[GREEN[0], {"name": name, "bucket": "pending"}]])
+    waiting = [c for c in GREEN if c["name"] != name] + [{"name": name, "bucket": "pending"}]
+    docs_pr(train, "daemon/x.py", checks=[waiting])
     result = train.run("1", timeout=0)
     assert result.returncode == 1
     assert "timed out" in result.stderr
@@ -915,6 +920,118 @@ def test_the_prs_own_classifier_is_not_the_one_that_decides(train: Train) -> Non
     head = train.branch("feat-1", "scripts/changes.py", forged)
     train.git("switch", "-q", "feat-1")
     train.prs(p1={"branch": "feat-1", "head": head, "checks": [CODEQL_PENDING]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert train.recipes() == []
+
+
+MAC_PENDING = {"name": "platforms / test (macos-arm64)", "bucket": "pending"}
+
+
+def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> None:
+    """The required check, code scanning and the integration jobs are the gates;
+    the push to main runs the platform and image jobs again."""
+    running = [
+        *GREEN,
+        MAC_PENDING,
+        {"name": "image (relay, amd64)", "bucket": "pending"},
+        {"name": "integration (demos)", "bucket": "pass"},
+    ]
+    train.prs(p1={"checks": [running]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 0, result.stderr
+    assert (
+        "checks: not waiting for what the gates don't need: "
+        "platforms / test (macos-arm64), image (relay, amd64)"
+    ) in result.stdout
+    assert train.recipes() == ["merge 1"]
+
+
+@pytest.mark.parametrize("half", ["demos", "stores"])
+def test_a_running_integration_job_holds_the_merge(train: Train, half: str) -> None:
+    """It tests security behaviour end to end, the malicious relay among it."""
+    name = f"integration ({half})"
+    running = [*GREEN, MAC_PENDING, {"name": name, "bucket": "pending"}]
+    train.prs(p1={"checks": [running]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+def test_it_merges_once_the_integration_jobs_have_passed(train: Train) -> None:
+    waiting = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pending"}]
+    done = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pass"}]
+    train.prs(p1={"checks": [waiting, waiting, done]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.calls().count("sleep") == 2
+    assert "not waiting for what the gates don't need: platforms / test (macos-arm64)" in (
+        result.stdout
+    )
+    assert train.recipes() == ["merge 1"]
+
+
+def test_integration_jobs_the_change_doesnt_need_dont_hold_the_merge(train: Train) -> None:
+    skipped = [*GREEN, {"name": "integration (demos)", "bucket": "skipping"}]
+    train.prs(p1={"checks": [skipped]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["merge 1"]
+
+
+def test_a_check_that_is_no_gate_and_has_failed_still_stops_the_train(train: Train) -> None:
+    failed = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "fail"}]
+    train.prs(p1={"checks": [failed]}, p2={})
+    result = train.run("1", "2")
+    assert result.returncode == 1
+    assert "failed checks: integration (demos)" in result.stderr
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize("name", ["CodeQL", "Analyze (rust)", "Analyze (python)"])
+def test_pending_code_scanning_holds_the_merge(train: Train, name: str) -> None:
+    waiting = [c for c in GREEN if c["name"] != name] + [{"name": name, "bucket": "pending"}]
+    train.prs(p1={"checks": [waiting]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize("bucket", ["missing", "skipping"])
+def test_code_scanning_has_to_have_reported(train: Train, bucket: str) -> None:
+    """The required check can pass before code scanning shows up at all."""
+    unscanned = [c for c in GREEN if c != SCANNED]
+    if bucket != "missing":
+        unscanned.append({"name": "CodeQL", "bucket": bucket})
+    train.prs(p1={"checks": [unscanned]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+def test_it_merges_once_code_scanning_reports(train: Train) -> None:
+    unscanned = [c for c in GREEN if c != SCANNED]
+    train.prs(p1={"checks": [unscanned, [*unscanned, MAC_PENDING], [*GREEN, MAC_PENDING]]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.calls().count("sleep") == 2
+    assert train.recipes() == ["merge 1"]
+
+
+def test_a_documents_only_pr_merges_before_code_scanning_reports(train: Train) -> None:
+    with_classifier(train)
+    docs_pr(train, checks=[[c for c in GREEN if c != SCANNED]])
+    result = train.run("1", timeout=0)
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["merge 1"]
+
+
+def test_a_pr_without_rust_still_needs_code_scanning_to_report(train: Train) -> None:
+    with_classifier(train)
+    docs_pr(train, "daemon/x.py", checks=[[c for c in GREEN if c != SCANNED]])
     result = train.run("1", timeout=0)
     assert result.returncode == 1
     assert train.recipes() == []
