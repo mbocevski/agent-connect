@@ -248,6 +248,11 @@ and install both together (`uv pip install dist/agentconnect_core-*.whl
 dist/agentconnect_cli-*.whl`); an installer skips `.dev` versions by default.
 `uv sync` in a checkout needs no extra step.
 
+A release needs a green nightly on its base, the `main` commit the release PR
+merges onto. Before merging the release PR, hold other merges and run the
+nightly on `main` (`gh workflow run nightly.yml --ref main`; it takes two to
+four hours). Keep merges held until the release is tagged.
+
 1. In a release PR, `just set-version X.Y.Z` sets the version in `core-py`,
    `daemon` and `sdk/python` (`pyproject.toml`, the pins between them and
    `__version__`), in the root `Cargo.toml`, in the README's install command
@@ -268,7 +273,14 @@ dist/agentconnect_cli-*.whl`); an installer skips `.dev` versions by default.
    release notes; write one when the section is over GitHub's 125000
    characters for a Release body.
 3. After it merges, run the `release` workflow by hand on `main` (the dry
-   run: everything except publishing), then tag `vX.Y.Z` on `main`.
+   run: everything except publishing). Then, with `origin/main` checked out,
+   `just release-tag X.Y.Z` makes the signed tag `vX.Y.Z` and pushes it; don't
+   tag by hand. It refuses unless the versions and the changelog section are
+   there and the latest completed nightly on the release commit or its base
+   succeeded (`scripts/check_nightly.py`). The `release` workflow makes the
+   same check on a tag before it builds anything, counting nightly runs from
+   before the tag. If it fails there, nothing was published: delete the tag,
+   get a green nightly and tag again.
 4. After the tag, open a PR that runs `just next-dev`, which moves `main` on
    to the next development version (`0.1.0a4` to `0.1.0a5.dev0`; a final
    `0.1.0` goes to `0.1.1.dev0`, and `just set-version` sets any other

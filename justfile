@@ -309,6 +309,10 @@ _lock-versions:
     cargo update --workspace
     for p in core relay directory; do (cd "$p/fuzz" && cargo update -p "agentconnect-$p"); done
 
+# Tag a release on origin/main (version without the v) and push the tag, which publishes: refuses without a green nightly on the release commit or its base
+release-tag version:
+    scripts/release-tag.sh {{ version }}
+
 # Verify a release's provenance and cosign signatures: every release file and both images (version without the v, e.g. 0.1.0a1)
 release-verify version:
     gh release download v{{ version }} --dir dist/verify-{{ version }} --clobber

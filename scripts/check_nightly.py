@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Check that a release commit has a green nightly (CONTRIBUTING.md, Releases).
+
+usage: check_nightly.py <commit> [--tag <tag>]
+
+Looks at the completed `nightly` runs on <commit> and on its first parent (the
+release base: the release commit only adds the version and the changelog). The
+latest of them, by when it was started, must have succeeded; no run at all
+fails too.
+
+--tag  the commit is already tagged (release.yml): count only runs started
+       before <tag> was made. After a tag, a nightly on the tagged commit fails
+       by design (`check_version.py --post-release`), so it says nothing about
+       the release.
+
+Reads GitHub through `gh`, in the repository `gh` resolves (or `GH_REPO`).
+Exits 1 with the reason when the check fails, or can't be made.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from datetime import datetime
+from typing import Any
+
+REPO = "repos/{owner}/{repo}"  # gh fills these in
+DISPATCH = "gh workflow run nightly.yml --ref main"
+
+
+class GateError(Exception):
+    """Why the release may not be tagged or published."""
+
+
+def gh(path: str) -> Any:
+    out = subprocess.run(  # noqa: S603
+        ["gh", "api", f"{REPO}/{path}"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if out.returncode:
+        raise GateError(f"gh api {path} failed: {out.stderr.strip()}")
+    return json.loads(out.stdout)
+
+
+def when(stamp: str) -> datetime:
+    return datetime.fromisoformat(stamp)
+
+
+def tagged_at(tag: str) -> datetime:
+    """When the annotated tag was made."""
+    obj = gh(f"git/ref/tags/{tag}")["object"]
+    if obj["type"] != "tag":
+        raise GateError(
+            f"{tag} is not an annotated tag; release tags are signed (just release-tag)"
+        )
+    return when(gh(f"git/tags/{obj['sha']}")["tagger"]["date"])
+
+
+def runs_on(sha: str) -> list[dict[str, Any]]:
+    path = f"actions/workflows/nightly.yml/runs?head_sha={sha}&status=completed&per_page=100"
+    return list(gh(path)["workflow_runs"])
+
+
+def check(commit: str, tag: str | None = None) -> str:
+    """The line to print when the gate passes; raises :class:`GateError`."""
+    found = gh(f"commits/{commit}")
+    sha = str(found["sha"])
+    commits = [sha, *[str(p["sha"]) for p in found["parents"][:1]]]
+    runs = [run for c in commits for run in runs_on(c) if run["head_sha"] == c]
+    before = None if tag is None else tagged_at(tag)
+    if before is not None:
+        runs = [run for run in runs if when(run["created_at"]) < before]
+    on = " or its parent ".join(c[:8] for c in commits)
+    if not runs:
+        raise GateError(
+            f"no completed nightly on {on}" + ("" if tag is None else f" from before {tag}")
+        )
+    latest = max(runs, key=lambda run: (when(run["created_at"]), run["id"]))
+    named = f"{latest['html_url']} on {latest['head_sha'][:8]}"
+    if latest["conclusion"] != "success":
+        raise GateError(
+            f"the latest nightly on {on} did not succeed ({latest['conclusion']}): {named}"
+        )
+    return f"green nightly: {named}"
+
+
+def advice(tag: str | None) -> str:
+    if tag is None:
+        return f"Run `{DISPATCH}` with merges held, wait for it to pass, then tag."
+    return (
+        "Nothing was built or published by this run. A nightly on the tagged commit can't pass "
+        f"while {tag} exists: delete the tag (`git push origin :refs/tags/{tag}`), run "
+        f"`{DISPATCH}`, and once it passes tag again with `just release-tag`."
+    )
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    tag = None
+    if "--tag" in args:
+        at = args.index("--tag")
+        tag, args = (args[at + 1] if at + 1 < len(args) else ""), args[:at] + args[at + 2 :]
+    if len(args) != 1 or args[0].startswith("-") or tag == "":
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        print(check(args[0], tag))
+    except GateError as e:
+        print(f"::error::{e}. {advice(tag)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

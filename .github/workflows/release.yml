@@ -40,6 +40,10 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # To read the nightly runs (the gate below).
+      actions: read
     outputs:
       version: ${{ steps.v.outputs.version }}
       prerelease: ${{ steps.v.outputs.prerelease }}
@@ -69,6 +73,14 @@ jobs:
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
           echo "version $version, pre-release $prerelease, publish $publish"
+      # `just release-tag` checks this before it tags; this catches a tag made
+      # by hand, before anything is built, signed or published.
+      - name: A green nightly on the release commit or its base
+        if: steps.v.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/check_nightly.py "$GITHUB_SHA" --tag "$GITHUB_REF_NAME"
 
   # One build per platform. Each signs and attests its own artifacts, so a
   # platform's job can be rerun alone. The pure-Python packages and the sdists
