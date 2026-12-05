@@ -521,13 +521,20 @@ landed() {
 # header); stops the train if not. Nothing here is guessed: what can't be read
 # keeps the PR out.
 serial_hint="merge it with the train without --batch, which tests it as a pull request"
+# What admit has let in, one line per PR: "<pr> <head>". A PR is judged once for
+# a head: a later batch of the same run (after a split) doesn't ask again.
+admitted=""
+# The title of each PR admit has read, one line per PR: "<pr><TAB><title>".
+titles=""
+title_of() { awk -F'\t' -v n="$1" '$1 == n { print substr($0, length($1) + 2) }' <<<"$titles"; }
 admit() {
-    local who path changed=0 workflow=0
-    who="$(gh pr view "$pr" --json isCrossRepository,author \
-        --jq '[(.isCrossRepository | tostring), (.author.is_bot | tostring), (.author.login // "")] | @tsv' 2>/dev/null)" \
+    local who path changed=0 workflow=0 cross bot login title
+    [[ "$(awk -v n="$pr" '$1 == n { print $2 }' <<<"$admitted")" != "$head" ]] || return 0
+    # Two lines: where it comes from, then its title.
+    who="$(gh pr view "$pr" --json isCrossRepository,author,title \
+        --jq '([(.isCrossRepository | tostring), (.author.is_bot | tostring), (.author.login // "")] | @tsv), .title' 2>/dev/null)" \
         || stop_batch "couldn't read where #$pr comes from"
-    local cross bot login
-    IFS=$'\t' read -r cross bot login <<<"$who"
+    { IFS=$'\t' read -r cross bot login; IFS= read -r title; } <<<"$who" || true
     [[ "$cross" == "false" ]] || stop_batch "#$pr comes from a fork and can't be part of a batch; $serial_hint"
     if [[ "$bot" != "false" || -z "$login" || "$login" == app/* || "$login" == *"[bot]" ]]; then
         stop_batch "#$pr is by a bot (${login:-unknown}) and can't be part of a batch; $serial_hint"
@@ -541,15 +548,20 @@ admit() {
     # ended by a NUL: without it git puts a path with a non-ASCII byte, a quote,
     # a backslash or a control character in quotes, and it would no longer
     # start with `.github/`.
-    git diff --no-renames --name-only -z "refs/remotes/$remote/main...$head" >/dev/null 2>&1 \
+    git diff --no-renames --name-only -z "refs/remotes/$remote/main...$head" >"$log" 2>/dev/null \
         || stop_batch "couldn't list what #$pr changes"
     while IFS= read -r -d '' path; do
         changed=1
         [[ "$path" != .github/* ]] || workflow=1
-    done < <(git diff --no-renames --name-only -z "refs/remotes/$remote/main...$head" 2>/dev/null)
+    done <"$log"
     [[ "$changed" == 1 ]] || stop_batch "#$pr changes nothing"
     [[ "$workflow" == 0 ]] \
         || stop_batch "#$pr changes files under .github/ and can't be part of a batch; $serial_hint"
+    [[ -n "$title" ]] || stop_batch "couldn't read the title of #$pr"
+    admitted="$(awk -v n="$pr" '$1 != n && NF' <<<"$admitted")
+$pr $head"
+    titles="$(awk -F'\t' -v n="$pr" '$1 != n && NF' <<<"$titles")
+$pr	$title"
 }
 
 # The head and the branch recorded for each PR of a batch: one line per PR,
@@ -575,6 +587,12 @@ pin_batch() {
         recorded="$(pin_of "$pr")"
         if [[ -n "$recorded" && "$recorded" != "$head" ]]; then
             stop_batch "#$pr was pushed to during the train (head ${head:0:12}, recorded ${recorded:0:12})"
+        fi
+        if [[ "$recorded" == "$head" ]]; then
+            # An earlier batch of this run waited for the gates of this head;
+            # `just merge` checks the required ones again before it merges.
+            step checks "green, as recorded for an earlier batch"
+            continue
         fi
         expected="$head"
         rebased=0
@@ -608,11 +626,11 @@ build_train() {
         pin="$(pin_of "$pr")"
         from="$(branch_of "$pr")"
         [[ -n "$pin" && -n "$from" ]] || stop_batch "#$pr has no recorded head"
-        git fetch --quiet "$remote" "+refs/heads/$from:refs/remotes/$remote/$from" >"$log" 2>&1 \
-            || { show_log; stop_batch "couldn't fetch the branch of #$pr"; }
-        [[ "$(git rev-parse "refs/remotes/$remote/$from")" == "$pin" ]] \
-            || stop_batch "#$pr was pushed to during the train (recorded ${pin:0:12})"
-        title="$(gh pr view "$pr" --json title --jq .title 2>/dev/null)" || stop_batch "couldn't read the title of #$pr"
+        # admit fetched this head, and pin_batch has just seen that GitHub still
+        # has it as the PR's head; `just merge` refuses any other.
+        git cat-file -e "$pin^{commit}" 2>/dev/null || stop_batch "the recorded head of #$pr (${pin:0:12}) is not here"
+        title="$(title_of "$pr")"
+        [[ -n "$title" ]] || stop_batch "#$pr has no recorded title"
         if ! git -C "$dir" merge --squash --no-commit "$pin" >"$log" 2>&1; then
             git -C "$dir" reset -q --hard >/dev/null 2>&1 || true
             conflict="$pr"

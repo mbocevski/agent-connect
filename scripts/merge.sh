@@ -161,8 +161,9 @@ done <"$root/.github/required-checks.txt"
 # A PR of a tested batch: everything the header lists. Sets main_before to the
 # main it checked and landing_tree to the tree the merge has to leave there.
 check_train() {
-    local tip start commits commit recorded position=0 found="" index=0 landed runs newest
-    local deadline mergeable merged run waited=0
+    local tip start listing commit tree its_pr its_head recorded="" position=0 found="" index=0
+    local before_tree expected_tree="" main_tree landed runs newest
+    local deadline mergeable merged merged_sha="" first="" second="" merged_tree="" run waited=0
     said() { echo "  $train: $*"; }
 
     git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" \
@@ -185,19 +186,26 @@ check_train() {
     said "tip ${tip:0:12}, started from main at ${start:0:12}; its newest ci run ($run) is a push run that succeeded"
 
     # The PR's commit on the train branch, and the head it was built from.
-    commits="$(git rev-list --reverse --first-parent "$start..$tip")"
-    for commit in $commits; do
+    # One listing, oldest first: commit, tree, the PR and the head it records.
+    # (`|` keeps an empty field in its place, which a tab would not.)
+    listing="$(git log --reverse --first-parent \
+        --format='%H|%T|%(trailers:key=Train-PR,valueonly,separator=%x2C)|%(trailers:key=Train-Head,valueonly,separator=%x2C)' \
+        "$start..$tip")" || fail "couldn't list the commits of $train"
+    before_tree="$(git rev-parse "$start^{tree}")"
+    while IFS='|' read -r commit tree its_pr its_head; do
         index=$((index + 1))
-        recorded="$(git log -1 --format='%(trailers:key=Train-PR,valueonly)' "$commit" | tr -d '[:space:]')"
-        [[ -n "$recorded" ]] || fail "$train has a commit that records no PR (${commit:0:12})"
-        if [[ "$recorded" == "$pr" ]]; then
+        [[ -n "$its_pr" ]] || fail "$train has a commit that records no PR (${commit:0:12})"
+        if [[ "$its_pr" == "$pr" ]]; then
             [[ -z "$found" ]] || fail "$train has #$pr twice"
             found="$commit"
             position="$index"
+            recorded="$its_head"
+            landing_tree="$tree"
+            expected_tree="$before_tree"
         fi
-    done
+        before_tree="$tree"
+    done <<<"$listing"
     [[ -n "$found" ]] || fail "#$pr is not in $train"
-    recorded="$(git log -1 --format='%(trailers:key=Train-Head,valueonly)' "$found" | tr -d '[:space:]')"
     [[ "$recorded" == "$head" ]] \
         || fail "#$pr was pushed to since the batch was built (head ${head:0:12}, the batch has ${recorded:0:12}); what CI tested is not what would merge"
 
@@ -207,10 +215,10 @@ check_train() {
     landed="$(git rev-list --count "$start..$main_before")"
     [[ "$landed" == $((position - 1)) ]] \
         || fail "main is not where the batch expects it: $landed commits since the batch started, and #$pr is number $position in it; main moved or the PRs before it have not merged"
-    [[ "$(git rev-parse "$main_before^{tree}")" == "$(git rev-parse "$found~1^{tree}")" ]] \
+    main_tree="$(git rev-parse "$main_before^{tree}")"
+    [[ "$main_tree" == "$expected_tree" ]] \
         || fail "main's tree is not the one the batch has before #$pr; main moved during the batch"
-    landing_tree="$(git rev-parse "$found^{tree}")"
-    said "main is at ${main_before:0:12}, $landed commits after the start, with the train's tree before #$pr ($(git rev-parse --short=12 "$main_before^{tree}"))"
+    said "main is at ${main_before:0:12}, $landed commits after the start, with the train's tree before #$pr (${main_tree:0:12})"
 
     # What GitHub will squash: its own merge of the head into main. It lags
     # behind a push to main, so wait until it is built on this main and head.
@@ -220,19 +228,24 @@ check_train() {
         [[ "$mergeable" != "CONFLICTING" ]] || fail "GitHub can't merge #$pr into main without conflicts"
         if [[ "$mergeable" == "MERGEABLE" ]] \
             && git fetch --quiet "$remote" "+refs/pull/$pr/merge:refs/remotes/$remote/pull-merge/$pr" 2>/dev/null; then
+            # Its commit, both parents and its tree, in one call. For a commit
+            # without two parents git prints the name it could not resolve,
+            # which is no commit ID and matches nothing below.
             merged="refs/remotes/$remote/pull-merge/$pr"
-            if [[ "$(git rev-parse --verify --quiet "$merged^1" || true)" == "$main_before" \
-                && "$(git rev-parse --verify --quiet "$merged^2" || true)" == "$head" ]]; then
+            { read -r merged_sha; read -r first; read -r second; read -r merged_tree; } < <(
+                git rev-parse "$merged" "$merged^1" "$merged^2" "$merged^{tree}" 2>/dev/null || true
+            ) || true
+            if [[ "${first:-}" == "$main_before" && "${second:-}" == "$head" && -n "${merged_tree:-}" ]]; then
                 break
             fi
         fi
-        ((SECONDS < deadline)) || fail "GitHub hasn't rebuilt its merge of #$pr on main at ${main_before:0:12} within ${merge_ref_timeout}s (it says $mergeable, and its merge has the parents $(git rev-parse --short=12 --verify --quiet "refs/remotes/$remote/pull-merge/$pr^1" || echo none) and $(git rev-parse --short=12 --verify --quiet "refs/remotes/$remote/pull-merge/$pr^2" || echo none)); nothing was merged"
+        ((SECONDS < deadline)) || fail "GitHub hasn't rebuilt its merge of #$pr on main at ${main_before:0:12} within ${merge_ref_timeout}s (it says $mergeable, and its merge has the parents ${first:-none} and ${second:-none}); nothing was merged"
         sleep 5
         waited=$((waited + 1))
     done
-    [[ "$(git rev-parse "$merged^{tree}")" == "$landing_tree" ]] \
-        || fail "GitHub's merge of #$pr ($(git rev-parse --short=12 "$merged"), tree $(git rev-parse --short=12 "$merged^{tree}")) is not the tree CI tested on $train (${landing_tree:0:12}); nothing was merged"
-    said "GitHub's merge of #$pr is $(git rev-parse --short=12 "$merged") (after $waited waits), with the parents ${main_before:0:12} (main) and ${head:0:12} (head) and the train's tree for #$pr (${landing_tree:0:12})"
+    [[ "$merged_tree" == "$landing_tree" ]] \
+        || fail "GitHub's merge of #$pr (${merged_sha:0:12}, tree ${merged_tree:0:12}) is not the tree CI tested on $train (${landing_tree:0:12}); nothing was merged"
+    said "GitHub's merge of #$pr is ${merged_sha:0:12} (after $waited waits), with the parents ${main_before:0:12} (main) and ${head:0:12} (head) and the train's tree for #$pr (${landing_tree:0:12})"
 }
 
 # After a batch merge: main is the main that was checked plus one commit, with

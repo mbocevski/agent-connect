@@ -27,6 +27,11 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 TRAIN = SCRIPTS / "merge-train.sh"
 MERGE = SCRIPTS / "merge.sh"
 ROOT = SCRIPTS.parent
+# A test here drives both scripts end to end, which is several hundred processes
+# (some thirty to fifty of them this file's fake `gh`, a Python start each). The
+# macOS runners start a process three to five times slower than Linux, and the
+# suite allows a test 10 s: keep each test to the fewest PRs and rounds that show
+# the behaviour (two PRs is about 1.2 s on Linux).
 pytestmark = pytest.mark.skipif(
     not all(shutil.which(t) for t in ("git", "jq", "bash", "python3", "uv")),
     reason="needs git, jq, bash, python3 and uv",
@@ -39,8 +44,10 @@ echo "[GNUPG:] SIG_CREATED D 22 8 00 0 4 000000000000000000000000000000000000000
 printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nnot a signature\\n-----END PGP SIGNATURE-----\\n'
 """
 
+# `subprocess` is imported only by the calls that run git: the import is a
+# quarter of the start-up time of a tool that starts some fifty times a test.
 FAKE = """#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, sys
 
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
@@ -62,6 +69,7 @@ def save():
 
 
 def og(*a, stdin=None, check=True):
+    import subprocess
     env = {**os.environ, "GIT_AUTHOR_NAME": "GitHub", "GIT_AUTHOR_EMAIL": "g@example.com",
            "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "g@example.com"}
     done = subprocess.run(["git", "--git-dir", origin, *a], input=stdin, capture_output=True,
@@ -120,6 +128,7 @@ elif tool == "just":
     log("just " + " ".join(args))
     if args[0] != "merge":
         sys.exit(99)
+    import subprocess
     code = subprocess.run(["bash", os.environ["FAKE_MERGE_SCRIPT"], *args[1:]]).returncode
     if state.get("race_after_just") == args[1]:
         someone_else_merges()
@@ -172,6 +181,7 @@ elif args[0] == "api" and "/compare/main..." in args[1]:
 elif args[:2] == ["pr", "list"]:
     print("[]")
 elif args[:2] == ["pr", "checks"]:
+    log(f"checks {args[2]}")
     print(json.dumps(prs[args[2]].get("checks", [
         {"name": "ci-ok", "bucket": "pass"}, {"name": "CodeQL", "bucket": "pass"}])))
 elif args[:2] == ["run", "list"]:
@@ -212,13 +222,15 @@ elif args[:2] == ["pr", "view"]:
     fields = flag("--json")
     if fields == "title":
         print(pr["title"])
-    elif fields == "isCrossRepository,author":
+    elif fields == "isCrossRepository,author,title":
         if pr.get("origin") == "unreadable":
             print("HTTP 502", file=sys.stderr)
             sys.exit(1)
+        log(f"asked {args[2]}")
         login = pr.get("author", "octocat")
         bot = "true" if pr.get("bot") else "false"
         print("\t".join(["true" if pr.get("fork") else "false", bot, login]))
+        print(pr["title"])
     elif fields == "mergeable":
         if pr.get("ref_lag", 0) > 0:
             # GitHub hasn't rebuilt the merge ref yet: the old one stays.
@@ -438,13 +450,13 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
 
 
 def test_a_batch_is_tested_once_and_merged_in_order(world: World) -> None:
-    world.prs(1, 2, 3)
-    result = world.train("--batch", "1", "2", "3")
+    world.prs(2, 1)
+    result = world.train("--batch", "2", "1")
     assert result.returncode == 0, result.stderr + result.stdout
-    assert world.merged() == ["1", "2", "3"]
+    assert world.merged() == ["2", "1"]
     assert len({c for c in world.calls("ci ")}) == 1
-    assert world.main_files() >= {"file-1.txt", "file-2.txt", "file-3.txt"}
-    assert "merge-train: merged: #1 #2 #3" in result.stdout
+    assert world.main_files() >= {"file-1.txt", "file-2.txt"}
+    assert "merge-train: merged: #2 #1" in result.stdout
 
 
 def test_what_lands_is_the_tree_the_train_branch_had(world: World) -> None:
@@ -513,10 +525,10 @@ def test_a_push_the_hooks_refuse_stops_the_train(world: World) -> None:
 
 
 def test_a_long_list_goes_in_batches_of_the_size_set(world: World) -> None:
-    world.prs(1, 2, 3)
-    result = world.train("--batch", "1", "2", "3", AC_TRAIN_BATCH_SIZE="2")
+    world.prs(1, 2)
+    result = world.train("--batch", "1", "2", AC_TRAIN_BATCH_SIZE="1")
     assert result.returncode == 0, result.stderr
-    assert world.merged() == ["1", "2", "3"]
+    assert world.merged() == ["1", "2"]
     assert len(world.calls("delete heads/train/")) == 2
 
 
@@ -662,25 +674,44 @@ def test_the_train_shows_every_check_just_merge_made(world: World) -> None:
 
 
 def test_a_red_batch_is_split_until_the_pr_that_breaks_it_is_alone(world: World) -> None:
-    world.prs(1, 2, 3, 4, red=[3])
-    result = world.train("--batch", "1", "2", "3", "4")
+    """Three runs: both (red), the first alone (green, merged), then the second
+    alone, which is the one that breaks."""
+    world.prs(1, 2, red=[2])
+    result = world.train("--batch", "1", "2")
     assert result.returncode == 1
-    assert world.merged() == ["1", "2"]
-    assert "batch split: #1 #2 | #3 #4" in result.stdout
-    assert "batch split: #3 | #4" in result.stdout
-    assert "stopped: #3 fails CI on top of main: https://example.com/runs/train/" in result.stderr
+    assert world.merged() == ["1"]
+    assert "batch split: #1 | #2" in result.stdout
+    assert len(set(world.calls("ci "))) == 3
+    assert "stopped: #2 fails CI on top of main: https://example.com/runs/train/" in result.stderr
     assert "It goes back to its owner" in result.stderr
-    assert "merged: #1 #2" in result.stderr
-    assert "not merged: #3 #4" in result.stderr
+    assert "merged: #1" in result.stderr
+    assert "not merged: #2" in result.stderr
     assert world.train_branches() == []
+    # 2 comes round twice and never reaches `just merge`: its gates and where it
+    # comes from were established for the first batch, and aren't asked again.
+    assert "checks: green, as recorded for an earlier batch" in result.stdout
+    assert world.calls("asked 2") == ["asked 2"]
+    assert world.calls("checks 2") == ["checks 2"]
+
+
+def test_a_split_goes_on_into_a_half_that_is_still_red(world: World) -> None:
+    world.prs(1, 2, 3, red=[1])
+    result = world.train("--batch", "1", "2", "3")
+    assert result.returncode == 1
+    assert "batch split: #1 #2 | #3" in result.stdout
+    assert "batch split: #1 | #2" in result.stdout
+    assert "stopped: #1 fails CI on top of main" in result.stderr
+    assert world.merged() == []
+    assert "not merged: #1 #2 #3" in result.stderr
 
 
 def test_it_stops_splitting_after_the_number_of_failed_runs_allowed(world: World) -> None:
-    world.prs(1, 2, 3, 4, red=[4])
-    result = world.train("--batch", "1", "2", "3", "4", AC_TRAIN_MAX_RED="2")
+    world.prs(1, 2, red=[2])
+    result = world.train("--batch", "1", "2", AC_TRAIN_MAX_RED="1")
     assert result.returncode == 1
-    assert "2 train runs failed; not splitting further. The last batch: #3 #4" in result.stderr
-    assert world.merged() == ["1", "2"]
+    assert "1 train runs failed; not splitting further. The last batch: #1 #2" in result.stderr
+    assert "batch split" not in result.stdout
+    assert world.merged() == []
     assert world.train_branches() == []
 
 
