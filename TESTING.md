@@ -434,7 +434,9 @@ scenarios are in `harness/tests/`.
   of which tests are contract.
 - **Waits.** `node.wait(predicate)` wakes on a change pulse from any node of
   the cluster, since predicates often read another node's state, and it
-  clears the pulses before checking, so no change is missed. Once the
+  clears the pulses before checking, so no change is missed. A frame through
+  any node's relay proxy wakes it too, since a predicate often reads what a
+  proxy filter recorded. Once the
   predicate holds it gives the adapters' event workers a bounded number of
   loop turns to hand over what was recorded; an event still waiting after
   that fails the test as a stuck event worker, unless the scenario sets

@@ -36,6 +36,9 @@ class RelayProxy:
     def __init__(self, upstream: str) -> None:
         self.upstream = upstream.rstrip("/") + "/v0/ws"
         self.partitioned = False
+        #: Set after each frame the filters saw: what they record is state a
+        #: test waits on, which no daemon's own change need follow.
+        self.changed = asyncio.Event()
         self.client_filters: list[Filter] = []
         self.server_filters: list[Filter] = []
         self.delivered: list[Frame] = []  # every deliver frame passed to the daemon
@@ -317,6 +320,7 @@ class RelayProxy:
                             await upstream.send(json.dumps(fr))
                         while self._forged:
                             await session.to_client(self._forged.pop(0))
+                        self.changed.set()
 
                 async def s2c() -> None:
                     async for raw in upstream:
@@ -324,6 +328,7 @@ class RelayProxy:
                             if fr.get("t") == "deliver":
                                 self.delivered.append(fr)
                             await session.to_client(fr)
+                        self.changed.set()
 
                 tasks = [asyncio.ensure_future(c2s()), asyncio.ensure_future(s2c())]
                 _, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
