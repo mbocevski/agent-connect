@@ -240,6 +240,36 @@ async fn a_stopped_node_hands_the_directory_over() {
     second.stop().await;
 }
 
+/// The client is the core's over the MLS store, a node's randomness may
+/// come from the caller, and neither shows a secret in its debug output.
+#[tokio::test]
+async fn the_databases_hand_out_the_core_client() {
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let clock = clock();
+    let node = Native::open(
+        &cfg,
+        &keys,
+        clock.clone() as Arc<dyn Clock>,
+        Arc::new(TokioTimer),
+        Arc::new(NativeTransport::new().unwrap()),
+        Options {
+            backoff_rng: Some(agentconnect_core::Rng::for_test("node-backoff")),
+            ..options()
+        },
+    )
+    .unwrap();
+    let databases = node.databases().unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let raw = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+    let loaded = databases.client().lock().unwrap().load_group(&raw).unwrap();
+    let epoch = loaded.expect("the fixture's group").epoch();
+    assert_eq!(epoch, expected()["epoch"].as_u64().unwrap());
+    assert_eq!(format!("{node:?} {databases:?}"), "Node Databases");
+    drop(databases);
+    node.stop().await;
+}
+
 /// A node dropped without stopping closes its databases before it
 /// releases the directory.
 #[tokio::test]

@@ -294,11 +294,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let link = Arc::clone(&link);
             Box::pin(async move { link.run().await })
         });
-        tracing::info!(
-            identity = %crate::log::hid_str(Some(&self.me())),
-            keystore = self.keystore_kind,
-            "daemon_started"
-        );
+        let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
+        tracing::info!(identity = %identity, keystore, "daemon_started");
     }
 
     /// Run `worker` on `spawn`, under [`supervised`], until the node stops:
