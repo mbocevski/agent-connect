@@ -187,6 +187,10 @@ jobs:
       - run: uv sync --all-packages
       - run: just nightly-py
 
+  # The browser member in headless Chromium (browser-tests.yml).
+  browser:
+    uses: ./.github/workflows/browser-tests.yml
+
   # Rust branch coverage needs nightly rustc (`--branch` is unstable). It runs
   # here, never in the PR pipeline, and does not gate anything.
   rust-branch-coverage:
@@ -226,7 +230,7 @@ jobs:
   # which mutants shard or image failed.
   notify:
     if: always()
-    needs: [platforms, audit, image-scan, mutants, python-long, rust-branch-coverage, links]
+    needs: [platforms, audit, image-scan, mutants, python-long, browser, rust-branch-coverage, links]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
