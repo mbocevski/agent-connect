@@ -574,6 +574,26 @@ record_pin() {
 $1 $2 $3"
 }
 
+# One reading of the checks of $pr at $head, without waiting: succeeds when
+# nothing has failed or was cancelled, every required check has passed and no
+# gate (a required check, code scanning, an integration job) is pending. For a
+# head whose gates an earlier batch already waited for. Anything else, a reading
+# that fails among it, is for the full wait to judge.
+still_green() {
+    local checks gate
+    checks="$(current_checks || true)"
+    jq -e 'type == "array"' <<<"$checks" >/dev/null 2>&1 || return 1
+    gate="$(jq -Rn '[inputs | select(length > 0 and (startswith("#") | not))]' <"$root/.github/required-checks.txt")" || return 1
+    jq -e --argjson gate "$gate" --arg scans "$scans" --arg waited "$waited" '
+        . as $checks
+        | ($gate | length > 0)
+          and all($checks[]; .bucket != "fail" and .bucket != "cancel")
+          and all($gate[]; . as $n | any($checks[]; .name == $n and .bucket == "pass"))
+          and all($checks[]; (.bucket == "pending"
+                and (.name as $n | ($gate | index($n) != null) or ($n | test($scans)) or ($n | test($waited)))) | not)
+    ' <<<"$checks" >/dev/null 2>&1
+}
+
 # Waits for the gates of each PR of the batch on its own head, and records that
 # head and its branch (pin_of, branch_of).
 pin_batch() {
@@ -588,12 +608,14 @@ pin_batch() {
         if [[ -n "$recorded" && "$recorded" != "$head" ]]; then
             stop_batch "#$pr was pushed to during the train (head ${head:0:12}, recorded ${recorded:0:12})"
         fi
-        if [[ "$recorded" == "$head" ]]; then
-            # An earlier batch of this run waited for the gates of this head;
-            # `just merge` checks the required ones again before it merges.
-            step checks "green, as recorded for an earlier batch"
+        if [[ "$recorded" == "$head" ]] && still_green; then
+            # An earlier batch of this run waited for the gates of this head,
+            # and one more reading of its checks shows nothing has changed.
+            step checks "green, as recorded for an earlier batch and read again"
             continue
         fi
+        # A new head, or a check that has failed, was cancelled or is running
+        # again since (a re-run): the full wait, which stops on a failure.
         expected="$head"
         rebased=0
         later=""

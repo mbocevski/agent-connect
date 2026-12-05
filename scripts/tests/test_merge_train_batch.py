@@ -189,6 +189,12 @@ elif args[:2] == ["run", "list"]:
     if "--workflow" not in args:
         print("[]")
         sys.exit(0)
+    turned = state.pop("checks_after_ci", None)
+    if turned:
+        # A re-run of a PR's checks ends differently while the batch is tested.
+        for n, checks in turned.items():
+            prs[n]["checks"] = checks
+        save()
     pushed = state.pop("push_during_ci", None)
     if pushed:
         # Someone pushes to a PR of the batch while its train branch is tested.
@@ -687,11 +693,49 @@ def test_a_red_batch_is_split_until_the_pr_that_breaks_it_is_alone(world: World)
     assert "merged: #1" in result.stderr
     assert "not merged: #2" in result.stderr
     assert world.train_branches() == []
-    # 2 comes round twice and never reaches `just merge`: its gates and where it
-    # comes from were established for the first batch, and aren't asked again.
-    assert "checks: green, as recorded for an earlier batch" in result.stdout
+    # 2 comes round twice and never reaches `just merge`: where it comes from was
+    # established for the first batch, and its checks are read once more, not
+    # waited for again.
+    assert "checks: green, as recorded for an earlier batch and read again" in result.stdout
     assert world.calls("asked 2") == ["asked 2"]
-    assert world.calls("checks 2") == ["checks 2"]
+    assert world.calls("checks 2") == ["checks 2"] * 2
+    assert world.calls("sleep") == []
+
+
+GREEN_CHECKS = [{"name": "ci-ok", "bucket": "pass"}, {"name": "CodeQL", "bucket": "pass"}]
+
+
+@pytest.mark.parametrize(
+    ("after", "said"),
+    [
+        (
+            [*GREEN_CHECKS, {"name": "integration (demos)", "bucket": "fail"}],
+            "stopped at #1: failed checks: integration (demos)",
+        ),
+        (
+            [*GREEN_CHECKS, {"name": "platforms / test (macos-arm64)", "bucket": "cancel"}],
+            "stopped at #1: failed checks: platforms / test (macos-arm64)",
+        ),
+        ([{"name": "ci-ok", "bucket": "fail"}, GREEN_CHECKS[1]], "failed checks: ci-ok"),
+        ([{"name": "ci-ok", "bucket": "pending"}, GREEN_CHECKS[1]], "timed out"),
+        ([*GREEN_CHECKS, {"name": "Analyze (rust)", "bucket": "pending"}], "timed out"),
+        ([*GREEN_CHECKS, {"name": "integration (stores)", "bucket": "pending"}], "timed out"),
+    ],
+    ids=["integration-red", "cancelled", "required-red", "required-rerun", "scan-rerun", "wait"],
+)
+def test_a_rerun_that_turned_red_between_batches_keeps_the_pr_out(
+    world: World, after: list[dict[str, str]], said: str
+) -> None:
+    """The first batch is red and is split; by then a re-run of the first PR's
+    checks has failed, or is still running. Its gates were green for the first
+    batch, and that is no longer what GitHub shows."""
+    world.prs(1, 2, red=[2], checks_after_ci={"1": after})
+    result = world.train("--batch", "1", "2", timeout=0)
+    assert result.returncode == 1
+    assert said in result.stderr
+    assert "as recorded for an earlier batch" not in result.stdout
+    assert world.merged() == []
+    assert world.train_branches() == []
 
 
 def test_a_split_goes_on_into_a_half_that_is_still_red(world: World) -> None:
