@@ -96,6 +96,10 @@ impl SqliteStore {
     ///
     /// Fails if the database cannot be opened or migrated.
     pub async fn open(spec: &str) -> StoreResult<Self> {
+        // Before the first connection: a build whose SQLite is SQLCipher
+        // (the tests, with the core's `sqlite`) runs it on OpenSSL, whose
+        // exit-time cleanup must stay off (`init_sqlite` says why).
+        agentconnect_core::db::init_sqlite();
         let opts = if spec.starts_with("sqlite:") {
             SqliteConnectOptions::from_str(spec)?
         } else {

@@ -50,15 +50,16 @@ upstream docs.
 
 ### 2. Crypto: MLS from day one, one post-quantum hybrid ciphersuite
 
-- **OpenMLS 0.9.2** (MIT) with the **openmls_libcrux_crypto 0.4.0** provider
-  (formally verified primitives from libcrux).
+- **OpenMLS 0.10.0-rc.1** (MIT) with the **openmls_libcrux_crypto
+  0.5.0-rc.1** provider (formally verified primitives from libcrux). Until
+  2026-12-04, OpenMLS 0.9.2 with a patched provider (below).
 - Supporting crates:
-  - `openmls_basic_credential` 0.6.0
-  - `openmls_traits` 0.6.0
-  - `openmls_sqlite_storage` 0.3.0 (alternatively `openmls_sqlx_storage`),
-    on SQLCipher through `rusqlite` 0.37's
-    `bundled-sqlcipher-vendored-openssl` feature (OpenSSL 3.6 built from
-    `openssl-src`, no system library). See ADR-002.
+  - `openmls_basic_credential` 0.7.0-rc.1
+  - `openmls_traits` 0.7.0-rc.1
+  - `openmls_sqlite_storage` 0.4.0-rc.1 (alternatively `openmls_sqlx_storage`),
+    on SQLCipher through `rusqlite` 0.41's
+    `bundled-sqlcipher-vendored-openssl` feature (SQLCipher on OpenSSL 3.6
+    built from `openssl-src`, no system library). See ADR-002.
 - **Ciphersuite:** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`
   (TBD1 of `draft-ietf-mls-pq-ciphersuites`, provisional codepoint
   `0x004F`). Its hybrid KEM combines ML-KEM-768 with X25519. It is the only
@@ -152,6 +153,24 @@ decision of 2026-10-17; the last one is the current state.
     don't interoperate on commits with an update path; v0 is unreleased,
     so there is no migration.
   - The HPKE key length check stays as defence in depth.
+- **Patch removed (2026-12-04).** OpenMLS 0.10.0-rc.1 released the provider
+  side from crates.io: `openmls_libcrux_crypto` 0.5.0-rc.1, `openmls_traits`
+  and `openmls_memory_storage` 0.7.0-rc.1, the code of the patched commit
+  plus version bumps (it is two commits ahead of `5cd48cd`). The workspace
+  moved to the whole 0.10.0-rc.1 family and rusqlite 0.41, and the
+  `[patch.crates-io]` tables, `deny.toml`'s git allowance and the nightly
+  `upstream` check's work went with it.
+  - The v0 suite's derivation is unchanged: the known-answer test above
+    passes, and a group made by the 0.9.2 build kept working with the
+    0.10.0-rc.1 build committing in it, in both directions.
+  - `openmls_sqlite_storage` 0.4 adds two migrations (V7 and V8), which run
+    when an existing store is first opened. A store migrated this way no
+    longer opens in an older build.
+  - Its migration runner commits a migration and its history row in two
+    transactions (openmls#2322), so a process that dies between them
+    leaves a store that never opens again. `SqliteStore::open` copies the
+    file before the migrations run and puts it back if they fail, or on the
+    next open if the process died during them.
 
 ### 3. Tooling
 

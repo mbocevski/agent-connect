@@ -274,7 +274,12 @@ contract.
   the same database rows, compared by the harness.
 - **Phase 3: cut-over.** The Python hosts switch to the Rust runtime,
   `agentconnect/runtime/` is deleted, and the harness drops the Python
-  runtime's host. One release, with no data migration.
+  runtime's host. One release, with no data migration. A host closes the
+  runtime's storage (the `Storage` seam and the MLS store) and stops the
+  runtime's blocking threads before it returns from `main`: SQLCipher
+  frees its crypto provider and private heap at exit, in an `atexit`
+  handler and a `.fini_array` destructor that no build option turns off,
+  so a thread still inside SQLCipher then crashes the process.
 - **Phase 4: the browser,** in two parts. Native apps are not part of this
   ADR; ADR-012 builds them on the same seams.
   - **Its platform parts, alongside phase 2:** the browser storage,

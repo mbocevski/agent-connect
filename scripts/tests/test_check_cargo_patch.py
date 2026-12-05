@@ -262,9 +262,31 @@ FIXED = {"libcrux-hmac-drbg": "^0.0.2", "hpke-rs-libcrux": "^0.8", **SHARED_06}
 def _upstream(tmp_path: Path, provider: dict[str, dict[str, str]]) -> Any:
     _write(
         tmp_path / "Cargo.toml",
-        '[workspace.dependencies]\nopenmls = { version = "=0.9.1" }\n',
+        '[workspace.dependencies]\nopenmls = { version = "=0.9.1" }\n\n' + _patch(),
     )
     return ccp.upstream(tmp_path, _registry(provider).__getitem__)
+
+
+def test_upstream_has_nothing_to_report_without_the_patch(tmp_path: Path) -> None:
+    """With no provider patch to remove, upstream asks crates.io nothing."""
+    _write(
+        tmp_path / "Cargo.toml",
+        '[workspace.dependencies]\nopenmls = { version = "=0.10.0-rc.1" }\n',
+    )
+
+    def offline(url: str) -> Any:
+        raise AssertionError(f"fetched {url}")
+
+    assert ccp.upstream(tmp_path, offline) == []
+
+
+def test_upstream_checks_while_the_patch_is_there(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "Cargo.toml",
+        '[workspace.dependencies]\nopenmls = { version = "=0.9.1" }\n\n' + _patch(),
+    )
+    problems = ccp.upstream(tmp_path, _registry({"0.4.0": VULNERABLE, "0.4.1": FIXED}).__getitem__)
+    assert len(problems) == 1
 
 
 def test_upstream_quiet_while_only_the_vulnerable_release_exists(tmp_path: Path) -> None:

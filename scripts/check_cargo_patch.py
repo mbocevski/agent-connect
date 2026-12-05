@@ -1,7 +1,8 @@
-"""Guard the temporary OpenMLS provider patch (ADR-001 §2).
+"""Guard temporary `[patch.crates-io]` tables (ADR-001 §2, SECURITY.md).
 
-The root `Cargo.toml` patches the OpenMLS provider crates to one upstream
-commit (RUSTSEC-2026-0329, -0330, -0331). `check` fails when:
+The root `Cargo.toml` patched the OpenMLS provider crates to one upstream
+commit (RUSTSEC-2026-0329, -0330, -0331) until OpenMLS 0.10 released fixed
+providers. The checks stay for any later patch. `check` fails when:
 
 * a Cargo workspace in the tree (a `Cargo.toml` with a `[workspace]` table,
   such as the fuzz workspaces) lacks the root's `[patch.crates-io]` table, or
@@ -15,7 +16,9 @@ commit (RUSTSEC-2026-0329, -0330, -0331). `check` fails when:
 `upstream` (nightly, needs the network) fails when crates.io has an
 `openmls_libcrux_crypto` release on the fixed libcrux crates that works with
 the `openmls` release the workspace pins. That is the condition for removing
-the patch, so the nightly failure issue tells someone.
+the patch, so the nightly failure issue tells someone. With no provider
+patch in the root `Cargo.toml` (none since OpenMLS 0.10), it passes without
+asking crates.io.
 
 In a git checkout `check` reads only the tracked `Cargo.toml` and `Cargo.lock`
 files, so untracked trees such as agent worktrees are ignored; elsewhere it
@@ -298,6 +301,9 @@ def _fetch_json(url: str) -> Any:
 
 
 def upstream(root: Path, fetch: Callable[[str], Any] = _fetch_json) -> list[str]:
+    patched = _toml(root / "Cargo.toml").get("patch", {}).get("crates-io", {})
+    if PROVIDER not in patched:
+        return []  # no provider patch, nothing to remove
     openmls = pinned_openmls(root)
     return [
         f"crates.io has {PROVIDER} {v} on the fixed libcrux crates, compatible with openmls "

@@ -28,6 +28,50 @@ use crate::error::{Error, Result, storage};
 #[cfg(feature = "sqlite")]
 use crate::provider::{DbKey, open_keyed};
 
+/// Sets OpenSSL up for SQLCipher, once per process, without OpenSSL's
+/// exit-time cleanup. Every SQLite connection opens after it: through
+/// [`open_connection`] and [`open_memory`] here, and the relay calls it
+/// before its sqlx pools (`scripts/tests/test_sqlite_openers.py` checks).
+/// Without the `sqlite` feature it does nothing.
+///
+/// Why: SQLCipher runs on OpenSSL, which by default frees its state in an
+/// `atexit` handler on the main thread (`OPENSSL_cleanup`). A worker thread
+/// that used SQLCipher and exits at the same time frees its share of that
+/// state in OpenSSL's thread-stop handler, and the two race: a double free
+/// and a SIGABRT at exit (`OPENSSL_cleanup` -> `ossl_cleanup_thread` against
+/// `init_thread_stop`, seen in the relay's tests and a runtime's exit with
+/// SQLCipher 4.19). rust-openssl's `openssl_sys::init` initialises OpenSSL
+/// with `OPENSSL_INIT_NO_ATEXIT` (OpenSSL 1.1.1b and later), so the handler
+/// is never registered and the process frees nothing at exit. It must run
+/// before anything else initialises OpenSSL, which SQLCipher does when it
+/// opens a connection.
+pub fn init_sqlite() {
+    #[cfg(feature = "sqlite")]
+    openssl_sys::init();
+}
+
+/// Opens a SQLite connection at `path`, after [`init_sqlite`].
+///
+/// # Errors
+///
+/// rusqlite's error opening the file.
+#[cfg(feature = "sqlite")]
+pub fn open_connection(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    init_sqlite();
+    Connection::open_with_flags(path, flags)
+}
+
+/// Opens a private in-memory SQLite database, after [`init_sqlite`].
+///
+/// # Errors
+///
+/// rusqlite's error opening it.
+#[cfg(feature = "sqlite")]
+pub fn open_memory() -> rusqlite::Result<Connection> {
+    init_sqlite();
+    Connection::open_in_memory()
+}
+
 /// HKDF `info` for the daemon database key, derived from the MLS store's
 /// [`DbKey`].
 pub const DAEMON_DB_INFO: &[u8] = b"agentconnect/v0/daemon-db-key";

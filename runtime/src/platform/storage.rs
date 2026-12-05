@@ -176,7 +176,9 @@ impl MemoryStorage {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            sql: Sql::new(Connection::open_in_memory().expect("an in-memory SQLite database")),
+            sql: Sql::new(
+                agentconnect_core::db::open_memory().expect("an in-memory SQLite database"),
+            ),
         }
     }
 }

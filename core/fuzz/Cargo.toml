@@ -19,14 +19,6 @@ path = ".."
 # from `core/` (needs `cargo install cargo-fuzz`).
 [workspace]
 
-# The same provider patch as the main workspace (see its Cargo.toml):
-# RUSTSEC-2026-0329/-0330/-0331. Keep the rev in step with it.
-[patch.crates-io]
-openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
-openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
-openmls_traits = { git = "https://github.com/openmls/openmls", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
-
 [[bin]]
 name = "listing_parser"
 path = "fuzz_targets/listing_parser.rs"
