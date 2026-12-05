@@ -1,0 +1,504 @@
+"""Write the group vectors: what the Python runtime's group path answers for
+a fixed set of inputs, so the Rust runtime (ADR-011, phase 2c) can be
+checked against them.
+
+* ``testdata/runtime-groups.json``: the store's group records
+  (``agentconnect.store``): the ``groups`` row, ``members``, ``agent_cards``
+  and forgetting a group's data, call by call on a copy of the
+  data-directory fixture with rows of every table a group's data spans,
+  with the rows as stored (``runtime/tests/groups_vectors.rs``).
+
+``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
+can't drift from the Python.
+
+usage: gen_group_vectors.py [--check]
+"""
+
+# The probabilities and sizes below shape random test inputs; naming each
+# one would say nothing more.
+# ruff: noqa: PLR2004
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import random
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+GROUPS_OUT = ROOT / "testdata" / "runtime-groups.json"
+SEED = 2026_12_05
+START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
+GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
+OTHER_GROUP = "g2AAAAAAAAAAAAAAAAAAAA"
+GROUPS = (GROUP, OTHER_GROUP, "g3")
+IDENTITIES = ("ac:v0:alice", "ac:v0:bob", "ac:v0:carol")
+ROLES = ("owner", "admin", "member")
+
+#: The tables a group's data spans (``Store.delete_group_data`` and
+#: ``delete_group``), each seeded with rows of two groups.
+DATA_TABLES = (
+    "groups",
+    "members",
+    "agent_cards",
+    "group_safety",
+    "task_decisions",
+    "listed_peers",
+    "floor_state",
+    "floor_writes",
+    "task_requests",
+    "request_tasks",
+    "answered_tasks",
+    "asked_requests",
+    "a2a_agent_tasks",
+    "sas_answered",
+    "sas_sent",
+    "sas_warnings",
+    "auto_connections",
+    "inbox",
+    "held",
+    "approvals",
+    "kv",
+)
+
+
+#: The table each writing call changes, dumped after it.
+TOUCHES = {
+    "add_group": "groups",
+    "update_group": "groups",
+    "bump_messages": "groups",
+    "set_group_adapters": "groups",
+    "set_members": "members",
+    "set_verified": "members",
+    "set_display_name": "members",
+    "put_card": "agent_cards",
+}
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _cell(value: Any) -> Any:
+    """A stored value as JSON: a BLOB as ``{"blob": <b64>}``."""
+    if isinstance(value, bytes):
+        return {"blob": _b64(value)}
+    return value
+
+
+def _tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    out = {}
+    for table in DATA_TABLES:
+        n = len(db.execute(f"SELECT name FROM pragma_table_info('{table}')").fetchall())  # noqa: S608
+        order = ", ".join(str(i + 1) for i in range(n))
+        rows = db.execute(f"SELECT * FROM {table} ORDER BY {order}")  # noqa: S608
+        out[table] = [[_cell(v) for v in row] for row in rows]
+    return out
+
+
+def _seed_value(table: str, column: str, kind: str, group: str, i: int) -> Any:  # noqa: PLR0911 - one per column
+    """A column's value in a seeded row: the group, a state some delete
+    looks for, or a value of the column's type."""
+    if column == "group_id":
+        return group
+    if table == "auto_connections" and column == "ended_at":
+        return None if i == 0 else START
+    if table == "auto_connections" and column == "request_id":
+        return f"req-{group[:2]}-{i}"
+    if table == "approvals" and column == "request_id":
+        # One the group's ended connection names (kept), one it doesn't.
+        return f"req-{group[:2]}-{i}" if i == 1 else f"apr-{group[:2]}-{i}"
+    if table == "inbox" and column == "state":
+        return "held" if i == 0 else "pending"
+    if table == "inbox" and column == "seq":
+        return None
+    if "INT" in kind:
+        return i + 1
+    if "BLOB" in kind:
+        return bytes([i + 1]) * 4
+    return f"{column}-{group[:2]}-{i}"
+
+
+def _seed(store: Any) -> list[list[Any]]:
+    """Rows of every table a group's data spans, for two groups, and the
+    ``kv`` keys of each group's state (and keys that only look like one):
+    the statements, so the Rust side runs the same."""
+    db = store._db
+    statements: list[list[Any]] = []
+    for table in DATA_TABLES:
+        if table in ("groups", "kv"):
+            continue
+        info = db.execute(f"SELECT name, type FROM pragma_table_info('{table}')")  # noqa: S608
+        columns = [(str(r[0]), str(r[1]).upper()) for r in info]
+        for group in (GROUP, OTHER_GROUP):
+            for i in (0, 1):
+                values = [_seed_value(table, c, k, group, i) for c, k in columns]
+                names = [c for (c, _), v in zip(columns, values, strict=True) if v is not None]
+                kept = [v for v in values if v is not None]
+                sql = (
+                    f"INSERT OR IGNORE INTO {table} ({', '.join(names)}) "  # noqa: S608
+                    f"VALUES ({', '.join('?' for _ in kept)})"
+                )
+                statements.append([sql, [_cell(v) for v in kept]])
+                db.execute(sql, kept)
+    prefixes = [*store.GROUP_KEYS, *store.REJOIN_KEYS, "sas_reset"]
+    for group in (GROUP, OTHER_GROUP):
+        for prefix in prefixes:
+            for key in (
+                f"{prefix}/{group}",
+                f"{prefix}/{group}/ac:v0:alice",
+                f"{prefix}/{group}x",
+                f"{prefix}/{group[:-1]}",
+            ):
+                sql = "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)"
+                statements.append([sql, [key, "1"]])
+                db.execute(sql, (key, "1"))
+    return statements
+
+
+def _policy(rng: random.Random) -> dict[str, Any]:
+    """A policy object, keys in a random order: stored as given."""
+    items = [
+        ("max_members", rng.randint(2, 50)),
+        ("admins_can_add", rng.random() < 0.5),
+        ("owner", rng.choice(IDENTITIES)),
+        ("note", rng.choice(["é", "a\u2028b", "\U0001f600", "plain"])),
+    ]
+    rng.shuffle(items)
+    return dict(items[: rng.randint(0, 4)])
+
+
+def _origin(rng: random.Random) -> dict[str, Any] | None:
+    if rng.random() < 0.5:
+        return None
+    return {"kind": "knock", "directory": "directory.example.org", "name": rng.choice(["a", "b"])}
+
+
+def _adapters(rng: random.Random) -> list[str] | None:
+    return None if rng.random() < 0.5 else rng.sample(["a2a", "webhook", "sse", "mcp"], 2)
+
+
+def _group_row(rng: random.Random, now: int) -> dict[str, Any]:
+    return {
+        "group_id": rng.choice(GROUPS),
+        "name": rng.choice(["Release", "Ops", "ünïcode"]),
+        "purpose": rng.choice(["", "plan releases"]),
+        "policy": _policy(rng),
+        "adapter": rng.choice(["", "a2a"]),
+        "status": rng.choice(["active", "left", "removed"]),
+        "out_of_sync": rng.random() < 0.3,
+        "out_of_sync_reason": rng.choice([None, "queue_overflow", "epoch_ahead"]),
+        "epoch": rng.randint(0, 9),
+        "created_at": now + rng.randint(-3, 3),
+        "last_own_commit_at": now,
+        "msgs_since_commit": rng.randint(0, 5),
+        "hidden": rng.random() < 0.2,
+        "origin": _origin(rng),
+        "adapters": _adapters(rng),
+        "tier": rng.random() < 0.2,
+    }
+
+
+def _field(rng: random.Random, column: str, now: int) -> Any:  # noqa: PLR0911 - one per column
+    """A value of ``column`` as the engine passes one to ``update_group``."""
+    if column == "policy":
+        return _policy(rng)
+    if column == "origin":
+        return _origin(rng)
+    if column == "adapters":
+        return _adapters(rng)
+    if column in ("out_of_sync", "hidden", "tier"):
+        return rng.choice([True, False, 0, 1])
+    if column == "out_of_sync_reason":
+        return rng.choice([None, "queue_overflow", "fork"])
+    if column in ("epoch", "created_at", "last_own_commit_at", "msgs_since_commit"):
+        return rng.choice([rng.randint(0, 9), now, True])
+    return rng.choice(["x", "active", "left", ""])
+
+
+def _group_json(row: Any) -> Any:
+    if row is None:
+        return None
+    return {
+        "group_id": row.group_id,
+        "name": row.name,
+        "purpose": row.purpose,
+        "policy": row.policy,
+        "adapter": row.adapter,
+        "status": row.status,
+        "out_of_sync": row.out_of_sync,
+        "out_of_sync_reason": row.out_of_sync_reason,
+        "epoch": row.epoch,
+        "created_at": row.created_at,
+        "last_own_commit_at": row.last_own_commit_at,
+        "msgs_since_commit": row.msgs_since_commit,
+        "hidden": row.hidden,
+        "origin": row.origin,
+        "adapters": row.adapters,
+        "tier": row.tier,
+    }
+
+
+def _member_json(m: Any) -> dict[str, Any]:
+    return {
+        "identity": m.identity,
+        "display_name": m.display_name,
+        "role": m.role,
+        "verified": m.verified,
+        "instances": m.instances,
+        "verified_epoch": m.verified_epoch,
+    }
+
+
+def _instances(rng: random.Random) -> list[dict[str, Any]]:
+    return [
+        {
+            "instance_id": f"{rng.getrandbits(32):08x}",
+            "mailbox_id": f"mb{rng.randint(0, 9)}",
+            "joined_epoch": rng.randint(0, 9),
+        }
+        for _ in range(rng.randint(0, 2))
+    ]
+
+
+def _group_op(  # noqa: PLR0912, PLR0915 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on a group's records, with random arguments, and what
+    it answered (or the name of the error it raised)."""
+    op = rng.choice(
+        ["add_group"] * 2
+        + ["update_group"] * 5
+        + ["set_members"] * 3
+        + ["set_verified"] * 2
+        + ["put_card"] * 2
+        + [
+            "group",
+            "groups",
+            "members",
+            "cards",
+            "bump_messages",
+            "set_display_name",
+            "set_group_adapters",
+            "delete_group_data",
+            "delete_group",
+        ]
+    )
+    group, identity = rng.choice(GROUPS), rng.choice(IDENTITIES)
+    args: dict[str, Any]
+    call: Any
+    if op == "add_group":
+        row = _group_row(rng, now)
+        args = {
+            "row": {**row, "policy": json.dumps(row["policy"]), "origin": json.dumps(row["origin"])}
+        }
+
+        def call() -> None:
+            from agentconnect.store import GroupRow  # noqa: PLC0415
+
+            store.add_group(GroupRow(**row))
+
+    elif op == "update_group":
+        columns = rng.sample(sorted(store_columns()), rng.randint(0, 3))
+        fields = {c: _field(rng, c, now) for c in columns}
+        roll = rng.random()
+        if roll < 0.08:
+            fields[rng.choice(["group_id", "nope"])] = "x"
+        elif roll < 0.12:
+            fields["name"] = rng.choice([None, ["x"]])
+        args = {"group_id": group, "fields": [[c, json.dumps(v)] for c, v in fields.items()]}
+        call = lambda: store.update_group(group, **fields)  # noqa: E731
+    elif op == "set_members":
+        chosen = rng.sample(IDENTITIES, rng.randint(0, 3))
+        members = {i: (rng.choice(ROLES), _instances(rng)) for i in chosen}
+        args = {
+            "group_id": group,
+            "members": [[i, r, json.dumps(inst)] for i, (r, inst) in members.items()],
+        }
+
+        def call() -> list[list[str]]:
+            joined, gone = store.set_members(group, members)
+            return [sorted(joined), sorted(gone)]
+
+    elif op == "set_verified":
+        verified = rng.random() < 0.6
+        epoch = rng.choice([None, rng.randint(0, 9)])
+        args = {"group_id": group, "identity": identity, "verified": verified, "epoch": epoch}
+        call = lambda: store.set_verified(group, identity, verified, epoch)  # noqa: E731
+    elif op == "put_card":
+        card = {"name": rng.choice(["Planner", "ünï"]), "version": "1.0", "skills": []}
+        if rng.random() < 0.5:
+            card = dict(reversed(card.items()))
+        args = {"group_id": group, "identity": identity, "card": json.dumps(card)}
+        call = lambda: store.put_card(group, identity, card)  # noqa: E731
+    elif op == "group":
+        args, call = {"group_id": group}, lambda: _group_json(store.group(group))
+    elif op == "groups":
+        args, call = {}, lambda: [_group_json(g) for g in store.groups()]
+    elif op == "members":
+        args, call = {"group_id": group}, lambda: [_member_json(m) for m in store.members(group)]
+    elif op == "cards":
+        args = {"group_id": group}
+        call = lambda: [[i, json.dumps(c)] for i, c in store.cards(group).items()]  # noqa: E731
+    elif op == "bump_messages":
+        args, call = {"group_id": group}, lambda: store.bump_messages(group)
+    elif op == "set_display_name":
+        name = rng.choice(["Alice", "", "ünï"])
+        args = {"group_id": group, "identity": identity, "name": name}
+        call = lambda: store.set_display_name(group, identity, name)  # noqa: E731
+    elif op == "set_group_adapters":
+        adapters = _adapters(rng)
+        args = {"group_id": group, "adapters": adapters}
+        call = lambda: store.set_group_adapters(group, adapters)  # noqa: E731
+    elif op == "delete_group_data":
+        args, call = {"group_id": group}, lambda: store.delete_group_data(group)
+    else:
+        args, call = {"group_id": group}, lambda: store.delete_group(group)
+    try:
+        with store.tx():
+            return {"op": op, "args": args, "result": call()}
+    except Exception as e:
+        return {"op": op, "args": args, "error": type(e).__name__}
+
+
+def _scripted(store: Any) -> list[dict[str, Any]]:
+    """A member that stays keeps its name and verified flag through a new
+    member set; one that goes loses them, and comes back without them."""
+    alice, bob = IDENTITIES[0], IDENTITIES[1]
+    inst = [{"instance_id": "i1", "mailbox_id": "mb1", "joined_epoch": 1}]
+    sets = [
+        {alice: ("owner", inst), bob: ("member", [])},
+        {alice: ("admin", []), bob: ("member", inst)},
+        {bob: ("member", [])},
+        {alice: ("member", []), bob: ("member", [])},
+    ]
+    steps: list[dict[str, Any]] = []
+
+    def step(op: str, args: dict[str, Any], call: Any) -> None:
+        with store.tx():
+            result = call()
+        steps.append(
+            {
+                "op": op,
+                "args": args,
+                "result": result,
+                "tables": {"members": _tables(store)["members"]},
+            }
+        )
+
+    for i, members in enumerate(sets):
+        args = {
+            "group_id": OTHER_GROUP,
+            "members": [[m, r, json.dumps(inst)] for m, (r, inst) in members.items()],
+        }
+
+        def call(members: dict[str, Any] = members) -> list[list[str]]:
+            joined, gone = store.set_members(OTHER_GROUP, members)
+            return [sorted(joined), sorted(gone)]
+
+        step("set_members", args, call)
+        if i == 0:
+            for who in (alice, bob):
+                name_args = {"group_id": OTHER_GROUP, "identity": who, "name": f"name {who}"}
+                step(
+                    "set_display_name",
+                    name_args,
+                    lambda w=who: store.set_display_name(OTHER_GROUP, w, f"name {w}"),
+                )
+                v_args = {"group_id": OTHER_GROUP, "identity": who, "verified": True, "epoch": 3}
+                step(
+                    "set_verified",
+                    v_args,
+                    lambda w=who: store.set_verified(OTHER_GROUP, w, True, 3),
+                )
+    return steps
+
+
+def store_columns() -> tuple[str, ...]:
+    from agentconnect.store import GROUP_COLUMNS  # noqa: PLC0415
+
+    return tuple(c for c in GROUP_COLUMNS if c != "group_id")
+
+
+def groups_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s group calls on a copy of the data-directory
+    fixture, for ``testdata/runtime-groups.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            with store.tx():
+                seed = _seed(store)
+            steps.append({"op": "start", "args": {}, "result": None, "tables": _tables(store)})
+            steps.extend(_scripted(store))
+            for i in range(300):
+                step = _group_op(rng, store, START + i)
+                if step["op"].startswith("delete") or i % 50 == 49:
+                    step["tables"] = _tables(store)
+                elif step["op"] in TOUCHES:
+                    table = TOUCHES[step["op"]]
+                    step["tables"] = {table: _tables(store)[table]}
+                steps.append(step)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _tables(store)})
+        finally:
+            store.close()
+    return {"seed": seed, "steps": steps}
+
+
+# -- writing the files ----------------------------------------------------------
+
+
+def render(data: dict[str, Any]) -> str:
+    """One case per line, compact within it."""
+    lines = ["{"]
+    items = list(data.items())
+    for i, (key, value) in enumerate(items):
+        comma = "," if i < len(items) - 1 else ""
+        if isinstance(value, list):
+            lines.append(f"{json.dumps(key)}: [")
+            lines.extend(
+                _compact(case) + ("," if j < len(value) - 1 else "") for j, case in enumerate(value)
+            )
+            lines.append("]" + comma)
+        else:
+            lines.append(f"{json.dumps(key)}: {_compact(value)}{comma}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def _compact(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"))
+
+
+def outputs() -> dict[Path, str]:
+    """Each vector file and what it should hold."""
+    return {GROUPS_OUT: render(groups_vectors())}
+
+
+def main(argv: list[str]) -> int:
+    for path, text in outputs().items():
+        if "--check" not in argv:
+            path.write_text(text, encoding="utf-8")
+        elif path.read_text(encoding="utf-8") != text:
+            print(
+                f"{path.relative_to(ROOT)} is stale: run scripts/gen_group_vectors.py",
+                file=sys.stderr,
+            )
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
