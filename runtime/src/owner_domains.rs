@@ -222,16 +222,20 @@ pub fn mark_told(tx: &mut dyn Tx, key: Key<'_>, at: Option<i64>) -> Result<(), S
 
 /// After a fetch: whether a connection made on this listing lost its
 /// anchor: the history stands on a negative verdict, or the latest fetch
-/// failed and none has vouched for [`FAILURE_GRACE_SECS`]. (The Python
-/// runtime reads the history's `last_vouched_at` without a default; its
-/// callers only ask once a fetch has made a history. With none, this
-/// answers `false`, as a history with no fetch would.)
+/// failed and none has vouched for [`FAILURE_GRACE_SECS`].
 ///
 /// # Errors
 ///
-/// [`StorageError::Backend`].
+/// [`StorageError::Backend`], also when no fetch has made a history for
+/// `key`: the Python runtime raises then too (it reads the history's
+/// `last_vouched_at` without a default), and an answer of `false` would
+/// read as still vouched.
 pub fn revoked(tx: &dyn Tx, key: Key<'_>, now: i64) -> Result<bool, StorageError> {
-    let seen = history(tx, key)?;
+    let Some(seen) = table::history(tx, key)? else {
+        return Err(StorageError::Backend(
+            "no owner-domain history for this listing".into(),
+        ));
+    };
     if negative(&seen).is_some() {
         return Ok(true);
     }

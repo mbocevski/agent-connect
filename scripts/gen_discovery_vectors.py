@@ -1302,7 +1302,8 @@ def _domain_edges(
 ) -> list[dict[str, Any]]:
     """Each bound at its edge, before the random calls: a fetch fresh at
     299 seconds and stale at 300, and a connection whose last vouching fetch
-    is 7 days old to the second (revoked) or a second younger (not)."""
+    is 7 days old to the second (revoked) or a second younger (not), or
+    that no fetch ever vouched for and whose only fetch failed (revoked)."""
     domain, (identity, directory, name) = "edge.example", listings[0]
     key = (domain, identity, directory, name)
     listing = {"domain": domain, "identity": identity, "directory": directory, "name": name}
@@ -1328,6 +1329,13 @@ def _domain_edges(
     for now in (START + FAILURE_GRACE_SECS - 1, START + FAILURE_GRACE_SECS):
         call("revoked", now)
         call("standing", now)
+    # A listing no fetch ever vouched for, whose only fetches failed: its
+    # anchor is gone at once.
+    domain = "failing.example"
+    key, listing = (domain, identity, directory, name), listing | {"domain": domain}
+    put(START + 2, None)
+    call("standing", START + 3)
+    call("revoked", START + 3)
     return steps
 
 

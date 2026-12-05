@@ -193,7 +193,7 @@ fn owner_domain_checks_answer_and_store_what_the_python_does() {
     assert!(seen("revoked", json!(true)) && seen("revoked", json!(false)));
 }
 
-/// A history the Python store would never write (a verdict it doesn't know)
+/// No history, or one the Python store would never write (a verdict it doesn't know),
 /// is an error, not a guess.
 #[test]
 fn a_history_of_an_unknown_verdict_is_refused() {
@@ -201,6 +201,8 @@ fn a_history_of_an_unknown_verdict_is_refused() {
     let key = ("example.com", "ac:v0:x", "directory.example.org", "planner");
     store
         .transaction(|tx| {
+            // No fetch has made a history: no answer, not "still vouched".
+            assert!(owner_domains::revoked(tx, key, 150).is_err());
             table::put_fetch(tx, key.0, 100, None, Some("blocked"))?;
             for bad in [
                 OwnerDomainHistory {
