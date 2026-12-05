@@ -18,7 +18,7 @@ import pytest
 from agentconnect.adapter import Delivery
 from agentconnect.adapter import Event as AdapterEvent
 from agentconnect.sse import SUBSCRIBER_QUEUE, SseAdapter
-from agentconnect_harness.cluster import WAIT, Cluster, Node, api_token, serve_api
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, api_token, serve_api
 from agentconnect_harness.headless import Headless, headless
 from agentconnect_sdk import AgentConnect, AgentConnectError, Event, Group, Message, TaskState
 
@@ -236,13 +236,7 @@ async def test_sse_streams_resume_after_a_disconnect(
     stream = asyncio.create_task(bob.sdk.stream())  # resumes with Last-Event-ID
     await bob.hub.wait_listeners(1)
     daemon = bob.node.daemon
-    for _ in range(40):
-        await bob.node.wait(
-            lambda: not daemon.store.pending_deliveries() or bob.node.clock.sleepers > 0
-        )
-        if not daemon.store.pending_deliveries():
-            break
-        await cluster.advance(300)
+    await advance_until(cluster.advance, 300, lambda: not daemon.store.pending_deliveries())
     await until(3)
     assert handled == ["m1", "m2", "m3"]
 

@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from agentconnect.runtime.engine import NO_WINNER_LIMIT, REBUILD_WAIT_SECS, no_winner_key
-from agentconnect_harness.cluster import WAIT, Node
+from agentconnect_harness.cluster import WAIT, Node, advance_until
 from agentconnect_harness.proxy import Frame, RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -29,14 +29,9 @@ def missed(node: Node, gid: str) -> int:
     return int(node.daemon.store.kv_get(no_winner_key(gid)) or "0")
 
 
-async def rounds(node: Node, advance: Advance, done: Callable[[], bool]) -> None:
+async def rounds(advance: Advance, done: Callable[[], bool]) -> None:
     """Let the waits for a winning commit run out until ``done``."""
-    for _ in range(200):
-        await node.wait(lambda: done() or node.clock.sleepers > 0)
-        if done():
-            return
-        await advance(REBUILD_WAIT_SECS + 1)
-    assert done()
+    await advance_until(advance, REBUILD_WAIT_SECS + 1, done)
 
 
 def as_commit(sent: list[str]) -> Callable[[Frame], list[Frame]]:
@@ -115,7 +110,7 @@ async def test_a_commit_no_winner_ever_comes_for_puts_the_group_out_of_sync(
     )
     await b.adapter.wait_for(lambda: bool(b.adapter.of_type("application_gap")))
     b.daemon.update(gid)
-    await rounds(b, advance, lambda: reason(b, gid) is not None)
+    await rounds(advance, lambda: reason(b, gid) is not None)
     assert reason(b, gid) == "no_winning_commit"
     assert missed(b, gid) == NO_WINNER_LIMIT
     await b.wait(lambda: not b.daemon.store.outbox())
@@ -129,7 +124,7 @@ async def test_refusals_short_of_the_bound_are_forgotten_once_the_group_moves(
     malicious_relay(a).fail_next("send", "epoch_conflict", kind="commit", times=NO_WINNER_LIMIT - 1)
     epoch = a.epoch(gid)
     a.daemon.update(gid)
-    await rounds(a, advance, lambda: a.epoch(gid) == epoch + 1)
+    await rounds(advance, lambda: a.epoch(gid) == epoch + 1)
     assert reason(a, gid) is None
     assert a.daemon.store.kv_get(no_winner_key(gid)) is None
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
@@ -141,10 +136,10 @@ async def test_the_count_survives_a_restart(
     (a, _b), gid = await group(2)
     malicious_relay(a).fail_next("send", "epoch_conflict", kind="commit", times=10)
     a.daemon.update(gid)
-    await rounds(a, advance, lambda: missed(a, gid) == NO_WINNER_LIMIT - 1)
+    await rounds(advance, lambda: missed(a, gid) == NO_WINNER_LIMIT - 1)
     await a.restart()
     assert missed(a, gid) == NO_WINNER_LIMIT - 1
-    await rounds(a, advance, lambda: reason(a, gid) is not None)
+    await rounds(advance, lambda: reason(a, gid) is not None)
     assert reason(a, gid) == "no_winning_commit"
 
 
@@ -175,9 +170,9 @@ async def test_a_wait_spent_cut_off_from_the_relay_doesnt_count(
     await asyncio.wait_for(waiting.wait(), WAIT)
     await a.proxy.cut()  # partitioned until healed
     await a.wait(lambda: not a.daemon.link.connected)
-    await rounds(a, advance, counted.is_set)
+    await rounds(advance, counted.is_set)
     assert missed(a, gid) == 0
     a.proxy.heal()
-    await rounds(a, advance, lambda: a.epoch(gid) == epoch + 1)
+    await rounds(advance, lambda: a.epoch(gid) == epoch + 1)
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
     assert reason(a, gid) is None

@@ -26,7 +26,14 @@ from agentconnect.adapter import Event
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import DaemonError, new_msg_id
 from agentconnect_harness.cli import run_cli
-from agentconnect_harness.cluster import WAIT, Cluster, Node, api_token, serve_api
+from agentconnect_harness.cluster import (
+    WAIT,
+    Cluster,
+    Node,
+    advance_until,
+    api_token,
+    serve_api,
+)
 from agentconnect_harness.headless import headless
 from agentconnect_sdk import Group, Message, parse_payload
 
@@ -710,10 +717,7 @@ async def test_the_expiry_timer_survives_a_failure(
     await advance(61)
     await a.wait(lambda: "held_timer.expire" in a.daemon.failpoints.fired)
     assert events(a, "held_expired") == [], "the first attempt failed"
-    for _ in range(10):
-        if events(a, "held_expired"):
-            break
-        await advance(60)
+    await advance_until(advance, 60, lambda: bool(events(a, "held_expired")))
     (expired,) = events(a, "held_expired")
     assert expired["msg_id"] == sent
 
