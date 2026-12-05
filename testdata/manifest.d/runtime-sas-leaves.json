@@ -1,0 +1,4 @@
+{
+  "description": "The Python runtime's SAS run (agentconnect.runtime.sas, SPEC 11): its limits, the ceremony kinds, the human-only events, the aborts that are warnings and the ends that never are, and the texts the human reads; and its checks on what a peer sends, for seeded bytes of several sizes and near misses (other sizes, padding, the standard alphabet, trailing bits that aren't zero, whitespace, non-ASCII, values that aren't text): _canonical_b64 at the size asked and at 32 bytes, canonical_identity behind the right and wrong prefixes, and label for instance ids of any length. Written by scripts/gen_sas_vectors.py and recomputed by daemon/tests/test_sas_vectors.py; the Rust runtime checks it (runtime/tests/sas_leaves_vectors.rs).",
+  "suites": ["rust", "python"]
+}

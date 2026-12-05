@@ -1,0 +1,4 @@
+{
+  "description": "The Python store's SAS calls (agentconnect.store: sas_answered, add_sas_answered, forget_sas_answered, add_sas_sent, forget_sas_sent, forget_sas_sent_before, forget_all_sas_sent, sas_sent, sas_warnings and set_sas_warnings) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3, over two groups and three peers (one with a non-ASCII identity), with commitments already stored or new, warning counts of zero and below, and committer lists longer than the 16 kept: each call's arguments and answer (bytes as hex), and every 20 calls the rows of sas_answered, sas_sent and sas_warnings as stored. Written by scripts/gen_sas_vectors.py and recomputed by daemon/tests/test_sas_vectors.py; the Rust store replays it (runtime/tests/sas_store_vectors.rs).",
+  "suites": ["rust", "python"]
+}
