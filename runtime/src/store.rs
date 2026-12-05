@@ -105,6 +105,7 @@ pub mod doors;
 pub mod events;
 pub mod inbox;
 pub mod listings;
+pub mod outbox;
 pub mod owner_domains;
 pub mod policy;
 pub mod queue;
