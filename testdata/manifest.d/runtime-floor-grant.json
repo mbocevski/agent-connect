@@ -1,0 +1,4 @@
+{
+  "description": "The Python runtime's floor grant (agentconnect.runtime.floor.FloorService.grant, SPEC 9.3) over a stand-in engine, for seeded groups that are active, left or gone, in each floor mode, granted by the owner, the moderator or neither, to members, to nobody and to non-members, from either origin, with a send path that queues the grant or refuses it: the answer's json.dumps text or the error's status, code and message, and the grant queued (its body's JSON text, origin and flags). Written by scripts/gen_floor_vectors.py and recomputed by daemon/tests/test_floor_vectors.py; the Rust register checks it (runtime/tests/floor_register_vectors.rs).",
+  "suites": ["rust", "python"]
+}
