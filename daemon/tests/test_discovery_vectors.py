@@ -35,6 +35,7 @@ def test_the_script_writes_every_discovery_vector_file() -> None:
         "runtime-directory.json",
         "runtime-drafts.json",
         "runtime-listing-plans.json",
+        "runtime-listing-rounds.json",
         "runtime-listings.json",
         "runtime-owner-domains.json",
         "runtime-ownerfile.json",

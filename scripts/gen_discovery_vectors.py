@@ -23,6 +23,9 @@ be checked against them.
   (``runtime/tests/owner_domains_vectors.rs``).
 * ``testdata/runtime-listing-plans.json``: what each step of the listing
   manager writes and raises (``runtime/tests/listing_plans_vectors.rs``).
+* ``testdata/runtime-listing-rounds.json``: one round of the listing
+  manager with the relay and the directory scripted
+  (``runtime/tests/listing_rounds_vectors.rs``).
 
 ``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
 files can't drift from the Python.
@@ -71,9 +74,18 @@ from agentconnect.ownerfile import (
     public_addresses,
 )
 from agentconnect.relay import RelayError
-from agentconnect.runtime.engine import canonical
+from agentconnect.runtime.engine import Engine, canonical
 from agentconnect.runtime.errors import ERROR_STATUS, ApiError
-from agentconnect.runtime.listing import HOLDING, ListingManager
+from agentconnect.runtime.listing import (
+    EXPIRY_SLACK_SECS,
+    HOLDING,
+    MIN_TOKEN_LEFT_SECS,
+    NOT_REGISTERED,
+    PENDING_DOOR,
+    REFUSAL_STATUS,
+    STOP_RENEWING,
+    ListingManager,
+)
 from agentconnect.runtime.owner_domains import (
     CHECK_TTL_SECS,
     FAILURE_GRACE_SECS,
@@ -85,7 +97,7 @@ from agentconnect.runtime.owner_domains import (
 from agentconnect.runtime.trust import says_human_approves
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from agentconnect.runtime.engine import Engine
 
@@ -96,6 +108,7 @@ LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 PLANS_OUT = ROOT / "testdata" / "runtime-listing-plans.json"
+ROUNDS_OUT = ROOT / "testdata" / "runtime-listing-rounds.json"
 SEED = 2026_12_04
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 
@@ -1923,6 +1936,392 @@ def plans_vectors() -> dict[str, Any]:
     }
 
 
+# -- one round of the owner's listing, with the relay and the directory scripted
+
+ROUND_LIFETIME = 4 * 86_400
+
+
+class _Script:
+    """Each call's answer, in order per method (``None``: it succeeds), and
+    every call made."""
+
+    def __init__(self, answers: dict[str, list[Any]], pending: Callable[[], bytes]) -> None:
+        self.answers = {k: list(v) for k, v in answers.items()}
+        self.pending = pending  # the row's pending bytes, read when asked
+        self.calls: list[list[Any]] = []
+
+    def next(self, method: str, call: list[Any]) -> Any:
+        self.calls.append([method, *call])
+        queue = self.answers.get(method) or []
+        return queue.pop(0) if queue else None
+
+    async def create_door(self, door_id: str, expires_at: int) -> None:
+        answer = self.next("create_door", [door_id, expires_at])
+        if answer is not None:
+            raise RelayError(answer[0], answer[1])
+
+    async def close_door(self, door_id: str) -> None:
+        answer = self.next("close_door", [door_id])
+        if answer is not None:
+            raise RelayError(answer[0], answer[1])
+
+    async def publish(self, listing: bytes) -> dict[str, Any]:
+        answer = self.next("publish", [hashlib.sha256(listing).hexdigest()])
+        if isinstance(answer, list):
+            raise DirectoryError(answer[0], answer[1], answer[2])
+        return answer or {}
+
+    async def fetch_listing(self, name: str) -> bytes:
+        answer = self.next("fetch_listing", [name])
+        if isinstance(answer, list):
+            raise DirectoryError(answer[0], answer[1], answer[2])
+        return self.pending() if answer == "pending" else b"another listing"
+
+
+def _round_manager(
+    w: _PlanWorld, store: Any, script: _Script, made: list[Any], events: list[Any]
+) -> Any:
+    """The real ``ListingManager`` methods around a stand-in engine: the
+    store is real, the relay and the directory are ``script``, a fresh door
+    comes from the seeds (``made``), and each event is recorded with its id."""
+    drafts, rng = w.drafts, random.Random(SEED + 11)  # noqa: S311 - test vectors, not secrets
+
+    def generate_door(expires_at: int) -> Any:
+        door_id, ikm = rng.randbytes(16), rng.randbytes(32)
+        made.append([_b64(door_id), _b64(ikm), expires_at])
+        return ac.Door._derive_for_testing(door_id, ikm, expires_at)
+
+    async def emit(group_id: str | None, kind: str, *, cause: str, **data: Any) -> None:
+        ids = types.SimpleNamespace(_cause=None)
+        event_id = Engine._event_id(cast("Engine", ids), group_id, kind, cause, data)
+        events.append([kind, json.dumps(data), event_id])
+
+    async def apply(_path: str, body: Callable[[], Awaitable[str]]) -> str:
+        with store.tx():
+            return await body()
+
+    config = types.SimpleNamespace(
+        directories=drafts.directories,
+        relay_host=DRAFT_RELAY,
+        listing_door_lifetime_secs=ROUND_LIFETIME,
+    )
+    config.directory = types.MethodType(Config.directory, config)
+    engine = types.SimpleNamespace(
+        config=config,
+        options=types.SimpleNamespace(door_lifetime_secs=None, directory_transport=None),
+        me=w.identity.id,
+        identity=w.identity,
+        client=types.SimpleNamespace(generate_door=generate_door),
+        rest=script,
+        failpoints=types.SimpleNamespace(hit=lambda _: None),
+        emit=emit,
+        _apply=apply,
+    )
+    m = types.SimpleNamespace(
+        _engine=engine, _store=store, _now=lambda: PLAN_NOW, _doors={}, _close_retry={}
+    )
+    for name in (
+        "_lifetime", "_refresh", "_door_row", "_load_doors", "_commit", "_pending_door",
+        "_new_door", "_drop_door", "_closing", "_close_door", "_free_door_slot", "_register",
+        "_sign", "_round", "_door_for", "_registered", "_post", "_landed", "_discard_pending",
+        "_refusal", "_key_still_pinned", "_published", "_restored", "_restore",
+        "_stop_renewing", "_current_expiry", "_retry_later",
+    ):  # fmt: skip
+        setattr(m, name, types.MethodType(getattr(ListingManager, name), m))
+
+    def client(row: dict[str, Any]) -> Any:
+        ListingManager._client(cast("ListingManager", m), row)  # unknown_directory, as it raises it
+        return script
+
+    m._client = client
+    return m
+
+
+def _round_case(w: _PlanWorld, spec: dict[str, Any]) -> dict[str, Any]:
+    """One round, from the row and the doors ``spec`` sets up on a copy of
+    the data-directory fixture: the calls made, the tables after, the events,
+    the doors kept and their close backoff, and the outcome or the error."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    rng = random.Random(SEED + 12)  # noqa: S311 - test vectors, not secrets
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        try:
+            row = w.row(**({"state": "publishing"} | spec.get("row", {})))
+            store.put_listing(row)
+            for i, (state, expires_at, created_at, kept) in enumerate(spec.get("doors", [])):
+                door = ac.Door._derive_for_testing(rng.randbytes(16), rng.randbytes(32), expires_at)
+                door_id = f"door-{i}" if kept is not True else _b64(door.id)
+                store.add_door(
+                    door_id=door_id,
+                    directory=row["directory"],
+                    name=row["name"],
+                    secret=b"not a door key" if kept == "unreadable" else door.to_secret_bytes(),
+                    expires_at=expires_at,
+                    now=created_at,
+                )
+                if kept:
+                    store.update_door(door_id, state=state)
+                else:
+                    store.drop_door_secret(door_id, state)
+                if spec.get("pending_door") == i:
+                    store.update_listing(
+                        row["directory"], row["name"], pending_door=door_id,
+                        pending=spec.get("pending"),
+                    )  # fmt: skip
+            before = _listing_tables(store)
+
+            def pending() -> bytes:
+                fresh = store.listing(row["directory"], row["name"])
+                return bytes(fresh["pending"]) if fresh is not None and fresh["pending"] else b""
+
+            script, made, events = _Script(spec.get("script", {}), pending), [], []
+            m = _round_manager(w, store, script, made, events)
+            m._load_doors()
+            case: dict[str, Any] = {
+                "name": spec["name"],
+                "interactive": spec.get("interactive", False),
+                "script": spec.get("script", {}),
+                "before": before,
+            }
+            try:
+                fresh = store.listing(row["directory"], row["name"])
+                case["outcome"] = asyncio.run(m._round(fresh, interactive=case["interactive"]))
+            except ApiError as e:
+                case["error"] = {"status": e.status, "code": e.code, "message": str(e)}
+            case |= {
+                "doors_made": made,
+                "calls": script.calls,
+                "after": _listing_tables(store),
+                "events": events,
+                "kept": sorted(m._doors),
+                "close_retry": {k: list(v) for k, v in sorted(m._close_retry.items())},
+            }
+            return case
+        finally:
+            store.close()
+
+
+def round_vectors() -> dict[str, Any]:
+    w = _PlanWorld()
+    now, day = PLAN_NOW, 86_400
+    door = w.door(now + 3 * day)
+    published, _ = w.signed(seq=now - day, issued_at=now - day, door=door, owner_domain=None)
+    renewal = {
+        "state": "published",
+        "published": published.bytes,
+        "seq": now - day,
+        "max_signed_seq": now - day,
+        "next_renewal_at": now - 10,
+        "owner_state": "verified",
+    }
+    current = ("current", now + 3 * day, now - day, True)
+    retiring = ("retiring", now + day, now - 3 * day, True)
+
+    def bad(code: str, detail: str = "") -> list[str]:
+        return [code, detail]
+
+    def refused(code: str, status: int = 400, detail: str = "") -> list[Any]:
+        return [code, status, detail]
+
+    unpinned = canonical(w.drafts.token(key=w.drafts.stranger)).decode()
+    gone = canonical(w.drafts.token(directory="gone.example.org")).decode()
+    specs: list[dict[str, Any]] = [
+        {"name": "publish", "interactive": True},
+        {"name": "publish_worker"},
+        {"name": "publish_owner_state", "script": {"publish": [{"owner_state": "verified"}]}},
+        {
+            "name": "already_registered",
+            "script": {"create_door": [bad("bad_request", "door already exists")]},
+        },
+        {
+            "name": "shortened",
+            "script": {"create_door": [bad("bad_request", "expires_at too far")]},
+        },
+        {
+            "name": "shortened_twice",
+            "interactive": True,
+            "script": {"create_door": [bad("bad_request", "expires_at too far")] * 2},
+        },
+        {
+            "name": "shortened_twice_worker",
+            "script": {"create_door": [bad("bad_request", "expires_at too far")] * 2},
+        },
+        {
+            "name": "quota_frees_unused",
+            "doors": [
+                ("registered", now + day, now - 100, False),
+                ("closing", now + day, now - 50, False),
+            ],
+            "script": {
+                "create_door": [["quota_exceeded", ""]],
+                "close_door": [None, ["auth_failed", ""]],
+            },
+        },
+        {
+            "name": "quota_frees_oldest_retiring",
+            "row": renewal,
+            # The oldest by expiry, not by creation, goes.
+            "doors": [("retiring", now + 2 * day, now - 4 * day, True), retiring, current],
+            "script": {"create_door": [["quota_exceeded", ""]]},
+        },
+        {
+            "name": "quota_twice",
+            "interactive": True,
+            "script": {"create_door": [["quota_exceeded", ""], ["quota_exceeded", ""]]},
+        },
+        {
+            "name": "relay_down",
+            "interactive": True,
+            "script": {"create_door": [["unavailable", "x"]]},
+        },
+        {
+            "name": "relay_not_connected",
+            "interactive": True,
+            "script": {"create_door": [["not_connected", "link down"]]},
+        },
+        {
+            "name": "unreadable_key",
+            "doors": [("registered", now + 3 * day, now - 100, "unreadable")],
+        },
+        {"name": "relay_down_worker", "script": {"create_door": [["unavailable", "x"]]}},
+        {"name": "timeout", "interactive": True, "script": {"publish": [refused("timeout", 0)]}},
+        {"name": "server_error", "script": {"publish": [refused("internal", 503)]}},
+        {
+            "name": "unreadable_landed",
+            "script": {"publish": [refused("unreadable", 200)], "fetch_listing": ["pending"]},
+        },
+        {
+            "name": "unreadable_not_landed",
+            "script": {"publish": [refused("unreadable", 200)], "fetch_listing": ["other"]},
+        },
+        {
+            "name": "unreadable_fetch_fails",
+            "script": {
+                "publish": [refused("unreadable", 200)],
+                "fetch_listing": [refused("timeout", 0)],
+            },
+        },
+        {"name": "blocked", "interactive": True, "script": {"publish": [refused("blocked", 0)]}},
+        {"name": "blocked_worker", "script": {"publish": [refused("blocked", 0)]}},
+        {
+            "name": "name_held",
+            "interactive": True,
+            "script": {"publish": [refused("name_held", 409, "taken")]},
+        },
+        {
+            "name": "unknown_refusal",
+            "interactive": True,
+            "script": {"publish": [refused("bad_card", 400, "bad\u0007 card")]},
+        },
+        {"name": "refused_worker", "script": {"publish": [refused("bad_token", 403)]}},
+        {
+            "name": "unknown_directory",
+            "interactive": True,
+            "row": {"directory": "gone.example.org", "token": gone},
+        },
+        {"name": "renew", "row": renewal, "doors": [retiring, current]},
+        {
+            "name": "renew_token_revoked",
+            "row": renewal,
+            "doors": [current],
+            "script": {"publish": [refused("token_revoked", 403)]},
+        },
+        {
+            "name": "renew_unknown_key_pinned",
+            "row": renewal,
+            "doors": [current],
+            "script": {"publish": [refused("unknown_key", 403)]},
+        },
+        {
+            "name": "renew_unknown_key_unpinned",
+            "row": renewal | {"token": unpinned},
+            "doors": [current],
+            "script": {"publish": [refused("unknown_key", 403)]},
+        },
+        {
+            "name": "renew_bad_listing",
+            "row": renewal,
+            "doors": [current],
+            "script": {
+                "publish": [refused("bad_listing", 400)],
+                "close_door": [["door_not_open", ""]],
+            },
+        },
+        {
+            "name": "renew_token_ending",
+            "row": renewal | {"token_expires_at": now + 7199},
+            "doors": [current],
+        },
+        {
+            "name": "renew_token_left",
+            "row": renewal | {"token_expires_at": now + 7200},
+            "doors": [current],
+        },
+        {
+            "name": "pending_registered",
+            "row": renewal,
+            "doors": [current, ("registered", now + 3 * day, now - 100, True)],
+            "pending_door": 1,
+        },
+        {
+            "name": "pending_registering",
+            "doors": [("registering", now + 3 * day, now - 100, True)],
+            "pending_door": 0,
+        },
+        {
+            "name": "pending_half_life",
+            "row": renewal,
+            "doors": [current, ("registered", now + 1000, now - 1001, True)],
+            "pending_door": 1,
+            "script": {"close_door": [["auth_failed", ""]]},
+        },
+        {
+            "name": "pending_at_half_life",
+            "row": renewal,
+            "doors": [current, ("registered", now + 1000, now - 1000, True)],
+            "pending_door": 1,
+        },
+        {
+            "name": "pending_key_gone",
+            "row": renewal,
+            "doors": [current, ("registered", now + 3 * day, now - 100, False)],
+            "pending_door": 1,
+        },
+        {
+            "name": "pending_without_door",
+            "doors": [("registered", now + 3 * day, now - 100, True)],
+        },
+    ]
+    signed_pending, _ = w.signed(
+        seq=now - 5, issued_at=now - 5, door=w.door(now + 3 * day), owner_domain=None
+    )
+    for spec in specs:
+        if spec["name"] == "pending_registered":
+            spec["pending"] = signed_pending.bytes
+    return {
+        "context": {
+            "now": PLAN_NOW,
+            "lifetime": ROUND_LIFETIME,
+            "refusal_status": REFUSAL_STATUS,
+            "stop_renewing": sorted(STOP_RENEWING),
+            "not_registered": sorted(NOT_REGISTERED),
+            "pending_door": sorted(PENDING_DOOR),
+            "min_token_left_secs": MIN_TOKEN_LEFT_SECS,
+            "expiry_slack_secs": EXPIRY_SLACK_SECS,
+            "relay": DRAFT_RELAY,
+            "seeds": DRAFT_SEEDS,
+            "directories": [
+                {"host": d.host, "keys": [_b64(k) for k in d.keys]} for d in w.drafts.directories
+            ],
+        },
+        "cases": [_round_case(w, spec) for spec in specs],
+    }
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -1956,6 +2355,7 @@ def outputs() -> dict[Path, str]:
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
         PLANS_OUT: render(plans_vectors()),
+        ROUNDS_OUT: render(round_vectors()),
     }
 
 
