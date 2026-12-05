@@ -6,11 +6,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
 
-const [dir, budget] = process.argv.slice(2);
-assert.ok(dir && budget, "usage: smoke.mjs <bindings dir> <budget>");
+const [given, budget] = process.argv.slice(2);
+assert.ok(given && budget, "usage: smoke.mjs <bindings dir> <budget>");
+// Against the working directory: `require` reads a bare relative path as a
+// package name, and a `./` one relative to this file.
+const dir = resolve(given);
 
 const runtime = createRequire(import.meta.url)(join(dir, "agentconnect_runtime_wasm.js"));
 const group = JSON.parse(runtime.createGroup("Smoke", "the browser build"));
