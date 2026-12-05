@@ -103,10 +103,15 @@ async def test_a_member_kept_back_is_noticed_though_another_followed(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
     """The relay passes the commit to bob and withholds it from carol: bob
-    following ends only bob's watch."""
+    following ends only bob's watch. It keeps carol in the dark about the new
+    epoch altogether (bob's messages too): one from it would tell her she
+    missed a commit (SPEC 7.1, ``epoch_ahead``), and she would stop."""
     (a, b, c), gid = await cluster.group(3)
     malicious_relay(c).drop_deliveries(
-        lambda env: env.get("kind") == "commit" and env.get("sender") == a.daemon.mailbox
+        lambda env: (
+            (env.get("kind") == "commit" and env.get("sender") == a.daemon.mailbox)
+            or env.get("sender") == b.daemon.mailbox
+        )
     )
     epoch = a.epoch(gid)
     a.daemon.update(gid)
