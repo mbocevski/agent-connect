@@ -212,6 +212,13 @@ elif args[:2] == ["pr", "view"]:
     fields = flag("--json")
     if fields == "title":
         print(pr["title"])
+    elif fields == "isCrossRepository,author":
+        if pr.get("origin") == "unreadable":
+            print("HTTP 502", file=sys.stderr)
+            sys.exit(1)
+        login = pr.get("author", "octocat")
+        bot = "true" if pr.get("bot") else "false"
+        print("\t".join(["true" if pr.get("fork") else "false", bot, login]))
     elif fields == "mergeable":
         if pr.get("ref_lag", 0) > 0:
             # GitHub hasn't rebuilt the merge ref yet: the old one stays.
@@ -282,6 +289,7 @@ class World:
 
     def branch(self, name: str, file: str, text: str = "x\n") -> str:
         self.git("switch", "-q", "-c", name, "main")
+        (self.repo / file).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / file).write_text(text, encoding="utf-8")
         self.git("add", file)
         self.git("commit", "-q", "-m", f"add {file}")
@@ -530,6 +538,111 @@ def test_a_pr_whose_gates_are_not_green_keeps_the_batch_from_being_built(world: 
     assert "stopped at #2: failed checks: ci-ok" in result.stderr
     assert world.merged() == []
     assert world.calls("ci ") == []
+
+
+def _with(world: World, n: int, **fields: Any) -> None:
+    state = world.state()
+    state["prs"][str(n)].update(fields)
+    world.write(state)
+
+
+def _nothing_happened(world: World) -> None:
+    assert world.merged() == []
+    assert world.calls("ci ") == []
+    assert world.calls("just ") == []
+    assert world.train_branches() == []
+
+
+def test_a_pr_from_a_fork_cant_be_part_of_a_batch(world: World) -> None:
+    world.prs(1, 2)
+    _with(world, 2, fork=True)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "stopped: #2 comes from a fork and can't be part of a batch" in result.stderr
+    assert "without --batch" in result.stderr
+    assert "not merged: #1 #2" in result.stderr
+    _nothing_happened(world)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"bot": True, "author": "app/dependabot"},
+        {"author": "dependabot[bot]"},
+        {"author": "app/some-app"},
+        {"bot": True, "author": "helper"},
+        {"author": ""},
+    ],
+    ids=["dependabot", "bot-login", "app-login", "flagged-bot", "no-author"],
+)
+def test_a_bots_pr_cant_be_part_of_a_batch(world: World, fields: dict[str, Any]) -> None:
+    world.prs(1, 2)
+    _with(world, 2, **fields)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "stopped: #2 is by a bot" in result.stderr
+    assert "can't be part of a batch" in result.stderr
+    _nothing_happened(world)
+
+
+@pytest.mark.parametrize(
+    "file",
+    [".github/workflows/ci.yml", ".github/actions/x/action.yml", ".github/required-checks.txt"],
+)
+def test_a_pr_that_changes_github_files_cant_be_part_of_a_batch(world: World, file: str) -> None:
+    world.prs(1, 2, files={2: (file, "x\n")})
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "stopped: #2 changes files under .github/ and can't be part of a batch" in result.stderr
+    _nothing_happened(world)
+
+
+def test_a_file_that_only_looks_like_one_under_github_is_no_reason(world: World) -> None:
+    world.prs(1, files={1: ("docs/.github-notes.md", "x\n")})
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert world.merged() == ["1"]
+
+
+def test_a_pr_whose_origin_cant_be_read_is_kept_out(world: World) -> None:
+    world.prs(1)
+    _with(world, 1, origin="unreadable")
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "couldn't read where #1 comes from" in result.stderr
+    _nothing_happened(world)
+
+
+def test_the_whole_list_is_checked_before_the_first_batch(world: World) -> None:
+    """The PR that can't enter is in the second batch: nothing of the first merges."""
+    world.prs(1, 2, 3)
+    _with(world, 3, fork=True)
+    result = world.train("--batch", "1", "2", "3", AC_TRAIN_BATCH_SIZE="2")
+    assert result.returncode == 1
+    assert "#3 comes from a fork" in result.stderr
+    _nothing_happened(world)
+
+
+def test_the_train_shows_every_check_just_merge_made(world: World) -> None:
+    world.prs(1, 2)
+    heads = {n: pr["head"][:12] for n, pr in world.state()["prs"].items()}
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 0, result.stderr
+    out = result.stdout
+    name, tip = next(line for line in out.splitlines() if line.startswith("batch train/")).split()[
+        1:3
+    ]
+    assert f"batch {name} checks: green (https://example.com/runs/{name})" in out
+    assert f"{name}: tip {tip}, started from main at " in out
+    assert "its newest ci run (1, attempt 1) is a push run that succeeded" in out
+    assert f"{name}: #2 is commit 2 of 2 ({tip}), built from head {heads['2']}" in out
+    assert ", 1 commits after the start, with the train's tree before #2 (" in out
+    assert f"(main) and {heads['2']} (head) and the train's tree for #2 (" in out
+    world.git("fetch", "-q", "origin", "main")
+    main = world.git("rev-parse", "--short=12", "origin/main")
+    tree = world.git("rev-parse", "--short=12", "origin/main^{tree}")
+    assert f"{name}: main is now {main}, one commit after " in out
+    assert f"with the tested tree ({tree})" in out
 
 
 def test_a_red_batch_is_split_until_the_pr_that_breaks_it_is_alone(world: World) -> None:
@@ -855,7 +968,9 @@ def test_a_train_branch_whose_tree_is_not_what_github_would_merge_is_refused(wor
     world.build_train("train/t", 1, tamper=1)
     result = world.merge("1", "train/t")
     assert result.returncode == 1
-    assert "GitHub's merge of #1 is not the tree CI tested on train/t" in result.stderr
+    assert "GitHub's merge of #1 (" in result.stderr
+    assert "is not the tree CI tested on train/t" in result.stderr
+    assert "nothing was merged" in result.stderr
     assert world.merged() == []
 
 

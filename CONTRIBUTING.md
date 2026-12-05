@@ -129,6 +129,21 @@ did not, when:
   run and goes back to its owner. After four failed runs
   (`AC_TRAIN_MAX_RED`) the train stops splitting.
 
+Not every PR can be part of a batch. A train branch's run is a push run of this
+repository, not a pull request's, so the train refuses the whole list, before
+it builds anything, if one of the PRs comes from a fork, is by a bot (Dependabot
+included) or changes a file under `.github/`. Merge those with the train
+without `--batch`, which tests each as a pull request.
+
+With a batch `just merge` prints every check it makes: the train branch's tip
+and its run, the PR's commit and recorded head, where `main` is, GitHub's merge
+of the PR with its parents and tree, and what landed. The train shows those
+lines under each PR.
+
+Never merge with the button on GitHub's page or with a plain `gh pr merge`.
+Once the ruleset no longer requires an up-to-date branch, GitHub accepts a PR
+whose green checks ran on an older `main`; only `just merge` refuses it.
+
 One thing `just merge` can't prevent: a merge by someone else in the moment
 between its check and GitHub's squash, which would leave an untested tree on
 `main`. That is acceptable only because `just merge` is the only way anything

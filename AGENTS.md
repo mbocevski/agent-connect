@@ -152,6 +152,10 @@ Python. Don't use `pip install` or global venvs.
   `changelog.d/README.md` has the format; `just changelog-preview` shows the
   result.
 - Work on a branch and never push to `main`; the pre-push hook refuses it.
+  Never merge with the button on GitHub's page or with a plain `gh pr merge`:
+  GitHub accepts a PR whose green checks ran on an older `main` once the
+  ruleset stops requiring an up-to-date branch, and only `just merge` refuses
+  it.
   Merge only with `just merge <pr>` after CI is green: it squash-merges the PR
   directly, after `just update-branch` if the branch is behind `main` (the
   ruleset requires an up-to-date branch). If the repository has a merge queue

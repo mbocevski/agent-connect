@@ -43,6 +43,12 @@
 #
 # Batches (`--batch`, without a queue): several PRs for one CI run. For up to
 # AC_TRAIN_BATCH_SIZE (5) PRs at a time, each already green on its own head:
+#   0. only a PR from a branch of this repository, by a person, that changes
+#      nothing under .github/ enters a batch. A train branch's run is a push
+#      run of this repository, not a pull request's: a fork's PR, a bot's
+#      (Dependabot's among them) or one that changes a workflow goes through
+#      the train without --batch, where it is tested as a pull request, and
+#      the batch train refuses the whole list before it starts;
 #   1. the head of each is recorded; a push to a PR after that keeps it out;
 #   2. a train branch, train/<name>, is built in a temporary worktree: main plus
 #      one signed commit per PR, the squash of that head, which records the PR
@@ -511,6 +517,35 @@ landed() {
     unmerged_prs="$rest"
 }
 
+# Whether the PR in $pr, at $head on $branch, may be part of a batch (see the
+# header); stops the train if not. Nothing here is guessed: what can't be read
+# keeps the PR out.
+serial_hint="merge it with the train without --batch, which tests it as a pull request"
+admit() {
+    local who paths
+    who="$(gh pr view "$pr" --json isCrossRepository,author \
+        --jq '[(.isCrossRepository | tostring), (.author.is_bot | tostring), (.author.login // "")] | @tsv' 2>/dev/null)" \
+        || stop_batch "couldn't read where #$pr comes from"
+    local cross bot login
+    IFS=$'\t' read -r cross bot login <<<"$who"
+    [[ "$cross" == "false" ]] || stop_batch "#$pr comes from a fork and can't be part of a batch; $serial_hint"
+    if [[ "$bot" != "false" || -z "$login" || "$login" == app/* || "$login" == *"[bot]" ]]; then
+        stop_batch "#$pr is by a bot (${login:-unknown}) and can't be part of a batch; $serial_hint"
+    fi
+    git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" \
+        "+refs/heads/$branch:refs/remotes/$remote/$branch" >"$log" 2>&1 \
+        || { show_log; stop_batch "couldn't fetch main and the branch of #$pr"; }
+    [[ "$(git rev-parse "refs/remotes/$remote/$branch")" == "$head" ]] \
+        || stop_batch "the branch of #$pr is not at the head GitHub reports (${head:0:12})"
+    # --no-renames lists both paths of a rename.
+    paths="$(git diff --no-renames --name-only "refs/remotes/$remote/main...$head" 2>/dev/null)" \
+        || stop_batch "couldn't list what #$pr changes"
+    [[ -n "$paths" ]] || stop_batch "#$pr changes nothing"
+    if grep -q '^\.github/' <<<"$paths"; then
+        stop_batch "#$pr changes files under .github/ and can't be part of a batch; $serial_hint"
+    fi
+}
+
 # Waits for the gates of each PR of the batch on its own head, and records that
 # head in pins[<pr>] and its branch in branches[<pr>].
 declare -A pins=() branches=()
@@ -529,6 +564,8 @@ pin_batch() {
         later=""
         wait_for_checks
         step checks green
+        # Again, on the head that is recorded: the one the batch is built from.
+        admit
         pins[$pr]="$head"
         branches[$pr]="$branch"
     done
@@ -665,7 +702,7 @@ try_batch() {
         remove_train
         return 1
     fi
-    echo "batch $name checks: green"
+    echo "batch $name checks: green ($train_run)"
     # shellcheck disable=SC2086  # a list of PR numbers
     for pr in $built; do
         head="${pins[$pr]}"
@@ -678,6 +715,8 @@ try_batch() {
             fi
             stop_batch "just merge refused #$pr of $name; main is at a step of the tested branch if a PR of this batch merged before it"
         fi
+        # What `just merge` checked, line by line.
+        sed 's/^/    /' "$log"
         landed "$pr"
         step merge merged
     done
@@ -703,6 +742,11 @@ run_batches() {
         true) stop_batch "the ruleset of main requires an up-to-date branch, so GitHub would refuse a batch after its first PR; apply the ruleset that doesn't (just apply-ruleset), or run the train without --batch" ;;
         *) stop_batch "couldn't read the rules of main" ;;
     esac
+    # Every PR of the list, before anything is built or merged.
+    for pr in "$@"; do
+        view || stop_batch "gh pr view failed for #$pr"
+        admit
+    done
     while (($# > 0)); do
         groups+=("${*:1:batch_size}")
         shift "$(($# < batch_size ? $# : batch_size))"

@@ -33,6 +33,8 @@
 #     and on that head, and its tree is the train branch's tree for this PR.
 #     GitHub computes that ref some time after main moves: this waits for it,
 #     for up to AC_MERGE_REF_TIMEOUT_SECS (120), and never acts on a stale one.
+# Each of these checks prints what it compared (commits, trees, the run), so the
+# output of a merge shows why it was allowed.
 # After the merge it checks that main is the old main plus one commit with that
 # tree, and fails loudly if not (exit 3): a merge by someone else in between is
 # the one thing this can't prevent without the up-to-date rule.
@@ -160,7 +162,8 @@ done <"$root/.github/required-checks.txt"
 # main it checked and landing_tree to the tree the merge has to leave there.
 check_train() {
     local tip start commits commit recorded position=0 found="" index=0 landed runs newest
-    local deadline mergeable merged
+    local deadline mergeable merged run waited=0
+    said() { echo "  $train: $*"; }
 
     git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" \
         "+refs/heads/$train:refs/remotes/$remote/$train" 2>/dev/null \
@@ -172,12 +175,14 @@ check_train() {
 
     # CI passed on the tip: the newest `ci` run on that commit, a push to this branch.
     runs="$(gh run list --commit "$tip" --workflow ci --limit 50 \
-        --json databaseId,status,conclusion,event,headBranch 2>/dev/null)" || fail "couldn't list the CI runs of $train"
+        --json databaseId,attempt,status,conclusion,event,headBranch 2>/dev/null)" || fail "couldn't list the CI runs of $train"
     newest="$(jq -r 'if length == 0 then "none" else max_by(.databaseId)
         | [.event, .headBranch, .status, (.conclusion // "")] | join(" ") end' <<<"$runs")" \
         || fail "couldn't read the CI runs of $train"
     [[ "$newest" == "push $train completed success" ]] \
         || fail "CI hasn't passed on $train at ${tip:0:12} (its newest ci run: $newest)"
+    run="$(jq -r 'max_by(.databaseId) | (.databaseId | tostring) + ", attempt " + (.attempt // 1 | tostring)' <<<"$runs")"
+    said "tip ${tip:0:12}, started from main at ${start:0:12}; its newest ci run ($run) is a push run that succeeded"
 
     # The PR's commit on the train branch, and the head it was built from.
     commits="$(git rev-list --reverse --first-parent "$start..$tip")"
@@ -196,6 +201,8 @@ check_train() {
     [[ "$recorded" == "$head" ]] \
         || fail "#$pr was pushed to since the batch was built (head ${head:0:12}, the batch has ${recorded:0:12}); what CI tested is not what would merge"
 
+    said "#$pr is commit $position of $index (${found:0:12}), built from head ${recorded:0:12}, which is the PR's head"
+
     # Main is the batch's start plus the PRs before this one, and nothing else.
     landed="$(git rev-list --count "$start..$main_before")"
     [[ "$landed" == $((position - 1)) ]] \
@@ -203,6 +210,7 @@ check_train() {
     [[ "$(git rev-parse "$main_before^{tree}")" == "$(git rev-parse "$found~1^{tree}")" ]] \
         || fail "main's tree is not the one the batch has before #$pr; main moved during the batch"
     landing_tree="$(git rev-parse "$found^{tree}")"
+    said "main is at ${main_before:0:12}, $landed commits after the start, with the train's tree before #$pr ($(git rev-parse --short=12 "$main_before^{tree}"))"
 
     # What GitHub will squash: its own merge of the head into main. It lags
     # behind a push to main, so wait until it is built on this main and head.
@@ -218,11 +226,13 @@ check_train() {
                 break
             fi
         fi
-        ((SECONDS < deadline)) || fail "GitHub hasn't rebuilt its merge of #$pr on main at ${main_before:0:12} within ${merge_ref_timeout}s; nothing was merged"
+        ((SECONDS < deadline)) || fail "GitHub hasn't rebuilt its merge of #$pr on main at ${main_before:0:12} within ${merge_ref_timeout}s (it says $mergeable, and its merge has the parents $(git rev-parse --short=12 --verify --quiet "refs/remotes/$remote/pull-merge/$pr^1" || echo none) and $(git rev-parse --short=12 --verify --quiet "refs/remotes/$remote/pull-merge/$pr^2" || echo none)); nothing was merged"
         sleep 5
+        waited=$((waited + 1))
     done
     [[ "$(git rev-parse "$merged^{tree}")" == "$landing_tree" ]] \
-        || fail "GitHub's merge of #$pr is not the tree CI tested on $train; nothing was merged"
+        || fail "GitHub's merge of #$pr ($(git rev-parse --short=12 "$merged"), tree $(git rev-parse --short=12 "$merged^{tree}")) is not the tree CI tested on $train (${landing_tree:0:12}); nothing was merged"
+    said "GitHub's merge of #$pr is $(git rev-parse --short=12 "$merged") (after $waited waits), with the parents ${main_before:0:12} (main) and ${head:0:12} (head) and the train's tree for #$pr (${landing_tree:0:12})"
 }
 
 # After a batch merge: main is the main that was checked plus one commit, with
@@ -237,6 +247,7 @@ confirm_landing() {
         echo "INCIDENT: an untested tree may have landed on main; stop all merges. #$pr merged, but main at ${now:0:12} is not the tree CI tested on $train: main moved during the merge. The ci run of that push to main decides whether main is good or needs a revert." >&2
         exit 3
     fi
+    echo "  $train: main is now ${now:0:12}, one commit after ${main_before:0:12}, with the tested tree (${landing_tree:0:12})"
 }
 
 if [[ "$queue" == 0 ]]; then
