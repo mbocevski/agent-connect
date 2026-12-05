@@ -87,6 +87,10 @@
       "description": "Envelope-less client frames of the relay protocol, SPEC section 8.2: group.delete frames the relay parses, with the msg_id its reply echoes, and malformed ones it refuses. Parsed by the relay (relay/tests/frame_vectors.rs); the daemon builds the canonical frame (daemon/tests/test_relay_frames.py).",
       "suites": ["rust", "python"]
     },
+    "runtime-bare.json": {
+      "description": "The Python runtime's journal replay (Engine._replay_journal with _count and _uncount) against stand-in entries, with the bare fallback for an entry past its handlings: every call and how the replay ended; and Engine._fail_entry_bare (with _joined and _record_failed) on journal entries of each shape in a stand-in world with each write failing or not: the inbox, groups, journal, finished joins and forgotten secrets before and after, a joined Welcome's group and its message's inbox row in one transaction. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/bare_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-config.json": {
       "description": "What the Python runtime's config (agentconnect.config.config_from_tables) makes of a config file's tables, the environment and the file (its path, and whether root owns it): every field and what the config's methods derive, or the ConfigError's message, for each default, setting and refusal, the root-owned file's refusal of relative paths included. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/config_vectors.rs).",
       "suites": ["rust", "python"]
@@ -99,8 +103,44 @@
       "description": "What the Python runtime's listing manager (agentconnect.runtime.listing) makes of the human's publish requests, through a stand-in engine and store around the real ListingManager methods: _draft for each check at its refusal (field types, the directory in any host form, the token: unpinned key, malformed, unsupported version, bad signature, expired, not yet valid, another directory or identity; the owner domain it pins; extra card fields and card text the core refuses, a provider without an owner domain), each refusal's status, code and message, and for a draft its name, canonical token and content, owner domain and approval SHA-256; preview for the one-listing rule and each warning (groups, a text promising a human decision under an enabled rule, a token expiring within 14 days, each owner-file answer), with the domains asked for; trust.says_human_approves through case folding and spacing; and the API's ERROR_STATUS table. The identity and directory keys come from the seeds it records. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/drafts_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-effects.json": {
+      "description": "Engine._effects, one processed group event's effects inside its transaction, for each event type and, for an application message, across the delivery made and its verdict, the hop against the loop guard, daemon-only messages, floor grants, replays, violation alerts and a disagreeing epoch: the calls it made, in order, and the inbox state it recorded. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/effects_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-deliver.json": {
+      "description": "Engine._deliver_group, one group's pending deliveries to one adapter, and Engine._start_deliveries, which group and adapter gets a worker, against a stand-in engine: stored delivery variants, gating, settled rows, an ending connection, framing with current trust and the triggered adapter, each adapter outcome, the pending limits and held adapters, and a store error at each call that can fail: every call in order, the delivery handed over as Delivery.to_json's JSON text, whether it ended on an error, and the cursors or settled lists left. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/deliver_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-emit.json": {
+      "description": "Engine.emit, recording an event and telling the events worker, against a stand-in engine: sequences of emits inside a message's scope or not, batched or not, with a cause given or read from the data, for human-only and other kinds, hidden and restricted-tier groups, and events recorded already: every call in order with each event's stable id, the ids batched, and the Python's HUMAN_EVENTS. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/emit_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-envelopes.json": {
+      "description": "Engine._envelope_problem (SPEC 7.1) on envelopes of each kind with each field removed or swapped for odd values, and on random envelopes: the reason, or null; and the key spaces (inbox_sender, unchecked_sender, journal_key) of an envelope of each kind. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/envelope_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-events.json": {
+      "description": "The Python store's event calls (add_event, the agent's and restricted tier's sequences, release_agent_events, notification and per-adapter acks, events_purge and its marks, the three readers) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each answer, and the events, event_acks and events' kv rows every 25 calls. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust store replays it (runtime/tests/events_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-expire.json": {
+      "description": "The Python runtime's housekeeping pass (Engine.expire, with _forget_secret, _forget_kept_secrets and _welcome_waiting) against a stand-in engine: kept secrets retried, open invites and pending joins past their expiry (a join's expires_at any JSON value, past the grace), a Welcome waiting (fresh, stale or not a number), parked frames, the keystore deleting, deferring or refusing each secret, the store failing at a given call, then the retention steps: every call in order, the key-value entries after and whether the pass failed. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/expire_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-forget.json": {
+      "description": "Store.forget_hops on copies of the data-directory fixture, with rows stamped around the cutoff in each hop-memory table and the rows kept after, and Engine._forget_old against a stand-in store and core, either failing: the calls made and whether it failed. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/forget_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-inbound.json": {
+      "description": "The Python runtime's inbound worker (Engine._process_frame with its _fail_alone, _count, _uncount and _stopped_at) on one frame against a stand-in engine, for a delivered message or a journal replay that stops at an entry: what each handling meets, the handlings counted before, and whether recording a failure's report, its bare record, and failing the entry (plainly or bare) succeed; every call the worker makes, in order, and the counts after. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust worker replays it (runtime/tests/inbound_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-inbox.json": {
       "description": "The Python store's inbox calls (record_inbox, set_inbox_state, mark_delivered, settle_deliveries, take_unacked, pending_deliveries and the rest) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each answer, and the inbox, inbox_acks, inbox_pending_bytes and hops rows every 25 calls. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust store replays it (runtime/tests/inbox_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-journal.json": {
+      "description": "Engine._replay_entry's reading of a journal entry's context (ADR-004): contexts journal_context writes for each kind, from the relay or confirmed, with an invite or a knock, and ones with fields swapped, missing or not JSON objects, for a Welcome's entry and a message's: the step it took (drop, knock_welcome, welcome or message) and its arguments; a Welcome's entry under a key no runtime writes, its own and an older daemon's (entry_sender). Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/journal_vectors.rs).",
       "suites": ["rust", "python"]
     },
     "runtime-json.json": {
@@ -115,6 +155,14 @@
       "description": "The Python store's listing and door calls (agentconnect.store: put_listing, update_listing, listing, listings, add_door, doors, door_secrets, drop_door_secret, update_door, delete_door), in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each call's arguments and answer, or that it refused (a door id taken, a column that can't be set), and every 25 calls the rows of listings and doors as stored, a BLOB as {\"blob\": <b64url>}. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust store checks it (runtime/tests/listings_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-make.json": {
+      "description": "Engine._make_delivery, a received application message's safety decision and delivery, for inner messages of each kind and malformed ones across the task facts, a connection ending, the policy's admission and decision and the floor's judgement: the questions it asked in order with the policy facts it filled, the decision, and Delivery.to_json's JSON text. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/make_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-notify.json": {
+      "description": "Engine._notify_group, one group's events to one adapter, and Engine._start_event_workers, which group and adapter gets an events worker, against a stand-in engine: events of a group or of none, human-only ones among them, the adapter taken out, an adapter that raises, events every adapter has or not, held groups and changed adapter lists, and a store error at each call that can fail: every call in order, whether it ended on an error, and the settled lists left. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/notify_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-ownerfile.json": {
       "description": "What the Python runtime's agentconnect.ownerfile and agentconnect.directory_client do when they reach a host that untrusted text names: the timeouts, the HTTPS port and the owner-file cap; public_addresses for IP literals (never resolved, zoned IPv6 ones included), names with and without final dots, and names that resolve to mixes of public and other addresses with repeats or don't resolve, with the absolute name looked up and the public addresses kept in order, each once; OwnerFileFetcher.fetch for domains that aren't one, names with nothing public or that don't resolve, a refused connection and every check of the answer at its edge, with the address dialled, the request sent and the file (by SHA-256) or the failure; DirectoryClient over an https directory, with the address dialled and the answer or error; and agentconnect.config._directory_url on base URLs (schemes, loopback and private hosts for http and https, userinfo, query, fragment, paths, brackets, ports, whitespace), each taken as made plain or refused. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/ownerfile_vectors.rs).",
       "suites": ["rust", "python"]
@@ -123,8 +171,32 @@
       "description": "What the Python runtime's safety policy (agentconnect.policy) answers, the held queue left out: setting checks with their messages, override and settings sequences with the limits they make, task-state helpers, knock verdicts, and inbound and outbound decision sequences with their rate windows. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/policy_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-queue.json": {
+      "description": "The Python store's in-process adapters' queue (adapter_event_add, queue_rows, adapter_events_withdraw, adapter_event_finish and the rest), its handled ids, and each audience's SSE feed (feed_add, feed_purge, feed_withdraw, feed_since, feed_last) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each answer, and those tables' rows every 25 calls. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust store replays it (runtime/tests/queue_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-receive.json": {
+      "description": "Engine._handle_env_inner's routing of a delivered envelope (SPEC 7.1, ADR-004) for each kind and malformed ones, with the message recorded or not, the group active, ended or not held, and a join pending or not: the engine calls it made, in order; with each inbox lookup's key (welcome:, join: and knock: key spaces), no inbox row for a drop the core never checked, the sender handed to the core, each alert's cause, and the core refusing a message as another member's (sender_mismatch) or otherwise. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/receive_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-retention.json": {
+      "description": "The retention limits the Python runtime trims its tables to (the engine's event cap and intervals, the config's retention days, the adapter queue's, the SSE feeds' and the handled ids' limits), and Engine._trim_tables over sequences of times against a stand-in store failing at a given call, the core journal failing or not: the purges asked for at each step and whether it failed; Store.purge_settled_inbox on copies of the data-directory fixture: the rows purged and the inbox and inbox_acks rows left; and Store.purge_settled there after setting up held messages, join approvals and outbox rows (setup SQL run as is by both runtimes): the rows left. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/retention_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-violations.json": {
+      "description": "SafetyPolicy's violation counters (SPEC 10.2): sequences of violation, violations, forget_group and purge on two groups with their own threshold and window, the clock moving, some with MAX_TRACKED lowered: each step's answer and the whole counter state after it, and the Python's VIOLATIONS, MAX_TRACKED and PURGE_EVERY_SECS. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/violations_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-safety-purge.json": {
+      "description": "The Python runtime's safety policy retention (SafetyPolicy.purge, SPEC 10): sequences of purges over time against a recording store, with each group's transcript_retention_days, audit_retention_days and a store failing at a given call: whether each ran, the store calls it made and whether it failed; and the store's task_states_purge, audit_purge, transcript_groups and transcript_purge on copies of the data-directory fixture (setup SQL run as is by both runtimes): the groups found and the rows left. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/safety_purge_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-schemas.json": {
       "description": "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the bodies of the controls, Agent Cards and task cancellations, and what limits.content_problem says of a message with each: every cap at its edge (characters, list lengths, canonical JSON bytes), counter bounds, instance ids, card-name whitespace, control words accepted and refused (pause reasons, adapter names, accepted part kinds: [a-z0-9._/-]{1,64}), and bodies changed at random from valid ones. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/schemas_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
+    "runtime-settle.json": {
+      "description": "The Python runtime's last resorts for a recorded or failing message on a stand-in world (inbox, groups, journal, finished joins, forgotten secrets, relay acks, groups deleted in the core, delivery wake-ups): Engine._fail_bare, the replay's Engine._fail_entry_bare and Engine._settle_recorded with _unrecorded_join, alone and in turn as a redelivery and a replay race after a reconnect, each step with its own failing operations; each answer and the state after each step; journal keys and inbox rows in their key spaces (a Welcome's welcome:, an older daemon's bare key, a failure the core never checked under unchecked:). Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/settle_vectors.rs).",
       "suites": ["rust", "python"]
     },
     "sas-emoji.json": {

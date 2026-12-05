@@ -163,7 +163,6 @@ fn decision_sequences_answer_as_the_python() {
                         max_turns: num(step, "max_turns"),
                         addressed: flag(step, "addressed"),
                         replayed: flag(step, "replayed"),
-                        drain_exempt: flag(step, "drain_exempt"),
                         card_changed: false,
                         card_problem: step["card_problem"].as_str().unwrap().into(),
                         requested: flag(step, "requested"),
@@ -172,6 +171,7 @@ fn decision_sequences_answer_as_the_python() {
                         admitted: false,
                     },
                     &mut no_hold,
+                    &mut || flag(step, "drain_exempt"),
                 )
             } else {
                 policy.outbound(

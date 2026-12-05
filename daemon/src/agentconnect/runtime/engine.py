@@ -2351,18 +2351,29 @@ class Engine:
             self._parked.clear()
         # Hops are needed only while a reply can still arrive (relay TTL);
         # so are the journal's tombstones of consumed entries.
-        self.store.forget_hops(now - HOP_MEMORY_SECS)
-        with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
-            self.client.journal_purge(now - HOP_MEMORY_SECS)
+        self._forget_old(now)
         # After the invites above: an entry outlives its invite's expiry.
         replay.purge(self.store, "join", self._join_ledger, now)
         await self.expire_held()
         self.safety.purge()
+        self._trim_tables(now)
+
+    def _forget_old(self, now: int) -> None:
+        """A message's hop and task rows, and the core journal's tombstones,
+        are kept only while the relay could still redeliver it. The core
+        failing to purge is suppressed: the next pass tries again."""
+        self.store.forget_hops(now - HOP_MEMORY_SECS)
+        with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
+            self.client.journal_purge(now - HOP_MEMORY_SECS)
+
+    def _trim_tables(self, now: int) -> None:
+        """At most every :data:`RETENTION_EVERY_SECS`: events have a
+        retention (``daemon.event_retention_days``) and a cap; a message's
+        give-ups are forgotten once the relay could no longer redeliver it.
+        The time is taken first, so a failing store is tried again only at
+        the next interval."""
         if now - self._trimmed_at >= RETENTION_EVERY_SECS:
             self._trimmed_at = now
-            # Events have a retention (daemon.event_retention_days) and a
-            # cap; a message's give-ups are forgotten once the relay could no
-            # longer redeliver it.
             cutoff = now - self.config.event_retention_days * DAY_SECS
             self.store.events_purge(before=cutoff, keep=MAX_EVENT_ROWS)
             self.store.attempts_purge(before=now - HOP_MEMORY_SECS)
@@ -5158,7 +5169,9 @@ class Engine:
         events: list[Event] = []
         acks: list[str] = []
         pending = self.store.pending_groups()
-        for group_id in {*pending, *self._flagged(STALLED_KEY)}:
+        # In a set order: the pending groups oldest first, then the stalled
+        # ones without pending rows (the Rust runtime checks the same order).
+        for group_id in dict.fromkeys([*pending, *self._flagged(STALLED_KEY)]):
             got, ack = self._check_stalled(group_id)
             events += got
             acks += ack
