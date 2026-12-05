@@ -38,7 +38,6 @@ fn inbound(inner: Map<String, Value>, sender: &str) -> Inbound {
         max_turns: 20,
         addressed: true,
         replayed: false,
-        drain_exempt: false,
         card_changed: false,
         card_problem: String::new(),
         requested: true,
@@ -88,12 +87,18 @@ impl Daemon {
     }
 
     fn inbound(&mut self, m: &Inbound) -> Decision {
+        self.inbound_drained(m, false)
+    }
+
+    /// [`Daemon::inbound`] for a message the reconnect drain exempts
+    /// (`drained`), or not.
+    fn inbound_drained(&mut self, m: &Inbound, drained: bool) -> Decision {
         let mut hold = |_: &HoldRequest<'_>| Some(Decision::hold("require_approval"));
         Policy {
             settings: &self.settings,
             limiter: &mut self.limiter,
         }
-        .inbound(m, &mut hold)
+        .inbound(m, &mut hold, &mut || drained)
     }
 
     fn outbound(&mut self, m: &Outbound) -> Decision {
@@ -233,7 +238,7 @@ fn a_changed_card_is_held_only_while_approval_is_on() {
         settings: &d.settings,
         limiter: &mut d.limiter,
     }
-    .inbound(&card, &mut full);
+    .inbound(&card, &mut full, &mut || false);
     assert_eq!(refused, Decision::drop("hold_overflow"));
     card.card_problem = "bad_signature".to_owned();
     assert_eq!(d.inbound(&card), Decision::drop("bad_signature"));
@@ -252,23 +257,23 @@ fn a_full_hold_queue_drops_a_task_update_without_a_violation() {
         limiter: &mut d.limiter,
     };
     assert_eq!(
-        policy.inbound(&unrequested, &mut full),
+        policy.inbound(&unrequested, &mut full, &mut || false),
         Decision::drop("hold_queue_full")
     );
     assert_eq!(
-        policy.inbound(&inbound(message(), ALICE), &mut full),
+        policy.inbound(&inbound(message(), ALICE), &mut full, &mut || false),
         Decision::drop("hold_overflow")
     );
     // A queue that declines: the rest of the policy decides.
     let mut decline = |_: &HoldRequest<'_>| None;
     assert_eq!(
-        policy.inbound(&unrequested, &mut decline),
+        policy.inbound(&unrequested, &mut decline, &mut || false),
         Decision::as_context("not_requested")
     );
     let mut progress = inbound(update, ALICE);
     progress.progress = true;
     assert_eq!(
-        policy.inbound(&progress, &mut decline),
+        policy.inbound(&progress, &mut decline, &mut || false),
         Decision::as_context("task_progress")
     );
 }
@@ -410,15 +415,49 @@ fn replays_and_the_reconnect_drain_are_not_counted() {
     replayed.replayed = true;
     assert!(d.inbound(&replayed).delivered());
     let mut drained = inbound(message(), ALICE);
-    drained.drain_exempt = true;
-    assert!(d.inbound(&drained).delivered());
+    assert!(d.inbound_drained(&drained, true).delivered());
     assert_eq!(
         d.inbound(&inbound(message(), ALICE)),
         Decision::drop("rate_limited")
     );
     // ...but the content limits still apply to them.
     drained.size = MAX_MESSAGE_BYTES + 1;
-    assert_eq!(d.inbound(&drained), Decision::drop("too_large"));
+    assert_eq!(
+        d.inbound_drained(&drained, true),
+        Decision::drop("too_large")
+    );
+}
+
+/// The drain's exemption spends its budget, so it is asked for only where
+/// the Python asks: content that passed, not a replay, not a trigger that
+/// will reach the agent.
+#[test]
+fn the_drain_exemption_is_asked_for_only_where_it_counts() {
+    let mut d = Daemon::new();
+    let asked = std::cell::Cell::new(0);
+    let ask = || {
+        asked.set(asked.get() + 1);
+        true
+    };
+    let admit = |d: &mut Daemon, m: &Inbound| {
+        Policy {
+            settings: &d.settings,
+            limiter: &mut d.limiter,
+        }
+        .admit(m, &mut { ask })
+    };
+    let mut replayed = inbound(message(), ALICE);
+    replayed.replayed = true;
+    assert_eq!(admit(&mut d, &replayed), None);
+    let mut trigger = inbound(message(), ALICE);
+    trigger.trigger = true;
+    assert_eq!(admit(&mut d, &trigger), None);
+    let mut too_large = inbound(message(), ALICE);
+    too_large.size = MAX_MESSAGE_BYTES + 1;
+    assert_eq!(admit(&mut d, &too_large), Some(Decision::drop("too_large")));
+    assert_eq!(asked.get(), 0);
+    assert_eq!(admit(&mut d, &inbound(message(), ALICE)), None);
+    assert_eq!(asked.get(), 1);
 }
 
 #[test]
@@ -772,7 +811,7 @@ fn a_held_queue_that_declines_lets_the_rest_of_the_policy_decide() {
         limiter: &mut d.limiter,
     };
     assert_eq!(
-        policy.inbound(&card, &mut decline),
+        policy.inbound(&card, &mut decline, &mut || false),
         Decision::as_context("card_changed")
     );
     assert_eq!(

@@ -1,0 +1,155 @@
+//! Settling a message that is recorded, or whose failure can only be
+//! recorded bare (ADR-004; `Engine._settle_recorded`, `_unrecorded_join`,
+//! `_journal_entry`, `_fail_bare`).
+//!
+//! - **A message found recorded** (a redelivery, or a replay after the
+//!   effects were recorded) has what follows its effects finished
+//!   ([`settle_recorded`]): its journal entry consumed, a join's secrets
+//!   forgotten, a group that is no longer active deleted in the core. All of
+//!   it is idempotent, and the core's failures are ignored: the next sight
+//!   of the message tries again.
+//! - **A Welcome the core joined is never consumed while its group has no
+//!   row here.** It is settled through its journal entry instead
+//!   ([`journal::fail_entry_bare`]), which records the group out of sync,
+//!   so the human can see and leave it. While the journal can't be read,
+//!   nothing is consumed: the entry may be a joined group's.
+//! - **A frame's bare record** ([`fail_bare`], the last resort once a
+//!   message's handlings run out and its report can't be recorded) settles
+//!   a message the core journalled through its entry, so a joined group
+//!   stays visible whichever of the replay and the relay's redelivery gets
+//!   there first after a reconnect; any other message is marked failed and
+//!   settled as recorded. Either way the relay's copy is acked.
+
+use agentconnect_core::encoding::b64_decode;
+use serde_json::Value;
+
+use crate::envelope;
+use crate::inbound::BoxFuture;
+use crate::journal::{self, Bare, Write};
+
+/// What settling a recorded message needs from the runtime, beyond
+/// settling an entry bare.
+pub trait Settle: Bare {
+    /// The entries the core holds and the runtime hasn't consumed.
+    ///
+    /// # Errors
+    ///
+    /// The core's failure.
+    fn pending(&self) -> Result<Vec<Self::Entry>, String>;
+
+    /// The status of the group `group_id`, if this instance holds it.
+    fn group_status(&self, group_id: &str) -> Option<String>;
+
+    /// Delete the group in the core.
+    ///
+    /// # Errors
+    ///
+    /// The core's failure.
+    fn delete_group(&self, group_id: &[u8]) -> Result<(), String>;
+
+    /// Wake the delivery workers.
+    fn wake_delivery(&self);
+
+    /// Ack the relay's copy of the message `msg_id`.
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
+}
+
+fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
+    env.get(key).and_then(Value::as_str)
+}
+
+/// The core journal key of a relay message (`journal_key`), its sender in
+/// its kind's key space (`inbox_sender`). The envelope is checked before
+/// any of this runs, so its sender and id are strings.
+fn key(env: &Value) -> String {
+    envelope::journal_key(&envelope::inbox_sender(env), &envelope::msg_id(env))
+}
+
+/// The core's pending entry for the message `env` carries, if any; `None`
+/// too if the journal can't be read (`_journal_entry`).
+fn journal_entry<S: Settle>(host: &S, env: &Value) -> Option<S::Entry> {
+    let key = key(env);
+    host.pending()
+        .ok()?
+        .into_iter()
+        .find(|e| host.key(e) == key)
+}
+
+/// Whether the Welcome entry `key` must not be consumed now: the journal
+/// can't be read (it may be a joined group's), or the core joined a group
+/// with no row here, which is then settled bare (or, if that fails, left
+/// pending) (`_unrecorded_join`).
+async fn unrecorded_join<S: Settle>(host: &S, key: &str) -> bool {
+    let Ok(pending) = host.pending() else {
+        return true;
+    };
+    let Some(entry) = pending.into_iter().find(|e| host.key(e) == key) else {
+        return false;
+    };
+    let joined = journal::joined(
+        host.welcome(&entry),
+        host.group_id(&entry),
+        host.context(&entry),
+    );
+    match joined {
+        Some((group_id, _)) if host.group_status(&group_id).is_none() => {
+            journal::fail_entry_bare(host, &entry).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Finish what follows a recorded message's effects (`_settle_recorded`).
+pub async fn settle_recorded<S: Settle>(host: &S, env: &Value) {
+    let key = key(env);
+    let welcome = text(env, "kind") == Some("welcome_wrapped");
+    if welcome && unrecorded_join(host, &key).await {
+        host.wake_delivery();
+        return;
+    }
+    if welcome {
+        if host.consume(&key, None).is_ok() {
+            let _ = host.forget_join_secrets();
+        }
+    } else if let Some(group_id) = text(env, "group_id")
+        && let Ok(gid) = b64_decode(group_id, "group_id")
+        && host.consume(&key, Some(&gid)).is_ok()
+        && host
+            .group_status(group_id)
+            .is_some_and(|status| status != "active")
+    {
+        let _ = host.delete_group(&gid);
+    }
+    host.wake_delivery();
+}
+
+/// The last resort for a message whose failure couldn't be recorded in
+/// its handlings (`_fail_bare`): settled through its journal entry if the
+/// core journalled it, or else marked failed in the inbox and settled as
+/// recorded; then the relay's copy is acked. Whether it was settled; if
+/// not, nothing is acked.
+pub async fn fail_bare<S: Settle>(host: &S, env: &Value) -> bool {
+    let msg_id = text(env, "msg_id").unwrap_or("None");
+    if let Some(entry) = journal_entry(host, env) {
+        if !journal::fail_entry_bare(host, &entry).await {
+            return false;
+        }
+        host.ack(msg_id).await;
+        return true;
+    }
+    // No journal entry: the core never checked its sender, so the row goes
+    // in the unchecked key space and takes no key the real message needs.
+    let record = Write::RecordFailed {
+        sender: envelope::inbox_sender(env),
+        row: envelope::unchecked_sender(env),
+        msg_id: msg_id.to_owned(),
+        group_id: text(env, "group_id").map(str::to_owned),
+    };
+    if host.atomically(vec![record]).await.is_err() {
+        return false;
+    }
+    settle_recorded(host, env).await;
+    host.ack(msg_id).await;
+    true
+}

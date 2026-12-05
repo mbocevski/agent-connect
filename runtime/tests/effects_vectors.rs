@@ -1,0 +1,213 @@
+//! Contract vector `testdata/runtime-effects.json`: one processed group
+//! event's effects ask the same of the runtime's pieces, in the same order,
+//! and record the same inbox state, as the Python runtime's
+//! (`Engine._effects`). The Python side is
+//! `daemon/tests/test_runtime_vectors.py`.
+
+use std::sync::Mutex;
+
+use agentconnect_runtime::effects::{Effects, effects};
+use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::make::Made;
+use agentconnect_runtime::policy::{Decision, Verdict};
+use agentconnect_runtime::pyjson::{self, Json};
+use serde_json::Value;
+
+fn json(value: &Value) -> Json {
+    pyjson::loads(value.to_string().as_bytes(), 64).unwrap()
+}
+
+/// `json.dumps(value, sort_keys=True)`.
+fn dumps(value: &Value) -> String {
+    pyjson::dumps_sorted(&json(value))
+}
+
+/// Python's `str()` of a boolean.
+fn py_bool(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
+}
+
+struct Runtime<'a> {
+    case: &'a Value,
+    calls: Mutex<Vec<String>>,
+}
+
+impl Runtime<'_> {
+    fn record_call(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    fn done(&self, call: String) -> BoxFuture<'_, Result<(), Failure>> {
+        self.record_call(call);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Effects for Runtime<'_> {
+    fn record(
+        &self,
+        state: &str,
+        delivery: Option<&Json>,
+        hop: Option<u64>,
+    ) -> Result<(), Failure> {
+        let delivery = delivery.map_or_else(|| "null".to_owned(), pyjson::dumps_sorted);
+        let hop = hop.map_or_else(|| "None".to_owned(), |h| h.to_string());
+        self.record_call(format!("record:{state}:{delivery}:{hop}"));
+        Ok(())
+    }
+
+    fn emit<'a>(&'a self, kind: &'a str, data: Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("emit:{kind}:{}", dumps(&data)))
+    }
+
+    fn bump_messages(&self) -> Result<(), Failure> {
+        self.record_call("bump".into());
+        Ok(())
+    }
+
+    fn heard<'a>(
+        &'a self,
+        mailbox_id: &'a str,
+        epoch: u64,
+        replayed: bool,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let py = if replayed { "True" } else { "False" };
+        self.record_call(format!("heard:{mailbox_id}:{epoch}:{py}"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn daemon_only(&self, _: &Value) -> Result<bool, Failure> {
+        self.record_call("daemon_only".into());
+        Ok(self.case["daemon_only"].as_bool().unwrap_or(false))
+    }
+
+    fn make_delivery(&self, _: &Value, replayed: bool) -> Result<Made, Failure> {
+        self.record_call(format!("make_delivery:{}", py_bool(replayed)));
+        let made = &self.case["made"];
+        if made.is_null() {
+            return Err(Failure {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: "no delivery made".into(),
+            });
+        }
+        let verdict = match made["verdict"].as_str().unwrap() {
+            "deliver" => Verdict::Deliver,
+            "deliver_as_context" => Verdict::DeliverAsContext,
+            "hold_for_approval" => Verdict::HoldForApproval,
+            _ => Verdict::Drop,
+        };
+        Ok(Made {
+            delivery: Some(&made["delivery"]).filter(|d| !d.is_null()).map(json),
+            decision: Decision {
+                verdict,
+                reason: made["reason"].as_str().unwrap().into(),
+            },
+            kind: made["kind"].as_str().unwrap().into(),
+            hop: made["hop"].as_u64(),
+        })
+    }
+
+    fn audit(
+        &self,
+        identity: &str,
+        kind: &str,
+        size: usize,
+        decision: &Decision,
+    ) -> Result<(), Failure> {
+        self.record_call(format!(
+            "audit:{identity}:{kind}:{size}:{}:{}",
+            decision.verdict.as_str(),
+            decision.reason
+        ));
+        Ok(())
+    }
+
+    fn max_turns(&self) -> u64 {
+        self.case["max_turns"].as_u64().unwrap()
+    }
+
+    fn loop_guard<'a>(&'a self, identity: &'a str, hop: u64) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("loop_guard:{identity}:{hop}"))
+    }
+
+    fn floor_grant(&self, _: &Value) -> Option<Value> {
+        Some(self.case["grant"].clone()).filter(|g| !g.is_null())
+    }
+
+    fn accept_floor<'a>(
+        &'a self,
+        _: &'a Value,
+        grant: Value,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("floor:{}", dumps(&grant)))
+    }
+
+    fn violation(&self, identity: &str, reason: &str) -> Result<Option<Value>, Failure> {
+        self.record_call(format!("violation:{identity}:{reason}"));
+        Ok(Some(self.case["alert"].clone()).filter(|a| !a.is_null()))
+    }
+
+    fn hold<'a>(&'a self, _: &'a Json, size: usize) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("hold:{size}"))
+    }
+
+    fn transcribe(&self, _: &str, _: &Json) -> Result<(), Failure> {
+        self.record_call("transcribe".into());
+        Ok(())
+    }
+
+    fn defer_wake(&self) {
+        self.record_call("defer_wake".into());
+    }
+
+    fn close_pending(&self) -> Result<(), Failure> {
+        self.record_call("close_pending".into());
+        Ok(())
+    }
+
+    fn own_confirmed(&self) -> Result<(), Failure> {
+        self.record_call("own_confirmed".into());
+        Ok(())
+    }
+
+    fn after_commit<'a>(&'a self, _: &'a Value, own: bool) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("after_commit:{}", py_bool(own)))
+    }
+
+    fn removed<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("removed".into())
+    }
+
+    fn leave_proposed<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("leave_proposed".into())
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_groups_events_have_the_pythons_effects() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/runtime-effects.json"
+    );
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() > 300);
+    for case in cases {
+        let rt = Runtime {
+            case,
+            calls: Mutex::new(Vec::new()),
+        };
+        let env = serde_json::json!({"sender": "s", "msg_id": "m", "epoch": case["env_epoch"]});
+        let size = usize::try_from(case["size"].as_u64().unwrap()).unwrap();
+        let state = effects(&rt, &env, &case["event"], size).await.ok();
+        let want: Vec<String> = case["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(*rt.calls.lock().unwrap(), want, "{case}");
+        assert_eq!(state.as_deref(), case["state"].as_str(), "{case}");
+    }
+}

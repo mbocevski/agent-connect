@@ -685,6 +685,14 @@ fn sorted(value: &Value) -> Json {
     }
 }
 
+/// Whether `kind` has a schema: a control, an Agent Card or a task
+/// cancellation, whose body [`normalize`] reshapes (the content kinds and
+/// unknown ones come back as they were).
+#[must_use]
+pub fn has_schema(kind: &str) -> bool {
+    shape(kind).is_some()
+}
+
 /// Whether `body` fits `kind`'s schema (see [`normalize`]).
 #[must_use]
 pub fn schema_ok(kind: &str, body: &Map<String, Value>) -> bool {

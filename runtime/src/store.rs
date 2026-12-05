@@ -100,10 +100,15 @@ fn assignments(
         .join(", "))
 }
 
+pub mod attempts;
 pub mod doors;
+pub mod events;
 pub mod inbox;
 pub mod listings;
 pub mod owner_domains;
+pub mod policy;
+pub mod queue;
+pub mod settled;
 
 /// The `kv` table: small values the runtime keeps by name.
 pub mod kv {
