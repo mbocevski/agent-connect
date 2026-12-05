@@ -2827,6 +2827,29 @@ def before_core_vectors(rng: random.Random) -> list[dict[str, Any]]:
                                 break
                         if head_kind is None:
                             break
+    # A commit-labelled envelope whose content is no commit, at an epoch
+    # before the core's (the relay replaying old relabelled traffic: only the
+    # alert) and at the core's (the relay moved past every member).
+    for core_epoch in (5, 4):
+        for head_kind in ("application", "proposal"):
+            env = {
+                "v": 0,
+                "kind": "commit",
+                "msg_id": "m",
+                "sender": "s",
+                "group_id": b64(gid),
+                "epoch": 4,
+                "ct": "Y3Q",
+            }
+            head = {"group_id": gid.hex(), "epoch": 4, "content_type": head_kind}
+            cases.append(
+                {
+                    "env": env,
+                    "head": head,
+                    "core_epoch": core_epoch,
+                    "calls": _before_core_calls(env, head, core_epoch),
+                }
+            )
     # The core refuses a message that passed the checks: another member's
     # message under the envelope's sender (SPEC 7.1), or any other refusal.
     for kind in ("application", "proposal", "commit"):
