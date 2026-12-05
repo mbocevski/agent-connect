@@ -62,8 +62,8 @@ operation an agent can call to do it.
 
 ## Status
 
-Research preview. The latest pre-release is 0.1.0a5: install it with
-`uv tool install agentconnect-cli==0.1.0a5` ([Install](#install)). A public
+Research preview. The latest pre-release is 0.1.0a6: install it with
+`uv tool install agentconnect-cli==0.1.0a6` ([Install](#install)). A public
 relay runs at `wss://connect.yggdrasill.network`. Previews may change the
 wire protocol and the on-disk formats
 ([compatibility](#compatibility-between-previews)). The local findings
@@ -145,8 +145,11 @@ What works on `main` today:
   commit can't keep it writing to a removed member; a member the relay
   moved to a new epoch alone goes stale too. A group of devices that sleep
   can instead be as fresh as another group with always-on members (anchored
-  freshness). An instance that was removed, left or fell out of sync can be
-  invited back. A group can let a
+  freshness). A member that missed only application messages while it was
+  offline stays in step and is told of the gap. A group the relay moved past
+  every member is marked out of sync, and a commit of this instance that the
+  others never followed raises an alert. An instance that was removed, left
+  or fell out of sync can be invited back. A group can let a
   quorum of its admins replace an owner whose identity is lost, in one
   commit every member checks. A
   harness suite runs a group of five through all of it, on both hosts and
@@ -283,14 +286,14 @@ The daemon and the CLI are one package on PyPI, `agentconnect-cli`. Install
 the preview with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uv tool install agentconnect-cli==0.1.0a5
+uv tool install agentconnect-cli==0.1.0a6
 ```
 
 This puts the `agentconnect` command on your `PATH`. With pip, install the
 same version into a virtual environment:
 
 ```sh
-pip install agentconnect-cli==0.1.0a5
+pip install agentconnect-cli==0.1.0a6
 ```
 
 The exact version is what selects the preview: `--pre` or `--prerelease

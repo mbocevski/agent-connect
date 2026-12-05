@@ -1,1 +1,0 @@
-- A group whose relay epoch has moved past every member no longer wedges silently. A message sent as a `commit` that holds none, or commits refused with no winning commit ever arriving (three in a row), mark the group out of sync (`kind_mismatch`, `no_winning_commit`), so the members rejoin instead of every later commit looping.
