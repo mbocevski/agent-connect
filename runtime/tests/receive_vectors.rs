@@ -10,7 +10,7 @@ use agentconnect_core::group::{MessageHeader, MessageKind};
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
 use agentconnect_runtime::receive::{
     BeforeCore, Finishing, Lookups, Refused, Route, before_core, epoch_ahead_cause, finish,
-    header_cause, proposal_cause, refused, route,
+    header_cause, kind_mismatch_cause, proposal_cause, refused, route,
 };
 use serde_json::Value;
 
@@ -110,7 +110,18 @@ fn before_calls(
     match before {
         BeforeCore::Malformed => vec!["malformed:ct".into()],
         BeforeCore::Rejected => vec!["rejected".into()],
-        BeforeCore::Dropped(reason) => dropped(reason, header_cause(group, reason, epoch)),
+        BeforeCore::Dropped {
+            reason,
+            out_of_sync,
+        } => {
+            let mut calls = dropped(reason, header_cause(group, reason, epoch));
+            if out_of_sync {
+                // The envelope's epoch, which is the core's here.
+                let cause = kind_mismatch_cause(group, epoch);
+                calls.push(format!("out_of_sync:kind_mismatch:{cause}"));
+            }
+            calls
+        }
         BeforeCore::EpochAhead => vec![
             "ack".to_owned(),
             format!(

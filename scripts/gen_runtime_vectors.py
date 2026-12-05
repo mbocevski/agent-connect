@@ -2777,6 +2777,9 @@ def _before_core_calls(
         store=SimpleNamespace(record_inbox=record_inbox),
     )
     engine._dropped_before_core = MethodType(Engine._dropped_before_core, engine)
+    engine._labelled_commit_moved_the_relay = MethodType(
+        Engine._labelled_commit_moved_the_relay, engine
+    )
     group = SimpleNamespace(group_id=env["group_id"], epoch=core_epoch)
     with mock.patch.object(ac, "peek_header", peek):
         asyncio.run(Engine._on_group_message(cast("Engine", engine), cast("Any", group), env))
