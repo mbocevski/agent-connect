@@ -377,8 +377,12 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
-      - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Only the stores half builds on the host; the demos build inside their
+      # image.
+      - if: matrix.half == 'stores'
+        run: rustup show active-toolchain || rustup toolchain install
+      - if: matrix.half == 'stores'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The halves build different things: one cache each.
           key: ${{ matrix.half }}

@@ -153,4 +153,10 @@ def rng(test_seed: int, request: pytest.FixtureRequest) -> random.Random:
     return random.Random(f"{test_seed}:{request.node.nodeid}")  # noqa: S311
 
 
-pytest_plugins = ["pytester", "agentconnect_harness.plugin"]
+# The demo tests (integration/) drive docker and run without the workspace's
+# packages (`just test-int-demos`): the harness plugin needs them, the native
+# core among them. Every other run loads it.
+pytest_plugins = [
+    "pytester",
+    *([] if os.environ.get("AC_TESTS_WITHOUT_HARNESS") == "1" else ["agentconnect_harness.plugin"]),
+]
