@@ -95,7 +95,7 @@ def test_a_checkouts_own_target_is_used_as_it_is(tmp_path: Path) -> None:
 
 
 def test_binaries_are_built_where_they_are_looked_for(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """``binary`` builds into ``target_dir`` when the binary is missing or
     older than its sources, and returns the path it built."""
@@ -123,6 +123,7 @@ def test_binaries_are_built_where_they_are_looked_for(
     binaries.binary("agentconnect-relay")
     assert len(built) == 2
     assert binaries.main() == 0
+    assert str(binaries.target_dir() / "debug") in capsys.readouterr().out
     assert built[-1]["args"][-4:] == [
         "-p",
         "agentconnect-relay",
