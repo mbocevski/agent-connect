@@ -21,6 +21,9 @@ use agentconnect_runtime::platform::ManualTimer;
 use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::Value;
 
+#[path = "common/log_hygiene.rs"]
+mod log_hygiene;
+
 fn json(value: &Value) -> Json {
     pyjson::loads(value.to_string().as_bytes(), 64).unwrap()
 }
@@ -280,6 +283,7 @@ fn settled_of(v: &Value) -> Settled {
 
 #[tokio::test(flavor = "current_thread")]
 async fn events_are_handed_over_as_the_python_hands_them_over() {
+    log_hygiene::capture();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../testdata/runtime-notify.json"
@@ -320,4 +324,5 @@ async fn events_are_handed_over_as_the_python_hands_them_over() {
         failed += usize::from(result.is_err());
     }
     assert!(failed > 50 && workers > 100, "{failed} {workers}");
+    log_hygiene::check(&v, &["adapter_event_failed"]);
 }

@@ -36,6 +36,9 @@ const SUPERVISOR_CAP: f64 = 60.0;
 
 /// The work a runner splits into workers.
 pub trait Jobs: Send + Sync + Sized + 'static {
+    /// The worker's name in the logs (`_supervised`'s name).
+    const NAME: &'static str;
+
     /// What a worker is for: a (group, adapter).
     type Key: Clone + Eq + Hash + Send + Sync + 'static;
 
@@ -145,7 +148,10 @@ pub(crate) async fn supervise<J: Jobs>(
     .expect("constant settings");
     loop {
         tokio::select! {
-            _ = runner(&jobs, &spawn, &wake, &rng) => {}
+            failure = runner(&jobs, &spawn, &wake, &rng) => {
+                // The kind only: a failure's reason may name what it handled.
+                tracing::error!(worker = J::NAME, reason = ?failure.kind, "worker_died");
+            }
             _ = stop.wait_for(|s| *s) => return,
         }
         tokio::select! {
@@ -240,6 +246,8 @@ where
     C: Clock + Send + Sync + 'static,
     T: Timer + 'static,
 {
+    const NAME: &'static str = "events";
+
     type Key = (Option<String>, String);
     type Settled = notify::Settled;
 

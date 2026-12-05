@@ -258,7 +258,11 @@ impl<'a, A: Attempts, C: Clock> Counter<'a, A, C> {
         } else {
             self.attempts.count(key)
         };
-        counted.unwrap_or(0)
+        counted.unwrap_or_else(|_| {
+            // The type only: the error's text may quote what it handled.
+            tracing::warn!(error = "StorageError", "attempt_not_counted");
+            0
+        })
     }
 
     /// `key` is handled or failed alone: its count goes.
@@ -266,7 +270,9 @@ impl<'a, A: Attempts, C: Clock> Counter<'a, A, C> {
         if let Some(key) = key {
             // One that can't be cleared is counted again, and still fails
             // alone only past the limit.
-            let _ = self.attempts.clear(key);
+            if self.attempts.clear(key).is_err() {
+                tracing::warn!(error = "StorageError", "attempt_not_cleared");
+            }
         }
     }
 }
@@ -370,6 +376,7 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
                     .await;
                 break;
             }
+            tracing::warn!(reason = %failure.reason, attempt, "inbound_transient");
             let stopped = self.frames.stopped_at();
             let failing = stopped
                 .as_ref()

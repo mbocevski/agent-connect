@@ -637,7 +637,12 @@ async fn hand_over(
 ) -> Result<bool, Failure> {
     match host.hand_over(adapter, view, &delivery.to_json()).await {
         Handed::Ack => Ok(true),
-        Handed::Retry | Handed::Raised => Ok(false),
+        Handed::Retry => Ok(false),
+        Handed::Raised => {
+            // The adapter's error stays at its boundary: nothing it quoted.
+            tracing::warn!("adapter_deliver_failed");
+            Ok(false)
+        }
         Handed::Unencodable => {
             undeliverable(host, delivery, adapter).await?;
             Ok(true)
@@ -650,6 +655,7 @@ async fn hand_over(
 /// (`_undeliverable`).
 async fn undeliverable(host: &dyn Host, delivery: &Stored, adapter: &str) -> Result<(), Failure> {
     let (group, identity) = (&delivery.group_id, &delivery.identity);
+    tracing::warn!(group = %crate::log::hid_str(Some(group)), adapter, "delivery_unencodable");
     let count = host.failed_report(group, identity);
     if let Some(count) = count {
         let cause = format!("{}/{adapter}/unencodable", delivery.msg_id);
@@ -719,6 +725,7 @@ fn check_held(host: &dyn Host, group: &str) -> Result<Vec<Value>, Failure> {
     }
     let (kind, data) = if let Some(names) = names {
         put(&mut held, group, names_json(&names));
+        tracing::warn!(group = %crate::log::hid_str(Some(group)), "group_delivery_held");
         ("adapter_unavailable", names_json(&names))
     } else {
         pop(&mut held, group);
@@ -764,6 +771,7 @@ fn check_stalled(host: &dyn Host, group: &str) -> Result<(Vec<Value>, Vec<String
             ("bytes", int(size)),
             ("since", oldest.map_or(Json::Null, int)),
         ]);
+        tracing::warn!(group = %crate::log::hid_str(Some(group)), "group_delivery_stalled");
         ("delivery_stalled", data, Vec::new())
     } else {
         let data = obj(vec![("adapters", pop(&mut stalled, group))]);

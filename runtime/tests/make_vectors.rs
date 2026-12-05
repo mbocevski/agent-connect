@@ -15,6 +15,9 @@ use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::schemas;
 use serde_json::{Map, Value};
 
+#[path = "common/log_hygiene.rs"]
+mod log_hygiene;
+
 fn decision(answer: &Value) -> Option<Decision> {
     let a = answer.as_array()?;
     let verdict = match a[0].as_str().unwrap() {
@@ -208,6 +211,7 @@ fn reshaped(plaintext: &str) -> bool {
 
 #[test]
 fn messages_are_made_into_the_pythons_deliveries() {
+    log_hygiene::capture();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-make.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = v["cases"].as_array().unwrap();
@@ -264,4 +268,5 @@ fn messages_are_made_into_the_pythons_deliveries() {
         }
     }
     assert!(reshaped_seen > 0, "a reshaped body is among the cases");
+    log_hygiene::check(&v, &["message_dropped"]);
 }

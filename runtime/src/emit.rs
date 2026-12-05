@@ -307,6 +307,12 @@ pub fn record(
         agent,
         restricted,
     )?;
+    tracing::info!(
+        r#type = kind,
+        group = %crate::log::hid_str(group_id),
+        event_id = %crate::log::hid_str(Some(&event_id)),
+        "event"
+    );
     if !new && host.event_notified(&event_id)? {
         return Ok(None); // raised again after a crash; the adapters have it
     }

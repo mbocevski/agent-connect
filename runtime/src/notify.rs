@@ -259,6 +259,7 @@ pub async fn notify_group<H: Notifying>(
                 None => false,
             };
             if !took {
+                tracing::warn!(r#type = %event.kind, adapter, "adapter_event_failed");
                 failed = true;
                 break;
             }

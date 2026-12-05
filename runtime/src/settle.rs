@@ -140,16 +140,19 @@ pub async fn fail_bare<S: Settle>(host: &S, env: &Value) -> bool {
     }
     // No journal entry: the core never checked its sender, so the row goes
     // in the unchecked key space and takes no key the real message needs.
+    let group_id = text(env, "group_id");
     let record = Write::RecordFailed {
         sender: envelope::inbox_sender(env),
         row: envelope::unchecked_sender(env),
         msg_id: msg_id.to_owned(),
-        group_id: text(env, "group_id").map(str::to_owned),
+        group_id: group_id.map(str::to_owned),
     };
     if host.atomically(vec![record]).await.is_err() {
+        tracing::error!(error = "StorageError", "inbound_unsettled");
         return false;
     }
     settle_recorded(host, env).await;
     host.ack(msg_id).await;
+    tracing::error!(group = %crate::log::hid_str(group_id), "message_failed_unreported");
     true
 }

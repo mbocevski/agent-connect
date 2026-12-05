@@ -95,6 +95,7 @@ FORGET_OUT = ROOT / "testdata" / "runtime-forget.json"
 SAFETY_PURGE_OUT = ROOT / "testdata" / "runtime-safety-purge.json"
 EXPIRE_OUT = ROOT / "testdata" / "runtime-expire.json"
 STORE_SCHEMA_OUT = ROOT / "testdata" / "runtime-store-schema.json"
+LOG_OUT = ROOT / "testdata" / "runtime-log.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -6165,6 +6166,53 @@ def store_schema_vectors() -> dict[str, Any]:
     }
 
 
+def log_vectors() -> dict[str, Any]:
+    """``agentconnect.log``: the ``hid`` tags and a logged event's line
+    (``_redact`` then ``_render``, at a given timestamp), for
+    ``testdata/runtime-log.json``."""
+    from agentconnect import log  # noqa: PLC0415 - only these vectors
+
+    rng = random.Random(SEED + 46)  # noqa: S311 - test vectors, not secrets
+    hids: list[dict[str, Any]] = [{"value": None, "hid": log.hid(None)}]
+    for n in range(40):
+        raw = rng.randbytes(rng.randint(0, 40))
+        if n % 2:
+            hids.append({"bytes": b64(raw), "hid": log.hid(raw)})
+        else:
+            text = raw.hex() + rng.choice(["", "é", "ac:v0:", "/"])
+            hids.append({"value": text, "hid": log.hid(text)})
+    names = [*sorted(log.REDACTED_FIELDS), "group", "msg", "reason", "attempt", "t", "error"]
+    lines = []
+    for _ in range(60):
+        event: dict[str, Any] = {
+            "event": rng.choice(["message_dropped", "inbound_transient", "event"]),
+            "logger": rng.choice(["agentconnect.runtime.engine", "agentconnect_runtime::receive"]),
+            "level": rng.choice(["debug", "info", "warning", "error"]),
+            "timestamp": f"2026-12-05T10:00:00.{rng.randrange(10**6):06d}Z",
+        }
+        for name in rng.sample(names, rng.randint(0, 5)):
+            event[name] = rng.choice(
+                [rng.randint(0, 9), log.hid(str(rng.random())), "x" * rng.randint(0, 3), None, True]
+            )
+        fields = dict(event)
+        lines.append(
+            {"fields": fields, "line": log._render(None, "", log._redact(None, "", event))}
+        )
+    return {
+        "description": (
+            "The Python runtime's log tags and lines (agentconnect.log): hid of a text "
+            "(value), of bytes (bytes, base64url) or of None, and a logged event's "
+            "fields (event, logger, level, timestamp and the rest) rendered as its "
+            "JSON line after the content fields are redacted. The Rust runtime's log "
+            "seam (runtime/src/log.rs) must tag and render the same (ADR-011). "
+            "Written by scripts/gen_runtime_vectors.py."
+        ),
+        "redacted": sorted(log.REDACTED_FIELDS),
+        "hids": hids,
+        "lines": lines,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -6194,6 +6242,7 @@ def outputs() -> dict[Path, str]:
         SAFETY_PURGE_OUT: render(safety_purge_vectors()),
         EXPIRE_OUT: render(expire_vectors()),
         STORE_SCHEMA_OUT: render(store_schema_vectors()),
+        LOG_OUT: render(log_vectors()),
     }
 
 

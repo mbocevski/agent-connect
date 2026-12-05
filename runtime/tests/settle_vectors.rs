@@ -17,6 +17,9 @@ use agentconnect_runtime::journal::{self, Bare, Write};
 use agentconnect_runtime::settle::{self, Settle};
 use serde_json::{Value, json};
 
+#[path = "common/log_hygiene.rs"]
+mod log_hygiene;
+
 fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -185,6 +188,7 @@ impl Settle for World {
 
 #[test]
 fn settling_leaves_what_the_python_runtime_leaves() {
+    log_hygiene::capture();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-settle.json");
     let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = vectors["cases"].as_array().unwrap();
@@ -230,4 +234,12 @@ fn settling_leaves_what_the_python_runtime_leaves() {
             );
         }
     }
+    log_hygiene::check(
+        &vectors,
+        &[
+            "inbound_unsettled",
+            "journal_entry_unsettled",
+            "message_failed_unreported",
+        ],
+    );
 }

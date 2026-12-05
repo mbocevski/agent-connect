@@ -127,7 +127,7 @@ pub trait Adapter: Send + Sync + 'static {
     fn idle(&self) -> BoxFuture<()>;
 
     /// A handler of `group` ignored its cancellation past the cancel grace
-    /// and is left running: the host logs `handler_ignored_cancel`.
+    /// and is left running (logged as `handler_ignored_cancel`).
     fn ignored_cancel(&self, group: &str) {
         let _ = group;
     }
@@ -474,6 +474,11 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
             } else {
                 // One left running already: wait for this one, unless the
                 // runner ends its workers meanwhile; then it is kept too.
+                tracing::warn!(
+                    group = %crate::log::hid_str(Some(group)),
+                    adapter = self.adapter.name(),
+                    "handler_ignores_cancel"
+                );
                 tokio::select! {
                     () = &mut stopped => false,
                     () = gate.ending() => true,
@@ -485,6 +490,11 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
                 }
             };
             if keep {
+                tracing::warn!(
+                    group = %crate::log::hid_str(Some(group)),
+                    adapter = self.adapter.name(),
+                    "handler_ignored_cancel"
+                );
                 self.adapter.ignored_cancel(group);
                 self.keep(group, stopped);
             }
@@ -589,6 +599,8 @@ where
     C: Clock + Send + Sync + 'static,
     T: Timer + 'static,
 {
+    const NAME: &'static str = "delivery";
+
     type Key = (String, String);
     type Settled = Settled;
 
