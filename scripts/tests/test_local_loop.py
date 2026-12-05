@@ -35,7 +35,9 @@ def test_ci_runs_both_suites_once_under_coverage() -> None:
         re.search(r'^name = "(.*)"', (REPO / m / "Cargo.toml").read_text(), re.M)[1]  # ty: ignore[not-subscriptable]
         for m in re.findall(r'"([^"]+)"', members[1])
     }
-    assert packages == workspace - {"agentconnect-core-py"}  # `test-rust` leaves it out too
+    # core-py: `test-rust` leaves it out too. runtime-wasm: empty on a native
+    # target (its code is wasm32-only), and `just wasm` tests it in Node.
+    assert packages == workspace - {"agentconnect-core-py", "agentconnect-runtime-wasm"}
 
 
 def test_the_contract_check_comes_first_in_test() -> None:
