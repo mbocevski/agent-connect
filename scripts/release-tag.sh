@@ -2,15 +2,18 @@
 # Tag a release: the only documented way to make a `v*` tag, which publishes
 # (CONTRIBUTING.md, Releases).
 #
-# Refuses unless: HEAD is origin/main with no local changes, every package
-# carries the version, CHANGELOG.md has its section, the tag doesn't exist, and
-# the release commit has a green nightly (scripts/check_nightly.py). Then it
-# makes the signed annotated tag, verifies the signature and pushes it.
+# Tags origin/main's tip, or the release commit named, which may be behind it:
+# other changes can merge after the release PR.
 #
-# usage: scripts/release-tag.sh <version>   (without the v, e.g. 0.1.0a6)
+# Refuses unless: HEAD is origin/main with no local changes, the commit is the
+# release commit of the version (scripts/check_release_commit.py), the tag
+# doesn't exist, and the commit has a green nightly (scripts/check_nightly.py).
+# Then it makes the signed annotated tag, verifies the signature and pushes it.
+#
+# usage: scripts/release-tag.sh <version> [commit]   (version without the v, e.g. 0.1.0a6)
 set -euo pipefail
 
-version="${1:?usage: just release-tag <version>}"
+version="${1:?usage: just release-tag <version> [commit]}"
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$(git rev-parse --show-toplevel)"
 fail() { echo "release-tag refused: $*" >&2; exit 1; }
@@ -18,12 +21,11 @@ fail() { echo "release-tag refused: $*" >&2; exit 1; }
 [[ "$version" != v* ]] || fail "give the version without the v"
 tag="v$version"
 git fetch --quiet origin main
-commit="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
-[[ "$(git rev-parse HEAD)" == "$commit" ]] || fail "HEAD is not origin/main; check it out first"
+main="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+[[ "$(git rev-parse HEAD)" == "$main" ]] || fail "HEAD is not origin/main; check it out first"
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || fail "the working tree has local changes"
-python3 "$here/check_version.py" --release "$version" >/dev/null || fail "the packages don't carry $version"
-section="$("$here/changelog-section.sh" "$version")"
-[[ -n "${section//[[:space:]]/}" ]] || fail "CHANGELOG.md has no [$version] section"
+commit="$(git rev-parse --verify --quiet "${2:-$main}^{commit}")" || fail "no commit ${2:-}"
+python3 "$here/check_release_commit.py" "$commit" "$version" || fail "$commit is not the release commit of $version"
 git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null && fail "the tag $tag exists here"
 remote="$(git ls-remote --tags origin "refs/tags/$tag")" || fail "cannot list the tags on origin"
 [[ -z "$remote" ]] || fail "the tag $tag exists on origin"

@@ -52,6 +52,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # All of `main`'s history, to place the tagged commit on it.
+          fetch-depth: 0
       - id: v
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -73,8 +75,13 @@ jobs:
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
           echo "version $version, pre-release $prerelease, publish $publish"
-      # `just release-tag` checks this before it tags; this catches a tag made
+      # `just release-tag` checks these before it tags; this catches a tag made
       # by hand, before anything is built, signed or published.
+      - name: The tag is on the version's release commit
+        if: steps.v.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: python3 scripts/check_release_commit.py "$GITHUB_SHA" "$VERSION"
       - name: A green nightly on the release commit or its base
         if: steps.v.outputs.publish == 'true'
         env:
