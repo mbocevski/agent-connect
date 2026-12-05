@@ -1505,6 +1505,37 @@ mod tests {
         dir.path().join("state.db")
     }
 
+    /// A journal that can't be removed would be applied to the restored file:
+    /// only one that isn't there is passed over.
+    #[test]
+    fn a_restore_stops_at_a_journal_it_cant_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, backup) = (db(&dir), dir.path().join("backup"));
+        std::fs::write(&path, b"newer").unwrap();
+        std::fs::write(&backup, b"older").unwrap();
+        // A directory where the journal would be: removing it as a file fails.
+        std::fs::create_dir(with_suffix(&path, "-journal")).unwrap();
+        assert!(matches!(restore(&backup, &path), Err(Error::Storage(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"older");
+        std::fs::remove_dir(with_suffix(&path, "-journal")).unwrap();
+        restore(&backup, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"older");
+    }
+
+    /// What a flush itself does can't be seen without a power cut; that it is
+    /// tried, and its failure passed on, can.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cant_be_flushed_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        sync_dir(&db(&dir)).unwrap();
+        // A bare name's directory is the current one.
+        sync_dir(Path::new("store.db")).unwrap();
+        let gone = dir.path().join("gone").join("store.db");
+        assert!(matches!(sync_dir(&gone), Err(Error::Storage(_))));
+    }
+
     // --- openmls#2322: an open that dies while migrating ---
 
     /// The handover fixture's MLS store (`testdata/data-dir/`), made by an
@@ -1675,6 +1706,20 @@ mod tests {
             Some(&b"1"[..])
         );
         assert_eq!(store.get_record(b"after").unwrap(), None);
+    }
+
+    /// An empty file has nothing to undo: it is opened without a copy, so it
+    /// opens even where one couldn't be made.
+    #[test]
+    fn an_empty_file_is_opened_without_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db(&dir);
+        std::fs::write(&path, b"").unwrap();
+        let backup = premigration_path(&path);
+        // A directory where the copy would be written.
+        std::fs::create_dir(with_suffix(&backup, ".partial")).unwrap();
+        drop(SqliteStore::open(&path, &key("empty")).unwrap());
+        assert!(!backup.exists());
     }
 
     /// A wrong key fails as before, and leaves no backup.

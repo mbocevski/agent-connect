@@ -267,6 +267,8 @@ fn exists(target: &Path) -> String {
 }
 
 async fn vacuum_into(source: &Path, copy: &str) -> Result<(), String> {
+    // As the store before its first connection (`init_sqlite` says why).
+    agentconnect_core::db::init_sqlite();
     let mut conn = SqliteConnectOptions::new()
         .filename(source)
         .read_only(true)
