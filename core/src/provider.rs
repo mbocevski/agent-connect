@@ -1708,6 +1708,20 @@ mod tests {
         assert_eq!(store.get_record(b"after").unwrap(), None);
     }
 
+    /// An empty file has nothing to undo: it is opened without a copy, so it
+    /// opens even where one couldn't be made.
+    #[test]
+    fn an_empty_file_is_opened_without_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db(&dir);
+        std::fs::write(&path, b"").unwrap();
+        let backup = premigration_path(&path);
+        // A directory where the copy would be written.
+        std::fs::create_dir(with_suffix(&backup, ".partial")).unwrap();
+        drop(SqliteStore::open(&path, &key("empty")).unwrap());
+        assert!(!backup.exists());
+    }
+
     /// A wrong key fails as before, and leaves no backup.
     #[test]
     fn a_wrong_key_leaves_no_backup() {
