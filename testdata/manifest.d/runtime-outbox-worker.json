@@ -1,0 +1,7 @@
+{
+  "description": "Engine._outbox, the outbox worker's turns, with the engine's own _run_row, _row_failed and _knock_row, over a recording stand-in engine (the next row, the runners' outcomes and the scheduler's state are scripted): 300 seeded cases of one to four turns, each with no row or a frame, application message, commit, proposal or other row (with and without a group, a msg_id of another type, a floor grant, a ceremony message, each kind of intent) and its run's outcome (done, failed with or without a code, a dropped link, a pause, not now, an unexpected error), in an active, ended or unknown group, with or without the floor's event: every call in order. Written by scripts/gen_send_vectors.py and recomputed by daemon/tests/test_send_vectors.py; the Rust runtime checks it (runtime/tests/outbox_worker_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

@@ -26,6 +26,9 @@ against them.
   frame, through the engine's own ``_run_frame``, ``_release_refused`` and
   ``_refused_for_now`` over a recording stand-in engine
   (``runtime/tests/send_frame_vectors.rs``).
+* ``testdata/runtime-outbox-worker.json``: the outbox worker's turns, through
+  the engine's own ``_outbox``, ``_run_row`` and ``_row_failed`` over a
+  recording stand-in engine (``runtime/tests/outbox_worker_vectors.rs``).
 
 ``daemon/tests/test_send_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
@@ -41,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import random
@@ -57,6 +61,7 @@ SCHEDULE_OUT = ROOT / "testdata" / "runtime-outbox-schedule.json"
 SEND_APP_OUT = ROOT / "testdata" / "runtime-send-app.json"
 SEND_COMMIT_OUT = ROOT / "testdata" / "runtime-send-commit.json"
 SEND_FRAME_OUT = ROOT / "testdata" / "runtime-send-frame.json"
+WORKER_OUT = ROOT / "testdata" / "runtime-outbox-worker.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -1621,6 +1626,216 @@ def send_frame_vectors() -> dict[str, Any]:
     return {"cases": cases}
 
 
+# -- the outbox worker ------------------------------------------------------------------
+
+
+class _Halt(BaseException):
+    """Ends the stand-in's worker loop after its scripted turns."""
+
+
+class _Pops(dict[Any, Any]):
+    """A dict whose ``pop`` is recorded, as the worker's end of a row pops
+    the scheduler's state."""
+
+    def __init__(self, name: str, script: _Script) -> None:
+        super().__init__()
+        self.name, self.script = name, script
+
+    @override
+    def pop(self, key: Any, *default: Any) -> Any:  # type: ignore[override]
+        self.script.call(f"{self.name}.pop:{key}")
+        return super().pop(key, *default)
+
+
+def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one stand-in per piece
+    """A stand-in engine for ``_outbox``, recording each call."""
+    from agentconnect.relay import NotConnectedError  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine, RateLimitedError, TransientError  # noqa: PLC0415
+    from agentconnect.store import GroupRow, OutboxRow  # noqa: PLC0415
+
+    case = script.case
+    waited = [0]
+    rows = iter(case["rows"])
+
+    async def wait_connected() -> None:
+        script.call("wait_connected")
+        waited[0] += 1
+        if waited[0] > turns:
+            raise _Halt
+
+    def next_row() -> Any:
+        r = next(rows)
+        script.call(f"next_row:{None if r is None else r['seq']}")
+        if r is None:
+            return None
+        return OutboxRow(r["seq"], r["kind"], r["group_id"], r["payload"], "queued")
+
+    async def idle() -> None:
+        script.call("idle")
+
+    outcomes = iter(case["outcomes"])
+
+    def runner(name: str) -> Any:
+        async def run(row: Any, *_: Any) -> str:
+            outcome = next(outcomes)
+            script.call(f"{name}:{row.seq}:{outcome}")
+            kind, _, code = outcome.partition(":")
+            if kind == "NotConnectedError":
+                raise NotConnectedError
+            if kind == "RateLimitedError":
+                raise RateLimitedError(None, "rate_limited")
+            if kind == "TransientError":
+                raise TransientError(None, "internal")
+            if kind == "RuntimeError":
+                raise RuntimeError(kind)
+            if code:
+                e._fail_codes[row.seq] = code
+            return str(kind)
+
+        return run
+
+    def group(group_id: str) -> Any:
+        status = case["group_status"]
+        script.call(f"group:{group_id}")
+        if status is None:
+            return None
+        return GroupRow(group_id, "n", "", {}, "", status, False, None, 1, 0, 0, 0)
+
+    class Tx:
+        def __enter__(self) -> None:
+            script.call("tx")
+
+        def __exit__(self, kind: Any, *_: Any) -> None:
+            script.call("tx_end" if kind is None else "tx_rollback")
+
+    def update_outbox(seq: int, payload: Any = None, state: Any = None) -> None:
+        script.call(f"update_outbox:{seq}:{payload}:{state}")
+
+    def unsent(group_id: str, msg_id: str) -> Any:
+        script.call(f"floor_unsent:{group_id}:{msg_id}")
+        return case["floor_event"]
+
+    async def notify(event: Any) -> None:
+        script.call(f"notify:{json.dumps(event, sort_keys=True)}")
+
+    def on_send_failed(meta: Any, code: str) -> None:
+        script.call(f"sas_send_failed:{json.dumps(meta)}:{code}")
+
+    def removal_failed(group_id: str, identity: str, code: str) -> None:
+        script.call(f"removal_failed:{group_id}:{identity}:{code}")
+
+    async def emit(group_id: str, etype: str, **data: Any) -> None:
+        script.call(f"emit:{group_id}:{etype}:{json.dumps(data, sort_keys=True)}")
+
+    e = types.SimpleNamespace(
+        link=types.SimpleNamespace(wait_connected=wait_connected),
+        _next_row=next_row,
+        _outbox_wake=types.SimpleNamespace(clear=lambda: None),
+        _outbox_idle=idle,
+        _run_frame=runner("run_frame"),
+        _run_app=runner("run_app"),
+        _run_commit=runner("run_commit"),
+        groups=types.SimpleNamespace(run_proposal=runner("run_proposal")),
+        store=types.SimpleNamespace(group=group, tx=Tx, update_outbox=update_outbox),
+        floor=types.SimpleNamespace(unsent=unsent),
+        sas=types.SimpleNamespace(on_send_failed=on_send_failed),
+        rules=types.SimpleNamespace(removal_failed=removal_failed),
+        _pause_outbox=lambda: script.call("pause"),
+        _postpone=lambda seq: script.call(f"postpone:{seq}"),
+        _postponed=_Pops("postponed", script),
+        _refusals=_Pops("refusals", script),
+        _throttle=types.SimpleNamespace(reset=lambda: script.call("throttle.reset")),
+        _notify=notify,
+        emit=emit,
+        _pulse=lambda: script.call("pulse"),
+        _fail_codes={},
+        _knock_row=Engine._knock_row,
+    )
+    for name in ("_run_row", "_row_failed"):
+        setattr(e, name, types.MethodType(getattr(Engine, name), e))
+    return e
+
+
+def _worker_row(rng: random.Random, seq: int) -> dict[str, Any]:
+    kind = rng.choice(["app", "app", "commit", "commit", "proposal", "frame", "other"])
+    payload: dict[str, Any] = {}
+    if rng.random() < 0.9:
+        payload["msg_id"] = rng.choice(["m1", 5, None])
+    if kind == "app":
+        if rng.random() < 0.3:
+            payload["floor"] = rng.choice([True, 1, 0])
+        if rng.random() < 0.2:
+            payload["sas"] = rng.choice([{"run": "r"}, {}, None])
+    if kind == "commit":
+        payload["intent"] = rng.choice(
+            [
+                {"type": "remove", "identity": "ac:v0:bob"},
+                {"type": "remove_instances", "identity": 3},
+                {"type": "remove"},
+                {"type": "knock_add"},
+                {"type": "update"},
+                {},
+                None,
+            ]
+        )
+    group = None if kind == "frame" or rng.random() < 0.05 else APP_GROUP
+    return {"seq": seq, "kind": kind, "group_id": group, "payload": payload}
+
+
+def _worker_case(rng: random.Random) -> dict[str, Any]:
+    turns = rng.randint(1, 4)
+    rows = [None if rng.random() < 0.2 else _worker_row(rng, i + 1) for i in range(turns)]
+    outcomes = [
+        rng.choice(
+            [
+                "done",
+                "done",
+                "failed",
+                "failed:benign",
+                "failed:out_of_sync",
+                "failed:code9",
+                "NotConnectedError",
+                "RateLimitedError",
+                "TransientError",
+                "RuntimeError",
+            ]
+        )
+        for _ in range(turns)
+    ]
+    return {
+        "turns": turns,
+        "rows": rows,
+        "outcomes": outcomes,
+        "group_status": rng.choice(["active"] * 6 + ["left", None]),
+        "floor_event": rng.choice([None, {"type": "floor_changed", "n": 1}]),
+    }
+
+
+def _worker_run(case: dict[str, Any]) -> dict[str, Any]:
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+
+    script = _Script(case)
+    e = _worker_engine(script, case["turns"])
+    with contextlib.suppress(_Halt):
+        asyncio.run(Engine._outbox(e))
+    # The last call is the wait the loop was halted in.
+    return {"calls": script.calls[:-1]}
+
+
+def worker_vectors() -> dict[str, Any]:
+    """``Engine._outbox`` over seeded cases, for ``testdata/runtime-outbox-worker.json``."""
+    rng = random.Random(SEED + 6)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for _ in range(300):
+        case = _worker_case(rng)
+        rows = [
+            None if r is None else {**r, "payload_text": json.dumps(r["payload"])}
+            for r in case["rows"]
+        ]
+        cases.append({"case": {**case, "rows": rows}, **_worker_run(json.loads(json.dumps(case)))})
+    return {"cases": cases}
+
+
 # -- writing the files ----------------------------------------------------------
 
 
@@ -1654,6 +1869,7 @@ def outputs() -> dict[Path, str]:
         SEND_APP_OUT: render(send_app_vectors()),
         SEND_COMMIT_OUT: render(send_commit_vectors()),
         SEND_FRAME_OUT: render(send_frame_vectors()),
+        WORKER_OUT: render(worker_vectors()),
     }
 
 
