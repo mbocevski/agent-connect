@@ -670,3 +670,28 @@ def test_a_rules_connection_never_replaces_one_that_hasnt_ended(
     assert not store.open_auto_connection("g", "ac:v0:bob")
     store.add_auto_connection({**row, "rule": "other", "request_id": "r2"})
     assert store.auto_connections("g")["ac:v0:bob"]["rule"] == "other"
+
+
+def test_deleting_a_groups_data_forgets_its_succession_votes(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """The votes name the voter and both owners: they go with the group's
+    data, not at their expiry. Another group's stay."""
+    s = opened(tmp_path / "d.sqlite3")
+    for gid in ("g1", "g2"):
+        s.put_succession_vote(
+            {
+                "group_id": gid,
+                "voter": "ac:v0:a",
+                "old_owner": "ac:v0:o",
+                "new_owner": "ac:v0:a",
+                "round": 1,
+                "seq": 1,
+                "expires_at": 100,
+                "vote": b"v",
+                "received_at": 1,
+            }
+        )
+    s.delete_group_data("g1")
+    assert s.succession_votes("g1") == []
+    assert len(s.succession_votes("g2")) == 1
