@@ -5,6 +5,11 @@ against them.
 * ``testdata/runtime-outbox.json``: the store's outbox (``agentconnect.store``),
   call by call on a copy of the data-directory fixture, with the rows as
   stored (``runtime/tests/outbox_vectors.rs``).
+* ``testdata/runtime-outbox-schedule.json``: which outbox row goes next and
+  when, through the engine's own methods (``Engine._next_row``,
+  ``_app_messages_held``, ``_postpone``, ``_refused_for_now``,
+  ``_pause_outbox``, ``_outbox_idle``) over a stand-in engine and a real store
+  (``runtime/tests/outbox_schedule_vectors.rs``).
 
 ``daemon/tests/test_send_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
@@ -18,17 +23,20 @@ usage: gen_send_vectors.py [--check]
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import random
 import shutil
 import sys
 import tempfile
+import types
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTBOX_OUT = ROOT / "testdata" / "runtime-outbox.json"
+SCHEDULE_OUT = ROOT / "testdata" / "runtime-outbox-schedule.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -287,6 +295,362 @@ def outbox_vectors() -> dict[str, Any]:
     return {"steps": steps}
 
 
+# -- which row goes next ----------------------------------------------------------
+
+SCHEDULE_GROUPS = (GROUP, OTHER_GROUP, "g3")
+REFUSALS = ("internal", "internal", "internal", "rate_limited", "storage_full", "over_budget")
+
+
+class _Units(random.Random):
+    """A seeded source whose draws are kept, so the Rust side's jitter
+    takes the same ones: the backoffs' ``uniform(a, b)`` is ``a + (b - a)
+    * random()``."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__(seed)
+        self.drawn: list[float] = []
+        self.forced: list[float] = []
+
+    @override
+    def random(self) -> float:
+        unit = self.forced.pop(0) if self.forced else super().random()
+        self.drawn.append(unit)
+        return unit
+
+
+class _Clock:
+    def __init__(self, millis: int) -> None:
+        self.millis = millis
+        self.slept: list[float] = []
+
+    def unix_millis(self) -> int:
+        return self.millis
+
+    async def sleep_until(self, unix: float, *, deadline: bool = False) -> None:
+        del deadline
+        self.slept.append(unix)
+
+
+class _Wake:
+    """``_outbox_wake``: nothing new is queued while the idle wait is asked."""
+
+    def __init__(self) -> None:
+        self.waited = False
+
+    async def wait(self) -> None:
+        self.waited = True
+
+    def clear(self) -> None:
+        pass
+
+
+def _holds(row: Any) -> bool:
+    """The stand-in freshness: a stale group holds its application
+    messages, ceremony messages excepted."""
+    return bool(row.kind == "app" and row.payload.get("sas") is None)
+
+
+def _engine(store: Any, clock: _Clock, units: _Units, stale: set[str]) -> Any:
+    """A stand-in engine with the state the outbox's scheduling uses, and
+    the real methods bound to it."""
+    from agentconnect.backoff import Backoff  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+
+    e = types.SimpleNamespace(
+        clock=clock,
+        store=store,
+        options=types.SimpleNamespace(backoff_rng=units),
+        link=types.SimpleNamespace(connections=0),
+        freshness=types.SimpleNamespace(
+            is_stale=lambda g: g.group_id in stale, holds=lambda row, _g: _holds(row)
+        ),
+        _caught_up=0,
+        _throttled_until=0.0,
+        _throttle=Backoff(base=1.0, cap=60.0, rng=units),
+        _postponed={},
+        _refusals={},
+        _app_gate=(0, 0.0),
+        _app_gate_ends=0.0,
+        _outbox_wake=_Wake(),
+        _pulse=lambda: None,
+    )
+    e._app_messages_held = types.MethodType(Engine._app_messages_held, e)
+    return e
+
+
+def _state(e: Any) -> dict[str, Any]:
+    return {
+        "postponed": [[seq, w.at] for seq, w in sorted(e._postponed.items())],
+        "refusals": [[seq, n] for seq, n in sorted(e._refusals.items())],
+        "throttled_until": e._throttled_until,
+        "app_gate": list(e._app_gate),
+        "app_gate_ends": e._app_gate_ends,
+    }
+
+
+def _pick(rng: random.Random, e: Any, last: list[int]) -> tuple[str, dict[str, Any]]:
+    """A random step and its arguments."""
+    queued = [r.seq for r in e.store.outbox()]
+    op = rng.choice(
+        ["enqueue"] * 5
+        + ["next"] * 8
+        + ["tick"] * 4
+        + ["postpone"] * 3
+        + ["refused"] * 2
+        + ["finish"] * 3
+        + ["connect", "caught_up", "stale", "pause", "due"]
+    )
+    if op == "enqueue":
+        kind = rng.choice(["app", "app", "commit", "proposal", "frame"])
+        group = None if kind == "frame" else rng.choice(SCHEDULE_GROUPS)
+        payload: dict[str, Any] = {"msg_id": f"m{rng.randint(0, 99)}"}
+        if kind == "app" and rng.random() < 0.15:
+            payload["sas"] = {"run": "r"}
+        if kind == "frame":
+            payload["frame"] = {"t": "join"}
+            if rng.random() < 0.4:
+                payload["frame"]["group_id"] = rng.choice(SCHEDULE_GROUPS)
+        return op, {"kind": kind, "group_id": group, "payload": payload}
+    if op == "tick":
+        return op, {"millis": rng.choice([0, 1, 250, 999, 1000, 1500, 4000, 30_000, 61_000])}
+    if op in ("postpone", "refused", "finish"):
+        pool = (last[-1:] if last and rng.random() < 0.7 else []) or queued
+        args: dict[str, Any] = {"seq": rng.choice(pool) if pool else 0}
+        if op == "refused":
+            args["code"] = rng.choice(REFUSALS)
+        if op == "finish":
+            args["done"] = rng.random() < 0.6
+        return op, args
+    if op == "stale":
+        return op, {"groups": [g for g in SCHEDULE_GROUPS if rng.random() < 0.3]}
+    return op, {}
+
+
+def _apply(  # noqa: PLR0912 - one branch per step
+    e: Any, stale: set[str], last: list[int], op: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    """Run one step of the outbox's scheduling through the engine's methods,
+    and what came of it."""
+    from agentconnect.runtime.engine import Engine, RateLimitedError, TransientError  # noqa: PLC0415
+
+    store, clock = e.store, e.clock
+    result: Any = None
+    if op == "enqueue":
+        payload = args["payload"]
+        result = store.enqueue(args["kind"], args["group_id"], payload, clock.millis // 1000)
+        args = {**args, "payload": json.dumps(payload)}
+    elif op == "next":
+        row = Engine._next_row(e)
+        result = None if row is None else row.seq
+        if row is not None:
+            last.append(row.seq)
+    elif op == "tick":
+        clock.millis += args["millis"]
+    elif op == "postpone":
+        Engine._postpone(e, args["seq"])
+    elif op == "refused":
+        try:
+            Engine._refused_for_now(e, args["seq"], "g", args["code"])
+            result = "fail"
+        except RateLimitedError:
+            result = "pause"
+        except TransientError:
+            result = "postpone"
+    elif op == "finish":
+        seq, done = args["seq"], args["done"]
+        # The end of a run of row ``seq`` in ``Engine._outbox``.
+        e._postponed.pop(seq, None)
+        e._refusals.pop(seq, None)
+        if done:
+            e._throttle.reset()
+        store.update_outbox(seq, state="done" if done else "failed")
+    elif op == "connect":
+        e.link.connections += 1
+    elif op == "caught_up":
+        e._caught_up = e.link.connections
+    elif op == "stale":
+        stale.clear()
+        stale.update(args["groups"])
+    elif op == "pause":
+        Engine._pause_outbox(e)
+    elif op == "force":
+        # The next draws, chosen so a time lands on a whole millisecond.
+        e.options.backoff_rng.forced.extend(args["units"])
+    else:
+        clock.slept.clear()
+        asyncio.run(Engine._outbox_idle(e))
+        result = clock.slept[0] if clock.slept else None
+    known = {g.group_id for g in store.groups()}
+    return {
+        "op": op,
+        "args": args,
+        "result": result,
+        "now_millis": clock.millis,
+        "connections": e.link.connections,
+        "caught_up": e._caught_up,
+        "stale": sorted(stale & known),
+        "state": _state(e),
+    }
+
+
+def _app(group: str, n: int) -> tuple[str, dict[str, Any]]:
+    return "enqueue", {"kind": "app", "group_id": group, "payload": {"msg_id": f"s{n}"}}
+
+
+def _commit(group: str, n: int) -> tuple[str, dict[str, Any]]:
+    payload = {"msg_id": f"s{n}", "intent": {"type": "update"}}
+    return "enqueue", {"kind": "commit", "group_id": group, "payload": payload}
+
+
+def _scripted_schedule() -> list[tuple[str, dict[str, Any]]]:
+    """The cases where rows could go out of order, each ending with its rows
+    finished: interleaved lanes with a postponed head; a stale group whose
+    content waits while its commit goes past it; the wait after a reconnect,
+    where an application message holds its own lane only and the wait ends
+    with the drain or after APP_HOLD_SECS; a row whose last try is used up;
+    and the idle wait with nothing to wait for."""
+    g1, g2 = GROUP, OTHER_GROUP
+    nxt: tuple[str, dict[str, Any]] = ("next", {})
+    done: tuple[str, dict[str, Any]] = ("finish", {"seq": -1, "done": True})
+    frame = ("enqueue", {"kind": "frame", "group_id": None, "payload": {"frame": {"t": "join"}}})
+    return [
+        ("due", {}),
+        # Interleaved lanes: g1's head waits out its backoff, g2 and a
+        # frame go on, g1's second row waits behind its head.
+        _app(g1, 1),
+        _commit(g2, 2),
+        _app(g1, 3),
+        _commit(g2, 4),
+        frame,
+        nxt,
+        ("postpone", {"seq": -1}),
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        ("due", {}),
+        ("tick", {"millis": 499}),
+        nxt,
+        ("tick", {"millis": 501}),
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        # A stale group: its content waits in order, its commit goes past.
+        ("stale", {"groups": [g1]}),
+        _app(g1, 5),
+        _app(g1, 6),
+        _commit(g1, 7),
+        _app(g2, 8),
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        ("stale", {"groups": []}),
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        # After a reconnect: g1's application message waits and holds its
+        # lane, g2's commit goes; the drain ends the wait.
+        ("connect", {}),
+        _app(g1, 9),
+        _commit(g1, 10),
+        _commit(g2, 11),
+        nxt,
+        ("due", {}),
+        done,
+        nxt,
+        ("caught_up", {}),
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        # A drain that never completes holds them APP_HOLD_SECS at most.
+        ("connect", {}),
+        _app(g2, 12),
+        nxt,
+        ("due", {}),
+        ("tick", {"millis": 59_999}),
+        nxt,
+        ("tick", {"millis": 1}),
+        nxt,
+        done,
+        ("caught_up", {}),
+        # A row whose "not now" answers use up its tries; a pause first.
+        _commit(g1, 13),
+        nxt,
+        ("refused", {"seq": -1, "code": "rate_limited"}),
+        ("pause", {}),
+        nxt,
+        ("due", {}),
+        ("tick", {"millis": 2000}),
+        *[("refused", {"seq": -1, "code": "internal"}) for _ in range(8)],
+        ("finish", {"seq": -1, "done": False}),
+        ("due", {}),
+        # A postponed row runs at its time, not only after it.
+        _app(g2, 14),
+        nxt,
+        ("force", {"units": [0.0]}),
+        ("postpone", {"seq": -1}),
+        ("tick", {"millis": 499}),
+        nxt,
+        ("tick", {"millis": 1}),
+        nxt,
+        done,
+    ]
+
+
+def _resolve(args: dict[str, Any], last: list[int]) -> dict[str, Any]:
+    """A scripted step's ``seq``: ``-1`` is the row the last ``next`` gave."""
+    return {**args, "seq": last[-1]} if args.get("seq") == -1 else args
+
+
+def schedule_vectors() -> dict[str, Any]:
+    """The engine's scheduling methods over a real store on a copy of the
+    data-directory fixture, for ``testdata/runtime-outbox-schedule.json``."""
+    from agentconnect.store import GroupRow, Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 1)  # noqa: S311 - test vectors, not secrets
+    units = _Units(SEED + 2)
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        try:
+            for group in SCHEDULE_GROUPS[1:]:
+                store.add_group(GroupRow(group, "n", "", {}, "", "active", False, None, 0, 0, 0, 0))
+            for row in store.outbox():
+                store.update_outbox(row.seq, state="done")  # the fixture's own rows
+            clock = _Clock(START * 1000)
+            stale: set[str] = set()
+            e = _engine(store, clock, units, stale)
+            last: list[int] = []
+            steps = []
+            script = _scripted_schedule()
+            for i in range(len(script) + 700):
+                units.drawn.clear()
+                if i < len(script):
+                    op, args = script[i]
+                    args = _resolve(args, last)
+                else:
+                    op, args = _pick(rng, e, last)
+                step = _apply(e, stale, last, op, args)
+                step["units"] = list(units.drawn)
+                steps.append(step)
+        finally:
+            store.close()
+    return {"steps": steps}
+
+
 # -- writing the files ----------------------------------------------------------
 
 
@@ -314,7 +678,10 @@ def _compact(value: Any) -> str:
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {OUTBOX_OUT: render(outbox_vectors())}
+    return {
+        OUTBOX_OUT: render(outbox_vectors()),
+        SCHEDULE_OUT: render(schedule_vectors()),
+    }
 
 
 def main(argv: list[str]) -> int:
