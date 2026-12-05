@@ -1390,6 +1390,18 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   roster as it was relative to the anchor changes nothing there, and SAS
   (§11) is what shows the two views differ.
 
+  Whatever its freshness, a sender SHOULD notice that the group didn't
+  follow: after its own commit, if a member of both epochs (not one the
+  commit added) goes on sending messages it can authenticate in the old
+  epoch, well after the commit by its own clock, with nothing from that
+  member in the new one, it SHOULD raise `relay_misbehaviour`
+  (`commit_not_fanned_out`), once per group and epoch, and ask its human to
+  compare short codes (§11). One late message isn't enough: a member that
+  followed can still deliver one it sealed before. Another member following
+  says nothing about this one, since a relay can pass a commit to some and
+  not to others. The reference daemon asks for two from that member, each at
+  least 60 seconds after the last mark (the commit, then the first of them).
+
   An MLS member can't decrypt its own `PrivateMessage`, and its sender data
   is encrypted under a key every member holds, so "the header names my
   leaf" proves nothing: it may be a stale commit of the sender's or a

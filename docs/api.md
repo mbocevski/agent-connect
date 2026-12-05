@@ -190,6 +190,9 @@ succession](groups.md#owner-succession)); the human token sees them.
 `relay_misbehaviour` reports something a conforming relay doesn't do; both
 tokens see it. Its `reason` is, for example, `routing_mismatch`,
 `epoch_mismatch`, `group_mismatch`, `malformed_envelope`, `not_member`,
+`commit_not_fanned_out` (your commit moved you to a new epoch and the others
+went on in the old one: compare short codes with `identity`,
+[groups.md](groups.md#a-commit-the-group-never-followed)),
 `refused_delivered_commit`: the relay refused a commit it also delivered,
 with the refusal's `code`, and the commit stands
 ([groups.md](groups.md#a-commit-the-relay-refused-after-delivering-it)),

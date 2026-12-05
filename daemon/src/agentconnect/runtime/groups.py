@@ -771,7 +771,9 @@ class GroupService:
         e = self._engine
         gid = unb64(group_id)
         ending = self._ending(group_id)
+        before = e.forks.others(group_id)
         self.refresh(group_id)
+        e.forks.after_commit(group_id, int(summary["epoch"]), own, before)
         if env is not None:
             # Shapes were checked before processing (_envelope_problem).
             hinted = env.get("routing") or {}
@@ -1121,6 +1123,10 @@ class GroupService:
         """Another member proposed its own removal (inside the journal
         entry's transaction)."""
         e = self._engine
+        group = e.store.group(group_id)
+        if group is not None:
+            # A proposal is only processed in the current epoch (SPEC 7.1).
+            await e.forks.heard(group, str(member["mailbox_id"]), group.epoch)
         await e.emit(
             group_id,
             "member_leaving",

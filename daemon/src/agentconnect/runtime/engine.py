@@ -127,6 +127,7 @@ from agentconnect.relay import (
     unb64,
 )
 from agentconnect.runtime import ledger as replay
+from agentconnect.runtime.forkwatch import ForkWatch
 from agentconnect.runtime.freshness import FreshnessService
 from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.runtime.sas import (
@@ -1188,6 +1189,7 @@ class Engine:
         self.sas = SasService(self)
         # Beacons and whether each group is fresh (SPEC 9.5, ADR-009).
         self.freshness = FreshnessService(self)
+        self.forks = ForkWatch(self)
         # The inviter's JoinRequest replay ledger (SPEC 6.2, "Replays").
         self._join_capacity = ac.DEFAULT_LEDGER_CAPACITY
         self._join_ledger = self._load_join_ledger()
@@ -1385,6 +1387,11 @@ class Engine:
                 await self._changed.wait()
 
         await asyncio.wait_for(loop(), within)
+
+    def drained(self) -> bool:
+        """Connected, with the reconnect's drain handled: what arrives now
+        arrives when the relay sends it."""
+        return self.link.connected and self._caught_up == self.link.connections
 
     def caught_up(self) -> bool:
         """Whether this runtime's view is as current as the relay can make
@@ -3275,6 +3282,18 @@ class Engine:
                 self.sas.on_message(group, event, ceremony)
         return True
 
+    async def _count_message(self, group: GroupRow, event: dict[str, Any]) -> None:
+        """An authenticated application message, whatever the policy decides
+        for it later: it counts toward the key update cadence and shows
+        which epoch its sender is in (:mod:`agentconnect.runtime.forkwatch`)."""
+        self.store.bump_messages(group.group_id)
+        await self.forks.heard(
+            group,
+            str(event["sender"]["mailbox_id"]),
+            int(event["epoch"]),
+            replayed=bool(event.get("replayed")),
+        )
+
     async def _effects(  # noqa: PLR0912
         self, group: GroupRow, env: dict[str, Any], event: dict[str, Any], *, from_relay: bool
     ) -> str:
@@ -3289,7 +3308,7 @@ class Engine:
                 self.store.record_inbox(sender, msg_id, group_id, "dropped", now)
                 await self.emit(group_id, "relay_misbehaviour", reason="epoch_mismatch")
                 return "dropped"
-            self.store.bump_messages(group_id)
+            await self._count_message(group, event)
             if self._daemon_only(group, event):
                 self.store.record_inbox(sender, msg_id, group_id, "done", now)
                 return "done"
