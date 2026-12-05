@@ -39,14 +39,24 @@ class IdbRecords {
     return { key, records: names.map((n, i) => [n, values[i].iv, values[i].ct]) };
   }
 
+  // One transaction, and IndexedDB runs a site's read-write transactions on
+  // a store one at a time, across tabs too: a key another tab stored first
+  // is kept and returned, and `key` is added only when there is none, never
+  // over wrapped secrets. Returns the key that is stored.
   async saveKey(key) {
     const tx = this.db.transaction([WRAPPING, SECRETS], "readwrite");
+    const stored = await done(tx.objectStore(WRAPPING).get("key"));
+    if (stored !== undefined) {
+      await committed(tx);
+      return stored;
+    }
     if ((await done(tx.objectStore(SECRETS).count())) > 0) {
       tx.abort();
       throw new Error("wrapped secrets exist: the wrapping key is not made again");
     }
-    tx.objectStore(WRAPPING).put(key, "key");
+    tx.objectStore(WRAPPING).add(key, "key");
     await committed(tx);
+    return key;
   }
 
   // One transaction: the earlier blob under `name` is replaced, never
@@ -69,6 +79,13 @@ class IdbRecords {
     await committed(tx);
   }
 
+  async replaceKeyForTesting(kind) {
+    const key = await wrongKey(kind);
+    const tx = this.db.transaction(WRAPPING, "readwrite");
+    tx.objectStore(WRAPPING).put(key, "key");
+    await committed(tx);
+  }
+
   async swapForTesting(a, b) {
     const tx = this.db.transaction(SECRETS, "readwrite");
     const s = tx.objectStore(SECRETS);
@@ -76,6 +93,22 @@ class IdbRecords {
     s.put(rb, a);
     s.put(ra, b);
     await committed(tx);
+  }
+}
+
+// A key this keystore never makes, for the tests: extractable, of another
+// algorithm, or with more usages than wrapping needs.
+async function wrongKey(kind) {
+  const usages = ["encrypt", "decrypt"];
+  switch (kind) {
+    case "extractable_key":
+      return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, usages);
+    case "wrong_algorithm":
+      return crypto.subtle.generateKey({ name: "AES-CBC", length: 256 }, false, usages);
+    case "wrong_usages":
+      return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [...usages, "wrapKey"]);
+    default:
+      throw new Error(`no such damage: ${kind}`);
   }
 }
 
@@ -96,10 +129,12 @@ class MemoryRecords {
   }
 
   async saveKey(key) {
+    if (this.state.key !== null) return this.state.key;
     if (this.state.secrets.size > 0) {
       throw new Error("wrapped secrets exist: the wrapping key is not made again");
     }
     this.state.key = key;
+    return key;
   }
 
   async putRecord(name, iv, ct) {
@@ -112,6 +147,10 @@ class MemoryRecords {
 
   async forgetKeyForTesting() {
     this.state.key = null;
+  }
+
+  async replaceKeyForTesting(kind) {
+    this.state.key = await wrongKey(kind);
   }
 
   async swapForTesting(a, b) {
@@ -137,6 +176,21 @@ export async function ksNewKey() {
     "encrypt",
     "decrypt",
   ]);
+}
+
+// Whether `key` is one ksNewKey makes: an AES-GCM-256 secret key that is
+// not extractable and only encrypts and decrypts.
+export function ksKeyIsSound(key) {
+  return (
+    key instanceof CryptoKey &&
+    key.type === "secret" &&
+    key.extractable === false &&
+    key.algorithm?.name === "AES-GCM" &&
+    key.algorithm?.length === 256 &&
+    key.usages.length === 2 &&
+    key.usages.includes("encrypt") &&
+    key.usages.includes("decrypt")
+  );
 }
 
 const encoder = new TextEncoder();

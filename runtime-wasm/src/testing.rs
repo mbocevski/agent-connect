@@ -280,6 +280,50 @@ pub async fn keystore_round_trip(name: String, in_memory: bool) -> Result<String
     .to_string())
 }
 
+/// Two opens of a new keystore at once, as two tabs would: both end up with
+/// the one wrapping key that was stored, so each one's secrets open after a
+/// reopen. `{opened, kept_first, kept_second}`, or `{opened: <error>}`.
+#[wasm_bindgen(js_name = keystoreFirstKeyRace)]
+pub async fn keystore_first_key_race(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    getrandom::fill(&mut a).map_err(js)?;
+    getrandom::fill(&mut b).map_err(js)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let other = name.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = tx.send(BrowserKeyStore::open_in(&other, in_memory).await);
+    });
+    let first = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let second = rx.await.map_err(js)?.map_err(js)?;
+    first.put("db_key_first", &a).map_err(js)?;
+    second.put("db_key_second", &b).map_err(js)?;
+    first.flush().await.map_err(js)?;
+    second.flush().await.map_err(js)?;
+    first.close();
+    second.close();
+    Ok(match BrowserKeyStore::open_in(&name, in_memory).await {
+        Ok(again) => {
+            let kept = |n: &str, v: &[u8; 32]| -> Result<bool, JsError> {
+                Ok(again
+                    .get(n)
+                    .map_err(js)?
+                    .is_some_and(|k| k.as_slice() == v.as_slice()))
+            };
+            json!({
+                "opened": true,
+                "kept_first": kept("db_key_first", &a)?,
+                "kept_second": kept("db_key_second", &b)?,
+            })
+        }
+        Err(e) => json!({"opened": e.to_string()}),
+    }
+    .to_string())
+}
+
 /// A secret changed while a flush is writing it: the flush writes the value
 /// it started with, the name stays unflushed, and the next flush writes the
 /// newer value. `{dirty_after_first, dirty_after_second, kept_newer}`.
@@ -386,20 +430,17 @@ pub async fn keystore_damaged(
     load_instance(&keys, &identity, None, &DateClock).map_err(js)?;
     keys.flush().await.map_err(js)?;
     let (records, _) = keys.handles().ok_or_else(|| JsError::new("closed"))?;
+    let (hook, first, second) = match damage.as_str() {
+        "swap" => ("swapForTesting", "identity", "instance"),
+        "forget_key" => ("forgetKeyForTesting", "", ""),
+        // A stored wrapping key this keystore never makes.
+        kind => ("replaceKeyForTesting", kind, ""),
+    };
     let hook = js_sys::Function::from(
-        js_sys::Reflect::get(
-            &records,
-            &(if damage == "swap" {
-                "swapForTesting"
-            } else {
-                "forgetKeyForTesting"
-            })
-            .into(),
-        )
-        .map_err(|_| JsError::new("no hook"))?,
+        js_sys::Reflect::get(&records, &hook.into()).map_err(|_| JsError::new("no hook"))?,
     );
     let promise = hook
-        .call2(&records, &"identity".into(), &"instance".into())
+        .call2(&records, &first.into(), &second.into())
         .map_err(|_| JsError::new("hook failed"))?;
     wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise))
         .await

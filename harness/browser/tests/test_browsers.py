@@ -142,3 +142,18 @@ async def test_the_browser_host_waits_for_the_keys_to_be_durable(page: Page) -> 
 async def test_a_lost_wrapping_key_is_reported_not_made_again(page: Page) -> None:
     said = await call(page, "keystoreDamaged", "lost", False, "forget_key")
     assert "lost state: the wrapping key is gone" in said
+
+
+@pytest.mark.parametrize("kind", ["extractable_key", "wrong_algorithm", "wrong_usages"])
+async def test_a_stored_key_the_keystore_never_makes_is_refused(page: Page, kind: str) -> None:
+    said = await call(page, "keystoreDamaged", f"wrong-{kind}", False, kind)
+    assert "the stored wrapping key isn't one this keystore makes" in said
+
+
+async def test_two_opens_of_a_new_keystore_share_one_wrapping_key(page: Page) -> None:
+    """Two tabs opening it at once: IndexedDB stores one key, both use it."""
+    assert await call(page, "keystoreFirstKeyRace", "race", False) == {
+        "opened": True,
+        "kept_first": True,
+        "kept_second": True,
+    }
