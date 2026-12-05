@@ -59,6 +59,8 @@ stand-in = []
 [dev-dependencies]
 # Its own tests (tests/*.rs) build it with the test-only features.
 agentconnect-runtime = { path = ".", features = ["testing"] }
+# SasNonce::from_bytes, to replay recorded nonces (tests/sas_runs_vectors.rs).
+agentconnect-core = { workspace = true, features = ["test-hooks"] }
 agentconnect-relay = { path = "../relay" }
 proptest.workspace = true
 tempfile.workspace = true

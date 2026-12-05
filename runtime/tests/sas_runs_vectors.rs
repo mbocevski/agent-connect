@@ -1,0 +1,461 @@
+//! Contract vector `testdata/runtime-sas-runs.json`: the Rust SAS runs do
+//! what the Python `SasService` does (`agentconnect.runtime.sas`, SPEC
+//! §11.3), step by step through seeded scenarios: the human's requests
+//! and their answers, the peers' commitments, reveals and cancels, and the
+//! outbox's answers. Every call to the core is the same, with the same
+//! arguments, in the same order (the core's answers are replayed from the
+//! recording), and so are the random ids drawn, the messages queued and
+//! the events told (their JSON text byte for byte), and the rows of the
+//! SAS tables after each step. The Python side is
+//! `daemon/tests/test_sas_vectors.py`.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+
+use agentconnect_core::encoding::b64;
+use agentconnect_core::rng::Rng;
+use agentconnect_core::sas::SasNonce;
+use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
+use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Tx};
+use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
+use agentconnect_runtime::store::{MemberRow, Store};
+use agentconnect_runtime::tokens::{Human, HumanDigest};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const TABLES: [(&str, &str); 3] = [
+    ("sas_answered", "group_id, epoch, commitment"),
+    ("sas_sent", "group_id, commitment"),
+    ("sas_warnings", "group_id, peer"),
+];
+
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(name)
+}
+
+fn open() -> (tempfile::TempDir, Store<SqlCipherStorage>) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["mls.sqlite3", "daemon.sqlite3"] {
+        std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
+    }
+    let keys = MemoryKeyStore::new();
+    keys.put(
+        DB_KEY,
+        &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+    )
+    .unwrap();
+    let data = DataDir::open(dir.path(), &keys).unwrap();
+    (dir, Store::new(data.daemon))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex32(s: &str) -> [u8; 32] {
+    let v: Vec<u8> = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect();
+    v.try_into().unwrap()
+}
+
+fn cell(v: &SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(n) => json!(n),
+        SqlValue::Text(s) => json!(s),
+        SqlValue::Blob(b) => json!({ "hex": hex(b) }),
+        other => panic!("a column the SAS tables don't hold: {other:?}"),
+    }
+}
+
+fn tables(tx: &dyn Tx) -> Value {
+    let mut out = serde_json::Map::new();
+    for (table, order) in TABLES {
+        let rows = tx
+            .query(&format!("SELECT * FROM {table} ORDER BY {order}"), &[])
+            .unwrap();
+        let rows: Vec<Value> = rows
+            .iter()
+            .map(|r| Value::Array(r.iter().map(cell).collect()))
+            .collect();
+        out.insert(table.into(), Value::Array(rows));
+    }
+    Value::Object(out)
+}
+
+/// The stand-in engine: the world as recorded, the core's answers and the
+/// random ids replayed in order, every effect written to `calls`.
+struct StandIn<'a> {
+    tx: &'a mut dyn Tx,
+    start: &'a Value,
+    world: &'a Value,
+    /// The step's recorded core calls and ids, still to come.
+    script: VecDeque<Value>,
+    calls: Vec<Value>,
+    at: String,
+}
+
+impl StandIn<'_> {
+    fn group(&self) -> &str {
+        self.start["group_id"].as_str().unwrap()
+    }
+
+    fn ours(&self, group_id: &str) {
+        assert_eq!(group_id, self.group(), "{}: another group", self.at);
+    }
+
+    /// The next recorded core call, which must be `name` with `args`.
+    fn core(&mut self, name: &str, args: &Value) -> Value {
+        let next = self
+            .script
+            .pop_front()
+            .unwrap_or_else(|| panic!("{}: a core call ({name}) the Python didn't make", self.at));
+        assert_eq!(
+            next[0], "core",
+            "{}: {name} where the Python drew an id",
+            self.at
+        );
+        assert_eq!(next[1], name, "{}: core call", self.at);
+        assert_eq!(&next[2], args, "{}: {name}'s arguments", self.at);
+        self.calls.push(next.clone());
+        next[3].clone()
+    }
+}
+
+impl Host for StandIn<'_> {
+    fn tx(&mut self) -> &mut dyn Tx {
+        self.tx
+    }
+
+    fn now(&self) -> i64 {
+        self.world["now"].as_i64().unwrap()
+    }
+
+    fn me(&self) -> &str {
+        self.start["me"].as_str().unwrap()
+    }
+
+    fn instance(&self) -> &str {
+        self.start["instance"].as_str().unwrap()
+    }
+
+    fn random_id(&mut self) -> String {
+        let next = self
+            .script
+            .pop_front()
+            .unwrap_or_else(|| panic!("{}: an id the Python didn't draw", self.at));
+        assert_eq!(
+            next[0], "id",
+            "{}: an id where the Python called the core",
+            self.at
+        );
+        self.calls.push(next.clone());
+        next[1].as_str().unwrap().to_owned()
+    }
+
+    fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error> {
+        if group_id != self.group() {
+            return Ok(None);
+        }
+        Ok(self.world["status"].as_str().map(str::to_owned))
+    }
+
+    fn members(&mut self, group_id: &str) -> Result<Vec<MemberRow>, Error> {
+        if group_id != self.group() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<MemberRow> = self.world["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| MemberRow {
+                identity: m["identity"].as_str().unwrap().into(),
+                display_name: m["display_name"].as_str().map(str::to_owned),
+                role: "member".into(),
+                verified: false,
+                instances: m["instances"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| json!({ "instance_id": i }))
+                    .collect(),
+                verified_epoch: None,
+            })
+            .collect();
+        out.sort_by(|a, b| a.identity.cmp(&b.identity));
+        Ok(out)
+    }
+
+    fn core_epoch(&mut self, group_id: &str) -> u64 {
+        self.ours(group_id);
+        self.world["epoch"].as_u64().unwrap()
+    }
+
+    fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error> {
+        self.ours(group_id);
+        Ok(self.world["pending_commit"].as_bool().unwrap())
+    }
+
+    fn has_pending_proposals(&mut self, group_id: &str) -> Result<bool, Error> {
+        self.ours(group_id);
+        Ok(self.world["pending_proposals"].as_bool().unwrap())
+    }
+
+    fn sas_nonce(&mut self) -> Result<SasNonce, Error> {
+        let got = self.core("sas_nonce", &json!([]));
+        Ok(SasNonce::from_bytes(unhex32(got.as_str().unwrap())))
+    }
+
+    fn sas_commitment(
+        &mut self,
+        group_id: &str,
+        peer: &str,
+        nonce: &SasNonce,
+    ) -> Result<[u8; 32], Error> {
+        let got = self.core(
+            "sas_commitment",
+            &json!([group_id, peer, hex(nonce.expose())]),
+        );
+        Ok(unhex32(got.as_str().unwrap()))
+    }
+
+    fn sas_code(
+        &mut self,
+        group_id: &str,
+        epoch: u64,
+        nonce: &SasNonce,
+        peer: &str,
+        peer_instance: u64,
+        peer_nonce: &[u8; 32],
+    ) -> Result<Code, Error> {
+        let args = json!([
+            group_id,
+            epoch,
+            hex(nonce.expose()),
+            peer,
+            peer_instance,
+            hex(peer_nonce)
+        ]);
+        let got = self.core("sas_code", &args);
+        if got.is_null() {
+            return Err(Error::Core("refused".into()));
+        }
+        Ok(Code {
+            decimal: got["decimal"].as_str().unwrap().into(),
+            emoji_indices: serde_json::from_value(got["emoji_indices"].clone()).unwrap(),
+        })
+    }
+
+    fn expected_commitment(
+        &mut self,
+        group_id: &str,
+        epoch: u64,
+        sender: &str,
+        sender_instance: u64,
+        peer: &str,
+        nonce: &[u8; 32],
+    ) -> Result<[u8; 32], Error> {
+        let args = json!([group_id, epoch, sender, sender_instance, peer, hex(nonce)]);
+        let got = self.core("expected", &args);
+        Ok(unhex32(got.as_str().unwrap()))
+    }
+
+    fn set_verified(
+        &mut self,
+        group_id: &str,
+        identity: &str,
+        epoch: Option<u64>,
+    ) -> Result<bool, Error> {
+        self.calls
+            .push(json!(["set_verified", group_id, identity, true, epoch]));
+        Ok(self.world["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["identity"] == identity))
+    }
+
+    fn enqueue(
+        &mut self,
+        group_id: &str,
+        kind: &str,
+        body: Json,
+        to: Vec<String>,
+        msg_id: String,
+        meta: Json,
+    ) -> Result<(), Error> {
+        // The Python stand-in's `inner`: kind, body, to, then its keywords.
+        let inner = Json::Object(vec![
+            ("kind".into(), Json::String(kind.into())),
+            ("body".into(), body),
+            (
+                "to".into(),
+                Json::Array(to.into_iter().map(Json::String).collect()),
+            ),
+            ("origin".into(), Json::String("human".into())),
+            ("hop".into(), Json::Number(0.into())),
+        ]);
+        let payload = Json::Object(vec![
+            ("inner".into(), inner),
+            ("msg_id".into(), Json::String(msg_id)),
+            ("sas".into(), meta),
+        ]);
+        self.calls
+            .push(json!(["enqueue", "app", group_id, pyjson::dumps(&payload)]));
+        Ok(())
+    }
+
+    fn tell(&mut self, group_id: &str, kind: &str, data: Json) {
+        self.calls
+            .push(json!(["tell", group_id, kind, pyjson::dumps(&data)]));
+    }
+
+    fn wake(&mut self) {
+        self.calls.push(json!(["wake"]));
+    }
+}
+
+fn answer<T>(got: Result<T, RunError>, ok: impl FnOnce(T) -> Value) -> Result<Value, Error> {
+    match got {
+        Ok(v) => Ok(json!({ "ok": ok(v) })),
+        Err(RunError::Refused(e)) => Ok(json!({ "error": [e.code, e.message] })),
+        Err(RunError::Failed(e)) => Err(e),
+    }
+}
+
+fn step(
+    human: &Human,
+    h: &mut StandIn<'_>,
+    runs: &mut Runs,
+    op: &str,
+    args: &Value,
+) -> Result<Value, Error> {
+    let g = h.group().to_owned();
+    let g = g.as_str();
+    let s = |name: &str| args[name].as_str().map(str::to_owned);
+    let view = |j: Json| Value::from(&j);
+    Ok(match op {
+        "start" => {
+            let (peer, instance) = (s("peer").unwrap(), s("instance"));
+            let ack = args["acknowledge"].as_bool().unwrap();
+            answer(
+                run::start(human, h, runs, g, &peer, instance.as_deref(), ack),
+                view,
+            )?
+        }
+        "view" => answer(run::view(human, h, runs, g, &s("run").unwrap()), view)?,
+        "confirm" => answer(
+            run::confirm(human, h, runs, g, &s("run").unwrap(), &s("peer").unwrap()),
+            |()| Value::Null,
+        )?,
+        "labels" => {
+            let t = &args["theirs"];
+            let theirs = (t[0].as_str().unwrap(), t[1].as_str().unwrap());
+            answer(
+                run::labels(human, h, runs, g, &s("run").unwrap(), theirs),
+                view,
+            )?
+        }
+        "peer_started" => answer(
+            run::peer_started(human, h, runs, g, &s("run").unwrap()),
+            view,
+        )?,
+        "cancel" => answer(run::cancel(human, h, runs, g, &s("run").unwrap()), view)?,
+        "mismatch" => {
+            run::mismatch(human, h, runs, g, s("run").as_deref())?;
+            json!({ "ok": null })
+        }
+        "on_message" => {
+            let sender = &args["event"]["sender"];
+            run::on_message(
+                h,
+                runs,
+                g,
+                sender["identity"].as_str().unwrap(),
+                sender["instance_id_hex"].as_str().unwrap(),
+                args["event"]["epoch"].as_u64().unwrap(),
+                args["inner"].as_object().unwrap(),
+            )?;
+            Value::Null
+        }
+        "on_sent" => {
+            run::on_sent(h, runs, &args["meta"])?;
+            Value::Null
+        }
+        "on_sealed" => {
+            let meta = Some(&args["meta"]).filter(|m| !m.is_null());
+            run::on_sealed(h, runs, meta)?;
+            Value::Null
+        }
+        "on_send_failed" => {
+            run::on_send_failed(h, runs, &args["meta"], &s("code").unwrap())?;
+            Value::Null
+        }
+        "stale" => run::stale(runs, &args["meta"], args["epoch"].as_u64().unwrap()).into(),
+        "tick" => Value::Null,
+        other => panic!("unknown op {other}"),
+    })
+}
+
+#[test]
+fn the_runs_do_what_the_python_does_step_by_step() {
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(testdata("runtime-sas-runs.json")).unwrap())
+            .unwrap();
+    let scenarios = v["scenarios"].as_array().unwrap();
+    assert!(scenarios.len() > 10);
+    let token = b64(&Rng::for_test("sas-runs/human").array::<32>().unwrap());
+    let human = HumanDigest::new(&token).admit(&token).unwrap();
+    for (n, scenario) in scenarios.iter().enumerate() {
+        let (_dir, store) = open();
+        let start = &scenario["start"];
+        let mut world = &Value::Null;
+        let mut expected = scenario["tables"].clone();
+        let mut runs = Runs::new();
+        for (i, st) in scenario["steps"].as_array().unwrap().iter().enumerate() {
+            if let Some(w) = st.get("world") {
+                world = w;
+            }
+            if let Some(t) = st.get("tables") {
+                expected = t.clone();
+            }
+            let op = st["op"].as_str().unwrap();
+            let at = format!("scenario {n} step {i} ({op} {})", st["args"]);
+            let script: VecDeque<Value> = st["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c[0] == "core" || c[0] == "id")
+                .cloned()
+                .collect();
+            let (result, calls, rows) = store
+                .transaction(|tx| {
+                    let mut host = StandIn {
+                        tx,
+                        start,
+                        world,
+                        script,
+                        calls: Vec::new(),
+                        at: at.clone(),
+                    };
+                    let result = step(&human, &mut host, &mut runs, op, &st["args"])
+                        .unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert!(
+                        host.script.is_empty(),
+                        "{at}: the Python made more core calls"
+                    );
+                    let calls = std::mem::take(&mut host.calls);
+                    Ok((result, calls, tables(host.tx)))
+                })
+                .unwrap();
+            assert_eq!(result, st["result"], "{at}: result");
+            assert_eq!(Value::from(calls), st["calls"], "{at}: calls");
+            assert_eq!(rows, expected, "{at}: tables");
+        }
+    }
+}
