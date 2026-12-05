@@ -383,10 +383,13 @@ and install both together (`uv pip install dist/agentconnect_core-*.whl
 dist/agentconnect_cli-*.whl`); an installer skips `.dev` versions by default.
 `uv sync` in a checkout needs no extra step.
 
-A release needs a green nightly on its base, the `main` commit the release PR
-merges onto. Before merging the release PR, hold other merges and run the
-nightly on `main` (`gh workflow run nightly.yml --ref main`; it takes two to
-four hours). Keep merges held until the release is tagged.
+A release needs a green nightly of the files it releases: of the release
+commit, or of its base, the `main` commit the release PR merges onto. A
+nightly counts for any commit with the same tree as the one it ran on. Before
+merging the release PR, hold other merges and run the nightly on `main`
+(`gh workflow run nightly.yml --ref main`; it takes two to four hours), or on
+the release PR's branch when it is up to date with `main`. Keep merges held
+until the release PR has merged; others may merge after it, before the tag.
 
 1. In a release PR, `just set-version X.Y.Z` sets the version in `core-py`,
    `daemon` and `sdk/python` (`pyproject.toml`, the pins between them and
@@ -409,13 +412,16 @@ four hours). Keep merges held until the release is tagged.
    characters for a Release body.
 3. After it merges, run the `release` workflow by hand on `main` (the dry
    run: everything except publishing). Then, with `origin/main` checked out,
-   `just release-tag X.Y.Z` makes the signed tag `vX.Y.Z` and pushes it; don't
-   tag by hand. It refuses unless the versions and the changelog section are
-   there and the latest completed nightly on the release commit or its base
+   `just release-tag X.Y.Z <release commit>` makes the signed tag `vX.Y.Z` on
+   it and pushes it; without a commit it tags the tip of `origin/main`. Don't
+   tag by hand. It refuses unless the commit is the version's release commit
+   (`scripts/check_release_commit.py`: the `chore: release X.Y.Z` squash on
+   `main`'s first-parent history that set the version, with its changelog
+   section) and the latest completed nightly of its tree or its base's
    succeeded (`scripts/check_nightly.py`). The `release` workflow makes the
-   same check on a tag before it builds anything, counting nightly runs from
+   same checks on a tag before it builds anything, counting nightly runs from
    before the tag. If it fails there, nothing was published: delete the tag,
-   get a green nightly and tag again.
+   fix what it named and tag again.
 4. After the tag, open a PR that runs `just next-dev`, which moves `main` on
    to the next development version (`0.1.0a4` to `0.1.0a5.dev0`; a final
    `0.1.0` goes to `0.1.1.dev0`, and `just set-version` sets any other
