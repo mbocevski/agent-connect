@@ -93,6 +93,7 @@ RETENTION_OUT = ROOT / "testdata" / "runtime-retention.json"
 VIOLATIONS_OUT = ROOT / "testdata" / "runtime-violations.json"
 FORGET_OUT = ROOT / "testdata" / "runtime-forget.json"
 SAFETY_PURGE_OUT = ROOT / "testdata" / "runtime-safety-purge.json"
+EXPIRE_OUT = ROOT / "testdata" / "runtime-expire.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -5747,6 +5748,163 @@ def safety_purge_vectors() -> dict[str, Any]:
     }
 
 
+def _expire_case(case: dict[str, Any]) -> dict[str, Any]:
+    """The real ``Engine.expire`` (with ``_forget_secret``,
+    ``_forget_kept_secrets`` and ``_welcome_waiting``) on a stand-in engine:
+    the calls it made, the key-value entries after, and whether it failed."""
+    import asyncio  # noqa: PLC0415 - only these vectors
+    import sqlite3  # noqa: PLC0415
+    import types  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.keystore import KeystoreError, KeystoreNameError  # noqa: PLC0415
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    calls: list[str] = []
+    kv: dict[str, str] = dict(case["kv"])
+
+    def call(line: str) -> None:
+        calls.append(line)
+        if len(calls) - 1 == case.get("fail_at"):
+            raise sqlite3.OperationalError("injected")
+
+    def kv_set(key: str, value: str) -> None:
+        call(f"kv_set:{key}:{value}")
+        kv[key] = value
+
+    def invites(status: str) -> list[dict[str, Any]]:
+        call(f"invites:{status}")
+        return [dict(i) for i in case["invites"]]
+
+    def pending_joins() -> list[dict[str, Any]]:
+        call("pending_joins")
+        return [{"invite_id": p["invite_id"], "meta": dict(p["meta"])} for p in case["pending"]]
+
+    def delete(name: str) -> None:
+        calls.append(f"delete:{name}")
+        how = case["keystore"].get(name, "ok")
+        if how == "deferred":
+            raise KeystoreError("locked")
+        if how == "refused":
+            raise KeystoreNameError("refused")
+
+    async def emit(_g: Any, kind: str, **data: Any) -> None:
+        call(f"emit:{kind}:{data.get('invite_id')}:{data.get('reason')}")
+
+    async def expire_held() -> None:
+        call("expire_held")
+
+    parked = ["frame"] if case["parked"] else []
+    engine = types.SimpleNamespace(
+        now=lambda: case["now"],
+        link=types.SimpleNamespace(connected=case["connected"]),
+        _note_online=lambda: call("note_online"),
+        keystore=types.SimpleNamespace(delete=delete),
+        store=types.SimpleNamespace(
+            kv_get=kv.get,
+            kv_set=kv_set,
+            invites=invites,
+            set_invite_status=lambda i, s: call(f"set_invite_status:{i}:{s}"),
+            pending_joins=pending_joins,
+            finish_join=lambda i, s: call(f"finish_join:{i}:{s}"),
+        ),
+        _forget_invite_requests=lambda *ids: call(f"forget_invite_requests:{json.dumps(ids)}"),
+        _parked=parked,
+        _may_join=lambda: calls.append("may_join") or case["may_join"],
+        emit=emit,
+        _forget_old=lambda _now: call("forget_old"),
+        _join_ledger=None,
+        expire_held=expire_held,
+        safety=types.SimpleNamespace(purge=lambda: call("safety_purge")),
+        _trim_tables=lambda _now: call("trim_tables"),
+    )
+    for name in ("_forget_secret", "_forget_kept_secrets", "_welcome_waiting"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    failed = False
+    with (
+        mock.patch.object(eng.replay, "purge", side_effect=lambda *_a: call("replay_purge")),
+        mock.patch.object(eng, "LOG"),
+    ):
+        try:
+            asyncio.run(eng.Engine.expire(cast("eng.Engine", engine)))
+        except (sqlite3.OperationalError, KeystoreNameError, ValueError):
+            failed = True
+    return {
+        **case,
+        "calls": calls,
+        "kv_after": dict(sorted(kv.items())),
+        "parked_after": bool(parked),
+        "failed": failed,
+    }
+
+
+def expire_vectors() -> dict[str, Any]:
+    """``Engine.expire``, for ``testdata/runtime-expire.json``."""
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415 - only these vectors
+
+    rng = random.Random(SEED + 44)  # noqa: S311 - test vectors, not secrets
+    hop = eng.HOP_MEMORY_SECS
+    now = START + 2 * hop
+    cases = []
+    for _ in range(300):
+        names = ["invite/i0", "invite/i1", "join/j0", "join/j1", "x"]
+        kv: dict[str, str] = {}
+        if rng.random() < 0.5:
+            kv[eng.KEPT_SECRETS] = json.dumps(rng.sample(names, rng.randint(0, 3)))
+        waiting = rng.choice(
+            [None, "", str(now), str(now - hop + 1), str(now - hop), str(now - hop - 5), "x"]
+        )
+        if waiting is not None:
+            kv[eng.WELCOME_WAITING] = waiting
+        invites = [
+            {"invite_id": f"i{i}", "expires_at": now + rng.choice([-10, 0, 10])}
+            for i in range(rng.randint(0, 2))
+        ]
+        pending = []
+        for i in range(rng.randint(0, 2)):
+            expires = rng.choice([None, now - 100, now - 60, now - 59, now + 5, "x", True])
+            pending.append(
+                {"invite_id": f"j{i}", "meta": {} if expires is None else {"expires_at": expires}}
+            )
+        keystore = {
+            name: rng.choice(["ok", "ok", "deferred", "refused"] if rng.random() < 0.2 else ["ok"])
+            for name in names
+        }
+        case: dict[str, Any] = {
+            "now": now,
+            "connected": rng.random() < 0.5,
+            "kv": kv,
+            "invites": invites,
+            "pending": pending,
+            "keystore": keystore,
+            "parked": rng.random() < 0.5,
+            "may_join": rng.random() < 0.5,
+        }
+        if rng.random() < 0.15:
+            case["fail_at"] = rng.randint(0, 8)
+        cases.append(_expire_case(case))
+    return {
+        "description": (
+            "The Python runtime's housekeeping pass (Engine.expire, with _forget_secret, "
+            "_forget_kept_secrets and _welcome_waiting) against a stand-in engine: the mailbox "
+            "noted while connected, kept secrets retried, open invites past their expiry, "
+            "pending joins past their invite's expiry and the grace (their expires_at any "
+            "JSON value), a Welcome waiting (fresh, stale or not a number), parked frames, the "
+            "keystore deleting, deferring or refusing each secret, and the store failing at "
+            "call fail_at; then the retention steps. calls is every call in order, kv_after "
+            "the key-value entries after, failed whether the pass ended on an error. The Rust "
+            "runtime must do the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "limits": {
+            "JOIN_CLOSED_GRACE_SECS": eng.JOIN_CLOSED_GRACE_SECS,
+            "HOP_MEMORY_SECS": hop,
+            "KEPT_SECRETS": eng.KEPT_SECRETS,
+            "WELCOME_WAITING": eng.WELCOME_WAITING,
+        },
+        "cases": cases,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -5774,6 +5932,7 @@ def outputs() -> dict[Path, str]:
         VIOLATIONS_OUT: render(violations_vectors()),
         FORGET_OUT: render(forget_vectors()),
         SAFETY_PURGE_OUT: render(safety_purge_vectors()),
+        EXPIRE_OUT: render(expire_vectors()),
     }
 
 

@@ -84,6 +84,7 @@ pub mod effects;
 pub mod emit;
 pub mod envelope;
 pub mod errors;
+pub mod expire;
 pub mod identity;
 pub mod inbound;
 pub mod journal;
