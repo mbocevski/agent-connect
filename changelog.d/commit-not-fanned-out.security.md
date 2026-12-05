@@ -1,1 +1,0 @@
-- The daemon notices a commit the group never followed, as after a relay that answers `accepted` and passes nothing on: when members of the old epoch go on talking there and nowhere else for two minutes, it raises `relay_misbehaviour` (`commit_not_fanned_out`) so the humans compare short codes. It works with freshness off, interval or anchored.
