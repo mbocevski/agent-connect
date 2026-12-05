@@ -1,6 +1,8 @@
 """Merging works with or without a GitHub merge queue. The ruleset has no queue
 rule (GitHub offers merge queues to organisation-owned repositories only, and
-rejects the rule on a personal one) and requires an up-to-date branch; CI still
+rejects the rule on a personal one) and doesn't require an up-to-date branch,
+which a batch could not merge under: `just merge` refuses a stale branch that
+isn't part of a tested batch. CI still
 runs on the queue's `merge_group` event, with the heavy optional jobs skipped,
 for a repository that has one."""
 
@@ -34,11 +36,17 @@ def test_the_ruleset_has_no_merge_queue_rule() -> None:
     assert "merge_queue" not in {r["type"] for r in RULESET["rules"]}
 
 
-def test_the_ruleset_requires_an_up_to_date_branch() -> None:
-    """With no queue, nothing else keeps main tested against its latest base."""
+def test_the_ruleset_requires_the_check_but_not_an_up_to_date_branch() -> None:
+    """Under that rule GitHub refuses every PR of a batch but the first. What keeps
+    main tested is `just merge`, the only way to merge: it refuses a branch behind
+    main unless the tree that lands is one a train branch's run has tested."""
     checks = _rule("required_status_checks")
-    assert checks["strict_required_status_checks_policy"] is True
+    assert checks["strict_required_status_checks_policy"] is False
     assert checks["required_status_checks"] == [{"context": "ci-ok"}]
+    merge = (REPO / "scripts" / "merge.sh").read_text(encoding="utf-8")
+    assert 'compare/main...$head" --jq .behind_by' in merge
+    assert '[[ "$behind" == 0 ]] || fail "branch is behind main' in merge
+    assert "check_train" in merge
 
 
 def test_signed_commits_and_squash_only_still_hold() -> None:
