@@ -30,7 +30,9 @@
 //! [`ownerfile`], the checks on an answer from a host that untrusted text
 //! names (`agentconnect.ownerfile`); and [`listing`], the human's listing
 //! drafts and their preview (`agentconnect.runtime.listing`), with the API
-//! errors they answer with ([`errors`]).
+//! errors they answer with ([`errors`]); and [`owner_domains`], the door
+//! owner's verdicts on an owner-domain claim
+//! (`agentconnect.runtime.owner_domains`).
 //!
 //! And the native storage (phase 1b): [`data_dir`] opens a data directory
 //! the Python runtime made, both databases under the same keys, with no
@@ -83,6 +85,7 @@ pub mod errors;
 pub mod identity;
 pub mod limits;
 pub mod listing;
+pub mod owner_domains;
 pub mod ownerfile;
 pub mod platform;
 pub mod policy;
