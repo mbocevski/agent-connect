@@ -6109,6 +6109,32 @@ def store_schema_vectors() -> dict[str, Any]:
             "current_unverified", "current", bases, [rows[0], f"PRAGMA user_version = {version};"]
         )
     )
+    verified = (
+        "INSERT INTO members (group_id, identity, role, verified, verified_epoch) "
+        "VALUES ('g', 'ac:v0:b', 'member', 1, 3);"
+    )
+    # SPEC 11.8's reset clears the epoch with the flag, and runs once: a
+    # file that has its marker keeps the members a SAS run verified since.
+    cases.append(
+        _store_case(
+            "verified_before_the_reset",
+            "current",
+            bases,
+            [verified, f"PRAGMA user_version = {version};"],
+        )
+    )
+    cases.append(
+        _store_case(
+            "verified_after_the_reset",
+            "current",
+            bases,
+            [
+                verified,
+                "INSERT INTO kv (key, value) VALUES ('schema/sas_run', '1');",
+                f"PRAGMA user_version = {version};",
+            ],
+        )
+    )
     cases.append(
         _store_case("newer", "current", bases, [rows[0], f"PRAGMA user_version = {version + 1};"])
     )

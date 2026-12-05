@@ -152,4 +152,8 @@ fn a_new_file_is_private() {
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&path), 0o600);
     assert_eq!(mode(path.parent().unwrap()), 0o700);
+    // A file that is there already, readable by others, is made 0600 too.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    drop(SqlCipherStorage::create(&path, &key).unwrap());
+    assert_eq!(mode(&path), 0o600);
 }
