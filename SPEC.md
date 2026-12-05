@@ -876,7 +876,9 @@ Envelope = {
 - A message sealed in an epoch after the receiver's current one means it
   missed the commit that started that epoch (the relay delivers a group's
   messages in order). The receiver MUST NOT process it, and is out of sync
-  (`epoch_ahead`, §8.3).
+  (`epoch_ahead`, §8.3). This is the held-back member's side of a commit
+  the relay withheld from it; the committer's side is the check for a
+  commit not fanned out (§8.3).
 - `sender` MUST be the mailbox id (§2) of the member whose leaf sent the
   message: for a commit, the committer. The relay chooses `sender`, and
   the receiver keys its journal and deduplication by `(sender, msg_id)`,
@@ -1412,6 +1414,9 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   says nothing about this one, since a relay can pass a commit to some and
   not to others. The reference daemon asks for two from that member, each at
   least 60 seconds after the last mark (the commit, then the first of them).
+  A member held back that hears anything from the new epoch notices on its
+  own (§7.1, `epoch_ahead`) and stops sending, so this check covers the
+  member the relay keeps in the dark about the new epoch altogether.
 
   An MLS member can't decrypt its own `PrivateMessage`, and its sender data
   is encrypted under a key every member holds, so "the header names my

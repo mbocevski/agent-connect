@@ -644,6 +644,10 @@ What it doesn't see:
   stale then; anchored freshness may not.
 - Messages that waited at the relay while your daemon was offline don't
   count: they all arrive at once.
+- A member the relay held back that hears anything from the new epoch goes
+  out of sync itself (`reason: "epoch_ahead"`, [Messages missed while
+  offline](#messages-missed-while-offline)) and stops sending, so your
+  daemon raises nothing: that member's human is told instead.
 
 ### Messages missed while offline
 
