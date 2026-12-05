@@ -125,6 +125,10 @@ struct Host {
     made: Mutex<Vec<Value>>,
     /// The failpoint armed to fail, if any.
     fail: Option<&'static str>,
+    /// The events handed to the adapters: the ids `emit::queue` asked
+    /// about after the commit (inside it, the round's own `Recording`
+    /// answers).
+    queued: Mutex<Vec<String>>,
 }
 
 impl Host {
@@ -206,12 +210,14 @@ impl Recording for Host {
     }
 
     fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
+        self.queued.lock().unwrap().push(event_id.to_owned());
         self.store
             .transaction(|tx| events::agent_visible(tx, event_id))
             .map_err(storage)
     }
 
     fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
+        self.queued.lock().unwrap().push(event_id.to_owned());
         self.store
             .transaction(|tx| events::mark_notified(tx, event_id))
             .map_err(storage)
@@ -420,6 +426,16 @@ async fn a_round_goes_as_the_python_round_goes() {
             .unwrap();
         assert_eq!(after, case["after"], "{name}: tables");
         assert_eq!(Value::Array(recorded), case["events"], "{name}: events");
+        // Each event committed went to the adapters after the commit.
+        let mut queued = manager.host().queued.lock().unwrap().clone();
+        queued.dedup();
+        let ids: Vec<Value> = case["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e[2].clone())
+            .collect();
+        assert_eq!(json!(queued), json!(ids), "{name}: queued");
         assert_eq!(json!(manager.kept()), case["kept"], "{name}: keys kept");
         let retries: Map<String, Value> = manager
             .close_retries()
@@ -455,6 +471,7 @@ fn host(
         calls: Mutex::new(Vec::new()),
         made: Mutex::new(Vec::new()),
         fail,
+        queued: Mutex::new(Vec::new()),
     }
 }
 

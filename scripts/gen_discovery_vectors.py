@@ -2128,6 +2128,8 @@ def round_vectors() -> dict[str, Any]:
         return [code, status, detail]
 
     unpinned = canonical(w.drafts.token(key=w.drafts.stranger)).decode()
+    later, _ = w.signed(seq=now + 100, issued_at=now + 50, door=door, owner_domain=None)
+    ahead = renewal | {"published": later.bytes, "seq": now + 100, "max_signed_seq": now + 100}
     gone = canonical(w.drafts.token(directory="gone.example.org")).decode()
     specs: list[dict[str, Any]] = [
         {"name": "publish", "interactive": True},
@@ -2256,6 +2258,10 @@ def round_vectors() -> dict[str, Any]:
             "row": renewal | {"token_expires_at": now + 7199},
             "doors": [current],
         },
+        # The clock behind the last signature: the seq still goes up, and a
+        # renewal's issued_at doesn't go back.
+        {"name": "clock_behind", "row": {"max_signed_seq": now + 100}},
+        {"name": "renew_clock_behind", "row": ahead, "doors": [current]},
         {
             "name": "renew_token_left",
             "row": renewal | {"token_expires_at": now + 7200},
