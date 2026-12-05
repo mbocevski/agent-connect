@@ -1515,6 +1515,31 @@ mod tests {
 
     /// D4 compatibility: a policy written before `floor_pinned` existed
     /// (no such key) reads as unpinned, and is canonical as it is.
+    /// SPEC §9.2, spelled out rather than compared with `succeeded` itself.
+    #[test]
+    fn a_succession_drops_the_old_owner_from_the_admins_and_nobody_else() {
+        let id = ids(4);
+        let before = GroupPolicy {
+            // The old owner listed as an admin too, first and the rest in order.
+            admins: vec![id[0].clone(), id[1].clone(), id[2].clone()],
+            succession: Some(Succession { quorum: 2 }),
+            succession_round: 3,
+            vote_seq: BTreeMap::from([(id[1].clone(), 1)]),
+            ..GroupPolicy::default_for(&id[0])
+        };
+        // To an admin, who stays listed, and to a member who was none.
+        for new_owner in [&id[1], &id[3]] {
+            let want = GroupPolicy {
+                owner: new_owner.clone(),
+                admins: vec![id[1].clone(), id[2].clone()],
+                succession_round: 4,
+                vote_seq: BTreeMap::new(),
+                ..before.clone()
+            };
+            assert_eq!(before.succeeded(new_owner), want);
+        }
+    }
+
     #[test]
     fn succession_fields_are_written_only_when_set() {
         let id = ids(3);
