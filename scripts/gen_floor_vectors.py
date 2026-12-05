@@ -15,6 +15,10 @@ inputs, so the Rust runtime (ADR-011, phase 2e) can be checked against them.
   tables. Each step records what the service asked the engine and the
   core, what it queued and told, its answer and the tables after it
   (``runtime/tests/floor_register_vectors.rs``).
+* ``testdata/runtime-floor-grant.json``: ``FloorService.grant``, the
+  floor grant the API asks for, over groups that are active or not, each
+  floor mode, granters and not, holders that are members or not, either
+  origin and a send path that refuses (``runtime/tests/floor_register_vectors.rs``).
 * ``testdata/runtime-floor-rules.json``: the rules every member computes the
   same: ``effective_moderator``, ``facts_of``, ``may_grant``, the register
   write a ``control.floor`` makes (``floor_write`` after the schema's
@@ -43,10 +47,11 @@ import sys
 import tempfile
 import types
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from agentconnect.relay import b64
-from agentconnect.runtime.engine import MAX_ID_LEN, addressed_to_me
+from agentconnect.runtime.engine import MAX_ID_LEN, DaemonError, Engine, addressed_to_me
+from agentconnect.runtime.errors import ERROR_STATUS
 from agentconnect.runtime.floor import (
     FLOOR_KIND,
     PAST_EPOCHS,
@@ -61,13 +66,11 @@ from agentconnect.runtime.floor import (
 from agentconnect.schemas import MAX_COUNTER, MAX_FLOOR_COUNTER, normalize
 from agentconnect.store import MemberRow
 
-if TYPE_CHECKING:
-    from agentconnect.runtime.engine import Engine
-
 ROOT = Path(__file__).resolve().parents[1]
 RULES_OUT = ROOT / "testdata" / "runtime-floor-rules.json"
 STORE_OUT = ROOT / "testdata" / "runtime-floor-store.json"
 REGISTER_OUT = ROOT / "testdata" / "runtime-floor-register.json"
+GRANT_OUT = ROOT / "testdata" / "runtime-floor-grant.json"
 SEED = 2026_12_05
 CASES = 240
 
@@ -687,6 +690,9 @@ class StandInEngine:
         self.store = store
         self.calls: list[list[Any]] = []
         self.queued = 0
+        # What the send path answers a grant with, if it refuses it.
+        self.refuse: DaemonError | None = None
+        self._group_or_raise = types.MethodType(Engine._group_or_raise, self)
         store.members = lambda g: world.store_members() if g == world.group else []
         # status None: the store no longer has the group.
         store.group = lambda g: (
@@ -712,8 +718,10 @@ class StandInEngine:
         self.queued += 1
         msg_id = f"q{self.queued}"
         flags = sorted(k for k, v in kw.items() if v is True)
-        call = ["queue", group_id, json.dumps(body), kw.get("to"), kw.get("kind"), flags, msg_id]
-        self.calls.append(call)
+        to, kind, origin = kw.get("to"), kw.get("kind"), kw.get("origin")
+        self.calls.append(["queue", group_id, json.dumps(body), to, kind, origin, flags, msg_id])
+        if self.refuse is not None:
+            raise self.refuse
         return msg_id, "queued"
 
 
@@ -1232,7 +1240,12 @@ def _story_edges(rng: random.Random, ids: Ids, store: Any) -> dict[str, Any]:
     return rec.scenario()
 
 
-STORIES = (_story_copies, _story_reconcile, _story_reset_copy, _story_edges)
+STORIES = (
+    _story_copies,
+    _story_reconcile,
+    _story_reset_copy,
+    _story_edges,
+)
 
 
 def register_vectors() -> dict[str, Any]:
@@ -1270,6 +1283,42 @@ def register_vectors() -> dict[str, Any]:
     return {"scenarios": scenarios}
 
 
+def grant_vectors() -> dict[str, Any]:
+    """``FloorService.grant`` over a stand-in engine, for
+    ``testdata/runtime-floor-grant.json``."""
+    rng = random.Random(SEED + 3)  # noqa: S311 - test vectors, not secrets
+    ids = Ids(rng)
+    cases = []
+    for _ in range(160):
+        w = World(rng, ids)
+        w.status = rng.choice(["active"] * 6 + ["left", None])
+        if rng.random() < 0.3:
+            w.policy["floor_moderator"] = w.me
+        e = StandInEngine(w, types.SimpleNamespace())
+        if rng.random() < 0.1:
+            e.refuse = DaemonError("rate_limited", "the agent's send rate is used up")
+        floor = FloorService(cast("Engine", e))
+        holder = rng.choice([*w.identities(), None, ids.identity()])
+        origin = rng.choice(["human", "agent"])
+        try:
+            result: Any = json.dumps(floor.grant(w.group, holder, origin=origin))
+        except DaemonError as err:
+            result = {"error": [ERROR_STATUS.get(err.code, 409), err.code, str(err)]}
+        start = {"group_id": w.group, "me": w.me, "instance": w.my_instance, "mailbox": w.mailbox}
+        cases.append(
+            {
+                "start": start,
+                "world": w.snapshot(),
+                "refuse": None if e.refuse is None else [e.refuse.code, str(e.refuse)],
+                "holder": holder,
+                "origin": origin,
+                "result": result,
+                "calls": e.calls,
+            }
+        )
+    return {"cases": cases}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -1298,6 +1347,7 @@ def outputs() -> dict[Path, str]:
         RULES_OUT: render(rules_vectors()),
         STORE_OUT: render(store_vectors()),
         REGISTER_OUT: render(register_vectors()),
+        GRANT_OUT: render(grant_vectors()),
     }
 
 

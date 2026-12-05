@@ -893,3 +893,31 @@ pub fn plan_hash(
     ]);
     sha256_hex(&canonical(&shown))
 }
+
+#[cfg(test)]
+mod tests {
+    use agentconnect_core::encoding::b64;
+
+    use super::*;
+
+    #[test]
+    fn a_canonical_key_that_isnt_32_bytes_has_no_fingerprint() {
+        // The shape check rules this out before a pin's fingerprint is taken;
+        // the function refuses it on its own too.
+        let short = format!("ac:v0:{}", b64(&[7u8; 31]));
+        assert_eq!(
+            identity_fingerprint(&short),
+            Err("an identity key is 32 bytes".to_owned())
+        );
+        let full = format!("ac:v0:{}", b64(&[7u8; 32]));
+        assert!(identity_fingerprint(&full).is_ok());
+    }
+
+    #[test]
+    fn a_rule_that_isnt_an_object_hashes_as_it_is() {
+        // The store only holds objects; a hash of anything else leaves it whole.
+        let odd = Json::String("x".into());
+        assert_eq!(rule_hash(Some(&odd)), Some(sha256_hex(&canonical(&odd))));
+        assert_eq!(rule_hash(None), None);
+    }
+}

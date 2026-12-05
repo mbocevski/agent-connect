@@ -11,7 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
-use agentconnect_runtime::floor::register::{self, ClientMember, Error, Host};
+use agentconnect_runtime::errors::ApiError;
+use agentconnect_runtime::floor::register::{self, ClientMember, Error, GrantError, Host};
 use agentconnect_runtime::floor::{FLOOR_KIND, Key};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Storage, Tx,
@@ -87,6 +88,8 @@ struct StandIn<'a> {
     outbox: &'a Value,
     calls: Vec<Value>,
     queued: &'a mut u64,
+    /// The send path's refusal of a grant: `[code, message]`.
+    refuse: Option<(String, String)>,
 }
 
 impl StandIn<'_> {
@@ -215,10 +218,39 @@ impl Host for StandIn<'_> {
             pyjson::dumps(&body),
             to,
             FLOOR_KIND,
+            Value::Null,
             ["daemon_control"],
             msg_id
         ]));
         Ok(msg_id)
+    }
+
+    fn queue_grant(
+        &mut self,
+        group_id: &str,
+        body: Json,
+        origin: &str,
+    ) -> Result<String, GrantError> {
+        *self.queued += 1;
+        let msg_id = format!("q{}", self.queued);
+        self.calls.push(json!([
+            "queue",
+            group_id,
+            pyjson::dumps(&body),
+            Value::Null,
+            FLOOR_KIND,
+            origin,
+            ["floor_grant"],
+            msg_id
+        ]));
+        match &self.refuse {
+            Some((code, message)) => Err(GrantError::Refused(ApiError::new(
+                agentconnect_runtime::errors::status_for(code),
+                code,
+                message.clone(),
+            ))),
+            None => Ok(msg_id),
+        }
     }
 }
 
@@ -332,6 +364,7 @@ fn the_register_does_what_the_python_does_step_by_step() {
                         outbox,
                         calls: Vec::new(),
                         queued: &mut queued,
+                        refuse: None,
                     };
                     let result = run(&mut host, op, args)
                         .unwrap_or_else(|e| panic!("scenario {n} step {i}: {e}"));
@@ -344,5 +377,56 @@ fn the_register_does_what_the_python_does_step_by_step() {
             assert_eq!(Value::from(calls), step["calls"], "{at}: calls");
             assert_eq!(rows, expected_tables, "{at}: tables");
         }
+    }
+}
+
+#[test]
+fn a_grant_is_checked_and_queued_as_the_python_does() {
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(testdata("runtime-floor-grant.json")).unwrap(),
+    )
+    .unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() > 100);
+    let none = json!({});
+    let (_dir, store) = open();
+    for (n, case) in cases.iter().enumerate() {
+        let mut queued = 0;
+        let refuse = case["refuse"].as_array().map(|r| {
+            (
+                r[0].as_str().unwrap().to_owned(),
+                r[1].as_str().unwrap().to_owned(),
+            )
+        });
+        let (result, calls) = store
+            .transaction(|tx| {
+                let mut host = StandIn {
+                    tx,
+                    start: &case["start"],
+                    world: &case["world"],
+                    outbox: &none,
+                    calls: Vec::new(),
+                    queued: &mut queued,
+                    refuse,
+                };
+                let group = host.group().to_owned();
+                let got = register::grant(
+                    &mut host,
+                    &group,
+                    case["holder"].as_str(),
+                    case["origin"].as_str().unwrap(),
+                );
+                let result = match got {
+                    Ok(answer) => Value::String(pyjson::dumps(&answer)),
+                    Err(GrantError::Refused(e)) => {
+                        json!({ "error": [e.status, e.code, e.message] })
+                    }
+                    Err(GrantError::Failed(e)) => panic!("case {n}: {e}"),
+                };
+                Ok((result, std::mem::take(&mut host.calls)))
+            })
+            .unwrap();
+        assert_eq!(result, case["result"], "case {n}: {case}");
+        assert_eq!(Value::from(calls), case["calls"], "case {n}: calls");
     }
 }

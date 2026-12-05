@@ -31,6 +31,7 @@ use super::{
     FLOOR_KIND, Facts, Grant, Key, PAST_EPOCHS, Write, WriteKind, facts_of, floor_event,
     floor_write, fold,
 };
+use crate::errors::{ApiError, status_for};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
 use crate::schemas::{MAX_FLOOR_COUNTER, normalize};
@@ -140,6 +141,21 @@ pub trait Host {
     ///
     /// The host's failure.
     fn queue_copy(&mut self, group_id: &str, body: Json, to: Vec<String>) -> Result<String, Error>;
+    /// Queue this instance's grant `body` (`{holder, counter}`, the counter
+    /// set when it is sealed) as `origin` (`human` or `agent`, whose grants
+    /// count against its send rate); returns its msg id. The send path may
+    /// refuse it as it refuses a message.
+    ///
+    /// # Errors
+    ///
+    /// [`GrantError::Refused`] for the send path's refusal, else the host's
+    /// failure.
+    fn queue_grant(
+        &mut self,
+        group_id: &str,
+        body: Json,
+        origin: &str,
+    ) -> Result<String, GrantError>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1325,6 +1341,72 @@ pub fn after_commit(
         h.emit(group_id, "floor_changed", data)?;
     }
     Ok(())
+}
+
+/// Why a grant didn't go out.
+#[derive(Debug, thiserror::Error)]
+pub enum GrantError {
+    /// It was refused: the answer the API gives.
+    #[error("{0}")]
+    Refused(ApiError),
+    /// The register or the host failed.
+    #[error(transparent)]
+    Failed(#[from] Error),
+}
+
+fn refused(code: &str, message: &str) -> GrantError {
+    GrantError::Refused(ApiError::new(status_for(code), code, message))
+}
+
+/// Grant the floor of a `moderated` group to `holder`, or release it
+/// (`None`): queue `control.floor` to the group. Only the effective
+/// moderator or the owner may; the grant is taken when it is sealed
+/// ([`seal`]). `origin` is `human` for the human token, else `agent`. Either
+/// token may grant: a grant triggers nobody. Answers
+/// `{status: "granted", holder, msg_id}`.
+///
+/// # Errors
+///
+/// [`GrantError::Refused`]: `not_found` for a group that isn't active or a
+/// holder that isn't a member, `not_moderated`, `not_permitted`, or the
+/// send path's refusal.
+pub fn grant(
+    h: &mut dyn Host,
+    group_id: &str,
+    holder: Option<&str>,
+    origin: &str,
+) -> Result<Json, GrantError> {
+    if h.group_status(group_id)?.as_deref() != Some("active") {
+        return Err(refused("not_found", "no such active group"));
+    }
+    let facts = now_facts(h, group_id)?;
+    if !matches!(&facts.mode, Json::String(m) if m == "moderated") {
+        return Err(refused(
+            "not_moderated",
+            "the group's floor isn't moderated",
+        ));
+    }
+    if !facts.may_grant(h.me()) {
+        return Err(refused(
+            "not_permitted",
+            "only the effective moderator or the owner grants the floor (SPEC 9.3)",
+        ));
+    }
+    if holder.is_some_and(|who| !facts.identities.iter().any(|m| m == who)) {
+        return Err(refused("not_found", "no such member"));
+    }
+    let text = |s: Option<&str>| s.map_or(Json::Null, |s| Json::String(s.to_owned()));
+    // The counter is the sealing epoch's, set when it is sealed.
+    let body = Json::Object(vec![
+        ("holder".into(), text(holder)),
+        ("counter".into(), Json::Number(0.into())),
+    ]);
+    let msg_id = h.queue_grant(group_id, body, origin)?;
+    Ok(Json::Object(vec![
+        ("status".into(), Json::String("granted".into())),
+        ("holder".into(), text(holder)),
+        ("msg_id".into(), Json::String(msg_id)),
+    ]))
 }
 
 #[cfg(test)]
