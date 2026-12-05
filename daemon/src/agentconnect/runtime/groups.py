@@ -77,6 +77,7 @@ from agentconnect.runtime.engine import (
     ac_identity_key,
     canonical,
     new_msg_id,
+    no_winner_key,
 )
 from agentconnect.store import GroupRow, MemberRow, OutboxRow
 from agentconnect.tasks import cancel_and_wait
@@ -413,6 +414,7 @@ class GroupService:
         e.store.update_group(group_id, policy=policy, epoch=epoch)
         if before is not None and before.epoch != epoch:
             e.freshness.entered_epoch(group_id, epoch)
+            e.store.kv_delete(no_winner_key(group_id))  # a winner came
         self.member_gone(group_id, gone)
 
     def member_gone(self, group_id: str, identities: set[str]) -> None:

@@ -1617,6 +1617,7 @@ class Store:
         "leave_blocked",
         "leave_seen",
         "fork-watch",
+        "no-winner",
         "own-commit-confirmed",
     )
     #: Kept while the group's row stays, for a rejoin's check (SPEC 9.1).
