@@ -1,7 +1,6 @@
 # ADR-013: Re-syncing a member after a queue overflow
 
-- **Status:** Proposed. For the agent-connect team to analyse and answer;
-  nothing here is decided.
+- **Status:** Accepted (2026-12-05).
 - **Date:** 2026-12-02
 - **Deciders:** Marko Bocevski
 
@@ -74,9 +73,9 @@ removed, and it stays as the last resort whatever else is chosen.
 
 ### B. Never drop a handshake message: a reserve for commits
 
-Give handshake messages (commits and proposals) their own room per
-(mailbox, group): a reserve outside the 64 MiB group part, say 8 MiB, that
-application messages can't use. The fan-out queues a handshake message in
+Give handshake messages (commits and proposals) their own room: a reserve
+outside the 64 MiB group part (its size and sharing under "Bounds" below),
+that application messages can't use. The fan-out queues a handshake message in
 the reserve when the group part is full, and drops application messages as
 today. The marker gains a field saying what was lost:
 
@@ -200,7 +199,7 @@ the same instance, with a Welcome to it.
     A group with fewer than `k + 1` identities (every 1:1, with `k = 2`)
     can never collect beacons from `k` others. There, (a) is met through
     the group's anchor when its policy names one (ADR-009's anchored form,
-    `{"anchor": "<group_id>"}`, proposed as an amendment there): the
+    `{"anchor": "<group_id>"}`): the
     instance is fresh in the anchor group and every other instance of this
     group is in the anchor's roster. A small group without an anchor waits
     for the human instead, as in (d). Without this, C would leave every 1:1
@@ -253,12 +252,14 @@ commit (RFC 9420 §12.4.3).
 
 Not proposed.
 
-## Recommendation
+## Decision
 
-1. **B first.** It keeps every check, needs no human and no new message,
-   and turns the common case (only application messages lost) into a gap
-   the member knows about, instead of a rejoin. It is a relay rule and a
-   marker field, and the runtime shows the gap.
+1. **B first:** the handshake reserve of 16 MiB per mailbox, shared fairly
+   by group, with its use counted per committer, and `lost` in the marker.
+   It keeps every check, needs no human and no new message, and turns the
+   common case (only application messages lost) into a gap the member knows
+   about, instead of a rejoin. It is a relay rule and a marker field, and
+   the runtime shows the gap.
 2. **C as the fallback** when handshake messages were lost anyway (the
    reserve filled, or the instance was offline past the TTL), its own send
    was refused for its epoch, and its leaf is still in the group. It
@@ -269,8 +270,14 @@ Not proposed.
 3. **A stays** for an instance the group removed, and for groups whose
    policy or humans want the full rejoin.
 
-Each would be its own issue: B in the relay and SPEC §8.3, then C in SPEC
-§7 and §9.2, core and the runtime.
+## Sequencing
+
+- **B now:** in the relay and SPEC §8.3, with the runtime's gap event in the
+  Python runtime. The Rust port of the runtime carries that event too.
+- **C only in Rust, after ADR-011's phase 2** (the engine), like ADR-010: its
+  SPEC changes, its checks in core and its runtime side aren't built in the
+  Python runtime and ported. Until C exists, a member that lost handshake
+  messages rejoins (A).
 
 ## Settled in review
 
@@ -285,8 +292,6 @@ Each would be its own issue: B in the relay and SPEC §8.3, then C in SPEC
 
 ## Consequences
 
-If accepted:
-
 - **SPEC §8.3:** the handshake reserve with its per-mailbox and
   per-committer bounds, and `lost` in the marker.
 - **SPEC §7:** the `resync_request` envelope kind, and the receivers'
@@ -294,8 +299,9 @@ If accepted:
 - **SPEC §9.2:** the re-sync commit row and the joiner's checks.
 - **SPEC §8.3, already:** the application-message rule names
   `epoch_conflict` for a message outside the grace window, as the
-  reference relay answers, so C's trigger points at a SPEC line. This PR
-  makes that one-line edit; it changes no behaviour.
+  reference relay answers, so C's trigger points at a SPEC line. That
+  one-line edit was made when this ADR was proposed; it changed no
+  behaviour.
 - **ADR-009:** a re-sync marks the group stale until beacons from `k`
   identities known before it, in every group.
 - **The runtime:** shows an application gap as an event. It runs C only
