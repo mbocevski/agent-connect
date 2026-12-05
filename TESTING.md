@@ -396,7 +396,15 @@ scenarios are in `harness/tests/`.
   built once per session (`just build-relay-dev`, which `test-py` and the
   coverage run invoke first; the fixture rebuilds only if the binary is
   missing or older than `relay/src` and `core/src`; `AC_RELAY_BIN` points at
-  a prebuilt one). It runs on a random loopback port with a temporary SQLite
+  a prebuilt one). With a cargo target directory shared between checkouts
+  (`CARGO_TARGET_DIR`), the relay and the directory are built in this
+  checkout's own directory under it, `harness/<checkout>`: cargo names the
+  workspace's artifacts without the checkout's path and reuses one whose
+  sources aren't newer, so a shared one could hand the harness another
+  checkout's relay (`agentconnect_harness.binaries`). The directory is named
+  after the checkout's directory and `just build-relay-dev` prints it; when
+  you remove a worktree, delete its `$CARGO_TARGET_DIR/harness/<checkout>`
+  too, or they pile up. It runs on a random loopback port with a temporary SQLite
   database and is torn down at the end of the session. Daemons run in the
   test process, so coverage measures them directly. Traffic is loopback
   only; there is no docker and nothing sleeps.
