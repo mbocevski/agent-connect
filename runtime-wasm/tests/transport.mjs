@@ -11,11 +11,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
-const [dir, relayBinary] = process.argv.slice(2);
-assert.ok(dir && relayBinary, "usage: transport.mjs <bindings dir> <relay binary>");
+const [given, relayBinary] = process.argv.slice(2);
+assert.ok(given && relayBinary, "usage: transport.mjs <bindings dir> <relay binary>");
+// Against the working directory, as smoke.mjs does.
+const dir = resolve(given);
 const wasm = createRequire(import.meta.url)(join(dir, "agentconnect_runtime_wasm.js"));
 const MAX_BODY = 4 << 20;
 
