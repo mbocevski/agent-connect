@@ -1,0 +1,4 @@
+{
+  "description": "Each kind's anchor check in the Python runtime (KindSpec.match in agentconnect.runtime.trust, ADR-007 Decision 1): the Anchor values and the anchors that can't introduce; and 600 seeded knocks and joins built near a rule's anchor (its pinned identity or fingerprint, a --pinned-only or --or-introduced invite or not, its owner domain with the owner file's check missing, vouching or not, its listing or a neighbour, introductions eligible or not, verified or not, from the human or an agent), each with the rule's kind and fields, the request's verified facts, and what the check found. Written by scripts/gen_trust_vectors.py and recomputed by daemon/tests/test_trust_vectors.py; the Rust runtime checks it (runtime/tests/trust_anchors_vectors.rs).",
+  "suites": ["rust", "python"]
+}
