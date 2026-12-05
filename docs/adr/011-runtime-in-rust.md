@@ -297,7 +297,13 @@ contract.
     it in Node against the relay's own server
     (`runtime-wasm/tests/transport.mjs`). Owner-file fetches
     (`PinnedTransport`) stay native: a browser can't choose the address a
-    request goes to.
+    request goes to. The keystore is in too: `BrowserKeyStore` wraps each
+    secret (AES-GCM, bound to its name) with a non-extractable WebCrypto
+    key kept in IndexedDB, unwraps them into the module's memory when it
+    opens and zeroizes them on close, and writes behind; the browser host
+    connects only once the writes are flushed. A wrapping key gone while
+    wrapped secrets remain is lost state, never made again, and a broken
+    randomness source is refused before a key is made (SPEC §12).
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.

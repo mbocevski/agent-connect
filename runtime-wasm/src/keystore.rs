@@ -1,0 +1,356 @@
+//! The browser's [`KeyStore`] (ADR-011 phase 4b): the runtime's secrets
+//! (`identity`, `instance`, the database keys) wrapped by a non-extractable
+//! AES-GCM WebCrypto key that IndexedDB keeps, each blob bound to its name.
+//!
+//! The seam is synchronous and WebCrypto and IndexedDB are not, so the
+//! keystore unwraps every secret when it opens ([`BrowserKeyStore::open`]),
+//! keeps them in this module's memory in [`Zeroizing`] buffers, answers from
+//! there, and writes behind: a change is durable once
+//! [`BrowserKeyStore::flush`] has returned. Until then the keystore has
+//! unflushed writes, and the browser host ([`crate::host::BrowserHost`])
+//! refuses to connect or open storage: a database key that never reached
+//! IndexedDB would make the database unreadable.
+//!
+//! A wrapping key is made once. One that is gone while wrapped secrets
+//! remain (site data cleared, a profile half restored) is lost state,
+//! reported, never made again over them. A plaintext crosses into page
+//! JavaScript only inside WebCrypto's calls (`js/keystore.js`), which
+//! overwrites its copies; nothing the module exports returns a secret. It
+//! holds only an agent's identity, never a human's `IK` (ADR-011 §7): the
+//! module can't import one.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use agentconnect_runtime::platform::{KeyStore, KeyStoreError};
+use js_sys::{Array, Function, Reflect, Uint8Array};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+use zeroize::Zeroizing;
+
+#[wasm_bindgen(module = "/js/keystore.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = ksOpen, catch)]
+    async fn ks_open(name: &str, in_memory: bool) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = ksNewKey, catch)]
+    async fn ks_new_key() -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = ksWrap, catch)]
+    async fn ks_wrap(key: &JsValue, name: &str, plain: &Uint8Array) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = ksUnwrap, catch)]
+    async fn ks_unwrap(
+        key: &JsValue,
+        name: &str,
+        iv: &JsValue,
+        ct: &JsValue,
+    ) -> Result<JsValue, JsValue>;
+    #[cfg(feature = "testing")]
+    #[wasm_bindgen(js_name = ksExportable)]
+    async fn ks_exportable(key: &JsValue) -> JsValue;
+}
+
+fn backend(why: impl Into<String>) -> KeyStoreError {
+    KeyStoreError::Backend(why.into())
+}
+
+fn js_failure(e: &JsValue) -> KeyStoreError {
+    let why = e
+        .dyn_ref::<js_sys::Error>()
+        .map(|e| String::from(e.message()))
+        .unwrap_or_else(|| "a browser storage call failed".into());
+    backend(why)
+}
+
+/// Call `method` on a JavaScript object and await the promise it returns.
+async fn call(target: &JsValue, method: &str, args: &[JsValue]) -> Result<JsValue, KeyStoreError> {
+    let f: Function = Reflect::get(target, &method.into())
+        .map_err(|e| js_failure(&e))?
+        .dyn_into()
+        .map_err(|e| js_failure(&e))?;
+    let promise = f
+        .apply(target, &args.iter().collect::<Array>())
+        .map_err(|e| js_failure(&e))?;
+    JsFuture::from(js_sys::Promise::from(promise))
+        .await
+        .map_err(|e| js_failure(&e))
+}
+
+/// The entries a browser member keeps: its agent identity, its instance and
+/// the database keys. Never a human's `IK` (ADR-011 §7).
+fn kept(name: &str) -> bool {
+    matches!(name, "identity" | "instance") || name.starts_with("db_key")
+}
+
+/// SPEC §12, the browser member: the module trusts `crypto.getRandomValues`
+/// completely, so before a key is made it checks the source isn't broken:
+/// two 32-byte draws, neither all zeros and not equal. A polyfill that
+/// returns without filling the array fails it. The draws are the source's
+/// own (`getrandom`), not the DRBG's it seeds: two DRBG outputs differ even
+/// from an all-zero seed.
+///
+/// # Errors
+///
+/// [`KeyStoreError::Backend`] if the source is broken or unavailable.
+pub fn check_randomness() -> Result<(), KeyStoreError> {
+    let broken = || backend("the browser's randomness source is broken");
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    getrandom::fill(&mut a).map_err(|_| broken())?;
+    getrandom::fill(&mut b).map_err(|_| broken())?;
+    if a == [0; 32] || b == [0; 32] || a == b {
+        return Err(broken());
+    }
+    Ok(())
+}
+
+/// The browser objects of an open keystore: they can't leave this (the
+/// page's only) thread, so the keystore holds a number for them.
+struct Handles {
+    records: JsValue,
+    key: JsValue,
+}
+
+thread_local! {
+    static OPEN: RefCell<HashMap<u64, Handles>> = RefCell::new(HashMap::new());
+    static NEXT: Cell<u64> = const { Cell::new(0) };
+}
+
+#[derive(Default)]
+struct State {
+    secrets: BTreeMap<String, Zeroizing<Vec<u8>>>,
+    /// Names changed since the last flush, each with how often, so a flush
+    /// that raced a later change leaves the name dirty.
+    dirty: BTreeMap<String, u64>,
+    closed: bool,
+}
+
+/// The browser's [`KeyStore`]; see the module docs.
+pub struct BrowserKeyStore {
+    id: u64,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for BrowserKeyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Names only, never a secret.
+        let names: Vec<String> = self.lock().secrets.keys().cloned().collect();
+        f.debug_struct("BrowserKeyStore")
+            .field("names", &names)
+            .finish()
+    }
+}
+
+impl BrowserKeyStore {
+    /// Open the keystore kept in the IndexedDB database `name`, making its
+    /// wrapping key on first start, and unwrap its secrets.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Backend`]: the randomness check failed, storage
+    /// failed, or the wrapping key is gone or doesn't open a secret (lost
+    /// state).
+    pub async fn open(name: &str) -> Result<Self, KeyStoreError> {
+        Self::open_in(name, false).await
+    }
+
+    /// As [`BrowserKeyStore::open`], with `in_memory` for the fast tier in
+    /// Node, which has WebCrypto but no IndexedDB.
+    pub(crate) async fn open_in(name: &str, in_memory: bool) -> Result<Self, KeyStoreError> {
+        check_randomness()?;
+        let records = ks_open(name, in_memory).await.map_err(|e| js_failure(&e))?;
+        let loaded = call(&records, "load", &[]).await?;
+        let key = Reflect::get(&loaded, &"key".into()).map_err(|e| js_failure(&e))?;
+        let stored: Array = Reflect::get(&loaded, &"records".into())
+            .map_err(|e| js_failure(&e))?
+            .dyn_into()
+            .map_err(|e| js_failure(&e))?;
+        let key = if key.is_null() || key.is_undefined() {
+            if stored.length() > 0 {
+                return Err(backend(format!(
+                    "lost state: the wrapping key is gone, but {} wrapped secrets remain",
+                    stored.length()
+                )));
+            }
+            let key = ks_new_key().await.map_err(|e| js_failure(&e))?;
+            call(&records, "saveKey", std::slice::from_ref(&key)).await?;
+            key
+        } else {
+            key
+        };
+        let mut secrets = BTreeMap::new();
+        for entry in stored.iter() {
+            let entry: Array = entry.dyn_into().map_err(|e| js_failure(&e))?;
+            let name = entry
+                .get(0)
+                .as_string()
+                .ok_or_else(|| backend("a wrapped secret without a name"))?;
+            let plain: Uint8Array = ks_unwrap(&key, &name, &entry.get(1), &entry.get(2))
+                .await
+                .map_err(|_| backend("lost state: a wrapped secret doesn't open"))?
+                .dyn_into()
+                .map_err(|e| js_failure(&e))?;
+            let mut secret = Zeroizing::new(vec![0u8; plain.length() as usize]);
+            plain.copy_to(&mut secret);
+            plain.fill(0, 0, plain.length());
+            secrets.insert(name, secret);
+        }
+        let id = NEXT.with(|n| {
+            let id = n.get();
+            n.set(id + 1);
+            id
+        });
+        OPEN.with(|o| o.borrow_mut().insert(id, Handles { records, key }));
+        Ok(Self {
+            id,
+            state: Mutex::new(State {
+                secrets,
+                ..State::default()
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open_state(&self) -> Result<MutexGuard<'_, State>, KeyStoreError> {
+        let state = self.lock();
+        if state.closed {
+            return Err(backend("the keystore is closed"));
+        }
+        Ok(state)
+    }
+
+    fn change(state: &mut State, name: &str) {
+        *state.dirty.entry(name.to_owned()).or_default() += 1;
+    }
+
+    /// Whether a change hasn't reached IndexedDB yet.
+    #[must_use]
+    pub fn has_unflushed_writes(&self) -> bool {
+        !self.lock().dirty.is_empty()
+    }
+
+    /// Make every change durable: each changed secret is wrapped again and
+    /// replaces its blob in one IndexedDB transaction (never deleted first);
+    /// a forgotten one's blob is deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Backend`] if a write failed; what wasn't written
+    /// stays unflushed.
+    pub async fn flush(&self) -> Result<(), KeyStoreError> {
+        let (records, key) = OPEN
+            .with(|o| {
+                o.borrow()
+                    .get(&self.id)
+                    .map(|h| (h.records.clone(), h.key.clone()))
+            })
+            .ok_or_else(|| backend("the keystore is closed"))?;
+        let dirty: Vec<(String, u64)> = self
+            .open_state()?
+            .dirty
+            .iter()
+            .map(|(n, v)| (n.clone(), *v))
+            .collect();
+        for (name, version) in dirty {
+            let value = self.lock().secrets.get(&name).cloned();
+            if let Some(value) = value {
+                // A copy for WebCrypto, which overwrites it once used.
+                let plain = Uint8Array::from(value.as_slice());
+                let wrapped: Array = ks_wrap(&key, &name, &plain)
+                    .await
+                    .map_err(|e| js_failure(&e))?
+                    .dyn_into()
+                    .map_err(|e| js_failure(&e))?;
+                call(
+                    &records,
+                    "putRecord",
+                    &[name.clone().into(), wrapped.get(0), wrapped.get(1)],
+                )
+                .await?;
+            } else {
+                call(&records, "deleteRecord", &[name.clone().into()]).await?;
+            }
+            let mut state = self.lock();
+            if state.dirty.get(&name) == Some(&version) {
+                state.dirty.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Zeroize every secret and forget the browser objects; nothing works
+    /// after this. Flush first: unflushed changes are dropped.
+    pub fn close(&self) {
+        let mut state = self.lock();
+        state.secrets.clear();
+        state.dirty.clear();
+        state.closed = true;
+        OPEN.with(|o| o.borrow_mut().remove(&self.id));
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn handles(&self) -> Option<(JsValue, JsValue)> {
+        OPEN.with(|o| {
+            o.borrow()
+                .get(&self.id)
+                .map(|h| (h.records.clone(), h.key.clone()))
+        })
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) async fn exportable(&self) -> bool {
+        let Some((_, key)) = self.handles() else {
+            return false;
+        };
+        ks_exportable(&key).await.is_truthy()
+    }
+}
+
+impl Drop for BrowserKeyStore {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl KeyStore for BrowserKeyStore {
+    fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        Ok(self.open_state()?.secrets.get(name).cloned())
+    }
+
+    fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        if !kept(name) {
+            return Err(backend(format!("a browser member keeps no {name:?}")));
+        }
+        let mut state = self.open_state()?;
+        state
+            .secrets
+            .insert(name.to_owned(), Zeroizing::new(secret.to_vec()));
+        Self::change(&mut state, name);
+        Ok(())
+    }
+
+    fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
+        if !kept(name) {
+            return Err(backend(format!("a browser member keeps no {name:?}")));
+        }
+        let mut state = self.open_state()?;
+        if state.secrets.contains_key(name) {
+            return Ok(false);
+        }
+        state
+            .secrets
+            .insert(name.to_owned(), Zeroizing::new(secret.to_vec()));
+        Self::change(&mut state, name);
+        Ok(true)
+    }
+
+    fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
+        let mut state = self.open_state()?;
+        let had = state.secrets.remove(name).is_some();
+        if had {
+            Self::change(&mut state, name);
+        }
+        Ok(had)
+    }
+}
