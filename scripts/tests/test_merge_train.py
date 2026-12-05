@@ -1119,9 +1119,12 @@ def test_the_script_never_calls_a_merge_or_a_bypass_itself() -> None:
         "--admin",
         "--no-verify",
         "update-branch --rebase",
-        "git push",
     ):
         assert banned not in code
+    # The one push is a batch's train branch, never a PR's branch or main.
+    pushes = [line.strip() for line in code.splitlines() if "git push" in line]
+    assert pushes == ['git push "$remote" "HEAD:refs/heads/$name"']
+    assert 'name="train/$(date' in code
 
 
 def test_the_recipe_and_its_docs_exist() -> None:

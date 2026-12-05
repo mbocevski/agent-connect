@@ -75,6 +75,7 @@ just pr [label…] # push branch, open/refresh PR, with labels: just pr skip-cha
 just update-branch <n> # branch behind main or in conflict: signed local rebase + push (never GitHub's Update branch)
 just merge <n>  # the ONLY way to merge: refuses unless every required check is green, then squash-merges (or queues the PR, if main has a merge queue)
 just merge-train <n>... # in order: update-branch if behind, wait for checks, merge (with a queue: no rebase, wait for it to land); stops at the first failure
+just merge-train --batch <n>... # several PRs, one CI run: a train branch tested once, then each PR merged only if what lands is the tested tree
 ```
 
 Testing rules, tiers, coverage thresholds and the harness are in `TESTING.md`.
@@ -151,6 +152,10 @@ Python. Don't use `pip install` or global venvs.
   `changelog.d/README.md` has the format; `just changelog-preview` shows the
   result.
 - Work on a branch and never push to `main`; the pre-push hook refuses it.
+  Never merge with the button on GitHub's page or with a plain `gh pr merge`:
+  GitHub accepts a PR whose green checks ran on an older `main` once the
+  ruleset stops requiring an up-to-date branch, and only `just merge` refuses
+  it.
   Merge only with `just merge <pr>` after CI is green: it squash-merges the PR
   directly, after `just update-branch` if the branch is behind `main` (the
   ruleset requires an up-to-date branch). If the repository has a merge queue

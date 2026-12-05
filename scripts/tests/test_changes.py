@@ -113,6 +113,34 @@ def test_the_generated_docs_are_the_ones_gen_reference_writes() -> None:
     assert written == set(ch.GENERATED_DOCS)
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize(
+    "name",
+    ["docs/r\u00e9.md", 'docs/a"b.md', "docs/tab\tx.md", "docs/back\\slash.md", "r\u00e9.md"],
+    ids=["non-ascii", "quote", "tab", "backslash", "root"],
+)
+def test_a_path_git_lists_in_quotes_runs_everything(tmp_path: Path, name: str) -> None:
+    """`git diff --name-only` puts such a path in quotes, so no rule places it:
+    a document with an unusual name is tested as code, never the other way round."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def git(*args: str) -> str:
+        done = subprocess.run(
+            ["git", *args], cwd=tmp_path, env=env, check=True, capture_output=True, text=True
+        )
+        return done.stdout
+
+    git("init", "-q")
+    (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / name).write_text("x\n", encoding="utf-8")
+    git("add", "-A")
+    listed = git("diff", "--cached", "--no-renames", "--name-only").splitlines()
+    assert len(listed) == 1
+    assert listed[0].startswith('"')
+    assert ran(*listed) == set(JOBS)
+
+
 def test_an_unknown_path_runs_everything() -> None:
     assert ran("brand-new-dir/file.txt") == set(JOBS)
     assert ran("docs/api.md", "mystery") == set(JOBS)
@@ -409,8 +437,14 @@ def _repo(
     return repo
 
 
-def _run(
-    repo: Path, job: str, marker: str, event: str = "pull_request", needs: str = ""
+def _run(  # noqa: PLR0913
+    repo: Path,
+    job: str,
+    marker: str,
+    event: str = "pull_request",
+    needs: str = "",
+    *,
+    ref: str = "",
 ) -> subprocess.CompletedProcess[str]:
     tmp = repo.parent
     env = _clean_env() | {
@@ -420,6 +454,7 @@ def _run(
         "GITHUB_OUTPUT": str(tmp / "output"),
         "SENTINEL": str(tmp / "pr-code-ran"),
         "NEEDS": needs,
+        "GITHUB_REF": ref,
     }
     return subprocess.run(
         ["bash", "-e", "-c", _step(job, marker)],
@@ -515,6 +550,19 @@ def test_ci_ok_is_strict_when_the_base_has_no_script(tmp_path: Path) -> None:
 def test_ci_ok_fails_when_the_base_branch_is_missing(tmp_path: Path) -> None:
     repo = _repo(tmp_path, base_has_script=True, base_ref=False)
     assert _run(repo, "ci-ok", "gate", needs=_needs_json()).returncode != 0
+    assert not _ran_pr_code(repo)
+
+
+def test_ci_ok_on_a_train_branch_gates_with_mains_script(tmp_path: Path) -> None:
+    """A train branch carries pull requests' code: its own copy passes any gate."""
+    repo = _repo(tmp_path, base_has_script=True)
+    train = "refs/heads/train/20260101-000000-1"
+    failing = _run(
+        repo, "ci-ok", "gate", event="push", needs=_needs_json(rust="failure"), ref=train
+    )
+    assert failing.returncode != 0
+    assert "rust: failure" in failing.stderr
+    assert _run(repo, "ci-ok", "gate", event="push", needs=_needs_json(), ref=train).returncode == 0
     assert not _ran_pr_code(repo)
 
 

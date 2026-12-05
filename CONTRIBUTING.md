@@ -84,6 +84,85 @@ tests never run a binary that another checkout built, perhaps one that has since
 been removed: `scripts/clean-workspace-artifacts.sh`); with a queue it rebases
 and pushes nothing and needs no signing key.
 
+With `--batch` (no merge queue), `just merge-train --batch <pr-number>...` tests
+several PRs with one CI run instead of one run each. For up to five at a time
+(`AC_TRAIN_BATCH_SIZE`), each already green on its own head, it:
+
+1. records each PR's head;
+2. builds a train branch, `train/<name>`, in a temporary worktree: `main` plus
+   one signed commit per PR, the squash of that head, with the PR and the head
+   in its message (`Train-PR`, `Train-Head`). The hooks run on these commits as
+   on any other;
+3. pushes it, which starts a `ci` run with every job on it, and waits for that
+   run. The `pre-push` hooks run, the fast tier included; the changelog, docs
+   and README checks are skipped for this push (`SKIP_CHANGELOG`, `SKIP_DOCS`,
+   `SKIP_README`), as CI skips them on anything but a pull request: they are
+   about one PR, a label on it can waive them, and each PR's own run made
+   them;
+4. merges each PR in order with `just merge <pr-number> <train-branch>`.
+
+`just merge` with a train branch is the one way a PR behind `main` merges. It
+refuses unless the train branch's newest `ci` run is a green push run, the PR's
+head is the recorded one, `main` is the batch's start plus exactly the PRs
+before this one, and GitHub's own merge of the PR (`refs/pull/<n>/merge`), built
+on that `main`, has the tree the train branch has for it. GitHub rebuilds that
+merge some time after `main` moves; `just merge` waits for it (up to two
+minutes) and never uses a stale one. So each merge leaves `main` at a tree of
+the tested branch, and the last one at the tree CI ran on. The steps before the
+last were tested as part of the whole, not one by one, as in a merge queue's
+batch; the push to `main` still runs CI on each.
+
+A batch ends early, and the train stops and says which PRs merged and which
+did not, when:
+
+- `main` moves (someone else's merge): nothing more of the batch merges. If it
+  moved during a merge itself, `just merge` says so and exits with status 3:
+  look at the `ci` run of that push to `main` before merging anything else;
+- a PR is pushed to after its head was recorded;
+- a PR conflicts with `main` or with the PRs before it: the ones before it are
+  tested and merged, and it needs `just update-branch`;
+- the train branch's run fails because of something that ran (a run that fails
+  only because a job never got a runner has those jobs run again, up to three
+  times, and stops the train without blaming a PR if they still get none): the
+  batch is split in two and each half tried
+  as a batch of its own, until one PR fails alone. That PR is named with its
+  run and goes back to its owner. After four failed runs
+  (`AC_TRAIN_MAX_RED`) the train stops splitting.
+
+Not every PR can be part of a batch. A train branch's run is a push run of this
+repository, not a pull request's, so the train refuses the whole list, before
+it builds anything, if one of the PRs comes from a fork, is by a bot (Dependabot
+included) or changes a file under `.github/`. Merge those with the train
+without `--batch`, which tests each as a pull request.
+
+With a batch `just merge` prints every check it makes: the train branch's tip
+and its run, the PR's commit and recorded head, where `main` is, GitHub's merge
+of the PR with its parents and tree, and what landed. The train shows those
+lines under each PR.
+
+Never merge with the button on GitHub's page or with a plain `gh pr merge`.
+Once the ruleset no longer requires an up-to-date branch, GitHub accepts a PR
+whose green checks ran on an older `main`; only `just merge` refuses it.
+
+One thing `just merge` can't prevent: a merge by someone else in the moment
+between its check and GitHub's squash, which would leave an untested tree on
+`main`. That is acceptable only because `just merge` is the only way anything
+merges here, by one person or one train at a time; nothing else may merge while
+a batch runs. If it happens anyway, `just merge` finds it right after the merge
+and exits with status 3 and a message that starts with `INCIDENT:` (the train
+repeats it when it stops). Treat that as an incident: whoever runs the train must
+be told at once, nothing else merges, and the `ci` run of that push to `main`
+decides whether `main` is good or needs a revert.
+
+A batch needs a ruleset on `main` that doesn't require an up-to-date branch:
+GitHub would otherwise refuse every PR of it but the first, so the train reads
+the rules first and doesn't start a batch while they do. `just merge` refuses a
+PR behind `main` either way, unless it comes with its train branch.
+
+The train branch is deleted when its batch ends, however it ends, and its run
+saves no cache and uploads no scan results. Code scanning doesn't run on a train
+branch: each PR is scanned on its own head, and `main` after each merge.
+
 A job that never started, cancelled with no runner and no step because GitHub
 had none to give it, doesn't stop the train at once: it re-runs that run's
 unsuccessful jobs (`gh run rerun --failed`), up to three times per wait, and
@@ -105,7 +184,7 @@ a GitHub ruleset on `main`:
 | Changelog fragment added (`changelog.d/`), every fragment well formed | `pre-push` hook and the CI `quick-checks` job, `changelog` step (`scripts/check-changelog.sh`) |
 | Docs changed with mapped code | `pre-push` hook, `just docs-check` and the CI `quick-checks` job, `docs` step (`scripts/check_docs.py`) |
 | Markdown lint, offline link check, prose rules | `pre-commit` hook and the CI `lint` job (rumdl, lychee, Vale) |
-| All required CI checks green, every commit verified on GitHub, title OK, no conflicts, up to date with `main`; then the squash-merge (or, with a merge queue, the PR enters it) | `just merge` (`scripts/merge.sh`) |
+| All required CI checks green, every commit verified on GitHub, title OK, no conflicts, up to date with `main` or part of a tested batch whose tree is what lands; then the squash-merge (or, with a merge queue, the PR enters it) | `just merge` (`scripts/merge.sh`) |
 | Rust and Python dependency licences on the allowlist | `just lint`, the CI `rust` job and the `quick-checks` job's `licences` step, nightly audit (`cargo deny`, `scripts/check_licences.py`) |
 | Container images (relay, directory) free of fixable HIGH and CRITICAL vulnerabilities | CI `image` job and nightly `image-scan` job (Trivy, `.github/actions/scan-image`); not part of `ci-ok`; accepted CVEs in `.trivyignore.yaml` |
 | PR required, `ci-ok` green on the PR and up to date with `main` (and again in the merge queue, if the repository has one), squash-only, linear history, signed commits, no force-push or deletion | GitHub ruleset (`.github/rulesets/main.json`) |

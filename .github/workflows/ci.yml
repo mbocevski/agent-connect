@@ -7,8 +7,15 @@ on:
     # a label added since, and opening a PR with labels (`gh pr create` adds
     # them in a second call, after `opened`) starts one run, not two.
     types: [opened, synchronize, reopened]
+  # A train branch is a batch of pull requests on top of main, pushed by
+  # `just merge-train --batch` (scripts/merge-train.sh): one run tests them
+  # together, with every job, and `just merge` then merges each only if what
+  # lands is the tree this run tested. Only someone who can push to this
+  # repository can start such a run: a push to a fork runs in the fork. It has
+  # the permissions of a pull request's run, saves no cache and uploads no
+  # scan results.
   push:
-    branches: [main]
+    branches: [main, "train/**"]
   # The merge queue builds each pull request on top of main and waits for the
   # required check (`ci-ok`) to report on that commit before it merges.
   merge_group:
@@ -22,10 +29,11 @@ permissions:
 # merges follow each other, and each cancelled the run before it, which was
 # mostly done, so main was never fully verified. A run that is waiting is still
 # replaced by a newer one, so at most one run per merge burst waits behind the
-# one in progress.
+# one in progress. A train branch is pushed once and has a group of its own (its
+# name), so no train's run cancels or replaces another's.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/train/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -128,6 +136,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
+          save-cache: ${{ !startsWith(github.ref, 'refs/heads/train/') }}
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -198,6 +207,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
+          save-cache: ${{ !startsWith(github.ref, 'refs/heads/train/') }}
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -377,8 +387,9 @@ jobs:
         with:
           image: ac-${{ matrix.component }}:ci
           category: image-${{ matrix.component }}
-          # Fork and Dependabot PR tokens cannot write security events.
-          upload: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+          # Fork and Dependabot PR tokens cannot write security events, and a
+          # train branch is deleted when its batch ends: nothing to report on.
+          upload: ${{ (github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/train/')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
 
   # Integration tier (`just test-int`), as two jobs side by side: `stores` runs
   # the ignored relay and directory tests, with Postgres in docker compose;
@@ -402,6 +413,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
+          save-cache: ${{ !startsWith(github.ref, 'refs/heads/train/') }}
       # Only the stores half builds on the host; the demos build inside their
       # image.
       - if: matrix.half == 'stores'
@@ -447,6 +459,13 @@ jobs:
           if [ "$EVENT" = merge_group ]; then
             git cat-file -e "$BASE_SHA^{commit}"
             git show "$BASE_SHA:scripts/changes.py" > "$RUNNER_TEMP/changes.py"
+            python3 "$RUNNER_TEMP/changes.py" gate
+            exit 0
+          fi
+          # A train branch carries pull requests' code: main's gate judges it.
+          if [ "$EVENT" = push ] && [[ "$GITHUB_REF" == refs/heads/train/* ]]; then
+            git rev-parse --verify --quiet "origin/main^{commit}" > /dev/null
+            git show "origin/main:scripts/changes.py" > "$RUNNER_TEMP/changes.py"
             python3 "$RUNNER_TEMP/changes.py" gate
             exit 0
           fi
