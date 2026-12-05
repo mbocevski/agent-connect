@@ -595,8 +595,9 @@ mod tests {
                 json.replacen("\"origin\":\"human\"", "\"origin\":\"robot\"", 1),
                 "origin",
             ),
+            // Not the id's own capitals: one in some 1900 is all digits.
             (
-                json.replacen(&i.instance_id, &i.instance_id.to_uppercase(), 1),
+                json.replacen(&i.instance_id, "000000000000000A", 1),
                 "instance_id",
             ),
             (json.replacen(&i.introduced, "ac:v0:nope", 1), "introduced"),

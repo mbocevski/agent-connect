@@ -332,3 +332,14 @@ fn more_votes_than_admins_are_refused_before_any_signature() {
         Err(bad("too many votes"))
     );
 }
+
+#[test]
+fn every_number_of_a_vote_may_reach_the_i_json_bound() {
+    let max = MAX_SAFE_INTEGER;
+    assert_eq!(check_numbers(max, max, max - 60, max), Ok(()));
+    let over = Err(bad("number out of range"));
+    assert_eq!(check_numbers(max + 1, 1, 0, 60), over);
+    assert_eq!(check_numbers(1, max + 1, 0, 60), over);
+    assert_eq!(check_numbers(1, 1, max + 1, max + 61), over);
+    assert_eq!(check_numbers(1, 1, max - 59, max + 1), over);
+}
