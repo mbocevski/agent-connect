@@ -1,0 +1,340 @@
+//! The outbox (ADR-004): everything this instance is to send, one row per
+//! send, as the Python store (`agentconnect.store`) reads and writes it.
+//!
+//! A row is queued until the relay answers it. Its `kind` says how it is
+//! sent: `app` (an application message sealed when it runs), `commit` (a
+//! commit built from its intent), `proposal`, or `frame` (a relay request
+//! of no group, or one sent as it is). Its `payload` is the JSON the engine
+//! queued, written as `json.dumps` writes it ([`crate::pyjson`]). Once a row
+//! is answered or given up, its payload keeps only its ids
+//! ([`scrubbed`]): never the message, its envelope or its frame.
+//!
+//! A group's rows form its lane ([`lanes`]): they go out in the order they
+//! were queued.
+
+use super::{bad, int, opt_text, t, text};
+use crate::limits;
+use crate::platform::{SqlValue, StorageError, Tx};
+use crate::pyjson::{self, Json};
+
+/// How deep a stored payload's JSON may nest: the inner message's own
+/// bound (SPEC §7.2) and the payload's few levels around it.
+pub const STORED_DEPTH: usize = limits::MAX_DEPTH + 8;
+
+/// A row of `outbox` (`agentconnect.store.OutboxRow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutboxRow {
+    /// Its place in the outbox: a lane's rows go out in this order.
+    pub seq: i64,
+    /// `app`, `commit`, `proposal` or `frame`.
+    pub kind: String,
+    /// The group it sends to, if any.
+    pub group_id: Option<String>,
+    /// What the engine queued, keys in the order stored.
+    pub payload: Json,
+    /// `queued`, `done` or `failed`.
+    pub state: String,
+}
+
+const ROW: &str = "SELECT seq, kind, group_id, payload, state FROM outbox";
+
+fn payload(v: &SqlValue) -> Result<Json, StorageError> {
+    pyjson::loads(text(v, "outbox.payload")?.as_bytes(), STORED_DEPTH)
+        .map_err(|_| bad("outbox.payload"))
+}
+
+fn row(r: &[SqlValue]) -> Result<OutboxRow, StorageError> {
+    Ok(OutboxRow {
+        seq: int(&r[0], "outbox.seq")?,
+        kind: text(&r[1], "outbox.kind")?,
+        group_id: opt_text(&r[2], "outbox.group_id")?,
+        payload: payload(&r[3])?,
+        state: text(&r[4], "outbox.state")?,
+    })
+}
+
+fn rows(tx: &dyn Tx, sql: &str, params: &[SqlValue]) -> Result<Vec<OutboxRow>, StorageError> {
+    tx.query(sql, params)?.iter().map(|r| row(r)).collect()
+}
+
+fn opt(v: Option<&str>) -> SqlValue {
+    v.map_or(SqlValue::Null, t)
+}
+
+/// Queue a row; its `seq`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn enqueue(
+    tx: &mut dyn Tx,
+    kind: &str,
+    group_id: Option<&str>,
+    payload: &Json,
+    now: i64,
+) -> Result<i64, StorageError> {
+    let done = tx.execute(
+        "INSERT INTO outbox (kind, group_id, payload, created_at) VALUES (?, ?, ?, ?)",
+        &[
+            t(kind),
+            opt(group_id),
+            SqlValue::Text(pyjson::dumps(payload)),
+            SqlValue::Integer(now),
+        ],
+    )?;
+    Ok(done.last_insert_rowid)
+}
+
+/// The first queued row, if any.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a row the Python store wouldn't
+/// write.
+pub fn next(tx: &dyn Tx) -> Result<Option<OutboxRow>, StorageError> {
+    let found = rows(
+        tx,
+        &format!("{ROW} WHERE state = 'queued' ORDER BY seq LIMIT 1"),
+        &[],
+    )?;
+    Ok(found.into_iter().next())
+}
+
+/// A lane's name as Python's `str()` makes one of what SQLite answered.
+fn lane(v: &SqlValue) -> Result<Option<String>, StorageError> {
+    Ok(match v {
+        SqlValue::Null => None,
+        SqlValue::Text(s) => Some(s.clone()),
+        SqlValue::Integer(n) => Some(n.to_string()),
+        SqlValue::Real(f) => Some(
+            serde_json::Number::from_f64(*f)
+                .map(|n| pyjson::dumps(&Json::Number(n)))
+                .ok_or_else(|| bad("outbox lane"))?,
+        ),
+        SqlValue::Blob(_) => return Err(bad("outbox lane")),
+    })
+}
+
+/// Every queued row's `seq`, in order, with its lane: the group it sends
+/// to (a frame's own group id when it names one, such as `group.create`
+/// or a proposal), or `None` for a frame of no group (a join, a knock, an
+/// invite's consumption).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn lanes(tx: &dyn Tx) -> Result<Vec<(i64, Option<String>)>, StorageError> {
+    tx.query(
+        "SELECT seq, COALESCE(group_id, json_extract(payload, '$.frame.group_id'), \
+         json_extract(payload, '$.frame.env.group_id')) \
+         FROM outbox WHERE state = 'queued' ORDER BY seq",
+        &[],
+    )?
+    .iter()
+    .map(|r| Ok((int(&r[0], "outbox.seq")?, lane(&r[1])?)))
+    .collect()
+}
+
+/// The row `seq`, if any.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a row the Python store wouldn't
+/// write.
+pub fn get(tx: &dyn Tx, seq: i64) -> Result<Option<OutboxRow>, StorageError> {
+    let found = rows(
+        tx,
+        &format!("{ROW} WHERE seq = ?"),
+        &[SqlValue::Integer(seq)],
+    )?;
+    Ok(found.into_iter().next())
+}
+
+/// The rows in `state`, in order.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a row the Python store wouldn't
+/// write.
+pub fn in_state(tx: &dyn Tx, state: &str) -> Result<Vec<OutboxRow>, StorageError> {
+    rows(
+        tx,
+        &format!("{ROW} WHERE state = ? ORDER BY seq"),
+        &[t(state)],
+    )
+}
+
+/// The state of the latest row that sends `msg_id`, if one is kept.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn state_of(tx: &dyn Tx, msg_id: &str) -> Result<Option<String>, StorageError> {
+    let found = tx.query(
+        "SELECT state FROM outbox WHERE json_extract(payload, '$.msg_id') = ? \
+         ORDER BY seq DESC LIMIT 1",
+        &[t(msg_id)],
+    )?;
+    found
+        .first()
+        .map(|r| text(&r[0], "outbox.state"))
+        .transpose()
+}
+
+/// Python's truth value of a JSON value.
+fn truthy(v: &Json) -> bool {
+    match v {
+        Json::Null => false,
+        Json::Bool(b) => *b,
+        Json::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Json::String(s) => !s.is_empty(),
+        Json::Array(items) => !items.is_empty(),
+        Json::Object(members) => !members.is_empty(),
+    }
+}
+
+/// What an answered row keeps: its ids, never message content
+/// (`_scrubbed`). Its `msg_id`, or its envelope's when it has none (or a
+/// false one), and its frame's type.
+#[must_use]
+pub fn scrubbed(payload: &Json) -> Json {
+    let mut out = Vec::new();
+    let own = payload.get("msg_id").filter(|v| truthy(v));
+    let msg_id = own.or_else(|| match payload.get("env") {
+        Some(env @ Json::Object(_)) => env.get("msg_id"),
+        _ => None,
+    });
+    if let Some(msg_id) = msg_id.filter(|v| **v != Json::Null) {
+        out.push(("msg_id".to_owned(), msg_id.clone()));
+    }
+    if let Some(frame @ Json::Object(_)) = payload.get("frame")
+        && let Some(kind) = frame.get("t")
+    {
+        out.push(("t".to_owned(), kind.clone()));
+    }
+    Json::Object(out)
+}
+
+/// Change row `seq`: its payload, its state, or both. A state other than
+/// `queued` scrubs the payload ([`scrubbed`]): the one given, or else the
+/// one stored.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn update(
+    tx: &mut dyn Tx,
+    seq: i64,
+    payload: Option<&Json>,
+    state: Option<&str>,
+) -> Result<(), StorageError> {
+    let mut payload = payload.cloned();
+    if state.is_some_and(|s| s != "queued") {
+        let current = match payload {
+            Some(p) => p,
+            None => get(tx, seq)?.map_or(Json::Object(Vec::new()), |r| r.payload),
+        };
+        payload = Some(scrubbed(&current));
+    }
+    if let Some(payload) = payload {
+        tx.execute(
+            "UPDATE outbox SET payload = ? WHERE seq = ?",
+            &[
+                SqlValue::Text(pyjson::dumps(&payload)),
+                SqlValue::Integer(seq),
+            ],
+        )?;
+    }
+    if let Some(state) = state {
+        tx.execute(
+            "UPDATE outbox SET state = ? WHERE seq = ?",
+            &[t(state), SqlValue::Integer(seq)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Fail the queued Add of join request `request_id`, if it isn't built
+/// yet (no stored envelope): the request went back to the human, so no
+/// retry may build it. One built may still be accepted by the relay, and
+/// failing it would leave this MLS state out of step with the group's.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn fail_queued_add(tx: &mut dyn Tx, request_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE outbox SET state = 'failed' WHERE state = 'queued' AND kind = 'commit' \
+         AND json_extract(payload, '$.env') IS NULL \
+         AND json_extract(payload, '$.intent.type') = 'add' \
+         AND json_extract(payload, '$.intent.request_id') = ?",
+        &[t(request_id)],
+    )
+    .map(drop)
+}
+
+/// Whether a knock's queued Add is built (its envelope stored): it may be
+/// on its way, and the relay may still take it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn knock_add_built(tx: &dyn Tx, request_id: &str) -> Result<bool, StorageError> {
+    let found = tx.query(
+        "SELECT 1 FROM outbox WHERE state = 'queued' AND kind = 'commit' \
+         AND json_extract(payload, '$.env') IS NOT NULL \
+         AND json_extract(payload, '$.intent.type') = 'knock_add' \
+         AND json_extract(payload, '$.intent.request_id') = ?",
+        &[t(request_id)],
+    )?;
+    Ok(!found.is_empty())
+}
+
+/// Fail the queued ceremony messages of runs a restart ended: they are
+/// never sent. How many.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn drop_queued_sas(tx: &mut dyn Tx) -> Result<usize, StorageError> {
+    let seqs = tx.query(
+        "SELECT seq FROM outbox WHERE state = 'queued' AND kind = 'app' \
+         AND json_extract(payload, '$.sas') IS NOT NULL",
+        &[],
+    )?;
+    for r in &seqs {
+        update(tx, int(&r[0], "outbox.seq")?, None, Some("failed"))?;
+    }
+    Ok(seqs.len())
+}
+
+/// The queued removals of `identity` from `group_id`, of any of its
+/// instances.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a queued commit with no intent,
+/// which the Python store fails on too.
+pub fn queued_removals(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<Vec<OutboxRow>, StorageError> {
+    let mut out = Vec::new();
+    for r in in_state(tx, "queued")? {
+        if r.kind != "commit" || r.group_id.as_deref() != Some(group_id) {
+            continue;
+        }
+        let Some(intent @ Json::Object(_)) = r.payload.get("intent") else {
+            return Err(bad("outbox.payload intent"));
+        };
+        let removal = matches!(
+            intent.get("type"),
+            Some(Json::String(k)) if k == "remove" || k == "remove_instances"
+        );
+        if removal && intent.get("identity") == Some(&Json::String(identity.to_owned())) {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
