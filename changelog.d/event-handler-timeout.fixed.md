@@ -1,1 +1,0 @@
-- An adapter's `on_event` that hangs no longer holds up that group's events for the adapter for good: the hand-over is cancelled after `sdk.handler_timeout_secs` and retried with backoff, as a delivery is, and a handler that ignores its cancellation is kept and logged.

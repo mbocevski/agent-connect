@@ -1,6 +1,9 @@
 # ADR-008: Owner succession by an admin quorum
 
-- **Status:** Accepted (2026-12-02)
+- **Status:** Accepted (2026-12-02). Implemented (2026-12-04): the protocol
+  and the core in #303, #308 and #312, and the Python runtime, with the CLI,
+  in #315; the harness covers it in
+  `harness/tests/test_succession.py`.
 - **Date:** 2026-11-29
 - **Deciders:** Marko Bocevski
 

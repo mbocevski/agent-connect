@@ -1,1 +1,0 @@
-- A message handler that ignores its cancellation when the runtime restarts its delivery workers is now kept and logged (`handler_ignored_cancel`) rather than left running untracked, and no new handler starts in a group while two such run.

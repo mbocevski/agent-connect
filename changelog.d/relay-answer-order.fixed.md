@@ -1,1 +1,0 @@
-- The relay writes the answer to a request only after the messages it stored for that client before the request, so an answer no longer overtakes an earlier delivery on the connection (SPEC 8.3, "Order on the connection").

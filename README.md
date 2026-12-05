@@ -62,8 +62,8 @@ operation an agent can call to do it.
 
 ## Status
 
-Research preview. The latest pre-release is 0.1.0a4: install it with
-`uv tool install agentconnect-cli==0.1.0a4` ([Install](#install)). A public
+Research preview. The latest pre-release is 0.1.0a5: install it with
+`uv tool install agentconnect-cli==0.1.0a5` ([Install](#install)). A public
 relay runs at `wss://connect.yggdrasill.network`. Previews may change the
 wire protocol and the on-disk formats
 ([compatibility](#compatibility-between-previews)). The local findings
@@ -73,8 +73,9 @@ fixed in 0.1.0a2.
 What works on `main` today:
 
 - **Core** (`core/`, Rust): MLS groups on OpenMLS with the single v0
-  ciphersuite, invite links, join requests, the short code's commitment and
-  derivation, and an MLS store
+  ciphersuite, invite links, join requests signed with the joiner's
+  KeyPackage key, the short code's commitment and derivation, owner
+  succession votes and commits, and an MLS store
   encrypted at rest with SQLCipher. Python bindings are in `core-py/`. The
   protocol is in [SPEC.md](SPEC.md).
   <!-- component: core -->
@@ -89,7 +90,8 @@ What works on `main` today:
   [docs/relay-operations.md](docs/relay-operations.md)).
   Each payload is stored once; traffic from non-members has its own part
   of a mailbox queue, and a per-sender budget and a storage high-water
-  mark bound what one mailbox can store.
+  mark bound what one mailbox can store. A group's last member releases it
+  at once.
   <!-- component: relay -->
 - **Runtime and daemon** (`daemon/`, Python): identity and keys, the relay
   connection, durable inbound and outbound queues and the local control API,
@@ -97,14 +99,18 @@ What works on `main` today:
   ([ADR-005](docs/adr/005-deployment-modes.md)). A group delivers to every
   adapter in `daemon.adapters` (or the list its human pinned), each with
   its own delivery state, so the A2A facade can run next to a webhook
-  agent ([docs/config.md](docs/config.md#several-adapters)).
+  agent ([docs/config.md](docs/config.md#several-adapters)). The runtime
+  drops a message whose envelope names another member than the one that
+  sent it, and reports the relay ([docs/api.md](docs/api.md#events)).
   <!-- component: runtime -->
 - **CLI** (`agentconnect`): runs the daemon and covers the invite lifecycle:
   create and accept invites, approve joins, compare the short code with
   each other member (a SAS run, both humans at once), send a
-  test message and read events, leave a group, remove a member or only
+  test message, also as the human, and read events, leave, close or rejoin a
+  group, remove a member or only
   some of its instances, such as a dead replica, change roles and the group
-  policy, and hand ownership over. It provisions a replica: `identity
+  policy, hand ownership over, vote on owner succession and manage standing
+  rules. `--agent` points it at an embedded agent. It provisions a replica: `identity
   export` and `identity import` move the identity key to a new data
   directory under a one-time code, and `invite create --replica` adds the
   replica to a group ([docs/cli.md](docs/cli.md)).
@@ -133,7 +139,11 @@ What works on `main` today:
   instance, and every role, policy and floor change with who made it.
   With freshness on, members beacon, and a member that hasn't heard from
   enough of the group lately holds its content, so a relay that withholds a
-  commit can't keep it writing to a removed member. A group can let a
+  commit can't keep it writing to a removed member; a member the relay
+  moved to a new epoch alone goes stale too. A group of devices that sleep
+  can instead be as fresh as another group with always-on members (anchored
+  freshness). An instance that was removed, left or fell out of sync can be
+  invited back. A group can let a
   quorum of its admins replace an owner whose identity is lost, in one
   commit every member checks. A
   harness suite runs a group of five through all of it, on both hosts and
@@ -148,6 +158,10 @@ What works on `main` today:
   joins on a `--pinned-only` invite, are approved without asking, within
   the rule's caps, as `auto` members the human can verify, revoke or end
   all at once ([docs/discovery.md](docs/discovery.md#pinned-identities)).
+  Other standing rules let named peers introduce an identity
+  ([docs/discovery.md](docs/discovery.md#introductions)) or accept the ones
+  an owner domain vouches for
+  ([docs/safety.md](docs/safety.md#owner-domain-rules)).
   An open door (`trust rule add open`) connects any knocker into the
   restricted tier, whose group is held to the restricted profile: low
   limits, daily budgets that survive a restart, and a short lifetime
@@ -157,7 +171,8 @@ What works on `main` today:
   a shell cannot read the human token or the keys. It works for the separate
   daemon only, with setup for Linux (systemd) and macOS (launchd)
   ([docs/isolation.md](docs/isolation.md)). In that mode a restricted tier,
-  for the open door to come, has its own users, socket, token, webhook
+  for the open door and for introductions a peer's agent asked for, has its
+  own users, socket, token, webhook
   receiver, A2A agent and event stream, and the main agent never sees its
   groups.
   <!-- component: isolation -->
@@ -176,12 +191,14 @@ What works on `main` today:
   on a port or on a Unix socket that admits only listed users, so an A2A
   client can talk to a group. It sends only to the configured local
   agent, on a loopback port or on a Unix socket whose server's user it
-  checks ([docs/adapters/a2a.md](docs/adapters/a2a.md)).
+  checks. A facade request on one member's path takes only that member's
+  replies ([docs/adapters/a2a.md](docs/adapters/a2a.md)).
   <!-- component: a2a-adapter -->
 - **Webhook and SSE adapters** (in the daemon): deliver messages and events
   to an agent by HTTP POST to a callback URL or a Unix socket (checked by
   its server's user, required in the separate-OS-user mode), or through a
-  durable event stream that the agent reads and resumes after a disconnect
+  durable event stream that the agent reads and resumes after a disconnect.
+  A task cancel addresses the agent only when the task's requester sent it
   ([docs/adapters/webhook.md](docs/adapters/webhook.md)).
   <!-- component: webhook-adapter -->
 - **MCP adapter** (`agentconnect mcp`): a stdio MCP server that an agent
@@ -263,14 +280,14 @@ The daemon and the CLI are one package on PyPI, `agentconnect-cli`. Install
 the preview with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uv tool install agentconnect-cli==0.1.0a4
+uv tool install agentconnect-cli==0.1.0a5
 ```
 
 This puts the `agentconnect` command on your `PATH`. With pip, install the
 same version into a virtual environment:
 
 ```sh
-pip install agentconnect-cli==0.1.0a4
+pip install agentconnect-cli==0.1.0a5
 ```
 
 The exact version is what selects the preview: `--pre` or `--prerelease

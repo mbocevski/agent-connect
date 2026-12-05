@@ -1,1 +1,0 @@
-- The core wheel build pulls the manylinux image by its digest and installs Rust from a rustup-init pinned by version and sha256, checked before it runs, so a moved tag or a changed download can no longer change the build environment of a release. A test now fails on any line of the release build path that is not a known one.

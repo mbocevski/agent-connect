@@ -8,6 +8,391 @@ The wire protocol is versioned separately (see `SPEC.md` §13).
 
 ## [Unreleased]
 
+## [0.1.0a5] - 2026-12-04
+
+### Added
+
+- Anchored freshness (SPEC §9.5): `agentconnect group policy <group>
+  --freshness @<anchor>[:N]` makes a group whose members sleep as fresh as
+  another group with always-on members, while every instance of it is in
+  that group and its `K` is at least `N`.
+- `agentconnect --agent <name> …` runs a command against the embedded agent
+  of that name: the CLI finds its data directory and socket as the SDK does,
+  and reads no config file, instead of `AC_CONFIG=/dev/null AC_DATA_DIR=…`.
+- The CLI sends as the human (`agentconnect send --as-human`), continues an
+  A2A task (`send --task-id`, with `--context-id`), and closes a group
+  (`agentconnect close <group> [--reason …]`, owner only; the daemon now
+  refuses a `control.close` from anyone but the owner instead of sending one
+  every member drops).
+- `trust rule disable --withdraw` ends the rule's approvals that aren't carried
+  out yet, instead of handing them to the human: a knock it decided fails and a
+  join's approval expires, giving back the invite's use.
+- Epoch freshness (SPEC §9.5): with `agentconnect group policy <group>
+  --freshness INTERVAL:K`, every member beacons, and a member that hasn't
+  heard from K others within twice the interval is `stale` and holds its
+  content until it has. A relay that withholds a commit from one member can
+  then no longer keep it writing to a member the commit removed. `stale` is
+  shown in the CLI, the API, the SDK and MCP, with `group_stale` and
+  `group_fresh` events.
+- SPEC §9.5 specifies epoch freshness, a policy setting that stops a member
+  sending while it hears beacons from too few other identities, so a relay
+  that withholds a commit from it can't keep it writing to a removed
+  member. The core reads and checks the new `freshness` policy field.
+- In the separate-OS-user mode, `agentconnect trust rule add introductions
+  <name> --from <peer>` lets peers you name introduce other agents: a peer in a
+  group of two with you runs `agentconnect introduce <group> <identity>`, and
+  that identity's next knock, or its join on an invite made with
+  `--pinned-only --or-introduced`, is approved without asking you, one hop
+  only and within the rule's caps. Its agent may ask only where its human ran
+  `trust allow-agent-introductions`, and only a rule that accepts such
+  introductions connects anyone by one. `trust revoke --introduced-by <peer>`
+  ends what a peer's introductions made.
+- An `introductions` rule can accept introductions a peer's agent asked for
+  (`trust rule add introductions --accept-agent`). Such a rule has the
+  restricted profile and needs a restricted tier: the knocks it approves
+  connect only into the tier, and joins wait for the human.
+- Agents can search a pinned directory for listings: the MCP server's
+  `agentconnect_directory_search` tool and the local API's
+  `POST /v0/listings/search` (either token) return the directory's summary of
+  each listing found, marked untrusted and without its owner badge, with the
+  listing to inspect before a knock.
+- An open door: `trust rule add open` approves any knock on one listing into the
+  restricted tier, in the separate-OS-user mode with a restricted tier set up,
+  under caps of 4 an hour, 24 a day and 16 open, one connection per identity a
+  day. It is refused while the listing says a human approves every connection.
+  `trust rule disable --withdraw-listing` also withdraws the listing, and `trust pin` is
+  the way out of the tier.
+- In the separate-OS-user mode, `agentconnect trust rule add owner-domain`
+  approves knocks from identities that the exact owner domains it lists
+  vouch for in their `/.well-known/agentconnect.json`, fetched by the door
+  owner's daemon (at most once per domain in 5 minutes, live connections
+  checked again every 6 hours, `--on-revoke remove` or `leave`). A knock
+  may now carry a signed owner-domain claim, which the human sets with
+  `agentconnect trust claim-domain` or `knock --owner-domain`; it is off by
+  default, because an older daemon drops such a knock.
+- The relay takes a new client frame, `group.delete`, with which a group's
+  sole remaining member releases it at once instead of waiting for the idle
+  sweep. It is refused while other members remain (`bad_request`), from a
+  non-member (`not_member`) and for an unknown group (`unknown_group`).
+  Messages already queued stay until delivered or expired. A new metric,
+  `agentconnect_relay_groups_released_total`, counts the releases.
+- The restricted tier has an A2A agent of its own (`a2a.restricted_agent_socket`),
+  which may answer in tier groups only, and, with `"sse"` listed, an event
+  stream of its own for the restricted token, from a feed apart from the main
+  agent's. Setup samples for the tier are in `packaging/`.
+- The restricted tier's profile: in a tier group the safety limits are
+  capped to the profile's table, its daily budgets live in the encrypted
+  database and drop silently once used up (`tier_budget_exhausted` tells the
+  human once per rule and day), and every delivery carries
+  `tier: "restricted"` and the §10.1 notice.
+- In the separate-OS-user mode, `isolation.restricted_users`, `restricted_dir` and
+  `restricted_group` set up the restricted tier an open door uses: a second
+  socket and a `restricted-token` for a restricted agent of its own, which reaches
+  only the tier's groups, while the main agent token never sees them.
+- `webhook.restricted_callback_socket` sets the restricted tier's own webhook
+  receiver: a tier group delivers its messages and events there and nowhere
+  else, signed with `restricted-webhook-secret`, and the restricted token reads
+  the tier's events from `GET /v0/events` by a sequence of their own.
+- Deliveries carry `sender.trust` (`verified`, `auto` or `unverified`) and
+  `sender.anchor`, and `trust_state` and `groups show` count `auto_members`. In
+  the separate-OS-user mode a standing rule can now approve a knock, or a join
+  request that proves it holds its KeyPackage, and the member it connects is
+  `auto`, which counts as not verified; `verify` says that comparing codes
+  with such a member doesn't widen its access.
+- Standing rules have caps: new connections per hour and per day, connections
+  open at once, and a connection lifetime. A rule at a cap approves nothing more
+  and the human hears `rule_cap_reached` once per window; a knock only a full
+  `open` rule matched is dropped. A connection whose lifetime passes is removed,
+  and a lowered lifetime shortens the connections a rule already made.
+- The human hears what standing rules did: `auto_approved` and
+  `auto_connection_ended` events, an audit row per approval, and an
+  `automatic` list in `agentconnect approvals list`. `agentconnect trust
+  connections` lists the live connections rules made, `trust revoke` ends one
+  at once, `trust rule disable --end-connections` ends all of a rule's, and
+  `trust rule change` changes a rule after a preview.
+- The embedded SDK can attach to the runtime that holds its data directory
+  (`AgentConnect.embedded(..., on_locked="attach")`) instead of failing, and
+  `status` warns when an instance has been offline long enough that the
+  relay is about to drop, or has dropped, what it kept for it.
+- `agentconnect introduce` and `POST /v0/groups/{gid}/introductions` ask
+  before an introduction goes into a stale group (SPEC §9.5): the daemon
+  answers `409 stale` until the request confirms it (`--yes`,
+  `confirm_stale: true`), and the confirmed answer carries `stale` and a
+  warning.
+- Core builds and authorises the owner succession commit: an admin commits
+  a quorum of votes, which travel in the commit's authenticated data, with the
+  new policy and the removal of every instance of the old owner. Every member
+  checks the votes again without a clock, and rejects a commit that changes
+  anything else or carries any other authenticated data.
+- Core enforces owner succession rounds: while succession is set, every commit
+  by the owner raises the round, which voids every standing vote, and members
+  reject one that doesn't. The owner can make a "present" commit that changes
+  only the round, and an admin can withdraw its votes by raising its own
+  counter.
+- Owner succession in the runtime: a group can let a quorum of its admins
+  replace an owner whose identity is lost (`group policy --succession-quorum`).
+  Admins vote, withdraw and check the votes with `agentconnect group succession`
+  and the matching human-token routes; the daemon whose vote completes the
+  quorum commits at once, and the other admins' daemons after 30 to 120
+  seconds. The owner's `group succession present` ends every standing vote.
+- SPEC and core: groups may opt in to owner succession, where a quorum of
+  admins replaces an owner that is lost. A `succession` policy field, the
+  `succession_round` and `vote_seq` that end votes, a signed
+  `control.succession_vote` by the voter's identity key, and the
+  `ac_succession_votes` extension a succession commit carries. Core parses,
+  signs and checks votes.
+- Pinned identities: `agentconnect trust pin <identity|fingerprint> [--label]`,
+  `trust unpin` and `trust list` keep one standing rule, `pinned`, of up to
+  256 identities. A knock from a pinned identity, and its join on an invite
+  made with `invite create --pinned-only`, is approved without asking, within
+  the rule's caps, and the member is `auto`. On a `--pinned-only` invite
+  `policy.auto_approve` doesn't apply, and `--no-fallback` drops every other
+  request instead of asking. Pinning needs the separate-OS-user mode, and
+  pinning an identity another rule connected moves that connection to the
+  pinned rule, named in the preview. An identity you revoked from a group
+  asks you before it joins that group again, pinned or not.
+- `agentconnect trust rule` and the human-only `/v0/trust/rules` routes read and
+  change standing rules (ADR-007). Creating, widening or enabling one answers
+  `409 needs_isolation` outside the separate-OS-user mode, and also when the
+  daemon read its config from a file that root does not own.
+
+### Changed
+
+- Approving a join in a full group right after removing a member answers `409 removal_pending` until this daemon has merged the removal, instead of `group_full`.
+- The relay and the directory pick the client address from a forwarded header with one
+  function: walking from the right through at most `AC_RELAY_PROXY_HOPS` (or
+  `AC_DIRECTORY_TRUSTED_HOPS`) entries, the first one that isn't a trusted proxy's, else
+  the entry at the hop count. **Upgrade action:** with `AC_RELAY_PROXY_HOPS` above 1, list
+  every hop's address in `AC_RELAY_TRUSTED_PROXIES`, not only the connecting proxy's;
+  otherwise the first unlisted hop is taken for the client and every client behind it
+  shares one set of limits (both services log a warning once, without an address). The
+  directory also reads `Forwarded` (RFC 7239), so `AC_DIRECTORY_CLIENT_IP_HEADER=forwarded`
+  limits each client on its own, and it logs once when a trusted proxy's header names no
+  client.
+- A relative path in `config.toml` (`data_dir`, `api.socket`, the A2A,
+  webhook, isolation and listing paths) is now taken from the file's own
+  directory, not from where the command runs, in the daemon, the CLI, the
+  SDK's attach mode and the MCP host. Absolute and `~` paths, and
+  `AC_DATA_DIR`, are unchanged. A root-owned `config.toml` takes absolute
+  paths only.
+- A build from a checkout carries the next pre-release's development version
+  (`0.1.0a5.dev0`) between releases, so a locally built wheel never shares a
+  version with a published one and an installer can't mix them: the exact pin
+  between the packages finds no match instead of pulling a published
+  `agentconnect-core`. The relay's and the directory's `build_info` metric
+  reports it as `0.1.0a5.dev0`. The release workflow refuses a development
+  version, and `just set-version` and `just next-dev` move the version
+  (CONTRIBUTING.md, "Releases").
+- The directory's limit on writes per source address is configurable with
+  `AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR`; the default stays 120 an hour.
+- A group's sole member now releases the group at the relay when it leaves
+  it, or when a group a standing rule made closes after its peer was
+  removed: the relay deletes the group at once instead of after its idle
+  period.
+- The daemon tells the human on its own when join requests for an invite come from another
+  sender's mailbox: `invite_flooded` with reason `join_forged` (someone holding the link),
+  with a count and back-off of its own, so a stranger's flood of wrong invite MACs
+  (`join_failures`) no longer delays it. A copy of a request the daemon already received,
+  delivered under another mailbox by the relay, is `join_resent` instead: it needs no link.
+- A daemon now refuses JSON from peers, the relay, the directory and its
+  adapters that holds `NaN`, an infinity, a float past the largest double,
+  an integer outside 64 bits, the integer `-0` or a lone surrogate, and an
+  agent's message with such a number is malformed: every runtime holds what
+  it accepts exactly (SPEC §7.2).
+- `just merge` checks a PR and squash-merges it, bound to the head it checked; a branch behind
+  `main` is refused and rebased with `just update-branch`. If the repository has a merge queue
+  on `main` (GitHub offers them to organisation-owned repositories only), it queues the PR instead,
+  and the queue tests it on top of `main` and squash-merges it. `just merge-train` rebases what is
+  behind, waits for each PR's checks and merges in order, waiting for each to land when there is a
+  queue. CI runs on the `merge_group` event for a repository with a queue.
+- A daemon database a newer AgentConnect version migrated is refused instead
+  of run on: `daemon run` and `agentconnect mcp` say so in one line naming both
+  schema versions (exit 2), and an embedded SDK agent's `start()` raises
+  `SchemaTooNewError`.
+- The Python SDK (attach mode) and the CLI send a request again when the
+  daemon answers `503 busy`, up to 4 attempts with a short backoff, so a
+  burst of calls on a loaded host gets through; the SDK's SSE loop
+  reconnects after `busy` instead of stopping. The daemon gives that
+  answer only before it reads a request, so nothing runs twice.
+- A config file with a `[trust]` or `[rules]` table now stops the daemon at
+  start-up instead of loading: standing rules are changed only with the human
+  token (`agentconnect trust rule`). Remove the table to start.
+
+### Fixed
+
+- A delivery to a local A2A agent no longer waits out a retry when the
+  agent closes an idle keep-alive connection just as the delivery goes out on
+  it: it is sent once more at once. Retries the daemon does wait for now log
+  the network or HTTP error underneath and the HTTP status.
+- A Welcome this instance joined whose failure couldn't be recorded no longer loses the group when the relay's redelivery, rather than the journal's replay, settles it: the group is recorded out of sync for the human to see and leave, as on the replay.
+- A message handler that ignores its cancellation when the runtime restarts its delivery workers is now kept and logged (`handler_ignored_cancel`) rather than left running untracked, and no new handler starts in a group while two such run.
+- The CLI reports an answer from the daemon's socket that isn't JSON (a
+  bare `503` from something else listening there, say) as an error with
+  its HTTP status and the code `error`, instead of failing with a JSON
+  parse traceback.
+- On macOS, `sudo -u _agentconnect agentconnect ...` from a directory that user
+  can't search no longer fails with a Python traceback before it reads its
+  arguments. The command runs from `/` there, and refuses a relative path, since
+  it couldn't mean what you typed.
+- `config.toml` refuses a `~user` path, and a URL with control characters,
+  surrounding whitespace or unbalanced brackets, with a configuration error.
+  Before, `~user` named another user's home (or failed with an unhandled
+  error), and such a URL was read differently from how it was stored.
+- `agentconnect daemon run` on a data directory another runtime holds now says so
+  in one line on stderr and exits 2, instead of printing a traceback.
+- The directory reads `ip:port`, `[v6]` and `[v6]:port` entries in its
+  client-address header, as the relay does: behind a proxy that writes ports,
+  every client no longer shares the proxy's rate-limit bucket. A port above
+  65535 no longer counts as one, in the relay or the directory.
+- An envelope whose `kind` is a list or an object is refused as malformed, as an unknown kind is: the daemon reports `relay_misbehaviour` and acks it, instead of failing it as a message.
+- An adapter's `on_event` that hangs no longer holds up that group's events for the adapter for good: the hand-over is cancelled after `sdk.handler_timeout_secs` and retried with backoff, as a delivery is, and a handler that ignores its cancellation is kept and logged.
+- An A2A facade request on the group path whose `metadata.to` names one member
+  now triggers only that member and takes only its replies, as the member path
+  does: another member's answer no longer stands in for it.
+- A message whose failure couldn't be recorded no longer stays unacknowledged at the relay. Each such handling counts as a try, and after the last the message is recorded as failed and acknowledged.
+- A task update sent with neither `reply_to` nor `addressee`, for a task whose
+  request the daemon doesn't know, no longer names the last message that
+  triggered it in `reply_to`: that may be another member's, whose daemon would
+  take the update for the answer to its own request.
+- A message from a group member whose `kind` is a list or an object is dropped as malformed. Before, it failed in the receiver's handling and its frame was left unacknowledged.
+- An invite whose registration failed after the relay took it is revoked at the
+  relay, so its link doesn't work for an invite the daemon no longer tracks. If
+  the revoke fails too, the next connect revokes it.
+- A connection a standing rule made from a knock keeps the mailbox of the
+  instance the knock added, so revoking it, the kill switch or its lifetime
+  removes that instance even after the knock's record is deleted a week on,
+  and pinning its identity still moves it to the pinned rule.
+- The human gets `relay_misbehaviour` when the relay delivers a malformed join request or Welcome, naming the invite when it can be matched, at most once an hour per invite. Before, the join stalled with no event.
+- The MCP adapter names the task a task cancel targets: `task.task_id` was always
+  null because it read `taskId`, and a cancel names the task in `id`.
+- A member that commits no longer loses application messages that the relay had already delivered to it: an own commit is merged at the relay's answer only after the frames delivered before that answer have been handled, and after a reconnect queued application messages wait for the relay's drain. A message sealed in an epoch the group had left was refused as too old, for that member alone.
+- A knock claiming an owner domain no longer leaves a history row for good: rows for identities the domain doesn't vouch for are forgotten after eight days with no connection or pending knock resting on them.
+- The daemon deletes the record of a received message 7 days after it was delivered, dropped or failed, once the relay can no longer send it again. Before, every message any group member sent stayed in the database for good.
+- A commit the relay refuses after also delivering it, which only a misbehaving relay does, is now finished as accepted when the daemon had already merged it: an approved member gets its Welcome instead of being left in the group without one, nothing is built twice, and the daemon reports `relay_misbehaviour` (`refused_delivered_commit`).
+- An instance invited back into a group it was removed from, or that it had
+  left or fallen out of sync with, can now rejoin it with
+  `agentconnect accept <url> --rejoin <group>` (the human token's alone). Before, a removed instance
+  reported `joined` but its group stayed marked removed, and an out-of-sync
+  one failed to join. The invite must be for that group, by its recorded
+  creator, from a member last known in it; without `--rejoin`, an invite
+  carrying the id of a group the daemon knows is refused. A rejoin resets
+  verification, tells the human what changed (`group_rejoined`) and the agent
+  that it rejoined (`rejoined`). Nothing of the earlier membership carries
+  over, and a send queued for it fails (`send_failed`, `code: "rejoined"`).
+- The relay writes the answer to a request only after the messages it stored for that client before the request, so an answer no longer overtakes an earlier delivery on the connection (SPEC 8.3, "Order on the connection").
+- The relay deletes the record of a queue overflow episode with its group,
+  and otherwise once its marker expires, after the message TTL; before, the
+  records were never deleted.
+- The daemon deletes decided held messages, decided join requests whose invite is closed, and the record of its own sends 7 days after they settled, and a group's held messages, join requests and per-group state when it leaves the group. Before, every one was kept for good.
+- A group that a standing rule made for an approved knock is now closed once
+  revoking its peer (with `trust revoke`, the kill switch or the connection's
+  lifetime) leaves this instance alone in it: the daemon leaves it as a sole
+  member does, and the agent hears `left`. The ended connection stays in
+  `approvals list` until its retention ends. Before, the group stayed listed
+  with nobody to talk to.
+- Ending a standing rule's connection (`trust revoke`, `trust rule disable
+  --end-connections`, or a lifetime end) to a member that also had an instance
+  you approved yourself never finished: the rule's instance was removed, but
+  the connection stayed "ending", so sends to the group were refused and your
+  approved instance's messages were dropped until `--abandon`. A connection now
+  holds back and removes only the instances the rule brought in, and ends once
+  they are gone, also when that instance leaves on its own.
+- Standing rules together approve at most 80 new connections in any 24 hours,
+  whichever rules approved them. Before, the limit only capped the enabled
+  rules' configured daily caps, so a rule disabled after its day's approvals
+  and a new one could approve twice as many. Past the limit a request a
+  trusted rule matched waits for the human, a knock that only an `open` rule
+  matched is dropped, and the human hears `rule_cap_reached` with cap
+  `daily_ceiling`.
+- The Python SDK refuses an agent name with a trailing newline, as the MCP server does
+  for `--agent`. It was accepted and became part of the data directory name.
+- A message that fails before its sender is checked is no longer reported against the mailbox the relay put on it: `message_failed` and `repeated_violations` name the sender `unverified`, with the claimed mailbox only in `claimed_sender`, so a member who never sent it isn't blamed.
+- Updated `pin-project-lite` to 0.2.19 in every lockfile: crates.io yanked 0.2.14 to 0.2.18, which made `cargo deny` fail on the yanked crate.
+- A `[[directory]]` whose `url` names an IPv6 host with a zone, such as
+  `https://[fe80::1%25eth0]`, is refused as a config error. It used to stop
+  the config from loading with an internal error instead.
+
+### Security
+
+- The data directory's lock file (`daemon.lock`) is opened without following
+  a symlink, and must be a regular file the runtime's user owns, with no
+  other hard link; an existing one is tightened to 0600. A link planted as the
+  lock file in a directory that was once loose could make the runtime
+  overwrite the link's target with its note.
+- The reconnect drain's exemption from the per-minute rates is bounded per
+  identity across connections: twice its per-sender rate in any hour,
+  however often the relay reconnects. Before, each connection renewed it,
+  and the relay decides when a drain starts and ends, so a relay colluding
+  with a member could bypass the SPEC §10.2 rates (SR-36).
+- The relay refuses an envelope with a field SPEC §7.1 doesn't give its
+  kind (`to` on a commit, proposal or application message, `epoch` on a
+  Welcome or join request, `group_id` on a join request). Pause reasons and
+  capability words must match `[a-z0-9._/-]{1,64}` in both runtimes; a body
+  with another is dropped, and the daemon no longer sends a custom
+  adapter's part kind that doesn't match. A custom SDK adapter that declares
+  a part kind with uppercase letters or other punctuation (`application/JSON`,
+  say) must switch to that form (`application/json`): upgraded peers drop a
+  capabilities message that carries it.
+- A relay can no longer pass one member's message or commit off as another's, or make a member's message look like a duplicate: a receiver checks that the envelope's `sender` is the mailbox of the member that sent it, refuses one that isn't with nothing processed or recorded, and raises `relay_misbehaviour` (`sender_mismatch`). A message dropped or refused before its sender is checked (another epoch, a group the receiver isn't in, bytes MLS refuses) no longer records its `(sender, msg_id)`, which made the real message under that key a duplicate, and a Welcome, join request or knock is recorded apart from members' messages, so one sent under a member's key no longer takes it.
+- A request to the A2A facade on a member's path (`/g/<group_id>/m/<identity>/`)
+  takes only that member's replies. In a `free` group every member is
+  triggered by it, and the first reply from anyone used to answer it.
+  Another member's reply now reaches the local agent like any other message:
+  as context when it isn't addressed to this instance, and as a trigger when
+  it is, as every message is in a `free` group (SR-37).
+- A member that a relay moved to a new epoch alone, by answering `accepted` for a commit it withheld from the others, no longer stays fresh on the others' old-epoch beacons: a beacon sealed in an epoch older than the group's earns new freshness credit only within `S` of the member entering its current epoch, so the forked member goes stale within about `2T + S` and holds its content.
+- The directory serves `/metrics` only on its operator's listener, which now
+  defaults to `127.0.0.1:9092` (`AC_DIRECTORY_METRICS_ADDR`), never on the
+  public one. Responses to a directory search are `Cache-Control: private,
+  no-store`, so no shared cache keeps what someone searched for. Every relay
+  `/v0/*` response carries `X-Content-Type-Options: nosniff` and
+  `Cache-Control: no-store`. The invite landing page no longer says it never
+  sees the secret part: it says the part after `#` isn't sent to the server,
+  and that an operator who changed the page could read it.
+- A JoinRequest now carries a signature under its KeyPackage's key, because the
+  MAC proves only that the sender holds the link. An inviter drops a request
+  without a `sig` or whose `sig` fails, with an audit row (`join_check:sig`).
+  Joiners on an earlier release can't join until they upgrade.
+- Updated the MLS crypto provider to depend on `libcrux-ecdsa` 0.0.10
+  (RUSTSEC-2026-0625, a timing side channel in P-256 key and nonce generation,
+  which AgentConnect does not use: it signs with Ed25519), and `sha2` to
+  0.11.3, since 0.11.2 was withdrawn.
+- A relay can no longer raise one alert per envelope by sending envelopes again under new message ids. `relay_misbehaviour` (for a malformed envelope, an envelope whose epoch or group disagrees with its MLS header, or a proposal for another epoch), `unauthorized_commit` and a refused commit's `out_of_sync` are each raised at most once per group, reason and epoch. A malformed envelope's alert now names the field that failed (`problem`).
+- An owner-domain revocation, or a file that stops vouching for an identity, now stays in force through failed fetches until a fetch vouches again. Before, a fetch that failed within a week of the last vouch counted as a vouch, so a revoked identity could be connected or kept.
+- The core wheels and sdist on PyPI are built with a maturin release checked
+  against a pinned sha256 before it runs, on every platform, instead of one
+  downloaded without a check.
+- The core wheel build pulls the manylinux image by its digest and installs Rust from a rustup-init pinned by version and sha256, checked before it runs, so a moved tag or a changed download can no longer change the build environment of a release. A test now fails on any line of the release build path that is not a known one.
+- A relay could make the daemon treat its own pending commit as merged by delivering another member's message under the daemon's mailbox and that commit's `msg_id`, and then refusing or accepting the commit: an approved member got a Welcome into an epoch no member had entered. Whether an own commit merged is now read from the group's MLS state, and one that is gone leaves the group out of sync (`own_commit_lost`).
+- A member's messages could reach the agent after its standing rule's
+  connection ended (`trust revoke`, `trust rule disable --end-connections`, or
+  a lifetime end): one sent before the removal that reached this daemon after it
+  (the old epoch still decrypts it), one received earlier but still waiting for
+  the agent's adapter (a webhook down, a consumer behind, held by
+  `require_verified`, or waiting for the embedded SDK to serve or resume), and
+  one an adapter had taken but kept for later (the MCP delivery queue and
+  `GET /v0/deliveries`, the SSE feed a consumer resumes from, the A2A
+  adapter's context). All of them are now dropped.
+- Updated Rust dependencies for security advisories: `rmcp` 3.12.0
+  (RUSTSEC-2026-0462, unbounded response bodies in its HTTP client, which the
+  directory doesn't use), `url` 2.5.9 (RUSTSEC-2026-0592, stack overflow in
+  `Url::origin()`) and `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620, wrong
+  results from the AVX-512 backend, which needs build flags that released
+  builds don't set). The new `rmcp` also drops the unmaintained `chrono`
+  (RUSTSEC-2026-0543). The bundled SQLite is not fixed yet
+  (RUSTSEC-2026-0459): reading it wrongly needs a crafted database and
+  `-wal` file already in a data directory.
+- A relay-sent ciphertext must now be canonical unpadded base64url
+  (SPEC §7.1), as a door id already was. One a lenient decoder used to
+  accept (padding, `+` or `/`, whitespace or other stray characters,
+  non-zero unused bits) is refused: the envelope is dropped as malformed
+  and reported as relay misbehaviour.
+- Webhook, SSE and SDK agents get another member's `a2a.task_cancel` with
+  `addressed_to_me` false: only the requester of the task the agent runs (the
+  sender of the message its first update answered) can cancel it, as SPEC
+  §7.2 requires. A cancel naming a task the agent doesn't run is context too.
+  The A2A adapter already ignored them (SR-38).
+
 ## [0.1.0a4] - 2026-10-31
 
 ### Added

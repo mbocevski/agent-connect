@@ -1,1 +1,0 @@
-- A Welcome this instance joined whose failure couldn't be recorded no longer loses the group when the relay's redelivery, rather than the journal's replay, settles it: the group is recorded out of sync for the human to see and leave, as on the replay.
