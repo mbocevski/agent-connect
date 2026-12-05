@@ -2721,7 +2721,7 @@ def _before_core_calls(
     ``client.process``, with the MLS header peek answering ``head`` (``None``:
     it fails), recorded by a stand-in engine."""
     import asyncio  # noqa: PLC0415
-    from types import SimpleNamespace  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
     from unittest import mock  # noqa: PLC0415
 
     import agentconnect_core as ac  # noqa: PLC0415
@@ -2760,7 +2760,11 @@ def _before_core_calls(
     def record_inbox(_s: str, _m: str, _g: Any, state: str, _now: int) -> None:
         calls.append(f"record_inbox:{state}")
 
+    async def mark_out_of_sync(_g: str, reason: str, *, cause: str | None = None) -> None:
+        calls.append(f"out_of_sync:{reason}:{cause}")
+
     engine = SimpleNamespace(
+        mark_out_of_sync=mark_out_of_sync,
         _malformed=malformed,
         _rejected=rejected,
         _ack=ack,
@@ -2772,6 +2776,7 @@ def _before_core_calls(
         _finish=finish,
         store=SimpleNamespace(record_inbox=record_inbox),
     )
+    engine._dropped_before_core = MethodType(Engine._dropped_before_core, engine)
     group = SimpleNamespace(group_id=env["group_id"], epoch=core_epoch)
     with mock.patch.object(ac, "peek_header", peek):
         asyncio.run(Engine._on_group_message(cast("Engine", engine), cast("Any", group), env))
@@ -2953,7 +2958,7 @@ def finish_vectors() -> list[dict[str, Any]]:
     return cases
 
 
-def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:
+def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:  # noqa: PLR0915
     """The calls ``Engine._effects`` makes for one case, and the state it
     returns, recorded by a stand-in engine answering from the case."""
     import asyncio  # noqa: PLC0415
@@ -3053,6 +3058,12 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:
         _journalled_by_an_older_daemon=lambda _k: False,
     )
     engine._record_done = MethodType(engine_module.Engine._record_done, engine)
+
+    async def heard(_group: Any, mailbox: str, epoch: int, *, replayed: bool) -> None:
+        calls.append(f"heard:{mailbox}:{epoch}:{replayed}")
+
+    engine.forks = SimpleNamespace(heard=heard)
+    engine._count_message = MethodType(engine_module.Engine._count_message, engine)
     group = SimpleNamespace(group_id="g", policy={})
     event = case["event"]
     env = {"sender": "s", "msg_id": "m", "epoch": case["env_epoch"]}
@@ -3077,7 +3088,7 @@ def effects_vectors() -> dict[str, Any]:
         "kind": "a2a.message",
         "hop": 2,
         "body": {"text": "x"},
-        "sender": {"identity": "ac:v0:p"},
+        "sender": {"identity": "ac:v0:p", "mailbox_id": "mb"},
     }
     close = {**delivery, "kind": "control.close", "body": {"reason": "r" * 250}}
     close_no_reason = {**delivery, "kind": "control.close", "body": {"reason": 5}}
@@ -3112,7 +3123,11 @@ def effects_vectors() -> dict[str, Any]:
                         event = {
                             "type": "application",
                             "epoch": 1,
-                            "sender": {"identity": "ac:v0:p", "instance_id_hex": "00"},
+                            "sender": {
+                                "identity": "ac:v0:p",
+                                "instance_id_hex": "00",
+                                "mailbox_id": "mb",
+                            },
                             "plaintext": "héllo",
                         }
                         if replayed:
@@ -3134,7 +3149,7 @@ def effects_vectors() -> dict[str, Any]:
                 "type": "application",
                 "epoch": 2,
                 "plaintext": "x",
-                "sender": {"identity": "p"},
+                "sender": {"identity": "p", "mailbox_id": "mb"},
             },
             "env_epoch": 1,
             "max_turns": 20,
