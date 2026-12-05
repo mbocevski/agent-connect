@@ -25,6 +25,10 @@
 //! store's tables through the storage seam, typed, one table at a time as
 //! each path is ported.
 //!
+//! Floor control (phase 2e): [`floor`], the rules every member of a
+//! `moderated` group computes the same, and whom a message triggers
+//! (`agentconnect.runtime.floor`).
+//!
 //! Discovery (phase 2f): [`directory`], the requests to a pinned directory
 //! and what its answers mean (`agentconnect.directory_client`);
 //! [`ownerfile`], the checks on an answer from a host that untrusted text
@@ -82,6 +86,7 @@ pub mod data_dir;
 pub mod delivery;
 pub mod directory;
 pub mod errors;
+pub mod floor;
 pub mod identity;
 pub mod limits;
 pub mod listing;

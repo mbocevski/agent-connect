@@ -34,6 +34,8 @@ extend-exclude = [
     "testdata/runtime-listings.json",
     "testdata/runtime-drafts.json",
     "testdata/runtime-owner-domains.json",
+    # Random identities and hints (scripts/gen_floor_vectors.py).
+    "testdata/runtime-floor-rules.json",
     "testdata/data-dir/",
     "testdata/identity-export.json",
     "core/fuzz/Cargo.lock",
