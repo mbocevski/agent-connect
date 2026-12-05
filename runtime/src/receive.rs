@@ -92,10 +92,19 @@ pub enum BeforeCore {
     Malformed,
     /// Its MLS header doesn't parse: the core refused it.
     Rejected,
-    /// Its envelope disagrees with its header (the reason), and it isn't a
-    /// commit: acked with no inbox row, and `relay_misbehaviour`
-    /// ([`header_cause`]).
-    Dropped(&'static str),
+    /// Its envelope disagrees with its header, and it isn't a commit or the
+    /// kinds disagree (`kind_mismatch`): acked with no inbox row, and
+    /// `relay_misbehaviour` ([`header_cause`]).
+    Dropped {
+        /// Why: the mismatch.
+        reason: &'static str,
+        /// A `commit` envelope at this instance's epoch whose content is
+        /// no commit (`kind_mismatch`): the relay accepted it as one and
+        /// moved on, and no member can merge it, so the group is also marked
+        /// out of sync (`kind_mismatch`, [`kind_mismatch_cause`]). One
+        /// for an earlier epoch is only the alert.
+        out_of_sync: bool,
+    },
     /// A message other than a commit, sealed in an epoch after the one this
     /// instance holds: acked with no inbox row, and the group marked out of
     /// sync (`epoch_ahead`, [`epoch_ahead_cause`]).
@@ -141,14 +150,16 @@ fn header_mismatch(env: &Value, group_id: &[u8], head: &MessageHeader) -> Option
 
 /// The checks before the core (`_dropped_before_core`), for a message of
 /// the group `group_id` (its id's bytes) at `group_epoch`, the epoch this
-/// instance holds, with `peek` reading the unprotected MLS header and
+/// instance holds: the store's group row's epoch (`GroupRow.epoch`), not
+/// the core's, as the Python compares against and names in causes, with
+/// `peek` reading the unprotected MLS header and
 /// `core_epoch` the group's epoch in the core (asked only for a proposal).
 pub fn before_core<E>(
     env: &Value,
     group_id: &[u8],
     group_epoch: u64,
     peek: impl FnOnce(&[u8]) -> Result<MessageHeader, E>,
-    core_epoch: impl FnOnce() -> u64,
+    core_epoch: impl Fn() -> u64,
 ) -> BeforeCore {
     // SPEC §7.1: canonical unpadded base64url, nothing else.
     let Ok(ct) = b64_decode(text(env, "ct").unwrap_or_default(), "ct") else {
@@ -166,7 +177,13 @@ pub fn before_core<E>(
         // is a commit whose envelope names another kind: every member drops
         // it, so nobody merges it. Any other commit is still processed
         // (dropping an authenticated commit would fork this instance).
-        return BeforeCore::Dropped(reason);
+        let moved = reason == "kind_mismatch"
+            && text(env, "kind") == Some("commit")
+            && env.get("epoch").and_then(Value::as_u64) == Some(core_epoch());
+        return BeforeCore::Dropped {
+            reason,
+            out_of_sync: moved,
+        };
     }
     // A commit of another group is reported here, and the core refuses it.
     let flagged = mismatch == Some("group_mismatch");
@@ -194,6 +211,14 @@ pub fn before_core<E>(
 #[must_use]
 pub fn header_cause(group_id: &str, mismatch: &str, epoch: u64) -> String {
     format!("header_mismatch/{group_id}/{mismatch}/{epoch}")
+}
+
+/// The out-of-sync mark's cause for a `commit` envelope at this instance's
+/// epoch whose content is no commit
+/// (`out_of_sync/{group}/kind_mismatch/{epoch}`, the envelope's epoch).
+#[must_use]
+pub fn kind_mismatch_cause(group_id: &str, epoch: u64) -> String {
+    format!("out_of_sync/{group_id}/kind_mismatch/{epoch}")
 }
 
 /// The out-of-sync mark's cause for a message from an epoch ahead
