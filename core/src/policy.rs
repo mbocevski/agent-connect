@@ -1513,8 +1513,6 @@ mod tests {
         assert_eq!(authorize_facts_for_testing(&p, None, b"{"), malformed);
     }
 
-    /// D4 compatibility: a policy written before `floor_pinned` existed
-    /// (no such key) reads as unpinned, and is canonical as it is.
     /// SPEC §9.2, spelled out rather than compared with `succeeded` itself.
     #[test]
     fn a_succession_drops_the_old_owner_from_the_admins_and_nobody_else() {
@@ -1611,6 +1609,8 @@ mod tests {
         String::from_utf8(crate::encoding::jcs(&map).unwrap()).unwrap()
     }
 
+    /// D4 compatibility: a policy written before `floor_pinned` existed
+    /// (no such key) reads as unpinned, and is canonical as it is.
     #[test]
     fn a_policy_without_floor_pinned_reads_as_unpinned() {
         let id = ids(1);
