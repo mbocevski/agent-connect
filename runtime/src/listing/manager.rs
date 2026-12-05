@@ -202,12 +202,6 @@ fn signed(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// A row just written or read is gone: rows are never deleted under the
-/// manager, so this is a store that changed under it.
-fn vanished(what: &str) -> ListingError {
-    StorageError::Backend(format!("{what} row vanished")).into()
-}
-
 #[allow(clippy::needless_pass_by_value)] // a map_err callback
 fn stored(e: StorageError) -> Failure {
     Failure {
@@ -385,9 +379,9 @@ impl<H: ListingHost> ListingManager<H> {
     }
 
     fn refresh(&self, row: &ListingRow) -> Result<ListingRow> {
-        self.store()
-            .transaction(|tx| listings::get(tx, &row.directory, &row.name))?
-            .ok_or_else(|| vanished("listing"))
+        Ok(self
+            .store()
+            .transaction(|tx| listings::get_existing(tx, &row.directory, &row.name))?)
     }
 
     fn doors_of(&self, host: Option<&str>, name: Option<&str>) -> Result<Vec<DoorRow>> {
@@ -522,7 +516,15 @@ impl<H: ListingHost> ListingManager<H> {
             )
         })?;
         self.doors.lock().unwrap().insert(door_id.clone(), door);
-        self.door_row(&door_id)?.ok_or_else(|| vanished("door"))
+        // The row is what was just written; it isn't read back.
+        Ok(DoorRow {
+            door_id,
+            directory: row.directory.clone(),
+            name: row.name.clone(),
+            expires_at,
+            created_at: now,
+            state: "registering".into(),
+        })
     }
 
     /// Delete a door's key and row: the relay doesn't hold it, or it is over.

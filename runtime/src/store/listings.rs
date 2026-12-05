@@ -198,6 +198,16 @@ pub fn get(tx: &dyn Tx, directory: &str, name: &str) -> Result<Option<ListingRow
     rows.first().map(|r| row(r)).transpose()
 }
 
+/// The listing at `directory` under `name`, which must exist: a row the
+/// caller just read or wrote (listings are never deleted).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also when there is no such row.
+pub fn get_existing(tx: &dyn Tx, directory: &str, name: &str) -> Result<ListingRow, StorageError> {
+    get(tx, directory, name)?.ok_or_else(|| StorageError::Backend("no such listing".into()))
+}
+
 /// Every listing, the most recently changed first (as `Store.listings`).
 ///
 /// # Errors

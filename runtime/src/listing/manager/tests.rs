@@ -135,3 +135,12 @@ fn a_store_failure_is_retried_and_debug_shows_nothing() {
     };
     assert_eq!(format!("{manager:?}"), "ListingManager { .. }");
 }
+
+#[test]
+fn a_listing_that_must_exist_and_does_not_is_an_error() {
+    let (_dir, store) = store();
+    let got = store.transaction(|tx| {
+        Ok(crate::store::listings::get_existing(tx, "directory.example.org", "nobody").is_err())
+    });
+    assert!(got.unwrap());
+}
