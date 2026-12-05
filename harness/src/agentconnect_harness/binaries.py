@@ -10,6 +10,8 @@ that other checkout's relay, and the harness would test the wrong one. With
 a shared target, the binaries go to ``<CARGO_TARGET_DIR>/harness/<checkout>``
 instead, which only this checkout builds into. The dependencies are built
 there again once per checkout; that is the price of testing the right relay.
+The directory is named after the checkout's directory (with a hash of its
+path), and ``just build-relay-dev`` prints it: delete it with the worktree.
 
 usage: python -m agentconnect_harness.binaries
 """
@@ -74,6 +76,9 @@ def binary(name: str) -> Path:
 
 def main() -> int:
     build(*BINARIES)
+    # Named after the checkout's directory, so it can be found and deleted
+    # with its worktree.
+    print(f"harness binaries: {target_dir() / 'debug'}")
     return 0
 
 
