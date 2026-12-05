@@ -1,0 +1,608 @@
+//! Contract vector `testdata/runtime-send-commit.json`: building, sending
+//! and confirming a commit's row asks the same of the runtime, in the same
+//! order, with the same arguments, and ends the same way, as the Python
+//! engine's own `_run_commit` and the methods around it do, over the same
+//! scripted answers. That pins whether an own commit merged (from the MLS
+//! state and the recorded confirmation, never the envelope's keys), a
+//! refused commit that merged anyway, an epoch conflict and its no-winner
+//! count, the Welcome and the invite's use. The Python side is
+//! `daemon/tests/test_send_vectors.py`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use agentconnect_core::encoding::b64;
+use agentconnect_runtime::commit::{Built, CommitHost, CoreError, NotBuilt, Refusal, run_commit};
+use agentconnect_runtime::outbox::{Refused, Scheduler};
+use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::send::{BoxFuture, Ran, Stop};
+use agentconnect_runtime::store::GroupRow;
+use agentconnect_runtime::store::invites::Approval;
+use agentconnect_runtime::store::outbox::{OutboxRow, STORED_DEPTH};
+use serde_json::{Value, json};
+
+const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
+const MAILBOX: &str = "mbox-self";
+
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(name)
+}
+
+fn loads(text: &str) -> Json {
+    pyjson::loads(text.as_bytes(), STORED_DEPTH).unwrap()
+}
+
+/// `json.dumps(value)` of a serde value, keys sorted (as `sort_keys=True`).
+fn dumps_sorted(v: &Value) -> String {
+    pyjson::dumps_sorted(&loads(&v.to_string()))
+}
+
+fn py(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
+}
+
+/// Python's `str()` of a scripted answer: a bool, a code, or a dict.
+fn py_answer(v: &Value) -> String {
+    match v {
+        Value::Bool(b) => py(*b).into(),
+        Value::String(s) => s.clone(),
+        Value::Object(m) => {
+            let items: Vec<String> = m.iter().map(|(k, v)| format!("'{k}': {v}")).collect();
+            format!("{{{}}}", items.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn group_row(g: &Value, epoch: i64) -> GroupRow {
+    GroupRow {
+        group_id: GROUP.into(),
+        name: "n".into(),
+        purpose: String::new(),
+        policy: json!({}),
+        adapter: String::new(),
+        status: g["status"].as_str().unwrap_or("active").into(),
+        out_of_sync: g["out_of_sync"].as_bool().unwrap_or(false),
+        out_of_sync_reason: g["reason"].as_str().map(Into::into),
+        epoch: g["epoch"].as_i64().unwrap_or(epoch),
+        created_at: 0,
+        last_own_commit_at: 0,
+        msgs_since_commit: 0,
+        hidden: false,
+        origin: None,
+        adapters: None,
+        tier: false,
+    }
+}
+
+fn core(answer: &Value) -> Result<bool, CoreError> {
+    match answer {
+        Value::Bool(b) => Ok(*b),
+        Value::String(kind) if kind == "transient" || kind == "panic" => Err(CoreError::Transient),
+        other => Err(CoreError::Other(other.to_string())),
+    }
+}
+
+struct Host<'a> {
+    case: &'a Value,
+    calls: Mutex<Vec<String>>,
+    taken: Mutex<BTreeMap<&'static str, usize>>,
+    kv: Mutex<BTreeMap<String, String>>,
+    ids: Mutex<u32>,
+    scheduler: Mutex<Scheduler>,
+}
+
+fn ready<'a, T: Send + 'a>(t: T) -> BoxFuture<'a, T> {
+    Box::pin(async move { t })
+}
+
+impl Host<'_> {
+    fn call(&self, text: String) {
+        self.calls.lock().unwrap().push(text);
+    }
+
+    fn next(&self, key: &'static str) -> Value {
+        let mut taken = self.taken.lock().unwrap();
+        let i = taken.entry(key).or_insert(0);
+        let answers = self.case[key].as_array().unwrap();
+        let answer = answers[(*i).min(answers.len() - 1)].clone();
+        *i += 1;
+        answer
+    }
+
+    fn done<'a>(&'a self, text: String) -> BoxFuture<'a, Result<(), Stop>> {
+        self.call(text);
+        ready(Ok(()))
+    }
+}
+
+fn approval_of(a: &Value) -> Approval {
+    let s = |k: &str| a[k].as_str().unwrap().to_owned();
+    Approval {
+        request_id: s("request_id"),
+        invite_id: s("invite_id"),
+        group_id: s("group_id"),
+        request: s("request"),
+        identity: s("identity"),
+        display_name: s("display_name"),
+        mailbox_id: s("mailbox_id"),
+        received_at: a["received_at"].as_i64().unwrap(),
+        status: s("status"),
+        instance_id: a["instance_id"].as_str().map(Into::into),
+    }
+}
+
+impl CommitHost for Host<'_> {
+    fn mailbox(&self) -> &str {
+        MAILBOX
+    }
+
+    fn now(&self) -> i64 {
+        self.case["now"].as_i64().unwrap()
+    }
+
+    fn new_msg_id(&self) -> String {
+        let mut n = self.ids.lock().unwrap();
+        *n += 1;
+        format!("new{n}")
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, Stop> {
+        let g = self.next("groups");
+        self.call(format!("group:{group_id}"));
+        Ok((!g.is_null()).then(|| group_row(&g, 0)))
+    }
+
+    fn outbox_row(&self, seq: i64) -> Result<Option<OutboxRow>, Stop> {
+        self.call(format!("outbox_row:{seq}"));
+        Ok(self.case["row_state"].as_str().map(|state| OutboxRow {
+            seq,
+            kind: "commit".into(),
+            group_id: Some(GROUP.into()),
+            payload: Json::Object(Vec::new()),
+            state: state.into(),
+        }))
+    }
+
+    fn store_payload(&self, seq: i64, payload: &Json) -> Result<(), Stop> {
+        self.call(format!(
+            "update_outbox:{seq}:{}:None",
+            pyjson::dumps(payload)
+        ));
+        Ok(())
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<String>, Stop> {
+        self.call(format!("kv_get:{key}"));
+        Ok(self.kv.lock().unwrap().get(key).cloned())
+    }
+
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), Stop> {
+        self.call("tx".into());
+        self.call(format!("kv_set:{key}:{value}"));
+        self.call("tx_end".into());
+        self.kv.lock().unwrap().insert(key.into(), value.into());
+        Ok(())
+    }
+
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Stop> {
+        let state = self.next("inbox");
+        self.call(format!("inbox_state:{sender}:{msg_id}"));
+        Ok(state.as_str().map(Into::into))
+    }
+
+    fn approval(&self, request_id: &str) -> Result<Option<Approval>, Stop> {
+        self.call(format!("approval:{request_id}"));
+        let a = &self.case["approval"];
+        Ok((!a.is_null()).then(|| approval_of(a)))
+    }
+
+    fn invite_expires_at(&self, invite_id: &str) -> Result<Option<i64>, Stop> {
+        self.call(format!("invite:{invite_id}"));
+        Ok(self.case["invite_expires"].as_i64())
+    }
+
+    fn set_approval_status(&self, request_id: &str, status: &str) -> Result<(), Stop> {
+        self.call(format!("set_approval_status:{request_id}:{status}"));
+        Ok(())
+    }
+
+    fn set_display_name(&self, group_id: &str, identity: &str, name: &str) -> Result<(), Stop> {
+        self.call(format!("set_display_name:{group_id}:{identity}:{name}"));
+        Ok(())
+    }
+
+    fn queue_consume(
+        &self,
+        invite_id: &str,
+        consume_id: &str,
+        seq: i64,
+        payload: &Json,
+    ) -> Result<(), Stop> {
+        // The frame's keys in the order the Python writes them.
+        let row = loads(&format!(
+            r#"{{"frame": {{"t": "invite.consume", "invite_id": {}, "msg_id": {}}}, "msg_id": {}}}"#,
+            json!(invite_id),
+            json!(consume_id),
+            json!(consume_id)
+        ));
+        self.call("tx".into());
+        self.call(format!(
+            "enqueue:frame:None:{}:{}",
+            pyjson::dumps(&row),
+            self.now()
+        ));
+        self.call(format!(
+            "update_outbox:{seq}:{}:None",
+            pyjson::dumps(payload)
+        ));
+        self.call("tx_end".into());
+        Ok(())
+    }
+
+    fn wake_outbox(&self) {
+        self.call("wake_outbox".into());
+    }
+
+    fn build(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
+        let answer = self.case["build"].as_str().unwrap();
+        self.call(format!(
+            "build:{group_id}:{}:{answer}",
+            pyjson::dumps(intent)
+        ));
+        match answer {
+            "benign" | "unchanged" => Err(NotBuilt::Benign),
+            "refused" | "not_permitted" => Err(NotBuilt::Refused),
+            "other" => Err(NotBuilt::Other),
+            _ => {
+                let msg_id = self.case["msg_id"].as_str().unwrap();
+                Ok(Built {
+                    epoch: self.case["built_epoch"].as_u64().unwrap(),
+                    msg_id: msg_id.into(),
+                    routing: loads(r#"{"to": ["mb2", "mb1"], "all": true}"#),
+                    commit: format!("commit-{msg_id}").into_bytes(),
+                    welcome: self.case["built_welcome"]
+                        .as_bool()
+                        .unwrap()
+                        .then(|| b"welcome".to_vec()),
+                })
+            }
+        }
+    }
+
+    fn discard_pending_commit(&self, group_id: &str) {
+        self.call(format!("discard_pending_commit:{group_id}"));
+    }
+
+    fn own_commit_merged(&self, group_id: &str, commit: &[u8]) -> Result<bool, CoreError> {
+        let answer = self.next("merged");
+        self.call(format!(
+            "own_commit_merged:{group_id}:{}:{}",
+            b64(commit),
+            py_answer(&answer)
+        ));
+        core(&answer)
+    }
+
+    fn has_pending_commit(&self, group_id: &str) -> Result<bool, CoreError> {
+        let answer = self.next("pending_commit");
+        self.call(format!(
+            "has_pending_commit:{group_id}:{}",
+            py_answer(&answer)
+        ));
+        core(&answer)
+    }
+
+    fn journal_confirms(&self, key: &str) -> Result<bool, CoreError> {
+        let answer = self.next("journal");
+        self.call(format!("journal_pending:{}", py_answer(&answer)));
+        let mine = format!("{MAILBOX}/{}", self.case["msg_id"].as_str().unwrap());
+        Ok(core(&answer)? && key == mine)
+    }
+
+    fn confirm_pending_commit(
+        &self,
+        group_id: &str,
+        msg_id: &str,
+        key: &str,
+        _env: &Json,
+    ) -> Result<Value, CoreError> {
+        let answer = self.next("confirm");
+        self.call(format!(
+            "confirm_pending_commit:{group_id}:{msg_id}:{key}:{}",
+            py_answer(&answer)
+        ));
+        match answer {
+            Value::Object(_) => Ok(answer),
+            other => Err(core(&other).map_or_else(|e| e, |_| CoreError::Other(String::new()))),
+        }
+    }
+
+    fn request<'a>(
+        &'a self,
+        frame: Json,
+        msg_id: &'a str,
+    ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
+        let answer = self.next("answers").as_str().unwrap().to_owned();
+        self.call(format!(
+            "request:{}:{msg_id}:{answer}",
+            pyjson::dumps(&frame)
+        ));
+        ready(Ok(if answer == "ok" {
+            Ok(())
+        } else {
+            let (code, current) = answer.split_once(':').unwrap_or((&answer, ""));
+            Err(Refusal {
+                code: code.into(),
+                current_epoch: current.parse().ok(),
+            })
+        }))
+    }
+
+    fn refused(&self, seq: i64, code: &str) -> Refused {
+        self.scheduler.lock().unwrap().refused(seq, code)
+    }
+
+    fn on_group_refused<'a>(
+        &'a self,
+        group_id: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        self.done(format!("on_group_refused:{group_id}:{code}"))
+    }
+
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        data: Value,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        self.done(format!("emit:{group_id}:{kind}:{}", dumps_sorted(&data)))
+    }
+
+    fn mark_out_of_sync<'a>(
+        &'a self,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        self.done(format!("mark_out_of_sync:{group_id}:{reason}:{cause}"))
+    }
+
+    fn await_epoch<'a>(
+        &'a self,
+        group_id: &'a str,
+        built_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        self.done(format!("await_epoch:{group_id}:{built_epoch}"))
+    }
+
+    fn drained(&self) -> bool {
+        let d = self.case["drained"].as_bool().unwrap();
+        self.call(format!("drained:{}", py(d)));
+        d
+    }
+
+    fn await_earlier_frames<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
+        let answer = self.next("frames").as_str().unwrap().to_owned();
+        self.call(format!("await_earlier_frames:{group_id}:{answer}"));
+        ready(if answer == "ok" {
+            Ok(())
+        } else {
+            Err(Stop::Transient)
+        })
+    }
+
+    fn settle_recorded<'a>(&'a self, env: &'a Json) -> BoxFuture<'a, Result<(), Stop>> {
+        self.done(format!("settle_recorded:{}", pyjson::dumps(env)))
+    }
+
+    fn finish<'a>(&'a self, env: &'a Json, summary: Value) -> BoxFuture<'a, Result<(), Stop>> {
+        self.done(format!(
+            "finish:{}:{}:False:confirm",
+            pyjson::dumps(env),
+            dumps_sorted(&summary)
+        ))
+    }
+
+    fn knock_add_failed(&self, request_id: &str, code: &str) -> Result<(), Stop> {
+        self.call(format!("knock_add_failed:{request_id}:{code}"));
+        Ok(())
+    }
+
+    fn knock_after_add<'a>(
+        &'a self,
+        seq: i64,
+        group: &'a GroupRow,
+        intent: &'a Json,
+        payload: &'a Json,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        self.done(format!(
+            "knock_after_add:{seq}:{}:{}:{}",
+            group.group_id,
+            pyjson::dumps(intent),
+            pyjson::dumps(payload)
+        ))
+    }
+
+    fn join_withdrawn(&self, group_id: &str, approval: &Approval) -> Result<bool, Stop> {
+        let w = self.case["withdrawn"].as_bool().unwrap();
+        self.call(format!(
+            "join_withdrawn:{group_id}:{}:{}",
+            approval.request_id,
+            py(w)
+        ));
+        Ok(w)
+    }
+
+    fn undo_join(
+        &self,
+        seq: i64,
+        group: &GroupRow,
+        intent: &Json,
+        approval: &Approval,
+    ) -> Result<(), Stop> {
+        self.call(format!(
+            "undo_join:{seq}:{}:{}:{}",
+            group.group_id,
+            pyjson::dumps(intent),
+            approval.request_id
+        ));
+        Ok(())
+    }
+
+    fn welcome_failed(
+        &self,
+        seq: i64,
+        group: &GroupRow,
+        intent: &Json,
+        approval: &Approval,
+    ) -> Result<(), Stop> {
+        self.call(format!(
+            "welcome_failed:{seq}:{}:{}:{}",
+            group.group_id,
+            pyjson::dumps(intent),
+            approval.request_id
+        ));
+        Ok(())
+    }
+}
+
+fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+fn ended(result: &Result<Ran, Stop>) -> Value {
+    match result {
+        Ok(Ran::Done) => json!({"state": "done"}),
+        Ok(Ran::Failed(code)) => json!({"state": "failed", "code": code}),
+        Err(Stop::RateLimited) => json!({"raised": "RateLimitedError"}),
+        Err(Stop::Transient) => json!({"raised": "TransientError"}),
+        Err(Stop::NotConnected) => json!({"raised": "NotConnectedError"}),
+        Err(Stop::Error(e)) => json!({"raised": e}),
+    }
+}
+
+/// How the Python run ended, as [`ended`] says it: a done row's code is
+/// never read.
+fn python_ended(v: &Value) -> Value {
+    if v["state"] == "done" {
+        json!({"state": "done"})
+    } else {
+        v.clone()
+    }
+}
+
+fn cases() -> Vec<Value> {
+    let text = std::fs::read_to_string(testdata("runtime-send-commit.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    v["cases"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
+    let cases = cases();
+    assert!(cases.len() >= 200);
+    for (i, c) in cases.iter().enumerate() {
+        let case = &c["case"];
+        let mut scheduler = Scheduler::new(Box::new(|| 0.5));
+        for r in case["refusals"].as_array().unwrap() {
+            for _ in 0..r[1].as_i64().unwrap() {
+                scheduler.refused(r[0].as_i64().unwrap(), "internal");
+            }
+        }
+        let kv = case["kv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_str().unwrap().into(), p[1].as_str().unwrap().into()))
+            .collect();
+        let host = Host {
+            case,
+            calls: Mutex::default(),
+            taken: Mutex::default(),
+            kv: Mutex::new(kv),
+            ids: Mutex::new(0),
+            scheduler: Mutex::new(scheduler),
+        };
+        let row = OutboxRow {
+            seq: 1,
+            kind: "commit".into(),
+            group_id: Some(GROUP.into()),
+            payload: loads(case["payload_text"].as_str().unwrap()),
+            state: "queued".into(),
+        };
+        let group = group_row(&json!({}), case["built_epoch"].as_i64().unwrap());
+        let result = block_on(run_commit(&host, &row, &group));
+        let calls: Vec<Value> = host
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| json!(c))
+            .collect();
+        assert_eq!(Value::Array(calls), c["calls"], "case {i}");
+        assert_eq!(ended(&result), python_ended(&c["ended"]), "case {i}");
+        let refusals: Vec<Value> = host
+            .scheduler
+            .lock()
+            .unwrap()
+            .state()
+            .refusals
+            .iter()
+            .map(|(s, n)| json!([s, n]))
+            .collect();
+        assert_eq!(Value::Array(refusals), c["refusals"], "case {i}");
+    }
+}
+
+#[test]
+fn the_vectors_reach_every_path() {
+    let cases = cases();
+    let called = |needle: &str| {
+        cases.iter().any(|c| {
+            c["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.as_str().unwrap().contains(needle))
+        })
+    };
+    for needle in [
+        "refused_delivered_commit",
+        "no_winning_commit",
+        "own_commit_lost",
+        "settle_recorded",
+        "finish:",
+        "knock_after_add",
+        "undo_join",
+        "welcome_failed",
+        "wake_outbox",
+        "kv_set:no-winner",
+        "\"kind\": \"welcome_wrapped\"",
+        "knock_add_failed",
+        "set_approval_status:r1:failed",
+    ] {
+        assert!(called(needle), "{needle}");
+    }
+    for want in [
+        json!({"state": "done", "code": null}),
+        json!({"state": "done", "code": "benign"}),
+        json!({"state": "failed", "code": "attempts_exhausted"}),
+        json!({"state": "failed", "code": "out_of_sync"}),
+        json!({"state": "failed", "code": "benign"}),
+        json!({"state": "failed", "code": "not_permitted"}),
+        json!({"state": "failed", "code": "not_built"}),
+        json!({"state": "failed", "code": "welcome_not_sent"}),
+        json!({"raised": "RateLimitedError"}),
+        json!({"raised": "TransientError"}),
+    ] {
+        assert!(cases.iter().any(|c| c["ended"] == want), "{want}");
+    }
+}
