@@ -280,6 +280,48 @@ pub async fn keystore_round_trip(name: String, in_memory: bool) -> Result<String
     .to_string())
 }
 
+/// A secret changed while a flush is writing it: the flush writes the value
+/// it started with, the name stays unflushed, and the next flush writes the
+/// newer value. `{dirty_after_first, dirty_after_second, kept_newer}`.
+#[wasm_bindgen(js_name = keystoreFlushRace)]
+pub async fn keystore_flush_race(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::identity::DB_KEY;
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let (mut first, mut newer) = ([0u8; 32], [0u8; 32]);
+    getrandom::fill(&mut first).map_err(js)?;
+    getrandom::fill(&mut newer).map_err(js)?;
+    let keys = std::rc::Rc::new(
+        BrowserKeyStore::open_in(&name, in_memory)
+            .await
+            .map_err(js)?,
+    );
+    keys.put(DB_KEY, &first).map_err(js)?;
+    // Runs once the flush below waits on WebCrypto for the first value.
+    let during = std::rc::Rc::clone(&keys);
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = during.put(DB_KEY, &newer);
+    });
+    keys.flush().await.map_err(js)?;
+    let dirty_after_first = keys.has_unflushed_writes();
+    keys.flush().await.map_err(js)?;
+    let dirty_after_second = keys.has_unflushed_writes();
+    keys.close();
+    let again = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let kept_newer = again
+        .get(DB_KEY)
+        .map_err(js)?
+        .is_some_and(|k| k.as_slice() == newer.as_slice());
+    Ok(json!({
+        "dirty_after_first": dirty_after_first,
+        "dirty_after_second": dirty_after_second,
+        "kept_newer": kept_newer,
+    })
+    .to_string())
+}
+
 /// The host refuses to connect while the keystore has unflushed writes, and
 /// connects once they are flushed.
 #[wasm_bindgen(js_name = keystoreGate)]
