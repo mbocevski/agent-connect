@@ -12,6 +12,11 @@ can be checked against them.
   (``match``) over seeded connection requests, knocks and joins, as the
   rules' fields and the requests' verified facts vary
   (``runtime/tests/trust_anchors_vectors.rs``).
+* ``testdata/runtime-trust-store.json``: the store's tables for standing
+  rules (``agentconnect.store``: ``trust_rules``, ``auto_connections``,
+  ``open_identities``, ``tier_budgets`` and ``rule_uses``), call by call on a
+  copy of the data-directory fixture, with the rows as stored
+  (``runtime/tests/trust_store_vectors.rs``).
 * ``testdata/runtime-trust-tier.json``: the restricted profile
   (``agentconnect.runtime.tier``): ``restricted_limits`` over changes in and
   out of range, and ``clamp_settings`` over groups' settings and their
@@ -31,9 +36,13 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import random
+import shutil
 import sys
+import tempfile
+import types
 from pathlib import Path
 from typing import Any
 
@@ -42,11 +51,13 @@ from agentconnect.relay import b64
 from agentconnect.runtime import trust
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.tier import LIMITS, clamp_settings, restricted_limits
+from agentconnect.store import OpenConnectionError
 
 ROOT = Path(__file__).resolve().parents[1]
 TIER_OUT = ROOT / "testdata" / "runtime-trust-tier.json"
 RULES_OUT = ROOT / "testdata" / "runtime-trust-rules.json"
 ANCHORS_OUT = ROOT / "testdata" / "runtime-trust-anchors.json"
+STORE_OUT = ROOT / "testdata" / "runtime-trust-store.json"
 SEED = 2026_12_07
 
 # Names no limit has, spelled as `repr` writes them in interesting ways: a
@@ -796,6 +807,367 @@ def anchors_vectors() -> dict[str, Any]:
     }
 
 
+# -- the store's rule tables -------------------------------------------------
+
+TRUST_TABLES = {
+    "trust_rules": "name",
+    "auto_connections": "group_id, identity",
+    "open_identities": "rule, mac, at",
+    "tier_budgets": "key",
+    "rule_uses": "rule, at",
+}
+T_GROUPS = ("gTRUSTAAAAAAAAAAAAAAAA", "gTRUSTBBBBBBBBBBBBBBBB", "gTRUSTCCCCCCCCCCCCCCCC")
+T_RULES = ("pinned", "friends", "door-1", "")
+T_PEOPLE = ("ac:v0:alice", "ac:v0:bob", "ac:v0:carol", "ac:v0:\xe9ve", "ac:v0:Dave")
+T_REQUESTS = ("r1", "r2", "r3", "r4", "r5")
+# The store calls, weighted by how often a run makes each.
+TRUST_OPS = (
+    *("put_rule", "put_rule", "add_auto", "add_auto", "add_auto", "end_auto", "end_auto"),
+    *("rule", "rules", "delete_rule", "open_auto", "auto_connections", "open_autos"),
+    *("move_auto", "set_ending", "set_ending", "set_instances", "clear_ending"),
+    *("auto_ending", "automatic", "purge_autos", "forget_revoked", "live_count"),
+    *("live", "live", "add_open", "add_open", "open_seen", "open_seen", "purge_open"),
+    *("budget_take", "budget_take", "budget_purge", "add_use", "add_use", "uses_since"),
+    *("all_uses_since", "delete_uses", "purge_uses", "uses_since", "uses_since"),
+)
+# The (rule, identity) pairs an open rule connected so far in the run.
+OPENED: list[tuple[str, str, int]] = []
+# The (rule, at) of each use added so far in the run.
+USED: list[tuple[str, int]] = []
+START_AT = 1_735_689_600
+
+
+def _setup_sql() -> list[list[Any]]:
+    """The rows of other tables the live counts read: groups active and
+    not, members, join approvals and knock requests in each state."""
+    sql: list[list[Any]] = []
+    for group, status in zip(T_GROUPS, ("active", "active", "left"), strict=True):
+        sql.append(
+            [
+                "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, "
+                "last_own_commit_at) VALUES (?, 'g', 'p', 'a', ?, 0, 0)",
+                [group, status],
+            ]
+        )
+    for group, identity in ((T_GROUPS[0], T_PEOPLE[0]), (T_GROUPS[1], T_PEOPLE[1])):
+        sql.append(["INSERT INTO members (group_id, identity) VALUES (?, ?)", [group, identity]])
+    for request, status in (("r2", "pending"), ("r3", "approving"), ("r4", "approved")):
+        sql.append(
+            [
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, "
+                "display_name, mailbox_id, received_at, status) "
+                "VALUES (?, 'inv', ?, '{}', ?, 'n', 'mb', 0, ?)",
+                [request, T_GROUPS[0], T_PEOPLE[2], status],
+            ]
+        )
+    for i, (status, rule) in enumerate((("auto", "friends"), ("approving", "door-1"))):
+        sql.append(
+            [
+                "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, "
+                "identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, rule) "
+                "VALUES (?, ?, 'door', 'dir', 'n', ?, 'mb', 'kp', 0, 0, 0, ?, ?)",
+                [f"k{i}", f"knock{i}", T_PEOPLE[3], status, rule],
+            ]
+        )
+    sql.append(
+        [
+            "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, "
+            "identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, rule) "
+            "VALUES ('r5', 'knock5', 'door', 'dir', 'n', ?, 'mb', 'kp', 0, 0, 0, 'auto', ?)",
+            [T_PEOPLE[0], "pinned"],
+        ]
+    )
+    return sql
+
+
+def _trust_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    out = {
+        t: [list(row) for row in db.execute(f"SELECT * FROM {t} ORDER BY {order}")]  # noqa: S608
+        for t, order in TRUST_TABLES.items()
+    }
+    out["kv"] = [list(r) for r in db.execute("SELECT key, value FROM kv WHERE key LIKE 'open/%'")]
+    return out
+
+
+def _stored_rule(rng: random.Random) -> dict[str, Any]:
+    return {
+        "name": rng.choice(T_RULES[:3]),
+        "kind": rng.choice(trust.KIND_ORDER),
+        "enabled": rng.choice([True, False]),
+        "created_at": START_AT + rng.randint(0, 99),
+        "changed_at": START_AT + rng.randint(0, 99),
+        "caps": {
+            "new_per_hour": rng.randint(1, 9),
+            "new_per_day": rng.randint(1, 30),
+            "open_at_once": rng.randint(1, 50),
+            "lifetime_secs": rng.choice([None, 86_400]),
+            **(
+                {"restricted": {"max_agent_turns": 3, "max_members": 2}}
+                if rng.random() < 0.3
+                else {}
+            ),
+        },
+        "profile": rng.choice(["standard", "restricted"]),
+        "purpose": rng.choice([None, "Reviews", "cr\xe8me \U0001f600"]),
+        "fields": rng.choice(
+            [
+                {"entries": [{"identity": T_PEOPLE[0], "label": "\xe9"}]},
+                {"from": list(T_PEOPLE[:2]), "require_verified": True, "accept_agent": False},
+                {"domains": ["example.org"], "on_revoke": "leave"},
+                {"name": "a", "directory": "dir.example.org"},
+            ]
+        ),
+    }
+
+
+def _auto_row(rng: random.Random) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "group_id": rng.choice(T_GROUPS),
+        "identity": rng.choice(T_PEOPLE),
+        "rule": rng.choice(T_RULES[:3]),
+        "anchor": rng.choice(["pinned", "open", "introduction", "owner_domain"]),
+        "via": rng.choice(["knock", "join"]),
+        "request_id": rng.choice(T_REQUESTS),
+        "rule_hash": hashlib.sha256(rng.randbytes(8)).hexdigest(),
+        "approved_at": START_AT + rng.randint(0, 99),
+        "expires_at": rng.choice([None, START_AT + 86_400]),
+    }
+    for key in ("display_name", "note", "directory", "name", "owner_domain", "mailbox_id"):
+        if rng.random() < 0.4:
+            row[key] = rng.choice(["x", "\xe9", "dir.example.org"])
+    if rng.random() < 0.2:
+        row.update(introducer=T_PEOPLE[1], intro_id="i1", intro_group=T_GROUPS[1])
+    return row
+
+
+def _trust_op(  # noqa: PLR0911, PLR0912, PLR0915 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    group, identity = rng.choice(T_GROUPS), rng.choice(T_PEOPLE)
+    rule = rng.choice(T_RULES)
+    op = rng.choice(TRUST_OPS)
+    at = now + rng.choice([-50, 0, 0, 10])
+    if op == "put_rule":
+        r = _stored_rule(rng)
+        store.put_trust_rule(r)
+        # As text: the caps and fields go in in their own order.
+        return {"op": op, "args": {"rule_text": json.dumps(r)}}
+    if op == "rule":
+        return {"op": op, "args": {"name": rule}, "result": store.trust_rule(rule)}
+    if op == "rules":
+        return {"op": op, "args": {}, "result": store.trust_rules()}
+    if op == "delete_rule":
+        store.delete_trust_rule(rule)
+        return {"op": op, "args": {"name": rule}}
+    if op == "add_auto":
+        row = _auto_row(rng)
+        try:
+            store.add_auto_connection(row)
+            result: Any = True
+        except OpenConnectionError:
+            result = False
+        return {"op": op, "args": {"row": row}, "result": result}
+    if op == "open_auto":
+        args = {"group_id": group, "identity": identity}
+        return {"op": op, "args": args, "result": store.open_auto_connection(group, identity)}
+    if op == "auto_connections":
+        return {"op": op, "args": {"group_id": group}, "result": store.auto_connections(group)}
+    if op == "open_autos":
+        return {"op": op, "args": {}, "result": store.open_auto_connections()}
+    if op == "move_auto":
+        args = {
+            "group_id": group,
+            "identity": identity,
+            "rule": "pinned",
+            "anchor": "pinned",
+            "rule_hash": "h" + str(rng.randint(0, 9)),
+            "expires_at": rng.choice([None, at + 100]),
+        }
+        store.move_auto_connection(
+            group,
+            identity,
+            rule=args["rule"],
+            anchor=args["anchor"],
+            rule_hash=args["rule_hash"],
+            expires_at=args["expires_at"],
+        )
+        return {"op": op, "args": args}
+    if op == "end_auto":
+        args = {"group_id": group, "identity": identity, "at": at}
+        return {"op": op, "args": args, "result": store.end_auto_connection(group, identity, at)}
+    if op in ("set_ending", "set_instances"):
+        instances = rng.choice([None, [], ["b2", "a1"], ["\xe9", "a1", "a1"]])
+        args = {"group_id": group, "identity": identity, "instances": instances}
+        if op == "set_ending":
+            args["reason"] = rng.choice(["revoked", "disabled", "expired"])
+            got = store.set_auto_ending(group, identity, args["reason"], instances)
+            return {"op": op, "args": args, "result": got}
+        store.set_auto_instances(group, identity, instances)
+        return {"op": op, "args": args}
+    if op == "clear_ending":
+        store.clear_auto_ending(group, identity)
+        return {"op": op, "args": {"group_id": group, "identity": identity}}
+    if op == "auto_ending":
+        result = sorted(store.auto_ending(group))
+        return {"op": op, "args": {"group_id": group}, "result": result}
+    if op == "automatic":
+        since = at - rng.choice([0, 60, 1000])
+        return {"op": op, "args": {"since": since}, "result": store.automatic_connections(since)}
+    if op == "purge_autos":
+        store.purge_auto_connections(at)
+        return {"op": op, "args": {"before": at}}
+    if op == "forget_revoked":
+        store.forget_revoked(group, identity)
+        return {"op": op, "args": {"group_id": group, "identity": identity}}
+    if op == "live_count":
+        return {"op": op, "args": {"rule": rule}, "result": store.live_auto_connections(rule)}
+    if op == "live":
+        args = {"rule": rule, "identity": identity}
+        return {"op": op, "args": args, "result": store.live_auto_connection(rule, identity)}
+    if op == "add_open":
+        OPENED.append((rule, identity, at))
+        store.add_open_identity(rule, identity, at)
+        return {"op": op, "args": {"rule": rule, "identity": identity, "at": at}}
+    if op == "open_seen":
+        since = at - rng.choice([0, 10, 100, 1000])
+        if OPENED and rng.random() < 0.6:
+            rule, identity, when = rng.choice(OPENED)  # one the open rule connected
+            since = rng.choice([since, when, when + 1])
+        args = {"rule": rule, "identity": identity, "since": since}
+        return {"op": op, "args": args, "result": store.open_identity_seen(rule, identity, since)}
+    if op == "purge_open":
+        before = at - rng.choice([0, 500, 2000])
+        if OPENED and rng.random() < 0.4:
+            before = rng.choice(OPENED)[2]  # one row's time exactly
+        store.purge_open_identities(before)
+        return {"op": op, "args": {"before": before}}
+    if op == "budget_take":
+        day = rng.choice([20_000, 20_000, 20_001])
+        items = [
+            [rng.choice(["rule:a", "rule:b", "conn:x"]), rng.randint(1, 5), rng.randint(3, 12)]
+            for _ in range(rng.randint(1, 3))
+        ]
+        got = store.tier_budget_take([tuple(i) for i in items], day)
+        return {"op": op, "args": {"items": items, "day": day}, "result": got}
+    if op == "budget_purge":
+        day = rng.choice([19_999, 20_000, 20_001])
+        store.tier_budget_purge(day)
+        return {"op": op, "args": {"before_day": day}}
+    if op == "add_use":
+        USED.append((rule, at))
+        store.add_rule_use(rule, at)
+        return {"op": op, "args": {"rule": rule, "at": at}}
+    if op == "uses_since":
+        since = at - rng.choice([0, 30, 3600])
+        if USED and rng.random() < 0.85:
+            rule, when = rng.choice(USED[-4:])  # a recent one, still kept
+            since = rng.choice([when, when - 1])  # a use at the window's edge
+        args = {"rule": rule, "since": since}
+        return {"op": op, "args": args, "result": store.rule_uses_since(rule, since)}
+    if op == "all_uses_since":
+        since = at - rng.choice([0, 30, 3600])
+        return {"op": op, "args": {"since": since}, "result": store.all_rule_uses_since(since)}
+    if op == "delete_uses":
+        store.delete_rule_uses(rule)
+        return {"op": op, "args": {"rule": rule}}
+    before = at - rng.choice([0, 500, 2000])
+    store.purge_rule_uses(before)
+    return {"op": "purge_uses", "args": {"before": before}}
+
+
+def _store_story(store: Any, now: int) -> list[dict[str, Any]]:
+    """Scripted calls for edges the random ones seldom reach: an ending
+    connection cleared, a revoked one kept by the purge while its group is
+    known and dropped once it isn't, and an open identity looked up from
+    exactly the time it was connected."""
+    steps: list[dict[str, Any]] = []
+
+    def call(op: str, args: dict[str, Any], result: Any = None) -> None:
+        steps.append({"op": op, "args": args, "result": result, "tables": _trust_tables(store)})
+
+    group, gone = T_GROUPS[0], "gTRUSTGONEAAAAAAAAAAAA"
+    for g, who in ((group, "ac:v0:story"), (gone, "ac:v0:story")):
+        row = {
+            "group_id": g,
+            "identity": who,
+            "rule": "friends",
+            "anchor": "pinned",
+            "via": "join",
+            "request_id": "s1",
+            "rule_hash": "h",
+            "approved_at": now,
+            "expires_at": None,
+        }
+        with contextlib.suppress(OpenConnectionError):
+            store.add_auto_connection(row)
+        call("add_auto", {"row": row}, True)
+        args = {"group_id": g, "identity": who, "reason": "revoked", "instances": ["a1", "b2"]}
+        call("set_ending", args, store.set_auto_ending(g, who, "revoked", ["a1", "b2"]))
+    store.clear_auto_ending(group, "ac:v0:story")
+    call("clear_ending", {"group_id": group, "identity": "ac:v0:story"})
+    args = {"group_id": group, "identity": "ac:v0:story", "reason": "revoked", "instances": None}
+    call("set_ending", args, store.set_auto_ending(group, "ac:v0:story", "revoked", None))
+    for g in (group, gone):
+        args = {"group_id": g, "identity": "ac:v0:story", "at": now + 1}
+        call("end_auto", args, store.end_auto_connection(g, "ac:v0:story", now + 1))
+    store.purge_auto_connections(now + 2)
+    call("purge_autos", {"before": now + 2})
+    store.add_open_identity("door-1", "ac:v0:story", now)
+    call("add_open", {"rule": "door-1", "identity": "ac:v0:story", "at": now})
+    for since in (now, now + 1):
+        args = {"rule": "door-1", "identity": "ac:v0:story", "since": since}
+        call("open_seen", args, store.open_identity_seen("door-1", "ac:v0:story", since))
+    return steps
+
+
+def store_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s rule-table calls on a copy of the
+    data-directory fixture, for ``testdata/runtime-trust-store.json``."""
+    from agentconnect import store as store_module  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 3)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    OPENED.clear()
+    USED.clear()
+    module = vars(store_module)  # the store's randomness, patched
+    real = module["secrets"]
+    fresh: list[str] = []
+
+    def token_hex(n: int) -> str:
+        fresh.append(rng.randbytes(n).hex())
+        return fresh[-1]
+
+    module["secrets"] = types.SimpleNamespace(token_hex=token_hex)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = store_module.Store(path, key)
+            setup = _setup_sql()
+            for sql, params in setup:
+                store._db.execute(sql, params)
+            steps: list[dict[str, Any]] = []
+            try:
+                for i in range(360):
+                    fresh.clear()
+                    step = _trust_op(rng, store, START_AT + i * 7)
+                    step.setdefault("result", None)
+                    if fresh:
+                        step["fresh_key"] = fresh[0]
+                    if i % 5 == 4:
+                        step["tables"] = _trust_tables(store)
+                    steps.append(step)
+                steps += _store_story(store, START_AT + 360 * 7)
+                end = {"op": "end", "args": {}, "result": None, "tables": _trust_tables(store)}
+                steps.append(end)
+            finally:
+                store.close()
+    finally:
+        module["secrets"] = real
+    return {"setup": setup, "steps": steps}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -825,6 +1197,7 @@ def outputs() -> dict[Path, str]:
         TIER_OUT: render(tier_vectors()),
         RULES_OUT: render(rules_vectors()),
         ANCHORS_OUT: render(anchors_vectors()),
+        STORE_OUT: render(store_vectors()),
     }
 
 
