@@ -5,6 +5,11 @@
 # profile (.config/nextest.toml) stops at the first failing test.
 test_tool = "nextest"
 additional_cargo_test_args = ["--profile=mutants"]
+# The cargo profile (Cargo.toml `[profile.mutants]`), not nextest's above.
+profile = "mutants"
+# A mutant's tests time out at five times the unmutated run, which is now
+# seconds: keep the floor high enough that a loaded runner doesn't trip it.
+minimum_test_timeout = 120
 
 # The nightly job runs the mutants in shards (`--shard k/n`). Round-robin
 # spreads every file over all shards, so they take about as long.
