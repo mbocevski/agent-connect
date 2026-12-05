@@ -1665,7 +1665,7 @@ def plan_cases(w: _PlanWorld) -> dict[str, list[dict[str, Any]]]:  # noqa: PLR09
     for warned in (0, 1):
         for expires in (now + window + 1, now + window, now + window - 1, now):
             row = w.row(token_warned=warned, token_expires_at=expires)
-            got = _run_plan(w, [row], [], lambda m, r=row: m._token_warning(r))
+            got = _run_plan(w, [row], [], lambda m, r=row: m._token_warning(r, PLAN_NOW))
             cases.append({"row": _rows_json([row])[0]} | got)
     out["token_warning"] = cases
 
@@ -1854,6 +1854,8 @@ def _next_due_cases(w: _PlanWorld) -> list[dict[str, Any]]:
         ([_door_row("e2", "current", now, now)], []),
         ([], [w.row(state="publishing", next_renewal_at=None, retry_at=None)]),
         ([], [w.row(state="publishing", next_renewal_at=None, retry_at=now + 30)]),
+        # A withdrawal's retry_at of 0 is none, as the Python's `or` reads it.
+        ([], [w.row(state="withdrawing", retry_at=0)]),
     ]
     for doors, rows in edges:
         store, events = _PlanStore(rows, doors), []
