@@ -364,7 +364,13 @@ dist/agentconnect_cli-*.whl`); an installer skips `.dev` versions by default.
 
 A release needs a green nightly of the files it releases: of the release
 commit, or of its base, the `main` commit the release PR merges onto. A
-nightly counts for any commit with the same tree as the one it ran on. Before
+nightly counts for any commit with the same tree as the one it ran on. The
+base's counts only when the release PR changes nothing but a release's own
+changes: the version as `just set-version` writes it, the lock files'
+versions of this repository's packages, `CHANGELOG.md`, the deleted
+`changelog.d` fragments and `docs/releases/X.Y.Z.md`. Anything else (other
+documentation, a lock file refresh) goes in an ordinary PR before the base's
+nightly, or the release commit needs a nightly of its own. Before
 merging the release PR, hold other merges and run the nightly on `main`
 (`gh workflow run nightly.yml --ref main`; it takes two to four hours), or on
 the release PR's branch when it is up to date with `main`. Keep merges held
