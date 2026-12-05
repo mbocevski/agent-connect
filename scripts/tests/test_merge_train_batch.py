@@ -140,6 +140,27 @@ elif args[:3] == ["api", "-X", "DELETE"]:
     ref = args[3].split("/git/refs/", 1)[1]
     log(f"delete {ref}")
     og("update-ref", "-d", f"refs/{ref}")
+elif args[0] == "api" and args[1].endswith("/actions/runs/1/jobs?per_page=100"):
+    if state.get("jobs") == "unreadable":
+        print("HTTP 502", file=sys.stderr)
+        sys.exit(1)
+    def job(name, conclusion, started=True):
+        return {"name": name, "conclusion": conclusion, "runner_name": "r" if started else "",
+                "steps": [{"name": "s"}] if started else []}
+    mac = "platforms / test (macos-arm64)"
+    print(json.dumps({"jobs": {
+        "lost": [job("ci-ok", "success"), job(mac, "cancelled", started=False)],
+        "red": [job("ci-ok", "failure"), job("rust", "failure")],
+        "green": [job("ci-ok", "success"), job(mac, "success")],
+    }[state["verdict"]]}))
+elif args[:2] == ["run", "rerun"]:
+    log("rerun " + " ".join(args[2:]))
+    if state.get("rerun") == "refused":
+        print("run cannot be rerun", file=sys.stderr)
+        sys.exit(1)
+    (name,) = og("for-each-ref", "--format=%(refname:short)", "refs/heads/train").stdout.split()
+    state.setdefault("attempts", {})[name] = state.get("attempts", {}).get(name, 1) + 1
+    save()
 elif args[0] == "api" and args[1].endswith("/rules/branches/main"):
     if state.get("rules") == "unreadable":
         print("HTTP 502", file=sys.stderr)
@@ -174,7 +195,12 @@ elif args[:2] == ["run", "list"]:
     trailers = "--format=%(trailers:key=Train-PR,valueonly)"
     carried = og("log", trailers, f"refs/heads/main..{sha}").stdout.split()
     red = any(int(n) in state.get("red", []) for n in carried)
-    run = {"databaseId": 1, "status": "completed", "conclusion": "failure" if red else "success",
+    attempt = state.get("attempts", {}).get(name, 1)
+    lost = attempt <= state.get("lost", 0)
+    conclusion = "cancelled" if lost else "failure" if red else "success"
+    state["verdict"] = "lost" if lost else "red" if red else "green"
+    save()
+    run = {"databaseId": 1, "attempt": attempt, "status": "completed", "conclusion": conclusion,
            "event": "push", "headBranch": name, "url": f"https://example.com/runs/{name}"}
     if state.get("ci") == "pending":
         run.update(status="in_progress", conclusion=None)
@@ -610,6 +636,60 @@ def test_a_push_to_a_pr_while_the_batch_is_tested_keeps_it_out(world: World) -> 
     assert world.merged() == ["1"]
     assert "#2 was pushed to since the batch was built" in result.stderr
     assert "not merged: #2" in result.stderr
+
+
+def test_a_job_that_never_got_a_runner_is_run_again_and_the_batch_is_not_split(
+    world: World,
+) -> None:
+    world.prs(1, 2, lost=2)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 0, result.stderr
+    assert world.calls("rerun ") == ["rerun 1 --failed"] * 2
+    assert "a job never got a runner; re-ran run 1 (2 of 3)" in result.stdout
+    assert "batch split" not in result.stdout
+    assert world.merged() == ["1", "2"]
+
+
+def test_after_three_reruns_without_a_runner_the_train_stops_and_blames_no_pr(
+    world: World,
+) -> None:
+    world.prs(1, 2, lost=9)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert len(world.calls("rerun ")) == 3
+    assert "still got no runner after 3 re-runs" in result.stderr
+    assert "the batch was not judged" in result.stderr
+    assert "batch split" not in result.stdout
+    assert "fails CI" not in result.stderr
+    assert world.merged() == []
+    assert world.train_branches() == []
+
+
+def test_a_job_that_ran_and_failed_is_not_run_again(world: World) -> None:
+    world.prs(1, red=[1])
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert world.calls("rerun ") == []
+    assert "#1 fails CI on top of main" in result.stderr
+
+
+def test_a_failed_run_whose_jobs_cant_be_read_is_neither_red_nor_run_again(world: World) -> None:
+    world.prs(1, 2, red=[1], jobs="unreadable")
+    result = world.train("--batch", "1", "2", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert world.calls("rerun ") == []
+    assert "batch split" not in result.stdout
+    assert world.merged() == []
+
+
+def test_a_rerun_github_refuses_stops_the_train(world: World) -> None:
+    world.prs(1, lost=1, rerun="refused")
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "couldn't re-run run 1 of train/" in result.stderr
+    assert world.merged() == []
+    assert world.train_branches() == []
 
 
 def test_a_train_run_that_never_ends_times_out_and_the_branch_is_deleted(world: World) -> None:

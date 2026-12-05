@@ -56,7 +56,9 @@
 # The train branch is deleted when the batch ends, however it ends. A PR that
 # conflicts with main or with the PRs before it ends the batch before it: the
 # ones before it are tested and merged, then the train stops at it. A batch
-# whose run fails is split in two and each half tried as a batch of its own;
+# whose run fails only because a job never got a runner has those jobs run
+# again (three times at most) and is not split for it. A batch whose run fails
+# otherwise is split in two and each half tried as a batch of its own;
 # one PR that fails alone is the one that breaks, and the train stops at it and
 # names the run. It gives up after AC_TRAIN_MAX_RED (4) failed runs. A batch that
 # stops part-way leaves main at a step of the tested branch: the push to main
@@ -281,6 +283,21 @@ choose_unawaited() {
     fi
 }
 
+# What the unsuccessful jobs of a run say, given its jobs and the required
+# checks ($gate): "clear" when there are none, "unstarted" when the only reason
+# is a job that was cancelled with no runner and no step (the required check,
+# which is the gate over the other jobs, may have failed with it), "ran" when
+# anything that did run is at fault.
+# shellcheck disable=SC2016  # jq variables, not shell ones
+run_verdict='
+    def unstarted: .conclusion == "cancelled" and (.runner_name // "") == "" and (.steps // [] | length) == 0;
+    [.jobs[] | select(.conclusion | IN(null, "success", "skipped", "neutral") | not)]
+    | if length == 0 then "clear"
+      elif any(.[]; unstarted)
+           and all(.[]; unstarted or (.conclusion == "failure" and (.name as $n | $gate | index($n) != null)))
+      then "unstarted"
+      else "ran" end'
+
 # Called when a check failed or was cancelled. Succeeds when the only reason is a
 # job that never started, cancelled with no runner and no step: it re-runs such a
 # run's unsuccessful jobs once the run has ended, or leaves it to a later poll.
@@ -301,14 +318,7 @@ rerun_unstarted() {
     for run in $runs; do
         info="$(gh api "repos/{owner}/{repo}/actions/runs/$run" 2>/dev/null)" || continue
         jobs="$(gh api "repos/{owner}/{repo}/actions/runs/$run/jobs?per_page=100" 2>/dev/null)" || continue
-        verdict="$(jq -r --argjson gate "$gate" '
-            def unstarted: .conclusion == "cancelled" and (.runner_name // "") == "" and (.steps // [] | length) == 0;
-            [.jobs[] | select(.conclusion | IN(null, "success", "skipped", "neutral") | not)]
-            | if length == 0 then "clear"
-              elif any(.[]; unstarted)
-                   and all(.[]; unstarted or (.conclusion == "failure" and (.name as $n | $gate | index($n) != null)))
-              then "unstarted"
-              else "ran" end' <<<"$jobs" 2>/dev/null)" || continue
+        verdict="$(jq -r --argjson gate "$gate" "$run_verdict" <<<"$jobs" 2>/dev/null)" || continue
         [[ "$verdict" != "ran" ]] || return 1
         # "clear": the check shown is from before a re-run.
         [[ "$verdict" == "unstarted" ]] || continue
@@ -591,19 +601,45 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
 }
 
 # Polls the `ci` run of the push of the train tip. Succeeds when it passed,
-# fails when it didn't (train_run is then its URL); stops on a timeout.
+# fails when it didn't (train_run is then its URL); stops on a timeout. A run
+# that didn't pass only because a job never got a runner says nothing about the
+# batch: its unsuccessful jobs are run again, up to max_reruns times, and a run
+# whose jobs can't be read is waited for. Only a run in which something that
+# ran went wrong is a failed one.
 wait_for_train() {
-    local start="$SECONDS" runs newest
+    local start="$SECONDS" runs newest status conclusion id attempt gate jobs verdict
+    local reruns=0 asked=""
+    gate="$(jq -Rn '[inputs | select(length > 0 and (startswith("#") | not))]' <"$root/.github/required-checks.txt")" \
+        || stop_batch "couldn't read .github/required-checks.txt"
     while :; do
         if runs="$(gh run list --commit "$train_tip" --workflow ci --limit 50 \
-            --json databaseId,status,conclusion,event,headBranch,url 2>/dev/null)"; then
+            --json databaseId,attempt,status,conclusion,event,headBranch,url 2>/dev/null)"; then
             newest="$(jq -r --arg b "$train_branch" '[.[] | select(.event == "push" and .headBranch == $b)]
                 | if length == 0 then "" else max_by(.databaseId)
-                | [.status, (.conclusion // ""), (.url // "")] | @tsv end' <<<"$runs" 2>/dev/null || true)"
-            if [[ "$newest" == completed$'\t'* ]]; then
-                train_run="${newest##*$'\t'}"
-                [[ "$newest" == completed$'\t'success$'\t'* ]]
-                return
+                | [.status, (.conclusion // "none"), (.databaseId | tostring), (.attempt // 1 | tostring), (.url // "none")]
+                | @tsv end' <<<"$runs" 2>/dev/null || true)"
+            IFS=$'\t' read -r status conclusion id attempt train_run <<<"$newest"
+            if [[ "$status" == "completed" && "$conclusion" == "success" ]]; then
+                return 0
+            fi
+            if [[ "$status" == "completed" && "$asked " != *" $attempt "* ]]; then
+                verdict=""
+                if jobs="$(gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100" 2>/dev/null)"; then
+                    verdict="$(jq -r --argjson gate "$gate" "$run_verdict" <<<"$jobs" 2>/dev/null || true)"
+                fi
+                case "$verdict" in
+                    ran) return 1 ;;
+                    unstarted)
+                        ((reruns < max_reruns)) || stop_batch "a job of $train_branch still got no runner after $max_reruns re-runs ($train_run); the batch was not judged"
+                        if ! gh run rerun "$id" --failed >"$log" 2>&1 </dev/null; then
+                            show_log
+                            stop_batch "couldn't re-run run $id of $train_branch, which has a job that never got a runner"
+                        fi
+                        reruns=$((reruns + 1))
+                        asked+=" $attempt"
+                        echo "batch $train_branch checks: a job never got a runner; re-ran run $id ($reruns of $max_reruns)"
+                        ;;
+                esac
             fi
         fi
         if ((SECONDS - start >= timeout_secs)); then

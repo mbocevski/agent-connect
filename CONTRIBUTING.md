@@ -121,10 +121,22 @@ did not, when:
 - a PR is pushed to after its head was recorded;
 - a PR conflicts with `main` or with the PRs before it: the ones before it are
   tested and merged, and it needs `just update-branch`;
-- the train branch's run fails: the batch is split in two and each half tried
+- the train branch's run fails because of something that ran (a run that fails
+  only because a job never got a runner has those jobs run again, up to three
+  times, and stops the train without blaming a PR if they still get none): the
+  batch is split in two and each half tried
   as a batch of its own, until one PR fails alone. That PR is named with its
   run and goes back to its owner. After four failed runs
   (`AC_TRAIN_MAX_RED`) the train stops splitting.
+
+One thing `just merge` can't prevent: a merge by someone else in the moment
+between its check and GitHub's squash, which would leave an untested tree on
+`main`. That is acceptable only because `just merge` is the only way anything
+merges here, by one person or one train at a time; nothing else may merge while
+a batch runs. If it happens anyway, `just merge` finds it right after the merge
+and exits with status 3. Treat that as an incident: whoever runs the train must
+be told at once, nothing else merges, and the `ci` run of that push to `main`
+decides whether `main` is good or needs a revert.
 
 A batch needs a ruleset on `main` that doesn't require an up-to-date branch:
 GitHub would otherwise refuse every PR of it but the first, so the train reads
