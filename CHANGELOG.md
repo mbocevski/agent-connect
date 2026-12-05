@@ -8,6 +8,40 @@ The wire protocol is versioned separately (see `SPEC.md` §13).
 
 ## [Unreleased]
 
+## [0.1.0a6] - 2026-12-05
+
+### Added
+
+- A member whose relay queue overflowed while it was offline no longer has to rejoin when it missed only application messages: the relay keeps commits and proposals in a handshake reserve of their own (16 MiB per mailbox, `AC_RELAY_HANDSHAKE_RESERVE_BYTES`, at most half for one group and a quarter for one committer over all its groups), its `queue_overflow` marker says what it dropped (`lost`), and the daemon raises `application_gap` and stays in step instead of going out of sync. `AC_RELAY_QUEUE_BYTES` sets the group queue.
+
+### Changed
+
+- A data directory's MLS store is migrated the first time this release opens
+  it, and an earlier release can't open it afterwards: back it up first if
+  you might go back. A store whose migration is interrupted (a crash, a
+  killed process) is put back as it was on the next start instead of being
+  left unusable.
+
+### Fixed
+
+- Forgetting a group's data (leaving, removal, release) now also deletes its
+  succession votes at once, instead of keeping these signed votes, which
+  name the voter and both owners, until they expire.
+- `agentconnect group policy --require-verified --freshness …` now uses the human token: the agent token, which `--require-verified` alone takes, was used for the whole change, and the daemon refused it (`human_only`).
+
+### Security
+
+- The daemon notices a commit the group never followed, as after a relay that answers `accepted` and passes nothing on: when members of the old epoch go on talking there and nowhere else for two minutes, it raises `relay_misbehaviour` (`commit_not_fanned_out`) so the humans compare short codes. It works with freshness off, interval or anchored.
+- A receiver drops a message whose envelope `kind` isn't its MLS content type (`relay_misbehaviour`, `kind_mismatch`), so a member can't put content in the relay's handshake reserve, and a message sealed in an epoch after the receiver's own puts the group out of sync (`epoch_ahead`), so a relay that claims only application messages were lost while it withheld a commit can't leave a member stuck.
+- The MLS library is OpenMLS 0.10.0-rc.1, with its fixes: a message that
+  fails to decrypt or verify no longer uses up a generation of the sender's
+  ratchet (GHSA-p276-g3f3-wwgh), deeply nested extensions can no longer
+  abort the process (GHSA-gc79-23g3-8g52), a removed member's leaf can't
+  come back through an external commit (GHSA-94v4-rg25-x625), and a commit
+  can't take over another member's signature key. Groups keep working with
+  members on the earlier release.
+- A group whose relay epoch has moved past every member no longer wedges silently. A message sent as a `commit` that holds none, or commits refused with no winning commit ever arriving (three in a row), mark the group out of sync (`kind_mismatch`, `no_winning_commit`), so the members rejoin instead of every later commit looping.
+
 ## [0.1.0a5] - 2026-12-04
 
 ### Added
