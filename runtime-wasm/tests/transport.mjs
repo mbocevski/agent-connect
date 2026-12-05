@@ -189,7 +189,8 @@ try {
       res.writeHead(302, { location: "/ok" });
       res.end();
     } else {
-      res.writeHead(201);
+      // A field sent twice: read back joined, as natively.
+      res.writeHead(201, { "X-Two": ["a", "b"] });
       res.end(req.headers["x-check"] ?? "");
     }
   });
@@ -198,6 +199,7 @@ try {
   assert.deepEqual(JSON.parse(await wasm.transportRequest("GET", `${base}/ok`, '{"x-check":"abc"}')), {
     status: 201,
     length: 3,
+    x_two: "a, b",
   });
   assert.match(JSON.parse(await wasm.transportRequest("GET", `${base}/big`, "{}")).error, /cap/);
   assert.ok(JSON.parse(await wasm.transportRequest("GET", `${base}/moved`, "{}")).error);

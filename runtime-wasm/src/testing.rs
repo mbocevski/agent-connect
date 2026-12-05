@@ -192,7 +192,10 @@ pub async fn transport_dropped_connects(url: String) -> Result<String, JsError> 
     Ok(json!({"unpolled": unpolled, "polled": polled}).to_string())
 }
 
-/// One request with the browser transport: `{status, length}` or `{error}`.
+/// One request with the browser transport: `{status, length, x_two}`, where
+/// `x_two` is the response's `x-two` header as
+/// [`HttpResponse::header`](agentconnect_runtime::platform::HttpResponse::header)
+/// reads it, or `{error}`.
 #[wasm_bindgen(js_name = transportRequest)]
 pub async fn transport_request(
     method: String,
@@ -211,7 +214,11 @@ pub async fn transport_request(
     };
     Ok(
         match within(20, "the response", BrowserTransport.request(request)).await? {
-            Ok(response) => json!({"status": response.status, "length": response.body.len()}),
+            Ok(response) => json!({
+                "status": response.status,
+                "length": response.body.len(),
+                "x_two": response.header("x-two"),
+            }),
             Err(e) => json!({"error": e.to_string()}),
         }
         .to_string(),

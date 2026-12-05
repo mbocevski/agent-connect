@@ -28,7 +28,7 @@ use agentconnect_runtime::platform::{
     Connection, HttpRequest, HttpResponse, MAX_BODY, Spawn, Task, Timer, Transport, TransportError,
 };
 use agentconnect_runtime::relay::check_relay_url;
-use js_sys::{Promise, Reflect, Uint8Array};
+use js_sys::{Array, Promise, Reflect, Uint8Array};
 use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -371,8 +371,33 @@ async fn fetch(request: HttpRequest) -> Result<HttpResponse, String> {
         .dyn_into()
         .map_err(failed)?;
     let status = response.status();
+    let headers = headers_of(&response)?;
     let body = read_capped(&response).await?;
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// The response's headers as [`HttpResponse::headers`] holds them. `fetch`
+/// gives each name lowercase, once, with the values of a field sent more
+/// than once joined by `", "`: what [`HttpResponse::header`] reads from the
+/// native transport's list too. A page sees only the headers CORS exposes.
+fn headers_of(response: &Response) -> Result<Vec<(String, String)>, String> {
+    let failed = |e: JsValue| why(&e);
+    let Some(entries) = js_sys::try_iter(&response.headers()).map_err(failed)? else {
+        return Ok(Vec::new());
+    };
+    let mut headers = Vec::new();
+    for entry in entries {
+        let entry: Array = entry.map_err(failed)?.unchecked_into();
+        headers.push((
+            entry.get(0).as_string().unwrap_or_default(),
+            entry.get(1).as_string().unwrap_or_default(),
+        ));
+    }
+    Ok(headers)
 }
 
 /// The body, stopped as soon as it passes [`MAX_BODY`] (not read into
