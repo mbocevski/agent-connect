@@ -244,7 +244,9 @@ mod tests {
         let sink = records.clone();
         let collector = Collector::new(level, move |r| sink.lock().unwrap().push(r));
         tracing::subscriber::with_default(collector, log);
-        Arc::try_unwrap(records).unwrap().into_inner().unwrap()
+        // Taken, not unwrapped: another test's dispatch may still hold the
+        // collector for a moment after `with_default` returns.
+        std::mem::take(&mut *records.lock().unwrap())
     }
 
     #[test]
