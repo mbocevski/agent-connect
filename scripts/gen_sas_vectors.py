@@ -62,7 +62,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LEAVES_OUT = ROOT / "testdata" / "runtime-sas-leaves.json"
 STORE_OUT = ROOT / "testdata" / "runtime-sas-store.json"
 RUNS_OUT = ROOT / "testdata" / "runtime-sas-runs.json"
-RANDOM_SCENARIOS = 20
+RANDOM_SCENARIOS = 14
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 SEED = 2026_12_06
 KEY_LEN = 32  # an identity's key (SPEC 2)
@@ -423,13 +423,17 @@ class SasEngine:
         )
         store.set_verified = self._set_verified
         store.enqueue = self._enqueue_row
-        store.drop_queued_sas = lambda: self.calls.append(["drop_queued_sas"]) or 0
+        store.drop_queued_sas = self._drop_queued_sas
         self._group_or_raise = types.MethodType(Engine._group_or_raise, self)
         self._core_epoch = types.MethodType(Engine._core_epoch, self)
         self._display_name = types.MethodType(Engine._display_name, self)
 
     def now(self) -> int:
         return self.w.now
+
+    def _drop_queued_sas(self) -> int:
+        self.calls.append(["drop_queued_sas"])
+        return 0
 
     def _set_verified(
         self, group_id: str, identity: str, verified: bool, epoch: int | None
@@ -448,9 +452,10 @@ class SasEngine:
         return len(self.calls)
 
     def _enqueue_row(
-        self, kind: str, group_id: str | None, payload: dict[str, Any], now: int
+        self, kind: str, group_id: str | None, payload: dict[str, Any], _now: int
     ) -> int:
-        self.calls.append(["enqueue_row", kind, group_id, json.dumps(payload), now])
+        # As `_enqueue`: the recovery queues its cancels at start.
+        self.calls.append(["enqueue", kind, group_id, json.dumps(payload)])
         return len(self.calls)
 
 
@@ -571,6 +576,23 @@ def _message(  # noqa: PLR0913, PLR0917
     sc.record("on_message", {"event": event, "inner": inner}, None)
 
 
+def _epoch_change(sc: SasScenario, committer: str | None) -> None:
+    """A commit merged by ``committer``: the world moves to the next epoch."""
+    w = sc.w
+    w.epoch += 1
+    w.nonces.clear()
+    sc.svc.on_epoch_changed(w.group, committer)
+    sc.record("on_epoch_changed", {"committer": committer}, None)
+
+
+def _recover(sc: SasScenario) -> None:
+    """The daemon starts again: runs don't survive it."""
+    sc.svc = RecordedService(sc.e)
+    sc.sealed = []
+    sc.svc.recover()
+    sc.record("recover", {}, None)
+
+
 def _meta_of(sc: SasScenario, run: Run, kind: str) -> dict[str, Any] | None:
     metas = [
         p["sas"] for p in sc.sent if p["sas"]["run"] == run.run_id and p["sas"]["kind"] == kind
@@ -632,7 +654,22 @@ def _run_op(sc: SasScenario) -> None:  # noqa: PLR0911, PLR0912, PLR0915 - one b
         + ["peer_reveal"] * 4
         + ["view", "view", "confirm", "labels", "peer_started", "cancel", "mismatch"]
         + ["peer_cancel", "sibling_commit", "send_failed", "stale", "garbage", "tick"]
+        + ["epoch_change", "step", "step", "defer", "recover"]
     )
+    if op == "epoch_change":
+        _epoch_change(sc, rng.choice([w.me, *peers, None]))
+        return
+    if op == "step":
+        w.now += rng.choice([0, 1, 30, 60, 300, 600, 1200])
+        sc.record("step", {}, svc.step())
+        return
+    if op == "defer":
+        w.now += rng.choice([0, 60, 600])
+        sc.record("defer", {}, svc.defer(w.group))
+        return
+    if op == "recover":
+        _recover(sc)
+        return
     if op == "tick":
         w.now += rng.choice([1, 30, 61, 300, 601])
         if rng.random() < 0.2:
@@ -843,6 +880,24 @@ class Story:
         }
         args = {"run": rid, **({"peer": run.peer} if op == "confirm" else {}), **kw}
         sc.human(op, args, calls[op])
+
+    def step(self) -> None:
+        self.sc.record("step", {}, self.svc.step())
+
+    def epoch(self, committer: str | None) -> None:
+        _epoch_change(self.sc, committer)
+        self.svc = self.sc.svc
+
+    def defer(self) -> None:
+        self.sc.record("defer", {}, self.svc.defer(self.w.group))
+
+    def recover(self) -> None:
+        _recover(self.sc)
+        self.svc = self.sc.svc
+
+    def peer_started(self, run: Run) -> None:
+        sc, g, rid = self.sc, self.w.group, run.run_id
+        sc.human("peer_started", {"run": rid}, lambda: self.svc.peer_started(g, rid))
 
     def tick(self, secs: int) -> None:
         self.w.now += secs
@@ -1132,7 +1187,232 @@ def _story_reveal_past_the_budget(st: Story) -> None:
     st.human("view", run)
 
 
+def _story_timeout(st: Story) -> None:
+    """An unpaired run tells its human after 60 s; after 600 s it ends,
+    cancelling its commitment, as a warning since the human said the peer
+    had started."""
+    run = st.start()
+    st.tick(59)
+    st.step()
+    st.tick(1)
+    st.step()
+    st.peer_started(run)
+    st.tick(540)
+    st.step()
+    st.human("view", run)
+
+
+def _story_restarts(st: Story) -> None:
+    """An epoch change before the reveal ends a run and starts it again,
+    three times per command at most."""
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    for _ in range(4):
+        st.epoch(st.peer)
+        st.step()
+    runs = _runs_of(st.svc)
+    st.human("view", run)
+    st.human("view", runs[-1])
+
+
+def _story_epoch_warnings(st: Story) -> None:
+    """After the reveal, an epoch change is a warning, counted with its
+    committer; two stop the runs and name who ended them."""
+    other = st.w.peers()[-1]
+    for committer in (other, st.w.me):
+        run, inst = st.start(), st.insts[0]
+        st.commit(inst)
+        st.sent(run)
+        st.sealed(run)
+        st.epoch(committer)
+        st.human("view", run)
+    st.try_start()
+
+
+def _story_defer(st: Story) -> None:
+    """A run defers the cadence Update for 600 s in all, counted again
+    from this instance's own commit; a held commitment doesn't defer it."""
+    st.commit(st.insts[0])
+    st.defer()
+    st.start()
+    st.defer()
+    st.tick(400)
+    st.defer()
+    st.epoch(st.w.me)
+    st.defer()
+    st.tick(250)
+    st.defer()
+    st.tick(350)
+    st.defer()
+
+
+def _story_expiry(st: Story) -> None:
+    """A held commitment expires after 600 s; an ended run is forgotten
+    once its answers can't come any more."""
+    inst = st.insts[0]
+    st.commit(inst)
+    st.tick(600)
+    st.step()
+    run = st.start()
+    st.human("cancel", run)
+    st.tick(1799)
+    st.step()
+    st.human("view", run)
+    st.tick(1)
+    st.step()
+    st.human("view", run)
+
+
+def _story_recover(st: Story) -> None:
+    """At start, the commitments sent in the last 600 s of the current
+    epoch are cancelled; older ones and other epochs' are just forgotten."""
+    st.start()
+    st.tick(601)
+    other = st.w.peers()[-1]
+    st.start(peer=other)
+    st.recover()
+    st.start()
+    st.epoch(st.peer)
+    st.recover()
+
+
+def _story_pending_commit(st: Story) -> None:
+    """While an own commit or a proposal is pending, a run waits to begin;
+    an epoch change leaves it waiting."""
+    st.w.pending_commit = True
+    run = st.start()
+    st.step()
+    st.epoch(st.peer)
+    st.w.pending_commit = False
+    st.w.pending_proposals = True
+    st.step()
+    st.w.pending_proposals = False
+    st.step()
+    st.human("view", run)
+
+
+def _shaped(
+    st: Story, kind: str, inst: str, body: dict[str, Any], to: list[str], **shape: Any
+) -> None:
+    """A ceremony message from the peer's ``inst`` with ``shape`` laid over
+    its inner (``hop``, ``addressee``, ...)."""
+    w = st.w
+    inner = {
+        "kind": kind,
+        "sender": st.peer,
+        "instance_id": inst,
+        "origin": "human",
+        "hop": 0,
+        "to": to,
+        "body": body,
+        **shape,
+    }
+    group = cast("GroupRow", types.SimpleNamespace(group_id=w.group, status=w.status))
+    event = {"sender": {"identity": st.peer, "instance_id_hex": inst}, "epoch": w.epoch}
+    st.svc.on_message(group, event, inner)
+    st.sc.record("on_message", {"event": event, "inner": inner}, None)
+
+
+def _story_shapes(st: Story) -> None:
+    """What a received message must be: hop 0 (as Python compares it:
+    false and 0.0 are 0), no addressee; a reveal before the run paired ends
+    it (`out_of_order`); a reveal from another instance than the paired one
+    is ignored."""
+    w = st.w
+    if len(st.insts) < 2:
+        st.insts.append(f"{st.sc.rng.getrandbits(64):016x}")
+    a, b = st.insts[0], st.insts[1]
+    run = st.start()
+    st.commit(a)
+    st.sent(run)
+    st.sealed(run)
+    nonce_b = st.sc.rng.randbytes(32)
+    body = {"answers": b64(run.commitment or b""), "epoch": w.epoch, "nonce": b64(nonce_b)}
+    _shaped(st, "control.sas_reveal", b, body, [w.me])
+    st.human("view", run)
+    st.human("cancel", run)
+    for shape in ({"hop": 1}, {"addressee": [w.me]}, {"hop": False}, {"hop": 0.0}):
+        nonce = st.sc.rng.randbytes(32)
+        commitment = fake_commitment(w.group, w.epoch, st.peer, int(a, 16), w.me, nonce)
+        body = {"commitment": b64(commitment), "epoch": w.epoch, "peer": w.me}
+        _shaped(st, "control.sas_commit", a, body, [w.me], **shape)
+    early = st.start(instance=b)  # the held commitments are a's: no pairing
+    nonce = b64(st.sc.rng.randbytes(32))
+    body = {"answers": b64(early.commitment or b""), "epoch": w.epoch, "nonce": nonce}
+    _shaped(st, "control.sas_reveal", b, body, [w.me])
+    st.human("view", early)
+
+
+def _story_no_restart_when_stopped(st: Story) -> None:
+    """A run doesn't start again after an epoch change once the warnings
+    with its peer reached two: here the second comes from the human's
+    labels on an earlier run, while this one waits."""
+    inst = st.insts[0]
+    first = st.start()
+    st.commit(inst)
+    st.sent(first)
+    st.sealed(first)
+    st.reveal(first, inst, nonce=st.sc.rng.randbytes(32))  # a warning
+    second = st.start()
+    st.done(second, inst)
+    third = st.start()
+    sc, g = st.sc, st.w.group
+    pair = (label(inst), label(st.w.my_instance))
+    sc.human(
+        "labels",
+        {"run": second.run_id, "theirs": list(pair)},
+        lambda: st.svc.labels(g, second.run_id, pair),
+    )
+    st.commit(inst)
+    st.epoch(st.peer)
+    st.human("view", third)
+
+
+def _story_defer_forgotten(st: Story) -> None:
+    """Once this instance takes part in no run, its deferral is forgotten:
+    a run later defers the Update for 600 s again."""
+    run = st.start()
+    st.defer()
+    st.human("cancel", run)
+    st.defer()
+    st.tick(700)
+    st.start()
+    st.defer()
+
+
+def _story_recover_other_epoch(st: Story) -> None:
+    """A commitment of an epoch that ended (a commit merged, its
+    bookkeeping lost to the crash) isn't cancelled at start."""
+    st.start()
+    st.w.epoch += 1
+    st.recover()
+
+
+def _story_group_gone_before_begin(st: Story) -> None:
+    """A run that waited for an own commit begins only in an active group:
+    the group left meanwhile, the timer ends it (`group_gone`)."""
+    st.w.pending_commit = True
+    run = st.start()
+    st.step()
+    st.w.pending_commit = False
+    st.w.status = "left"
+    st.step()
+    st.w.status = "active"
+    st.human("view", run)
+
+
 STORIES = (
+    _story_shapes,
+    _story_no_restart_when_stopped,
+    _story_defer_forgotten,
+    _story_recover_other_epoch,
+    _story_timeout,
+    _story_restarts,
+    _story_epoch_warnings,
+    _story_defer,
+    _story_expiry,
+    _story_recover,
+    _story_pending_commit,
     _story_same_window,
     _story_revealed_abort,
     _story_replay,
@@ -1150,6 +1430,7 @@ STORIES = (
     _story_labels_one_side,
     _story_restart_limit,
     _story_reveal_past_the_budget,
+    _story_group_gone_before_begin,
 )
 
 

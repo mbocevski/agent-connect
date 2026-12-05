@@ -318,6 +318,11 @@ impl Host for StandIn<'_> {
     fn wake(&mut self) {
         self.calls.push(json!(["wake"]));
     }
+
+    fn drop_queued_sas(&mut self) -> Result<(), Error> {
+        self.calls.push(json!(["drop_queued_sas"]));
+        Ok(())
+    }
 }
 
 fn answer<T>(got: Result<T, RunError>, ok: impl FnOnce(T) -> Value) -> Result<Value, Error> {
@@ -398,6 +403,18 @@ fn step(
         }
         "stale" => run::stale(runs, &args["meta"], args["epoch"].as_u64().unwrap()).into(),
         "tick" => Value::Null,
+        "on_epoch_changed" => {
+            run::on_epoch_changed(h, runs, g, s("committer").as_deref())?;
+            Value::Null
+        }
+        "step" => run::step(h, runs)?.into(),
+        "defer" => run::defer(h, runs, g).into(),
+        "recover" => {
+            // The daemon starts again: runs don't survive it.
+            *runs = Runs::new();
+            run::recover(h)?;
+            Value::Null
+        }
         other => panic!("unknown op {other}"),
     })
 }
