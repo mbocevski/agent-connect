@@ -651,6 +651,8 @@ pub fn check(
     }
     let due_row = kv_json(tx, &key)?;
     let current = same_round(due_row.as_ref(), round);
+    // A row an older daemon kept (one due time for the whole group) keeps
+    // nothing: it is rewritten with each pair's own due time.
     let mut kept: Vec<(String, i64)> = Vec::new();
     if current && let Some(Json::Object(members)) = due_row.as_ref().and_then(|r| r.get("due")) {
         for (name, v) in members {
@@ -714,9 +716,10 @@ pub fn purge(tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
 /// The votes the succession commit queued with `intent` carries: those of the
 /// pair it was queued for that reach the quorum now, or `None` when that
 /// pair's quorum is gone (another admin's succession landed, the owner ended
-/// the round, or votes were withdrawn), which is nothing to commit. An
-/// intent without a pair commits the first pair at the quorum
-/// (`build_commit`).
+/// the round, or votes were withdrawn), which is nothing to commit. So is an
+/// intent an older daemon queued without a pair. Either frees the round:
+/// its queued marker goes and the timer wakes, to queue the pair at the
+/// quorum after its own delay (`build_commit`).
 ///
 /// # Errors
 ///
@@ -727,11 +730,22 @@ pub fn commit_votes(
     group_id: &str,
     intent: &Json,
 ) -> Result<Option<Vec<Vec<u8>>>, StorageError> {
-    let pair = match (intent.get("old_owner"), intent.get("new_owner")) {
-        (Some(Json::String(old)), Some(Json::String(new))) => Some((old.as_str(), new.as_str())),
+    let votes = match (intent.get("old_owner"), intent.get("new_owner")) {
+        (Some(Json::String(old)), Some(Json::String(new))) => {
+            quorum(h, tx, group_id, Some((old.as_str(), new.as_str())))?
+        }
         _ => None,
     };
-    Ok(quorum(h, tx, group_id, pair)?.map(|votes| votes.into_iter().map(|v| v.vote).collect()))
+    let Some(votes) = votes else {
+        // Nothing to commit for this intent: its pair lost the quorum, or an
+        // older daemon queued it without a pair. The round's marker goes, so
+        // the timer queues the pair that is at the quorum now, after that
+        // pair's own delay.
+        kv_delete(tx, &queued_key(group_id))?;
+        h.wake_groups();
+        return Ok(None);
+    };
+    Ok(Some(votes.into_iter().map(|v| v.vote).collect()))
 }
 
 /// After any merged commit: a succession is told to the human with the
@@ -960,9 +974,9 @@ pub fn status(
         Ok(())
     })?;
     let field = |k: &str| policy.get(k).cloned().unwrap_or(Json::Null);
-    // The earliest of the pairs' due times.
+    // The earliest of the pairs' due times; none for no row, or a row an
+    // older daemon kept (one due time for the whole group).
     let commit_due = match due.as_ref().and_then(|row| row.get("due")) {
-        None => Json::Null,
         Some(Json::Object(members)) => {
             let mut times = Vec::new();
             for (_, v) in members {
@@ -970,7 +984,7 @@ pub fn status(
             }
             times.into_iter().min().map_or(Json::Null, int)
         }
-        Some(_) => return Err(backend("succession/due: not an object").into()),
+        _ => Json::Null,
     };
     Ok(object(vec![
         ("group_id", text(group_id)),

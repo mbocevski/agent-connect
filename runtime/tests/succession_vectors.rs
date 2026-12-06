@@ -341,6 +341,16 @@ fn step(h: &Replay, s: &mut Succession, human: &Human<'_>, st: &Value) -> Result
     let text = |i: usize| a[i].as_str().unwrap();
     Ok(match st["op"].as_str().unwrap() {
         "tick" | "end" | "world" => Value::Null,
+        "sql" => {
+            let params: Vec<SqlValue> = a[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| SqlValue::Text(v.as_str().unwrap().to_owned()))
+                .collect();
+            in_tx(h, |tx| tx.execute(text(0), &params).map(drop))?;
+            Value::Null
+        }
         "receive" => {
             let sender = Sender {
                 identity: text(1).to_owned(),

@@ -524,7 +524,7 @@ class ServiceRun:
             self.run(
                 op,
                 [known, intent],
-                lambda: self.in_tx(lambda: svc.build_commit(_gid(known), intent)),
+                lambda: svc.build_commit(_gid(known), intent),
             )
         elif op == "after_commit":
             # A commit lands: nothing about the owner, the owner present, or
@@ -653,7 +653,7 @@ class ServiceRun:
         self.run(
             "build_commit",
             [g1, intent],
-            lambda: self.in_tx(lambda: svc.build_commit(_gid(g1), intent)),
+            lambda: svc.build_commit(_gid(g1), intent),
         )
         previous = dict(policy)
         self.bump(g1, owner=a2.identity)
@@ -762,7 +762,7 @@ class ServiceRun:
         self.run(
             "build_commit",
             [g1, intent],
-            lambda: self.in_tx(lambda: svc.build_commit(_gid(g1), intent)),
+            lambda: svc.build_commit(_gid(g1), intent),
         )
         # A new owner that reaches the quorum late waits its own delay: the
         # first one's due time passes and nothing is queued.
@@ -798,6 +798,35 @@ class ServiceRun:
         self.cast(x, g1, a3.identity)
         self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
         self.run("status", [g1], lambda: svc.status(g1))
+        # A due row an older daemon kept (one due time for the whole group)
+        # reads as no row; a commit queued for a pair without the quorum, or
+        # without a pair, builds nothing and frees the round.
+        round_ = int(policy.get("succession_round", 0))
+        old_row: list[Any] = [
+            "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+            [f"succession/due/{g1}", json.dumps({"round": round_, "due": self.engine.clock + 60})],
+        ]
+        self.run("sql", old_row, lambda: self.store._db.execute(old_row[0], old_row[1]) and None)
+        self.run("status", [g1], lambda: svc.status(g1))
+        self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+        for intent in (
+            {"type": "succession", "old_owner": self.owner.identity, "new_owner": m.identity},
+            {"type": "succession"},
+        ):
+            marker: list[Any] = [
+                "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+                [f"succession/queued/{g1}", json.dumps({"round": round_})],
+            ]
+            self.run(
+                "sql",
+                marker,
+                lambda marker=marker: self.store._db.execute(marker[0], marker[1]) and None,
+            )
+            self.run(
+                "build_commit",
+                [g1, intent],
+                lambda intent=intent: svc.build_commit(_gid(g1), intent),
+            )
         # Succession off: every route refuses.
         del self.world["policies"][g1]["succession"]
         self.changed("off")
