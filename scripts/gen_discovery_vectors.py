@@ -13,6 +13,9 @@ be checked against them.
 * ``testdata/runtime-listings.json``: the store's listings and doors
   (``agentconnect.store``), call by call on a copy of the data-directory
   fixture, with the rows as stored (``runtime/tests/listings_vectors.rs``).
+* ``testdata/runtime-knock-requests.json``: the store's knock request calls
+  (``agentconnect.store``), call by call on a copy of the data-directory
+  fixture (``runtime/tests/knock_requests_vectors.rs``).
 * ``testdata/runtime-drafts.json``: the owner's listing drafts
   (``agentconnect.runtime.listing``): ``_draft`` and ``preview`` through a
   stand-in engine and store, ``trust.says_human_approves``, and the API's
@@ -112,6 +115,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY_OUT = ROOT / "testdata" / "runtime-directory.json"
 OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
 LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
+KNOCK_REQUESTS_OUT = ROOT / "testdata" / "runtime-knock-requests.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 SCHEDULE_OUT = ROOT / "testdata" / "runtime-owner-domain-schedule.json"
@@ -938,6 +942,203 @@ def listings_vectors() -> dict[str, Any]:
                 steps.append(step)
             steps.append(
                 {"op": "end", "args": {}, "result": None, "tables": _listing_tables(store)}
+            )
+        finally:
+            store.close()
+    return {"steps": steps}
+
+
+# -- the door owner's knock requests --------------------------------------------
+
+KNOCK_STATUSES = ("pending", "auto", "approving", "checking", "approved", "rejected", "failed")
+KNOCK_IDS = tuple(f"kn-{i:02d}" for i in range(8))
+KNOCK_DOORS = ("door-a", "door-b")
+KNOCK_GROUPS = ("g-1", "g-2", "g-3")
+KNOCK_IDENTITIES = ("ac:v0:alice", "ac:v0:bob", "ac:v0:carol")
+
+
+def _knock_request_row(rng: random.Random, request_id: str, now: int) -> dict[str, Any]:
+    """A knock request as the knock service records one, with random
+    values: the optional columns now and then left out, as a dict may."""
+    row: dict[str, Any] = {
+        "request_id": request_id,
+        "knock_id": f"k-{request_id}-{rng.randrange(3)}",
+        "door_id": rng.choice(KNOCK_DOORS),
+        "directory": rng.choice(HOSTS),
+        "name": rng.choice(NAMES),
+        "identity": rng.choice(KNOCK_IDENTITIES),
+        "mailbox_id": f"mb-{rng.randrange(4)}",
+        "kp_ref": f"kp-{rng.randrange(100)}",
+        "ts": now - rng.randrange(60),
+        "lapses_at": now + rng.randrange(3600),
+        "received_at": now - rng.randrange(3),
+        "status": rng.choice(KNOCK_STATUSES[:4]),
+    }
+    optional = {
+        "display_name": lambda: rng.choice(["Alice", "Bob", "é"]),
+        "note": lambda: rng.choice(["hello", ""]),
+        "group_id": lambda: rng.choice(KNOCK_GROUPS),
+        "purpose": lambda: rng.choice(["plan", "review"]),
+        "decided_at": lambda: now - rng.randrange(100),
+        "rule": lambda: rng.choice(["r1", "r2"]),
+        "anchor": lambda: rng.choice(["introduction", "owner_domain"]),
+        "rule_hash": lambda: rng.choice(["h1", "withdrawn:rule_removed"]),
+        "owner_domain": lambda: "example.com",
+        "owner_check": lambda: rng.choice(["vouches", "failed"]),
+        "intro_id": lambda: f"in-{rng.randrange(5)}",
+    }
+    for column, value in optional.items():
+        if rng.random() < 0.3:
+            row[column] = value()
+    return row
+
+
+def _knock_request_op(  # noqa: PLR0912, PLR0915 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on the knock requests, with random arguments, and what
+    it answered (or the name of the error it raised)."""
+    op = rng.choice(
+        ["add_knock_request"] * 4
+        + ["decide_knock_request"] * 3
+        + ["knock_request", "knock_requests", "knock_request_secret", "knock_request_for_group"]
+        + ["open_knock_counts", "settle_checked_knock", "set_knock_intro", "knock_to_human"]
+        + ["purge_knock_requests", "withdraw_knock_approval", "knock_withdrawn"]
+    )
+    request_id = rng.choice(KNOCK_IDS)
+    # A call that acts on one state picks, mostly, a request in it: both of
+    # its answers come up.
+    wanted = {"settle_checked_knock": "checking", "knock_to_human": "auto"}.get(op)
+    if wanted is not None and rng.random() < 0.7:
+        found = [r["request_id"] for r in store.knock_requests(wanted)]
+        if found:
+            request_id = rng.choice(found)
+    args: dict[str, Any]
+    call: Any
+    if op == "add_knock_request":
+        row = _knock_request_row(rng, request_id, now)
+        # One seeded byte, repeated: the store keeps any bytes, and a random
+        # key-like value trips the secret scan.
+        knock = bytes([rng.randrange(256)]) * 24
+        args = {"row": _cells(row), "knock": _b64(knock)}
+        call = lambda: store.add_knock_request(row, knock)  # noqa: E731
+    elif op == "knock_request":
+        args, call = {"request_id": request_id}, lambda: _cells(store.knock_request(request_id))
+    elif op == "knock_requests":
+        statuses = rng.sample(KNOCK_STATUSES, rng.choice([0, 0, 1, 2, 3]))
+        args = {"statuses": statuses}
+        call = lambda: [_cells(r) for r in store.knock_requests(*statuses)]  # noqa: E731
+    elif op == "knock_request_secret":
+        args = {"request_id": request_id}
+        call = lambda: _cell(store.knock_request_secret(request_id))  # noqa: E731
+    elif op == "knock_request_for_group":
+        group_id = rng.choice(KNOCK_GROUPS)
+        args = {"group_id": group_id}
+        call = lambda: _cells(store.knock_request_for_group(group_id))  # noqa: E731
+    elif op == "open_knock_counts":
+        door, host, name = rng.choice(KNOCK_DOORS), rng.choice(HOSTS), rng.choice(NAMES)
+        identity = rng.choice(KNOCK_IDENTITIES)
+        args = {"door_id": door, "directory": host, "name": name, "identity": identity}
+        call = lambda: list(store.open_knock_counts(door, host, name, identity))  # noqa: E731
+    elif op == "decide_knock_request":
+        status = rng.choice(KNOCK_STATUSES[1:])
+        expect = rng.choice([None, ["pending"], ["pending", "auto", "approving"], ["checking"]])
+        keep_secret, keep_name = rng.random() < 0.3, rng.random() < 0.3
+        group_id = rng.choice([None, *KNOCK_GROUPS])
+        purpose = rng.choice([None, "plan"])
+        args = {
+            "request_id": request_id,
+            "status": status,
+            "now": now,
+            "expect": expect,
+            "keep_secret": keep_secret,
+            "keep_name": keep_name,
+            "group_id": group_id,
+            "purpose": purpose,
+        }
+        kwargs: dict[str, Any] = {
+            "keep_secret": keep_secret,
+            "keep_name": keep_name,
+            "group_id": group_id,
+            "purpose": purpose,
+        }
+        if expect is not None:
+            kwargs["expect"] = tuple(expect)
+        call = lambda: store.decide_knock_request(request_id, status, now, **kwargs)  # noqa: E731
+    elif op == "settle_checked_knock":
+        status = rng.choice(["pending", "auto"])
+        check = rng.choice(["vouches", "failed", "revoked"])
+        rule, anchor = rng.choice([(None, None), ("r1", "owner_domain")])
+        rule_hash = rng.choice([None, "h1"])
+        args = {
+            "request_id": request_id,
+            "status": status,
+            "owner_check": check,
+            "rule": rule,
+            "anchor": anchor,
+            "rule_hash": rule_hash,
+        }
+        call = lambda: store.settle_checked_knock(  # noqa: E731
+            request_id, status, check, rule=rule, anchor=anchor, rule_hash=rule_hash
+        )
+    elif op == "set_knock_intro":
+        intro_id = f"in-{rng.randrange(5)}"
+        args = {"request_id": request_id, "intro_id": intro_id}
+        call = lambda: store.set_knock_intro(request_id, intro_id)  # noqa: E731
+    elif op == "knock_to_human":
+        args, call = {"request_id": request_id}, lambda: store.knock_to_human(request_id)
+    elif op == "purge_knock_requests":
+        before = now - rng.choice([0, 30, 300, 3000])
+        args, call = {"before": before}, lambda: store.purge_knock_requests(before)
+    elif op == "withdraw_knock_approval":
+        reason = rng.choice(["rule_removed", "rule_disabled"])
+        args = {"request_id": request_id, "reason": reason}
+        call = lambda: store.withdraw_knock_approval(request_id, reason)  # noqa: E731
+    else:
+        args = {"request_id": request_id}
+
+        def call() -> Any:
+            row = store.knock_request(request_id)
+            return (
+                None
+                if row is None
+                else [store.knock_withdrawn(row) is not None, store.knock_withdrawn(row)]
+            )
+
+    try:
+        return {"op": op, "args": args, "result": call()}
+    except Exception as e:
+        return {"op": op, "args": args, "error": type(e).__name__}
+
+
+def _knock_request_table(store: Any) -> list[list[Any]]:
+    db = store._db  # the vectors read the rows as stored
+    return [
+        [_cell(v) for v in row]
+        for row in db.execute("SELECT * FROM knock_requests ORDER BY request_id")
+    ]
+
+
+def knock_requests_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s knock request calls on a copy of the
+    data-directory fixture, for ``testdata/runtime-knock-requests.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 14)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            for i in range(500):
+                step = _knock_request_op(rng, store, START + i * 30)
+                if i % 25 == 24:
+                    step["table"] = _knock_request_table(store)
+                steps.append(step)
+            steps.append(
+                {"op": "end", "args": {}, "result": None, "table": _knock_request_table(store)}
             )
         finally:
             store.close()
@@ -2826,6 +3027,7 @@ def outputs() -> dict[Path, str]:
         DIRECTORY_OUT: render(directory_vectors()),
         OWNERFILE_OUT: render(ownerfile_vectors()),
         LISTINGS_OUT: render(listings_vectors()),
+        KNOCK_REQUESTS_OUT: render(knock_requests_vectors()),
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
         SCHEDULE_OUT: render(schedule_vectors()),
