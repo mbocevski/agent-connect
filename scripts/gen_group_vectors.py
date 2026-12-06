@@ -1181,6 +1181,13 @@ def _scripted_service() -> list[dict[str, Any]]:
                 {"owner": ME, "admins": {back: 1, "ac:v0:carol": 2}, "floor_moderator": back}
             ),
         },
+        {
+            **base,
+            "op": "set_role",
+            "identity": back,
+            "role": "admin",
+            "policy": json.dumps({"owner": ME, "admins": None, "floor_moderator": back}),
+        },
     ]
 
 

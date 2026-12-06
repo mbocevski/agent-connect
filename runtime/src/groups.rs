@@ -570,10 +570,15 @@ pub fn departed<H: PolicyHost + ?Sized>(
     host: &H,
     group_id: &str,
 ) -> Result<Vec<(String, i64)>, GroupError> {
-    let raw = host
-        .kv(&format!("departed_roles/{group_id}"))?
-        .unwrap_or_default();
-    let raw = if raw.is_empty() { "{}".to_owned() } else { raw };
+    departed_from(host.kv(&format!("departed_roles/{group_id}"))?)
+}
+
+/// The departed-role record as stored (`_departed`): `{identity: epoch}`
+/// JSON, empty or anything but an object reading as none.
+fn departed_from(raw: Option<String>) -> Result<Vec<(String, i64)>, GroupError> {
+    let raw = raw
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "{}".to_owned());
     let parsed = crate::pyjson::loads(raw.as_bytes(), 64)
         .map_err(|e| GroupError::Failed(format!("{e:?}")))?;
     let Json::Object(m) = parsed else {
@@ -762,6 +767,9 @@ mod tests {
     #[test]
     fn a_value_that_isnt_an_object_has_no_members_and_pops_nothing() {
         assert_eq!(members(&json("[1]")).len(), 0);
+        let mut text = json(r#""x""#);
+        set(&mut text, "k", Json::Null);
+        assert_eq!(text, json(r#""x""#));
         let mut list = json("[1]");
         assert_eq!(pop(&mut list, "k"), None);
         assert_eq!(list, json("[1]"));
@@ -802,50 +810,20 @@ mod tests {
         }
     }
 
-    struct Kv(Option<String>);
-
-    impl PolicyHost for Kv {
-        #[allow(clippy::unnecessary_literal_bound)] // the trait's signature
-        fn me(&self) -> &str {
-            "ac:v0:me"
-        }
-        fn group(&self, _: &str) -> Result<Option<crate::store::GroupRow>, GroupError> {
-            unreachable!()
-        }
-        fn policy(&self, _: &str) -> Result<Json, GroupError> {
-            unreachable!()
-        }
-        fn identities(&self, _: &str) -> Result<Vec<String>, GroupError> {
-            unreachable!()
-        }
-        fn check_policy_change(&self, _: &str, _: &[u8]) -> Result<(), CoreRefusal> {
-            unreachable!()
-        }
-        fn kv(&self, _: &str) -> Result<Option<String>, GroupError> {
-            Ok(self.0.clone())
-        }
-        fn members(&self, _: &str) -> Result<Vec<crate::store::MemberRow>, GroupError> {
-            unreachable!()
-        }
-        fn enqueue_commit(&self, _: &str, _: &Json) -> Result<(), GroupError> {
-            unreachable!()
-        }
-    }
-
     #[test]
     fn a_departed_role_record_that_cant_be_read_is_none_or_a_failure() {
-        assert_eq!(departed(&Kv(None), "g").unwrap(), []);
-        assert_eq!(departed(&Kv(Some("[1]".into())), "g").unwrap(), []);
+        assert_eq!(departed_from(None).unwrap(), []);
+        assert_eq!(departed_from(Some("[1]".into())).unwrap(), []);
         assert_eq!(
-            departed(&Kv(Some(r#"{"a": "3", "b": 2.0}"#.into())), "g").unwrap(),
+            departed_from(Some(r#"{"a": "3", "b": 2.0}"#.into())).unwrap(),
             [("a".to_owned(), 3), ("b".to_owned(), 2)]
         );
         assert!(matches!(
-            departed(&Kv(Some(r#"{"a": "x"}"#.into())), "g"),
+            departed_from(Some(r#"{"a": "x"}"#.into())),
             Err(GroupError::Failed(_))
         ));
         assert!(matches!(
-            departed(&Kv(Some("{".into())), "g"),
+            departed_from(Some("{".into())),
             Err(GroupError::Failed(_))
         ));
     }
