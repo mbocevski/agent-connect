@@ -1525,3 +1525,38 @@ pub fn stale(runs: &Runs, meta: &Value, epoch: u64) -> bool {
     let (run, kind) = meta_run(runs, meta);
     kind == Some(SAS_REVEAL) && run.is_none_or(|i| !runs.all[i].under_way())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_brace_that_names_no_value_is_kept_as_it_is() {
+        // As `str.format` of the texts the run fills: only `{name}`-like
+        // tokens it was given are replaced.
+        let got = format_text("{name} said {x} and {", &[("name", "bob")]);
+        assert_eq!(got, "bob said {x} and {");
+    }
+
+    #[test]
+    fn a_storage_failure_is_a_run_failure_not_a_refusal() {
+        let got = RunError::from(StorageError::Backend("disk".into()));
+        assert!(matches!(got, RunError::Failed(Error::Storage(_))));
+    }
+
+    #[test]
+    fn only_a_number_or_a_bool_can_be_zero() {
+        // Python's `!= 0`: a string, list, object or null is never 0.
+        for v in [json_value("0"), json_value("0.0"), json_value("false")] {
+            assert!(is_zero(Some(&v)), "{v}");
+        }
+        for v in ["\"0\"", "[]", "{}", "null", "1", "true"] {
+            assert!(!is_zero(Some(&json_value(v))), "{v}");
+        }
+        assert!(!is_zero(None));
+    }
+
+    fn json_value(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+}

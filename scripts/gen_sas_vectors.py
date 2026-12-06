@@ -1118,6 +1118,20 @@ def _story_restart_limit(st: Story) -> None:
         run = _runs_of(st.svc)[-1]
 
 
+def _story_reveal_past_the_budget(st: Story) -> None:
+    """The paired instance's ceremony messages past its budget in the minute
+    are dropped, its reveal too: cancels that match nothing use it up, and a
+    reveal that would open its commitment is then not taken."""
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    for _ in range(sas.BUDGET - 1):
+        st.cancel_msg(inst, st.sc.rng.randbytes(32))
+    st.sent(run)
+    st.sealed(run)
+    st.reveal(run, inst)
+    st.human("view", run)
+
+
 STORIES = (
     _story_same_window,
     _story_revealed_abort,
@@ -1135,6 +1149,7 @@ STORIES = (
     _story_restarts_refused,
     _story_labels_one_side,
     _story_restart_limit,
+    _story_reveal_past_the_budget,
 )
 
 
