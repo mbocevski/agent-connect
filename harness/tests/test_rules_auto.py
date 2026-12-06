@@ -573,17 +573,47 @@ async def test_a_delivery_held_for_verification_is_dropped_when_its_connection_e
     assert a.adapter.texts(gid) == []
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["", "the-drop-comes-late"])
 async def test_a_delivery_that_meets_an_ending_connection_on_its_way_out_is_dropped(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, late: bool
 ) -> None:
     """The check on the way to the adapter, for a pending row the end's own
-    sweep didn't see: it is dropped there, not handed over."""
+    sweep didn't see: it is dropped there, not handed over.
+
+    The mark lands while the worker backs off from a hand-over the adapter
+    refused. The drop signals no change, so the wait for it polls, and lets
+    that backoff run. ``late`` holds the worker between its backoff and the
+    drop until the wait is already under way, as a slow relay can."""
     a, b, gid = await _connected_by_rule(cluster, monkeypatch)
+    monkeypatch.setattr(a.daemon.rules, "end_due", lambda: None)  # no sweep of its own
     msg_id = await _pending_from_bob(a, b, gid)
+    # Pending is not yet tried: the worker must be past its first hand-over.
+    await cluster.until_passing(lambda: a.adapter.retry_next < 1_000_000)
+    held, gate = asyncio.Event(), asyncio.Event()
+    if late:
+        release = a.daemon._release
+
+        async def hold(group_id: str) -> None:
+            held.set()
+            await gate.wait()
+            await release(group_id)
+
+        monkeypatch.setattr(a.daemon, "_release", hold)
     a.daemon.store.set_auto_ending(gid, b.me, "revoked")  # the mark alone, no sweep
     a.adapter.retry_next = 0
-    await cluster.advance(600)
-    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped")
+
+    def dropped() -> bool:
+        return a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
+
+    if late:
+        await cluster.until_passing(held.is_set)
+    waiting = asyncio.ensure_future(cluster.until_passing(dropped))
+    if late:
+        for _ in range(20):
+            await asyncio.sleep(0)  # the wait has looked, and found it pending
+        assert not waiting.done()
+        gate.set()
+    await waiting
     assert _decisions(a, msg_id)[-1] == ("drop", "connection_ending")
     assert a.adapter.texts(gid) == []
 
