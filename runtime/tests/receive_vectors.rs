@@ -36,13 +36,13 @@ impl Router<'_> {
 }
 
 impl Lookups for Router<'_> {
-    fn inbox_state(&self, sender: &str, _: &str) -> Option<String> {
+    fn inbox_state(&self, sender: &str, _: &str) -> Result<Option<String>, Failure> {
         self.push(format!("inbox_state:{sender}"));
-        self.0["inbox_state"].as_str().map(str::to_owned)
+        Ok(self.0["inbox_state"].as_str().map(str::to_owned))
     }
 
-    fn group_status(&self, _: &str) -> Option<String> {
-        self.0["group_status"].as_str().map(str::to_owned)
+    fn group_status(&self, _: &str) -> Result<Option<String>, Failure> {
+        Ok(self.0["group_status"].as_str().map(str::to_owned))
     }
 
     fn may_join(&self) -> bool {
@@ -300,8 +300,8 @@ impl Finisher<'_> {
 }
 
 impl Finishing for Finisher<'_> {
-    fn inbox_state(&self, _: &str, _: &str) -> Option<String> {
-        self.case["recorded"].as_str().map(str::to_owned)
+    fn inbox_state(&self, _: &str, _: &str) -> Result<Option<String>, Failure> {
+        Ok(self.case["recorded"].as_str().map(str::to_owned))
     }
 
     fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, ()> {

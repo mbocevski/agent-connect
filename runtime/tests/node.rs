@@ -1077,3 +1077,41 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     drop(databases);
     node.stop().await;
 }
+
+/// A store that fails while a message is routed fails the message, to be
+/// retried: it is never taken as new (and processed again) nor acked, as
+/// the Python's store raises. Here the inbox can't be read at all.
+#[tokio::test]
+async fn a_failing_store_leaves_a_message_to_be_retried() {
+    use agentconnect_runtime::inbound::Kind;
+    use agentconnect_runtime::platform::Storage as _;
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let databases = node.databases().unwrap();
+    databases
+        .store()
+        .transaction(|tx| tx.execute("DROP TABLE inbox", &[]).map(drop))
+        .unwrap();
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-1", "sender": "ac:v0:peer",
+        "group_id": group, "epoch": 0, "ct": "Y3Q"});
+    let failed = node.handle_env(&env).await.unwrap_err();
+    assert_eq!(failed.kind, Kind::Transient);
+    assert_eq!(failed.reason, "StorageError");
+    assert_eq!(node.acks_sent(), 0, "not acked");
+    assert!(
+        databases
+            .client()
+            .lock()
+            .unwrap()
+            .journal_pending()
+            .unwrap()
+            .is_empty(),
+        "never reached the core"
+    );
+    drop(databases);
+    node.stop().await;
+}
