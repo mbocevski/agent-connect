@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use agentconnect_core::encoding::b64;
-use agentconnect_runtime::commit::{Built, CommitHost, CoreError, NotBuilt, Refusal, run_commit};
+use agentconnect_runtime::commit::{
+    Built, CommitHost, CoreError, Discard, NotBuilt, Refusal, run_commit,
+};
 use agentconnect_runtime::outbox::{Refused, Scheduler};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{BoxFuture, Ran, Stop};
@@ -275,6 +277,19 @@ impl CommitHost for Host<'_> {
 
     fn discard_pending_commit(&self, group_id: &str) {
         self.call(format!("discard_pending_commit:{group_id}"));
+    }
+
+    fn discard_pending_unless_merged(&self, group_id: &str, _commit: &[u8]) -> Discard {
+        // A merge landing between the check before and this discard.
+        if self.case["merges_before_discard"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            self.call(format!("discard_pending_unless_merged:{group_id}:merged"));
+            return Discard::Merged;
+        }
+        self.call(format!("discard_pending_commit:{group_id}"));
+        Discard::Discarded
     }
 
     fn own_commit_merged(&self, group_id: &str, commit: &[u8]) -> Result<bool, CoreError> {
@@ -714,4 +729,32 @@ fn ids_of_other_types_are_printed_as_python_prints_them() {
             "{id}: {calls:?}"
         );
     }
+}
+
+#[test]
+fn a_commit_that_merges_while_its_refusal_is_handled_is_finished_as_accepted() {
+    // The relay refused the commit for good, the merge check found it not
+    // merged, and its fan-out copy merged it before the discard: one host
+    // step tells, so it is finished as accepted and reported, never
+    // discarded and built again.
+    let mut case = plain_case(r#"{"intent": {"type": "update"}}"#, &["bad_request"]);
+    case["merges_before_discard"] = json!(true);
+    let (result, calls) = run_plain(&case);
+    assert_eq!(result, Ok(Ran::Done), "{calls:?}");
+    assert!(calls.iter().any(|c| c.ends_with(":merged")));
+    assert!(
+        calls.iter().any(|c| c.contains("refused_delivered_commit")),
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("confirm_pending_commit:"))
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("discard_pending_commit:"))
+    );
+    assert!(!calls.iter().any(|c| c.starts_with("on_group_refused:")));
 }

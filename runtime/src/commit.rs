@@ -101,6 +101,15 @@ pub enum NotBuilt {
     Other,
 }
 
+/// What [`CommitHost::discard_pending_unless_merged`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Discard {
+    /// The core had merged the commit: nothing was discarded.
+    Merged,
+    /// The pending commit was discarded.
+    Discarded,
+}
+
 /// A failure of the core's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreError {
@@ -222,6 +231,13 @@ pub trait CommitHost: Sync {
 
     /// Discard the group's pending commit; its failures are ignored.
     fn discard_pending_commit(&self, group_id: &str);
+
+    /// After the relay refused this instance's commit `commit`: discard
+    /// the group's pending commit unless the core merged these exact
+    /// bytes meanwhile, in one step under the core's lock, so an inbound
+    /// merge can't land between the check and the discard. Its failures to
+    /// discard are ignored, as [`CommitHost::discard_pending_commit`]'s.
+    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard;
 
     /// Whether the epoch the group is in was started by `commit`.
     ///
@@ -601,9 +617,9 @@ async fn count_missing_winner<H: CommitHost + ?Sized>(
     Ok(())
 }
 
-/// The relay refused the row's commit for good: discard it (SPEC §8.3).
-/// `None` after an epoch conflict, once it may be built again; else how the
-/// row ended (`_discard_refused`).
+/// The relay refused the row's commit for good, and its pending commit is
+/// discarded already (SPEC §8.3). `None` after an epoch conflict, once it
+/// may be built again; else how the row ended (`_discard_refused`).
 async fn discard_refused<H: CommitHost + ?Sized>(
     host: &H,
     row: &OutboxRow,
@@ -612,7 +628,6 @@ async fn discard_refused<H: CommitHost + ?Sized>(
     refusal: &Refusal,
 ) -> Result<Option<Ran>, Stop> {
     let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
-    host.discard_pending_commit(&group.group_id);
     let built_epoch = epoch_of(payload.get("env").unwrap_or(&Json::Null))?;
     pop(payload, "env");
     pop(payload, "welcome");
@@ -819,7 +834,7 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                     ("env".into(), env.clone()),
                 ]);
                 if let Err(refusal) = host.request(frame, &py_str(env.get("msg_id"))).await? {
-                    let merged = own_commit_landed(host, &env)?;
+                    let mut merged = own_commit_landed(host, &env)?;
                     if retryable(&refusal.code) && !merged {
                         // SPEC 8.3: the same bytes under the same msg_id,
                         // after a backoff.
@@ -830,11 +845,24 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                         }
                     }
                     if !merged {
-                        match discard_refused(host, row, group, &mut payload, &refusal).await? {
-                            None => continue, // built again
-                            Some(ended) => return Ok(ended),
+                        // Checked and discarded in one step: a merge landing
+                        // between the two must not look like a refusal.
+                        let ct =
+                            agentconnect_core::encoding::b64_decode(&py_str(env.get("ct")), "ct")
+                                .map_err(|e| Stop::Error(e.to_string()))?;
+                        match host.discard_pending_unless_merged(&group.group_id, &ct) {
+                            Discard::Merged => merged = true,
+                            Discard::Discarded => {
+                                match discard_refused(host, row, group, &mut payload, &refusal)
+                                    .await?
+                                {
+                                    None => continue, // built again
+                                    Some(ended) => return Ok(ended),
+                                }
+                            }
                         }
                     }
+                    debug_assert!(merged);
                     // Its fan-out copy merged it while the relay's answer
                     // said no: finished as accepted, an Add's Welcome
                     // included (SPEC 8.3).

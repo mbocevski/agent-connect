@@ -1416,8 +1416,9 @@ def _commit_run(case: dict[str, Any]) -> dict[str, Any]:
 def _scripted_commit(case: dict[str, Any], n: int) -> dict[str, Any]:
     """Paths the random cases may miss: an Add whose Welcome goes out and
     whose invite's use is queued; one whose Welcome is due just inside the
-    margin before the joiner stops waiting, so it isn't sent; and an
-    approved knock's Add in a group out of sync for a reason of its own."""
+    margin before the joiner stops waiting, and one exactly at that
+    deadline, so neither is sent; and an approved knock's Add in a group out
+    of sync for a reason of its own."""
     epoch = case["built_epoch"]
     active = {"status": "active", "out_of_sync": False, "reason": None, "epoch": epoch}
     approval = {
@@ -1455,6 +1456,9 @@ def _scripted_commit(case: dict[str, Any], n: int) -> dict[str, Any]:
     if n == 1:
         # The deadline is the expiry plus the grace, less the margin.
         return {**add, "invite_expires": START - 560}
+    if n == 3:
+        # Exactly at the deadline: too late, not sent.
+        return {**add, "invite_expires": START - 540}
     out_of_sync = {**active, "out_of_sync": True, "reason": "fork"}
     return {
         **case,
@@ -1467,7 +1471,7 @@ def send_commit_vectors() -> dict[str, Any]:
     """``Engine._run_commit`` over seeded cases, for ``testdata/runtime-send-commit.json``."""
     rng = random.Random(SEED + 4)  # noqa: S311 - test vectors, not secrets
     cases = []
-    for i in range(210 + 3):
+    for i in range(210 + 4):
         case = _commit_case(rng)
         if i >= 210:
             case = _scripted_commit(case, i - 210)
