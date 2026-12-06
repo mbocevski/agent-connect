@@ -288,3 +288,41 @@ pub async fn step<H: WorkerHost + ?Sized>(host: &H, sched: &mut dyn Sched) -> Re
     host.pulse();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(text: &str) -> Json {
+        crate::pyjson::loads(text.as_bytes(), 8).unwrap()
+    }
+
+    #[test]
+    fn truth_is_pythons() {
+        for (text, want) in [
+            ("null", false),
+            ("true", true),
+            ("false", false),
+            ("0", false),
+            ("0.5", true),
+            ("\"\"", false),
+            ("\"x\"", true),
+            ("[]", false),
+            ("[0]", true),
+            ("{}", false),
+            ("{\"a\": 1}", true),
+        ] {
+            assert_eq!(truthy(Some(&json(text))), want, "{text}");
+        }
+        assert!(!truthy(None));
+    }
+
+    #[test]
+    fn str_is_pythons() {
+        assert_eq!(py_str(None), "None");
+        assert_eq!(py_str(Some(&json("true"))), "True");
+        assert_eq!(py_str(Some(&json("false"))), "False");
+        assert_eq!(py_str(Some(&json("\"m1\""))), "m1");
+        assert_eq!(py_str(Some(&json("[1, \"a\"]"))), "[1, \"a\"]");
+    }
+}
