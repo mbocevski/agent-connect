@@ -960,6 +960,34 @@ class ServiceRun:
             )
         self.world["groups"][pair] = "active"
         self.world["members"][pair][1]["verified"] = True
+        # Kept, then the human revokes the introducer's connection here: while
+        # its removal is pending, the introduction isn't eligible, so a knock
+        # carrying it gets no approval; once the connection has ended, it is.
+        self.engine.clock += 61
+        revoked_for = Peer(self.rng, self.engine.clock).identity
+        self.receive(b1, revoked_for, "good")
+        now = self.engine.clock
+        for ending, ended in (("revoked", None), (None, now)):
+            self.sql(
+                "INSERT OR REPLACE INTO auto_connections (group_id, identity, rule, anchor, via, "
+                "request_id, rule_hash, approved_at, ending, ended_at) "
+                "VALUES (?, ?, 'r', 'pinned', 'knock', 'r2', 'h', ?, ?, ?)",
+                pair,
+                b1.identity,
+                now,
+                ending,
+                ended,
+            )
+            self.run(
+                "candidates",
+                [revoked_for, now, now],
+                lambda: self.in_tx(
+                    lambda: [_introduced(i) for i in svc.candidates(revoked_for, now, now)]
+                ),
+            )
+        self.sql(
+            "DELETE FROM auto_connections WHERE group_id = ? AND identity = ?", pair, b1.identity
+        )
         # Another instance's introductions outlive this one's removal.
         self.fill("inst", 1, b1.identity, "ffffffffffffffff", "unused")
         leaves = [{"identity": b1.identity, "instance_id_hex": b1.instance}]
