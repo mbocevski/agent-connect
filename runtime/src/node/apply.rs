@@ -93,7 +93,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     }
 
     fn emit<'a>(&'a self, kind: &'a str, data: Json) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(self.t.emit(Some(self.group_id), kind, &data))
+        ready(self.t.emit(Some(self.group_id), kind, None, &data))
     }
 
     fn bump_messages(&self) -> Result<(), Failure> {
@@ -455,7 +455,13 @@ mod tests {
         let raise = |t: &InTx<'_, NativeTransport, TokioTimer>, key: &str| {
             let mut tx = t.lend();
             kv::set(&mut **tx, key, "v").unwrap();
-            t.emit_with(&mut **tx, Some(&group), "relay_misbehaviour", &reason)
+            t.emit_with(
+                &mut **tx,
+                Some(&group),
+                "relay_misbehaviour",
+                Some(key),
+                &reason,
+            )
         };
         let wakes = node.event_wakes();
         node.transact(None, |t| raise(t, "lent/kept")).unwrap();
@@ -470,12 +476,22 @@ mod tests {
             query(&node, "SELECT key FROM kv WHERE key LIKE 'lent/%'"),
             [vec![SqlValue::Text("lent/kept".into())]]
         );
+        // Its id from the cause given (`Engine._record`).
+        let id = emit::event_id(
+            Some(&group),
+            "relay_misbehaviour",
+            Some("lent/kept"),
+            &reason,
+            &mut emit::Causes::default(),
+            &agentconnect_core::rng::Rng::for_test("unused"),
+        )
+        .unwrap();
         assert_eq!(
             query(
                 &node,
-                r#"SELECT COUNT(*) FROM events WHERE data = '{"reason": "lent"}'"#
+                r#"SELECT event_id FROM events WHERE data = '{"reason": "lent"}'"#
             ),
-            [vec![SqlValue::Integer(1)]]
+            [vec![SqlValue::Text(id)]]
         );
         assert_eq!(
             node.event_wakes(),

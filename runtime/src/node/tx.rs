@@ -55,8 +55,9 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         self.now
     }
 
-    /// Raise `kind` for `group_id` (`Engine.emit` inside a transaction):
-    /// written now, told once it commits; its id from the scope entered.
+    /// Raise `kind` for `group_id` (`Engine.emit` inside a transaction, or
+    /// `Engine._record`): written now, told once it commits; its id from
+    /// `cause` if given, else from the scope entered.
     ///
     /// # Errors
     ///
@@ -65,11 +66,12 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         &self,
         group_id: Option<&str>,
         kind: &str,
+        cause: Option<&str>,
         data: &Json,
     ) -> Result<(), Failure> {
         let mut batch = self.batch.borrow_mut();
         self.node
-            .emit_batched(self, group_id, kind, data, &mut batch)
+            .emit_batched(self, group_id, kind, cause, data, &mut batch)
     }
 
     /// Wake the delivery workers once it commits.
@@ -97,6 +99,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         tx: &mut dyn Tx,
         group_id: Option<&str>,
         kind: &str,
+        cause: Option<&str>,
         data: &Json,
     ) -> Result<(), Failure> {
         let lent = Lent {
@@ -105,7 +108,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         };
         let mut batch = self.batch.borrow_mut();
         self.node
-            .emit_batched(&lent, group_id, kind, data, &mut batch)
+            .emit_batched(&lent, group_id, kind, cause, data, &mut batch)
     }
 }
 
