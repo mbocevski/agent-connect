@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 agentconnect-core.workspace = true
 futures-util = { workspace = true, optional = true }
+hmac.workspace = true
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["client"], optional = true }
 hyper-rustls = { workspace = true, optional = true }
