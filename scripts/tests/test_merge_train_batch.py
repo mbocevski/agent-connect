@@ -259,7 +259,12 @@ elif args[:2] == ["run", "list"]:
         save()
     if state.get("ci") == "pull_request":
         run.update(event="pull_request")
-    print(json.dumps([run]))
+    # An earlier run of the same push, which a newer one has replaced.
+    older = [{**run, "databaseId": number, "status": "completed", "conclusion": conclusion,
+              "url": f"https://example.com/runs/older-{number}"}
+             for number, conclusion in state.get("older_runs", [])]
+    listed = [run, *older] if state.get("newest_first", True) else [*older, run]
+    print(json.dumps(listed))
 elif args[:2] == ["pr", "view"]:
     pr = prs[args[2]]
     fields = flag("--json")
@@ -1182,6 +1187,47 @@ def test_the_run_named_is_the_run_whatever_github_says_of_one_that_hasnt_ended(
     assert "can't be read" not in result.stdout
     assert "checks: green (https://example.com/runs/train/" in result.stdout
     assert world.merged() == ["1"]
+
+
+@pytest.mark.parametrize("newest_first", [True, False], ids=["newest-first", "oldest-first"])
+def test_of_two_runs_on_the_train_branch_the_newer_one_decides_when_it_passed(
+    world: World, newest_first: bool
+) -> None:
+    """An earlier run of the same push failed, and a newer one passed: the batch
+    is green, in whichever order GitHub lists them."""
+    world.prs(1, 2, run_id=900, older_runs=[[500, "failure"], [100, "cancelled"]])
+    world.update(newest_first=newest_first)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 0, result.stderr
+    assert "checks: green (https://example.com/runs/train/" in result.stdout
+    assert "older-" not in result.stdout + result.stderr
+    assert "its newest ci run (900, attempt 1) is a push run that succeeded" in result.stdout
+    assert world.merged() == ["1", "2"]
+
+
+@pytest.mark.parametrize("newest_first", [True, False], ids=["newest-first", "oldest-first"])
+def test_of_two_runs_on_the_train_branch_the_newer_one_decides_when_it_failed(
+    world: World, newest_first: bool
+) -> None:
+    """The earlier run passed and the newer one failed: nothing merges on the
+    strength of the old one."""
+    world.prs(1, red=[1], run_id=900, older_runs=[[500, "success"]])
+    world.update(newest_first=newest_first)
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "#1 fails CI on top of main: https://example.com/runs/train/" in result.stderr
+    assert "older-" not in result.stdout + result.stderr
+    assert world.merged() == []
+
+
+def test_just_merge_goes_by_the_newest_run_too(world: World) -> None:
+    """Asked directly, with an older run that passed and the newest one red."""
+    world.prs(1, red=[1], run_id=900, older_runs=[[500, "success"]])
+    world.build_train("train/t", 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "CI hasn't passed on train/t" in result.stderr
+    assert world.merged() == []
 
 
 def test_a_second_attempt_of_the_run_is_still_named_by_the_runs_id(world: World) -> None:
