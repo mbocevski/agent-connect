@@ -827,6 +827,40 @@ class ServiceRun:
                 [g1, intent],
                 lambda intent=intent: svc.build_commit(_gid(g1), intent),
             )
+        # One voter's votes out of order: alike in round, counter and time
+        # (two instances voting in the same second), ordered by their bytes
+        # whichever arrives first, and an older one arriving late.
+        policy = self.world["policies"][g1]
+        policy["succession"] = {"quorum": 3}
+        policy["admins"] = sorted(p.identity for p in (self.me, a2, a3))
+        policy["owner"] = self.owner.identity
+        self.bump(g1)
+        self.changed("reorder")
+        now = self.engine.clock
+        votes = sorted(
+            (
+                json.loads(a3.sign(self.policy(g1), _gid(g1), new, now, 7 * DAY))
+                for new in (a2.identity, self.me.identity)
+            ),
+            key=_canonical,
+        )
+        older = json.loads(a3.sign(self.policy(g1), _gid(g1), a2.identity, now - 1, 7 * DAY))
+        for obj in (votes[0], votes[1], votes[0], older):
+            inner = {"v": 0, "kind": KIND, "body": {"vote": obj}}
+            event = {"sender": {"identity": a3.identity}}
+            g = SimpleNamespace(group_id=g1)
+            self.run(
+                "receive",
+                [g1, a3.identity, inner, "good"],
+                lambda g=g, event=event, inner=inner: self.in_tx(
+                    lambda: self.svc.on_message(g, event, inner)  # ty: ignore[invalid-argument-type]
+                ),
+            )
+        # The human changes its vote within the second: the second is signed
+        # a second after the first.
+        for new in (a2.identity, a3.identity):
+            self.run("vote", [g1, new, None], lambda new=new: svc.vote(g1, new, None))
+        self.run("status", [g1], lambda: svc.status(g1))
         # Succession off: every route refuses.
         del self.world["policies"][g1]["succession"]
         self.changed("off")

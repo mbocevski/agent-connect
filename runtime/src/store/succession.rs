@@ -93,6 +93,30 @@ pub fn votes(tx: &dyn Tx, group_id: &str) -> Result<Vec<VoteRow>, StorageError> 
     .collect()
 }
 
+/// The vote `voter` has kept in `group_id` about `old_owner`, if any
+/// (`succession_vote`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn get(
+    tx: &dyn Tx,
+    group_id: &str,
+    voter: &str,
+    old_owner: &str,
+) -> Result<Option<VoteRow>, StorageError> {
+    tx.query(
+        &format!(
+            "SELECT {COLUMNS} FROM succession_votes \
+             WHERE group_id = ? AND voter = ? AND old_owner = ?"
+        ),
+        &[t(group_id), t(voter), t(old_owner)],
+    )?
+    .first()
+    .map(|r| row(r))
+    .transpose()
+}
+
 /// Forget `voter`'s vote about `old_owner` in `group_id`
 /// (`delete_succession_vote`).
 ///

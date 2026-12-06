@@ -430,11 +430,42 @@ impl Succession {
             Ok(vote) => vote,
             Err(e) => return drop(tx, e.kind().as_str()),
         };
+        if let Some((kept, kept_data)) = kept(tx, group_id, &vote.voter, &vote.old_owner)?
+            && order(&vote, &data) <= order(&kept, &kept_data)
+        {
+            // Not the voter's latest: the relay chooses the delivery order,
+            // so the last vote delivered isn't the last one made.
+            return drop(tx, "stale");
+        }
         keep(h, tx, group_id, &vote, &data)?;
         let reason = format!("for={}", vote.new_owner);
         h.audit(tx, group_id, who, "succession_vote", &reason)?;
         on_quorum_change(h, tx, group_id, None)
     }
+}
+
+/// Which of one voter's signed votes about one owner it made later
+/// (`_order`): by round, then counter, then time, then (two instances voting
+/// in the same second) the canonical bytes, so every member orders them
+/// alike (SPEC §7.3).
+fn order<'a>(vote: &SuccessionVote, data: &'a [u8]) -> (u64, u64, u64, &'a [u8]) {
+    (vote.round, vote.seq, vote.issued_at, data)
+}
+
+/// The vote `voter` has kept here about `old_owner`, as signed, with its
+/// canonical bytes (`_kept`).
+fn kept(
+    tx: &dyn Tx,
+    group_id: &str,
+    voter: &str,
+    old_owner: &str,
+) -> Result<Option<(SuccessionVote, Vec<u8>)>, StorageError> {
+    store::get(tx, group_id, voter, old_owner)?
+        .map(|row| {
+            let vote = SuccessionVote::from_json(&row.vote).map_err(backend)?;
+            Ok((vote, row.vote))
+        })
+        .transpose()
 }
 
 /// Store a checked vote (replacing the voter's earlier one about the same
@@ -853,8 +884,21 @@ pub fn vote(
         return Err(refuse(409, "that identity is not the owner"));
     }
     let now = seconds(h.now())?;
+    // Made later than the vote it replaces, even within the same second, so
+    // every member keeps this one whatever order the two arrive in.
+    let owner = match policy.get("owner") {
+        Some(Json::String(o)) => o.clone(),
+        _ => String::new(),
+    };
+    let me = h.me();
+    let mut before = None;
+    h.transaction(&mut |tx| {
+        before = kept(tx, group_id, &me, &owner)?.map(|(v, _)| v.issued_at);
+        Ok(())
+    })?;
+    let issued_at = before.map_or(now, |t| now.max(t.saturating_add(1)));
     let data = h
-        .sign_vote(&raw, &group, new_owner, now, seconds(LIFETIME_SECS)?)
+        .sign_vote(&raw, &group, new_owner, issued_at, seconds(LIFETIME_SECS)?)
         .map_err(|e| refuse(409, &format!("vote: {e}")))?;
     let vote = verify(&raw, &group, &data, now).map_err(|e| refuse(409, &format!("vote: {e}")))?;
     let obj = loads(&data, "vote")?;
