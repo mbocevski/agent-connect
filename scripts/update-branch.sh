@@ -67,9 +67,25 @@ unsigned_commits() {
     git log --format='%h %G?' "refs/remotes/$remote/$base..HEAD" | awk '$2 != "G" && $2 != "U"'
 }
 
+# Re-signing is a step after each commit the rebase replays, and it amends
+# whatever HEAD is then. When a commit is not replayed after all (the rebase
+# dropped it because the base has its change already, or it was skipped at a
+# conflict), HEAD is still the commit before it, which for the first one is the
+# base's own tip: amending that would put a rewritten copy of a commit of the
+# base at the bottom of the branch. So a commit the base has is never amended.
+# And a commit whose whole change the base already has is dropped
+# (--empty=drop), as when the PR this branch was stacked on has been
+# squash-merged: kept, it would be an empty commit, which the re-signing step
+# can't amend, and the rebase would stop on it.
+# (The names go into a shell command the rebase runs: nothing but a plain
+# branch name is put there.)
+[[ "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$base" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$base" != *..* ]] \
+    || fail "'$remote/$base' is not a name this script puts into a command"
+resign="git merge-base --is-ancestor HEAD refs/remotes/$remote/$base || git commit --amend --no-edit -S"
+
 if git merge-base --is-ancestor "refs/remotes/$remote/$base" HEAD && [[ -z "$(unsigned_commits)" ]]; then
     echo "already based on $remote/$base and fully signed"
-elif ! git rebase --force-rebase --exec 'git commit --amend --no-edit -S' "refs/remotes/$remote/$base"; then
+elif ! git rebase --force-rebase --empty=drop --exec "$resign" "refs/remotes/$remote/$base"; then
     printf '%s\n' \
         "" \
         "update-branch: rebase stopped (conflicts, or a commit could not be signed)." \
