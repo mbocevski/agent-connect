@@ -192,3 +192,17 @@ fn a_first_start_stopped_part_way_is_finished_or_lost() {
     std::fs::remove_file(dir.files.0.join(MLS_DB)).unwrap();
     assert!(lost(dir.survey(&keys)).contains("first start stopped"));
 }
+
+/// A journal with bytes in it beside a database, as a worker that died
+/// mid-transaction leaves one, doesn't stop an existing member's open: the
+/// key is checked on a connection that may deal with it.
+#[test]
+fn a_journal_left_beside_a_database_doesnt_stop_the_open() {
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    let mut junk = vec![0u8; 4096];
+    Rng::os().unwrap().fill(&mut junk).unwrap();
+    std::fs::write(dir.files.0.join(format!("{MLS_DB}-journal")), &junk).unwrap();
+    assert!(matches!(dir.survey(&keys), Ok(Found::Both)));
+    drop(dir.open(&keys, Found::Both).unwrap());
+}

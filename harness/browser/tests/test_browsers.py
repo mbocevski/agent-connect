@@ -318,6 +318,7 @@ async def test_a_journal_left_beside_a_database_doesnt_wedge_the_storage(page: P
     still finds its database, and opens."""
     assert await in_worker(page, "opfsJournalLeft", "member") == {"reopened": "opened"}
 
+
 async def test_lost_state_is_refused_before_anything_is_made(page: Page) -> None:
     """Part of a member's state gone: the daemon database removed, or the
     database key; each open is lost state, and nothing is made in its place."""

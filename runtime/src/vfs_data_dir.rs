@@ -178,13 +178,16 @@ impl VfsDataDir {
                     }
                 }
                 // The key against both, before anything is written to either.
+                // Read-write, never create: a journal left beside a file (a
+                // worker that died mid-transaction) is SQLite's to roll back
+                // or set aside, which a read-only connection can't.
                 drop(SqlCipherStorage::open_in(vfs, &daemon, &daemon_key)?);
                 drop(
                     agentconnect_core::provider::open_keyed_in(
                         &mls,
                         vfs,
                         &root,
-                        OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE,
                     )
                     .map_err(key_err)?,
                 );

@@ -875,11 +875,13 @@ pub fn mls_store_migrates() -> Result<String, JsError> {
 pub async fn opfs_journal_left(name: String) -> Result<String, JsError> {
     use sqlite_wasm_rs::vfs::transfer::DbTransfer as _;
 
-    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let files = &opfs.files;
     let (keys, _) = member_keys(&name, false).await?;
     let host = BrowserHost::new(keys);
     drop(
-        host.data_dir(crate::storage::OPFS_VFS, &files)
+        host.data_dir(crate::storage::OPFS_VFS, files)
+            .await
             .map_err(js)?,
     );
     let mut junk = [0u8; 4096];
@@ -893,10 +895,11 @@ pub async fn opfs_journal_left(name: String) -> Result<String, JsError> {
         "a journal is beside the MLS store; opening again",
     );
     let reopened = host
-        .data_dir(crate::storage::OPFS_VFS, &files)
+        .data_dir(crate::storage::OPFS_VFS, files)
+        .await
         .err()
         .map(|e| e.to_string());
-    files.0.pause().map_err(js)?;
+    opfs.release().map_err(js)?;
     Ok(json!({"reopened": reopened.unwrap_or_else(|| "opened".into())}).to_string())
 }
 
