@@ -469,17 +469,30 @@ fn a_lifetime_too_long_to_add_never_ends() {
     assert_eq!(got, (Some(i64::MAX), Some(i64::MAX)));
 }
 
-/// A lifetime the store wouldn't write (a string, a float, a bool) is the
-/// store's failure, never "no lifetime": that would keep the connection
-/// open for good.
+/// A lifetime Python's `int()` can't read is the store's failure, never "no
+/// lifetime": that would keep the connection open for good.
 #[test]
 fn a_lifetime_that_isnt_an_integer_is_refused() {
-    for bad in ["\"600\"", "600.5", "true", "[600]"] {
+    for bad in ["\"six hundred\"", "[600]", "{\"n\": 600}", "\"\""] {
         let (_dir, h) = lifetime_host(&format!("{{\"lifetime_secs\": {bad}}}"));
         let got = h
             .store
             .transaction(|tx| connections::expiry(tx, "pinned", 1000));
         assert!(got.is_err(), "{bad}: {got:?}");
+    }
+}
+
+/// One it can read is read as it reads it: a string of digits, a float
+/// truncated, a bool as 0 or 1.
+#[test]
+fn a_lifetime_is_read_as_pythons_int_reads_it() {
+    for (raw, want) in [("\"600\"", 1600), ("600.9", 1600), ("true", 1001)] {
+        let (_dir, h) = lifetime_host(&format!("{{\"lifetime_secs\": {raw}}}"));
+        let got = h
+            .store
+            .transaction(|tx| connections::expiry(tx, "pinned", 1000))
+            .unwrap();
+        assert_eq!(got, Some(want), "{raw}");
     }
 }
 

@@ -559,17 +559,14 @@ fn rule_lifetime(tx: &dyn Tx, rule: &str) -> Result<Option<i64>, StorageError> {
         return Ok(None);
     };
     let caps = Value::from(&row.caps);
-    // A lifetime the store wouldn't write is its failure, never "none":
-    // that would keep the rule's connections open for good.
-    if !caps.is_object()
-        || caps
-            .get("lifetime_secs")
-            .is_some_and(|l| !l.is_null() && l.as_i64().is_none())
-    {
-        return Err(backend(format!("rule {rule}: a lifetime that isn't one")));
+    // Caps or a lifetime the store wouldn't write are its failure, never
+    // "none": that would keep the rule's connections open for good. A
+    // lifetime is read as Python's `int()` reads it ([`lifetime`]).
+    if !caps.is_object() {
+        return Err(backend(format!("rule {rule}: caps that aren't an object")));
     }
-    let rule = serde_json::json!({"caps": caps, "profile": row.profile});
-    Ok(lifetime(Some(&rule)))
+    let row = serde_json::json!({"caps": caps, "profile": row.profile});
+    lifetime(Some(&row)).map_err(|e| backend(format!("rule {rule}: {e}")))
 }
 
 /// A rule's approval, for the human: `auto_approved` and an audit row
