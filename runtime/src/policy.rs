@@ -787,12 +787,38 @@ pub struct HoldRequest<'a> {
 pub type Hold<'h> = dyn FnMut(&HoldRequest<'_>) -> Option<Decision> + 'h;
 
 /// The policy's decisions for one group, on its settings and the daemon's
-/// rate windows.
+/// rate windows. Only the crate assembles one (`Policy::new`), from the
+/// group's own settings and the daemon's one limiter
+/// ([`crate::send::Safety`]): code outside it can't decide with settings or
+/// rate windows of its own making.
+///
+/// ```compile_fail
+/// use agentconnect_runtime::limits::{MAX_KEYS, RateLimiter};
+/// use agentconnect_runtime::policy::{Policy, Settings};
+///
+/// fn composed<'a>(settings: &'a Settings, limiter: &'a mut RateLimiter) -> Policy<'a> {
+///     Policy { settings, limiter }
+/// }
+/// ```
 pub struct Policy<'a> {
-    /// The group's settings.
-    pub settings: &'a Settings,
-    /// The rate windows.
-    pub limiter: &'a mut RateLimiter,
+    settings: &'a Settings,
+    limiter: &'a mut RateLimiter,
+}
+
+impl<'a> Policy<'a> {
+    /// The policy over a group's settings and the daemon's rate windows.
+    #[cfg(not(any(test, feature = "testing")))]
+    pub(crate) fn new(settings: &'a Settings, limiter: &'a mut RateLimiter) -> Self {
+        Self { settings, limiter }
+    }
+
+    /// The policy over a group's settings and the daemon's rate windows:
+    /// public for the policy's own vector tests only.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn new(settings: &'a Settings, limiter: &'a mut RateLimiter) -> Self {
+        Self { settings, limiter }
+    }
 }
 
 impl std::fmt::Debug for Policy<'_> {
