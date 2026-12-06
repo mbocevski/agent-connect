@@ -11,7 +11,7 @@
 //! ([`InTx::wake_delivery`]). A body that fails rolls the whole of it back:
 //! nothing it wrote is kept, nothing it deferred runs and nobody is told.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 
 use super::Node;
 use super::events::{flags, hidden, restricted};
@@ -36,7 +36,7 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     wake: Cell<bool>,
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
+impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     /// Run `f` over the transaction; a store failure is the transaction's.
     ///
     /// # Errors
@@ -75,6 +75,104 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     /// Wake the delivery workers once it commits.
     pub(super) fn wake_delivery(&self) {
         self.wake.set(true);
+    }
+
+    /// Lend the transaction to a host whose service asks for it whole
+    /// (`fn tx(&mut self) -> &mut dyn Tx`). While it is lent, raise events
+    /// through it with [`InTx::emit_with`]: [`InTx::emit`] and
+    /// [`InTx::stored`] would borrow it a second time, and panic.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the local API's hosts lend it"))]
+    pub(super) fn lend(&self) -> RefMut<'_, &'a mut dyn Tx> {
+        self.tx.borrow_mut()
+    }
+
+    /// [`InTx::emit`] through `tx`, the transaction [`InTx::lend`] lent.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or the random source's for a one-off's id.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the local API's hosts lend it"))]
+    pub(super) fn emit_with(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: Option<&str>,
+        kind: &str,
+        data: &Json,
+    ) -> Result<(), Failure> {
+        let lent = Lent {
+            t: self,
+            tx: RefCell::new(tx),
+        };
+        let mut batch = self.batch.borrow_mut();
+        self.node
+            .emit_batched(&lent, group_id, kind, data, &mut batch)
+    }
+}
+
+/// The transaction while it is lent: what recording an event reads and
+/// writes goes through it.
+struct Lent<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    tx: RefCell<&'b mut dyn Tx>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Lent<'_, '_, T, M> {
+    fn stored<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, Failure> {
+        let mut tx = self.tx.borrow_mut();
+        f(&mut **tx).map_err(storage)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Recording for Lent<'_, '_, T, M> {
+    fn now(&self) -> i64 {
+        self.t.now
+    }
+
+    fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
+        let Some(group_id) = group_id else {
+            return Ok(false);
+        };
+        Ok(hidden(self.stored(|tx| flags(tx, group_id))?))
+    }
+
+    fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
+        Ok(restricted(self.stored(|tx| flags(tx, group_id))?))
+    }
+
+    fn add_event(
+        &self,
+        group_id: Option<&str>,
+        kind: &str,
+        data: &Json,
+        now: i64,
+        event_id: &str,
+        agent: bool,
+        restricted: bool,
+    ) -> Result<bool, Failure> {
+        self.stored(|tx| events::add(tx, group_id, kind, data, now, event_id, agent, restricted))
+    }
+
+    fn event_notified(&self, event_id: &str) -> Result<bool, Failure> {
+        self.stored(|tx| events::notified(tx, event_id))
+    }
+
+    fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
+        self.stored(|tx| events::agent_visible(tx, event_id))
+    }
+
+    fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
+        self.stored(|tx| events::mark_notified(tx, event_id))
+    }
+
+    fn wake_events(&self) {
+        Recording::wake_events(self.t.node);
+    }
+
+    fn pulse(&self) {
+        Recording::pulse(self.t.node);
     }
 }
 
