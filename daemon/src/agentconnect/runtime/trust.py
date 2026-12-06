@@ -1562,12 +1562,18 @@ class RuleService:
         knock it decided fails (``reason``) and its group goes, and a
         join's approval expires, which gives the invite's use back and fails
         the queued Add. An Add already built may be on its way and can't be
-        called back: the check once the relay takes it removes the knocker or
-        joiner."""
+        called back: it is marked withdrawn, and the check once the relay
+        takes it removes the knocker or joiner."""
         store = self._engine.store
         for r in store.knock_requests("auto", "approving"):
             request_id = str(r["request_id"])
-            if r["rule"] != name or store.knock_add_built(request_id):
+            if r["rule"] != name:
+                continue
+            if store.knock_add_built(request_id):
+                # On its way, so it can't be called back; marked withdrawn,
+                # so the check once the relay takes it fails the knock and
+                # removes the knocker, whatever rule has the name by then.
+                store.withdraw_knock_approval(request_id, reason)
                 continue
             self._engine.knocks.add_failed(request_id, reason)
         for c in store.open_auto_connections():

@@ -951,18 +951,7 @@ class KnockService:
             engine.failpoints.hit("knock_add.after_welcome")
             payload["welcome_sent"] = True
             store.update_outbox(row_seq, payload=payload)
-        refused = None
-        if req["rule"] is not None:
-            # Read again before the group is shown to the agent (ADR-007
-            # Decisions 1 and 7): disabled or narrowed meanwhile, or past
-            # its lifetime, so the knocker goes again.
-            refused = (
-                "lifetime"
-                if self._expired(req)
-                else None
-                if self._rule_stands(req)
-                else "rule_disabled"
-            )
+        refused = self._refused_after_add(request_id, req)
         if refused is not None:
             self.add_failed(request_id, refused)
             return
@@ -980,6 +969,22 @@ class KnockService:
         for event in released:
             await engine._notify(event)
         LOG.info("knock_welcome_sent")
+
+    def _refused_after_add(self, request_id: str, req: dict[str, Any]) -> str | None:
+        """Why a rule's knock may not be shown to the agent once its Add is
+        in, read again before the group is (ADR-007 Decisions 1 and 7):
+        withdrawn by its rule (removed, or disabled with --withdraw) while
+        the Add was on its way, past its lifetime, or its rule disabled or
+        narrowed meanwhile. The knocker then goes again."""
+        if req["rule"] is None:
+            return None
+        req = self._store.knock_request(request_id) or req
+        withdrawn = Store.knock_withdrawn(req)
+        if withdrawn is not None:
+            return withdrawn
+        if self._expired(req):
+            return "lifetime"
+        return None if self._rule_stands(req) else "rule_disabled"
 
     def add_failed(self, request_id: str, code: str) -> None:
         """The approved knock can't be completed: the approval fails, its

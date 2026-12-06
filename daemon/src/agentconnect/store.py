@@ -1530,6 +1530,28 @@ class Store:
             is not None
         )
 
+    #: A knock approval's ``rule_hash`` once its rule withdrew it (removed,
+    #: or disabled with ``--withdraw``) while its Add was already built: no
+    #: rule's hash is ever this, so no rule made again can revive it.
+    KNOCK_WITHDRAWN = "withdrawn:"
+
+    def withdraw_knock_approval(self, request_id: str, reason: str) -> None:
+        """Mark a knock's approval withdrawn (``reason``), for the check once
+        the relay takes its Add (:meth:`knock_withdrawn`)."""
+        self._db.execute(
+            "UPDATE knock_requests SET rule_hash = ? WHERE request_id = ? "
+            "AND status IN ('auto', 'approving')",
+            (self.KNOCK_WITHDRAWN + reason, request_id),
+        )
+
+    @classmethod
+    def knock_withdrawn(cls, row: Mapping[str, Any]) -> str | None:
+        """Why a knock's approval was withdrawn, if it was."""
+        mark = row.get("rule_hash")
+        if isinstance(mark, str) and mark.startswith(cls.KNOCK_WITHDRAWN):
+            return mark.removeprefix(cls.KNOCK_WITHDRAWN)
+        return None
+
     def drop_queued_sas(self) -> int:
         """Queued ceremony messages of runs a restart ended: never sent."""
         rows = self._all(

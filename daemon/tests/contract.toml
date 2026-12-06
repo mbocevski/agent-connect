@@ -427,6 +427,7 @@
 "test_knocks.py::test_pinning_moves_a_domain_connection_and_the_domain_no_longer_governs_it" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_purpose_is_one_line_and_for_knocks_only" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_reject_drops_the_secret_and_tells_nobody_else" = "uses Engine from agentconnect.runtime.engine"
+"test_knocks.py::test_removing_a_rule_fails_its_built_knock_add_though_it_is_made_again" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_removing_a_rule_fails_its_knock_though_it_is_made_again" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_revoke_needs_a_live_connection_and_names_only_enabled_rules" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_rule_uses_no_window_counts_are_purged" = "uses Engine from agentconnect.runtime.engine"
