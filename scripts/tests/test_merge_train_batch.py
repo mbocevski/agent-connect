@@ -151,7 +151,11 @@ elif args[:3] == ["api", "-X", "DELETE"]:
     ref = args[3].split("/git/refs/", 1)[1]
     log(f"delete {ref}")
     og("update-ref", "-d", f"refs/{ref}")
-elif args[0] == "api" and args[1].endswith("/actions/runs/1/jobs?per_page=100"):
+elif args[0] == "api" and "/actions/runs/" in args[1] and args[1].endswith("/jobs?per_page=100"):
+    if args[1].split("/actions/runs/", 1)[1].split("/")[0] != str(state.get("run_id", 1)):
+        # Not the run GitHub has: as for any run id that doesn't exist.
+        print("HTTP 404: Not Found", file=sys.stderr)
+        sys.exit(1)
     if state.get("jobs") == "unreadable":
         print("HTTP 502", file=sys.stderr)
         sys.exit(1)
@@ -232,10 +236,11 @@ elif args[:2] == ["run", "list"]:
     conclusion = "cancelled" if lost else "failure" if red else "success"
     state["verdict"] = "lost" if lost else "red" if red else "green"
     save()
-    run = {"databaseId": 1, "attempt": attempt, "status": "completed", "conclusion": conclusion,
+    run = {"databaseId": state.get("run_id", 1), "attempt": attempt, "status": "completed",
+           "conclusion": conclusion,
            "event": "push", "headBranch": name, "url": f"https://example.com/runs/{name}"}
     if state.get("ci") == "pending":
-        run.update(status="in_progress", conclusion=None)
+        run.update(status="in_progress", conclusion="")
     if state.get("progress"):
         # The run is still going: its jobs as of this poll, or no run yet.
         now = state["progress"].pop(0)
@@ -246,13 +251,20 @@ elif args[:2] == ["run", "list"]:
             save()
             print("[]")
             sys.exit(0)
-        run.update(status="in_progress", conclusion=None)
+        # As GitHub answers for a run that hasn't ended: an empty conclusion, not
+        # null, and "queued" for the whole run while one of its jobs still is.
+        run.update(status=state.get("run_status", "in_progress"), conclusion="")
     elif state.get("jobs_now") is not None:
         state["jobs_now"] = None
         save()
     if state.get("ci") == "pull_request":
         run.update(event="pull_request")
-    print(json.dumps([run]))
+    # An earlier run of the same push, which a newer one has replaced.
+    older = [{**run, "databaseId": number, "status": "completed", "conclusion": conclusion,
+              "url": f"https://example.com/runs/older-{number}"}
+             for number, conclusion in state.get("older_runs", [])]
+    listed = [run, *older] if state.get("newest_first", True) else [*older, run]
+    print(json.dumps(listed))
 elif args[:2] == ["pr", "view"]:
     pr = prs[args[2]]
     fields = flag("--json")
@@ -1155,6 +1167,76 @@ def test_while_the_train_run_goes_on_the_train_says_what_it_waits_for(world: Wor
         f"waiting for run 1: 3 of 4 jobs left; queued longest: {MAC_JOB}, 11 min"
     ]
     assert world.merged() == ["1"]
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "waiting", "pending", "requested"])
+def test_the_run_named_is_the_run_whatever_github_says_of_one_that_hasnt_ended(
+    world: World, status: str
+) -> None:
+    """GitHub gives a run that hasn't ended an empty conclusion, and calls the
+    whole run queued while one job of it still is. The empty field once shifted
+    the ones after it: the train took the attempt, 1, for the run, asked for the
+    jobs of run 1 and said it couldn't read them."""
+    world.prs(1, progress=[EARLY, EARLY], run_status=status)
+    world.update(run_id=47615393854)
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert _progress(result) == [
+        f"waiting for run 47615393854: 3 of 4 jobs left; queued longest: {MAC_JOB}, 11 min"
+    ]
+    assert "can't be read" not in result.stdout
+    assert "checks: green (https://example.com/runs/train/" in result.stdout
+    assert world.merged() == ["1"]
+
+
+@pytest.mark.parametrize("newest_first", [True, False], ids=["newest-first", "oldest-first"])
+def test_of_two_runs_on_the_train_branch_the_newer_one_decides_when_it_passed(
+    world: World, newest_first: bool
+) -> None:
+    """An earlier run of the same push failed, and a newer one passed: the batch
+    is green, in whichever order GitHub lists them."""
+    world.prs(1, 2, run_id=900, older_runs=[[500, "failure"], [100, "cancelled"]])
+    world.update(newest_first=newest_first)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 0, result.stderr
+    assert "checks: green (https://example.com/runs/train/" in result.stdout
+    assert "older-" not in result.stdout + result.stderr
+    assert "its newest ci run (900, attempt 1) is a push run that succeeded" in result.stdout
+    assert world.merged() == ["1", "2"]
+
+
+@pytest.mark.parametrize("newest_first", [True, False], ids=["newest-first", "oldest-first"])
+def test_of_two_runs_on_the_train_branch_the_newer_one_decides_when_it_failed(
+    world: World, newest_first: bool
+) -> None:
+    """The earlier run passed and the newer one failed: nothing merges on the
+    strength of the old one."""
+    world.prs(1, red=[1], run_id=900, older_runs=[[500, "success"]])
+    world.update(newest_first=newest_first)
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "#1 fails CI on top of main: https://example.com/runs/train/" in result.stderr
+    assert "older-" not in result.stdout + result.stderr
+    assert world.merged() == []
+
+
+def test_just_merge_goes_by_the_newest_run_too(world: World) -> None:
+    """Asked directly, with an older run that passed and the newest one red."""
+    world.prs(1, red=[1], run_id=900, older_runs=[[500, "success"]])
+    world.build_train("train/t", 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 1
+    assert "CI hasn't passed on train/t" in result.stderr
+    assert world.merged() == []
+
+
+def test_a_second_attempt_of_the_run_is_still_named_by_the_runs_id(world: World) -> None:
+    world.prs(1, lost=1, progress=[EARLY])
+    world.update(run_id=47615393854)
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert all("waiting for run 47615393854:" in line for line in _progress(result))
+    assert world.calls("rerun ") == ["rerun 47615393854 --failed"]
 
 
 def test_the_progress_line_comes_again_only_when_something_changed(world: World) -> None:
