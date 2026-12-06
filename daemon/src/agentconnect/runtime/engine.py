@@ -4895,7 +4895,7 @@ class Engine:
         events: list[Event] = []
         with self.store.tx():
             if not self.store.set_held_status(hold_id, "approved"):
-                raise DaemonError("not_found", "no such held message")
+                raise self._already_decided(hold_id)
             if item["direction"] == "in":
                 self._release_inbound(item)
             else:
@@ -4941,6 +4941,14 @@ class Engine:
         if delivery.addressed_to_me:
             self._triggered(group_id, delivery.hop, delivery.msg_id, delivery.sender.identity)
         self.safety.transcribe(group_id, "in", item["sender"], item["msg_id"], delivery.inner)
+
+    def _already_decided(self, hold_id: str) -> DaemonError:
+        """A held message another call decided after this call's check
+        (SPEC 10.2): the answer names what happened to it, so the human is
+        never told of a decision that didn't take place."""
+        item = self.store.held(hold_id)
+        status = "decided" if item is None else str(item["status"])
+        return DaemonError("already_decided", f"the held message was already {status}")
 
     def _task_holds(self, item: dict[str, Any]) -> list[dict[str, Any]]:
         """The other held inbound updates of ``item``'s task (its sender's,
@@ -5007,7 +5015,13 @@ class Engine:
         """Human-gated: drop a held message. Nothing tells the peer; an
         outbound one fails like any send (``send_failed``)."""
         item = self._pending_hold(hold_id)
-        for event in self._drop_hold(item, "rejected", "rejected"):
+        events = self._drop_hold(item, "rejected", "rejected")
+        decided = self.store.held(hold_id)
+        if decided is not None and decided["status"] != "rejected":
+            # Another call decided it after the check: say what happened to
+            # it, never "rejected" for a message an approval released.
+            raise self._already_decided(hold_id)
+        for event in events:
             await self._notify(event)
         return {"hold_id": hold_id, "group_id": item["group_id"], "status": "rejected"}
 
