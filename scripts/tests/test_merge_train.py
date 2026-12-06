@@ -259,6 +259,13 @@ def _git_env(gitconfig: Path) -> dict[str, str]:
     }
 
 
+def _copy_repository(source: Path, target: Path) -> None:
+    """A copy of a git repository without its lock files. A lock is some git
+    process's claim on the source for a moment: it means nothing in a copy, and
+    one that is gone again by the time it is copied fails the whole copy."""
+    shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns("*.lock"))
+
+
 @pytest.fixture(scope="module")
 def template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The base repository and its origin, made once and copied by each test:
@@ -268,7 +275,11 @@ def template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     gitconfig = root / "gitconfig"
     gitconfig.write_text(
         "[user]\n\tname = T\n\temail = t@example.com\n"
-        "[commit]\n\tgpgSign = false\n[init]\n\tdefaultBranch = main\n",
+        "[commit]\n\tgpgSign = false\n[init]\n\tdefaultBranch = main\n"
+        # No background maintenance in a test's repositories: it comes and goes
+        # with lock files of its own, under a test that reads or copies them.
+        "[gc]\n\tauto = 0\n\tautoDetach = false\n"
+        "[maintenance]\n\tauto = false\n[receive]\n\tautoGc = false\n",
         encoding="utf-8",
     )
     env = _git_env(gitconfig)
@@ -312,11 +323,84 @@ def train(tmp_path: Path, template: Path, monkeypatch: pytest.MonkeyPatch) -> Tr
         "FAKE_LOG": str(tmp_path / "calls.log"),
     }
     for name in ("origin.git", "repo"):
-        shutil.copytree(template / name, tmp_path / name, symlinks=True)
+        _copy_repository(template / name, tmp_path / name)
     repo = tmp_path / "repo"
     t = Train(repo, env, tmp_path / "state.json", tmp_path / "calls.log")
     t.git("remote", "set-url", "origin", str(tmp_path / "origin.git"))
     return t
+
+
+def _vanishing_locks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every `*.lock` file is gone by the time it is to be copied, as a lock of
+    git's background maintenance was: listed in its directory, then removed."""
+    copytree = shutil.copytree
+
+    def copy_unless_gone(source: str, target: str) -> Any:
+        if str(source).endswith(".lock"):
+            Path(source).unlink()
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return shutil.copy2(source, target)
+
+    def copytree_with_vanishing_locks(*args: Any, **kwargs: Any) -> Any:
+        # copytree calls itself for each directory, with everything by position.
+        if len(args) > 2:
+            return copytree(*args, **kwargs)
+        return copytree(*args, copy_function=copy_unless_gone, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", copytree_with_vanishing_locks)
+
+
+def _repository_with_a_lock(root: Path) -> Path:
+    source = root / "origin.git"
+    (source / "objects").mkdir(parents=True)
+    (source / "objects" / "maintenance.lock").write_text("", encoding="utf-8")
+    (source / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (source / "objects" / "pack").mkdir()
+    return source
+
+
+def test_a_lock_file_that_vanishes_during_the_copy_doesnt_fail_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`objects/maintenance.lock` was listed and then gone, and the copy of the
+    template failed a test at set-up. Lock files are not copied at all."""
+    source = _repository_with_a_lock(tmp_path / "template")
+    _vanishing_locks(monkeypatch)
+    _copy_repository(source, tmp_path / "copy")
+    assert (tmp_path / "copy" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+    assert (tmp_path / "copy" / "objects" / "pack").is_dir()
+    assert not list((tmp_path / "copy").rglob("*.lock"))
+
+
+def test_a_plain_copy_of_the_same_repository_does_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the fixture did before, to show the test above tests something."""
+    source = _repository_with_a_lock(tmp_path / "template")
+    _vanishing_locks(monkeypatch)
+    with pytest.raises(shutil.Error, match=r"maintenance\.lock"):
+        shutil.copytree(source, tmp_path / "copy", symlinks=True)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("gc.auto", "0"),
+        ("gc.autoDetach", "false"),
+        ("maintenance.auto", "false"),
+        ("receive.autoGc", "false"),
+    ],
+)
+def test_no_repository_of_a_test_runs_gits_background_maintenance(
+    train: Train, key: str, value: str
+) -> None:
+    for repository in (train.repo, train.repo.parent / "origin.git"):
+        assert train.git("config", "--get", key, cwd=repository) == value
+
+
+def test_the_template_and_its_copies_hold_no_lock_file(train: Train, template: Path) -> None:
+    assert not list(template.rglob("*.lock"))
+    assert not list(train.repo.parent.rglob("*.lock"))
 
 
 def test_a_green_run_enqueues_each_pr_in_order_and_waits_for_it_to_land(train: Train) -> None:

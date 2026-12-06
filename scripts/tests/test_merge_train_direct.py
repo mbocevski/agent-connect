@@ -282,7 +282,11 @@ def train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Train:
     gitconfig = tmp_path / "gitconfig"
     gitconfig.write_text(
         "[user]\n\tname = T\n\temail = t@example.com\n"
-        "[commit]\n\tgpgSign = false\n[init]\n\tdefaultBranch = main\n",
+        "[commit]\n\tgpgSign = false\n[init]\n\tdefaultBranch = main\n"
+        # No background maintenance in a test's repositories: it comes and goes
+        # with lock files of its own, under a test that reads or copies them.
+        "[gc]\n\tauto = 0\n\tautoDetach = false\n"
+        "[maintenance]\n\tauto = false\n[receive]\n\tautoGc = false\n",
         encoding="utf-8",
     )
     env = {
