@@ -656,6 +656,9 @@ What it doesn't see:
   stale then; anchored freshness may not.
 - Messages that waited at the relay while your daemon was offline don't
   count: they all arrive at once.
+- An instance your daemon has no mailbox id for (a damaged member record)
+  isn't watched: nothing it sends could be told apart, so it could never
+  show that it followed.
 - A member the relay held back that hears anything from the new epoch goes
   out of sync itself (`reason: "epoch_ahead"`, [Messages missed while
   offline](#messages-missed-while-offline)) and stops sending, so your

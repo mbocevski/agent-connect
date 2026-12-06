@@ -55,11 +55,17 @@ class ForkWatch:
         self._engine = engine
 
     def others(self, group_id: str) -> set[str]:
-        """The mailboxes of the group's other instances, as recorded now."""
+        """The mailboxes of the group's other instances, as recorded now.
+        An instance stored without a mailbox id, or with one that isn't
+        text, is none of them: it can never be heard, so watching it would
+        only keep the watch alive."""
         e = self._engine
-        mailboxes = {
-            str(i.get("mailbox_id", "")) for m in e.store.members(group_id) for i in m.instances
-        }
+        mailboxes: set[str] = set()
+        for member in e.store.members(group_id):
+            for instance in member.instances:
+                mailbox = instance.get("mailbox_id")
+                if isinstance(mailbox, str):
+                    mailboxes.add(mailbox)
         return mailboxes - {e.mailbox, ""}
 
     def after_commit(self, group_id: str, epoch: int, own: bool, before: set[str]) -> None:
