@@ -42,19 +42,27 @@ window.call = async (name, ...args) => {
   try { return JSON.parse(out); } catch { return out; }
 };
 // A dedicated worker running the module: OPFS's SAH pool needs one.
+// A worker that fails to load, or a call that never answers, fails the call
+// with what is known instead of hanging until the test's own timeout.
 window.inWorker = (name, ...args) => {
-  window.worker ??= new Promise((ready) => {
+  window.worker ??= new Promise((ready, fail) => {
     const w = new Worker("./worker.js", { type: "module" });
     w.addEventListener("message", (e) => e.data === "ready" && ready(w), { once: true });
+    w.addEventListener("error", (e) => fail(new Error(`the worker failed: ${e.message ?? e}`)));
   });
   return window.worker.then((w) => new Promise((done, fail) => {
     const id = Math.random();
+    const stop = (why) => { clearTimeout(timer); fail(new Error(`${name}: ${why}`)); };
+    const timer = setTimeout(() => stop("no answer within 60 s"), 60000);
     const reply = ({ data }) => {
       if (data[0] !== id) return;
+      clearTimeout(timer);
       w.removeEventListener("message", reply);
       data[1] ? done(JSON.parse(data[2])) : fail(new Error(data[2]));
     };
     w.addEventListener("message", reply);
+    w.addEventListener("error", (e) => stop(e.message ?? String(e)));
+    w.addEventListener("messageerror", () => stop("a message didn't arrive"));
     w.postMessage([id, name, args]);
   }));
 };
@@ -84,8 +92,10 @@ window.ready = true;
 </script>
 """
 
-WORKER = """import init, * as wasm from "./agentconnect_runtime_wasm.js";
-await init();
+WORKER = """console.log("worker: loading the module");
+const wasm = await import("./agentconnect_runtime_wasm.js");
+await wasm.default();
+console.log("worker: the module is ready");
 self.onmessage = async ({ data: [id, name, args] }) => {
   try {
     postMessage([id, true, await wasm[name](...args)]);
@@ -129,22 +139,30 @@ ENGINES = ("chromium", "firefox", "webkit")
 
 
 @pytest.fixture(params=ENGINES)
-async def page(request: pytest.FixtureRequest, site: str) -> AsyncIterator[Page]:
-    """The page in each engine. `AC_BROWSERS` (comma-separated) narrows the
-    set, for a machine with only some of them installed."""
+async def page(request: pytest.FixtureRequest, site: str, tmp_path: Path) -> AsyncIterator[Page]:
+    """The page in each engine, in a fresh profile on disk: WebKit gives OPFS
+    to a persistent context only. `AC_BROWSERS` (comma-separated) narrows the
+    set, for a machine with only some of them installed. What the page and
+    its workers log is printed, so a failing test shows it."""
     engine = str(request.param)
     wanted = os.environ.get("AC_BROWSERS", ",".join(ENGINES)).split(",")
     if engine not in wanted:
         pytest.skip(f"{engine} is not in AC_BROWSERS")
     async with async_playwright() as p:
-        browser = await getattr(p, engine).launch()
+        context = await getattr(p, engine).launch_persistent_context(str(tmp_path / "profile"))
         try:
-            page = await browser.new_page()
+            page = context.pages[0] if context.pages else await context.new_page()
+            page.on("console", lambda m: print(f"[{engine} console] {m.text}"))
+            page.on("pageerror", lambda e: print(f"[{engine} page error] {e}"))
+            page.on(
+                "worker",
+                lambda w: w.on("console", lambda m: print(f"[{engine} worker] {m.text}")),
+            )
             await page.goto(site)
             await page.wait_for_function("window.ready === true")
             yield page
         finally:
-            await browser.close()
+            await context.close()
 
 
 async def reload(page: Page) -> None:

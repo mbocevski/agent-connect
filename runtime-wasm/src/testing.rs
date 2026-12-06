@@ -626,6 +626,12 @@ pub async fn storage_randomness(name: String, in_memory: bool) -> Result<String,
     Ok(refused.map_or_else(|| "opened".to_owned(), |e| e.to_string()))
 }
 
+/// A step of an OPFS export, logged: the browser set prints a worker's log,
+/// so a call that stops shows where.
+fn step(export: &str, what: &str) {
+    web_sys::console::log_1(&format!("{export}: {what}").into());
+}
+
 /// The marker written into both databases, as text and in a group's name.
 const MARKER: &str = "PLAINTEXT-MARKER-browser-storage";
 
@@ -640,8 +646,11 @@ pub async fn opfs_member(name: String) -> Result<String, JsError> {
 
     use crate::storage::OPFS_VFS;
 
+    step("opfsMember", "installing the SAH pool");
     let files = crate::storage::install_opfs().await.map_err(js)?;
+    step("opfsMember", "the SAH pool is installed");
     let (keys, instance) = member_keys(&name, false).await?;
+    step("opfsMember", "the keys are ready; opening the storage");
     let dir = BrowserHost::new(keys)
         .data_dir(OPFS_VFS, &files)
         .map_err(js)?;
@@ -668,6 +677,7 @@ pub async fn opfs_member(name: String) -> Result<String, JsError> {
     let group = b64(group.group_id());
     drop(client);
     drop(dir.daemon);
+    step("opfsMember", "releasing the pool");
     files.0.pause().map_err(js)?;
     Ok(json!({"daemon_version": daemon_version, "group": group}).to_string())
 }
@@ -678,8 +688,11 @@ pub async fn opfs_member(name: String) -> Result<String, JsError> {
 pub async fn opfs_reopen(name: String) -> Result<String, JsError> {
     use agentconnect_runtime::platform::Storage as _;
 
+    step("opfsReopen", "installing the SAH pool");
     let files = crate::storage::install_opfs().await.map_err(js)?;
+    step("opfsReopen", "the SAH pool is installed");
     let (keys, _) = member_keys(&name, false).await?;
+    step("opfsReopen", "the keys are ready; opening the storage");
     let dir = BrowserHost::new(keys)
         .data_dir(crate::storage::OPFS_VFS, &files)
         .map_err(js)?;
@@ -688,6 +701,7 @@ pub async fn opfs_reopen(name: String) -> Result<String, JsError> {
         .transaction(|tx| tx.query("SELECT value FROM kv WHERE key = 'marker'", &[]))
         .map_err(js)?;
     drop(dir);
+    step("opfsReopen", "releasing the pool");
     files.0.pause().map_err(js)?;
     Ok(json!({"marker": rows.first().and_then(|r| match r.first() {
         Some(agentconnect_runtime::platform::SqlValue::Text(t)) => Some(t.clone()),
@@ -712,14 +726,18 @@ fn snapshot(
 /// files: refused as a wrong key, the files' bytes unchanged.
 #[wasm_bindgen(js_name = opfsWrongKey)]
 pub async fn opfs_wrong_key(other: String) -> Result<String, JsError> {
+    step("opfsWrongKey", "installing the SAH pool");
     let files = crate::storage::install_opfs().await.map_err(js)?;
+    step("opfsWrongKey", "the SAH pool is installed");
     let (keys, _) = member_keys(&other, false).await?;
     let before = snapshot(&files)?;
+    step("opfsWrongKey", "the keys are ready; opening the storage");
     let refused = BrowserHost::new(keys)
         .data_dir(crate::storage::OPFS_VFS, &files)
         .err()
         .map(|e| e.to_string());
     let unchanged = snapshot(&files)? == before;
+    step("opfsWrongKey", "releasing the pool");
     files.0.pause().map_err(js)?;
     Ok(json!({"refused": refused, "unchanged": unchanged}).to_string())
 }
@@ -730,9 +748,12 @@ pub async fn opfs_wrong_key(other: String) -> Result<String, JsError> {
 pub async fn opfs_newer(name: String) -> Result<String, JsError> {
     use agentconnect_runtime::platform::Storage as _;
 
+    step("opfsNewer", "installing the SAH pool");
     let files = crate::storage::install_opfs().await.map_err(js)?;
+    step("opfsNewer", "the SAH pool is installed");
     let (keys, _) = member_keys(&name, false).await?;
     let host = BrowserHost::new(keys);
+    step("opfsNewer", "the keys are ready; opening the storage");
     let dir = host
         .data_dir(crate::storage::OPFS_VFS, &files)
         .map_err(js)?;
@@ -746,6 +767,7 @@ pub async fn opfs_newer(name: String) -> Result<String, JsError> {
         .err()
         .map(|e| e.to_string());
     let unchanged = snapshot(&files)? == before;
+    step("opfsNewer", "releasing the pool");
     files.0.pause().map_err(js)?;
     Ok(json!({"refused": refused, "unchanged": unchanged}).to_string())
 }
@@ -768,7 +790,9 @@ pub async fn opfs_fixture(
 
     use crate::storage::{DAEMON_DB, MLS_DB};
 
+    step("opfsFixture", "installing the SAH pool");
     let files = crate::storage::install_opfs().await.map_err(js)?;
+    step("opfsFixture", "the SAH pool is installed");
     for (file, bytes) in [(DAEMON_DB, &daemon), (MLS_DB, &mls)] {
         files.remove(file).map_err(js)?;
         files.0.import_db_unchecked(file, bytes).map_err(js)?;
@@ -776,6 +800,7 @@ pub async fn opfs_fixture(
     let keys = Arc::new(BrowserKeyStore::open(&name).await.map_err(js)?);
     keys.put(DB_KEY, &db_key).map_err(js)?;
     keys.flush().await.map_err(js)?;
+    step("opfsFixture", "the keys are ready; opening the storage");
     let dir = BrowserHost::new(keys)
         .data_dir(crate::storage::OPFS_VFS, &files)
         .map_err(js)?;
@@ -788,6 +813,7 @@ pub async fn opfs_fixture(
     let copy_left = files
         .has_content(&format!("{MLS_DB}.premigration"))
         .map_err(js)?;
+    step("opfsFixture", "releasing the pool");
     files.0.pause().map_err(js)?;
     Ok(json!({
         "daemon_version": daemon_version,
