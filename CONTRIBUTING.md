@@ -129,8 +129,6 @@ did not, when:
   moved during a merge itself, `just merge` says so and exits with status 3:
   look at the `ci` run of that push to `main` before merging anything else;
 - a PR is pushed to after its head was recorded;
-- a PR conflicts with `main` or with the PRs before it: the ones before it are
-  tested and merged, and it needs `just update-branch`;
 - the train branch's run fails because of something that ran (a run that fails
   only because a job never got a runner has those jobs run again, up to three
   times, and stops the train without blaming a PR if they still get none): the
@@ -138,6 +136,14 @@ did not, when:
   as a batch of its own, until one PR fails alone. That PR is named with its
   run and goes back to its owner. After four failed runs
   (`AC_TRAIN_MAX_RED`) the train stops splitting.
+
+A PR that conflicts doesn't end its batch. One that doesn't merge into `main`,
+or into `main` with the PRs before it in the batch, is left out of the train
+branch, and the PRs after it are built, tested and merged with the rest in the
+same run. Of two PRs that conflict with each other, the later one in the list
+is left out. The train says which PRs it left out, and they need
+`just update-branch`; it then ends with a failure status even though everything
+else merged, so the PRs still open aren't missed.
 
 Not every PR can be part of a batch. A train branch's run is a push run of this
 repository, not a pull request's, so the train refuses the whole list, before

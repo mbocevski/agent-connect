@@ -806,17 +806,6 @@ def test_it_stops_splitting_after_the_number_of_failed_runs_allowed(world: World
     assert world.train_branches() == []
 
 
-def test_a_pr_that_conflicts_with_one_before_it_ends_the_batch_before_it(world: World) -> None:
-    world.prs(1, 2, 3, files={1: ("same.txt", "one\n"), 2: ("same.txt", "two\n")})
-    result = world.train("--batch", "1", "2", "3")
-    assert result.returncode == 1
-    assert world.merged() == ["1"]
-    assert "stopped: #2 conflicts with main or the PRs merged before it" in result.stderr
-    assert "just update-branch 2" in result.stderr
-    assert "not merged: #2 #3" in result.stderr
-    assert world.train_branches() == []
-
-
 def test_a_recorded_head_that_isnt_here_stops_the_train_and_is_no_conflict(world: World) -> None:
     """The head was fetched when the PR was let in. If git can't find it when the
     train branch is built, that is said, and the PR is not called conflicting."""
@@ -841,17 +830,147 @@ def test_a_recorded_head_that_isnt_here_stops_the_train_and_is_no_conflict(world
     assert not list((world.repo / "target" / "merge-train").glob("*"))
 
 
-def test_a_first_pr_that_conflicts_with_main_stops_before_anything_is_pushed(world: World) -> None:
-    world.prs(1, 2, files={1: ("f.txt", "mine\n")})
-    (world.repo / "f.txt").write_text("theirs\n", encoding="utf-8")
+def _main_moves(world: World, text: str = "theirs\n") -> None:
+    (world.repo / "f.txt").write_text(text, encoding="utf-8")
     world.git("commit", "-q", "-am", "main moves")
     world.git("push", "-q", "origin", "main")
+
+
+LEFT_OUT = "conflicts with main or with the PRs before it in its batch"
+
+
+def test_a_pr_that_conflicts_with_one_before_it_is_left_out_and_the_rest_go_on(
+    world: World,
+) -> None:
+    """One conflict doesn't cost the batch: the PRs after it are built, tested and
+    merged with the ones before it, in one run."""
+    world.prs(1, 2, 3, files={1: ("same.txt", "one\n"), 2: ("same.txt", "two\n")})
+    result = world.train("--batch", "1", "2", "3")
+    assert world.merged() == ["1", "3"]
+    assert len(set(world.calls("ci "))) == 1
+    built = next(line for line in result.stdout.splitlines() if line.startswith("batch train/"))
+    assert built.endswith(": #1 #3")
+    assert f"#2 left out: it {LEFT_OUT}" in result.stdout
+    # Not a clean run: the PR goes back to its owner, and the status says so.
+    assert result.returncode == 1
+    assert "merge-train: merged: #1 #3" in result.stderr
+    assert f"merge-train: left out: #2 ({LEFT_OUT}" in result.stderr
+    assert "run 'just update-branch 2' from its checkout" in result.stdout
+    assert world.state()["prs"]["2"]["state"] == "OPEN"
+    assert world.train_branches() == []
+
+
+def test_the_order_decides_which_of_two_conflicting_prs_is_left_out(world: World) -> None:
+    """The second conflicts only because the first went in: it is the one left out,
+    whichever of the two that is."""
+    world.prs(1, 2, files={1: ("same.txt", "one\n"), 2: ("same.txt", "two\n")})
+    result = world.train("--batch", "2", "1")
+    assert result.returncode == 1
+    assert world.merged() == ["2"]
+    assert f"merge-train: left out: #1 ({LEFT_OUT}" in result.stderr
+
+
+def test_a_first_pr_that_conflicts_with_main_is_left_out_and_the_rest_go_on(world: World) -> None:
+    world.prs(1, 2, files={1: ("f.txt", "mine\n")})
+    _main_moves(world)
     result = world.train("--batch", "1", "2")
     assert result.returncode == 1
-    assert "stopped: #1 conflicts with main" in result.stderr
+    assert world.merged() == ["2"]
+    assert f"merge-train: left out: #1 ({LEFT_OUT}" in result.stderr
+    assert world.train_branches() == []
+
+
+@pytest.mark.parametrize("status", [2, 128])
+def test_a_merge_that_fails_without_being_a_conflict_stops_the_train(
+    world: World, status: int
+) -> None:
+    """git ends a merge with status 1 for a conflict. Anything else is git not
+    having been able to merge at all, which says nothing about the PR: the train
+    stops and says so, and doesn't hand the PR back as conflicting."""
+    world.prs(1, 2)
+    real = shutil.which("git")
+    assert real is not None
+    wrapper = world.repo.parent / "bin" / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in *" merge --squash "*)\n'
+        f'    echo "fatal: something else went wrong" >&2; exit {status} ;;\n'
+        "esac\n"
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "fatal: something else went wrong" in result.stderr
+    assert "stopped: couldn't merge #1 into train/" in result.stderr
+    assert f"(git merge, status {status})" in result.stderr
+    assert "left out" not in result.stdout + result.stderr
+    assert "not merged: #1 #2" in result.stderr
     assert world.merged() == []
     assert world.calls("ci ") == []
     assert world.train_branches() == []
+    assert not list((world.repo / "target" / "merge-train").glob("*"))
+
+
+def test_a_pr_github_already_reports_as_conflicting_is_left_out_too(world: World) -> None:
+    world.prs(1, 2)
+    state = world.state()
+    state["prs"]["1"]["merge_state"] = "DIRTY"
+    world.write(state)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert world.merged() == ["2"]
+    assert f"merge-train: left out: #1 ({LEFT_OUT}" in result.stderr
+    assert world.calls("checks 1") == []
+
+
+def test_a_batch_whose_every_pr_conflicts_pushes_nothing(world: World) -> None:
+    world.prs(1, 2, files={1: ("f.txt", "mine\n"), 2: ("f.txt", "also mine\n")})
+    _main_moves(world)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert world.merged() == []
+    assert world.calls("ci ") == []
+    assert world.calls("just ") == []
+    assert f"merge-train: left out: #1 #2 ({LEFT_OUT}" in result.stderr
+    assert "merged:" not in result.stderr
+    assert world.train_branches() == []
+    assert not list((world.repo / "target" / "merge-train").glob("*"))
+
+
+def test_a_pr_left_out_of_one_batch_doesnt_stop_the_next(world: World) -> None:
+    world.prs(1, 2, 3, files={1: ("f.txt", "mine\n")})
+    _main_moves(world)
+    result = world.train("--batch", "1", "2", "3", AC_TRAIN_BATCH_SIZE="2")
+    assert result.returncode == 1
+    assert world.merged() == ["2", "3"]
+    assert len(world.calls("delete heads/train/")) == 2
+    assert f"merge-train: left out: #1 ({LEFT_OUT}" in result.stderr
+
+
+def test_a_red_batch_is_split_without_the_pr_that_was_left_out(world: World) -> None:
+    """The split is of what the train branch carried: the PR that conflicted is in
+    neither half, and is not blamed for the failed run."""
+    world.prs(1, 2, 3, files={1: ("f.txt", "mine\n")}, red=[3])
+    _main_moves(world)
+    result = world.train("--batch", "1", "2", "3")
+    assert result.returncode == 1
+    assert "batch split: #2 | #3" in result.stdout
+    assert world.merged() == ["2"]
+    assert "stopped: #3 fails CI on top of main" in result.stderr
+    assert f"left out: #1 ({LEFT_OUT}" in result.stderr
+    assert "not merged: #1 #3" in result.stderr
+
+
+def test_what_lands_without_the_pr_left_out_is_still_the_tested_tree(world: World) -> None:
+    world.prs(1, 2, 3, files={1: ("same.txt", "one\n"), 2: ("same.txt", "two\n")})
+    result = world.train("--batch", "1", "2", "3")
+    tip = next(line for line in result.stdout.splitlines() if line.startswith("batch train/"))
+    tip = tip.split()[2]
+    world.git("fetch", "-q", "origin", "main")
+    assert world.git("rev-parse", "origin/main^{tree}") == world.git("rev-parse", f"{tip}^{{tree}}")
+    assert world.main_files() >= {"file-3.txt", "same.txt"}
 
 
 def test_if_main_moves_during_the_batch_nothing_more_is_merged(world: World) -> None:
