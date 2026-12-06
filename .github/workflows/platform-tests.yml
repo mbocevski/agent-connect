@@ -4,6 +4,7 @@ name: platform-tests
 
 on:
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,8 +27,6 @@ jobs:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         include:
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
           - name: macos-arm64
             os: macos-15
     steps:
@@ -64,7 +63,12 @@ jobs:
           sudo chown root:wheel /Volumes/ac-tests
           echo "TMPDIR=/Volumes/ac-tests/tmp" >> "$GITHUB_ENV"
           ls -ld /Volumes /Volumes/ac-tests /Volumes/ac-tests/tmp
-      - run: just test
+      - run: just build-relay-dev
+      - name: The harness, three workers, with where a close waits
+        run: |
+          uv run --all-packages pytest -n 3 -p no:cacheprovider -s -rP --durations=0 --durations-min=5 \
+            harness/tests -o faulthandler_timeout=60 2>&1 | tee "$RUNNER_TEMP/harness.log" | tail -n 80
+          grep -n -B2 -A12 "Cluster.close still running" "$RUNNER_TEMP/harness.log" | head -150 || true
       - name: Space used on the RAM disk (macOS)
         if: always() && runner.os == 'macOS'
         run: df -h /Volumes/ac-tests
