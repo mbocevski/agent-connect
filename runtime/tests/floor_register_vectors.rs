@@ -286,6 +286,7 @@ fn the_register_does_what_the_python_does_step_by_step() {
     let scenarios = v["scenarios"].as_array().unwrap();
     assert!(scenarios.len() > 10);
     let none = json!({});
+    let mut corrupt_refused = 0;
     for (n, scenario) in scenarios.iter().enumerate() {
         let (_dir, store) = open();
         let start = &scenario["start"];
@@ -323,6 +324,9 @@ fn the_register_does_what_the_python_does_step_by_step() {
             let op = step["op"].as_str().unwrap();
             let args = &step["args"];
             let outbox = args.get("outbox").unwrap_or(&none);
+            if op == "accept" {
+                corrupt_refused += refused_with_corrupt_joined_epoch(&store, start, world, args);
+            }
             let (result, calls, rows) = store
                 .transaction(|tx| {
                     let mut host = StandIn {
@@ -345,4 +349,59 @@ fn the_register_does_what_the_python_does_step_by_step() {
             assert_eq!(rows, expected_tables, "{at}: tables");
         }
     }
+    assert!(
+        corrupt_refused > 0,
+        "no accept read this instance's joined_epoch"
+    );
+}
+
+/// Run an `accept` step again, rolled back, with this instance's
+/// `joined_epoch` corrupt (text, negative, a float, `null`): wherever the
+/// accept reads it (a copy's snapshot) it fails closed with
+/// `Error::State`, never reading it as 0. How many of the four did.
+fn refused_with_corrupt_joined_epoch(
+    store: &Store<SqlCipherStorage>,
+    start: &Value,
+    world: &Value,
+    args: &Value,
+) -> usize {
+    let mailbox = start["mailbox"].as_str().unwrap();
+    let mut refused = 0;
+    for odd in [json!("4"), json!(-1), json!(4.5), Value::Null] {
+        let mut corrupt = world.clone();
+        for m in corrupt["members"].as_array_mut().unwrap() {
+            for i in m["instances"].as_array_mut().unwrap() {
+                if i["mailbox_id"] == mailbox {
+                    i["joined_epoch"] = odd.clone();
+                }
+            }
+        }
+        let mut queued = 0;
+        let mut got = None;
+        // Rolled back: the step then runs as recorded.
+        let _ = store.transaction(|tx| {
+            let mut host = StandIn {
+                tx,
+                start,
+                world: &corrupt,
+                outbox: &json!({}),
+                calls: Vec::new(),
+                queued: &mut queued,
+            };
+            got = Some(run(&mut host, "accept", args));
+            Err::<(), _>(agentconnect_runtime::platform::StorageError::Backend(
+                "rollback".into(),
+            ))
+        });
+        match got.unwrap() {
+            Err(Error::State("joined_epoch")) => refused += 1,
+            Err(e) => panic!("{odd}: {e}"),
+            Ok(_) => {}
+        }
+    }
+    assert!(
+        refused == 0 || refused == 4,
+        "only {refused} of the four refused"
+    );
+    refused
 }
