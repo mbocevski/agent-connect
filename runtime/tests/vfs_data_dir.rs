@@ -305,3 +305,51 @@ fn an_unfinished_first_start_with_a_hot_journal_is_lost_and_left_as_it_was() {
         );
     }
 }
+
+/// The errors an open can meet after a survey: the database key gone since,
+/// an unfinished first start's file gone since, and an MLS store the key
+/// doesn't open, or that can't be opened at all.
+#[test]
+fn an_open_reports_what_changed_since_the_survey() {
+    // The database key gone since the survey.
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    assert_eq!(
+        format!("{:?}", dir.open(&keys, Found::Both).unwrap()),
+        "VfsDataDir"
+    );
+    keys.delete(DB_KEY).unwrap();
+    assert!(matches!(
+        dir.open(&keys, Found::Both),
+        Err(StorageError::Backend(m)) if m.contains("database key is missing")
+    ));
+
+    // An unfinished first start's file gone since the survey.
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    begin_first_start(&keys).unwrap();
+    drop(dir.open(&keys, Found::Nothing).unwrap());
+    assert_eq!(dir.survey(&keys).unwrap(), Found::Unfinished);
+    std::fs::remove_file(dir.files.0.join(MLS_DB)).unwrap();
+    assert!(lost(dir.open(&keys, Found::Unfinished)).contains("first start stopped"));
+
+    // Another member's MLS store beside this one's daemon database: the
+    // daemon database opens, the MLS store refuses the key.
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    let (elsewhere, its_keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&elsewhere, &its_keys);
+    std::fs::copy(elsewhere.files.0.join(MLS_DB), dir.files.0.join(MLS_DB)).unwrap();
+    assert_eq!(
+        dir.open(&keys, Found::Both).err(),
+        Some(StorageError::WrongKey)
+    );
+
+    // An MLS store that isn't a file SQLite can open.
+    std::fs::remove_file(dir.files.0.join(MLS_DB)).unwrap();
+    std::fs::create_dir(dir.files.0.join(MLS_DB)).unwrap();
+    std::fs::write(dir.files.0.join(MLS_DB).join("x"), b"x").unwrap();
+    assert!(matches!(
+        dir.open(&keys, Found::Both),
+        Err(StorageError::Backend(_))
+    ));
+}
