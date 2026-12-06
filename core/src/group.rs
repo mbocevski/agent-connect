@@ -469,7 +469,7 @@ impl<S: Store> Client<S> {
         purpose: &str,
         policy: &GroupPolicy,
     ) -> Result<Group> {
-        policy.validate()?;
+        policy.validate_to_write()?;
         if policy.owner != self.instance.identity() {
             return Err(Error::NotPermitted("the creator must be the owner"));
         }
@@ -1756,7 +1756,7 @@ impl Group {
         client: &Client<S>,
         policy: &GroupPolicy,
     ) -> Result<()> {
-        policy.validate()?;
+        policy.validate_to_write()?;
         check_anchor(policy, self.group_id())?;
         self.ready()?;
         self.leaves_for_commit()?;
@@ -3118,7 +3118,7 @@ impl Group {
         client: &Client<S>,
         policy: &GroupPolicy,
     ) -> Result<CommitOut> {
-        policy.validate()?;
+        policy.validate_to_write()?;
         let gce = self.commit_gce(client, Some(policy.clone()))?;
         commit!(self, client, None, |b| with_gce!(b, gce))
     }
