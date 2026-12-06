@@ -314,27 +314,26 @@ fn truthy(v: Option<&Json>) -> bool {
     }
 }
 
-fn members(payload: &mut Json) -> &mut Vec<(String, Json)> {
-    if !matches!(payload, Json::Object(_)) {
-        *payload = Json::Object(Vec::new());
-    }
-    match payload {
-        Json::Object(m) => m,
-        _ => unreachable!("an object"),
-    }
-}
-
-/// Set `key` as a Python dict does: in its place if present, else last.
+/// Set `key` as a Python dict does: in its place if present, else last. A
+/// payload that isn't an object becomes one.
 fn set(payload: &mut Json, key: &str, value: Json) {
-    let m = members(payload);
+    let Json::Object(m) = payload else {
+        *payload = Json::Object(vec![(key.to_owned(), value)]);
+        return;
+    };
     match m.iter_mut().find(|(k, _)| k == key) {
         Some(member) => member.1 = value,
         None => m.push((key.to_owned(), value)),
     }
 }
 
+/// Remove `key` and give its value, as a Python dict's `pop`. A payload
+/// that isn't an object becomes an empty one.
 fn pop(payload: &mut Json, key: &str) -> Option<Json> {
-    let m = members(payload);
+    let Json::Object(m) = payload else {
+        *payload = Json::Object(Vec::new());
+        return None;
+    };
     let i = m.iter().position(|(k, _)| k == key)?;
     Some(m.remove(i).1)
 }
@@ -895,6 +894,8 @@ impl Safety {
             });
         }
         let settings = self.settings(&m.group_id)?;
+        // A panic elsewhere while it held the lock may have left its
+        // windows half-updated: nothing is decided on them (fails closed).
         let mut limiter = self
             .limiter
             .lock()
@@ -1147,7 +1148,7 @@ pub fn queue_message<H: QueueHost + ?Sized>(
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| vec!["*".into()]);
     let strings = |v: &[String]| Json::Array(v.iter().map(|s| Json::String(s.clone())).collect());
-    let mut inner = Json::Object(vec![
+    let mut fields: Vec<(String, Json)> = vec![
         ("v".into(), Json::Number(0.into())),
         ("seq".into(), Json::Number(host.next_seq()?.into())),
         ("sender".into(), Json::String(host.me().into())),
@@ -1160,18 +1161,21 @@ pub fn queue_message<H: QueueHost + ?Sized>(
         ("origin".into(), Json::String(m.origin.clone())),
         ("kind".into(), Json::String(m.kind.clone())),
         ("body".into(), body),
-    ]);
+    ];
     if !refs.is_empty() {
-        set(&mut inner, "reply_to", strings(&refs));
+        fields.push(("reply_to".into(), strings(&refs)));
     }
     if let Some(addressee) = &m.addressee {
-        set(&mut inner, "addressee", strings(addressee));
+        fields.push(("addressee".into(), strings(addressee)));
     }
+    // The policy's view of it, as serde's map of the same fields.
+    let inner_map: serde_json::Map<String, Value> = fields
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::from(v)))
+        .collect();
+    let inner = Json::Object(fields);
     let size = canonical(&inner).len();
     let trigger = !task_refs.is_empty() && host.own_trigger(&group.group_id, &inner);
-    let Value::Object(inner_map) = Value::from(&inner) else {
-        unreachable!("the inner message is an object");
-    };
     let outbound = Outbound {
         group_id: group.group_id.clone(),
         sender: host.me().to_owned(),

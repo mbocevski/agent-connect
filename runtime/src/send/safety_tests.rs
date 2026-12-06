@@ -153,3 +153,32 @@ fn a_store_failure_decides_nothing() {
     );
     assert!(format!("{s:?}").starts_with("Safety"));
 }
+
+#[test]
+fn a_key_is_popped_as_a_python_dict_pops_it() {
+    let mut payload = Json::Object(vec![("a".into(), Json::Bool(true))]);
+    assert_eq!(pop(&mut payload, "a"), Some(Json::Bool(true)));
+    assert_eq!(pop(&mut payload, "a"), None);
+    let mut list = Json::Array(Vec::new());
+    assert_eq!(pop(&mut list, "k"), None);
+    assert_eq!(list, Json::Object(Vec::new()));
+}
+
+#[test]
+fn a_limiter_poisoned_by_a_panic_decides_nothing() {
+    let s = Arc::new(safety(json!({}), false, Arc::default()));
+    let held = s.clone();
+    // A thread that panics while it holds the rate limiter's lock.
+    let crashed = std::thread::spawn(move || {
+        let _guard = held.limiter.lock().unwrap();
+        panic!("a panic mid-update");
+    })
+    .join();
+    assert!(crashed.is_err());
+    assert!(s.limiter.is_poisoned());
+    let refused = s.clear(&outbound("g", "a2a.message", 40)).unwrap_err();
+    assert_eq!(
+        refused,
+        Stop::Error("the rate limiter's lock is poisoned".into())
+    );
+}
