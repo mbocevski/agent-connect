@@ -63,8 +63,12 @@
 #      batch expects (scripts/merge.sh). So main moving, by anyone else's merge,
 #      stops the batch before the next merge.
 # The train branch is deleted when the batch ends, however it ends. A PR that
-# conflicts with main or with the PRs before it ends the batch before it: the
-# ones before it are tested and merged, then the train stops at it. A batch
+# conflicts with main, or with the PRs before it in its batch, is left out of
+# the train branch and the batch goes on without it: the others are built,
+# tested and merged, and the one left out goes back to its owner for
+# `just update-branch`. Which of two PRs that conflict with each other is left
+# out is the later one in the list. The train then ends with a failure status
+# and names the PRs it left out, though everything else merged. A batch
 # whose run fails only because a job never got a runner has those jobs run
 # again (three times at most) and is not split for it. A batch whose run fails
 # otherwise is split in two and each half tried as a batch of its own;
@@ -524,13 +528,27 @@ run_pr_direct() {
 
 merged_prs=""
 unmerged_prs=""
+left_out=""
 batches=0
+why_left_out="conflicts with main or with the PRs before it in its batch"
+# Says which PRs were left out of their batch, if any were.
+report_left_out() {
+    [[ -z "$left_out" ]] \
+        || echo "merge-train: left out:$left_out ($why_left_out; each needs 'just update-branch <pr>' from its checkout)" >&2
+}
 # Stops a batch train: why, what landed and what did not.
 stop_batch() {
     echo "merge-train: stopped: $*" >&2
     [[ -z "$merged_prs" ]] || echo "merge-train: merged:$merged_prs" >&2
+    report_left_out
     [[ -z "$unmerged_prs" ]] || echo "merge-train: not merged:$unmerged_prs" >&2
     exit 1
+}
+# Leaves the PR in $pr out of its batch: it doesn't merge as things are, and
+# the batch goes on without it.
+leave_out() {
+    left_out+=" #$pr"
+    echo "#$pr left out: it $why_left_out; run 'just update-branch $pr' from its checkout"
 }
 # Takes a PR off the list of those not merged yet.
 landed() {
@@ -628,7 +646,11 @@ pin_batch() {
         [[ "$state" == "OPEN" ]] || stop_batch "#$pr is $state"
         [[ "$draft" == "false" ]] || stop_batch "#$pr is a draft"
         [[ "$base" == "main" ]] || stop_batch "#$pr targets $base, not main"
-        [[ "$merge_state" != "DIRTY" ]] || stop_batch "#$pr has merge conflicts with $base; run 'just update-branch $pr' from its checkout to resolve them"
+        # GitHub already knows it conflicts with main.
+        if [[ "$merge_state" == "DIRTY" ]]; then
+            [[ " $left_out " == *" #$pr "* ]] || leave_out
+            continue
+        fi
         recorded="$(pin_of "$pr")"
         if [[ -n "$recorded" && "$recorded" != "$head" ]]; then
             stop_batch "#$pr was pushed to during the train (head ${head:0:12}, recorded ${recorded:0:12})"
@@ -653,12 +675,13 @@ pin_batch() {
 }
 
 # Builds the train branch for the PRs given, in a temporary worktree: main plus
-# one signed commit per PR. Sets built to the PRs it holds, conflict to the PR
-# that didn't apply (and ended the batch before it), train_tip to its tip.
+# one signed commit per PR. A PR that doesn't merge into what is there (main and
+# the PRs before it) is left out, and the ones after it are tried on what is
+# there without it. Sets built to the PRs the branch holds and train_tip to its
+# tip; pushes nothing when it holds none.
 build_train() {
-    local start name dir title pin from target
+    local start name dir title pin from target status
     built=""
-    conflict=""
     git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" >"$log" 2>&1 \
         || { show_log; stop_batch "couldn't fetch main"; }
     start="$(git rev-parse "refs/remotes/$remote/main")"
@@ -670,6 +693,7 @@ build_train() {
     git worktree add -q --detach "$dir" "$start" >"$log" 2>&1 || { show_log; stop_batch "couldn't make a worktree for $name"; }
     train_worktree="$dir"
     for pr in "$@"; do
+        [[ " $left_out " != *" #$pr "* ]] || continue
         pin="$(pin_of "$pr")"
         from="$(branch_of "$pr")"
         [[ -n "$pin" && -n "$from" ]] || stop_batch "#$pr has no recorded head"
@@ -678,10 +702,18 @@ build_train() {
         git cat-file -e "$pin^{commit}" 2>/dev/null || stop_batch "the recorded head of #$pr (${pin:0:12}) is not here"
         title="$(title_of "$pr")"
         [[ -n "$title" ]] || stop_batch "#$pr has no recorded title"
-        if ! git -C "$dir" merge --squash --no-commit "$pin" >"$log" 2>&1; then
-            git -C "$dir" reset -q --hard >/dev/null 2>&1 || true
-            conflict="$pr"
-            break
+        status=0
+        git -C "$dir" merge --squash --no-commit "$pin" >"$log" 2>&1 || status=$?
+        if [[ "$status" == 1 ]]; then
+            # A conflict. The worktree goes back to what the branch holds, and
+            # the next PR is tried on that.
+            git -C "$dir" reset -q --hard >"$log" 2>&1 || { show_log; stop_batch "couldn't reset the worktree of $name"; }
+            git -C "$dir" clean -q -fd >/dev/null 2>&1 || true
+            leave_out
+            continue
+        elif [[ "$status" != 0 ]]; then
+            show_log
+            stop_batch "couldn't merge #$pr into $name (git merge, status $status)"
         fi
         if git -C "$dir" diff --cached --quiet; then
             stop_batch "#$pr changes nothing on top of main and the PRs before it"
@@ -776,8 +808,9 @@ try_batch() {
     pin_batch "$@"
     build_train "$@"
     if [[ -z "$built" ]]; then
+        # Every PR of it was left out: nothing to test or merge.
         remove_train
-        stop_batch "#$conflict conflicts with main; run 'just update-branch $conflict' from its checkout to resolve it"
+        return 0
     fi
     name="$train_branch"
     if ! wait_for_train; then
@@ -804,9 +837,6 @@ try_batch() {
         step merge merged
     done
     remove_train
-    if [[ -n "$conflict" ]]; then
-        stop_batch "#$conflict conflicts with main or the PRs merged before it; run 'just update-branch $conflict' from its checkout to resolve it"
-    fi
 }
 
 # The whole list, in batches. A failed batch is split in two.
@@ -846,6 +876,8 @@ run_batches() {
         if try_batch "${members[@]}"; then
             continue
         fi
+        # What the train branch carried: without the PRs left out of it.
+        read -r -a members <<<"$built"
         reds=$((reds + 1))
         if ((${#members[@]} == 1)); then
             stop_batch "#${members[0]} fails CI on top of main: $train_run. It goes back to its owner"
@@ -859,6 +891,12 @@ run_batches() {
             groups=("${members[*]:0:half}" "${members[*]:half}")
         fi
     done
+    if [[ -n "$left_out" ]]; then
+        # Not a clean run: those PRs are still open, and their owners have work.
+        [[ -z "$merged_prs" ]] || echo "merge-train: merged:$merged_prs" >&2
+        report_left_out
+        exit 1
+    fi
     echo "merge-train: merged:$merged_prs"
 }
 
