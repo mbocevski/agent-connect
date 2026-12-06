@@ -119,11 +119,11 @@ pub trait SuccessionHost {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, StorageError>;
+    ) -> Result<Option<Json>, StorageError>;
 
     /// Hand recorded events to the events worker (`Engine._notify_soon`):
     /// after the outermost commit, dropped on a rollback.
-    fn notify_soon(&self, events: Vec<Value>);
+    fn notify_soon(&self, events: Vec<Json>);
 
     /// Tell the human now (`Engine.emit`).
     ///
