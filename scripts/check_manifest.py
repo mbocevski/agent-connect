@@ -15,11 +15,19 @@ Fails when:
 * a declared suite has no test source that mentions the file name
   (Rust: any `.rs` file; Python: any `test_*.py` or `conftest.py`).
 
+A file a script writes says so, `"generated_by": [script]` or `[script, sections]`, with
+a script from `GENERATORS` below and its section directory. The file must be among the
+names of the script's own list of its files (loaded from a module with no imports of the
+runtime), and its Python reference is then a test that mentions the script by name,
+rather than the file's name. Only a script with a test that holds its files to the
+entries that name it (`daemon/tests/test_runtime_vectors.py`) can be listed.
+
 usage: check_manifest.py [ROOT]    (default: the repository root)
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
@@ -48,6 +56,48 @@ def _walk_sources(root: Path, suite: str) -> list[Path]:
 
 def _references(root: Path, suite: str, name: str) -> bool:
     return any(name in p.read_text(encoding="utf-8") for p in _walk_sources(root, suite))
+
+
+# Each script that writes data files: the module that lists the files it writes
+# (`output_names(sections)`, without the script's own imports) and the directory of
+# its section modules.
+GENERATORS = {
+    "scripts/gen_runtime_vectors.py": (
+        "scripts/runtime_vector_names.py",
+        "scripts/runtime_vector_sections",
+    )
+}
+
+
+def _generator(root: Path, name: str, paths: object) -> tuple[str | None, list[str]]:
+    """The script that writes ``name`` (its file name) and what is wrong with the
+    entry's ``generated_by``: a listed generator and its sections, whose list of
+    files has this one."""
+    if (
+        not isinstance(paths, list)
+        or not 1 <= len(paths) <= 2  # noqa: PLR2004 - the script and its sections
+        or not all(isinstance(p, str) for p in paths)
+        or paths[0] not in GENERATORS
+        or paths[1:] not in ([], [GENERATORS[paths[0]][1]])
+    ):
+        listed = ", ".join(f"[{s!r}, {d[1]!r}]" for s, d in GENERATORS.items())
+        return None, [f"{name}: 'generated_by' must be one of {listed} (or the script alone)"]
+    script = paths[0]
+    names_module, sections = GENERATORS[script]
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "check_manifest_generator", root / names_module
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(names_module)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        written = set(module.output_names(root / sections))
+    except Exception as exc:
+        return Path(script).name, [f"{name}: {names_module} can't list the files: {exc!r}"]
+    if Path(name).name not in written:
+        return Path(script).name, [f"{name}: {script} doesn't write it"]
+    return Path(script).name, []
 
 
 def _sidecars(testdata: Path) -> tuple[dict[str, object], list[str]]:
@@ -118,11 +168,20 @@ def check(root: Path) -> list[str]:
         if not isinstance(suites, list) or not suites:
             problems.append(f"{name}: 'suites' must be a non-empty list")
             continue
+        script = None
+        if "generated_by" in entry:
+            script, bad = _generator(root, name, entry["generated_by"])
+            problems.extend(bad)
+            if script is None:  # no generator to hold it to
+                continue
         for suite in suites:
             if suite not in SUITES:
                 problems.append(f"{name}: unknown suite {suite!r} (expected one of {SUITES})")
-            elif name in on_disk and not _references(root, suite, Path(name).name):
-                problems.append(f"{name}: no {suite} test references it")
+            elif name in on_disk:
+                # A generated file's Python test is the one that loads its script.
+                needle = script if script is not None and suite == "python" else Path(name).name
+                if not _references(root, suite, needle):
+                    problems.append(f"{name}: no {suite} test references it")
     return problems
 
 
