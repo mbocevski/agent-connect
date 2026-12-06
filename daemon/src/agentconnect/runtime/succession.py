@@ -77,6 +77,16 @@ def canonical(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+def _dues(row: dict[str, Any] | None, round_: int | None) -> dict[str, int]:
+    """Each pair's due time in a kept ``succession/due`` row, for ``round_``
+    (any round when ``None``); none for no row, another round's, or a row
+    an older daemon wrote (one due time for the whole group)."""
+    if row is None or (round_ is not None and row.get("round") != round_):
+        return {}
+    dues = row.get("due")
+    return {str(k): int(v) for k, v in dues.items()} if isinstance(dues, dict) else {}
+
+
 def vote_inner(inner: dict[str, Any]) -> dict[str, Any] | None:
     """The ``vote`` object of a ``control.succession_vote`` inner message, or
     ``None`` when its body has none."""
@@ -164,7 +174,7 @@ class SuccessionService:
             reason=f"for={vote['new_owner']}",
         )
         LOG.info("succession_vote_received")
-        self._on_quorum_change(group_id, own=False)
+        self._on_quorum_change(group_id, own=None)
 
     def _check(self, gid: bytes, data: bytes) -> dict[str, Any]:
         raw, _ = self._policy(gid)
@@ -220,69 +230,107 @@ class SuccessionService:
             out.append(row)
         return out
 
-    def quorum(self, group_id: str) -> list[dict[str, Any]] | None:
-        """The valid votes of the pair that reached the quorum, or ``None``.
-        Votes for different new owners count separately."""
+    def quorums(self, group_id: str) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """Every ``(old_owner, new_owner)`` pair whose valid votes reach the
+        quorum, with those votes, in the order each pair's first vote was
+        kept. Votes for different new owners count separately."""
         _, policy = self._policy(unb64(group_id))
         succession = policy.get("succession")
         if not isinstance(succession, dict):
-            return None
+            return {}
         by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in self.valid_votes(group_id):
             by_pair.setdefault((row["old_owner"], row["new_owner"]), []).append(row)
-        for votes in by_pair.values():
-            if len({v["voter"] for v in votes}) >= int(succession["quorum"]):
-                return votes
-        return None
+        needed = int(succession["quorum"])
+        return {
+            pair: votes
+            for pair, votes in by_pair.items()
+            if len({v["voter"] for v in votes}) >= needed
+        }
+
+    def quorum(
+        self, group_id: str, pair: tuple[str, str] | None = None
+    ) -> list[dict[str, Any]] | None:
+        """The valid votes of ``pair`` (``(old_owner, new_owner)``) if they
+        reach the quorum, else ``None``; with no pair, of the first pair that
+        does."""
+        reached = self.quorums(group_id)
+        if pair is not None:
+            return reached.get(pair)
+        return next(iter(reached.values()), None)
 
     def _admin(self, policy: dict[str, Any]) -> bool:
         me = self._engine.me
         admins = policy.get("admins") or []
         return me != policy.get("owner") and me in admins
 
-    def _on_quorum_change(self, group_id: str, *, own: bool) -> None:
+    def _on_quorum_change(self, group_id: str, *, own: tuple[str, str] | None) -> None:
         """After a vote was kept: with a quorum, the daemon whose own vote
-        completed it commits now; another admin's waits for its delay (the
-        group timer)."""
+        completed it commits that pair now; another admin's waits for that
+        pair's delay (the group timer). ``own`` is the pair this human's vote
+        was for, if it was this human's: only that pair's quorum skips the
+        delay, the old owner's window to show presence, so a vote for one
+        candidate never hurries the succession of another."""
         _, policy = self._policy(unb64(group_id))
-        if not self._admin(policy) or self.quorum(group_id) is None:
+        if not self._admin(policy):
+            return
+        reached = self.quorums(group_id)
+        if not reached:
             return
         round_ = int(policy.get("succession_round", 0))
-        if own:
-            self._queue(group_id, round_)
+        if own is not None and own in reached:
+            self._queue(group_id, round_, own)
         else:
             self._engine.groups.wake()
 
-    def _queue(self, group_id: str, round_: int) -> None:
+    def _queue(self, group_id: str, round_: int, pair: tuple[str, str]) -> None:
+        """Queue the succession commit of ``pair``, once per round: the commit
+        carries only that pair's votes (:meth:`build_commit`)."""
         queued = self._kv(f"succession/queued/{group_id}")
         if queued is not None and queued.get("round") == round_:
             return
-        self._store.kv_set(f"succession/queued/{group_id}", json.dumps({"round": round_}))
-        self._engine._enqueue("commit", group_id, {"intent": {"type": "succession"}})
+        old, new = pair
+        row = {"round": round_, "old_owner": old, "new_owner": new}
+        self._store.kv_set(f"succession/queued/{group_id}", json.dumps(row))
+        intent = {"type": "succession", "old_owner": old, "new_owner": new}
+        self._engine._enqueue("commit", group_id, {"intent": intent})
         LOG.info("succession_commit_queued")
 
     def check(self, group_id: str) -> float | None:
-        """The group timer's pass: commit a quorum this admin saw once its
-        delay is over. When the next check is due."""
+        """The group timer's pass: commit a pair's quorum this admin saw
+        once that pair's own delay is over. Each pair's delay starts when this
+        daemon first sees it at the quorum, and is kept, so a pair that
+        reaches it late never inherits another's timer. When the next check
+        is due."""
         _, policy = self._policy(unb64(group_id))
         round_ = int(policy.get("succession_round", 0))
-        if not self._admin(policy) or self.quorum(group_id) is None:
-            self._store.kv_delete(f"succession/due/{group_id}")
+        key = f"succession/due/{group_id}"
+        reached = self.quorums(group_id) if self._admin(policy) else {}
+        if not reached:
+            self._store.kv_delete(key)
             return None
         queued = self._kv(f"succession/queued/{group_id}")
         if queued is not None and queued.get("round") == round_:
             return None
-        key = f"succession/due/{group_id}"
         due_row = self._kv(key)
+        kept = _dues(due_row, round_)
         now = self._engine.now()
-        if due_row is None or due_row.get("round") != round_:
-            delay = commit_delay(group_id, round_, self._engine.instance.instance_id_hex)
-            due_row = {"round": round_, "due": now + delay}
-            self._store.kv_set(key, json.dumps(due_row))
-        if now < int(due_row["due"]):
-            return float(due_row["due"])
-        self._queue(group_id, round_)
-        return None
+        delay = commit_delay(group_id, round_, self._engine.instance.instance_id_hex)
+        # Only the pairs at the quorum now: one that falls below it starts
+        # over if it reaches it again.
+        dues = {f"{old} {new}": int(kept.get(f"{old} {new}", now + delay)) for old, new in reached}
+        current = (
+            due_row is not None
+            and due_row.get("round") == round_
+            and isinstance(due_row.get("due"), dict)
+        )
+        if not current or dues != kept:
+            self._store.kv_set(key, json.dumps({"round": round_, "due": dues}))
+        for old, new in reached:
+            if now >= dues[f"{old} {new}"]:
+                self._queue(group_id, round_, (old, new))
+                return None
+        return float(min(dues.values()))
 
     def next_expiry(self) -> float | None:
         """When the next kept vote expires (the timer purges it then)."""
@@ -292,17 +340,28 @@ class SuccessionService:
     def purge(self) -> None:
         self._store.purge_succession_votes(self._engine.now())
 
-    def build_commit(self, gid: bytes) -> dict[str, Any]:
-        """The succession commit, from the votes that reach the quorum now;
-        none left (another admin's landed, or the owner ended the round) is
-        :data:`UNCHANGED`, nothing to tell."""
+    def build_commit(self, gid: bytes, intent: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The succession commit of the pair the intent was queued for, from
+        its votes that reach the quorum now; that pair's quorum gone
+        (another admin's landed, the owner ended the round, or votes were
+        withdrawn) is :data:`UNCHANGED`, nothing to tell. So is an intent an
+        older daemon queued without a pair: the timer then queues the pair
+        at the quorum, with its pair, after that pair's own delay."""
         from agentconnect.runtime.engine import (  # noqa: PLC0415 - import cycle
             UNCHANGED,
             DaemonError,
         )
 
-        votes = self.quorum(b64(gid))
+        group_id = b64(gid)
+        old, new = (intent or {}).get("old_owner"), (intent or {}).get("new_owner")
+        votes = None if old is None or new is None else self.quorum(group_id, (str(old), str(new)))
         if votes is None:
+            # Nothing to commit for this intent: its pair lost the quorum, or
+            # an older daemon queued it without a pair. The round's marker
+            # goes, so the timer queues the pair that is at the quorum now,
+            # after that pair's own delay.
+            self._store.kv_delete(f"succession/queued/{group_id}")
+            self._engine.groups.wake()
             raise DaemonError(UNCHANGED, "no quorum of votes")
         return self._engine.client.succession_commit(gid, [bytes(v["vote"]) for v in votes])
 
@@ -371,7 +430,9 @@ class SuccessionService:
             engine._enqueue(
                 "app", group.group_id, {"inner": inner, "msg_id": b64(secrets.token_bytes(16))}
             )
-            self._on_quorum_change(group.group_id, own=True)
+            self._on_quorum_change(
+                group.group_id, own=(str(vote["old_owner"]), str(vote["new_owner"]))
+            )
         LOG.info("succession_vote_sent")
         return {
             "group_id": group.group_id,
@@ -425,7 +486,7 @@ class SuccessionService:
                 }
                 for v in votes
             ],
-            "commit_due": None if due is None else int(due["due"]),
+            "commit_due": min(_dues(due, None).values(), default=None),
         }
 
 

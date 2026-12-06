@@ -619,8 +619,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "_succession",
         "Owner succession in the group (ADR-008): its `succession` setting, the current "
         "`round`, the votes this daemon keeps (each still valid) and, when this admin's "
-        "daemon waits to commit a quorum another admin's vote completed, when "
-        "(`commit_due`).",
+        "daemon waits to commit a quorum another admin's vote completed, the earliest "
+        "time it will (`commit_due`): each new owner's quorum waits its own delay.",
         response={
             "group_id": "str",
             "succession": Opt({"quorum": "int"}),

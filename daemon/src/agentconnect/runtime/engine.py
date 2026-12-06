@@ -5767,7 +5767,7 @@ class Engine:
         if t == "knock_add":
             return self.knocks.build_add(gid, intent)
         if t == "succession":
-            return self.succession.build_commit(gid)
+            return self.succession.build_commit(gid, intent)
         if t == "withdraw_votes":
             return self.client.withdraw_votes(gid)
         if t == "present":
