@@ -30,6 +30,7 @@ use std::pin::Pin;
 use serde_json::Value;
 
 use crate::outbox::{MAX_COMMIT_ATTEMPTS, Refused, retryable};
+use crate::policy::{Decision, Hold, Outbound, Policy};
 use crate::pyjson::{self, Json};
 use crate::store::GroupRow;
 use crate::store::outbox::OutboxRow;
@@ -720,6 +721,54 @@ pub struct Message {
     pub instance: Option<String>,
 }
 
+/// The safety policy's decision on one message to send
+/// (`SafetyPolicy.outbound`, SPEC §10.2). Only the policy makes one:
+/// [`Cleared::by_policy`] runs [`Policy::outbound`] on the message, and no
+/// other constructor exists outside tests. [`QueueHost::outbound`] must
+/// answer with one, and [`queue_message`] refuses one the policy made on
+/// any other message, so nothing is queued or held for the human without
+/// the policy's decision on exactly what goes out. The transaction's
+/// [`QueueTx::enqueue`] and [`QueueTx::hold`] take it too.
+#[derive(Debug, Clone)]
+pub struct Cleared {
+    decision: Decision,
+    on: Outbound,
+}
+
+impl Cleared {
+    /// The policy's decision on `m`, with the group's held queue `hold`.
+    pub fn by_policy(policy: &mut Policy<'_>, m: &Outbound, hold: &mut Hold<'_>) -> Self {
+        Self {
+            decision: policy.outbound(m, hold),
+            on: m.clone(),
+        }
+    }
+
+    /// A decision on `m` made up by a test of the code around the policy.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn for_testing(m: &Outbound, decision: Decision) -> Self {
+        Self {
+            decision,
+            on: m.clone(),
+        }
+    }
+
+    /// The decision.
+    #[must_use]
+    pub fn decision(&self) -> &Decision {
+        &self.decision
+    }
+
+    /// Whether this is the decision on `m`: every field the policy read.
+    fn covers(&self, m: &Outbound) -> bool {
+        let on = &self.on;
+        (&on.group_id, &on.sender, &on.instance, &on.inner, on.size)
+            == (&m.group_id, &m.sender, &m.instance, &m.inner, m.size)
+            && (on.internal, on.grant, on.trigger) == (m.internal, m.grant, m.trigger)
+    }
+}
+
 /// The steps of the transaction that records a queued message.
 pub trait QueueTx {
     /// Remember the message's hop (SPEC 10.3).
@@ -754,7 +803,7 @@ pub trait QueueTx {
         msg_id: &str,
         kind: &str,
         size: usize,
-        decision: &crate::policy::Decision,
+        decision: &Decision,
     ) -> Result<(), Stop>;
 
     /// Hold the message for the human's approval (`_hold_outbound`); the
@@ -763,14 +812,26 @@ pub trait QueueTx {
     /// # Errors
     ///
     /// The store's.
-    fn hold(&mut self, group: &GroupRow, payload: &Json, size: usize) -> Result<Vec<Value>, Stop>;
+    fn hold(
+        &mut self,
+        group: &GroupRow,
+        payload: &Json,
+        size: usize,
+        cleared: &Cleared,
+    ) -> Result<Vec<Value>, Stop>;
 
     /// Queue an outbox row (`_enqueue`).
     ///
     /// # Errors
     ///
     /// The store's.
-    fn enqueue(&mut self, kind: &str, group_id: &str, payload: &Json) -> Result<(), Stop>;
+    fn enqueue(
+        &mut self,
+        kind: &str,
+        group_id: &str,
+        payload: &Json,
+        cleared: &Cleared,
+    ) -> Result<(), Stop>;
 
     /// Keep the message in the group's transcript.
     ///
@@ -833,17 +894,9 @@ pub trait QueueHost {
     /// (`_own_trigger`).
     fn own_trigger(&self, group_id: &str, inner: &Json) -> bool;
 
-    /// The safety policy's decision on the message
-    /// (`SafetyPolicy.outbound`).
-    fn outbound(
-        &self,
-        group_id: &str,
-        inner: &Json,
-        size: usize,
-        internal: bool,
-        grant: bool,
-        trigger: bool,
-    ) -> crate::policy::Decision;
+    /// The safety policy's decision on `m`: [`Cleared::by_policy`] with
+    /// the group's policy and held queue.
+    fn outbound(&self, m: &Outbound) -> Cleared;
 
     /// Audit a refused message (no msg id).
     ///
@@ -855,7 +908,7 @@ pub trait QueueHost {
         group_id: &str,
         kind: &str,
         size: usize,
-        decision: &crate::policy::Decision,
+        decision: &Decision,
     ) -> Result<(), Stop>;
 
     /// A new random message id.
@@ -981,16 +1034,29 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     }
     let size = canonical(&inner).len();
     let trigger = !task_refs.is_empty() && host.own_trigger(&group.group_id, &inner);
-    let decision = host.outbound(
-        &group.group_id,
-        &inner,
+    let Value::Object(inner_map) = Value::from(&inner) else {
+        unreachable!("the inner message is an object");
+    };
+    let outbound = Outbound {
+        group_id: group.group_id.clone(),
+        sender: host.me().to_owned(),
+        instance: host.instance_id().to_owned(),
+        inner: inner_map,
         size,
         internal,
-        m.floor_grant,
+        grant: m.floor_grant,
         trigger,
-    );
+    };
+    let cleared = host.outbound(&outbound);
+    if !cleared.covers(&outbound) {
+        // A decision on another message decides nothing about this one.
+        return Err(QueueError::Stop(Stop::Error(
+            "the safety policy's decision is on another message".into(),
+        )));
+    }
+    let decision = cleared.decision();
     if decision.verdict == crate::policy::Verdict::Drop {
-        host.audit_refused(&group.group_id, &m.kind, size, &decision)?;
+        host.audit_refused(&group.group_id, &m.kind, size, decision)?;
         let (code, text) = outbound_problem(&decision.reason);
         return Err(refused(code, text));
     }
@@ -1008,11 +1074,11 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     let events = host.record(&mut |tx| {
         tx.record_hop(&group.group_id, &msg_id, hop, now)?;
         tx.record_task_links(&group, &msg_id, &m.kind, &inner, &task_refs)?;
-        tx.audit(&group.group_id, &msg_id, &m.kind, size, &decision)?;
+        tx.audit(&group.group_id, &msg_id, &m.kind, size, decision)?;
         if for_human {
-            return tx.hold(&group, &payload, size);
+            return tx.hold(&group, &payload, size, &cleared);
         }
-        tx.enqueue("app", &group.group_id, &payload)?;
+        tx.enqueue("app", &group.group_id, &payload, &cleared)?;
         tx.transcribe(&group.group_id, &msg_id, &inner)?;
         Ok(Vec::new())
     })?;

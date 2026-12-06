@@ -1918,7 +1918,10 @@ def _queue_engine(script: _Script) -> Any:
     def outbound(m: Any) -> Any:
         verdict, reason = case["verdict"]
         script.call(
-            f"outbound:{m.group_id}:{m.sender}:{m.instance}:{json.dumps(m.inner)}:{m.size}"
+            # Sorted: the policy reads fields, and the order as built is
+            # pinned where the message is queued, held or transcribed.
+            f"outbound:{m.group_id}:{m.sender}:{m.instance}"
+            f":{json.dumps(m.inner, sort_keys=True)}:{m.size}"
             f":{m.internal}:{m.grant}:{m.trigger}"
         )
         return Decision(Verdict(verdict), reason)
@@ -2069,7 +2072,16 @@ def _scripted_queue() -> list[dict[str, Any]]:
         "verdict": ["deliver", ""],
     }
     text = {"parts": [{"kind": "text", "text": "hi"}]}
+    # Each reason the safety policy refuses with (OUTBOUND_PROBLEMS), and
+    # one it has no answer for.
+    from agentconnect.runtime.engine import OUTBOUND_PROBLEMS  # noqa: PLC0415
+
+    refusals = [
+        {**plain, "kind": "a2a.message", "body": text, "verdict": ["drop", reason]}
+        for reason in [*sorted(OUTBOUND_PROBLEMS), "no_such_reason"]
+    ]
     return [
+        *refusals,
         # The human resumes the group: the loop guard starts again.
         {**plain, "kind": "control.resume", "body": {}, "origin": "human"},
         # A granted floor: taken when sealed.
