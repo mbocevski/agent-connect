@@ -22,6 +22,10 @@ against them.
   ``_own_commit_landed``, ``_confirm_own``, ``_commit_followups`` and the
   rest) over a recording stand-in engine
   (``runtime/tests/send_commit_vectors.rs``).
+* ``testdata/runtime-send-frame.json``: sending a relay request queued as a
+  frame, through the engine's own ``_run_frame``, ``_release_refused`` and
+  ``_refused_for_now`` over a recording stand-in engine
+  (``runtime/tests/send_frame_vectors.rs``).
 
 ``daemon/tests/test_send_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
@@ -52,6 +56,7 @@ OUTBOX_OUT = ROOT / "testdata" / "runtime-outbox.json"
 SCHEDULE_OUT = ROOT / "testdata" / "runtime-outbox-schedule.json"
 SEND_APP_OUT = ROOT / "testdata" / "runtime-send-app.json"
 SEND_COMMIT_OUT = ROOT / "testdata" / "runtime-send-commit.json"
+SEND_FRAME_OUT = ROOT / "testdata" / "runtime-send-frame.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -1480,6 +1485,142 @@ def send_commit_vectors() -> dict[str, Any]:
     return {"cases": cases}
 
 
+# -- sending a frame -------------------------------------------------------------------
+
+FRAME_CODES = (
+    "internal",
+    "internal",
+    "rate_limited",
+    "storage_full",
+    "over_budget",
+    "unknown_group",
+    "not_member",
+    "bad_request",
+    "quota_exceeded",
+)
+
+
+def _frame_engine(script: _Script) -> Any:
+    """A stand-in engine for ``_run_frame``, recording each call."""
+    from agentconnect.relay import RelayError  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+
+    case = script.case
+
+    async def request(frame: Any, msg_id: Any) -> Any:
+        answer = script.next("answers")
+        script.call(f"request:{json.dumps(frame)}:{msg_id}:{answer}")
+        if answer != "ok":
+            raise RelayError(answer)
+        return {}
+
+    async def send_frame(payload: Any) -> str:
+        script.call(f"knock_send_frame:{json.dumps(payload)}")
+        return str(case["knock"])
+
+    def recorder(name: str) -> Any:
+        async def call(*args: Any) -> None:
+            script.call(":".join([name, *map(str, args)]))
+
+        return call
+
+    def finish_join(invite_id: str, status: str) -> None:
+        script.call(f"finish_join:{invite_id}:{status}")
+
+    def forget_secret(name: str) -> None:
+        script.call(f"forget_secret:{name}")
+
+    async def emit(group_id: Any, etype: str, **data: Any) -> None:
+        script.call(f"emit:{group_id}:{etype}:{json.dumps(data, sort_keys=True)}")
+
+    def invite(invite_id: str) -> Any:
+        script.call(f"invite:{invite_id}")
+        inv = case["invite"]
+        return None if inv is None else {"invite_id": invite_id, "max_uses": inv}
+
+    def approvals(status: str) -> Any:
+        script.call(f"approvals:{status}")
+        return [{"invite_id": i} for i in case["approved"]]
+
+    def set_invite_status(invite_id: str, status: str) -> None:
+        script.call(f"set_invite_status:{invite_id}:{status}")
+
+    def forget_requests(*invite_ids: str) -> None:
+        script.call(f"forget_invite_requests:{':'.join(invite_ids)}")
+
+    e = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            finish_join=finish_join,
+            invite=invite,
+            approvals=approvals,
+            set_invite_status=set_invite_status,
+        ),
+        knocks=types.SimpleNamespace(send_frame=send_frame),
+        _request=request,
+        on_group_create_refused=recorder("on_group_create_refused"),
+        on_group_refused=recorder("on_group_refused"),
+        _forget_secret=forget_secret,
+        emit=emit,
+        _forget_invite_requests=forget_requests,
+        _fail_codes={},
+        _refusals=dict(case["refusals"]),
+    )
+    for name in ("_release_refused", "_refused_for_now"):
+        setattr(e, name, types.MethodType(getattr(Engine, name), e))
+    return e
+
+
+def _frame_case(rng: random.Random) -> dict[str, Any]:
+    """A frame row and every answer the run may need."""
+    t = rng.choice(
+        ["group.create", "group.delete", "join", "invite.consume", "knock", "send", None]
+    )
+    frame: dict[str, Any] = {} if t is None else {"t": t}
+    if t in ("group.create", "group.delete"):
+        frame["group_id"] = rng.choice([APP_GROUP, APP_GROUP, 5])
+    if t in ("join", "invite.consume"):
+        frame["invite_id"] = rng.choice(["inv1", "inv1", 7])
+    if t in ("send", None) or rng.random() < 0.1:
+        frame["env"] = rng.choice(
+            [{"group_id": APP_GROUP, "kind": "proposal"}, {"group_id": 3}, "env", {"kind": "x"}]
+        )
+    return {
+        "payload": {"frame": frame, "msg_id": rng.choice(["f1", "f2"])},
+        "answers": [rng.choice(["ok", "ok", *FRAME_CODES])],
+        "refusals": [[1, n] for n in [rng.choice([0, 0, 6, 7])] if n],
+        "knock": rng.choice(["done", "failed"]),
+        "invite": rng.choice([None, 1, 2, 3]),
+        "approved": rng.sample(["inv1", "inv1", "inv2", "7", "inv1"], rng.randint(0, 5)),
+    }
+
+
+def _frame_run(case: dict[str, Any]) -> dict[str, Any]:
+    """Run ``Engine._run_frame`` on ``case``: its calls and how it ended."""
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+    from agentconnect.store import OutboxRow  # noqa: PLC0415
+
+    script = _Script(case)
+    e = _frame_engine(script)
+    row = OutboxRow(1, "frame", None, case["payload"], "queued")
+    try:
+        state = asyncio.run(Engine._run_frame(e, row))
+        ended = {"state": state, "code": e._fail_codes.get(1)}
+    except Exception as exc:
+        ended = {"raised": type(exc).__name__}
+    return {"calls": script.calls, "ended": ended, "refusals": sorted(e._refusals.items())}
+
+
+def send_frame_vectors() -> dict[str, Any]:
+    """``Engine._run_frame`` over seeded cases, for ``testdata/runtime-send-frame.json``."""
+    rng = random.Random(SEED + 5)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for _ in range(300):
+        case = _frame_case(rng)
+        text = {"payload_text": json.dumps(case["payload"])}
+        cases.append({"case": {**case, **text}, **_frame_run(json.loads(json.dumps(case)))})
+    return {"cases": cases}
+
+
 # -- writing the files ----------------------------------------------------------
 
 
@@ -1512,6 +1653,7 @@ def outputs() -> dict[Path, str]:
         SCHEDULE_OUT: render(schedule_vectors()),
         SEND_APP_OUT: render(send_app_vectors()),
         SEND_COMMIT_OUT: render(send_commit_vectors()),
+        SEND_FRAME_OUT: render(send_frame_vectors()),
     }
 
 
