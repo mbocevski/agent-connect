@@ -1,0 +1,5 @@
+{
+  "description": "The audit log's rows as the Python store writes and trims them (Store.audit_add, audit_class and _water_level in agentconnect.store): each row's class, the per-group trim's cut per sender, and seeded runs of audit_add on a copy of testdata/data-dir/daemon.sqlite3 with small limits, each call with a digest of audit and audit_suppressed after it and the tables in full at the end. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/audit.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/audit_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
