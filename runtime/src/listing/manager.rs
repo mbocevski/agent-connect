@@ -18,17 +18,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentconnect_core::Identity;
 use agentconnect_core::encoding::b64;
-use agentconnect_core::knock::Door;
+use agentconnect_core::knock::{DOOR_GRACE_SECS, Door};
 use agentconnect_core::listing::{
-    E2eParams, ListingCard, ListingContent, ListingToken, SignedListing,
+    E2eParams, ListingCard, ListingContent, ListingToken, SignedListing, Withdrawal,
 };
 use agentconnect_core::rng::Rng;
 use serde_json::{Map, Value};
 
 use super::plan::{self, Plan};
+use crate::backoff::Backoff;
 use crate::config::DirectoryConfig;
 use crate::directory::{DirectoryError, clean_detail};
 use crate::emit::{self, Causes, Recording};
@@ -46,6 +48,8 @@ use crate::store::listings::{self, ListingRow};
 pub const MIN_TOKEN_LEFT_SECS: i64 = 7200;
 /// A door the relay found too long is asked for again this much shorter.
 pub const EXPIRY_SLACK_SECS: i64 = 3600;
+/// Passes in a row with work due at once before the worker pauses a second.
+pub const MAX_IDLE_PASSES: u32 = 3;
 /// The states of a door not yet in a published listing.
 pub const PENDING_DOOR: [&str; 2] = ["registering", "registered"];
 /// SPEC 6.6.1/13.2: the refusals of a renewal that stop renewing. Any other
@@ -125,6 +129,17 @@ pub trait ListingHost: Send + Sync {
         directory: &DirectoryConfig,
         name: &str,
     ) -> impl Future<Output = Result<Vec<u8>, DirectoryError>> + Send;
+    /// Send a signed withdrawal to `directory` (`DirectoryClient.withdraw`).
+    fn withdraw(
+        &self,
+        directory: &DirectoryConfig,
+        withdrawal: &[u8],
+    ) -> impl Future<Output = Result<Map<String, Value>, DirectoryError>> + Send;
+    /// The random source of the worker's backoff after a failed pass.
+    fn backoff_rng(&self) -> Rng;
+    /// Resolves at `at` (Unix seconds on the runtime's clock): a deadline,
+    /// which a fake clock doesn't count as a pause (`Clock.sleep_until`).
+    fn sleep_until(&self, at: f64) -> impl Future<Output = ()> + Send;
 }
 
 /// Why a step stopped.
@@ -136,6 +151,9 @@ pub enum ListingError {
     /// The relay's.
     #[error(transparent)]
     Relay(#[from] RelayError),
+    /// The directory's.
+    #[error("directory: {}", .0.code)]
+    Directory(DirectoryError),
     /// The store's.
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -157,6 +175,32 @@ impl From<ApiError> for ListingError {
     fn from(e: ApiError) -> Self {
         Self::Api(e)
     }
+}
+
+impl From<DirectoryError> for ListingError {
+    fn from(e: DirectoryError) -> Self {
+        Self::Directory(e)
+    }
+}
+
+/// What a withdrawal did (`withdraw`'s answer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// The listing's directory.
+    pub directory: String,
+    /// Its name.
+    pub name: String,
+    /// The seq withdrawn up to.
+    pub seq: i64,
+    /// `withdrawing` (the worker goes on), `withdrawn` or
+    /// `withdrawn_locally`.
+    pub state: String,
+    /// The doors the relay confirmed closed.
+    pub doors_closed: usize,
+    /// The doors still waiting for the relay to confirm.
+    pub doors_close_pending: usize,
+    /// Whether the human forced it.
+    pub forced: bool,
 }
 
 /// How far a round went (`_round`'s answer).
@@ -281,6 +325,12 @@ pub struct ListingManager<H> {
     /// `door_id` → (next close attempt, attempts) for doors the relay
     /// hasn't confirmed closed; after a restart they are tried at once.
     close_retry: Mutex<HashMap<String, (i64, i64)>>,
+    /// One publish, withdraw or worker pass at a time.
+    lock: tokio::sync::Mutex<()>,
+    /// Something changed: the worker runs a pass now (`_wake`, an
+    /// `asyncio.Event`: set until the next pass clears it).
+    woken: AtomicBool,
+    wake: tokio::sync::Notify,
 }
 
 impl<H> std::fmt::Debug for ListingManager<H> {
@@ -296,7 +346,16 @@ impl<H: ListingHost> ListingManager<H> {
             host,
             doors: Mutex::new(HashMap::new()),
             close_retry: Mutex::new(HashMap::new()),
+            lock: tokio::sync::Mutex::new(()),
+            woken: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Wake the worker for a pass now.
+    pub fn wake(&self) {
+        self.woken.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
     }
 
     /// The door keys from the database (`_load_doors`). A key that doesn't
@@ -418,9 +477,10 @@ impl<H: ListingHost> ListingManager<H> {
     fn commit(
         &self,
         row: &ListingRow,
-        make: impl FnOnce(&[DoorRow]) -> Result<Plan>,
+        make: impl FnOnce(&[DoorRow]) -> Result<Option<Plan>>,
     ) -> Result<()> {
         let mut failed = None;
+        let mut nothing = false;
         let mut batch = Vec::new();
         let now = self.now();
         let done = self.store().transaction(|tx| {
@@ -429,7 +489,10 @@ impl<H: ListingHost> ListingManager<H> {
                 StorageError::Backend("rolled back".into())
             };
             let doors = doors::of(tx, Some(&row.directory), Some(&row.name))?;
-            let plan = make(&doors).map_err(|e| abort(e, &mut failed))?;
+            let Some(plan) = make(&doors).map_err(|e| abort(e, &mut failed))? else {
+                nothing = true;
+                return Ok(());
+            };
             for (door_id, state) in &plan.doors {
                 doors::update(tx, door_id, &[("state", SqlValue::Text((*state).into()))])?;
             }
@@ -462,6 +525,9 @@ impl<H: ListingHost> ListingManager<H> {
             return Err(e);
         }
         done?;
+        if nothing {
+            return Ok(());
+        }
         self.host.failpoint("listing.after_tx")?;
         for event in &batch {
             emit::queue(self.host.events(), event).map_err(ListingError::Event)?;
@@ -667,13 +733,22 @@ impl<H: ListingHost> ListingManager<H> {
         Ok(previous.renew(identity, seq, issued_at, Some(listed))?)
     }
 
-    /// Drive one publish or renewal as far as it goes now (`_round`).
+    /// Drive one publish or renewal as far as it goes now (`_round`),
+    /// under the manager's lock: one publish, withdrawal or worker pass at a
+    /// time, so a round can never follow a withdrawal that started after it
+    /// was asked for.
     ///
     /// # Errors
     ///
     /// For the human's publish (`interactive`), an [`ApiError`] for a
     /// refusal; the store's, the relay's and the failpoints' failures.
     pub async fn round(&self, row: &ListingRow, interactive: bool) -> Result<Outcome> {
+        let _pass = self.lock.lock().await;
+        self.round_locked(row, interactive).await
+    }
+
+    /// [`Self::round`], for a caller that holds the lock already.
+    async fn round_locked(&self, row: &ListingRow, interactive: bool) -> Result<Outcome> {
         let mut row = row.clone();
         let Some(mut door) = self.door_for(&mut row).await? else {
             return Ok(Outcome::Waiting);
@@ -876,18 +951,20 @@ impl<H: ListingHost> ListingManager<H> {
     fn retry_later(&self, row: &ListingRow, code: &str, report: bool) -> Result<()> {
         let now = self.now();
         self.commit(row, |doors| {
-            Ok(plan::retry_later(row, doors, code, report, now))
+            Ok(Some(plan::retry_later(row, doors, code, report, now)))
         })
     }
 
     fn restore(&self, row: &ListingRow, code: &str) -> Result<()> {
         let now = self.now();
-        self.commit(row, |_| Ok(plan::restore(row, code, now)?))
+        self.commit(row, |_| Ok(Some(plan::restore(row, code, now)?)))
     }
 
     fn stop_renewing(&self, row: &ListingRow, code: &str) -> Result<()> {
         let now = self.now();
-        self.commit(row, |doors| Ok(plan::stop_renewing(row, doors, code, now)))
+        self.commit(row, |doors| {
+            Ok(Some(plan::stop_renewing(row, doors, code, now)))
+        })
     }
 
     fn published(
@@ -898,9 +975,329 @@ impl<H: ListingHost> ListingManager<H> {
     ) -> Result<()> {
         let now = self.now();
         self.commit(row, |doors| {
-            Ok(plan::published(row, door, doors, answer, now)?)
+            Ok(Some(plan::published(row, door, doors, answer, now)?))
         })
     }
+
+    // -- the withdrawal ---------------------------------------------------
+
+    /// Close every door at the relay (keys deleted at once), then send the
+    /// signed withdrawal (`withdraw`). `force` (the human only, after a
+    /// withdrawal the directory hasn't taken) ends it here only. Who may
+    /// force, and what can be withdrawn, is [`plan::withdraw_target`]'s.
+    ///
+    /// # Errors
+    ///
+    /// An [`ApiError`] for the local API (`human_only`, `not_found`,
+    /// `not_withdrawing`, `unknown_directory`); the store's, the relay's, the
+    /// core's and the failpoints' failures.
+    pub async fn withdraw(&self, force: bool, human: bool) -> Result<Withdrawn> {
+        let (answer, unknown_directory) = {
+            let _pass = self.lock.lock().await;
+            let all = self.store().transaction(|tx| listings::all(tx))?;
+            let row = plan::withdraw_target(&all, force, human)?.clone();
+            if let Some(start) = plan::withdrawing(&row, self.now()) {
+                self.update(&row, &start.fields)?;
+            }
+            self.withdraw_round(&self.refresh(&row)?, force, true)
+                .await?
+        };
+        self.wake();
+        if unknown_directory {
+            let message = "the doors are closed, but the directory is no longer configured, \
+                           so the withdrawal can't be sent: add its [[directory]] table back, \
+                           or force it";
+            return Err(ApiError::new(400, "unknown_directory", message).into());
+        }
+        Ok(answer)
+    }
+
+    /// When the door `door_id` is tried again, and how many tries failed.
+    fn close_retry(&self, door_id: &str) -> Option<(i64, i64)> {
+        self.close_retry.lock().unwrap().get(door_id).copied()
+    }
+
+    /// Whether a `closing` door's next close attempt is due.
+    fn close_due(&self, door: &DoorRow, now: i64) -> bool {
+        let due = self.close_retry(&door.door_id).map_or(now, |r| r.0);
+        door.state != "closing" || due <= now
+    }
+
+    /// One attempt (`_withdraw_round`): the answer, and whether the
+    /// directory is no longer configured. `now` (a request, not the worker)
+    /// tries every door again, whatever its close backoff.
+    async fn withdraw_round(
+        &self,
+        row: &ListingRow,
+        force: bool,
+        now: bool,
+    ) -> Result<(Withdrawn, bool)> {
+        let (host, name) = (row.directory.as_str(), row.name.as_str());
+        let mut closed = 0;
+        for door in self.doors_of(Some(host), Some(name))? {
+            if now || self.close_due(&door, self.now()) {
+                closed += usize::from(self.close_door(&door).await?);
+            }
+        }
+        let pending = self.doors_of(Some(host), Some(name))?.len();
+        self.host.failpoint("withdraw.after_close")?;
+        let mut seq = row.max_signed_seq;
+        let mut answer = Withdrawn {
+            directory: host.to_owned(),
+            name: name.to_owned(),
+            seq,
+            state: "withdrawing".into(),
+            doors_closed: closed,
+            doors_close_pending: pending,
+            forced: force,
+        };
+        let mut error: Option<String> = force.then(|| "forced".into());
+        if seq > 0 && !force {
+            // Something was signed, so something may be listed.
+            match self.send_withdrawal(row).await {
+                Ok(sent) => seq = sent,
+                Err(ListingError::Directory(e)) => {
+                    if e.transient() || e.code == "stale_ts" || e.code == "unknown_directory" {
+                        // Sent again with a fresh `ts` (300 s skew at the
+                        // directory).
+                        self.retry_later(row, &e.code, false)?;
+                        return Ok((answer, e.code == "unknown_directory"));
+                    }
+                    // not_found: nothing was listed. wrong_identity and the
+                    // rest: the directory won't take a withdrawal from this
+                    // identity.
+                    error = (e.code != "not_found").then_some(e.code);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        let at = self.now();
+        let done = plan::withdrawn(row, seq, force, error.as_deref(), pending, at);
+        self.commit(row, |_| Ok(Some(done)))?;
+        answer.seq = seq;
+        answer.state = if force {
+            "withdrawn_locally"
+        } else {
+            "withdrawn"
+        }
+        .into();
+        Ok((answer, false))
+    }
+
+    /// Withdraw everything up to `max_signed_seq` (a publish whose answer
+    /// was lost may have landed). `stale_seq` (a database restored from a
+    /// backup) is retried once, at the seq the directory lists, if that
+    /// listing is this identity's; a second refusal is the answer.
+    async fn send_withdrawal(&self, row: &ListingRow) -> Result<i64> {
+        let entry = super::directory(self.host.directories(), &row.directory)
+            .cloned()
+            .ok_or_else(|| {
+                DirectoryError::new(
+                    "unknown_directory",
+                    400,
+                    "the directory is no longer configured",
+                )
+            })?;
+        let (host, name) = (row.directory.as_str(), row.name.as_str());
+        let mut seq = row.max_signed_seq;
+        let signed = self.sign_withdrawal(host, name, seq)?;
+        let Err(e) = self.host.withdraw(&entry, &signed).await else {
+            return Ok(seq);
+        };
+        if e.code != "stale_seq" {
+            return Err(e.into());
+        }
+        match self.listed_seq(&entry, host, name).await {
+            Some(listed) if listed > seq => seq = listed,
+            _ => return Err(e.into()),
+        }
+        self.update(row, &[("max_signed_seq", SqlValue::Integer(seq))])?;
+        let signed = self.sign_withdrawal(host, name, seq)?;
+        self.host.withdraw(&entry, &signed).await?;
+        Ok(seq)
+    }
+
+    fn sign_withdrawal(&self, host: &str, name: &str, seq: i64) -> Result<Vec<u8>> {
+        let identity = self.host.identity();
+        let withdrawal =
+            Withdrawal::sign(identity, host, name, unsigned(seq), unsigned(self.now()))?;
+        Ok(withdrawal.to_json()?)
+    }
+
+    /// The `seq` the directory lists under `name`, if it is a valid listing
+    /// of this identity for this directory.
+    async fn listed_seq(&self, entry: &DirectoryConfig, host: &str, name: &str) -> Option<i64> {
+        let bytes = self.host.fetch_listing(entry, name).await.ok()?;
+        let listing = SignedListing::from_bytes(&bytes).ok()?;
+        let p = listing.params();
+        let same = p.identity == self.host.identity().id() && p.directory == host && p.name == name;
+        same.then(|| signed(p.seq))
+    }
+
+    // -- the worker -------------------------------------------------------
+
+    /// One pass over the doors and listings (`step`): when the next thing is
+    /// due (Unix seconds; at or before now when it is overdue), or `None`
+    /// when nothing is scheduled.
+    ///
+    /// # Errors
+    ///
+    /// The first failure; the pass stops there.
+    pub async fn step(&self) -> Result<Option<i64>> {
+        let _pass = self.lock.lock().await;
+        self.sweep_doors().await?;
+        for row in self.store().transaction(|tx| listings::all(tx))? {
+            self.tend(&row).await?;
+        }
+        self.next_due()
+    }
+
+    async fn sweep_doors(&self) -> Result<()> {
+        let now = self.now();
+        let grace = signed(DOOR_GRACE_SECS);
+        for door in self.doors_of(None, None)? {
+            if door.state == "closing" {
+                if now >= door.expires_at {
+                    // The relay forgets it anyway.
+                    self.delete_door(&door.door_id)?;
+                    self.close_retry.lock().unwrap().remove(&door.door_id);
+                } else if self.close_due(&door, now) {
+                    self.close_door(&door).await?;
+                }
+                continue;
+            }
+            // SPEC 6.6.1: the key goes an hour after the door expires, once
+            // every knock it could have received has lapsed.
+            if now >= door.expires_at + grace {
+                self.drop_door(&door.door_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn tend(&self, row: &ListingRow) -> Result<()> {
+        let now = self.now();
+        if row.state == "withdrawing" {
+            if plan::due(row.retry_at, now) {
+                self.withdraw_round(row, false, false).await?;
+            }
+            return Ok(());
+        }
+        if !plan::LIVE.contains(&row.state.as_str()) {
+            return Ok(());
+        }
+        if now >= row.token_expires_at {
+            return self.expire(row).await;
+        }
+        self.commit(row, |_| Ok(plan::token_warning(row, now)))?;
+        self.commit(row, |doors| Ok(plan::door_checks(row, doors, now)))?;
+        let row = self.refresh(row)?;
+        if !plan::due(row.retry_at, now) {
+            return Ok(());
+        }
+        let renewal_due = row.next_renewal_at.is_some_and(|at| now >= at);
+        if row.state == "publishing" || renewal_due {
+            self.round_locked(&row, false).await?;
+        }
+        Ok(())
+    }
+
+    /// The token expired: the listing counts as withdrawn everywhere (SPEC
+    /// 13.2.1). Its doors are closed and their keys deleted.
+    async fn expire(&self, row: &ListingRow) -> Result<()> {
+        for door in self.doors_of(Some(&row.directory), Some(&row.name))? {
+            self.close_door(&door).await?;
+        }
+        let now = self.now();
+        self.commit(row, |_| Ok(Some(plan::expire(row, now))))
+    }
+
+    fn next_due(&self) -> Result<Option<i64>> {
+        let doors = self.doors_of(None, None)?;
+        let all = self.store().transaction(|tx| listings::all(tx))?;
+        let retry = self.close_retry.lock().unwrap().clone();
+        Ok(plan::next_due(
+            &doors,
+            |id| retry.get(id).map(|r| r.0),
+            &all,
+            self.now(),
+        ))
+    }
+
+    /// Renew, retry, expire and delete keys when each is due, for as long
+    /// as it runs (`run`). A pass that fails is retried after a backoff (a
+    /// second doubling to 5 minutes).
+    ///
+    /// # Panics
+    ///
+    /// Never: the backoff's limits are valid.
+    pub async fn run(&self) {
+        let mut backoff = Backoff::new(1.0, 300.0, 2.0, self.host.backoff_rng()).unwrap();
+        let mut busy = 0;
+        loop {
+            self.woken.store(false, Ordering::SeqCst);
+            let step = self.step().await;
+            let due = after_pass(
+                self.now(),
+                step.as_ref().ok().copied().flatten(),
+                step.is_err(),
+                &mut backoff,
+                &mut busy,
+            );
+            self.wait(due).await;
+        }
+    }
+
+    /// Until `due` or a wake-up (`_wait`). Waiters hear that a pass ended.
+    async fn wait(&self, due: Option<f64>) {
+        let woken = self.wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        self.host.events().pulse();
+        if self.woken.load(Ordering::SeqCst) {
+            return;
+        }
+        match due {
+            None => woken.await,
+            Some(at) => {
+                tokio::select! {
+                    () = woken => {}
+                    () = self.host.sleep_until(at) => {}
+                }
+            }
+        }
+    }
+}
+
+/// When the worker runs again after a pass at `now` that said the next
+/// thing is `due` (or `failed`, retried after the backoff). Work due at once runs at once, but a pass that makes no
+/// progress can't spin: after [`MAX_IDLE_PASSES`] in a row, the worker
+/// pauses a second.
+#[allow(clippy::cast_precision_loss)] // Unix seconds fit in an f64
+fn after_pass(
+    now: i64,
+    due: Option<i64>,
+    failed: bool,
+    backoff: &mut Backoff,
+    busy: &mut u32,
+) -> Option<f64> {
+    let now = now as f64;
+    let mut due = if failed {
+        Some(now + backoff.next_delay())
+    } else {
+        backoff.reset();
+        due.map(|d| d as f64)
+    };
+    *busy = if due.is_some_and(|d| d <= now) {
+        *busy + 1
+    } else {
+        0
+    };
+    if *busy > MAX_IDLE_PASSES {
+        due = Some(now + 1.0);
+        *busy = 0;
+    }
+    due
 }
 
 #[cfg(all(test, feature = "native"))]

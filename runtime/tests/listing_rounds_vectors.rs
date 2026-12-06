@@ -10,10 +10,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use agentconnect_core::Identity;
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::knock::Door;
+use agentconnect_core::listing::Withdrawal;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::config::DirectoryConfig;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
@@ -113,7 +115,7 @@ fn restore(tx: &mut dyn Tx, before: &Value) {
 /// the directory answering as the case's script says.
 struct Host {
     store: Store<SqlCipherStorage>,
-    now: i64,
+    now: AtomicI64,
     lifetime: i64,
     relay: String,
     identity: Identity,
@@ -129,6 +131,10 @@ struct Host {
     /// about after the commit (inside it, the round's own `Recording`
     /// answers).
     queued: Mutex<Vec<String>>,
+    /// The worker's passes so far.
+    pulses: AtomicI64,
+    /// Held by a test to keep a publish waiting for the directory.
+    hold: tokio::sync::Mutex<()>,
 }
 
 impl Host {
@@ -175,7 +181,7 @@ fn storage(e: impl std::fmt::Display) -> Failure {
 
 impl Recording for Host {
     fn now(&self) -> i64 {
-        self.now
+        self.now.load(Ordering::SeqCst)
     }
 
     fn hidden_from_agent(&self, _: Option<&str>) -> Result<bool, Failure> {
@@ -225,7 +231,9 @@ impl Recording for Host {
 
     fn wake_events(&self) {}
 
-    fn pulse(&self) {}
+    fn pulse(&self) {
+        self.pulses.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl ListingHost for Host {
@@ -236,7 +244,7 @@ impl ListingHost for Host {
     }
 
     fn now(&self) -> i64 {
-        self.now
+        self.now.load(Ordering::SeqCst)
     }
 
     fn identity(&self) -> &Identity {
@@ -303,10 +311,32 @@ impl ListingHost for Host {
             .map(|b| format!("{b:02x}"))
             .collect();
         let answer = self.answer("publish", vec![json!(sha)]);
+        drop(self.hold.lock().await);
         match Self::directory(&answer) {
             Some(e) => Err(e),
             None => Ok(answer.as_object().cloned().unwrap_or_default()),
         }
+    }
+
+    async fn withdraw(
+        &self,
+        _: &DirectoryConfig,
+        withdrawal: &[u8],
+    ) -> Result<Map<String, Value>, DirectoryError> {
+        let signed = Withdrawal::from_json(withdrawal).unwrap();
+        let answer = self.answer("withdraw", vec![json!(signed.seq), json!(signed.ts)]);
+        match Self::directory(&answer) {
+            Some(e) => Err(e),
+            None => Ok(answer.as_object().cloned().unwrap_or_default()),
+        }
+    }
+
+    fn backoff_rng(&self) -> Rng {
+        Rng::from_u64(2)
+    }
+
+    async fn sleep_until(&self, _: f64) {
+        std::future::pending::<()>().await;
     }
 
     async fn fetch_listing(
@@ -317,6 +347,9 @@ impl ListingHost for Host {
         let answer = self.answer("fetch_listing", vec![json!(name)]);
         if let Some(e) = Self::directory(&answer) {
             return Err(e);
+        }
+        if let Some(blob) = answer.get("blob") {
+            return Ok(b64_decode(blob.as_str().unwrap(), "listing").unwrap());
         }
         if answer != "pending" {
             return Ok(b"another listing".to_vec());
@@ -365,7 +398,17 @@ fn max_event(tx: &dyn Tx) -> i64 {
 
 #[tokio::test]
 async fn a_round_goes_as_the_python_round_goes() {
-    let v = vectors();
+    replay(&vectors()).await;
+}
+
+/// The withdrawal's checks and answers, and the worker's passes.
+#[tokio::test]
+async fn the_withdrawal_and_the_worker_go_as_the_pythons_go() {
+    let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
+    replay(&serde_json::from_str(&text).unwrap()).await;
+}
+
+async fn replay(v: &Value) {
     let context = &v["context"];
     for case in v["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
@@ -390,8 +433,56 @@ async fn a_round_goes_as_the_python_round_goes() {
             .unwrap()
             .unwrap();
         let interactive = case["interactive"].as_bool().unwrap();
-        match manager.round(&row, interactive).await {
-            Ok(outcome) => assert_eq!(json!(outcome.as_str()), case["outcome"], "{name}"),
+        let done = match case["op"].as_str().unwrap() {
+            "round" => manager.round(&row, interactive).await.map(|outcome| {
+                assert_eq!(json!(outcome.as_str()), case["outcome"], "{name}");
+            }),
+            "withdraw" => {
+                let (force, human) = (case["force"] == true, case["human"] == true);
+                manager.withdraw(force, human).await.map(|w| {
+                    let answer = json!({
+                        "directory": w.directory,
+                        "name": w.name,
+                        "seq": w.seq,
+                        "state": w.state,
+                        "doors_closed": w.doors_closed,
+                        "doors_close_pending": w.doors_close_pending,
+                        "forced": w.forced,
+                    });
+                    assert_eq!(answer, case["answer"], "{name}");
+                })
+            }
+            _ => {
+                let mut dues = Vec::new();
+                let mut failed = None;
+                for t in case["times"].as_array().unwrap() {
+                    manager
+                        .host()
+                        .now
+                        .store(t.as_i64().unwrap(), Ordering::SeqCst);
+                    match manager.step().await {
+                        Ok(due) => dues.push(due),
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(json!(dues), case["dues"], "{name}");
+                match failed {
+                    Some(e) => Err(e),
+                    None if case["then_withdraw"] == true => {
+                        manager.withdraw(false, false).await.map(|w| {
+                            assert_eq!(json!(w.state), case["answer"]["state"], "{name}");
+                            assert_eq!(json!(w.doors_closed), case["answer"]["doors_closed"]);
+                        })
+                    }
+                    None => Ok(()),
+                }
+            }
+        };
+        match done {
+            Ok(()) => {}
             Err(ListingError::Api(e)) => assert_eq!(
                 json!({"status": e.status, "code": e.code, "message": e.message}),
                 case["error"],
@@ -460,7 +551,7 @@ fn host(
     let seed = context["seeds"]["identity"].as_u64().unwrap();
     Host {
         store,
-        now: context["now"].as_i64().unwrap(),
+        now: AtomicI64::new(context["now"].as_i64().unwrap()),
         lifetime: context["lifetime"].as_i64().unwrap(),
         relay: context["relay"].as_str().unwrap().to_owned(),
         identity: Identity::generate(&Rng::from_u64(seed)).unwrap(),
@@ -472,6 +563,8 @@ fn host(
         made: Mutex::new(Vec::new()),
         fail,
         queued: Mutex::new(Vec::new()),
+        pulses: AtomicI64::new(0),
+        hold: tokio::sync::Mutex::new(()),
     }
 }
 
@@ -546,4 +639,298 @@ async fn a_failed_step_leaves_the_row_as_it_was() {
         assert_eq!(after.state, "publishing", "{fail}");
         assert_eq!(after.published, None, "{fail}");
     }
+}
+
+/// The worker runs a pass, waits (nothing is due), and runs another when
+/// woken.
+#[tokio::test]
+async fn the_worker_runs_a_pass_when_woken() {
+    let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "step_refused")
+        .unwrap();
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            restore(tx, &case["before"]);
+            Ok(())
+        })
+        .unwrap();
+    let manager = std::sync::Arc::new(ListingManager::new(host(case, &v["context"], store, None)));
+    let pulses = |m: &ListingManager<Host>| m.host().pulses.load(Ordering::SeqCst);
+    let worker = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run().await }
+    });
+    for want in [1, 2, 3] {
+        for _ in 0..10_000 {
+            if pulses(&manager) >= want {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pulses(&manager), want);
+        if want < 3 {
+            manager.wake();
+        } else {
+            // A withdrawal wakes the worker too.
+            manager.withdraw(false, false).await.unwrap();
+        }
+    }
+    for _ in 0..10_000 {
+        if pulses(&manager) >= 4 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(pulses(&manager), 4);
+    worker.abort();
+}
+
+/// A wake-up while a pass runs isn't lost: another pass follows it.
+#[tokio::test]
+async fn a_wake_during_a_pass_runs_another() {
+    let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "step_renews")
+        .unwrap();
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            restore(tx, &case["before"]);
+            Ok(())
+        })
+        .unwrap();
+    let manager = std::sync::Arc::new(ListingManager::new(host(case, &v["context"], store, None)));
+    manager.load_doors().unwrap();
+    let held = manager.host().hold.lock().await;
+    let worker = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run().await }
+    });
+    while manager.host().calls.lock().unwrap().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    // The pass waits for the directory; no one waits for a wake-up yet.
+    manager.wake();
+    drop(held);
+    let pulses = |m: &ListingManager<Host>| m.host().pulses.load(Ordering::SeqCst);
+    for _ in 0..10_000 {
+        if pulses(&manager) >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(pulses(&manager), 2);
+    worker.abort();
+}
+
+/// A withdrawal asked for while a renewal waits for the directory waits for
+/// it, and then wins: the listing ends withdrawn, its doors closed, and no
+/// renewal follows.
+#[tokio::test]
+async fn a_withdrawal_waits_for_a_renewal_in_flight_and_wins() {
+    let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "step_renews")
+        .unwrap();
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            restore(tx, &case["before"]);
+            Ok(())
+        })
+        .unwrap();
+    let manager = std::sync::Arc::new(ListingManager::new(host(case, &v["context"], store, None)));
+    manager.load_doors().unwrap();
+    let held = manager.host().hold.lock().await;
+    let renewal = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.step().await.map(drop) }
+    });
+    let methods = |m: &ListingManager<Host>| -> Vec<String> {
+        let calls = m.host().calls.lock().unwrap();
+        calls
+            .iter()
+            .map(|c| c[0].as_str().unwrap().to_owned())
+            .collect()
+    };
+    while methods(&manager) != ["create_door", "publish"] {
+        tokio::task::yield_now().await;
+    }
+    let withdrawal = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.withdraw(false, false).await }
+    });
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!withdrawal.is_finished());
+    assert_eq!(methods(&manager), ["create_door", "publish"]);
+    drop(held);
+    renewal.await.unwrap().unwrap();
+    let answer = withdrawal.await.unwrap().unwrap();
+    assert_eq!(answer.state, "withdrawn");
+    assert_eq!(
+        methods(&manager),
+        [
+            "create_door",
+            "publish",
+            "close_door",
+            "close_door",
+            "withdraw"
+        ]
+    );
+    // The next pass leaves it withdrawn.
+    manager.step().await.unwrap();
+    let row = manager
+        .host()
+        .store
+        .transaction(|tx| listings::get(tx, "directory.example.org", "planner"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "withdrawn");
+    assert_eq!(methods(&manager).len(), 5);
+}
+
+/// The worker case `name`, set up on a fresh copy of the fixture.
+fn worker_case(name: &str) -> (tempfile::TempDir, ListingManager<Host>) {
+    let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()
+        .clone();
+    let (dir, store) = open();
+    store
+        .transaction(|tx| {
+            restore(tx, &case["before"]);
+            Ok(())
+        })
+        .unwrap();
+    let manager = ListingManager::new(host(&case, &v["context"], store, None));
+    manager.load_doors().unwrap();
+    (dir, manager)
+}
+
+fn listing_row(
+    m: &ListingManager<Host>,
+    name: &str,
+) -> agentconnect_runtime::store::listings::ListingRow {
+    m.host()
+        .store
+        .transaction(|tx| listings::get(tx, "directory.example.org", name))
+        .unwrap()
+        .unwrap()
+}
+
+fn withdrawn_events(m: &ListingManager<Host>) -> usize {
+    let rows = m
+        .host()
+        .store
+        .transaction(|tx| {
+            tx.query(
+                "SELECT event_id FROM events WHERE type = 'listing_withdrawn'",
+                &[],
+            )
+        })
+        .unwrap();
+    rows.len()
+}
+
+/// A withdrawal whose event fails to record ends nothing: the row and its
+/// event roll back together, the request hears the failure, and the row
+/// stays `withdrawing`, so the worker's next pass sends it again and ends
+/// it, with one event.
+#[tokio::test]
+async fn a_withdrawal_whose_event_fails_to_record_is_not_taken_as_done() {
+    let (_dir, manager) = worker_case("withdraw");
+    let events_table = |sql: &str| {
+        let sql = sql.to_owned();
+        manager
+            .host()
+            .store
+            .transaction(move |tx| tx.execute(&sql, &[]).map(drop))
+            .unwrap();
+    };
+    events_table("ALTER TABLE events RENAME TO events_away");
+    let err = manager.withdraw(false, false).await.unwrap_err();
+    assert!(matches!(err, ListingError::Event(_)), "{err}");
+    events_table("ALTER TABLE events_away RENAME TO events");
+    let row = listing_row(&manager, "planner");
+    assert_eq!(row.state, "withdrawing");
+    assert_eq!(withdrawn_events(&manager), 0);
+    let sent = |m: &ListingManager<Host>| {
+        let calls = m.host().calls.lock().unwrap();
+        calls.iter().filter(|c| c[0] == "withdraw").count()
+    };
+    assert_eq!(sent(&manager), 1);
+    // The worker sends it again and ends it.
+    manager.step().await.unwrap();
+    assert_eq!(listing_row(&manager, "planner").state, "withdrawn");
+    assert_eq!(withdrawn_events(&manager), 1);
+    assert_eq!(sent(&manager), 2);
+}
+
+/// A withdrawal that can't be signed (a name the store holds but the core
+/// refuses) is an error for the request, and the row stays `withdrawing`.
+#[tokio::test]
+async fn a_withdrawal_that_cannot_be_signed_fails_and_stays_withdrawing() {
+    let (_dir, manager) = worker_case("withdraw");
+    manager
+        .host()
+        .store
+        .transaction(|tx| {
+            tx.execute("UPDATE listings SET name = 'Not A Name'", &[])
+                .map(drop)
+        })
+        .unwrap();
+    let err = manager.withdraw(false, false).await.unwrap_err();
+    assert!(matches!(err, ListingError::Core(_)), "{err}");
+    assert_eq!(listing_row(&manager, "Not A Name").state, "withdrawing");
+    assert_eq!(withdrawn_events(&manager), 0);
+}
+
+/// The public `round` takes the manager's lock: one asked for while a pass
+/// waits for the directory waits for that pass.
+#[tokio::test]
+async fn a_round_waits_for_a_pass_in_flight() {
+    let (_dir, manager) = worker_case("step_renews");
+    let manager = std::sync::Arc::new(manager);
+    let held = manager.host().hold.lock().await;
+    let pass = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.step().await.map(drop) }
+    });
+    while manager.host().calls.lock().unwrap().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    let row = listing_row(&manager, "planner");
+    let round = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.round(&row, false).await.map(drop) }
+    });
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!round.is_finished());
+    assert_eq!(manager.host().calls.lock().unwrap().len(), 2);
+    drop(held);
+    pass.await.unwrap().unwrap();
+    round.await.unwrap().unwrap();
 }

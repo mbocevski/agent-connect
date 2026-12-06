@@ -24,8 +24,9 @@ be checked against them.
 * ``testdata/runtime-listing-plans.json``: what each step of the listing
   manager writes and raises (``runtime/tests/listing_plans_vectors.rs``).
 * ``testdata/runtime-listing-rounds.json``: one round of the listing
-  manager with the relay and the directory scripted
-  (``runtime/tests/listing_rounds_vectors.rs``).
+  manager with the relay and the directory scripted, and
+  ``testdata/runtime-listing-worker.json``: its withdrawal and its worker's
+  passes (``runtime/tests/listing_rounds_vectors.rs``).
 
 ``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
 files can't drift from the Python.
@@ -109,6 +110,7 @@ DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 PLANS_OUT = ROOT / "testdata" / "runtime-listing-plans.json"
 ROUNDS_OUT = ROOT / "testdata" / "runtime-listing-rounds.json"
+WORKER_OUT = ROOT / "testdata" / "runtime-listing-worker.json"
 SEED = 2026_12_04
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 
@@ -1975,11 +1977,25 @@ class _Script:
         answer = self.next("fetch_listing", [name])
         if isinstance(answer, list):
             raise DirectoryError(answer[0], answer[1], answer[2])
+        if isinstance(answer, dict):  # a listing signed by the case
+            return base64.b64decode(answer["blob"])
         return self.pending() if answer == "pending" else b"another listing"
 
+    async def withdraw(self, withdrawal: bytes) -> dict[str, Any]:
+        signed = ac.verify_withdrawal(withdrawal)
+        answer = self.next("withdraw", [signed["seq"], signed["ts"]])
+        if isinstance(answer, list):
+            raise DirectoryError(answer[0], answer[1], answer[2])
+        return answer or {}
 
-def _round_manager(
-    w: _PlanWorld, store: Any, script: _Script, made: list[Any], events: list[Any]
+
+def _round_manager(  # noqa: PLR0913, PLR0917 - the case's state
+    w: _PlanWorld,
+    store: Any,
+    script: _Script,
+    made: list[Any],
+    events: list[Any],
+    clock: list[int],
 ) -> Any:
     """The real ``ListingManager`` methods around a stand-in engine: the
     store is real, the relay and the directory are ``script``, a fresh door
@@ -2018,14 +2034,22 @@ def _round_manager(
         _apply=apply,
     )
     m = types.SimpleNamespace(
-        _engine=engine, _store=store, _now=lambda: PLAN_NOW, _doors={}, _close_retry={}
+        _engine=engine,
+        _store=store,
+        _now=lambda: clock[0],
+        _doors={},
+        _close_retry={},
+        _lock=asyncio.Lock(),
+        _wake=asyncio.Event(),
     )
     for name in (
         "_lifetime", "_refresh", "_door_row", "_load_doors", "_commit", "_pending_door",
         "_new_door", "_drop_door", "_closing", "_close_door", "_free_door_slot", "_register",
         "_sign", "_round", "_door_for", "_registered", "_post", "_landed", "_discard_pending",
         "_refusal", "_key_still_pinned", "_published", "_restored", "_restore",
-        "_stop_renewing", "_current_expiry", "_retry_later",
+        "_stop_renewing", "_current_expiry", "_retry_later", "withdraw", "_withdrawable",
+        "_withdraw_round", "_send_withdrawal", "_listed_seq", "_close_due", "step",
+        "_sweep_doors", "_tend", "_token_warning", "_door_checks", "_expire", "_next_due",
     ):  # fmt: skip
         setattr(m, name, types.MethodType(getattr(ListingManager, name), m))
 
@@ -2079,17 +2103,33 @@ def _round_case(w: _PlanWorld, spec: dict[str, Any]) -> dict[str, Any]:
                 return bytes(fresh["pending"]) if fresh is not None and fresh["pending"] else b""
 
             script, made, events = _Script(spec.get("script", {}), pending), [], []
-            m = _round_manager(w, store, script, made, events)
+            clock = [PLAN_NOW]
+            m = _round_manager(w, store, script, made, events, clock)
             m._load_doors()
+            op = spec.get("op", "round")
             case: dict[str, Any] = {
                 "name": spec["name"],
+                "op": op,
+                "force": spec.get("force", False),
+                "human": spec.get("human", False),
+                "times": spec.get("times", []),
+                "then_withdraw": spec.get("then_withdraw", False),
                 "interactive": spec.get("interactive", False),
                 "script": spec.get("script", {}),
                 "before": before,
             }
             try:
                 fresh = store.listing(row["directory"], row["name"])
-                case["outcome"] = asyncio.run(m._round(fresh, interactive=case["interactive"]))
+                if op == "round":
+                    case["outcome"] = asyncio.run(m._round(fresh, interactive=case["interactive"]))
+                elif op == "withdraw":
+                    case["answer"] = asyncio.run(
+                        m.withdraw(force=case["force"], human=case["human"])
+                    )
+                else:
+                    case["dues"] = asyncio.run(_passes(m, clock, case["times"]))
+                    if spec.get("then_withdraw"):
+                        case["answer"] = asyncio.run(m.withdraw())
             except ApiError as e:
                 case["error"] = {"status": e.status, "code": e.code, "message": str(e)}
             case |= {
@@ -2103,6 +2143,178 @@ def _round_case(w: _PlanWorld, spec: dict[str, Any]) -> dict[str, Any]:
             return case
         finally:
             store.close()
+
+
+async def _passes(m: Any, clock: list[int], times: list[int]) -> list[int | None]:
+    """The worker's passes, one at each of ``times``: when each says the
+    next thing is due."""
+    dues: list[int | None] = []
+    for t in times:
+        clock[0] = t
+        due = await m.step()
+        dues.append(None if due is None else int(due))
+    return dues
+
+
+def _listed(
+    w: _PlanWorld, *, seq: int, identity: Any = None, directory: str = PLAN_DIRECTORY
+) -> dict[str, str]:
+    """A listing the directory lists, as the script hands it back."""
+    who = identity or w.identity
+    token = w.drafts.token(identity=who.id, directory=directory)
+    listing = ac.sign_listing_content(
+        ac.canonical_listing_content(canonical(CARD)),
+        who,
+        directory=directory,
+        relay=DRAFT_RELAY,
+        seq=seq,
+        issued_at=PLAN_NOW - 60,
+        token_json=canonical(token),
+        door=None,
+        owner_domain=None,
+    )
+    return {"blob": _b64(listing.bytes)}
+
+
+def _withdraw_specs(
+    w: _PlanWorld, renewal: dict[str, Any], current: Any, retiring: Any, refused: Any
+) -> list[dict[str, Any]]:
+    """``withdraw``: its checks, the doors closed, and each answer of the
+    directory, ``stale_seq`` retried once at most."""
+    now, gone = PLAN_NOW, canonical(w.drafts.token(directory="gone.example.org")).decode()
+    signed = renewal | {"max_signed_seq": now - 50}
+    ours, theirs = _listed(w, seq=now + 100), _listed(w, seq=now + 100, identity=w.drafts.other)
+    lower, same = _listed(w, seq=now - 60), _listed(w, seq=now - 50)
+    elsewhere = _listed(w, seq=now + 100, directory=OTHER_DIRECTORY)
+
+    def withdraw(name: str, **over: Any) -> dict[str, Any]:
+        return {"name": name, "op": "withdraw", "row": signed, "doors": [retiring, current]} | over
+
+    return [
+        withdraw("withdraw"),
+        withdraw("withdraw_nothing_signed", row={"max_signed_seq": 0}),
+        withdraw("withdraw_force_agent", force=True),
+        withdraw("withdraw_force", row=signed | {"state": "withdrawing"}, force=True, human=True),
+        withdraw("withdraw_force_published", force=True, human=True),
+        withdraw("withdraw_none", row=signed | {"state": "withdrawn"}),
+        withdraw("withdraw_timeout", script={"withdraw": [refused("timeout", 0)]}),
+        withdraw("withdraw_stale_ts", script={"withdraw": [refused("stale_ts", 400)]}),
+        withdraw(
+            "withdraw_unknown_directory",
+            row=signed | {"directory": "gone.example.org", "token": gone},
+        ),
+        withdraw("withdraw_not_found", script={"withdraw": [refused("not_found", 404)]}),
+        withdraw("withdraw_refused", script={"withdraw": [refused("wrong_identity", 403)]}),
+        withdraw(
+            "withdraw_stale_seq",
+            script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": [ours]},
+        ),
+        withdraw(
+            "withdraw_stale_seq_twice",
+            script={
+                "withdraw": [refused("stale_seq", 409), refused("stale_seq", 409)],
+                "fetch_listing": [ours],
+            },
+        ),
+        withdraw(
+            "withdraw_stale_seq_theirs",
+            script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": [theirs]},
+        ),
+        # This identity's listing, but for another directory.
+        withdraw(
+            "withdraw_stale_seq_elsewhere",
+            script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": [elsewhere]},
+        ),
+        withdraw(
+            "withdraw_stale_seq_lower",
+            script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": [lower]},
+        ),
+        withdraw(
+            "withdraw_stale_seq_unlisted",
+            script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": ["other"]},
+        ),
+        withdraw("withdraw_close_fails", script={"close_door": [["auth_failed", ""]]}),
+        withdraw(
+            "withdraw_stale_seq_same",
+            script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": [same]},
+        ),
+    ]
+
+
+def _step_specs(
+    w: _PlanWorld, renewal: dict[str, Any], current: Any, retiring: Any
+) -> list[dict[str, Any]]:
+    """The worker's passes: what each one does when, and when it says the
+    next thing is due."""
+    now, day = PLAN_NOW, 86_400
+    grace = int(ac.DOOR_GRACE_SECS)
+
+    def step(name: str, times: list[int], **over: Any) -> dict[str, Any]:
+        return {
+            "name": name,
+            "op": "step",
+            "times": times,
+            "row": renewal,
+            "doors": [current],
+        } | over
+
+    return [
+        step("step_renews", [now]),
+        step("step_not_yet", [now - 20, now], row=renewal | {"next_renewal_at": now}),
+        step("step_retry_waits", [now, now + 100], row={"retry_at": now + 100}),
+        step("step_expires", [now], row=renewal | {"token_expires_at": now}),
+        step(
+            "step_token_warning",
+            [now],
+            row=renewal | {"token_expires_at": now + 13 * day, "next_renewal_at": now + 60},
+        ),
+        step(
+            "step_door_expired",
+            [now],
+            row=renewal | {"next_renewal_at": now + 60},
+            doors=[("current", now, now - day, True)],
+        ),
+        step(
+            "step_door_expiring",
+            [now],
+            row={"retry_at": now + 600},
+            doors=[("current", now + 3600, now - day, True)],
+        ),
+        step(
+            "step_sweep",
+            [now, now + 300, now + 900],
+            row=renewal | {"next_renewal_at": now + 9 * day},
+            doors=[
+                current,
+                ("closing", now + day, now - day, False),
+                ("closing", now, now - day, False),
+                ("closing", now + 200, now - day, False),
+                ("retiring", now - grace, now - 5 * day, True),
+                ("retiring", now - grace + 1, now - 5 * day, True),
+            ],
+            script={"close_door": [["auth_failed", ""]] * 3},
+        ),
+        step(
+            "step_withdrawing",
+            [now, now + 30, now + 60],
+            row=renewal | {"state": "withdrawing", "max_signed_seq": now - 50},
+            doors=[current],
+            script={
+                "close_door": [["auth_failed", ""]],
+                "withdraw": [["timeout", 0, ""]],
+            },
+        ),
+        step("step_refused", [now], row=renewal | {"state": "refused"}),
+        step(
+            "step_then_withdraw",
+            [now],
+            row=renewal | {"next_renewal_at": now + 9 * day},
+            doors=[current, ("closing", now + day, now - day, False)],
+            script={"close_door": [["auth_failed", ""]]},
+            then_withdraw=True,
+        ),
+        step("step_publishing", [now], row={"next_renewal_at": None}, doors=[]),
+    ]
 
 
 def round_vectors() -> dict[str, Any]:
@@ -2302,6 +2514,8 @@ def round_vectors() -> dict[str, Any]:
             "doors": [("registered", now + 3 * day, now - 100, True)],
         },
     ]
+    specs += _withdraw_specs(w, renewal, current, retiring, refused)
+    specs += _step_specs(w, renewal, current, retiring)
     signed_pending, _ = w.signed(
         seq=now - 5, issued_at=now - 5, door=w.door(now + 3 * day), owner_domain=None
     )
@@ -2325,6 +2539,18 @@ def round_vectors() -> dict[str, Any]:
             ],
         },
         "cases": [_round_case(w, spec) for spec in specs],
+    }
+
+
+def _round_outputs() -> dict[Path, str]:
+    """One round's cases, and the withdrawal's and the worker's, in two
+    files (each under the size limit)."""
+    data = round_vectors()
+    rounds = [c for c in data["cases"] if c["op"] == "round"]
+    worker = [c for c in data["cases"] if c["op"] != "round"]
+    return {
+        ROUNDS_OUT: render(data | {"cases": rounds}),
+        WORKER_OUT: render(data | {"cases": worker}),
     }
 
 
@@ -2361,7 +2587,7 @@ def outputs() -> dict[Path, str]:
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
         PLANS_OUT: render(plans_vectors()),
-        ROUNDS_OUT: render(round_vectors()),
+        **_round_outputs(),
     }
 
 

@@ -8,13 +8,15 @@ use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
-use super::{InTx, ListingManager, stored};
+use super::{InTx, ListingManager, MAX_IDLE_PASSES, after_pass, stored};
+use crate::backoff::Backoff;
 use crate::data_dir::{DB_KEY, DataDir};
 use crate::emit::Recording;
 use crate::inbound::{Failure, Kind};
 use crate::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, StorageError};
 use crate::pyjson::Json;
 use crate::store::Store;
+use agentconnect_core::rng::Rng;
 
 /// The engine's answers, and how often the events worker was woken.
 #[derive(Default)]
@@ -132,8 +134,46 @@ fn a_store_failure_is_retried_and_debug_shows_nothing() {
         host: (),
         doors: Mutex::new(HashMap::new()),
         close_retry: Mutex::new(HashMap::new()),
+        lock: tokio::sync::Mutex::new(()),
+        woken: std::sync::atomic::AtomicBool::new(false),
+        wake: tokio::sync::Notify::new(),
     };
     assert_eq!(format!("{manager:?}"), "ListingManager { .. }");
+}
+
+#[test]
+fn the_worker_waits_for_what_is_due_and_never_spins() {
+    let mut backoff = Backoff::new(1.0, 300.0, 2.0, Rng::from_u64(3)).unwrap();
+    let mut busy = 0;
+    // Nothing due: it waits for a wake-up; something later: until then.
+    assert_eq!(after_pass(100, None, false, &mut backoff, &mut busy), None);
+    assert_eq!(
+        after_pass(100, Some(160), false, &mut backoff, &mut busy),
+        Some(160.0)
+    );
+    assert_eq!(busy, 0);
+    // Work due at once runs at once, MAX_IDLE_PASSES times; then a second's
+    // pause, and the count starts again.
+    for _ in 0..MAX_IDLE_PASSES {
+        assert_eq!(
+            after_pass(100, Some(90), false, &mut backoff, &mut busy),
+            Some(90.0)
+        );
+    }
+    assert_eq!(
+        after_pass(100, Some(100), false, &mut backoff, &mut busy),
+        Some(101.0)
+    );
+    assert_eq!(busy, 0);
+    // A failed pass: after the backoff (a second, doubling, with jitter).
+    let first = after_pass(100, None, true, &mut backoff, &mut busy).unwrap();
+    assert!((100.5..=101.0).contains(&first), "{first}");
+    let second = after_pass(100, None, true, &mut backoff, &mut busy).unwrap();
+    assert!((101.0..=102.0).contains(&second), "{second}");
+    // A pass that succeeds resets it.
+    after_pass(100, None, false, &mut backoff, &mut busy);
+    let again = after_pass(100, None, true, &mut backoff, &mut busy).unwrap();
+    assert!((100.5..=101.0).contains(&again), "{again}");
 }
 
 #[test]
