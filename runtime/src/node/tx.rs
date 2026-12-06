@@ -83,7 +83,6 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     /// (`fn tx(&mut self) -> &mut dyn Tx`). While it is lent, raise events
     /// through it with [`InTx::emit_with`]: [`InTx::emit`] and
     /// [`InTx::stored`] would borrow it a second time, and panic.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the local API's hosts lend it"))]
     pub(super) fn lend(&self) -> RefMut<'_, &'a mut dyn Tx> {
         self.tx.borrow_mut()
     }
@@ -93,7 +92,6 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     /// # Errors
     ///
     /// The store's failure, or the random source's for a one-off's id.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the local API's hosts lend it"))]
     pub(super) fn emit_with(
         &self,
         tx: &mut dyn Tx,

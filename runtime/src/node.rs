@@ -276,6 +276,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// This instance's mailbox at the relay.
+    #[must_use]
+    pub fn mailbox(&self) -> String {
+        self.instance.mailbox_id()
+    }
+
     /// This node's identity (`ac:v0:…`).
     #[must_use]
     pub fn me(&self) -> String {

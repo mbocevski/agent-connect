@@ -108,6 +108,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.inbound.caught_up.load(Ordering::SeqCst)
     }
 
+    /// Connected, with the reconnect's drain handled (`Engine.drained`):
+    /// what arrives now arrives when the relay sends it.
+    pub(super) fn link_drained(&self) -> bool {
+        self.link.connected() && self.drained() == self.link.connections()
+    }
+
     /// How many frames the node has given up for now.
     #[must_use]
     pub fn given_up(&self) -> u64 {
