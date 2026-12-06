@@ -411,10 +411,12 @@ def check_coverage(docs_map: DocsMap, files: Iterable[str]) -> list[str]:
 
 
 def tracked_files(repo: Path) -> list[str]:
-    ls = _git(repo, "ls-files")
+    # -z: each path as it is. Without it git puts a path with a non-ASCII byte, a
+    # quote, a backslash or a control character in quotes, and it matches nothing.
+    ls = _git(repo, "ls-files", "-z")
     if ls.returncode != 0:
         raise RuntimeError(ls.stderr.strip())
-    return ls.stdout.splitlines()
+    return [name for name in ls.stdout.split("\0") if name]
 
 
 def check_structure(docs_map: DocsMap, repo: Path) -> list[str]:
@@ -429,12 +431,15 @@ def check_structure(docs_map: DocsMap, repo: Path) -> list[str]:
 
 
 def parse_log(text: str) -> list[Commit]:
-    """Commits from ``git log --format=<RS>%s --name-only``."""
+    """Commits from ``git log -z --format=<RS>%s --name-only``: for each one the
+    subject, a NUL, a newline, then every path as it is, each ended by a NUL."""
     commits: list[Commit] = []
     for record in text.split(RECORD):
-        lines = [line for line in record.splitlines() if line.strip()]
-        if lines:
-            commits.append(Commit(lines[0], tuple(lines[1:])))
+        subject, _, rest = record.partition("\0")
+        if not subject.strip():
+            continue
+        names = rest.removeprefix("\n").split("\0")
+        commits.append(Commit(subject.strip(), tuple(name for name in names if name)))
     return commits
 
 
@@ -473,6 +478,7 @@ def branch_commits(base: str, repo: Path = REPO) -> list[Commit] | None:
     log = _git(
         repo,
         "log",
+        "-z",
         "--no-merges",
         "--no-renames",
         f"--format={RECORD}%s",
@@ -493,6 +499,7 @@ def branch_added_entries(base: str, repo: Path = REPO) -> set[str]:
     names = _git(
         repo,
         "diff",
+        "-z",
         "--name-only",
         "--no-renames",
         "--diff-filter=A",
@@ -503,7 +510,7 @@ def branch_added_entries(base: str, repo: Path = REPO) -> set[str]:
     if names.returncode != 0:
         raise RuntimeError(names.stderr.strip())
     entries: set[str] = set()
-    for name in names.stdout.splitlines():
+    for name in filter(None, names.stdout.split("\0")):
         shown = _git(repo, "show", f"HEAD:{name}")
         if ADDED_FRAGMENT.match(name) and shown.returncode == 0:
             entries.add(" ".join(shown.stdout.split()))

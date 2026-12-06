@@ -1,7 +1,8 @@
 """Decide which CI jobs a pull request needs, and gate `ci-ok` on the result.
 
 `classify` reads the changed paths (one per line, from `git diff --name-only
---no-renames`, so a rename lists both paths) and prints `name=value` lines for
+--no-renames`, so a rename lists both paths; a line is a path as it stands,
+with any space it starts or ends with) and prints `name=value` lines for
 `$GITHUB_OUTPUT`:
 
 * the groups that changed: `rust`, `python`, `images`, `docs`, `ci`, `unknown`;
@@ -122,7 +123,8 @@ GENERATED_DOCS = frozenset({"docs/cli.md", "docs/api.md", "docs/config.md", "doc
 
 def groups_of(path: str) -> frozenset[str] | None:
     """The groups a changed path belongs to, or None when no rule places it."""
-    path = path.strip().removeprefix("./")
+    # As it is: a path that starts or ends with a space is not the path without it.
+    path = path.removeprefix("./")
     if not path:
         return frozenset[str]()
     if path in GENERATED_DOCS:
@@ -179,7 +181,8 @@ def gate(needs: Mapping[str, Any], event: str) -> list[str]:
 
 def main(argv: list[str]) -> int:
     if argv[:1] == ["classify"] and set(argv[1:]) <= {"--all"}:
-        paths = [line for line in sys.stdin.read().splitlines() if line.strip()]
+        # Only the line ending goes; a line is a path, spaces and all.
+        paths = [line for line in sys.stdin.read().split("\n") if line]
         for name, value in classify(paths, everything="--all" in argv).items():
             print(f"{name}={value}")
         return 0
