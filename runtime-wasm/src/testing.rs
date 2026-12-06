@@ -723,7 +723,8 @@ fn snapshot(
 }
 
 /// Opening with keystore `other`'s database key, after `name`'s made the
-/// files: refused as a wrong key, the files' bytes unchanged.
+/// files, with no journal beside them: refused as a wrong key, the files'
+/// bytes unchanged.
 #[wasm_bindgen(js_name = opfsWrongKey)]
 pub async fn opfs_wrong_key(other: String) -> Result<String, JsError> {
     step("opfsWrongKey", "installing the SAH pool");
@@ -865,4 +866,96 @@ pub async fn opfs_journal_left(name: String) -> Result<String, JsError> {
         .map(|e| e.to_string());
     files.0.pause().map_err(js)?;
     Ok(json!({"reopened": reopened.unwrap_or_else(|| "opened".into())}).to_string())
+}
+
+/// A member's daemon database with one committed row, then a transaction
+/// that writes enough to spill to the file and never ends: the page ends the
+/// worker, which leaves a hot journal. `opfsTrap: trapped` is logged once
+/// the rows are written.
+#[wasm_bindgen(js_name = opfsTrap)]
+pub async fn opfs_trap(name: String) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::Storage as _;
+
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, _) = member_keys(&name, false).await?;
+    let dir = BrowserHost::new(keys)
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .map_err(js)?;
+    dir.daemon
+        .transaction(|tx| {
+            tx.execute("INSERT INTO kv VALUES ('committed', 'yes')", &[])
+                .map(drop)
+        })
+        .map_err(js)?;
+    dir.daemon
+        .transaction(|tx| {
+            // About 4 MB: past SQLite's 2 MB page cache, so pages are written
+            // to the file, and the journal holds what they were.
+            tx.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999) \
+                 INSERT INTO kv SELECT 'uncommitted-' || i, hex(randomblob(1000)) FROM n",
+                &[],
+            )?;
+            step("opfsTrap", "trapped");
+            // Never ends: the page ends the worker here.
+            while js_sys::Date::now() >= 0.0 {}
+            Ok(())
+        })
+        .map_err(js)?;
+    Ok(String::new())
+}
+
+/// The member's databases opened with the right key: whether the committed
+/// row is there, how many uncommitted ones are, and SQLite's integrity
+/// check. `{committed, uncommitted, integrity}`.
+#[wasm_bindgen(js_name = opfsCheck)]
+pub async fn opfs_check(name: String) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, _) = member_keys(&name, false).await?;
+    let dir = BrowserHost::new(keys)
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .map_err(js)?;
+    let one = |sql: &str| -> Result<Option<SqlValue>, JsError> {
+        Ok(dir
+            .daemon
+            .transaction(|tx| tx.query(sql, &[]))
+            .map_err(js)?
+            .first()
+            .and_then(|r| r.first().cloned()))
+    };
+    let committed = one("SELECT count(*) FROM kv WHERE key = 'committed'")?;
+    let uncommitted = one("SELECT count(*) FROM kv WHERE key LIKE 'uncommitted-%'")?;
+    let integrity = one("PRAGMA integrity_check")?;
+    drop(dir);
+    files.0.pause().map_err(js)?;
+    let n = |v: Option<SqlValue>| match v {
+        Some(SqlValue::Integer(i)) => i,
+        _ => -1,
+    };
+    Ok(json!({
+        "committed": n(committed),
+        "uncommitted": n(uncommitted),
+        "integrity": match integrity {
+            Some(SqlValue::Text(t)) => t,
+            other => format!("{other:?}"),
+        },
+    })
+    .to_string())
+}
+
+/// An open with keystore `other`'s database key, after keystore `name`'s
+/// member made the files: what it says. No snapshot of the files is taken,
+/// since the pool won't export a database with a hot journal beside it.
+#[wasm_bindgen(js_name = opfsOtherKey)]
+pub async fn opfs_other_key(other: String) -> Result<String, JsError> {
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, _) = member_keys(&other, false).await?;
+    let said = BrowserHost::new(keys)
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .err()
+        .map_or_else(|| "opened".to_owned(), |e| e.to_string());
+    files.0.pause().map_err(js)?;
+    Ok(said)
 }

@@ -1018,6 +1018,11 @@ pub fn open_keyed(path: &Path, key: &DbKey, flags: OpenFlags) -> Result<Connecti
 /// connection and no shared memory, and only an exclusive connection opens
 /// a WAL-mode file (one made natively) without it.
 ///
+/// A wrong key never changes the database's content, but the open may first
+/// finish rolling back a transaction a writer that died left (a hot
+/// journal): SQLite copies the journal's pages back as they are before the
+/// key is read, so that is the same with any key.
+///
 /// # Errors
 ///
 /// [`Error::StorageKey`] if `key` doesn't decrypt the file, or a storage

@@ -11,6 +11,7 @@ and REST over `fetch` is checked in Node (runtime-wasm/tests/transport.mjs).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -42,36 +43,49 @@ window.call = async (name, ...args) => {
   try { return JSON.parse(out); } catch { return out; }
 };
 // A dedicated worker running the module: OPFS's SAH pool needs one.
-// A worker that fails to load, or a call that never answers, fails the call
-// with what is known instead of hanging until the test's own timeout.
-window.inWorker = (name, ...args) => {
-  window.worker ??= new Promise((ready, fail) => {
+// Dedicated workers running the module, by name ("main" unless a test needs
+// two): OPFS's SAH pool needs one. A worker that fails to load, or a call
+// that never answers, fails the call with what is known instead of hanging
+// until the test's own timeout.
+window.workers = {};
+const workerNamed = (key) => {
+  window.workers[key] ??= new Promise((ready, fail) => {
     const w = new Worker("./worker.js", { type: "module" });
     w.addEventListener("message", (e) => e.data === "ready" && ready(w), { once: true });
     w.addEventListener("error", (e) => fail(new Error(`the worker failed: ${e.message ?? e}`)));
   });
-  return window.worker.then((w) => new Promise((done, fail) => {
-    const id = Math.random();
-    const stop = (why) => { clearTimeout(timer); fail(new Error(`${name}: ${why}`)); };
-    const timer = setTimeout(() => stop("no answer within 60 s"), 60000);
-    const reply = ({ data }) => {
-      if (data[0] !== id) return;
-      clearTimeout(timer);
-      w.removeEventListener("message", reply);
-      if (!data[1]) return fail(new Error(data[2]));
-      try { done(JSON.parse(data[2])); } catch { done(data[2]); }
-    };
-    w.addEventListener("message", reply);
-    w.addEventListener("error", (e) => stop(e.message ?? String(e)));
-    w.addEventListener("messageerror", () => stop("a message didn't arrive"));
-    w.postMessage([id, name, args]);
-  }));
+  return window.workers[key];
 };
-// Ends the worker (its OPFS handles go with it), then reads every OPFS file
-// raw: whether `marker` is in any, and how many bytes there were.
+window.callIn = (key, name, ...args) => workerNamed(key).then((w) => new Promise((done, fail) => {
+  const id = Math.random();
+  const stop = (why) => { clearTimeout(timer); fail(new Error(`${name}: ${why}`)); };
+  const timer = setTimeout(() => stop("no answer within 60 s"), 60000);
+  const reply = ({ data }) => {
+    if (data[0] !== id) return;
+    clearTimeout(timer);
+    w.removeEventListener("message", reply);
+    if (!data[1]) return fail(new Error(data[2]));
+    try { done(JSON.parse(data[2])); } catch { done(data[2]); }
+  };
+  w.addEventListener("message", reply);
+  w.addEventListener("error", (e) => stop(e.message ?? String(e)));
+  w.addEventListener("messageerror", () => stop("a message didn't arrive"));
+  w.postMessage([id, name, args]);
+}));
+window.inWorker = (name, ...args) => window.callIn("main", name, ...args);
+// Starts a call that isn't waited for (one that holds the storage).
+window.startIn = async (key, name, ...args) => {
+  (await workerNamed(key)).postMessage([Math.random(), name, args]);
+};
+// Ends worker `key` at once, whatever it is doing.
+window.endWorker = async (key) => {
+  (await window.workers[key])?.terminate();
+  delete window.workers[key];
+};
+// Ends every worker (their OPFS handles go with them), then reads every
+// OPFS file raw: whether `marker` is in any, and how many bytes there were.
 window.scanOpfs = async (marker) => {
-  (await window.worker)?.terminate();
-  window.worker = undefined;
+  for (const key of Object.keys(window.workers)) await window.endWorker(key);
   const needle = new TextEncoder().encode(marker);
   let bytes = 0, found = false;
   const walk = async (dir) => {
@@ -303,6 +317,42 @@ async def test_a_journal_left_beside_a_database_doesnt_wedge_the_storage(page: P
     and the pool won't copy a database with one beside it: the storage
     still finds its database, and opens."""
     assert await in_worker(page, "opfsJournalLeft", "member") == {"reopened": "opened"}
+
+
+async def open_when_let_go(page: Page, name: str, *args: object) -> Any:
+    """Calls `name` in a new worker, again while the browser still holds the
+    files of a worker that was ended mid-transaction (Chromium lets them go
+    about 2 s later)."""
+    for _ in range(100):
+        try:
+            return await page.evaluate(
+                "([name, args]) => window.callIn('next', name, ...args)", [name, list(args)]
+            )
+        except Exception as e:
+            if "acquire sync access handle" not in str(e):
+                raise
+            await page.evaluate("() => window.endWorker('next')")
+            await asyncio.sleep(0.05)
+    raise AssertionError(f"{name}: the files were never let go")
+
+
+async def test_an_interrupted_transaction_is_rolled_back_whatever_the_key(page: Page) -> None:
+    """A worker ended mid-transaction leaves a hot journal. An open with the
+    wrong key is refused, though SQLite may first finish the rollback, which
+    copies the journal's pages back as they are, whatever the key. The right
+    key then finds the committed row, none of the uncommitted ones, and an
+    intact database."""
+    async with page.expect_console_message(lambda m: "opfsTrap: trapped" in m.text):
+        await page.evaluate("() => window.startIn('main', 'opfsTrap', 'member')")
+    await page.evaluate("() => window.endWorker('main')")
+    said = await open_when_let_go(page, "opfsOtherKey", "someone-else")
+    assert said == "the database key doesn't open this file"
+    await page.evaluate("() => window.endWorker('next')")
+    assert await open_when_let_go(page, "opfsCheck", "member") == {
+        "committed": 1,
+        "uncommitted": 0,
+        "integrity": "ok",
+    }
 
 
 async def test_the_storage_checks_the_randomness_source_again(page: Page) -> None:

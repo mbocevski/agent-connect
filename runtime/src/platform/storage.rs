@@ -310,6 +310,11 @@ impl SqlCipherStorage {
     /// a browser VFS gives each database one connection and no shared
     /// memory, so no WAL. A file made natively in WAL mode is switched.
     ///
+    /// A wrong key never changes the database's content. An open may first
+    /// finish rolling back a transaction a writer that died left behind (a
+    /// hot journal): SQLite does that before the key is read, by copying the
+    /// journal's pages back as they are, so it is the same with any key.
+    ///
     /// # Errors
     ///
     /// - [`StorageError::WrongKey`] if `key` doesn't decrypt the file.
