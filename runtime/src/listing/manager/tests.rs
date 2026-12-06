@@ -8,10 +8,11 @@ use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
-use super::{InTx, ListingManager, MAX_IDLE_PASSES, after_pass, stored};
+use super::{ListingManager, MAX_IDLE_PASSES, after_pass};
 use crate::backoff::Backoff;
 use crate::data_dir::{DB_KEY, DataDir};
 use crate::emit::Recording;
+use crate::emit::stored;
 use crate::inbound::{Failure, Kind};
 use crate::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, StorageError};
 use crate::pyjson::Json;
@@ -94,7 +95,7 @@ fn the_recording_writes_in_the_transaction_and_asks_the_engine_the_rest() {
     let engine = Engine::default();
     store
         .transaction(|tx| {
-            let r = InTx {
+            let r = crate::emit::InTx {
                 tx: RefCell::new(tx),
                 engine: &engine,
                 now: 7,

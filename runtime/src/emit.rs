@@ -30,7 +30,10 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
 use sha2::{Digest, Sha256};
 
+use std::cell::RefCell;
+
 use crate::inbound::{Failure, Kind};
+use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 
 /// The events only the human sees, never an adapter (`HUMAN_EVENTS`): the
@@ -372,6 +375,78 @@ pub fn emit(
         None => queue(host, &event)?,
     }
     Ok(())
+}
+
+/// The engine's events, with the event itself written in the transaction
+/// it belongs to.
+pub(crate) struct InTx<'a> {
+    pub(crate) tx: RefCell<&'a mut dyn Tx>,
+    pub(crate) engine: &'a dyn Recording,
+    pub(crate) now: i64,
+}
+
+impl Recording for InTx<'_> {
+    fn now(&self) -> i64 {
+        self.now
+    }
+
+    fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
+        match group_id {
+            None => Ok(false),
+            Some(_) => self.engine.hidden_from_agent(group_id),
+        }
+    }
+
+    fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
+        self.engine.visible_to_restricted(group_id)
+    }
+
+    fn add_event(
+        &self,
+        group_id: Option<&str>,
+        kind: &str,
+        data: &Json,
+        now: i64,
+        event_id: &str,
+        agent: bool,
+        restricted: bool,
+    ) -> Result<bool, Failure> {
+        let mut tx = self.tx.borrow_mut();
+        crate::store::events::add(
+            &mut **tx, group_id, kind, data, now, event_id, agent, restricted,
+        )
+        .map_err(stored)
+    }
+
+    fn event_notified(&self, event_id: &str) -> Result<bool, Failure> {
+        crate::store::events::notified(&**self.tx.borrow(), event_id).map_err(stored)
+    }
+
+    fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
+        crate::store::events::agent_visible(&**self.tx.borrow(), event_id).map_err(stored)
+    }
+
+    fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
+        crate::store::events::mark_notified(&mut **self.tx.borrow_mut(), event_id).map_err(stored)
+    }
+
+    fn wake_events(&self) {
+        self.engine.wake_events();
+    }
+
+    fn pulse(&self) {
+        self.engine.pulse();
+    }
+}
+
+/// A store failure, as a transient one.
+#[allow(clippy::needless_pass_by_value)] // a map_err callback
+pub(crate) fn stored(e: StorageError) -> Failure {
+    Failure {
+        kind: Kind::Transient,
+        group_id: None,
+        reason: e.to_string(),
+    }
 }
 
 #[cfg(test)]
