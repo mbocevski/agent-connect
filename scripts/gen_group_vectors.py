@@ -796,8 +796,6 @@ def _value(rng: random.Random, key: str) -> Any:  # noqa: PLR0911 - one per key
                 rng.sample(MEMBERS, rng.randint(1, 3)),
                 [*rng.sample(MEMBERS, 2), 7],
                 None,
-                "ab",
-                {"ac:v0:bob": 1},
             ]
         )
     if key in ("invite", "remove"):
@@ -1163,24 +1161,9 @@ def _scripted_service() -> list[dict[str, Any]]:
                 }
             ],
         },
-        # The stale role is the floor moderator's, with admins of another
-        # shape: the drop keeps what Python's `or []` iterates.
-        {
-            **base,
-            "op": "set_role",
-            "identity": back,
-            "role": "admin",
-            "policy": json.dumps({"owner": ME, "admins": "ab", "floor_moderator": back}),
-        },
-        {
-            **base,
-            "op": "set_role",
-            "identity": back,
-            "role": "admin",
-            "policy": json.dumps(
-                {"owner": ME, "admins": {back: 1, "ac:v0:carol": 2}, "floor_moderator": back}
-            ),
-        },
+        # The stale role is the floor moderator's, and admins is null: the
+        # drop keeps none. (A policy whose admins isn't a list is refused,
+        # where Python would iterate it: a Rust test pins that.)
         {
             **base,
             "op": "set_role",

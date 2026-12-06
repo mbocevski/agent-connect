@@ -64,20 +64,32 @@ fn pop(object: &mut Json, key: &str) -> Option<Json> {
 /// and `True == 1`, `1 == 1.0`.
 #[must_use]
 pub fn py_eq(a: &Json, b: &Json) -> bool {
-    fn number(v: &Json) -> Option<f64> {
+    /// A number as Python holds it: an int (exact), or a float.
+    enum Num {
+        Int(i128),
+        Float(f64),
+    }
+    fn number(v: &Json) -> Option<Num> {
         match v {
-            Json::Bool(b) => Some(f64::from(u8::from(*b))),
-            #[allow(clippy::cast_precision_loss)] // as Python compares an int to a float
+            Json::Bool(b) => Some(Num::Int(i128::from(*b))),
             Json::Number(n) => n
                 .as_i64()
-                .map(|i| i as f64)
-                .or_else(|| n.as_u64().map(|u| u as f64))
-                .or_else(|| n.as_f64()),
+                .map(|i| Num::Int(i128::from(i)))
+                .or_else(|| n.as_u64().map(|u| Num::Int(i128::from(u))))
+                .or_else(|| n.as_f64().map(Num::Float)),
             _ => None,
         }
     }
+    /// Python's `int == float`: exact, never through a rounded float.
+    fn int_is_float(i: i128, f: f64) -> bool {
+        // 2^127, the first float past i128's range.
+        const LIMIT: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+        #[allow(clippy::cast_possible_truncation)] // integral and in range
+        let exact =
+            f.is_finite() && f.fract() == 0.0 && (-LIMIT..LIMIT).contains(&f) && f as i128 == i;
+        exact
+    }
     match (a, b) {
-        (Json::Number(x), Json::Number(y)) if x.is_i64() && y.is_i64() => x == y,
         (Json::Array(x), Json::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| py_eq(x, y))
         }
@@ -85,7 +97,12 @@ pub fn py_eq(a: &Json, b: &Json) -> bool {
             x.len() == y.len() && x.iter().all(|(k, v)| b.get(k).is_some_and(|w| py_eq(v, w)))
         }
         _ => match (number(a), number(b)) {
-            (Some(x), Some(y)) => x == y,
+            (Some(Num::Int(x)), Some(Num::Int(y))) => x == y,
+            #[allow(clippy::float_cmp)] // Python's float == float
+            (Some(Num::Float(x)), Some(Num::Float(y))) => x == y,
+            (Some(Num::Int(i)), Some(Num::Float(f))) | (Some(Num::Float(f)), Some(Num::Int(i))) => {
+                int_is_float(i, f)
+            }
             _ => a == b,
         },
     }
@@ -265,21 +282,20 @@ pub fn planned_policy(current: &Json, intent: &Json, present: &[String]) -> Resu
         }
         return Ok(out);
     }
-    let admins: Vec<String> = match current.get("admins") {
-        Some(Json::Array(a)) => a
-            .iter()
-            .filter_map(|v| match v {
-                Json::String(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect(),
-        // `current.get("admins") or []`, iterated: a string by its
-        // characters, an object by its keys, as Python does.
-        Some(Json::String(s)) => s.chars().map(String::from).collect(),
-        Some(Json::Object(o)) => o.iter().map(|(k, _)| k.clone()).collect(),
-        _ => Vec::new(),
-    };
+    let admins: Vec<String> = admin_list(current)?
+        .iter()
+        .filter_map(|v| match v {
+            Json::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
     let strings = |v: &[String]| Json::Array(v.iter().cloned().map(Json::String).collect());
+    if (is(kind, "owner") || is(kind, "role"))
+        && matches!(intent.get("identity"), None | Some(Json::Null))
+    {
+        // Malformed or foreign: refused, never planned for "None".
+        return Err(refused("bad_intent", "a policy intent names no identity"));
+    }
     let identity = || py_str(intent.get("identity").unwrap_or(&Json::Null));
     if is(kind, "owner") {
         let new_owner = identity();
@@ -330,10 +346,7 @@ pub fn planned_policy(current: &Json, intent: &Json, present: &[String]) -> Resu
         return Ok(out);
     }
     if is(kind, "drop_roles") {
-        let named: Vec<String> = match intent.get("identities") {
-            Some(Json::Array(a)) => a.iter().map(py_str).collect(),
-            _ => Vec::new(),
-        };
+        let named = identities_of(intent)?;
         let gone: Vec<&String> = named.iter().filter(|i| !present.contains(i)).collect();
         let admins: Vec<String> = admins.into_iter().filter(|a| !gone.contains(&a)).collect();
         let mut out = current.clone();
@@ -352,6 +365,29 @@ pub fn planned_policy(current: &Json, intent: &Json, present: &[String]) -> Resu
             py_str(kind.unwrap_or(&Json::Null))
         ),
     ))
+}
+
+/// A `drop_roles` intent's `identities`: none when absent or null; anything
+/// but a list is refused (fails closed).
+fn identities_of(intent: &Json) -> Result<Vec<String>, ApiError> {
+    match intent.get("identities") {
+        None | Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Array(a)) => Ok(a.iter().map(py_str).collect()),
+        Some(_) => Err(refused(
+            "bad_intent",
+            "a drop_roles intent's identities isn't a list",
+        )),
+    }
+}
+
+/// The policy's `admins`: none when absent or null; anything but a list is
+/// refused, as a policy no writer makes (fails closed).
+fn admin_list(policy: &Json) -> Result<&[Json], ApiError> {
+    match policy.get("admins") {
+        None | Some(Json::Null) => Ok(&[]),
+        Some(Json::Array(a)) => Ok(a),
+        Some(_) => Err(refused("bad_intent", "the policy's admins isn't a list")),
+    }
 }
 
 /// Python's truthiness of a JSON value.
@@ -545,10 +581,7 @@ pub fn build_policy_commit<H: PolicyHost + ?Sized>(
     if is(intent.get("type"), "drop_roles") {
         // One that came back since it departed is new: it doesn't keep the
         // role (only a later grant gives it one again).
-        let named: Vec<String> = match intent.get("identities") {
-            Some(Json::Array(a)) => a.iter().map(py_str).collect(),
-            _ => Vec::new(),
-        };
+        let named = identities_of(intent)?;
         let back = returned(host, group_id, &named)?;
         present.retain(|p| !back.contains(p));
     }
@@ -616,6 +649,25 @@ fn py_int_value(value: &serde_json::Value) -> Option<i64> {
     }
 }
 
+/// Whether every instance joined after the departure at `since` (Python's
+/// `all()`, which stops at the first that didn't). An epoch that isn't a
+/// number is an error, as Python's `int()` raises: never read as "not
+/// back", which would keep a stale role.
+fn came_back(instances: &[serde_json::Value], since: i64) -> Result<bool, GroupError> {
+    for i in instances {
+        let joined = i
+            .get("joined_epoch")
+            .map_or(Some(0), py_int_value)
+            .ok_or_else(|| {
+                GroupError::Failed("an instance's joined epoch isn't a number".into())
+            })?;
+        if joined <= since {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Those of `identities` recorded as departed whose every instance joined
 /// after the departure: they came back (`_returned`).
 ///
@@ -637,15 +689,11 @@ pub fn returned<H: PolicyHost + ?Sized>(
         else {
             continue;
         };
-        let after = |i: &serde_json::Value| {
-            let joined = i.get("joined_epoch").map_or(Some(0), py_int_value);
-            joined.is_some_and(|j| j > since)
-        };
-        if identities.contains(&m.identity)
-            && !m.instances.is_empty()
-            && m.instances.iter().all(after)
-            && !out.contains(&m.identity)
-        {
+        if !identities.contains(&m.identity) || m.instances.is_empty() {
+            continue;
+        }
+        let back = came_back(&m.instances, since)?;
+        if back && !out.contains(&m.identity) {
             out.push(m.identity.clone());
         }
     }
@@ -693,25 +741,11 @@ pub fn set_role<H: PolicyHost + ?Sized>(
         // hasn't landed: answering "unchanged" would leave the role to that
         // cleanup. Drop the stale role, then grant it: every member reads
         // the second commit as a grant and forgets the departure.
-        let admins: Vec<Json> = match current.get("admins") {
-            Some(Json::Array(a)) => a
-                .iter()
-                .filter(|a| !matches!(a, Json::String(s) if s == identity))
-                .cloned()
-                .collect(),
-            // `current.get("admins") or []`, iterated.
-            Some(Json::String(s)) => s
-                .chars()
-                .map(|c| Json::String(c.into()))
-                .filter(|c| !matches!(c, Json::String(s) if s == identity))
-                .collect(),
-            Some(Json::Object(o)) => o
-                .iter()
-                .filter(|(k, _)| k != identity)
-                .map(|(k, _)| Json::String(k.clone()))
-                .collect(),
-            _ => Vec::new(),
-        };
+        let admins: Vec<Json> = admin_list(&current)?
+            .iter()
+            .filter(|a| !matches!(a, Json::String(s) if s == identity))
+            .cloned()
+            .collect();
         let mut without = current.clone();
         set(&mut without, "admins", Json::Array(admins));
         dry_run(host, &gid, &without)?;
@@ -826,5 +860,85 @@ mod tests {
             departed_from(Some("{".into())),
             Err(GroupError::Failed(_))
         ));
+    }
+
+    #[test]
+    fn an_int_and_a_float_are_equal_only_exactly() {
+        let eq = |a: &str, b: &str| py_eq(&json(a), &json(b));
+        assert!(eq("3", "3.0"));
+        assert!(eq("true", "1.0"));
+        assert!(!eq("1", "1.5"));
+        // Python: 2**53 + 1 != 2.0**53, though both round to the same float.
+        assert!(!eq("9007199254740993", "9007199254740992.0"));
+        assert!(eq("9007199254740992", "9007199254740992.0"));
+        assert!(!eq("1", "1e300"));
+        assert!(eq("2.5", "2.5"));
+    }
+
+    #[test]
+    fn a_policy_intent_without_an_identity_is_refused() {
+        let current = json(r#"{"owner": "ac:v0:o", "admins": []}"#);
+        for intent in [
+            r#"{"type": "owner"}"#,
+            r#"{"type": "role", "role": "admin", "identity": null}"#,
+        ] {
+            let e = planned_policy(&current, &json(intent), &[]).unwrap_err();
+            assert_eq!(e.code, "bad_intent", "{intent}");
+        }
+    }
+
+    #[test]
+    fn admins_that_arent_a_list_are_refused() {
+        for admins in [r#""ab""#, r#"{"ac:v0:b": 1}"#, "5"] {
+            let current = json(&format!(r#"{{"owner": "ac:v0:o", "admins": {admins}}}"#));
+            for intent in [
+                r#"{"type": "owner", "identity": "ac:v0:b"}"#,
+                r#"{"type": "role", "identity": "ac:v0:b", "role": "member"}"#,
+                r#"{"type": "drop_roles", "identities": ["ac:v0:b"]}"#,
+            ] {
+                let e = planned_policy(&current, &json(intent), &[]).unwrap_err();
+                assert_eq!(e.code, "bad_intent", "{admins} {intent}");
+            }
+        }
+        // Absent or null reads as none, as in Python.
+        let none = json(r#"{"owner": "ac:v0:o", "admins": null}"#);
+        let out = planned_policy(
+            &none,
+            &json(r#"{"type": "role", "identity": "ac:v0:b", "role": "member"}"#),
+            &[],
+        );
+        assert!(out.is_ok());
+    }
+
+    #[test]
+    fn drop_roles_identities_that_arent_a_list_are_refused() {
+        let current = json(r#"{"owner": "ac:v0:o", "admins": ["ab", "a", "b"]}"#);
+        let e = planned_policy(
+            &current,
+            &json(r#"{"type": "drop_roles", "identities": "ab"}"#),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "bad_intent");
+        let none = planned_policy(
+            &current,
+            &json(r#"{"type": "drop_roles", "identities": null}"#),
+            &[],
+        );
+        assert!(none.is_ok());
+    }
+
+    #[test]
+    fn an_epoch_that_isnt_a_number_is_an_error_where_python_reads_it() {
+        let v = |text: &str| serde_json::from_str::<Vec<serde_json::Value>>(text).unwrap();
+        assert!(came_back(&v(r#"[{"joined_epoch": 5}, {"joined_epoch": "6"}]"#), 3).unwrap());
+        assert!(!came_back(&v(r#"[{"joined_epoch": 5}, {}]"#), 3).unwrap());
+        assert!(matches!(
+            came_back(&v(r#"[{"joined_epoch": 5}, {"joined_epoch": "x"}]"#), 3),
+            Err(GroupError::Failed(_))
+        ));
+        // Python's all() stops at the first that joined before: past it,
+        // nothing is read.
+        assert!(!came_back(&v(r#"[{"joined_epoch": 2}, {"joined_epoch": "x"}]"#), 3).unwrap());
     }
 }
