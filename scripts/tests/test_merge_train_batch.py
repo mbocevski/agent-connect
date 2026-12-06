@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -711,6 +712,126 @@ def test_a_file_that_only_looks_like_one_under_github_is_no_reason(world: World,
     result = world.train("--batch", "1")
     assert result.returncode == 0, result.stderr
     assert world.merged() == ["1"]
+
+
+# -- what no batch takes, its own run tests on macOS -----------------------------------
+#
+# The rule is written twice: here in the train, which keeps such a pull request
+# out of a batch, and in ci.yml, which then runs the macOS job on the pull
+# request itself. These run both over the same pull requests.
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+
+
+def _macos_expression() -> str:
+    ci = (REPOSITORY / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    found = re.search(r"^      macos: \$\{\{ (.*) \}\}$", ci, flags=re.M)
+    assert found is not None
+    assert ci.count("      macos: ${{") == 1
+    return str(found.group(1))
+
+
+def _evaluate(expression: str, context: dict[str, str]) -> bool:
+    """A chain of `a == b` and `a != b` joined by `||`, which is all it is."""
+
+    def value(term: str) -> str:
+        if term.startswith("'") and term.endswith("'"):
+            return term[1:-1]
+        return context[term]
+
+    result = False
+    for clause in expression.split(" || "):
+        left, operator, right = clause.split(" ")
+        assert operator in ("==", "!="), clause
+        equal = value(left) == value(right)
+        result = result or (equal if operator == "==" else not equal)
+    return result
+
+
+def _classifier_says(paths: list[str]) -> str:
+    script = (REPOSITORY / "scripts" / "changes.py").read_text(encoding="utf-8")
+    out = subprocess.run(
+        [sys.executable, "-c", script, "classify"],
+        input="".join(f"{path}\n" for path in paths),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    (line,) = [line for line in out.splitlines() if line.startswith("platform_macos=")]
+    return line.split("=", 1)[1]
+
+
+def _ci_runs_macos(
+    *, file: str, bot: bool = False, fork: bool = False, label: bool = False, event: str = ""
+) -> bool:
+    return _evaluate(
+        _macos_expression(),
+        {
+            "github.event_name": event or "pull_request",
+            "github.event.pull_request.user.type": "Bot" if bot else "User",
+            "github.event.pull_request.head.repo.full_name": "fork/repo" if fork else "octo/repo",
+            "github.repository": "octo/repo",
+            "needs.changes.outputs.platform_macos": _classifier_says([file]),
+            "needs.changes.outputs.macos_label": "true" if label else "false",
+        },
+    )
+
+
+CASES: dict[str, dict[str, Any]] = {
+    "ordinary": {},
+    "workflow": {"file": ".github/workflows/ci.yml"},
+    "action": {"file": ".github/actions/x/action.yml"},
+    "required-checks": {"file": ".github/required-checks.txt"},
+    "bot": {"bot": True},
+    "fork": {"fork": True},
+    "bot-fork-workflow": {"bot": True, "fork": True, "file": ".github/workflows/ci.yml"},
+    "looks-like-github": {"file": "docs/.github/notes.md"},
+    "scripts": {"file": "scripts/merge.sh"},
+}
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_the_batch_and_ci_agree_on_which_pull_request_runs_macos_itself(
+    world: World, case: str
+) -> None:
+    fields = dict(CASES[case])
+    file = fields.pop("file", "core/src/lib.rs")
+    world.prs(1, files={1: (file, "x\n")})
+    if fields.get("bot"):
+        fields["author"] = "app/dependabot"
+    _with(world, 1, **fields)
+    result = world.train("--batch", "1")
+    refused = "can't be part of a batch" in result.stderr
+    assert refused == (result.returncode != 0), result.stderr
+    assert refused == (case not in ("ordinary", "looks-like-github", "scripts")), result.stderr
+    runs = _ci_runs_macos(file=file, bot=bool(fields.get("bot")), fork=bool(fields.get("fork")))
+    assert runs == refused, f"{case}: the batch {'refuses' if refused else 'takes'} it"
+
+
+def test_the_label_adds_macos_to_a_pull_request_a_batch_would_take() -> None:
+    assert not _ci_runs_macos(file="core/src/lib.rs")
+    assert _ci_runs_macos(file="core/src/lib.rs", label=True)
+
+
+@pytest.mark.parametrize("event", ["push", "workflow_dispatch", "merge_group"])
+def test_any_run_that_isnt_a_pull_requests_includes_macos(event: str) -> None:
+    """A push is main or a train branch: the batch's own run."""
+    assert _ci_runs_macos(file="docs/api.md", event=event)
+
+
+def test_a_missing_answer_runs_macos() -> None:
+    context = {
+        "github.event_name": "pull_request",
+        "github.event.pull_request.user.type": "User",
+        "github.event.pull_request.head.repo.full_name": "octo/repo",
+        "github.repository": "octo/repo",
+        "needs.changes.outputs.platform_macos": "false",
+        "needs.changes.outputs.macos_label": "false",
+    }
+    assert not _evaluate(_macos_expression(), context)
+    for name in ("platform_macos", "macos_label"):
+        missing = {**context, f"needs.changes.outputs.{name}": ""}
+        assert _evaluate(_macos_expression(), missing), name
 
 
 def test_a_pr_whose_origin_cant_be_read_is_kept_out(world: World) -> None:
@@ -1628,8 +1749,27 @@ def test_a_merge_leaves_a_local_branch_and_its_worktree_alone(world: World) -> N
     assert "delete heads/feat-1" in world.calls("delete ")
 
 
+MACOS = "platforms / test (macos-arm64)"
+PASSED_ALONE = [*({"name": n, "bucket": "pass"} for n in ("ci-ok", "CodeQL", MACOS))]
+
+
 def test_an_up_to_date_pr_still_merges_without_a_train_branch(world: World) -> None:
     world.prs(1)
+    _with(world, 1, checks=PASSED_ALONE)
     result = world.merge("1")
     assert result.returncode == 0, result.stderr
     assert world.merged() == ["1"]
+
+
+def test_a_pr_with_no_macos_run_merges_in_a_batch_and_not_by_itself(world: World) -> None:
+    """Its own run left macOS out, as CI does for a pull request a batch can
+    test: the batch's run is where it was tested there."""
+    world.prs(1, 2)
+    alone = world.merge("1")
+    assert alone.returncode == 1
+    assert "#1 has no macOS result" in alone.stderr
+    assert "'just merge-train --batch 1'" in alone.stderr
+    assert world.merged() == []
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 0, result.stderr
+    assert world.merged() == ["1", "2"]
