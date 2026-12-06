@@ -24,13 +24,18 @@
 //! What it asks of the rest of the runtime is [`AppHost`]; this is their
 //! order, pinned by `testdata/runtime-send-app.json`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use agentconnect_core::clock::Clock;
 
 use serde_json::Value;
 
+use crate::limits::{MAX_KEYS, RateLimiter};
 use crate::outbox::{MAX_COMMIT_ATTEMPTS, Refused, retryable};
-use crate::policy::{Decision, Hold, Outbound, Policy};
+use crate::policy::{Decision, Hold, HoldRequest, Outbound, Policy, Settings};
 use crate::pyjson::{self, Json};
 use crate::store::GroupRow;
 use crate::store::outbox::OutboxRow;
@@ -722,22 +727,31 @@ pub struct Message {
 }
 
 /// The safety policy's decision on one message to send
-/// (`SafetyPolicy.outbound`, SPEC §10.2). Only the policy makes one:
-/// [`Cleared::by_policy`] runs [`Policy::outbound`] on the message, and no
-/// other constructor exists outside tests. [`QueueHost::outbound`] must
-/// answer with one, and [`queue_message`] refuses one the policy made on
-/// any other message, so nothing is queued or held for the human without
-/// the policy's decision on exactly what goes out. The transaction's
-/// [`QueueTx::enqueue`] and [`QueueTx::hold`] take it too.
+/// (`SafetyPolicy.outbound`, SPEC §10.2). Only the daemon's [`Safety`]
+/// makes one, deciding with the group's own settings and the daemon's one
+/// rate limiter; [`queue_message`] asks it, and the transaction's
+/// [`QueueTx::enqueue`] and [`QueueTx::hold`] take the token, so nothing is
+/// queued or held for the human without that decision.
 ///
-/// Nothing else can make one; this doesn't compile:
+/// Nothing outside the crate can make one:
 ///
 /// ```compile_fail
-/// use agentconnect_runtime::policy::Decision;
+/// use agentconnect_runtime::policy::{Decision, Outbound};
 /// use agentconnect_runtime::send::Cleared;
 ///
-/// fn waved_through(decision: Decision, on: agentconnect_runtime::policy::Outbound) -> Cleared {
+/// fn waved_through(decision: Decision, on: Outbound) -> Cleared {
 ///     Cleared { decision, on }
+/// }
+/// ```
+///
+/// nor decide with a policy of its own making:
+///
+/// ```compile_fail
+/// use agentconnect_runtime::policy::{Hold, Outbound, Policy};
+/// use agentconnect_runtime::send::Cleared;
+///
+/// fn minted(policy: &mut Policy<'_>, m: &Outbound, hold: &mut Hold<'_>) -> Cleared {
+///     Cleared::by_policy(policy, m, hold)
 /// }
 /// ```
 #[derive(Debug, Clone)]
@@ -748,19 +762,9 @@ pub struct Cleared {
 
 impl Cleared {
     /// The policy's decision on `m`, with the group's held queue `hold`.
-    pub fn by_policy(policy: &mut Policy<'_>, m: &Outbound, hold: &mut Hold<'_>) -> Self {
+    pub(crate) fn by_policy(policy: &mut Policy<'_>, m: &Outbound, hold: &mut Hold<'_>) -> Self {
         Self {
             decision: policy.outbound(m, hold),
-            on: m.clone(),
-        }
-    }
-
-    /// A decision on `m` made up by a test of the code around the policy.
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub fn for_testing(m: &Outbound, decision: Decision) -> Self {
-        Self {
-            decision,
             on: m.clone(),
         }
     }
@@ -771,12 +775,132 @@ impl Cleared {
         &self.decision
     }
 
-    /// Whether this is the decision on `m`: every field the policy read.
-    fn covers(&self, m: &Outbound) -> bool {
-        let on = &self.on;
-        (&on.group_id, &on.sender, &on.instance, &on.inner, on.size)
-            == (&m.group_id, &m.sender, &m.instance, &m.inner, m.size)
-            && (on.internal, on.grant, on.trigger) == (m.internal, m.grant, m.trigger)
+    /// What it was decided on.
+    #[must_use]
+    pub fn on(&self) -> &Outbound {
+        &self.on
+    }
+}
+
+/// A group's safety overrides, as stored (`Store.safety_overrides`).
+pub(crate) type Overrides =
+    dyn Fn(&str) -> Result<serde_json::Map<String, Value>, Stop> + Send + Sync;
+/// A restricted tier's group's profile (`Engine.tier_limits`), or `None`.
+pub(crate) type TierLimits = dyn Fn(&str) -> Option<BTreeMap<&'static str, i64>> + Send + Sync;
+/// The held queue's answer on a message to hold (`SafetyPolicy._hold`).
+pub(crate) type HeldQueue = dyn Fn(&HoldRequest<'_>) -> Option<Decision> + Send + Sync;
+#[cfg(any(test, feature = "testing"))]
+type Scripted = dyn Fn(&Outbound) -> Decision + Send + Sync;
+
+/// The safety policy for every group of one daemon (`SafetyPolicy`): the
+/// configured defaults, the daemon's one rate limiter, and how it reads a
+/// group's overrides, its tier and its held queue. Only the crate builds
+/// one (`Safety::new`, by the node), so a host can only ask it
+/// ([`QueueHost::safety`]), never compose a policy of its own.
+///
+/// ```compile_fail
+/// use agentconnect_runtime::send::Safety;
+///
+/// fn composed() -> Safety {
+///     Safety::new(Default::default(), todo!(), todo!(), todo!(), todo!())
+/// }
+/// ```
+pub struct Safety {
+    defaults: Settings,
+    limiter: Mutex<RateLimiter>,
+    overrides: Box<Overrides>,
+    tier_limits: Box<TierLimits>,
+    hold: Box<HeldQueue>,
+    #[cfg(any(test, feature = "testing"))]
+    scripted: Option<Box<Scripted>>,
+}
+
+impl std::fmt::Debug for Safety {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Safety")
+            .field("defaults", &self.defaults)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Safety {
+    /// The daemon's safety policy: `defaults` from its configuration, a
+    /// limiter on `clock`, and the store's and the engine's readers.
+    #[allow(dead_code)] // the node builds it (ADR-011, phase 3)
+    pub(crate) fn new(
+        defaults: Settings,
+        clock: Arc<dyn Clock>,
+        overrides: Box<Overrides>,
+        tier_limits: Box<TierLimits>,
+        hold: Box<HeldQueue>,
+    ) -> Self {
+        Self {
+            defaults,
+            limiter: Mutex::new(RateLimiter::new(clock, MAX_KEYS)),
+            overrides,
+            tier_limits,
+            hold,
+            #[cfg(any(test, feature = "testing"))]
+            scripted: None,
+        }
+    }
+
+    /// A safety policy that answers `decide` for every message, for a test
+    /// of the code around the policy.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn scripted(decide: Box<Scripted>) -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(agentconnect_core::clock::FakeClock::new(
+            std::time::Duration::ZERO,
+        ));
+        Self {
+            scripted: Some(decide),
+            ..Self::new(
+                Settings::default(),
+                clock,
+                Box::new(|_| Ok(serde_json::Map::new())),
+                Box::new(|_| None),
+                Box::new(|_| None),
+            )
+        }
+    }
+
+    /// A group's settings (`SafetyPolicy.settings`): the defaults with its
+    /// stored overrides, clamped to its tier's profile.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn settings(&self, group_id: &str) -> Result<Settings, Stop> {
+        let settings = self.defaults.merged(&(self.overrides)(group_id)?);
+        Ok(match (self.tier_limits)(group_id) {
+            Some(limits) => crate::tier::clamp_settings(&settings, &limits),
+            None => settings,
+        })
+    }
+
+    /// The decision on a message to send (`SafetyPolicy.outbound`), with
+    /// the group's own settings and the daemon's rate windows, which count
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn clear(&self, m: &Outbound) -> Result<Cleared, Stop> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(decide) = &self.scripted {
+            return Ok(Cleared {
+                decision: decide(m),
+                on: m.clone(),
+            });
+        }
+        let settings = self.settings(&m.group_id)?;
+        let mut limiter = self
+            .limiter
+            .lock()
+            .map_err(|_| Stop::Error("the rate limiter's lock is poisoned".into()))?;
+        let mut policy = Policy::new(&settings, &mut limiter);
+        Ok(Cleared::by_policy(&mut policy, m, &mut |r| (self.hold)(r)))
     }
 }
 
@@ -905,9 +1029,9 @@ pub trait QueueHost {
     /// (`_own_trigger`).
     fn own_trigger(&self, group_id: &str, inner: &Json) -> bool;
 
-    /// The safety policy's decision on `m`: [`Cleared::by_policy`] with
-    /// the group's policy and held queue.
-    fn outbound(&self, m: &Outbound) -> Cleared;
+    /// The daemon's safety policy, which the crate built: the host can
+    /// only lend it, not compose one.
+    fn safety(&self) -> &Safety;
 
     /// Audit a refused message (no msg id).
     ///
@@ -1058,13 +1182,7 @@ pub fn queue_message<H: QueueHost + ?Sized>(
         grant: m.floor_grant,
         trigger,
     };
-    let cleared = host.outbound(&outbound);
-    if !cleared.covers(&outbound) {
-        // A decision on another message decides nothing about this one.
-        return Err(QueueError::Stop(Stop::Error(
-            "the safety policy's decision is on another message".into(),
-        )));
-    }
+    let cleared = host.safety().clear(&outbound)?;
     let decision = cleared.decision();
     if decision.verdict == crate::policy::Verdict::Drop {
         host.audit_refused(&group.group_id, &m.kind, size, decision)?;
@@ -1160,3 +1278,6 @@ mod tests {
         assert_eq!(pyjson::dumps(&other), r#"{"k": true}"#);
     }
 }
+
+#[cfg(test)]
+mod tests;

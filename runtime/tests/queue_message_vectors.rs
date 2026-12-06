@@ -7,15 +7,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use agentconnect_core::clock::FakeClock;
-use agentconnect_runtime::limits::{MAX_KEYS, RateLimiter};
-
-use agentconnect_runtime::policy::{Decision, Outbound, Policy, Settings, Verdict};
+use agentconnect_runtime::policy::{Decision, Outbound, Verdict};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{
-    Cleared, Message, QueueError, QueueHost, QueueTx, RecordSteps, Stop, queue_message,
+    Cleared, Message, QueueError, QueueHost, QueueTx, RecordSteps, Safety, Stop, queue_message,
 };
 use agentconnect_runtime::store::GroupRow;
 use agentconnect_runtime::store::outbox::STORED_DEPTH;
@@ -48,21 +44,45 @@ fn strings(v: &Value) -> Option<Vec<String>> {
 
 struct Host<'a> {
     case: &'a Value,
-    calls: Mutex<Vec<String>>,
+    calls: Arc<Mutex<Vec<String>>>,
     seq: Mutex<i64>,
-    /// Makes the policy's decision on a message other than the one asked.
-    swap: Option<fn(&mut Outbound)>,
+    /// The safety policy, answering the case's verdict.
+    safety: Safety,
     /// The store fails to say whether a connection is ending.
     failing: bool,
 }
 
 impl<'a> Host<'a> {
     fn new(case: &'a Value) -> Self {
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let verdict = case["verdict"].clone();
+        let record = calls.clone();
+        let safety = Safety::scripted(Box::new(move |m: &Outbound| {
+            record.lock().unwrap().push(format!(
+                "outbound:{}:{}:{}:{}:{}:{}:{}:{}",
+                m.group_id,
+                m.sender,
+                m.instance,
+                dumps(&Value::Object(m.inner.clone())),
+                m.size,
+                py(m.internal),
+                py(m.grant),
+                py(m.trigger)
+            ));
+            Decision {
+                verdict: match verdict[0].as_str().unwrap() {
+                    "deliver" => Verdict::Deliver,
+                    "hold_for_approval" => Verdict::HoldForApproval,
+                    _ => Verdict::Drop,
+                },
+                reason: verdict[1].as_str().unwrap().into(),
+            }
+        }));
         Self {
             case,
-            calls: Mutex::default(),
+            calls,
             seq: Mutex::new(0),
-            swap: None,
+            safety,
             failing: false,
         }
     }
@@ -242,33 +262,8 @@ impl QueueHost for Host<'_> {
         self.case["own_trigger"].as_bool().unwrap()
     }
 
-    fn outbound(&self, m: &Outbound) -> Cleared {
-        self.call(format!(
-            "outbound:{}:{}:{}:{}:{}:{}:{}:{}",
-            m.group_id,
-            m.sender,
-            m.instance,
-            dumps(&Value::Object(m.inner.clone())),
-            m.size,
-            py(m.internal),
-            py(m.grant),
-            py(m.trigger)
-        ));
-        let v = &self.case["verdict"];
-        let verdict = match v[0].as_str().unwrap() {
-            "deliver" => Verdict::Deliver,
-            "hold_for_approval" => Verdict::HoldForApproval,
-            _ => Verdict::Drop,
-        };
-        let decision = Decision {
-            verdict,
-            reason: v[1].as_str().unwrap().into(),
-        };
-        let mut on = m.clone();
-        if let Some(swap) = self.swap {
-            swap(&mut on);
-        }
-        Cleared::for_testing(&on, decision)
+    fn safety(&self) -> &Safety {
+        &self.safety
     }
 
     fn audit_refused(
@@ -387,92 +382,6 @@ fn the_vectors_end_every_way() {
             "{call}"
         );
     }
-}
-
-#[test]
-fn a_decision_on_another_message_queues_nothing() {
-    let cases = cases();
-    let plain = cases
-        .iter()
-        .find(|c| c["ended"]["status"] == "queued" && c["case"]["kind"] == "a2a.message")
-        .unwrap();
-    let swaps: [fn(&mut Outbound); 8] = [
-        |m| m.group_id.push('x'),
-        |m| m.sender.push('x'),
-        |m| m.instance.push('x'),
-        |m| {
-            m.inner.insert("kind".into(), json!("a2a.task_status"));
-        },
-        |m| m.size -= 1,
-        |m| m.internal = !m.internal,
-        |m| m.grant = !m.grant,
-        |m| m.trigger = !m.trigger,
-    ];
-    for (i, swap) in swaps.into_iter().enumerate() {
-        let mut host = Host::new(&plain["case"]);
-        host.swap = Some(swap);
-        let out = queue_message(&host, &message(&plain["case"]));
-        assert!(
-            matches!(&out, Err(QueueError::Stop(Stop::Error(e))) if e.contains("another message")),
-            "swap {i}: {out:?}"
-        );
-        let calls = host.calls.lock().unwrap();
-        assert_eq!(
-            calls.last().map(|c| c.split(':').next().unwrap()),
-            Some("outbound"),
-            "swap {i}"
-        );
-    }
-}
-
-#[test]
-fn the_token_carries_the_decision_of_the_policy() {
-    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
-    let settings = Settings::default();
-    let text = json!({"parts": [{"kind": "text", "text": "hi"}]});
-    let inner = |kind: &str| {
-        let Value::Object(m) = json!({"v": 0, "kind": kind, "body": text}) else {
-            unreachable!()
-        };
-        m
-    };
-    let outbound = |kind: &str, size: usize| Outbound {
-        group_id: "g".into(),
-        sender: ME.into(),
-        instance: MY_INSTANCE.into(),
-        inner: inner(kind),
-        size,
-        internal: false,
-        grant: false,
-        trigger: false,
-    };
-    let mut reasons = Vec::new();
-    for m in [
-        outbound("a2a.message", 40),
-        outbound("a2a.message", 10_000_000),
-        outbound("nope", 40),
-        outbound("control.close", 40),
-    ] {
-        let mut limiter = RateLimiter::new(clock.clone(), MAX_KEYS);
-        let mut policy = Policy {
-            settings: &settings,
-            limiter: &mut limiter,
-        };
-        let cleared = Cleared::by_policy(&mut policy, &m, &mut |_| None);
-        let mut limiter = RateLimiter::new(clock.clone(), MAX_KEYS);
-        let mut policy = Policy {
-            settings: &settings,
-            limiter: &mut limiter,
-        };
-        assert_eq!(cleared.decision(), &policy.outbound(&m, &mut |_| None));
-        reasons.push(cleared.decision().clone());
-    }
-    assert_eq!(reasons[0].verdict, Verdict::Deliver);
-    assert_eq!(
-        (reasons[1].verdict, reasons[1].reason.as_str()),
-        (Verdict::Drop, "too_large")
-    );
-    assert_eq!(reasons[2].verdict, Verdict::Drop);
 }
 
 #[test]

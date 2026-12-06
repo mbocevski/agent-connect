@@ -144,10 +144,7 @@ fn decision_sequences_answer_as_the_python() {
             let mut no_hold = |_: &HoldRequest<'_>| -> Option<Decision> {
                 panic!("approval is off in the vectors")
             };
-            let mut policy = Policy {
-                settings: &settings,
-                limiter: &mut limiter,
-            };
+            let mut policy = Policy::new(&settings, &mut limiter);
             let inner = obj(&step["inner"]);
             let size = usize::try_from(num(step, "size")).unwrap();
             let d = if op == "inbound" {

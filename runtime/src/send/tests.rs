@@ -1,0 +1,155 @@
+//! The daemon's safety policy as the node builds it ([`Safety::new`]): it
+//! decides with each group's own settings and its one rate limiter.
+
+use std::sync::{Arc, Mutex};
+
+use agentconnect_core::clock::FakeClock;
+use serde_json::{Map, Value, json};
+
+use super::*;
+use crate::policy::Verdict;
+
+fn outbound(group_id: &str, kind: &str, size: usize) -> Outbound {
+    let Value::Object(inner) = json!({
+        "v": 0,
+        "kind": kind,
+        "origin": "agent",
+        "body": {"parts": [{"kind": "text", "text": "hi"}]},
+    }) else {
+        unreachable!()
+    };
+    Outbound {
+        group_id: group_id.into(),
+        sender: "ac:v0:me".into(),
+        instance: "00112233445566ff".into(),
+        inner,
+        size,
+        internal: false,
+        grant: false,
+        trigger: false,
+    }
+}
+
+fn overrides_of(value: &Value) -> Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+/// A safety policy whose group `g` has `overrides` and is a tier group when
+/// `tier`, and whose held queue holds every message it is asked about.
+fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safety {
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+    Safety::new(
+        Settings::default(),
+        clock,
+        Box::new(move |group_id| {
+            if group_id == "broken" {
+                return Err(Stop::Transient);
+            }
+            Ok(if group_id == "g" {
+                overrides_of(&overrides)
+            } else {
+                Map::new()
+            })
+        }),
+        Box::new(move |group_id| {
+            (tier && group_id == "g").then(|| crate::tier::restricted_limits(None).unwrap())
+        }),
+        Box::new(move |r| {
+            asked.lock().unwrap().push(r.group_id.to_owned());
+            Some(Decision {
+                verdict: Verdict::HoldForApproval,
+                reason: "require_approval".into(),
+            })
+        }),
+    )
+}
+
+#[test]
+fn a_group_is_decided_on_its_own_settings() {
+    let s = safety(json!({"max_message_bytes": 2048}), false, Arc::default());
+    let big = s.clear(&outbound("g", "a2a.message", 5000)).unwrap();
+    assert_eq!(
+        (big.decision().verdict, big.decision().reason.as_str()),
+        (Verdict::Drop, "too_large")
+    );
+    let other = s.clear(&outbound("h", "a2a.message", 5000)).unwrap();
+    assert_eq!(other.decision().verdict, Verdict::Deliver);
+    assert_eq!(other.on().group_id, "h");
+}
+
+#[test]
+fn the_held_queue_is_asked_where_the_group_holds() {
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s = safety(
+        json!({"require_approval": "outbound"}),
+        false,
+        asked.clone(),
+    );
+    let held = s.clear(&outbound("g", "a2a.message", 40)).unwrap();
+    assert_eq!(held.decision().verdict, Verdict::HoldForApproval);
+    let free = s.clear(&outbound("h", "a2a.message", 40)).unwrap();
+    assert_eq!(free.decision().verdict, Verdict::Deliver);
+    assert_eq!(*asked.lock().unwrap(), ["g"]);
+}
+
+#[test]
+fn every_message_counts_against_the_one_limiter() {
+    let s = safety(
+        json!({"sender_per_minute": 3, "group_per_minute": 3}),
+        false,
+        Arc::default(),
+    );
+    let verdicts: Vec<Verdict> = (0..10)
+        .map(|_| {
+            s.clear(&outbound("g", "a2a.message", 40))
+                .unwrap()
+                .decision()
+                .verdict
+        })
+        .collect();
+    assert_eq!(verdicts[0], Verdict::Deliver);
+    assert_eq!(verdicts[9], Verdict::Drop);
+}
+
+#[test]
+fn a_tier_group_is_clamped_to_its_profile() {
+    let s = safety(json!({}), true, Arc::default());
+    let limits = crate::tier::restricted_limits(None).unwrap();
+    assert_eq!(
+        s.settings("g").unwrap(),
+        crate::tier::clamp_settings(&Settings::default(), &limits)
+    );
+    assert_eq!(s.settings("h").unwrap(), Settings::default());
+    assert_ne!(s.settings("g").unwrap(), s.settings("h").unwrap());
+}
+
+#[test]
+fn the_decision_is_the_one_of_the_policy() {
+    for (overrides, m) in [
+        (json!({}), outbound("g", "a2a.message", 40)),
+        (json!({}), outbound("g", "nope", 40)),
+        (json!({}), outbound("g", "control.close", 40)),
+        (
+            json!({"max_message_bytes": 2048}),
+            outbound("g", "a2a.message", 500),
+        ),
+    ] {
+        let s = safety(overrides.clone(), false, Arc::default());
+        let settings = Settings::default().merged(&overrides_of(&overrides));
+        let clock: Arc<dyn Clock> =
+            Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let mut limiter = RateLimiter::new(clock, MAX_KEYS);
+        let want = Policy::new(&settings, &mut limiter).outbound(&m, &mut |_| None);
+        assert_eq!(s.clear(&m).unwrap().decision(), &want, "{m:?}");
+    }
+}
+
+#[test]
+fn a_store_failure_decides_nothing() {
+    let s = safety(json!({}), false, Arc::default());
+    assert_eq!(
+        s.clear(&outbound("broken", "a2a.message", 40)).unwrap_err(),
+        Stop::Transient
+    );
+    assert!(format!("{s:?}").starts_with("Safety"));
+}
