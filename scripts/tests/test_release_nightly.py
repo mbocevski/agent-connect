@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -61,26 +61,21 @@ print(json.dumps(replies[path]))
 """
 
 
-# A nightly counts for a release for seven days, so the runs here are recent:
-# "02T03:00:00" is 03:00 on the second of six days that end today.
-FIRST_DAY = (datetime.now(UTC) - timedelta(days=5)).replace(
-    hour=0, minute=0, second=0, microsecond=0
-)
+# A nightly counts for a release for seven days. The runs here are from the
+# first days of January 2026, and "now" is fixed a few days after them: the
+# scripts read it from AC_NOW, which the fake `gh`'s environment carries.
+NOW = "2026-01-06T00:00:00Z"
 
 
 def stamp(started: str) -> str:
-    """When a run started or a tag was made: a day and time within the last
-    days ("02T03:00:00"), or a full timestamp as it is."""
-    if "-" in started:
-        return started
-    day, clock = started.split("T")
-    hours, minutes, seconds = (int(part) for part in clock.split(":"))
-    at = FIRST_DAY + timedelta(days=int(day) - 1, hours=hours, minutes=minutes, seconds=seconds)
-    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    """When a run started or a tag was made: a day and time of January 2026
+    ("02T03:00:00"), or a full timestamp as it is."""
+    return started if "-" in started else f"2026-01-{started}Z"
 
 
 def days_ago(days: float) -> str:
-    return (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    at = datetime.fromisoformat(NOW) - timedelta(days=days)
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def tree_of(sha: str) -> str:
@@ -192,6 +187,7 @@ def fake_gh(tmp_path: Path, found: dict[str, Any]) -> dict[str, str]:
         "FAKE_REPLIES": json.dumps(found),
         "FAKE_GH_LOG": str(tmp_path / "gh-writes.log"),
         "FAKE_ORIGIN": str(tmp_path / "origin.git"),
+        "AC_NOW": NOW,
     }
 
 
@@ -970,6 +966,98 @@ def test_a_green_nightly_from_more_than_seven_days_ago_doesnt_count(gate: Gate) 
     assert "gh workflow run nightly.yml --ref main" in out.stderr
     recent = run_of(1, gate.sha("base"), "success", days_ago(6.9))
     assert gate.check(gate.replies(recent)).returncode == 0
+
+
+def _without_now(env: dict[str, str], **extra: str) -> dict[str, str]:
+    return {k: v for k, v in env.items() if k != "AC_NOW"} | extra
+
+
+@needs_tools
+def test_a_fixed_now_is_said_out_loud_and_the_clock_is_what_counts_without_it(
+    gate: Gate,
+) -> None:
+    """AC_NOW replaces the clock for these tests. Left in an environment it would
+    let an old nightly through, so it is never taken quietly."""
+    run = run_of(1, gate.sha("base"), "success", "02T03:00:00")
+    script = gate.repo.work / "scripts" / "check_nightly.py"
+
+    def check(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(script), gate.repo.head],
+            cwd=gate.repo.work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    env = fake_gh(gate.tmp, gate.replies(run))
+    fixed = check(env)
+    assert fixed.returncode == 0, fixed.stderr
+    assert f"WARNING: AC_NOW is set: a nightly's age is counted to {NOW}" in fixed.stderr
+    # By the clock that run, from January 2026, is long past its seven days.
+    real = check(_without_now(env))
+    assert real.returncode == 1
+    assert "started more than 7 days before now" in real.stderr
+    assert "AC_NOW" not in real.stderr
+    # Set to nothing is not set.
+    empty = check(_without_now(env, AC_NOW=""))
+    assert empty.returncode == 1
+    assert "AC_NOW" not in empty.stderr
+
+
+@needs_tools
+@pytest.mark.parametrize("value", ["yesterday", "2026-01-06", "2026-01-06T00:00:00", "0", " "])
+def test_a_now_that_is_no_timestamp_with_an_offset_is_refused(gate: Gate, value: str) -> None:
+    run = run_of(1, gate.sha("base"), "success", "02T03:00:00")
+    env = _without_now(fake_gh(gate.tmp, gate.replies(run)), AC_NOW=value)
+    out = subprocess.run(
+        [sys.executable, "scripts/check_nightly.py", gate.repo.head],
+        cwd=gate.repo.work,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert out.returncode == 1
+    assert "which is not a timestamp with an offset; unset it" in out.stderr
+    assert "green nightly" not in out.stdout
+
+
+@needs_tools
+def test_a_tags_nightly_is_counted_to_the_tag_whatever_now_is_set_to(gate: Gate) -> None:
+    """The release workflow checks a tag again before it publishes: there the
+    age runs to when the tag was made, and AC_NOW is not read."""
+    run = run_of(1, gate.sha("base"), "success", "2025-03-01T03:00:00Z")
+    late = gate.replies(run, tagged="2025-03-08T04:00:00Z")
+    env = _without_now(fake_gh(gate.tmp, late), AC_NOW="2025-03-02T00:00:00Z")
+    out = subprocess.run(
+        [sys.executable, "scripts/check_nightly.py", gate.repo.head, "--tag", "v1.0.0"],
+        cwd=gate.repo.work,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert out.returncode == 1
+    assert "started more than 7 days before v1.0.0" in out.stderr
+    assert "AC_NOW" not in out.stderr
+
+
+def test_nothing_in_the_repository_sets_now() -> None:
+    """Not a workflow, not a recipe, not a script: only these tests."""
+    for path in [
+        *(REPO / ".github").rglob("*.yml"),
+        *(REPO / "scripts").glob("*.sh"),
+        REPO / "justfile",
+    ]:
+        assert "AC_NOW" not in path.read_text(encoding="utf-8"), path.name
+    readers = sorted(
+        path.name
+        for path in (REPO / "scripts").glob("*.py")
+        if "AC_NOW" in path.read_text(encoding="utf-8")
+    )
+    assert readers == ["check_nightly.py"]
 
 
 @needs_tools

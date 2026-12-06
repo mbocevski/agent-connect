@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -41,6 +42,8 @@ REPO = "repos/{owner}/{repo}"  # gh fills these in
 DISPATCH = "gh workflow run nightly.yml --ref main"
 #: How long before the tag (or now) a release's nightly may have started.
 MAX_AGE = timedelta(days=7)
+#: Replaces the clock in the tests; see :func:`now`.
+NOW_ENV = "AC_NOW"
 NAMED = 5  # how many of a commit's other changes a message names
 
 
@@ -91,15 +94,42 @@ def when(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp)
 
 
-def too_old(run: dict[str, Any], at: datetime | None = None) -> bool:
-    """Whether the run started more than MAX_AGE before ``at`` (now, when None).
+def now() -> datetime:
+    """The time a nightly's age is counted to when there is no tag: the clock.
+
+    AC_NOW replaces the clock, for this script's tests, which use fixed
+    timestamps. It is never taken quietly: a run with it set says so on standard
+    error, and a value that is no timestamp with an offset is refused. Nothing
+    in the repository sets it, and the release workflow, which checks a tag
+    again before it publishes, counts to the tag and never reads it."""
+    given = os.environ.get(NOW_ENV, "")
+    if not given:
+        return datetime.now(UTC)
+    try:
+        at = datetime.fromisoformat(given)
+    except ValueError:
+        at = None
+    if at is None or at.tzinfo is None:
+        raise GateError(
+            f"{NOW_ENV} is set to `{given}`, which is not a timestamp with an offset; unset it "
+            "(it replaces the clock, for tests)"
+        )
+    print(
+        f"WARNING: {NOW_ENV} is set: a nightly's age is counted to {given}, not to the clock. "
+        "Unset it unless you are testing this script.",
+        file=sys.stderr,
+    )
+    return at
+
+
+def too_old(run: dict[str, Any], at: datetime) -> bool:
+    """Whether the run started more than MAX_AGE before ``at``.
 
     The nightly is what audits every dependency against the advisory databases
     (cargo-deny and pip-audit); the release branch's ci run checks the Rust
     ones again and not the Python ones. So a nightly stands for a release only
     for so long, however little the code has changed since."""
-    reference = datetime.now(UTC) if at is None else at
-    return reference - when(run["created_at"]) > MAX_AGE
+    return at - when(run["created_at"]) > MAX_AGE
 
 
 def tagged_at(tag: str) -> datetime:
@@ -159,7 +189,7 @@ def check(commit: str, tag: str | None = None) -> str:
         raise GateError(
             f"the latest nightly on {on} did not succeed ({latest['conclusion']}): {named}{note}"
         )
-    if too_old(latest, before):
+    if too_old(latest, now() if before is None else before):
         raise GateError(
             f"the latest nightly on {on} started more than {MAX_AGE.days} days before "
             + ("now" if tag is None else tag)

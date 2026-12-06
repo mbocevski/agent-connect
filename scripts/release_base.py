@@ -89,6 +89,7 @@ def find(commit: str | None) -> tuple[str, str]:
     nightly = script("check_nightly")
     try:
         runs = nightly.gh(LISTING)["workflow_runs"]
+        at = nightly.now()
     except nightly.GateError as e:
         raise NoBaseError(str(e)) from None
     latest = latest_by_tree(list(runs))
@@ -101,7 +102,7 @@ def find(commit: str | None) -> tuple[str, str]:
 
     def green(sha: str) -> dict[str, Any] | None:
         run = latest.get(git("rev-parse", f"{sha}^{{tree}}"))
-        if run is None or run.get("conclusion") != "success" or nightly.too_old(run):
+        if run is None or run.get("conclusion") != "success" or nightly.too_old(run, at):
             return None
         return run
 
