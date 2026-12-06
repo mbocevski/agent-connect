@@ -16,9 +16,12 @@
 # without merging (a failed run of the queue's) or waits in it too long. A merge
 # conflict is resolved by hand with `just update-branch`.
 #
-# The rebase (no queue) runs in the worktree that has the PR's branch, or in a
-# temporary one under target/ when none does, since update-branch signs locally.
-# A rebase that stops on a conflict is aborted, so the branch stays as it was.
+# The rebase (no queue) runs in a temporary worktree under target/, on a branch
+# of the train's own (merge-train/pr-<n>) made from the head the remote has, and
+# is pushed from there to the PR's branch. A local branch named like the PR's,
+# and a worktree that has it, are never used or changed: they are someone's work
+# and may be behind the remote. A rebase that stops on a conflict is aborted and
+# the worktree and its branch removed, so nothing is left of it.
 # Before each rebase the workspace's artifacts in a shared cargo target
 # (CARGO_TARGET_DIR) are cleaned, so the push's tests never run a binary another
 # checkout built (scripts/clean-workspace-artifacts.sh).
@@ -112,6 +115,7 @@ cd "$root"
 log="$(mktemp)"
 temp_worktree=""
 temp_branch=""
+local_note=""
 
 remove_temp_worktree() {
     if [[ -n "$temp_worktree" ]]; then
@@ -167,29 +171,22 @@ view() {
 # mergeStateStatus can lag behind a merge, so ask how the commits compare.
 behind_by() { gh api "repos/{owner}/{repo}/compare/$base...$head" --jq .behind_by 2>/dev/null; }
 
-# Sets checkout to the worktree that has the branch, or to a temporary one.
+# Makes a temporary worktree for the PR on a branch of the train's own,
+# merge-train/pr-<n>, at the head the remote has and tracking it. Never a local
+# branch named like the PR's: that one is whoever's work it is, it may be behind
+# the remote, and git lets one worktree have it. Sets checkout.
 find_checkout() {
-    local line path="" found=""
-    while IFS= read -r line; do
-        case "$line" in
-            "worktree "*) path="${line#worktree }" ;;
-            "branch refs/heads/$branch") [[ ! -d "$path" ]] || found="$path" ;;
-        esac
-    done < <(git worktree list --porcelain)
-    if [[ -n "$found" ]]; then
-        checkout="$found"
-        return 0
-    fi
+    local own="merge-train/pr-$pr"
     # Under target/: a test run builds there, and it is ignored by git.
     checkout="$root/target/merge-train/pr-$pr"
     mkdir -p "$(dirname "$checkout")"
-    if git show-ref --verify --quiet "refs/heads/$branch"; then
-        git worktree add -q "$checkout" "$branch" >"$log" 2>&1 || return 1
-    else
-        git fetch --quiet "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" >"$log" 2>&1 || return 1
-        git worktree add -q --track -b "$branch" "$checkout" "$remote/$branch" >"$log" 2>&1 || return 1
-        temp_branch="$branch"
-    fi
+    # What a train that was killed left behind.
+    git worktree remove --force "$checkout" >/dev/null 2>&1 || true
+    git worktree prune >/dev/null 2>&1 || true
+    git branch -q -D "$own" >/dev/null 2>&1 || true
+    git fetch --quiet "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" >"$log" 2>&1 || return 1
+    git worktree add -q --track -b "$own" "$checkout" "$remote/$branch" >"$log" 2>&1 || return 1
+    temp_branch="$own"
     temp_worktree="$checkout"
 }
 
@@ -202,14 +199,11 @@ rebase_in_progress() {
 
 # `just update-branch` in the branch's checkout. Sets expected to the new head.
 update_branch() {
-    find_checkout || { show_log; stop "couldn't check out $branch"; }
-    if rebase_in_progress; then
-        stop "a rebase is in progress in $checkout; finish or abort it, then run the train again"
-    fi
+    find_checkout || { show_log; remove_temp_worktree; stop "couldn't check out the head of $branch"; }
     if ! (
         cd "$checkout"
         # shellcheck disable=SC2030  # meant for this subshell alone
-        [[ -z "$temp_worktree" ]] || export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
         # A target shared between checkouts keeps what other (maybe removed)
         # checkouts built there, and the push's tests would run it: forget the
         # workspace's own artifacts first (see the script).
@@ -217,8 +211,9 @@ update_branch() {
         "$here/clean-workspace-artifacts.sh" . && just update-branch "$pr"
     ) >"$log" 2>&1 </dev/null; then
         if rebase_in_progress; then
+            # The branch goes with the worktree, and with it update-branch's
+            # note of where the rebase started.
             git -C "$checkout" rebase --abort >/dev/null 2>&1 || true
-            git -C "$checkout" config --unset "branch.$branch.updateBranchRemoteTip" || true
             remove_temp_worktree
             stop "the rebase onto $base stopped on a conflict or a commit it could not sign; nothing was pushed. Run 'just update-branch $pr' from its checkout to resolve it"
         fi
@@ -228,6 +223,13 @@ update_branch() {
     fi
     expected="$(git -C "$checkout" rev-parse HEAD)"
     remove_temp_worktree
+    # Whoever has the branch locally sees why it no longer matches the remote.
+    if git show-ref --verify --quiet "refs/heads/$branch" \
+        && [[ "$(git rev-parse "refs/heads/$branch")" != "$expected" ]]; then
+        local_note=" (the local branch $branch was left as it is, and is now behind $remote/$branch)"
+    else
+        local_note=""
+    fi
 }
 
 # The PR's checks without those of a superseded run, one that a newer run of the
@@ -477,7 +479,7 @@ run_pr_direct() {
             update_branch
             rebased=1
             head="$expected"
-            step update-branch "rebased onto $base"
+            step update-branch "rebased onto $base$local_note"
         fi
         wait_for_checks
         step checks green

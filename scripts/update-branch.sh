@@ -7,8 +7,10 @@
 # requires signed commits, so the PR can't merge afterwards.
 #
 # Run it from a checkout or worktree of the PR's head branch with a clean
-# tree. On conflicts it stops and tells you how to continue; it never
-# resolves anything itself.
+# tree: a branch of that name, or one under another name that tracks the PR's
+# branch on the remote (the merge train uses one of its own, so that it never
+# touches a branch someone is working on). On conflicts it stops and tells you
+# how to continue; it never resolves anything itself.
 #
 # usage: scripts/update-branch.sh <pr-number>
 set -euo pipefail
@@ -36,8 +38,9 @@ if [[ -d "$git_dir/rebase-merge" || -d "$git_dir/rebase-apply" ]]; then
 fi
 
 current="$(git rev-parse --abbrev-ref HEAD)"
-[[ "$current" == "$branch" ]] \
-    || fail "PR #$pr is branch '$branch' but this checkout is on '$current'; switch to it (git switch $branch) or run this from that worktree"
+upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
+[[ "$current" == "$branch" || ("$current" != "HEAD" && "$upstream" == "$remote/$branch") ]] \
+    || fail "PR #$pr is branch '$branch' but this checkout is on '$current', which doesn't track $remote/$branch; switch to it (git switch $branch) or run this from that worktree"
 [[ -z "$(git status --porcelain)" ]] || fail "working tree is not clean; commit or stash your changes first"
 
 git fetch --quiet "$remote"
@@ -50,7 +53,9 @@ git rev-parse --verify --quiet "refs/remotes/$remote/$base" >/dev/null \
 # After a rebase that stopped on conflicts the old remote tip is no longer an
 # ancestor of HEAD, so the tip recorded before the rebase started is accepted
 # as long as the remote still points at it.
-marker="branch.$branch.updateBranchRemoteTip"
+# Kept with the local branch in use, so a branch of the train's and a person's
+# branch for the same PR never share one.
+marker="branch.$current.updateBranchRemoteTip"
 if ! git merge-base --is-ancestor "$prev" HEAD && [[ "$(git config --get "$marker" || true)" != "$prev" ]]; then
     fail "$remote/$branch has commits that are not in your local branch; pull them first"
 fi

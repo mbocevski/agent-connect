@@ -349,9 +349,12 @@ def test_a_rebase_conflict_stops_the_train_and_leaves_the_pr_as_it_was(train: Tr
     assert "not started: #3" in result.stderr
     assert train.recipes() == ["merge 1", "update-branch 2"]
     assert train.state()["3"]["state"] == "OPEN"
-    # Nothing is left of the attempt: no rebase, no checkout, the branch as it was.
+    # Nothing is left of the attempt: no rebase, no checkout, no branch of the
+    # train's, no note of where the rebase started, and the PR's branch as it was.
     assert train.git("rev-parse", "feat-2") == conflicting
     assert str(train.repo / "target" / "merge-train") not in train.git("worktree", "list")
+    assert train.git("branch", "--list", "merge-train/*") == ""
+    assert "updateBranchRemoteTip" not in train.git("config", "--list")
 
 
 def test_a_conflict_github_already_reports_stops_before_any_local_rebase(train: Train) -> None:
@@ -1051,15 +1054,58 @@ def test_a_push_by_someone_else_during_the_wait_stops_the_train(train: Train) ->
     assert train.recipes() == []
 
 
-def test_the_rebase_runs_in_the_worktree_that_has_the_branch(train: Train, tmp_path: Path) -> None:
-    head = train.branch("feat-1")
+def _remote_moves_past_the_local_branch(train: Train, name: str) -> tuple[str, str]:
+    """The PR's branch gets a commit on the remote that the local branch of the
+    same name hasn't got. Returns the local head and the remote one."""
+    local = train.git("rev-parse", name)
+    tree = train.git("rev-parse", f"{name}^{{tree}}")
+    newer = train.git("commit-tree", tree, "-p", local, "-m", "pushed from elsewhere")
+    train.git("push", "-q", "origin", f"{newer}:refs/heads/{name}")
+    return local, newer
+
+
+@pytest.mark.parametrize("checked_out", [False, True], ids=["a-branch", "a-worktree"])
+def test_a_stale_local_branch_of_the_prs_name_is_neither_used_nor_changed(
+    train: Train, tmp_path: Path, checked_out: bool
+) -> None:
+    """Whoever works on the PR has a local branch of its name, perhaps checked out
+    in a worktree, and it may be behind the remote. The train rebases what the
+    remote has, on a branch of its own."""
+    train.branch("feat-1")
     worktree = tmp_path / "wt"
-    train.git("worktree", "add", "-q", str(worktree), "feat-1")
-    train.prs(p1={"branch": "feat-1", "head": head, "behind": [1]})
+    if checked_out:
+        train.git("worktree", "add", "-q", str(worktree), "feat-1")
+    local, newer = _remote_moves_past_the_local_branch(train, "feat-1")
+    train.prs(p1={"branch": "feat-1", "head": newer, "behind": [1]})
     result = train.run("1")
     assert result.returncode == 0, result.stderr
-    assert f"just update-branch 1 {worktree.resolve()}" in train.calls()
-    assert worktree.is_dir()
+    (call,) = [c for c in train.calls() if c.startswith("just update-branch")]
+    assert call.split()[-1] == str((train.repo / "target" / "merge-train" / "pr-1").resolve())
+    # The rebase started from the remote's head, not from the local branch.
+    rebased = train.state()["1"]["head"]
+    assert train.git("rev-parse", f"{rebased}~1") == newer
+    assert train.recipes() == ["update-branch 1", "merge 1"]
+    # The person's branch and worktree are as they were, and the train says so.
+    assert train.git("rev-parse", "feat-1") == local
+    assert "the local branch feat-1 was left as it is, and is now behind origin/feat-1" in (
+        result.stdout
+    )
+    if checked_out:
+        assert train.git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree) == "feat-1"
+        assert train.git("status", "--porcelain", cwd=worktree) == ""
+    assert train.git("branch", "--list", "merge-train/*") == ""
+
+
+def test_what_a_killed_train_left_behind_doesnt_stop_the_next(train: Train) -> None:
+    train.prs(p1={"behind": [1]})
+    left = train.repo / "target" / "merge-train" / "pr-1"
+    left.parent.mkdir(parents=True)
+    train.git("worktree", "add", "-q", "-b", "merge-train/pr-1", str(left), "main")
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["update-branch 1", "merge 1"]
+    assert train.git("branch", "--list", "merge-train/*") == ""
+    assert "merge-train" not in train.git("worktree", "list")
 
 
 def test_without_a_worktree_it_uses_a_temporary_one_on_disk_and_removes_it(train: Train) -> None:
@@ -1099,19 +1145,6 @@ def test_the_workspace_is_cleaned_in_a_shared_target_before_each_rebase_and_only
         assert call.endswith(f"target={shared}")
 
 
-def test_without_a_shared_target_and_in_the_branches_own_worktree_nothing_is_cleaned(
-    train: Train, tmp_path: Path
-) -> None:
-    head = train.branch("feat-1")
-    worktree = tmp_path / "wt"
-    train.git("worktree", "add", "-q", str(worktree), "feat-1")
-    train.env.pop("CARGO_TARGET_DIR", None)
-    train.prs(p1={"branch": "feat-1", "head": head, "behind": [1]})
-    result = train.run("1")
-    assert result.returncode == 0, result.stderr
-    assert _cleans(train) == []
-
-
 def test_in_a_temporary_worktree_the_default_shared_target_is_cleaned(train: Train) -> None:
     """The temporary worktree is removed after the rebase, so what it built in
     `target/` has to go before the next one builds there."""
@@ -1141,9 +1174,14 @@ def test_a_branch_with_no_local_copy_is_fetched_and_the_copy_removed(train: Trai
     assert result.returncode == 0, result.stderr
     assert train.recipes() == ["update-branch 1", "merge 1"]
     assert train.git("branch", "--list", "feat-1") == ""
+    assert train.git("branch", "--list", "merge-train/*") == ""
 
 
-def test_a_rebase_already_under_way_is_left_alone(train: Train, tmp_path: Path) -> None:
+def test_a_rebase_someone_has_under_way_in_their_worktree_is_left_alone(
+    train: Train, tmp_path: Path
+) -> None:
+    """Their worktree has the PR's branch mid-rebase. The train doesn't need that
+    branch: it rebases what the remote has, and leaves their rebase where it is."""
     head = train.branch("feat-1", "f.txt", "theirs\n")
     (train.repo / "f.txt").write_text("main moved\n", encoding="utf-8")
     train.git("add", "f.txt")
@@ -1153,11 +1191,8 @@ def test_a_rebase_already_under_way_is_left_alone(train: Train, tmp_path: Path) 
     train.git("rebase", "main", cwd=worktree, check=False)
     train.prs(p1={"branch": "feat-1", "head": head, "behind": [1]})
     result = train.run("1")
-    assert result.returncode == 1
-    # Git lists a worktree mid-rebase as detached, and refuses a second checkout.
-    assert "stopped at #1" in result.stderr
-    assert "already used by worktree" in result.stderr
-    assert train.recipes() == []
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["update-branch 1", "merge 1"]
     assert "rebase in progress" in train.git("status", cwd=worktree)
 
 

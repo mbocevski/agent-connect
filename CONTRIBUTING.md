@@ -75,9 +75,14 @@ it, the scan still runs on the PR and the push to `main` is scanned. The train
 stops at the first PR with a conflict, a failed check, a timeout, a refusal,
 or (with a queue) a failed run of the queue's (the PR leaves the queue; the
 message links that run), says which and why, and doesn't start the ones after
-it. It adds no way around a gate. Without a queue the rebase runs in the
-worktree that has the PR's branch, or in a temporary one under `target/` when
-none does, so run it where your signing key is unlocked, and expect the
+it. It adds no way around a gate. Without a queue the rebase runs in a
+temporary worktree under `target/`, on a branch of the train's own
+(`merge-train/pr-<n>`) made from the head the remote has, and is pushed from
+there to the PR's branch. A local branch named like the PR's, and a worktree
+that has it checked out, are never used or changed: after the train's push that
+branch is behind the remote, and the train says so. (`just update-branch` takes
+a branch that tracks the PR's remote branch under another name for this.) Run
+the train as the user whose signing key is unlocked, and expect the
 `pre-push` hook's test run for each PR it rebases (with a shared cargo target,
 `CARGO_TARGET_DIR`, it first cleans the workspace's own artifacts there, so the
 tests never run a binary that another checkout built, perhaps one that has since

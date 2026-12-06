@@ -181,6 +181,81 @@ def test_refuses_when_on_another_branch(repo: Env) -> None:
     assert "git switch feat" in result.stderr
 
 
+def test_refuses_a_branch_under_another_name_that_tracks_something_else(repo: Env) -> None:
+    repo.git("switch", "-q", "-c", "other", "--track", "origin/main")
+    result = repo.run()
+    assert result.returncode != 0
+    assert "doesn't track origin/feat" in result.stderr
+
+
+def test_refuses_a_detached_checkout_of_the_prs_head(repo: Env) -> None:
+    repo.git("switch", "-q", "--detach", "origin/feat")
+    result = repo.run()
+    assert result.returncode != 0
+    assert "doesn't track origin/feat" in result.stderr
+
+
+def test_a_tracking_branch_that_lacks_remote_commits_is_refused_too(
+    repo: Env, tmp_path: Path
+) -> None:
+    """The guard against overwriting commits the checkout hasn't got holds for a
+    branch under another name as for the PR's own."""
+    repo.git("switch", "-q", "-c", "mine", "--track", "origin/feat")
+    other = tmp_path / "other"
+    subprocess.run(
+        ["git", "clone", "-q", "-b", "feat", str(repo.origin), str(other)],
+        env=repo.env,
+        check=True,
+        capture_output=True,
+    )
+    repo.commit("theirs.txt", cwd=other)
+    repo.git("push", "-q", "origin", "feat", cwd=other)
+    before = repo.git("ls-remote", "origin", "refs/heads/feat")
+    result = repo.run()
+    assert result.returncode != 0
+    assert "pull them first" in result.stderr
+    assert repo.git("ls-remote", "origin", "refs/heads/feat") == before
+
+
+@needs_gpg
+def test_a_branch_under_another_name_that_tracks_the_prs_branch_is_rebased_and_pushed(
+    repo: Env,
+) -> None:
+    """The merge train rebases on a branch of its own, so that it never touches
+    the branch someone is working on."""
+    _advance_main(repo, "main1.txt")
+    repo.git("switch", "-q", "-c", "merge-train/pr-7", "--track", "origin/feat")
+    local_feat = repo.git("rev-parse", "feat")
+    before = repo.git("rev-parse", "origin/feat")
+    result = repo.run()
+    assert result.returncode == 0, result.stderr
+    after = repo.git("ls-remote", "origin", "refs/heads/feat").split()[0]
+    assert after != before
+    assert after == repo.git("rev-parse", "HEAD")
+    assert repo.git("merge-base", "origin/main", "HEAD") == repo.git("rev-parse", "origin/main")
+    assert set(_statuses(repo)) <= {"G", "U"}
+    # The branch named like the PR's is not touched, and no note is left behind.
+    assert repo.git("rev-parse", "feat") == local_feat
+    assert "updateBranchRemoteTip" not in repo.git("config", "--list")
+
+
+@needs_gpg
+def test_a_stopped_rebase_is_noted_on_the_branch_in_use_not_on_the_prs_name(repo: Env) -> None:
+    repo.git("switch", "-q", "main")
+    repo.commit("clash.txt", "main\n")
+    repo.git("push", "-q", "origin", "main")
+    repo.git("switch", "-q", "feat")
+    repo.commit("clash.txt", "feat\n")
+    repo.git("push", "-q", "origin", "feat")
+    repo.git("switch", "-q", "-c", "merge-train/pr-7", "--track", "origin/feat")
+    result = repo.run()
+    assert result.returncode != 0
+    assert "git rebase --continue" in result.stderr
+    config = repo.git("config", "--list")
+    assert "branch.merge-train/pr-7.updatebranchremotetip=" in config
+    assert "branch.feat.updatebranchremotetip" not in config
+
+
 def test_refuses_dirty_tree(repo: Env) -> None:
     (repo.work / "feat1.txt").write_text("changed\n", encoding="utf-8")
     result = repo.run()
