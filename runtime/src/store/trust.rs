@@ -697,13 +697,16 @@ pub fn budget_take(
             Some(r) if int(&r[0], "tier_budgets.day")? == day => int(&r[1], "tier_budgets.used")?,
             _ => 0,
         };
-        if now + amount > *limit {
+        // Saturating: a stored sum near the top can't wrap round below the
+        // limit.
+        let sum = now.saturating_add(*amount);
+        if sum > *limit {
             return Ok(false);
         }
         // A key named twice keeps its last sum, as the Python's dict does.
         match used.iter_mut().find(|(k, _)| k == key) {
-            Some(entry) => entry.1 = now + amount,
-            None => used.push((key.clone(), now + amount)),
+            Some(entry) => entry.1 = sum,
+            None => used.push((key.clone(), sum)),
         }
     }
     for (key, value) in used {
