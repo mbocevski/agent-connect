@@ -78,4 +78,10 @@ done < <(git rev-list --reverse "refs/remotes/origin/main..HEAD")
 [[ -n "$first" ]] || first="$(git rev-parse HEAD)"
 title="$(git log -1 --format=%s "$first")"
 body="$(git log -1 --format=%b "$first")"
-gh pr create --title "$title" --body "$body" --base main --head "$branch" ${label_args[@]+"${label_args[@]}"}
+# A release PR goes into its release branch (scripts/release-branch.sh makes
+# both); everything else into main.
+base="main"
+if [[ "$branch" =~ ^release-prep/([0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?)$ ]]; then
+    base="release/${BASH_REMATCH[1]}"
+fi
+gh pr create --title "$title" --body "$body" --base "$base" --head "$branch" ${label_args[@]+"${label_args[@]}"}
