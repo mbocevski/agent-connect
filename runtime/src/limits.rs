@@ -471,15 +471,15 @@ fn python_canonical(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
-            (Some(i), _, _) => {
+        // A JSON number is an i64, a u64 or an f64 (serde_json keeps no other).
+        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => {
                 let _ = write!(out, "{i}");
             }
-            (None, Some(u), _) => {
+            (None, Some(u)) => {
                 let _ = write!(out, "{u}");
             }
-            (None, None, Some(f)) => out.push_str(&python_float(f)),
-            _ => out.push_str("null"),
+            (None, None) => out.push_str(&python_float(n.as_f64().unwrap_or_default())),
         },
         Value::String(s) => python_string(s, out),
         Value::Array(list) => {
@@ -775,14 +775,11 @@ impl RateLimiter {
             .map(|(k, _)| k.clone())
             .collect();
         for key in stale {
-            if let Some((_, stamp)) = self.seen.remove(&key) {
-                self.order.remove(&stamp);
-            }
+            self.forget(&key);
         }
-        while self.seen.len() > self.max_keys {
-            let Some((_, key)) = self.order.pop_first() else {
-                break;
-            };
+        while self.seen.len() > self.max_keys
+            && let Some((_, key)) = self.order.pop_first()
+        {
             self.seen.remove(&key);
         }
         self.sweep_at = SWEEP_FLOOR.max(2 * self.seen.len());
@@ -797,9 +794,14 @@ impl RateLimiter {
             .cloned()
             .collect();
         for key in keys {
-            if let Some((_, stamp)) = self.seen.remove(&key) {
-                self.order.remove(&stamp);
-            }
+            self.forget(&key);
+        }
+    }
+
+    /// Drop the window under `key`, if there is one.
+    fn forget(&mut self, key: &Key) {
+        if let Some((_, stamp)) = self.seen.remove(key) {
+            self.order.remove(&stamp);
         }
     }
 
@@ -836,9 +838,12 @@ impl RateLimiter {
             return false;
         }
         for (key, _) in windows {
-            if let Some((times, _)) = self.seen.get_mut(key) {
-                times.push_back(now);
-            }
+            // `count` made the window above.
+            self.seen
+                .entry(key.clone())
+                .or_insert_with(|| (VecDeque::new(), 0))
+                .0
+                .push_back(now);
         }
         true
     }
