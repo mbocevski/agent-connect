@@ -30,6 +30,8 @@ pub(super) struct EventsState {
     wake: Notify,
     /// Something changed (`_pulse`), for the node's own checks.
     pulses: AtomicU64,
+    /// The events worker's wake-ups, for the node's own checks.
+    wakes: AtomicU64,
 }
 
 impl EventsState {
@@ -39,6 +41,7 @@ impl EventsState {
             rng,
             wake: Notify::new(),
             pulses: AtomicU64::new(0),
+            wakes: AtomicU64::new(0),
         }
     }
 }
@@ -74,6 +77,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         )
     }
 
+    /// How many times the events worker was woken.
+    #[must_use]
+    pub fn event_wakes(&self) -> u64 {
+        self.events.wakes.load(Ordering::SeqCst)
+    }
+
     /// How many times something changed (`_pulse`).
     #[must_use]
     pub fn pulses(&self) -> u64 {
@@ -96,9 +105,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for Node<T, M> {
         let Some(group_id) = group_id else {
             return Ok(false);
         };
+        // A group with no row (gone) is hidden: fail closed.
         Ok(self
             .group_flags(group_id)?
-            .is_some_and(|(hidden, tier)| hidden || tier))
+            .is_none_or(|(hidden, tier)| hidden || tier))
     }
 
     fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
@@ -133,6 +143,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for Node<T, M> {
     }
 
     fn wake_events(&self) {
+        self.events.wakes.fetch_add(1, Ordering::SeqCst);
         self.events.wake.notify_one();
     }
 

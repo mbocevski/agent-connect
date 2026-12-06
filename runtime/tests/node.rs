@@ -595,10 +595,29 @@ async fn the_node_records_its_events_in_the_store() {
     Dispatching::emit(&node, &group, "relay_misbehaviour", "c-1", data.clone())
         .await
         .unwrap();
-    // Raised again (after a crash, say): the same id, recorded once.
+    assert_eq!(node.event_wakes(), 2, "recorded, then queued");
+    // Raised again (after a crash, say): the same id, recorded once, and
+    // the events worker told again while no adapter has it.
     Dispatching::emit(&node, &group, "relay_misbehaviour", "c-1", data.clone())
         .await
         .unwrap();
+    assert_eq!(node.event_wakes(), 4);
+    // Once the adapters have it, raising it again tells nobody.
+    let c1 = id(Some(&group), "relay_misbehaviour", Some("c-1"), &data);
+    store()
+        .store()
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE events SET notified = 1 WHERE event_id = ?",
+                &[SqlValue::Text(c1.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    Dispatching::emit(&node, &group, "relay_misbehaviour", "c-1", data.clone())
+        .await
+        .unwrap();
+    assert_eq!(node.event_wakes(), 4);
     assert_eq!(node.pulses(), 0);
     // The human's alone: marked notified at once.
     let human = HUMAN_EVENTS[0];
@@ -648,17 +667,22 @@ async fn the_node_records_its_events_in_the_store() {
         .unwrap();
     node.emit_event(Some(&group), "relay_misbehaviour", Some("c-6"), &data)
         .unwrap();
+    // A group whose row is gone: hidden from every agent (fails closed).
+    let gone = Some("Z29uZQ");
+    node.emit_event(gone, "relay_misbehaviour", Some("c-7"), &data)
+        .unwrap();
 
     let (g, kind) = (Some(group.as_str()), "relay_misbehaviour");
     assert_eq!(
         events()[before..],
         [
-            row(g, kind, Some("c-1"), [true, false, false]),
+            row(g, kind, Some("c-1"), [true, false, true]),
             row(g, human, Some("c-2"), [false, false, true]),
             row(None, kind, None, [true, false, false]),
             row(g, kind, Some("c-3"), [false, false, true]),
             row(g, kind, Some("c-5"), [false, true, false]),
             row(g, kind, Some("c-6"), [false, false, true]),
+            row(gone, kind, Some("c-7"), [false, false, true]),
         ]
     );
     node.stop().await;
