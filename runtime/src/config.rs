@@ -408,7 +408,7 @@ fn abspath(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 out.pop();
             }
-            Component::CurDir => {}
+            // No `.` is left: the path is absolute, and its components drop them.
             c => out.push(c),
         }
     }

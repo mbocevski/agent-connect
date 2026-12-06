@@ -99,3 +99,32 @@ pub fn transcript_purge(tx: &mut dyn Tx, group_id: &str, before: i64) -> Result<
     tx.execute("DELETE FROM transcript_bytes WHERE bytes <= 0", &[])
         .map(drop)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{Executed, Rows};
+
+    /// A transaction that answers every query with the same rows.
+    struct Canned(Rows);
+
+    impl Tx for Canned {
+        fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Rows, StorageError> {
+            Ok(self.0.clone())
+        }
+
+        fn execute(&mut self, _sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
+            Ok(Executed {
+                changes: 0,
+                last_insert_rowid: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn a_purge_with_no_total_row_drops_nothing_and_a_bad_total_is_refused() {
+        assert!(transcript_purge(&mut Canned(vec![]), "g", 0).is_ok());
+        let bad = vec![vec![SqlValue::Text("many".into())]];
+        assert!(transcript_purge(&mut Canned(bad), "g", 0).is_err());
+    }
+}

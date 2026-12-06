@@ -836,3 +836,17 @@ fn a_sender_override_of_no_limit_changes_no_limit() {
     let s = Settings::default().merged(&obj(json!({"senders": {ALICE: {"frame_text": false}}})));
     assert_eq!(s.limits(Some(ALICE)), Limits::default());
 }
+
+#[test]
+fn replacing_an_unknown_knob_changes_nothing() {
+    let settings = Settings::default();
+    assert_eq!(
+        settings.clone().replaced("no_such_knob", json!(1)),
+        settings
+    );
+    let changed = settings
+        .clone()
+        .replaced("require_approval", json!("inbound"));
+    assert_eq!(changed.get("require_approval"), Some(&json!("inbound")));
+    assert_ne!(changed, settings);
+}
