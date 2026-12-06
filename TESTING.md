@@ -79,9 +79,13 @@ doesn't start the heavy jobs.
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
 
-**Python versions.** The `python` job runs on 3.12, 3.13, 3.14 and 3.15.
-Coverage, with its gate and ratchet, is measured on 3.14 only (`just cov-py`);
-the others run the same tests without it (`just test-py`).
+**Python versions.** The `python` job runs on 3.12 and 3.14 in a pull
+request, and on 3.12, 3.13, 3.14 and 3.15 on `main` (and any other run that
+isn't a pull request's), so a failure particular to 3.13 or 3.15 shows after
+the merge. Coverage, with its gate and ratchet, is measured on 3.14 only
+(`just cov-py`); the others run the same tests without it (`just test-py`).
+The required check is `ci-ok`, which judges the `python` job as a whole, so no
+check waits for a version a pull request doesn't run.
 
 CI's `lint` job runs every hook and reports all that fail, also where the
 hook config stops a local run at the first.

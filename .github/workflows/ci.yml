@@ -196,7 +196,9 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        python: ["3.12", "3.13", "3.14", "3.15"]
+        # A pull request runs the oldest version and the one that measures
+        # coverage; every other run (a push to `main` above all) runs all four.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12", "3.14"]' || '["3.12", "3.13", "3.14", "3.15"]') }}
     env:
       UV_PYTHON: ${{ matrix.python }}
     steps:

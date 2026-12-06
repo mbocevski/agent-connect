@@ -3,6 +3,7 @@ runs stop early (TESTING.md)."""
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -18,9 +19,48 @@ def _text(name: str) -> str:
     return (WORKFLOWS / name).read_text(encoding="utf-8")
 
 
+def _python_job() -> str:
+    return _text("ci.yml").split("\n  python:\n", 1)[1].split("\n  quick-checks:", 1)[0]
+
+
+def test_a_pull_request_runs_two_pythons_and_every_other_run_all_four() -> None:
+    (matrix,) = re.findall(r"^ +python: (\$\{\{.*\}\})$", _python_job(), re.MULTILINE)
+    chosen = re.fullmatch(
+        r"\$\{\{ fromJSON\(github\.event_name == 'pull_request'"
+        r" && '(\[.*?\])' \|\| '(\[.*?\])'\) \}\}",
+        matrix,
+    )
+    assert chosen is not None, matrix
+    pull_request, otherwise = (json.loads(chosen[n]) for n in (1, 2))
+    assert pull_request == ["3.12", "3.14"]
+    assert otherwise == ["3.12", "3.13", "3.14", "3.15"]
+
+
+def test_no_required_check_names_a_version_a_pull_request_may_not_run() -> None:
+    """``ci-ok`` judges the ``python`` job as a whole; a required check naming
+    one of its versions would wait for ever where that version doesn't run."""
+    required = [
+        line
+        for line in (WORKFLOWS.parent / "required-checks.txt").read_text("utf-8").splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert required == ["ci-ok"]
+    ci = _text("ci.yml")
+    ruleset = json.loads((WORKFLOWS.parent / "rulesets" / "main.json").read_text("utf-8"))
+    contexts = [
+        check["context"]
+        for rule in ruleset["rules"]
+        if rule["type"] == "required_status_checks"
+        for check in rule["parameters"]["required_status_checks"]
+    ]
+    assert contexts == ["ci-ok"]
+    needs = re.search(r"\n  ci-ok:\n(?:.*\n)*?    needs: \[(.*)\]\n", ci)
+    assert needs is not None
+    assert "python" in needs[1].split(", ")
+
+
 def test_coverage_is_measured_on_one_python_version_and_the_others_only_test() -> None:
     job = _text("ci.yml").split("\n  python:\n", 1)[1].split("\n  quick-checks:", 1)[0]
-    assert 'python: ["3.12", "3.13", "3.14", "3.15"]' in job
     assert "- if: matrix.python == '3.14'\n        run: just cov-py\n" in job
     assert "- if: matrix.python != '3.14'\n        run: just test-py\n" in job
 
