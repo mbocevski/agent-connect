@@ -104,6 +104,7 @@ pub mod attempts;
 pub mod doors;
 pub mod events;
 pub mod floor;
+pub mod held;
 pub mod inbox;
 pub mod introductions;
 pub mod invites;

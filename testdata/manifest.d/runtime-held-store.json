@@ -1,0 +1,4 @@
+{
+  "description": "The Python store's held-message and safety calls (agentconnect.store: add_held, held, held_items, set_held_status, held_load, safety_overrides and set_safety_overrides) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3, over two groups, three senders (one with a non-ASCII identity) and three instances: items held in and out (an outbound one with its queued send, nested and in key order), held again under a hold id already stored, decided once (a second decision answers false) in every status, and overrides set, replaced and cleared (an empty set deletes the row): each call's arguments and answer, and every 20 calls the rows of held and group_safety as stored. Written by scripts/gen_held_vectors.py and recomputed by daemon/tests/test_held_vectors.py; the Rust store replays it (runtime/tests/held_store_vectors.rs).",
+  "suites": ["rust", "python"]
+}
