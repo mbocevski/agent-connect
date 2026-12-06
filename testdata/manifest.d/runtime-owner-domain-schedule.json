@@ -1,0 +1,7 @@
+{
+  "description": "Which owner domains the Python runtime's door owner fetches, and when (agentconnect.runtime.owner_domains.OwnerDomainChecks: allowed, due, next_due, fetch_due and the failure notice), for 150 seeded states of the standing rules (on or off, owner-domain or not, enabled or not), the open automatic connections, the knocks waiting on a domain, the last fetch of each domain and each fetch's outcome, through a stand-in store and engine around the real methods: the answers, the fetch table after, and each owner_domain_check_failed event with its id. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/owner_domain_schedule_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
