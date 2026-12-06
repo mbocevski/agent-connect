@@ -1,0 +1,7 @@
+{
+  "description": "One round of the Python runtime's listing manager (agentconnect.runtime.listing.ListingManager._round), case by case on a copy of the data-directory fixture, through the real methods around a stand-in engine whose relay and directory answer as each case's script says: the door registered (already registered, an expiry asked for an hour shorter, a full mailbox freed), signed or renewed, posted, and each answer (published, retried, landed after an unreadable answer, refused, a renewal stopped or retried). Each case's tables before and after, the calls made, the fresh doors from seeds, the events with their ids, the door keys kept, the close backoff, and the outcome or the API error; the limits and the refusal statuses. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/listing_rounds_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
