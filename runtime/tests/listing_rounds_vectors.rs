@@ -804,3 +804,104 @@ async fn a_withdrawal_waits_for_a_renewal_in_flight_and_wins() {
     assert_eq!(row.state, "withdrawn");
     assert_eq!(methods(&manager).len(), 5);
 }
+
+/// The worker case `name`, set up on a fresh copy of the fixture.
+fn worker_case(name: &str) -> (tempfile::TempDir, ListingManager<Host>) {
+    let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()
+        .clone();
+    let (dir, store) = open();
+    store
+        .transaction(|tx| {
+            restore(tx, &case["before"]);
+            Ok(())
+        })
+        .unwrap();
+    let manager = ListingManager::new(host(&case, &v["context"], store, None));
+    manager.load_doors().unwrap();
+    (dir, manager)
+}
+
+fn listing_row(
+    m: &ListingManager<Host>,
+    name: &str,
+) -> agentconnect_runtime::store::listings::ListingRow {
+    m.host()
+        .store
+        .transaction(|tx| listings::get(tx, "directory.example.org", name))
+        .unwrap()
+        .unwrap()
+}
+
+fn withdrawn_events(m: &ListingManager<Host>) -> usize {
+    let rows = m
+        .host()
+        .store
+        .transaction(|tx| {
+            tx.query(
+                "SELECT event_id FROM events WHERE type = 'listing_withdrawn'",
+                &[],
+            )
+        })
+        .unwrap();
+    rows.len()
+}
+
+/// A withdrawal whose event fails to record ends nothing: the row and its
+/// event roll back together, the request hears the failure, and the row
+/// stays `withdrawing`, so the worker's next pass sends it again and ends
+/// it, with one event.
+#[tokio::test]
+async fn a_withdrawal_whose_event_fails_to_record_is_not_taken_as_done() {
+    let (_dir, manager) = worker_case("withdraw");
+    let events_table = |sql: &str| {
+        let sql = sql.to_owned();
+        manager
+            .host()
+            .store
+            .transaction(move |tx| tx.execute(&sql, &[]).map(drop))
+            .unwrap();
+    };
+    events_table("ALTER TABLE events RENAME TO events_away");
+    let err = manager.withdraw(false, false).await.unwrap_err();
+    assert!(matches!(err, ListingError::Event(_)), "{err}");
+    events_table("ALTER TABLE events_away RENAME TO events");
+    let row = listing_row(&manager, "planner");
+    assert_eq!(row.state, "withdrawing");
+    assert_eq!(withdrawn_events(&manager), 0);
+    let sent = |m: &ListingManager<Host>| {
+        let calls = m.host().calls.lock().unwrap();
+        calls.iter().filter(|c| c[0] == "withdraw").count()
+    };
+    assert_eq!(sent(&manager), 1);
+    // The worker sends it again and ends it.
+    manager.step().await.unwrap();
+    assert_eq!(listing_row(&manager, "planner").state, "withdrawn");
+    assert_eq!(withdrawn_events(&manager), 1);
+    assert_eq!(sent(&manager), 2);
+}
+
+/// A withdrawal that can't be signed (a name the store holds but the core
+/// refuses) is an error for the request, and the row stays `withdrawing`.
+#[tokio::test]
+async fn a_withdrawal_that_cannot_be_signed_fails_and_stays_withdrawing() {
+    let (_dir, manager) = worker_case("withdraw");
+    manager
+        .host()
+        .store
+        .transaction(|tx| {
+            tx.execute("UPDATE listings SET name = 'Not A Name'", &[])
+                .map(drop)
+        })
+        .unwrap();
+    let err = manager.withdraw(false, false).await.unwrap_err();
+    assert!(matches!(err, ListingError::Core(_)), "{err}");
+    assert_eq!(listing_row(&manager, "Not A Name").state, "withdrawing");
+    assert_eq!(withdrawn_events(&manager), 0);
+}
