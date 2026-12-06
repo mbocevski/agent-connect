@@ -65,6 +65,18 @@ pub fn open_connection(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connec
     Connection::open_with_flags(path, flags)
 }
 
+/// Opens the SQLite connection `name` in the VFS `vfs`, after
+/// [`init_sqlite`]: how the browser reaches its files (ADR-011 phase 4a).
+///
+/// # Errors
+///
+/// rusqlite's error opening it.
+#[cfg(feature = "sqlite")]
+pub fn open_connection_in(name: &str, flags: OpenFlags, vfs: &str) -> rusqlite::Result<Connection> {
+    init_sqlite();
+    Connection::open_with_flags_and_vfs(name, flags, vfs)
+}
+
 /// Opens a private in-memory SQLite database, after [`init_sqlite`].
 ///
 /// # Errors

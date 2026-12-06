@@ -1025,8 +1025,7 @@ pub fn open_keyed(path: &Path, key: &DbKey, flags: OpenFlags) -> Result<Connecti
 /// SQLite fails.
 #[cfg(feature = "sqlite")]
 pub fn open_keyed_in(name: &str, vfs: &str, key: &DbKey, flags: OpenFlags) -> Result<Connection> {
-    crate::db::init_sqlite();
-    let conn = Connection::open_with_flags_and_vfs(name, flags, vfs).map_err(|e| {
+    let conn = crate::db::open_connection_in(name, flags, vfs).map_err(|e| {
         if e.sqlite_error_code() == Some(ErrorCode::CannotOpen) {
             Error::Storage(format!(
                 "no database {name} in {vfs}, or it can't be opened"
