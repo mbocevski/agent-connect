@@ -27,9 +27,10 @@ use agentconnect_core::listing::{
     E2eParams, ListingCard, ListingContent, ListingToken, SignedListing, Withdrawal,
 };
 use agentconnect_core::rng::Rng;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::plan::{self, Plan};
+use super::{Draft, DraftContext, Warning};
 use crate::backoff::Backoff;
 use crate::config::DirectoryConfig;
 use crate::directory::{DirectoryError, clean_detail};
@@ -135,6 +136,20 @@ pub trait ListingHost: Send + Sync {
         directory: &DirectoryConfig,
         withdrawal: &[u8],
     ) -> impl Future<Output = Result<Map<String, Value>, DirectoryError>> + Send;
+    /// How many groups this identity is an active member of (the
+    /// `identity_in_groups` warning).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn active_groups(&self) -> Result<usize, StorageError>;
+    /// Whether any standing rule is enabled (the
+    /// `listing_says_human_approves` warning).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn rules_enabled(&self) -> Result<bool, StorageError>;
     /// The random source of the worker's backoff after a failed pass.
     fn backoff_rng(&self) -> Rng;
     /// Resolves at `at` (Unix seconds on the runtime's clock): a deadline,
@@ -1266,6 +1281,138 @@ impl<H: ListingHost> ListingManager<H> {
                 }
             }
         }
+    }
+
+    // -- the human's publish --------------------------------------------
+
+    /// The human's publish (`publish`): the draft checked against what the
+    /// human approved (`content_sha256`), then, under the manager's lock, a
+    /// fresh door registered, the listing signed and posted. A directory
+    /// that doesn't answer is retried by the worker with the same bytes
+    /// (`retrying`); a refusal is an [`ApiError`] with the directory's code.
+    ///
+    /// The local API calls this for the human token only: an agent can't
+    /// publish.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`]: the draft's checks, `card_changed`, `listing_exists`,
+    /// and a refusal; the store's, the relay's, the core's and the
+    /// failpoints' failures.
+    pub async fn publish(&self, body: &Map<String, Value>) -> Result<Value> {
+        let identity = self.host.identity();
+        let ctx = DraftContext {
+            directories: self.host.directories(),
+            relay_host: self.host.relay_host(),
+            identity,
+            now: unsigned(self.now()),
+        };
+        let draft = super::draft(body, ctx)?;
+        let Some(sha) = body.get("content_sha256").and_then(Value::as_str) else {
+            return Err(
+                ApiError::new(400, "bad_request", "content_sha256 must be a string").into(),
+            );
+        };
+        if sha != draft.sha256() {
+            let message =
+                "the card, the token or the directory changed since it was shown; preview again";
+            return Err(ApiError::new(409, "card_changed", message).into());
+        }
+        let (row, outcome) = {
+            let _pass = self.lock.lock().await;
+            let all = self.store().transaction(|tx| listings::all(tx))?;
+            super::single(&all, &draft)?;
+            let row = self.begin(&draft).await?;
+            let outcome = self.round_locked(&row, true).await?;
+            (self.refresh(&row)?, outcome)
+        };
+        self.wake();
+        let doors = self.doors_of(Some(&row.directory), Some(&row.name))?;
+        let door = doors
+            .iter()
+            .rev()
+            .find(|d| d.state == "current" || PENDING_DOOR.contains(&d.state.as_str()));
+        let retrying = outcome == Outcome::Retrying;
+        let warnings = super::warnings(
+            self.host.active_groups()?,
+            self.host.rules_enabled()?,
+            &draft,
+            unsigned(self.now()),
+        );
+        Ok(json!({
+            "directory": row.directory,
+            "name": row.name,
+            "url": plan::url(&row),
+            "seq": if retrying { row.max_signed_seq } else { row.seq },
+            "state": row.state,
+            "door_expires_at": door.map(|d| d.expires_at),
+            "renews_at": row.next_renewal_at,
+            "token_expires_at": row.token_expires_at,
+            "owner_domain": row.owner_domain,
+            "owner_state": row.owner_state,
+            "warnings": warnings.iter().map(Warning::to_json).collect::<Vec<_>>(),
+            "retrying": retrying,
+        }))
+    }
+
+    /// Record the approved text and token as `publishing`, with the state
+    /// to go back to if this publish fails (`_begin`); a door still waiting
+    /// from an earlier attempt is closed.
+    async fn begin(&self, draft: &Draft) -> Result<ListingRow> {
+        let (host, name, now) = (draft.entry.host.as_str(), draft.name.as_str(), self.now());
+        let prev = self
+            .store()
+            .transaction(|tx| listings::get(tx, host, name))?;
+        let stale: Vec<DoorRow> = self
+            .doors_of(Some(host), Some(name))?
+            .into_iter()
+            .filter(|d| PENDING_DOOR.contains(&d.state.as_str()))
+            .collect();
+        let token = String::from_utf8_lossy(&draft.token).into_owned();
+        let (restore_state, restore_renewal_at) = match &prev {
+            // A republish over a retry keeps what the retry would go back to.
+            Some(p) if p.state == "publishing" => (p.restore_state.clone(), p.restore_renewal_at),
+            Some(p) => (Some(p.state.clone()), p.next_renewal_at),
+            None => (Some("refused".to_owned()), None),
+        };
+        let token_warned = match &prev {
+            Some(p) if p.token == token => p.token_warned,
+            _ => 0,
+        };
+        let row = ListingRow {
+            directory: host.to_owned(),
+            name: name.to_owned(),
+            state: "publishing".into(),
+            content: String::from_utf8_lossy(&draft.content).into_owned(),
+            token,
+            token_expires_at: signed(draft.token_info.grant.expires_at),
+            owner_domain: draft.owner_domain.clone(),
+            pending: None,
+            pending_door: None,
+            next_renewal_at: None,
+            retry_at: None,
+            attempts: 0,
+            failing_since: None,
+            last_error: None,
+            token_warned,
+            restore_state,
+            restore_renewal_at,
+            created_at: prev.as_ref().map_or(now, |p| p.created_at),
+            updated_at: now,
+            // What the row had, or nothing yet.
+            seq: prev.as_ref().map_or(0, |p| p.seq),
+            max_signed_seq: prev.as_ref().map_or(0, |p| p.max_signed_seq),
+            published: prev.as_ref().and_then(|p| p.published.clone()),
+            published_sha256: prev.as_ref().and_then(|p| p.published_sha256.clone()),
+            published_at: prev.as_ref().and_then(|p| p.published_at),
+            owner_state: prev.as_ref().and_then(|p| p.owner_state.clone()),
+            stale_since: prev.as_ref().and_then(|p| p.stale_since),
+        };
+        self.store().transaction(|tx| listings::put(tx, &row))?;
+        for door in &stale {
+            self.close_door(door).await?;
+        }
+        self.refresh(&row)
     }
 }
 
