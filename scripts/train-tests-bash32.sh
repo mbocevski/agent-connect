@@ -1,5 +1,6 @@
 #!/bin/sh
-# The merge train's tests under bash 3.2, run inside the official bash 3.2 image.
+# The merge train's tests, and the suite lock's, under bash 3.2, run inside the
+# official bash 3.2 image.
 #
 # The train's scripts have to work with the bash that macOS still ships, 3.2:
 # no associative arrays, and an empty array is an unbound variable under
@@ -7,6 +8,11 @@
 # third of the macOS job's Python time, so they are skipped on macOS and run
 # here instead, on Linux with that bash first on PATH. CI runs this as the
 # `train-tests` job, which the required check waits for.
+#
+# The suite lock's script (scripts/suite-lock.sh) runs in every contributor's
+# pre-push hook, so it has to work with that bash too. Its tests run on macOS
+# as well, but nearly all of them need `flock`, which macOS doesn't have, so
+# this is where they run under bash 3.2. The image's flock is BusyBox's.
 #
 # A run that skips these tests must not pass: this is the one place they run.
 # So the script fails when a tool the tests need is missing (they skip
@@ -37,8 +43,8 @@ if command -v apk >/dev/null 2>&1; then
     git config --global --add safe.directory "$root"
 fi
 
-# What the tests need. Without one of them they skip themselves, all of them.
-for tool in git jq bash python3 uv; do
+# What the tests need. Without one of them a test file skips its tests.
+for tool in git jq bash python3 uv flock; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "train-tests: $tool is missing, and without it the tests would be skipped" >&2
         exit 1
@@ -69,6 +75,7 @@ report="$(mktemp)"
 python3 -m pytest -q -n 4 -p no:cacheprovider -rs --junit-xml="$report" \
     scripts/tests/test_merge_train.py \
     scripts/tests/test_merge_train_direct.py \
-    scripts/tests/test_merge_train_batch.py
+    scripts/tests/test_merge_train_batch.py \
+    scripts/tests/test_suite_lock.py
 python3 scripts/junit_all_ran.py "$report"
 echo "train-tests: every test ran, none was skipped"
