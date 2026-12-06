@@ -1041,8 +1041,9 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     }
     assert_eq!(node.acks_sent(), 1, "the effects' frame waits unacked");
     assert_eq!(inbox(), SqlValue::Integer(0));
-    // Its effects stopped at the fork watch (porter3's port) and rolled
-    // back whole: the message counted toward the key update was not kept.
+    // Its effects went past the fork watch and stopped at the messages the
+    // daemon keeps to itself (their ports), and rolled back whole: the
+    // message counted toward the key update was not kept.
     let counted = databases
         .store()
         .transaction(|tx| {
@@ -1057,7 +1058,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         r.event == "not_ported"
             && r.fields
                 .iter()
-                .any(|(k, v)| k == "owner" && v == "forks: porter3")
+                .any(|(k, v)| k == "owner" && v == "daemon_only: introductions, succession, SAS")
     }));
 
     // The checks before the core would mark the group out of sync after
@@ -1169,6 +1170,29 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
             SqlValue::Text("dropped".into())
         ]]
     );
+    // A relay naming a watched survivor as the sender of another member's
+    // message can't end the fork watch: the core refuses the envelope's
+    // sender before any effect, so the watch is as it was.
+    let watch_key = agentconnect_runtime::forkwatch::key(&group_id);
+    let watched = format!(
+        r#"{{"alerted": false, "epoch": {epoch}, "since": 0, "survivors": {{"mb-survivor": null}}}}"#
+    );
+    databases
+        .store()
+        .transaction(|tx| agentconnect_runtime::store::kv::set(tx, &watch_key, &watched))
+        .unwrap();
+    let forged = group.seal(&peer, &inner).unwrap();
+    let acks = node.acks_sent();
+    node.handle_env(&env("m-forged", "mb-survivor", &forged))
+        .await
+        .unwrap();
+    let kept = databases
+        .store()
+        .transaction(|tx| agentconnect_runtime::store::kv::get(tx, &watch_key))
+        .unwrap();
+    assert_eq!(kept.as_deref(), Some(watched.as_str()));
+    assert_eq!(node.acks_sent(), acks + 1, "refused and acked");
+
     // Settling a group that ended deletes it from the core.
     agentconnect_runtime::settle::Settle::delete_group(&node, &gid).unwrap();
     assert!(

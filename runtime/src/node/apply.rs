@@ -13,14 +13,15 @@
 //! events worker once it commits; the delivery workers are woken then.
 //!
 //! What the node doesn't run yet fails closed, each naming its port, so the
-//! transaction rolls back and the message waits unacked: the fork watch's
-//! `heard` and the floor (porter3), a message the daemon keeps to itself
+//! transaction rolls back and the message waits unacked: the floor
+//! (porter3), a message the daemon keeps to itself
 //! (`daemon_only`: introductions and succession votes, the implementer; the
 //! SAS ceremony, porter3), the delivery and its decision, the audit, the
 //! violations and the transcript (N3b), a hold (porter3), the loop guard
 //! and what a commit, a removal or a leave proposal does to the groups
 //! (porter2).
 
+use std::cell::RefMut;
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -33,12 +34,14 @@ use super::tx::InTx;
 use crate::commit::own_confirmed_key;
 use crate::effects::{self, Effects};
 use crate::envelope;
+use crate::forkwatch::{self, ForkHost};
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::make::Made;
+use crate::platform::{StorageError, Tx};
 use crate::platform::{Timer, Transport};
 use crate::policy::Decision;
 use crate::pyjson::Json;
-use crate::store::{inbox, kv, membership};
+use crate::store::{MemberRow, inbox, kv, members, membership};
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -101,9 +104,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
             .stored(|tx| membership::bump_messages(tx, self.group_id))
     }
 
-    /// The fork watch (`forks.heard`): porter3.
-    fn heard<'a>(&'a self, _: &'a str, _: u64, _: bool) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("forks: porter3")))
+    /// The fork watch hears the message's sender in its epoch
+    /// (`forks.heard`), over the message's transaction: the watch's row and
+    /// any `relay_misbehaviour` it raises commit with the effects. The
+    /// mailbox is the core-verified MLS sender's, from the event, never the
+    /// envelope's.
+    fn heard<'a>(
+        &'a self,
+        mailbox_id: &'a str,
+        epoch: u64,
+        replayed: bool,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let mut forks = Forks {
+            t: self.t,
+            tx: self.t.lend(),
+            mailbox: self.t.node.mailbox(),
+        };
+        let heard = forkwatch::heard(&mut forks, self.group_id, mailbox_id, epoch, replayed)
+            .map_err(|e| fork_failure(self.group_id, &e));
+        ready(heard)
     }
 
     /// Never answered "not the daemon's" until each kind's port lands: an
@@ -187,6 +206,66 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// A leave proposal: porter2.
     fn leave_proposed<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
         ready(Err(not_ported("groups: porter2")))
+    }
+}
+
+/// The fork watch's host over the message's transaction, lent whole.
+struct Forks<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    tx: RefMut<'b, &'a mut dyn Tx>,
+    mailbox: String,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> ForkHost for Forks<'_, '_, T, M> {
+    fn tx(&mut self) -> &mut dyn Tx {
+        &mut **self.tx
+    }
+
+    fn now(&self) -> i64 {
+        self.t.now_secs()
+    }
+
+    fn mailbox(&self) -> &str {
+        &self.mailbox
+    }
+
+    fn drained(&self) -> bool {
+        self.t.node.link_drained()
+    }
+
+    fn members(&mut self, group_id: &str) -> Result<Vec<MemberRow>, forkwatch::Error> {
+        members::of(&**self.tx, group_id).map_err(forkwatch::Error::Storage)
+    }
+
+    fn emit(
+        &mut self,
+        group_id: &str,
+        kind: &str,
+        cause: &str,
+        data: Json,
+    ) -> Result<(), forkwatch::Error> {
+        self.t
+            .emit_with(&mut **self.tx, Some(group_id), kind, Some(cause), &data)
+            .map_err(|f| forkwatch::Error::Storage(StorageError::Backend(f.reason)))
+    }
+}
+
+/// What a fork watch failure means for the message: a store failure is
+/// retried; a stored watch that isn't the Python's shape fails the message
+/// alone (never read as no watch).
+fn fork_failure(group_id: &str, e: &forkwatch::Error) -> Failure {
+    Failure {
+        kind: if e.transient() {
+            Kind::Transient
+        } else {
+            Kind::Fails
+        },
+        group_id: Some(group_id.to_owned()),
+        reason: if e.transient() {
+            "StorageError".into()
+        } else {
+            "ForkWatchState".into()
+        },
     }
 }
 
@@ -498,6 +577,51 @@ mod tests {
             wakes + 3,
             "recorded twice, handed on once"
         );
+    }
+
+    /// The fork watch hears a message's sender over its transaction: a
+    /// survivor heard in the watched epoch leaves the watch, committed with
+    /// the effects; a stored watch that isn't the Python's shape fails the
+    /// message alone, never read as no watch.
+    #[tokio::test]
+    async fn the_fork_watch_hears_over_the_messages_transaction() {
+        let (_dir, node, group) = node();
+        let watch = |text: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| kv::set(tx, &forkwatch::key(&group), text))
+                .unwrap();
+        };
+        watch(
+            r#"{"alerted": false, "epoch": 1, "since": 0, "survivors": {"mb-a": null, "mb-b": null}}"#,
+        );
+        node.apply("receive", &env(&group, "m-1"), |a| {
+            Some(
+                run_to_end(a.heard("mb-a", 1, false))
+                    .unwrap()
+                    .map(|()| "done".into()),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            query(&node, "SELECT value FROM kv WHERE key LIKE 'fork-watch/%'"),
+            [vec![SqlValue::Text(
+                r#"{"alerted": false, "epoch": 1, "since": 0, "survivors": {"mb-b": null}}"#.into()
+            )]]
+        );
+        watch("{}");
+        let failed = node
+            .apply("receive", &env(&group, "m-2"), |a| {
+                Some(
+                    run_to_end(a.heard("mb-b", 1, false))
+                        .unwrap()
+                        .map(|()| "done".into()),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Fails);
+        assert_eq!(failed.reason, "ForkWatchState");
     }
 
     /// A failure, or a body that would suspend, rolls the whole of it back:
