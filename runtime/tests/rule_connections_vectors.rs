@@ -482,3 +482,32 @@ fn a_lifetime_that_isnt_an_integer_is_refused() {
         assert!(got.is_err(), "{bad}: {got:?}");
     }
 }
+
+/// The tier's lifetime saturates too: a tier past `i64::MAX` from the
+/// approval is never.
+#[test]
+fn a_tier_lifetime_too_long_to_add_never_ends() {
+    let (_dir, h) = lifetime_host("{}");
+    *h.calls.lock().unwrap() = [json!(["tier_lifetime", ["g"], i64::MAX])].into();
+    let got = h
+        .store
+        .transaction(|tx| {
+            let c = trust::autos(tx, "g")?.remove("ac:v0:x").unwrap();
+            connections::ends_at(&h, tx, &c)
+        })
+        .unwrap();
+    assert_eq!(got, Some(i64::MAX));
+}
+
+/// Caps that aren't an object are the store's failure, never "no
+/// lifetime".
+#[test]
+fn caps_that_arent_an_object_are_refused() {
+    for bad in ["[]", "600", "\"caps\"", "null"] {
+        let (_dir, h) = lifetime_host(bad);
+        let got = h
+            .store
+            .transaction(|tx| connections::expiry(tx, "pinned", 1000));
+        assert!(got.is_err(), "{bad}: {got:?}");
+    }
+}
