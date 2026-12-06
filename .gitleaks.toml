@@ -21,14 +21,14 @@ paths = [
     '''^testdata/(instance-cert|invite-kdf|invite-urls|padding-vectors|relay-auth|sas-commit-reveal|listings|listing-tokens|withdrawals|owner-files|knocks|introductions|identity-export|join-requests)\.json$''',
 ]
 
-# The listing drafts', steps', rounds', worker's and publish's vectors hold
-# signed listing tokens, issued by a directory key and with token ids from the
-# seeds the files record (scripts/gen_discovery_vectors.py): test inputs, not
-# credentials.
+# The listing drafts', steps', rounds', worker's and publish's vectors, and the
+# knocker's lookups, hold signed listing tokens, issued by a directory key and
+# with token ids from the seeds the files record
+# (scripts/gen_discovery_vectors.py): test inputs, not credentials.
 [[allowlists]]
 description = "runtime listing vectors"
 paths = [
-    '''^testdata/runtime-(drafts|listing-plans|listing-rounds|listing-worker|listing-publish)\.json$''',
+    '''^testdata/runtime-(drafts|listing-plans|listing-rounds|listing-worker|listing-publish|knock-lookups)\.json$''',
 ]
 
 # The standing rules' store vectors hold the open rules' MAC key and the

@@ -17,7 +17,7 @@ use agentconnect_core::encoding::{b64_decode, hex};
 use agentconnect_core::listing::{MAX_LISTING_BYTES, MAX_OWNER_FILE_BYTES};
 use agentconnect_runtime::config::directory_url;
 use agentconnect_runtime::directory::{
-    DirectoryClient, DirectoryError, MAX_ANSWER_BYTES, REQUEST_TIMEOUT,
+    DirectoryClient, DirectoryError, MAX_ANSWER_BYTES, MAX_SEARCH_BYTES, REQUEST_TIMEOUT,
 };
 use agentconnect_runtime::ownerfile::{
     FETCH_TIMEOUT, HTTPS_PORT, OwnerFetch, fetch_owner_file, public_addresses,
@@ -237,6 +237,7 @@ async fn a_directory_is_dialled_as_the_python_dials_it() {
         let got = match case["call"].as_str().unwrap() {
             "publish" => client.publish(listing).await.map(Value::Object),
             "withdraw" => client.withdraw(listing).await.map(Value::Object),
+            "search" => client.search(Some("plan"), None).await.map(Value::Object),
             _ => client
                 .fetch_listing("alice")
                 .await
@@ -261,10 +262,10 @@ async fn a_directory_is_dialled_as_the_python_dials_it() {
             }
         }
         seen(&net, case);
-        let cap = if case["call"] == "fetch_listing" {
-            MAX_LISTING_BYTES
-        } else {
-            MAX_ANSWER_BYTES
+        let cap = match case["call"].as_str() {
+            Some("fetch_listing") => MAX_LISTING_BYTES,
+            Some("search") => MAX_SEARCH_BYTES,
+            _ => MAX_ANSWER_BYTES,
         };
         for r in net.requests() {
             assert_eq!(r.max_body, cap, "{case}");
