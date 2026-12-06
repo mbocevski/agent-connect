@@ -1,0 +1,7 @@
+{
+  "description": "GroupService's policy operations in agentconnect.runtime.groups (change_policy with its _dry_run, set_role including the drop-then-grant of a member that came back with a stale role, transfer_to, build_policy_commit including drop_roles leaving out members that came back, initial_policy over the core's real defaults, and _returned), the real methods and Engine._group_or_raise bound to a recording stand-in core client and store: 400 random cases (groups active, ended or unknown; random policies, present identities, departed_roles kv of each shape, stored members and their instances' joined epochs; the core's dry run passing or refusing with each error kind) and 8 scripted ones, including a re-grant where admins is null, and Python's == deciding unchanged (True == 1 == 1.0). Each case records every call in order with its arguments (the canonical policy dry-run and built, each queued commit) and the answer: the result, the refusal's code and message, or the core's failure. Written by scripts/gen_group_vectors.py and recomputed by daemon/tests/test_group_vectors.py; the Rust runtime checks it (runtime/tests/group_policy_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

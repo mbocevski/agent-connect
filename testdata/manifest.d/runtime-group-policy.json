@@ -1,0 +1,7 @@
+{
+  "description": "The group policy's arithmetic in agentconnect.runtime.groups: policy_changes over 150 random requests (known, unknown and no fields, max_agent_turns, floor with and without floor_pinned), planned_policy over 500 random policies (every field, admins a list, with a non-string, or null (a policy whose admins is anything else the Rust runtime refuses, where Python would iterate it; a Rust test pins that)), intents (policy changes, legacy whole policies, malformed changes, owner transfers with each keep_admin, role grants and drops, drop_roles, an unknown type) and present identities, and may_invite, may_remove, role_of and _role_holders over 200 random policies. Values are JSON text, so their keys' order is pinned; each answer is the result's JSON text or the refusal's code and message. Written by scripts/gen_group_vectors.py and recomputed by daemon/tests/test_group_vectors.py; the Rust runtime checks it (runtime/tests/group_policy_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
