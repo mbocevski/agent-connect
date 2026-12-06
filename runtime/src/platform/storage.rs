@@ -8,13 +8,13 @@
 
 #[cfg(feature = "native")]
 use std::path::Path;
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 use agentconnect_core::DbKey;
 pub use agentconnect_core::db::{Executed, SqlValue};
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params_from_iter};
 
 /// A storage failure. A transaction that fails changes nothing.
@@ -42,7 +42,7 @@ pub enum StorageError {
     },
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 fn backend(e: impl std::fmt::Display) -> StorageError {
     StorageError::Backend(e.to_string())
 }
@@ -90,15 +90,15 @@ pub trait Storage: Send + Sync {
 }
 
 /// One SQLite connection behind a lock: what both implementations are.
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 struct Sql {
     conn: Mutex<Connection>,
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 struct SqlTx<'c>(&'c rusqlite::Transaction<'c>);
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl Tx for SqlTx<'_> {
     fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, StorageError> {
         let mut stmt = self.0.prepare_cached(sql).map_err(backend)?;
@@ -127,7 +127,7 @@ impl Tx for SqlTx<'_> {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl Sql {
     fn new(conn: Connection) -> Self {
         Self {
@@ -161,12 +161,12 @@ impl Sql {
 
 /// [`Storage`] in memory, for tests: an unencrypted SQLite database that
 /// never touches the disk.
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub struct MemoryStorage {
     sql: Sql,
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl MemoryStorage {
     /// An empty database.
     ///
@@ -183,21 +183,21 @@ impl MemoryStorage {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl Default for MemoryStorage {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl std::fmt::Debug for MemoryStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MemoryStorage")
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl Storage for MemoryStorage {
     fn transaction<R>(
         &self,
@@ -210,12 +210,12 @@ impl Storage for MemoryStorage {
 /// [`Storage`] natively: a SQLCipher file, keyed as the Python store keys
 /// it (ADR-003), in WAL mode with `synchronous=FULL` (a committed
 /// transaction survives a power loss, ADR-004) and `secure_delete` on.
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub struct SqlCipherStorage {
     sql: Sql,
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl std::fmt::Debug for SqlCipherStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SqlCipherStorage")
@@ -294,6 +294,43 @@ impl SqlCipherStorage {
         private_file(path).map_err(backend)?;
         Self::open(path, key)
     }
+}
+
+#[cfg(feature = "sqlite")]
+impl SqlCipherStorage {
+    /// Opens the existing database `name` in the SQLite VFS `vfs` under
+    /// `key`: how the browser opens its files, which live in OPFS's VFS, not
+    /// at a path (ADR-011 phase 4a). It never creates one.
+    ///
+    /// The connection holds the file alone, with a rollback journal
+    /// (`journal_mode = DELETE`), `synchronous = FULL` and `secure_delete`:
+    /// a browser VFS gives each database one connection and no shared
+    /// memory, so no WAL. A file made natively in WAL mode is switched.
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageError::WrongKey`] if `key` doesn't decrypt the file.
+    /// - [`StorageError::Backend`] if there is no such file, or SQLite fails.
+    pub fn open_in(vfs: &str, name: &str, key: &DbKey) -> Result<Self, StorageError> {
+        let conn = agentconnect_core::provider::open_keyed_in(
+            name,
+            vfs,
+            key,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| match e {
+            agentconnect_core::Error::StorageKey => StorageError::WrongKey,
+            agentconnect_core::Error::Storage(m) => StorageError::Backend(m),
+            other => backend(other),
+        })?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
+        )
+        .map_err(backend)?;
+        Ok(Self {
+            sql: Sql::new(conn),
+        })
+    }
 
     /// Runs `sql`, one statement or several, outside any transaction (the
     /// Python store's `executescript`): each statement commits as it runs.
@@ -319,7 +356,7 @@ impl SqlCipherStorage {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl Storage for SqlCipherStorage {
     fn transaction<R>(
         &self,

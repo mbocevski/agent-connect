@@ -34,7 +34,7 @@ pub use spawn::{LocalSpawn, Spawn, Task};
 #[cfg(feature = "native")]
 pub(crate) use storage::private_file;
 pub use storage::{Executed, Rows, SqlValue, Storage, StorageError, Tx};
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub use storage::{MemoryStorage, SqlCipherStorage};
 #[cfg(feature = "native")]
 pub use timer::TokioTimer;

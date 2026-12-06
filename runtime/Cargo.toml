@@ -34,14 +34,13 @@ default = ["native"]
 # storage and the data directory, TokioTimer and TokioSpawn. Off for the
 # browser build (runtime-wasm).
 native = [
-    "agentconnect-core/sqlite",
+    "sqlite",
     "dep:futures-util",
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-rustls",
     "dep:hyper-util",
     "dep:libc",
-    "dep:rusqlite",
     "dep:rustls",
     "dep:tokio-tungstenite",
     "dep:tower",
@@ -49,6 +48,10 @@ native = [
     "tokio/rt",
     "tokio/time",
 ]
+# The SQLCipher storage over rusqlite (SqlCipherStorage, MemoryStorage):
+# native hosts, and the browser (runtime-wasm), whose SQLite and SQLCipher
+# are sqlite-wasm-rs's (ADR-011 phase 4a).
+sqlite = ["agentconnect-core/sqlite", "dep:rusqlite"]
 # Seeded keys (identity::Seeded): test builds only, never production.
 testing = []
 # The adapter boundary's stand-in engine (delivery::memory), for core-py
