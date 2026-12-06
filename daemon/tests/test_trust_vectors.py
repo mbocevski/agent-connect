@@ -1,7 +1,8 @@
 """Contract vectors ``testdata/runtime-trust-tier.json``,
 ``testdata/runtime-trust-rules.json``,
-``testdata/runtime-trust-anchors.json`` and
-``testdata/runtime-trust-store.json`` (and the other
+``testdata/runtime-trust-anchors.json``,
+``testdata/runtime-trust-store.json`` and
+``testdata/runtime-trust-evaluation.json`` (and the other
 ``testdata/runtime-trust-*.json`` as they come): what the Python
 runtime's standing rules and approvals (``agentconnect.runtime.trust`` and
 its modules, ADR-007) answer for a set of inputs, which the Rust runtime
