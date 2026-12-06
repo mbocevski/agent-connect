@@ -606,3 +606,112 @@ fn the_vectors_reach_every_path() {
         assert!(cases.iter().any(|c| c["ended"] == want), "{want}");
     }
 }
+
+/// A case with every answer a run may ask for: an active group, a commit
+/// that builds, and a relay that takes it.
+fn plain_case(payload: &str, answers: &[&str]) -> Value {
+    json!({
+        "msg_id": "c1",
+        "payload_text": payload,
+        "groups": [{"status": "active", "out_of_sync": false, "reason": null, "epoch": 2}],
+        "build": "ok",
+        "built_epoch": 2,
+        "built_welcome": false,
+        "answers": answers,
+        "merged": [false],
+        "pending_commit": [true],
+        "journal": [false],
+        "inbox": [null],
+        "frames": ["ok"],
+        "confirm": [{"epoch": 3}],
+        "discard_raises": false,
+        "drained": true,
+        "row_state": "queued",
+        "kv": [],
+        "refusals": [],
+        "approval": null,
+        "invite_expires": null,
+        "now": 0,
+        "withdrawn": false,
+    })
+}
+
+fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
+    let kv = case["kv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p[0].as_str().unwrap().into(), p[1].as_str().unwrap().into()))
+        .collect();
+    let host = Host {
+        case,
+        calls: Mutex::default(),
+        taken: Mutex::default(),
+        kv: Mutex::new(kv),
+        ids: Mutex::new(0),
+        scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+    };
+    let row = OutboxRow {
+        seq: 1,
+        kind: "commit".into(),
+        group_id: Some(GROUP.into()),
+        payload: loads(case["payload_text"].as_str().unwrap()),
+        state: "queued".into(),
+    };
+    let group = group_row(&json!({}), 2);
+    let result = block_on(run_commit(&host, &row, &group));
+    let calls = host.calls.lock().unwrap().clone();
+    (result, calls)
+}
+
+#[test]
+fn a_row_that_isnt_one_the_engine_queues_stops_with_an_error() {
+    let ct = b64(b"commit-c1");
+    for (why, payload, answers) in [
+        ("no intent", r#"{"msg_id": "c1"}"#.to_owned(), vec!["ok"]),
+        (
+            "an envelope whose ct isn't base64url",
+            r#"{"intent": {"type": "update"}, "env": {"group_id": "g", "epoch": 2, "msg_id": "c1", "ct": "!"}}"#.to_owned(),
+            vec!["ok"],
+        ),
+        (
+            "an envelope whose epoch isn't a number, refused for good",
+            format!(r#"{{"intent": {{"type": "update"}}, "env": {{"group_id": "{GROUP}", "epoch": "x", "msg_id": "c1", "ct": "{ct}"}}}}"#),
+            vec!["bad_request"],
+        ),
+    ] {
+        let (result, _) = run_plain(&plain_case(&payload, &answers));
+        assert!(matches!(result, Err(Stop::Error(_))), "{why}: {result:?}");
+    }
+}
+
+#[test]
+fn a_no_winner_count_that_isnt_one_stops_with_an_error() {
+    let mut case = plain_case(r#"{"intent": {"type": "update"}}"#, &["epoch_conflict:3"]);
+    case["kv"] = json!([[format!("no-winner/{GROUP}"), "abc"]]);
+    let (result, calls) = run_plain(&case);
+    assert!(matches!(result, Err(Stop::Error(_))), "{result:?}");
+    assert!(calls.iter().any(|c| c.starts_with("kv_get:no-winner/")));
+}
+
+#[test]
+fn ids_of_other_types_are_printed_as_python_prints_them() {
+    // An Add whose request id isn't a string: its approval is looked up
+    // under Python's str() of it.
+    for (id, printed) in [
+        ("true", "True"),
+        ("7", "7"),
+        ("null", "None"),
+        ("[1]", "[1]"),
+    ] {
+        let payload = format!(r#"{{"intent": {{"type": "add", "request_id": {id}}}}}"#);
+        let mut case = plain_case(&payload, &["ok"]);
+        case["build"] = json!("other");
+        let (result, calls) = run_plain(&case);
+        assert_eq!(result, Ok(Ran::Failed("not_built".into())), "{id}");
+        assert!(
+            calls.contains(&format!("approval:{printed}")),
+            "{id}: {calls:?}"
+        );
+    }
+}
