@@ -575,9 +575,75 @@ def test_once_the_process_has_gone_the_worktree_goes(repo: Repo) -> None:
     assert not where.exists()
 
 
-def test_without_being_told_otherwise_processes_are_read_from_proc() -> None:
-    text = SCRIPT.read_text(encoding="utf-8")
-    assert 'proc="${AC_CLEAN_PROC:-/proc}"' in text
+WARNING = "clean-merged: WARNING: AC_CLEAN_PROC is set: looking for processes in"
+
+
+def _run_with(repo: Repo, override: str | None, *args: str) -> subprocess.CompletedProcess[str]:
+    """The script with AC_CLEAN_PROC as given, or without it."""
+    env = {k: v for k, v in repo.env.items() if k != "AC_CLEAN_PROC"}
+    if override is not None:
+        env["AC_CLEAN_PROC"] = override
+    return subprocess.run(
+        ["bash", str(SCRIPT), *args],
+        cwd=repo.main,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("args", [(), ("--mine", "feat-*"), ("--yes", "--mine", "feat-*")])
+def test_reading_processes_from_somewhere_else_is_said_on_every_run(
+    repo: Repo, args: tuple[str, ...]
+) -> None:
+    """AC_CLEAN_PROC replaces /proc, which is where the check for a process in a
+    worktree looks: left in someone's environment it would turn that check off."""
+    merged(repo, "feat-1")
+    result = repo.run(*args)
+    assert result.returncode == 0, result.stderr
+    assert WARNING in result.stderr
+    assert repo.env["AC_CLEAN_PROC"] in result.stderr
+    assert "not in /proc" in result.stderr
+    assert "A worktree a process is working in may be removed" in result.stderr
+
+
+@needs_proc
+@pytest.mark.parametrize("override", [None, ""], ids=["unset", "set-to-nothing"])
+def test_without_the_override_there_is_no_warning_and_proc_is_read(
+    repo: Repo, override: str | None
+) -> None:
+    where = merged(repo, "feat-1")
+    sitting = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=where)
+    try:
+        result = _run_with(repo, override, "--yes", "--mine", "feat-*")
+    finally:
+        sitting.kill()
+        sitting.wait()
+    assert result.returncode == 0, result.stderr
+    assert "AC_CLEAN_PROC" not in result.stderr
+    assert f"process {sitting.pid} has it as its working directory" in result.stdout
+    assert where.is_dir()
+
+
+@pytest.mark.parametrize("kind", ["missing", "a-file"])
+@pytest.mark.parametrize("args", [(), ("--yes", "--mine", "feat-*")], ids=["listing", "removing"])
+def test_an_override_that_names_no_directory_is_refused(
+    repo: Repo, kind: str, args: tuple[str, ...]
+) -> None:
+    """Nothing is listed and nothing is removed: a typo there must not read as
+    "no process anywhere"."""
+    where = merged(repo, "feat-1")
+    target = repo.main.parent / "not-a-proc"
+    if kind == "a-file":
+        target.write_text("", encoding="utf-8")
+    result = _run_with(repo, str(target), *args)
+    assert result.returncode == 2
+    assert f"AC_CLEAN_PROC is set to '{target}', which is not a directory" in result.stderr
+    assert result.stdout == ""
+    assert where.is_dir()
+    assert "feat-1" in repo.branches()
+    assert repo.asked() == []
 
 
 @needs_proc
@@ -589,12 +655,14 @@ def test_on_this_machines_own_proc_a_worktree_nobody_is_in_goes(repo: Repo) -> N
     assert not where.exists()
 
 
+@pytest.mark.skipif(Path("/proc").is_dir(), reason="this machine has /proc")
 def test_where_processes_cant_be_looked_at_no_worktree_is_removed(repo: Repo) -> None:
+    """On a machine without /proc (macOS): nothing says who is in a worktree."""
     where = merged(repo, "feat-1")
     merged(repo, "feat-2", worktree=False)
-    result = repo.run("--yes", "--mine", "feat-*", AC_CLEAN_PROC=str(repo.main / "no-proc"))
+    result = _run_with(repo, None, "--yes", "--mine", "feat-*")
     assert result.returncode == 0, result.stderr
-    assert "can't tell whether a process is in it" in result.stdout
+    assert "can't tell whether a process is in it (no /proc)" in result.stdout
     assert where.is_dir()
     # A branch nobody has checked out has no working directory to be in.
     assert repo.branches() == {"main", "feat-1"}

@@ -27,6 +27,9 @@
 #     or other operation under way;
 #   - no process has it, or a directory in it, as its working directory
 #     (/proc/*/cwd). Where that can't be read (no /proc), no worktree is removed.
+#     (AC_CLEAN_PROC, for the tests, names another directory to read in place of
+#     /proc; a run with it set says so, and one that names no directory is
+#     refused.)
 # Anything else is kept, and the reason printed. Files git ignores in a removed
 # worktree (build output, a Python environment) go with it.
 #
@@ -61,8 +64,19 @@ if [[ "$yes" == 1 && ${#patterns[@]} -eq 0 ]]; then
 fi
 
 remote="${AC_REMOTE:-origin}"
-# Where the working directories of processes are read from (/proc on Linux).
-proc="${AC_CLEAN_PROC:-/proc}"
+# Where the working directories of processes are read from: /proc. Reading them
+# from anywhere else turns the "a process is in it" rule into whatever that
+# place says, so AC_CLEAN_PROC, which the tests use, is never taken quietly: it
+# has to name a directory that exists, and every run says that it is in effect.
+proc="/proc"
+if [[ -n "${AC_CLEAN_PROC:-}" ]]; then
+    if [[ ! -d "$AC_CLEAN_PROC" ]]; then
+        echo "clean-merged: AC_CLEAN_PROC is set to '$AC_CLEAN_PROC', which is not a directory; unset it (it replaces /proc, where the check for a process in a worktree looks)" >&2
+        exit 2
+    fi
+    proc="$AC_CLEAN_PROC"
+    echo "clean-merged: WARNING: AC_CLEAN_PROC is set: looking for processes in '$proc', not in /proc. A worktree a process is working in may be removed. Unset it unless you are testing this script." >&2
+fi
 
 here="$(git rev-parse --show-toplevel)"
 # The main checkout: the first worktree git lists.
