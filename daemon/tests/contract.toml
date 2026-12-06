@@ -1065,6 +1065,8 @@
 "test_cli_commands.py::test_verify_codes_that_differ_are_a_mismatch_whatever_the_labels" = ""
 "test_cli_commands.py::test_verify_default_answer_is_no" = ""
 "test_cli_commands.py::test_verify_follows_a_restart_and_reports_warnings" = ""
+"test_cli_commands.py::test_verify_labels_for_a_run_not_known_leave_only_on_a_yes" = ""
+"test_cli_commands.py::test_verify_labels_for_a_run_not_known_offer_the_mismatch" = ""
 "test_cli_commands.py::test_verify_labels_of_crossed_replicas_count_and_restart" = ""
 "test_cli_commands.py::test_verify_labels_that_dont_mirror_are_a_mismatch" = ""
 "test_cli_commands.py::test_verify_names_a_member_and_an_instance" = ""

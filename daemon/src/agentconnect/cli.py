@@ -1862,7 +1862,16 @@ def _labels_differ(
             break
         _say("Two labels of 8 hex characters each, separated by a space.", as_json=as_json)
     path = f"/v0/groups/{gid}/sas/runs/{view['run']}/labels"
-    out = api.request("POST", path, {"self": parts[0], "peer": parts[1]})
+    try:
+        out = api.request("POST", path, {"self": parts[0], "peer": parts[1]})
+    except ApiClientError as e:
+        if e.code != "not_found":
+            raise
+        # The daemon no longer knows the run (a restart, or long after the
+        # code): the human can still take the mismatch action.
+        _say(clean(e.message), as_json=as_json)
+        _offer_mismatch(api, gid, info, view["run"], as_json)
+        raise CliError("labels_differ", "no answer recorded", EXIT_REFUSED) from e
     if out["outcome"] == "mismatch":
         _report_mismatch(api, gid, info, as_json)
     _say(clean(out.get("text", "")), as_json=as_json)

@@ -53,7 +53,9 @@ random value, then reveals it, and both derive the code from it. Each human
 reads the same code and the same two instance labels the other way round.
 `verify` asks about both. A code that differs is the mismatch, whatever the
 labels; with the same code, labels that don't mirror are treated as codes
-that differ unless they name replicas of the two of you.
+that differ unless they name replicas of the two of you. If the daemon no
+longer knows the comparison (after a restart), `verify` says so and offers
+the mismatch action; it leaves only on your yes.
 [groups.md](groups.md#comparing-short-codes) covers what `verify` says while
 it waits, after an abort, and after two warnings.
 
