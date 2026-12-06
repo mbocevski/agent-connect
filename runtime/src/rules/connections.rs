@@ -204,6 +204,10 @@ pub trait ConnectionsHost: Sync {
     ) -> Result<Option<Json>, StorageError>;
 
     /// Hand recorded events to the events worker (`Engine._notify_soon`).
+    /// Called inside a transaction (as [`removal_failed`] is, under
+    /// [`end_now`]), they go out only after the outermost commit and are
+    /// dropped on a rollback; outside one, at once. The node does this with
+    /// `runtime::after_commit`.
     fn notify_soon(&self, events: Vec<Json>);
 
     /// What the removed instances introduced is void
@@ -228,9 +232,10 @@ pub trait ConnectionsHost: Sync {
     fn tier_lifetime(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError>;
 
     /// A knock's approval is withdrawn before its Add: its group goes
-    /// (`Knocks.add_failed`). In the caller's transaction, so a recheck's
-    /// verdict and the withdrawal commit together; what it tells the human
-    /// goes after the commit, as [`ConnectionsHost::notify_soon`] does.
+    /// (`Knocks.add_failed`, the knock service's `knocks::add_failed`). In
+    /// the caller's transaction, so a recheck's verdict and the withdrawal
+    /// commit together; its side effects go after the commit, as
+    /// [`ConnectionsHost::notify_soon`]'s do.
     ///
     /// # Errors
     ///
