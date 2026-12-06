@@ -69,6 +69,9 @@
 # `just update-branch`. Which of two PRs that conflict with each other is left
 # out is the later one in the list. The train then ends with a failure status
 # and names the PRs it left out, though everything else merged. A batch
+# says what it is waiting for while the train branch's run goes on (the run,
+# how many jobs are left, the job queued longest and for how long), when that
+# changes and every AC_TRAIN_PROGRESS_SECS (300) otherwise. A batch
 # whose run fails only because a job never got a runner has those jobs run
 # again (three times at most) and is not split for it. A batch whose run fails
 # otherwise is split in two and each half tried as a batch of its own;
@@ -111,6 +114,10 @@ max_reruns=3
 batch_size="${AC_TRAIN_BATCH_SIZE:-5}"
 max_red="${AC_TRAIN_MAX_RED:-4}"
 [[ "$batch_size" =~ ^[1-9][0-9]*$ && "$max_red" =~ ^[1-9][0-9]*$ ]] || usage
+# How often a batch says again what it is waiting for when nothing has changed.
+progress_secs="${AC_TRAIN_PROGRESS_SECS:-300}"
+# (No leading zero: bash would read 08 as an octal number, and fail on it.)
+[[ "$progress_secs" =~ ^(0|[1-9][0-9]*)$ ]] || usage
 
 # Resolved now: where this script is, which may not be the repository it works on.
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -752,6 +759,54 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
     echo "batch $name ${train_tip:0:12} built on ${start:0:12}:${built// / #}"
 }
 
+# What a run in progress is waiting for, from its jobs and the time ($now, in
+# seconds): what to compare with the last time, a tab, then what to say. A
+# longer wait of the same job is no change.
+# shellcheck disable=SC2016  # jq variables, not shell ones
+run_progress='
+    # A job name goes to the terminal: no control character of it does.
+    def shown: gsub("[\u0000-\u001f\u007f]"; "?");
+    .jobs as $all
+    | [$all[] | select(.status != "completed")] as $left
+    | [$left[] | select(.status != "in_progress")] as $queued
+    | (($left | length | tostring) + " of " + ($all | length | tostring) + " jobs left") as $count
+    | if ($left | length) == 0 then ["done", "its jobs are done; waiting for it to end"]
+      elif ($queued | length) > 0 then
+        ($queued | min_by(.created_at)) as $oldest
+        | [$count + " queued " + ($oldest.name | shown),
+           $count + "; queued longest: " + ($oldest.name | shown) + ", "
+             + ((($now - ($oldest.created_at | fromdate)) / 60) | floor | tostring) + " min"]
+      else
+        ([$left[].name | shown] | join(", ")) as $names
+        | [$count + " running " + $names, $count + ", none queued; running: " + $names]
+      end
+    | @tsv'
+
+# Says what wait_for_train is waiting for, when that has changed since it last
+# said so or progress_secs have passed: a run can take half an hour when one of
+# its jobs waits for a runner, and silence looks like a hang. Uses the caller's
+# status and id, and its said and said_at.
+say_progress() {
+    local jobs both what line
+    if [[ -z "$status" ]]; then
+        what="no run"
+        line="waiting for a ci run on ${train_tip:0:12} to start"
+    elif jobs="$(gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100" 2>/dev/null)" \
+        && both="$(jq -r --argjson now "$(date -u +%s)" "$run_progress" <<<"$jobs" 2>/dev/null)" \
+        && [[ "$both" == *$'\t'* ]]; then
+        what="$id ${both%%$'\t'*}"
+        line="waiting for run $id: ${both#*$'\t'}"
+    else
+        what="$id unreadable"
+        line="waiting for run $id (its jobs can't be read just now)"
+    fi
+    if [[ "$what" != "$said" ]] || ((SECONDS - said_at >= progress_secs)); then
+        echo "batch $train_branch checks: $line"
+        said="$what"
+        said_at="$SECONDS"
+    fi
+}
+
 # Polls the `ci` run of the push of the train tip. Succeeds when it passed,
 # fails when it didn't (train_run is then its URL); stops on a timeout. A run
 # that didn't pass only because a job never got a runner says nothing about the
@@ -760,10 +815,11 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
 # ran went wrong is a failed one.
 wait_for_train() {
     local start="$SECONDS" runs newest status conclusion id attempt gate jobs verdict
-    local reruns=0 asked=""
+    local reruns=0 asked="" said="" said_at="$SECONDS"
     gate="$(jq -Rn '[inputs | select(length > 0 and (startswith("#") | not))]' <"$root/.github/required-checks.txt")" \
         || stop_batch "couldn't read .github/required-checks.txt"
     while :; do
+        status="unknown"
         if runs="$(gh run list --commit "$train_tip" --workflow ci --limit 50 \
             --json databaseId,attempt,status,conclusion,event,headBranch,url 2>/dev/null)"; then
             newest="$(jq -r --arg b "$train_branch" '[.[] | select(.event == "push" and .headBranch == $b)]
@@ -793,6 +849,8 @@ wait_for_train() {
                         ;;
                 esac
             fi
+            # Still to come, or still going: say so now and then.
+            [[ "$status" == "completed" ]] || say_progress
         fi
         if ((SECONDS - start >= timeout_secs)); then
             stop_batch "timed out after ${timeout_secs}s waiting for CI on $train_branch"

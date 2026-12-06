@@ -158,6 +158,19 @@ elif args[0] == "api" and args[1].endswith("/actions/runs/1/jobs?per_page=100"):
     def job(name, conclusion, started=True):
         return {"name": name, "conclusion": conclusion, "runner_name": "r" if started else "",
                 "steps": [{"name": "s"}] if started else []}
+    if state.get("jobs_now") is not None:
+        # A run in progress: each job as [name, status, minutes since it was queued].
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc)
+        def at(minutes):
+            return (now - datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        print(json.dumps({"jobs": [
+            {"name": name, "status": status, "created_at": at(minutes),
+             "conclusion": "success" if status == "completed" else None,
+             "started_at": None if status == "queued" else at(0),
+             "runner_name": "" if status == "queued" else "r"}
+            for name, status, minutes in state["jobs_now"]]}))
+        sys.exit(0)
     mac = "platforms / test (macos-arm64)"
     print(json.dumps({"jobs": {
         "lost": [job("ci-ok", "success"), job(mac, "cancelled", started=False)],
@@ -223,6 +236,20 @@ elif args[:2] == ["run", "list"]:
            "event": "push", "headBranch": name, "url": f"https://example.com/runs/{name}"}
     if state.get("ci") == "pending":
         run.update(status="in_progress", conclusion=None)
+    if state.get("progress"):
+        # The run is still going: its jobs as of this poll, or no run yet.
+        now = state["progress"].pop(0)
+        state["jobs_now"] = now
+        save()
+        if now == "no run":
+            state["jobs_now"] = None
+            save()
+            print("[]")
+            sys.exit(0)
+        run.update(status="in_progress", conclusion=None)
+    elif state.get("jobs_now") is not None:
+        state["jobs_now"] = None
+        save()
     if state.get("ci") == "pull_request":
         run.update(event="pull_request")
     print(json.dumps([run]))
@@ -1085,6 +1112,134 @@ def test_a_rerun_github_refuses_stops_the_train(world: World) -> None:
     assert "couldn't re-run run 1 of train/" in result.stderr
     assert world.merged() == []
     assert world.train_branches() == []
+
+
+MAC_JOB = "platforms / test (macos-arm64)"
+# Each job of a run in progress: its name, its status, and for how many minutes
+# it has been queued.
+EARLY: list[tuple[str, str, int]] = [
+    ("lint", "completed", 0),
+    ("ci-ok", "queued", 2),
+    ("rust", "in_progress", 0),
+    (MAC_JOB, "queued", 11),
+]
+LATE: list[tuple[str, str, int]] = [
+    ("lint", "completed", 0),
+    ("ci-ok", "completed", 0),
+    ("rust", "completed", 0),
+    (MAC_JOB, "in_progress", 0),
+]
+
+
+def _progress(result: subprocess.CompletedProcess[str]) -> list[str]:
+    return [
+        line.split(" checks: ", 1)[1]
+        for line in result.stdout.splitlines()
+        if "waiting for" in line
+    ]
+
+
+def test_while_the_train_run_goes_on_the_train_says_what_it_waits_for(world: World) -> None:
+    """A run can take half an hour when its macOS job waits for a runner. The train
+    says which run it waits for, how many jobs are left, and which job has been
+    queued longest and for how long, so a wait doesn't look like a hang."""
+    world.prs(1, progress=[EARLY])
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert _progress(result) == [
+        f"waiting for run 1: 3 of 4 jobs left; queued longest: {MAC_JOB}, 11 min"
+    ]
+    assert world.merged() == ["1"]
+
+
+def test_the_progress_line_comes_again_only_when_something_changed(world: World) -> None:
+    world.prs(1, progress=[EARLY, EARLY, EARLY, LATE, LATE])
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert _progress(result) == [
+        f"waiting for run 1: 3 of 4 jobs left; queued longest: {MAC_JOB}, 11 min",
+        f"waiting for run 1: 1 of 4 jobs left, none queued; running: {MAC_JOB}",
+    ]
+    assert world.calls("sleep") == ["sleep"] * 5
+
+
+def test_the_progress_line_comes_again_when_enough_time_has_passed(world: World) -> None:
+    """Every five minutes even if nothing changed; here, at once."""
+    world.prs(1, progress=[EARLY, EARLY, EARLY])
+    result = world.train("--batch", "1", AC_TRAIN_PROGRESS_SECS="0")
+    assert result.returncode == 0, result.stderr
+    assert len(_progress(result)) == 3
+
+
+def test_a_longer_wait_of_the_same_job_is_not_a_change(world: World) -> None:
+    longer = [(n, st, m + 1 if st == "queued" else m) for n, st, m in EARLY]
+    world.prs(1, progress=[EARLY, longer])
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert len(_progress(result)) == 1
+
+
+def test_before_the_run_exists_the_train_says_it_waits_for_one(world: World) -> None:
+    world.prs(1, progress=["no run", "no run", EARLY])
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    tip = next(line for line in result.stdout.splitlines() if line.startswith("batch train/"))
+    tip = tip.split()[2]
+    assert _progress(result) == [
+        f"waiting for a ci run on {tip} to start",
+        f"waiting for run 1: 3 of 4 jobs left; queued longest: {MAC_JOB}, 11 min",
+    ]
+
+
+def test_a_run_whose_jobs_cant_be_read_is_still_waited_for_and_said_so(world: World) -> None:
+    world.prs(1, progress=[EARLY, EARLY], jobs="unreadable")
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert _progress(result) == ["waiting for run 1 (its jobs can't be read just now)"]
+    assert world.merged() == ["1"]
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+def test_a_job_name_is_printed_without_its_control_characters(world: World, status: str) -> None:
+    """A job's name comes from a workflow file, and the line goes to a terminal."""
+    name = "evil \x1b[2J\x1b[31mred\x07\r\nnext line\x7f\tend\x00."
+    world.prs(1, progress=[[(name, status, 3)]])
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    (line,) = _progress(result)
+    assert "evil ?[2J?[31mred???next line??end?." in line
+    assert not [c for c in result.stdout if (ord(c) < 32 and c != "\n") or ord(c) == 127]
+
+
+@pytest.mark.parametrize("value", ["08", "007", "-1", "5m", "", " 5"])
+def test_a_progress_interval_that_isnt_a_plain_number_is_refused(world: World, value: str) -> None:
+    """`08` among them: bash would take it for an octal number on every poll."""
+    world.prs(1, progress=[EARLY])
+    result = world.train("--batch", "1", AC_TRAIN_PROGRESS_SECS=value)
+    if value == "":
+        # Unset or empty: the default.
+        assert result.returncode == 0, result.stderr
+        return
+    assert result.returncode == 2
+    assert "usage: just merge-train" in result.stderr
+    assert "value too great for base" not in result.stderr
+    assert world.calls("just ") == []
+    assert world.merged() == []
+
+
+@pytest.mark.parametrize("value", ["0", "8", "300"])
+def test_a_plain_number_is_taken_as_the_progress_interval(world: World, value: str) -> None:
+    world.prs(1, progress=[EARLY])
+    result = world.train("--batch", "1", AC_TRAIN_PROGRESS_SECS=value)
+    assert result.returncode == 0, result.stderr
+    assert "value too great for base" not in result.stderr
+
+
+def test_a_run_that_is_already_done_prints_no_progress_line(world: World) -> None:
+    world.prs(1)
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert _progress(result) == []
 
 
 def test_a_train_run_that_never_ends_times_out_and_the_branch_is_deleted(world: World) -> None:

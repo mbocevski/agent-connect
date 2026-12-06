@@ -99,7 +99,10 @@ several PRs with one CI run instead of one run each. For up to five at a time
    in its message (`Train-PR`, `Train-Head`). The hooks run on these commits as
    on any other;
 3. pushes it, which starts a `ci` run with every job on it, and waits for that
-   run. The `pre-push` hooks run, the fast tier included; the changelog, docs
+   run. While it waits it says which run, how many of its jobs are left and
+   which job has been queued longest and for how long, each time that changes
+   and every five minutes otherwise (`AC_TRAIN_PROGRESS_SECS`): the run takes as
+   long as its slowest job, and the macOS one can wait a long time for a runner. The `pre-push` hooks run, the fast tier included; the changelog, docs
    and README checks are skipped for this push (`SKIP_CHANGELOG`, `SKIP_DOCS`,
    `SKIP_README`), as CI skips them on anything but a pull request: they are
    about one PR, a label on it can waive them, and each PR's own run made
