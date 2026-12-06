@@ -6,6 +6,14 @@
   checks on what a peer sends: ``_canonical_b64`` (canonical base64url of a
   given size), ``canonical_identity`` and ``label``
   (``runtime/tests/sas_leaves_vectors.rs``).
+* ``testdata/runtime-sas-runs.json``: the runs themselves
+  (``SasService``): seeded scenarios of runs the human starts, views,
+  answers, cancels and gives up, the peers' commitments, reveals and
+  cancels (in and out of their shape), and the outbox's answers, on the
+  real ``SasService`` over a stand-in engine, a scripted core and the real
+  store's SAS tables. Each step records every call to the core with its
+  answer, the random ids drawn, the messages queued, the events told and
+  the tables (``runtime/tests/sas_runs_vectors.rs``).
 * ``testdata/runtime-sas-store.json``: the store's SAS tables
   (``agentconnect.store``: ``sas_answered``, ``sas_sent`` and
   ``sas_warnings``), call by call on a copy of the data-directory fixture,
@@ -30,16 +38,32 @@ import random
 import shutil
 import sys
 import tempfile
+import types
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast, override
 
 from agentconnect.relay import b64
 from agentconnect.runtime import sas
-from agentconnect.runtime.sas import _canonical_b64, canonical_identity, label
+from agentconnect.runtime.engine import DaemonError, Engine
+from agentconnect.runtime.sas import (
+    Run,
+    SasError,
+    SasService,
+    _canonical_b64,
+    canonical_identity,
+    label,
+)
+from agentconnect.store import MemberRow
+
+if TYPE_CHECKING:
+    from agentconnect.store import GroupRow
 
 ROOT = Path(__file__).resolve().parents[1]
 LEAVES_OUT = ROOT / "testdata" / "runtime-sas-leaves.json"
 STORE_OUT = ROOT / "testdata" / "runtime-sas-store.json"
+RUNS_OUT = ROOT / "testdata" / "runtime-sas-runs.json"
+RANDOM_SCENARIOS = 20
+START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 SEED = 2026_12_06
 KEY_LEN = 32  # an identity's key (SPEC 2)
 
@@ -232,6 +256,958 @@ def store_vectors() -> dict[str, Any]:
     return {"steps": steps}
 
 
+# -- the runs (SasService) ----------------------------------------------------
+
+
+class CoreError(Exception):
+    """The scripted core's refusal (as ``ac.CoreError``)."""
+
+
+def fake_commitment(  # noqa: PLR0913, PLR0917 - the core's own arguments
+    group_id: str, epoch: int, sender: str, inst: int, peer: str, nonce: bytes
+) -> bytes:
+    """The scripted core's commitment: any function of every input will
+    do, as the run only compares commitments; the real one is pinned by
+    ``testdata/sas-commit-reveal.json``."""
+    text = json.dumps([group_id, epoch, sender, inst, peer, nonce.hex()])
+    return hashlib.sha256(b"commit" + text.encode()).digest()
+
+
+class FakeNonce:
+    def __init__(self, raw: bytes) -> None:
+        self.raw = raw
+
+    def reveal(self) -> bytes:
+        return self.raw
+
+
+class SasWorld:
+    """One group as the core and the store see it, the clock, and the
+    peers' side of each run."""
+
+    def __init__(self, rng: random.Random) -> None:
+        self.rng = rng
+        self.group = b64(rng.randbytes(16))
+        self.me = "ac:v0:" + b64(rng.randbytes(32))
+        self.my_instance = f"{rng.getrandbits(64):016x}"
+        self.epoch = rng.choice([1, 2, 5])
+        self.now = START
+        self.status: str | None = "active"
+        self.pending_commit = False
+        self.pending_proposals = False
+        self.code_fails = False
+        # identity -> (display name, [instance hex])
+        self.members: dict[str, tuple[str | None, list[str]]] = {
+            self.me: ("me", [self.my_instance]),
+        }
+        if rng.random() < 0.3:
+            self.members[self.me][1].append(f"{rng.getrandbits(64):016x}")
+        for i in range(rng.randint(1, 2)):
+            peer = "ac:v0:" + b64(rng.randbytes(32))
+            insts = [f"{rng.getrandbits(64):016x}" for _ in range(rng.randint(1, 2))]
+            self.members[peer] = (rng.choice([f"peer{i}", None]), insts)
+        # (peer identity, instance) -> the nonce of its commitment this epoch
+        self.nonces: dict[tuple[str, str], bytes] = {}
+
+    def peers(self) -> list[str]:
+        return [m for m in self.members if m != self.me]
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "epoch": self.epoch,
+            "now": self.now,
+            "status": self.status,
+            "pending_commit": self.pending_commit,
+            "pending_proposals": self.pending_proposals,
+            "code_fails": self.code_fails,
+            "members": [
+                {"identity": m, "display_name": name, "instances": insts}
+                for m, (name, insts) in self.members.items()
+            ],
+        }
+
+
+class SasClient:
+    """The core as a run asks it, scripted, each call written to ``calls``."""
+
+    def __init__(self, w: SasWorld, calls: list[list[Any]]) -> None:
+        self.w, self.calls = w, calls
+
+    def _ours(self, gid: bytes) -> None:
+        if b64(gid) != self.w.group:
+            msg = "a call about another group"
+            raise ValueError(msg)
+
+    def epoch(self, gid: bytes) -> int:
+        self._ours(gid)
+        return self.w.epoch
+
+    def has_pending_commit(self, gid: bytes) -> bool:
+        self._ours(gid)
+        return self.w.pending_commit
+
+    def has_pending_proposals(self, gid: bytes) -> bool:
+        self._ours(gid)
+        return self.w.pending_proposals
+
+    def sas_nonce(self) -> FakeNonce:
+        raw = self.w.rng.randbytes(32)
+        self.calls.append(["core", "sas_nonce", [], raw.hex()])
+        return FakeNonce(raw)
+
+    def sas_commitment(self, gid: bytes, peer: str, nonce: FakeNonce) -> bytes:
+        self._ours(gid)
+        w = self.w
+        got = fake_commitment(w.group, w.epoch, w.me, int(w.my_instance, 16), peer, nonce.raw)
+        self.calls.append(["core", "sas_commitment", [w.group, peer, nonce.raw.hex()], got.hex()])
+        return got
+
+    def sas_code(  # noqa: PLR0913, PLR0917 - the core's own arguments
+        self, gid: bytes, epoch: int, nonce: FakeNonce, peer: str, inst: int, peer_nonce: bytes
+    ) -> Any:
+        self._ours(gid)
+        args = [self.w.group, epoch, nonce.raw.hex(), peer, inst, peer_nonce.hex()]
+        if self.w.code_fails or epoch != self.w.epoch:
+            self.calls.append(["core", "sas_code", args, None])
+            msg = "wrong epoch or no such member"
+            raise CoreError(msg)
+        digest = hashlib.sha256(b"code" + json.dumps(args).encode()).digest()
+        decimal = "-".join(str(1000 + int.from_bytes(digest[i : i + 2]) % 8192) for i in (0, 2, 4))
+        code = {"decimal": decimal, "emoji_indices": [b % 64 for b in digest[6:13]]}
+        self.calls.append(["core", "sas_code", args, code])
+        return types.SimpleNamespace(**code)
+
+
+def _static_commitment(calls: list[list[Any]]) -> Any:
+    def commitment(  # noqa: PLR0913, PLR0917 - the core's own arguments
+        gid: bytes, epoch: int, sender: str, inst: int, peer: str, nonce: bytes
+    ) -> bytes:
+        got = fake_commitment(b64(gid), epoch, sender, inst, peer, nonce)
+        calls.append(
+            ["core", "expected", [b64(gid), epoch, sender, inst, peer, nonce.hex()], got.hex()]
+        )
+        return got
+
+    return commitment
+
+
+class SasEngine:
+    """The engine as SasService sees it, each effect written to ``calls``."""
+
+    def __init__(self, w: SasWorld, store: Any) -> None:
+        self.w = w
+        self.me = w.me
+        self.instance = types.SimpleNamespace(instance_id_hex=w.my_instance)
+        self.calls: list[list[Any]] = []
+        self.client = SasClient(w, self.calls)
+        self.store = store
+        self.options = types.SimpleNamespace(backoff_rng=None)
+        store.members = lambda g: (
+            [
+                MemberRow(
+                    identity=m,
+                    display_name=name,
+                    role="member",
+                    verified=False,
+                    instances=[{"instance_id": i} for i in insts],
+                )
+                for m, (name, insts) in sorted(w.members.items())
+            ]
+            if g == w.group
+            else []
+        )
+        store.group = lambda g: (
+            types.SimpleNamespace(group_id=g, status=w.status)
+            if g == w.group and w.status is not None
+            else None
+        )
+        store.set_verified = self._set_verified
+        store.enqueue = self._enqueue_row
+        store.drop_queued_sas = lambda: self.calls.append(["drop_queued_sas"]) or 0
+        self._group_or_raise = types.MethodType(Engine._group_or_raise, self)
+        self._core_epoch = types.MethodType(Engine._core_epoch, self)
+        self._display_name = types.MethodType(Engine._display_name, self)
+
+    def now(self) -> int:
+        return self.w.now
+
+    def _set_verified(
+        self, group_id: str, identity: str, verified: bool, epoch: int | None
+    ) -> bool:
+        self.calls.append(["set_verified", group_id, identity, verified, epoch])
+        return identity in self.w.members
+
+    def _defer(self, action: Any) -> None:
+        action()
+
+    def inner(self, kind: str, body: dict[str, Any], to: list[str], **kw: Any) -> dict[str, Any]:
+        return {"kind": kind, "body": body, "to": to, **kw}
+
+    def _enqueue(self, kind: str, group_id: str | None, payload: dict[str, Any]) -> int:
+        self.calls.append(["enqueue", kind, group_id, json.dumps(payload)])
+        return len(self.calls)
+
+    def _enqueue_row(
+        self, kind: str, group_id: str | None, payload: dict[str, Any], now: int
+    ) -> int:
+        self.calls.append(["enqueue_row", kind, group_id, json.dumps(payload), now])
+        return len(self.calls)
+
+
+class RecordedService(SasService):
+    """``SasService`` with its event sink and its timer's wake written to
+    the calls: everything else is the real service."""
+
+    def __init__(self, engine: SasEngine) -> None:
+        super().__init__(cast("Engine", engine))
+        self.recorder = engine
+
+    @override
+    def _emit(self, group_id: str, kind: str, **data: Any) -> None:
+        self.recorder.calls.append(["tell", group_id, kind, json.dumps(data)])
+
+    @override
+    def wake(self) -> None:
+        self.recorder.calls.append(["wake"])
+
+
+def _ids(rng: random.Random, calls: list[list[Any]]) -> Any:
+    def token_bytes(n: int) -> bytes:
+        raw = rng.randbytes(n)
+        calls.append(["id", b64(raw)])
+        return raw
+
+    return types.SimpleNamespace(token_bytes=token_bytes)
+
+
+def _queued(calls: list[list[Any]]) -> list[dict[str, Any]]:
+    """The ceremony messages queued so far in ``calls``, as payloads."""
+    return [json.loads(c[3]) for c in calls if c[0] == "enqueue"]
+
+
+class SasScenario:
+    """One group's runs, step by step."""
+
+    def __init__(self, rng: random.Random, store: Any) -> None:
+        self.rng = rng
+        self.w = SasWorld(rng)
+        self.e = SasEngine(self.w, store)
+        self.svc = RecordedService(self.e)
+        self.sent: list[dict[str, Any]] = []  # every ceremony payload queued
+        self.sealed: list[dict[str, Any]] = []  # the metas sealed
+        self.steps: list[dict[str, Any]] = []
+        self.world: dict[str, Any] | None = None
+        self.tables = _sas_tables(store)
+        self.first = self.tables
+
+    def record(self, op: str, args: dict[str, Any], result: Any) -> None:
+        self.sent += _queued(self.e.calls)
+        now = self.w.snapshot()
+        step: dict[str, Any] = {}
+        if now != self.world:
+            step["world"] = self.world = now
+        step.update({"op": op, "args": args, "result": result, "calls": self.e.calls})
+        self.e.calls = []
+        self.e.client.calls = self.e.calls
+        after = _sas_tables(self.e.store)
+        if after != self.tables:
+            step["tables"] = self.tables = after
+        self.steps.append(step)
+
+    def human(self, op: str, args: dict[str, Any], call: Any) -> None:
+        try:
+            result: Any = {"ok": call()}
+        except (SasError, DaemonError) as err:
+            result = {"error": [err.code, str(err)]}
+        self.record(op, args, result)
+
+
+def _runs_of(svc: SasService) -> list[Run]:
+    return list(svc._runs.values())
+
+
+def _message(  # noqa: PLR0913, PLR0917
+    sc: SasScenario,
+    kind: str,
+    sender: str,
+    inst: str,
+    body: dict[str, Any],
+    to: list[str] | None,
+    *,
+    clean: bool = False,
+) -> None:
+    """A ceremony message received from ``sender``'s ``inst``, now and then
+    out of its shape (never when ``clean``)."""
+    rng, w = sc.rng, sc.w
+    epoch = w.epoch
+    inner: dict[str, Any] = {
+        "kind": kind,
+        "sender": sender,
+        "instance_id": inst,
+        "origin": "human",
+        "hop": 0,
+        "to": to,
+        "body": body,
+    }
+    roll = 1.0 if clean else rng.random()
+    if roll < 0.04:
+        inner["origin"] = "agent"
+    elif roll < 0.08:
+        inner["hop"] = rng.choice([1, False, 0.0])
+    elif roll < 0.11:
+        inner["reply_to"] = ["x"]
+    elif roll < 0.13:
+        inner["addressee"] = [w.me]
+    elif roll < 0.16:
+        inner["sender"] = w.me
+    elif roll < 0.2:
+        body["epoch"] = rng.choice([epoch - 1, epoch + 1, True, str(epoch)])
+    elif roll < 0.23:
+        epoch = max(epoch - 1, 0)  # sealed in the epoch before
+        body["epoch"] = epoch
+    group = cast("GroupRow", types.SimpleNamespace(group_id=w.group, status=w.status))
+    event = {"sender": {"identity": sender, "instance_id_hex": inst}, "epoch": epoch}
+    sc.svc.on_message(group, event, inner)
+    sc.record("on_message", {"event": event, "inner": inner}, None)
+
+
+def _meta_of(sc: SasScenario, run: Run, kind: str) -> dict[str, Any] | None:
+    metas = [
+        p["sas"] for p in sc.sent if p["sas"]["run"] == run.run_id and p["sas"]["kind"] == kind
+    ]
+    return metas[-1] if metas else None
+
+
+def _meta(sc: SasScenario, run: Run, kind: str) -> dict[str, Any]:
+    """The meta of ``run``'s last ``kind`` queued, which a story knows is there."""
+    meta = _meta_of(sc, run, kind)
+    if meta is None:
+        msg = f"{run.run_id} queued no {kind}"
+        raise ValueError(msg)
+    return meta
+
+
+def _exchange(sc: SasScenario, run: Run) -> None:
+    """The peer's side of ``run``, in order: its commitment, the relay
+    taking this instance's, this instance's reveal sealed, and the peer's
+    reveal; now and then one goes wrong (a nonce that wasn't committed,
+    another instance's reveal)."""
+    rng, w, svc = sc.rng, sc.w, sc.svc
+    insts = w.members[run.peer][1]
+    inst = run.want_instance if run.want_instance in insts else rng.choice(insts)
+    if run.paired is None:
+        nonce = rng.randbytes(32)
+        w.nonces[(run.peer, inst)] = nonce
+        commitment = fake_commitment(w.group, w.epoch, run.peer, int(inst, 16), w.me, nonce)
+        body = {"commitment": b64(commitment), "epoch": w.epoch, "peer": w.me}
+        _message(sc, "control.sas_commit", run.peer, inst, body, [w.me], clean=True)
+    meta = _meta_of(sc, run, "control.sas_commit")
+    if meta is not None and not run.commit_accepted:
+        svc.on_sent(meta)
+        sc.record("on_sent", {"meta": meta}, None)
+    reveal = _meta_of(sc, run, "control.sas_reveal")
+    if reveal is not None and reveal not in sc.sealed and not svc.stale(reveal, w.epoch):
+        sc.sealed.append(reveal)
+        svc.on_sealed(reveal)
+        sc.record("on_sealed", {"meta": reveal}, None)
+    if run.paired is not None and run.commitment is not None:
+        inst = run.paired[0] if rng.random() < 0.9 else rng.choice(insts)
+        nonce = w.nonces.get((run.peer, inst), rng.randbytes(32))
+        if rng.random() < 0.08:
+            nonce = rng.randbytes(32)  # not the committed one: a bad reveal
+        body = {"answers": b64(run.commitment), "epoch": w.epoch, "nonce": b64(nonce)}
+        _message(sc, "control.sas_reveal", run.peer, inst, body, [w.me], clean=True)
+
+
+def _run_op(sc: SasScenario) -> None:  # noqa: PLR0911, PLR0912, PLR0915 - one branch per call
+    rng, w, svc = sc.rng, sc.w, sc.svc
+    runs = _runs_of(svc)
+    run = rng.choice(runs) if runs else None
+    peers = w.peers()
+    op = rng.choice(
+        ["start"] * 3
+        + ["peer_commit"] * 4
+        + ["sent"] * 3
+        + ["sealed"] * 3
+        + ["peer_reveal"] * 4
+        + ["view", "view", "confirm", "labels", "peer_started", "cancel", "mismatch"]
+        + ["peer_cancel", "sibling_commit", "send_failed", "stale", "garbage", "tick"]
+    )
+    if op == "tick":
+        w.now += rng.choice([1, 30, 61, 300, 601])
+        if rng.random() < 0.2:
+            w.pending_commit = not w.pending_commit
+        if rng.random() < 0.1:
+            w.pending_proposals = not w.pending_proposals
+        if rng.random() < 0.1:
+            w.code_fails = not w.code_fails
+        if rng.random() < 0.05:
+            w.status = rng.choice([None, "left", "active"])
+        sc.record("tick", {}, None)
+        return
+    waiting = [r for r in runs if r.state in ("waiting", "exchanging") and r.peer in w.members]
+    if waiting and rng.random() < 0.35:
+        _exchange(sc, rng.choice(waiting))
+        return
+    if op == "start" or run is None:
+        peer = rng.choice([*peers, *peers, w.me, "ac:v0:nobody"])
+        instance = None
+        if rng.random() < 0.3 and peer in w.members:
+            instance = rng.choice([*w.members[peer][1], "0000000000000000"])
+        acknowledge = rng.random() < 0.2
+        args = {"peer": peer, "instance": instance, "acknowledge": acknowledge}
+        sc.human(
+            "start",
+            args,
+            lambda: svc.start(w.group, peer, instance=instance, acknowledge=acknowledge),
+        )
+        return
+    rid = run.run_id
+    if op == "view":
+        sc.human("view", {"run": rid}, lambda: svc.view(w.group, rid))
+    elif op == "confirm":
+        peer = run.peer if rng.random() < 0.85 else rng.choice([*peers, w.me])
+        sc.human("confirm", {"run": rid, "peer": peer}, lambda: svc.confirm(w.group, rid, peer))
+    elif op == "labels":
+        mine, theirs = label(w.my_instance), label(run.paired[0] if run.paired else "x" * 8)
+        options = [
+            (theirs, mine),
+            (mine, theirs),
+            (label(rng.choice(w.members[run.peer][1])) if run.peer in w.members else "zzzz", mine),
+        ]
+        if len(w.members[w.me][1]) > 1:
+            options.append((options[2][0], label(w.members[w.me][1][1])))
+        pair = rng.choice(options)
+        sc.human(
+            "labels",
+            {"run": rid, "theirs": list(pair)},
+            lambda: svc.labels(w.group, rid, pair),
+        )
+    elif op == "peer_started":
+        sc.human("peer_started", {"run": rid}, lambda: svc.peer_started(w.group, rid))
+    elif op == "cancel":
+        sc.human("cancel", {"run": rid}, lambda: svc.cancel(w.group, rid))
+    elif op == "mismatch":
+        target = rid if rng.random() < 0.8 else None
+        sc.human("mismatch", {"run": target}, lambda: svc.mismatch(w.group, target))
+    elif op in ("peer_commit", "sibling_commit"):
+        if op == "sibling_commit":
+            sender = w.me
+            others = [i for i in w.members[w.me][1] if i != w.my_instance] or ["feedfacecafebeef"]
+            inst = rng.choice(others)
+            target = rng.choice(peers)
+        else:
+            sender = run.peer if rng.random() < 0.7 else rng.choice(peers)
+            if sender not in w.members:
+                return
+            inst = rng.choice(w.members[sender][1])
+            target = w.me if rng.random() < 0.9 else rng.choice([*peers, "ac:v0:x"])
+        nonce = rng.randbytes(32)
+        w.nonces[(sender, inst)] = nonce
+        commitment = fake_commitment(w.group, w.epoch, sender, int(inst, 16), target, nonce)
+        body = {"commitment": b64(commitment), "epoch": w.epoch, "peer": target}
+        if rng.random() < 0.05:
+            body["commitment"] = b64(commitment[:31])
+        _message(sc, "control.sas_commit", sender, inst, body, [target])
+    elif op == "peer_reveal":
+        if run.peer not in w.members:
+            return
+        inst = (
+            run.paired[0]
+            if run.paired and rng.random() < 0.85
+            else rng.choice(w.members[run.peer][1])
+        )
+        nonce = w.nonces.get((run.peer, inst), rng.randbytes(32))
+        if rng.random() < 0.1:
+            nonce = rng.randbytes(32)  # not the committed one
+        answers = run.commitment or rng.randbytes(32)
+        body = {"answers": b64(answers), "epoch": w.epoch, "nonce": b64(nonce)}
+        _message(sc, "control.sas_reveal", run.peer, inst, body, [w.me])
+    elif op == "peer_cancel":
+        if run.peer not in w.members:
+            return
+        inst = run.paired[0] if run.paired else rng.choice(w.members[run.peer][1])
+        held = [c for (g, s, i), h in svc._held.items() if s == run.peer for c in [h.commitment]]
+        commitment = run.paired[1] if run.paired else (held[0] if held else rng.randbytes(32))
+        body = {"commitment": b64(commitment), "epoch": w.epoch}
+        _message(sc, "control.sas_cancel", run.peer, inst, body, [w.me])
+    elif op in ("sent", "sealed", "send_failed", "stale"):
+        metas = [p["sas"] for p in sc.sent]
+        if not metas:
+            return
+        meta = rng.choice(metas)
+        if op == "sent":
+            svc.on_sent(meta)
+            sc.record("on_sent", {"meta": meta}, None)
+        elif op == "sealed":
+            # As the outbox seals: once per message, and never one stale()
+            # drops (a reveal of a run that ended keeps its nonce unspent).
+            if svc.stale(meta, w.epoch) or meta in sc.sealed:
+                return
+            sc.sealed.append(meta)
+            given = meta if rng.random() < 0.95 else None
+            svc.on_sealed(given)
+            sc.record("on_sealed", {"meta": given}, None)
+        elif op == "send_failed":
+            code = rng.choice(["proposal_pending", "proposal_pending", "rejected", "sas_stale"])
+            svc.on_send_failed(meta, code)
+            sc.record("on_send_failed", {"meta": meta, "code": code}, None)
+        else:
+            epoch = rng.choice([w.epoch, w.epoch - 1])
+            sc.record("stale", {"meta": meta, "epoch": epoch}, svc.stale(meta, epoch))
+    else:
+        inner = {
+            "kind": rng.choice(["control.sas_commit", "control.sas_reveal", "control.sas_cancel"]),
+            "sender": run.peer,
+            "instance_id": "0000000000000001",
+            "origin": "human",
+            "hop": 0,
+            "to": [w.me],
+            "body": rng.choice([None, [], {"epoch": w.epoch}, {"epoch": w.epoch, "x": "y"}]),
+        }
+        group = cast("GroupRow", types.SimpleNamespace(group_id=w.group, status=w.status))
+        event = {
+            "sender": {"identity": run.peer, "instance_id_hex": "0000000000000001"},
+            "epoch": w.epoch,
+        }
+        svc.on_message(group, event, inner)
+        sc.record("on_message", {"event": event, "inner": inner}, None)
+
+
+class Story:
+    """A scripted scenario: the steps a story names, each recorded as the
+    random scenarios' are."""
+
+    def __init__(self, sc: SasScenario) -> None:
+        self.sc, self.w, self.svc = sc, sc.w, sc.svc
+        self.peer = sc.w.peers()[0]
+        self.insts = sc.w.members[self.peer][1]
+
+    def try_start(self, peer: str | None = None, instance: str | None = None) -> None:
+        sc, peer = self.sc, peer or self.peer
+        args = {"peer": peer, "instance": instance, "acknowledge": False}
+        sc.human("start", args, lambda: self.svc.start(self.w.group, peer, instance=instance))
+
+    def start(self, peer: str | None = None, instance: str | None = None) -> Run:
+        self.try_start(peer, instance)
+        return _runs_of(self.svc)[-1]
+
+    def commit(self, inst: str, nonce: bytes | None = None, sender: str | None = None) -> bytes:
+        w, sender = self.w, sender or self.peer
+        nonce = nonce if nonce is not None else self.sc.rng.randbytes(32)
+        w.nonces[(sender, inst)] = nonce
+        target = w.me if sender != w.me else self.peer
+        commitment = fake_commitment(w.group, w.epoch, sender, int(inst, 16), target, nonce)
+        body = {"commitment": b64(commitment), "epoch": w.epoch, "peer": target}
+        _message(self.sc, "control.sas_commit", sender, inst, body, [target], clean=True)
+        return commitment
+
+    def again(self, inst: str, commitment: bytes) -> None:
+        """The same commitment, received again (a replay)."""
+        w = self.w
+        body = {"commitment": b64(commitment), "epoch": w.epoch, "peer": w.me}
+        _message(self.sc, "control.sas_commit", self.peer, inst, body, [w.me], clean=True)
+
+    def cancel_msg(self, inst: str, commitment: bytes) -> None:
+        body = {"commitment": b64(commitment), "epoch": self.w.epoch}
+        _message(self.sc, "control.sas_cancel", self.peer, inst, body, [self.w.me], clean=True)
+
+    def reveal(self, run: Run, inst: str, nonce: bytes | None = None) -> None:
+        w = self.w
+        nonce = nonce if nonce is not None else w.nonces[(self.peer, inst)]
+        body = {"answers": b64(run.commitment or b""), "epoch": w.epoch, "nonce": b64(nonce)}
+        _message(self.sc, "control.sas_reveal", self.peer, inst, body, [w.me], clean=True)
+
+    def sent(self, run: Run) -> None:
+        meta = _meta(self.sc, run, "control.sas_commit")
+        self.svc.on_sent(meta)
+        self.sc.record("on_sent", {"meta": meta}, None)
+
+    def sealed(self, run: Run) -> None:
+        meta = _meta(self.sc, run, "control.sas_reveal")
+        self.sc.sealed.append(meta)
+        self.svc.on_sealed(meta)
+        self.sc.record("on_sealed", {"meta": meta}, None)
+
+    def failed(self, run: Run, code: str) -> None:
+        meta = _meta(self.sc, run, "control.sas_commit")
+        self.svc.on_send_failed(meta, code)
+        self.sc.record("on_send_failed", {"meta": meta, "code": code}, None)
+
+    def human(self, op: str, run: Run, **kw: Any) -> None:
+        sc, g, rid = self.sc, self.w.group, run.run_id
+        calls = {
+            "view": lambda: self.svc.view(g, rid),
+            "confirm": lambda: self.svc.confirm(g, rid, run.peer),
+            "cancel": lambda: self.svc.cancel(g, rid),
+        }
+        args = {"run": rid, **({"peer": run.peer} if op == "confirm" else {}), **kw}
+        sc.human(op, args, calls[op])
+
+    def tick(self, secs: int) -> None:
+        self.w.now += secs
+        self.sc.record("tick", {}, None)
+
+    def done(self, run: Run, inst: str) -> None:
+        """Pair ``run`` with ``inst`` and finish it: the code."""
+        self.commit(inst)
+        self.sent(run)
+        self.sealed(run)
+        self.reveal(run, inst)
+
+
+def _story_revealed_abort(st: Story) -> None:
+    """After this instance's reveal, an abort is a warning: the core
+    refuses the code (another epoch by then)."""
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    st.sent(run)
+    st.sealed(run)
+    st.w.code_fails = True
+    st.reveal(run, inst)
+    st.human("view", run)
+
+
+def _story_replay(st: Story) -> None:
+    """An answered commitment is never answered again: received again it is
+    neither held (no prompt) nor paired with a new run."""
+    run, inst = st.start(), st.insts[0]
+    commitment = st.commit(inst)
+    st.sent(run)
+    st.sealed(run)
+    st.reveal(run, inst)
+    st.again(inst, commitment)
+    second = st.start()
+    st.again(inst, commitment)
+    st.human("view", second)
+
+
+def _story_budget(st: Story) -> None:
+    """Twelve ceremony messages a minute from one instance: the thirteenth
+    is dropped, the fourteenth a minute later taken."""
+    inst = st.insts[0]
+    for _ in range(13):
+        st.commit(inst)
+    st.tick(60)
+    st.commit(inst)
+
+
+def _story_restarted(st: Story) -> None:
+    """The paired instance commits again: the run ends (`peer_restarted`)
+    and the new commitment is held."""
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    st.commit(inst)
+    st.human("view", run)
+
+
+def _story_cancels(st: Story) -> None:
+    """A held commitment the peer cancels is gone: a run started after
+    doesn't pair with it. After this instance's reveal, a cancel is
+    ignored."""
+    inst = st.insts[0]
+    held = st.commit(inst)
+    st.cancel_msg(inst, held)
+    run = st.start()
+    st.human("view", run)
+    paired = st.commit(inst)
+    st.sent(run)
+    st.sealed(run)
+    st.cancel_msg(inst, paired)
+    st.human("view", run)
+
+
+def _story_sibling(st: Story) -> None:
+    """Another instance of this identity committing to the peer blocks a
+    run with it for 600 s of the same epoch, then no more."""
+    sibling = "feedfacecafebeef"
+    st.commit(sibling, sender=st.w.me)
+    st.try_start()
+    st.tick(601)
+    st.try_start()
+
+
+def _story_confirm_clears(st: Story) -> None:
+    """A bad reveal is a warning; a confirmed code clears the count."""
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    st.sent(run)
+    st.sealed(run)
+    st.reveal(run, inst, nonce=st.sc.rng.randbytes(32))
+    second = st.start()
+    st.done(second, inst)
+    st.human("confirm", second)
+    st.human("view", second)
+
+
+def _story_cancel_after_reveal(st: Story) -> None:
+    """Once the reveal is queued, a cancel tells the peer nothing."""
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    st.sent(run)
+    st.human("cancel", run)
+
+
+def _story_proposal_pending(st: Story) -> None:
+    """A commitment that can't be sealed while a proposal is pending ends
+    its run and starts it again, keeping the command's deadline; a stale
+    one is left to the epoch change."""
+    run = st.start()
+    st.tick(30)
+    st.failed(run, "proposal_pending")
+    following = _runs_of(st.svc)[-1]
+    st.human("view", following)
+    st.failed(following, "sas_stale")
+    st.human("view", following)
+
+
+def _story_held_order(st: Story) -> None:
+    """Of two held commitments, a new run pairs with the one held earliest
+    by its latest time: an instance that commits again moves back."""
+    if len(st.insts) < 2:
+        extra = f"{st.sc.rng.getrandbits(64):016x}"
+        st.insts.append(extra)
+    a, b = st.insts[0], st.insts[1]
+    st.commit(a)
+    st.tick(5)
+    st.commit(b)
+    st.tick(5)
+    st.commit(a)
+    run = st.start()
+    st.human("view", run)
+
+
+def _story_same_window(st: Story) -> None:
+    """A code may be answered "same" for 600 s after it was shown, not
+    after."""
+    run, inst = st.start(), st.insts[0]
+    st.done(run, inst)
+    st.tick(600)
+    st.human("view", run)
+    st.tick(1)
+    st.human("view", run)
+    st.human("confirm", run)
+
+
+def _story_unknowns(st: Story) -> None:
+    """Calls about what isn't there, or isn't so any more: a run, an active
+    group, an epoch in a run's range, instance ids stored as no string, a
+    member gone before its code is confirmed or its labels reported; and
+    labels for a run paired but without a code."""
+    sc, w, svc, g = st.sc, st.w, st.svc, st.w.group
+    sc.human("view", {"run": "nope"}, lambda: svc.view(g, "nope"))
+    w.status = "left"
+    st.try_start()
+    w.status, epoch = "active", w.epoch
+    w.epoch = 1 << 53
+    st.try_start()
+    w.epoch = epoch
+    name, insts = w.members[st.peer]
+    odd: list[Any] = [*insts, None, 5]
+    w.members[st.peer] = (name, odd)
+    st.human("cancel", st.start(instance="5"))
+    st.human("cancel", st.start(instance="None"))
+    w.members[st.peer] = (name, insts)
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    theirs = ["a", "b"]
+    rid = run.run_id
+    sc.human("labels", {"run": rid, "theirs": theirs}, lambda: svc.labels(g, rid, ("a", "b")))
+    st.sent(run)
+    st.sealed(run)
+    st.sealed(run)  # sealed again: nothing more
+    st.reveal(run, inst)
+    del w.members[st.peer]
+    st.human("confirm", run)
+    # Labels for a peer that has gone since its code was shown: codes that
+    # differ, the warning counted (the peer can't suppress the report).
+    sc.human("labels", {"run": rid, "theirs": theirs}, lambda: svc.labels(g, rid, ("a", "b")))
+
+
+def _story_peer_messages(st: Story) -> None:
+    """Ceremony messages a run ignores or ends on: from this identity, past
+    the budget, to no run; the paired instance cancelling before this
+    instance's reveal; metas that name no run, none at all, a failure for a
+    run that ended and one that ends it."""
+    sc, w, svc = st.sc, st.w, st.svc
+    inst, mine = st.insts[0], "feedfacecafebeef"
+    body = {"commitment": b64(sc.rng.randbytes(32)), "epoch": w.epoch}
+    _message(sc, "control.sas_cancel", w.me, mine, dict(body), [w.me], clean=True)
+    for _ in range(13):
+        st.cancel_msg(inst, sc.rng.randbytes(32))
+    st.tick(60)
+    reveal = {"answers": b64(sc.rng.randbytes(32)), "epoch": w.epoch, "nonce": b64(b"\1" * 32)}
+    _message(sc, "control.sas_reveal", w.me, mine, dict(reveal), [w.me], clean=True)
+    _message(sc, "control.sas_reveal", st.peer, inst, dict(reveal), [w.me], clean=True)
+    run = st.start()
+    paired = st.commit(inst)
+    st.cancel_msg(inst, paired)
+    st.human("view", run)
+    st.failed(run, "rejected")
+    odd = {"run": 5, "kind": "control.sas_commit"}
+    svc.on_sent(odd)
+    sc.record("on_sent", {"meta": odd}, None)
+    svc.on_sealed(None)
+    sc.record("on_sealed", {"meta": None}, None)
+    svc.on_send_failed(odd, "rejected")
+    sc.record("on_send_failed", {"meta": odd, "code": "rejected"}, None)
+    second = st.start()
+    st.failed(second, "rejected")
+    st.human("view", second)
+
+
+def _story_restarts_refused(st: Story) -> None:
+    """A run ended while a proposal is pending starts again only within the
+    command's time, under the warning limit unless acknowledged, while the
+    peer is a member and the group active."""
+    sc, w, svc, g = st.sc, st.w, st.svc, st.w.group
+    late = st.start()
+    st.tick(600)
+    st.failed(late, "proposal_pending")
+    done, inst = st.start(), st.insts[0]
+    st.done(done, inst)
+    warned = st.start()
+    rid = done.run_id
+    for _ in range(2):
+        sc.human(
+            "labels", {"run": rid, "theirs": ["a", "b"]}, lambda: svc.labels(g, rid, ("a", "b"))
+        )
+    st.failed(warned, "proposal_pending")
+    sc.human("mismatch", {"run": None}, lambda: svc.mismatch(g, None))
+    name, insts = w.members[st.peer]
+    args = {"peer": st.peer, "instance": None, "acknowledge": True}
+    sc.human("start", args, lambda: svc.start(g, st.peer, acknowledge=True))
+    gone = _runs_of(svc)[-1]
+    del w.members[st.peer]
+    st.failed(gone, "proposal_pending")
+    w.members[st.peer] = (name, insts)
+    sc.human("start", args, lambda: svc.start(g, st.peer, acknowledge=True))
+    left = _runs_of(svc)[-1]
+    w.status = "left"
+    st.failed(left, "proposal_pending")
+    w.status = "active"
+    st.human("view", _runs_of(svc)[-1])
+
+
+def _story_labels_one_side(st: Story) -> None:
+    """Labels that name an instance on one side only are no replicas: theirs
+    one of the peer's but "yours" none of this identity's (the fork
+    detection), and the other way round; both are codes that differ."""
+    sc, w, svc, g = st.sc, st.w, st.svc, st.w.group
+    inst = st.insts[0]
+    peer_label, own_label = label(inst), label(w.my_instance)
+    stranger = next(x for x in ("00000000", "11111111") if x != own_label)
+    for theirs in ((peer_label, stranger), (stranger, own_label)):
+        run = st.start()
+        st.done(run, inst)
+        rid = run.run_id
+        sc.human(
+            "labels",
+            {"run": rid, "theirs": list(theirs)},
+            lambda rid=rid, t=theirs: svc.labels(g, rid, t),
+        )
+
+
+def _story_restart_limit(st: Story) -> None:
+    """A run ended while a proposal is pending starts again at most
+    MAX_RESTARTS times in one command: the last allowed, the next not."""
+    run = st.start()
+    for _ in range(sas.MAX_RESTARTS + 1):
+        st.failed(run, "proposal_pending")
+        st.human("view", run)
+        run = _runs_of(st.svc)[-1]
+
+
+def _story_reveal_past_the_budget(st: Story) -> None:
+    """The paired instance's ceremony messages past its budget in the minute
+    are dropped, its reveal too: cancels that match nothing use it up, and a
+    reveal that would open its commitment is then not taken."""
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    for _ in range(sas.BUDGET - 1):
+        st.cancel_msg(inst, st.sc.rng.randbytes(32))
+    st.sent(run)
+    st.sealed(run)
+    st.reveal(run, inst)
+    st.human("view", run)
+
+
+STORIES = (
+    _story_same_window,
+    _story_revealed_abort,
+    _story_replay,
+    _story_budget,
+    _story_restarted,
+    _story_cancels,
+    _story_sibling,
+    _story_confirm_clears,
+    _story_cancel_after_reveal,
+    _story_proposal_pending,
+    _story_held_order,
+    _story_unknowns,
+    _story_peer_messages,
+    _story_restarts_refused,
+    _story_labels_one_side,
+    _story_restart_limit,
+    _story_reveal_past_the_budget,
+)
+
+
+class Current:
+    """The scenario running: the patched randomness and core write to its
+    calls."""
+
+    sc: SasScenario | None = None
+
+    def calls(self) -> list[list[Any]]:
+        if self.sc is None:
+            msg = "no scenario is running"
+            raise ValueError(msg)
+        return self.sc.e.calls
+
+
+def runs_vectors() -> dict[str, Any]:
+    """Scenarios on the real SasService, for
+    ``testdata/runtime-sas-runs.json``: seeded random ones, then the
+    stories, which reach paths random ones seldom do."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 2)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    module = vars(sas)  # the run's randomness and core functions, patched
+    real_secrets, real_ac = module["secrets"], module["ac"]
+    current = Current()
+    module["secrets"] = types.SimpleNamespace(
+        token_bytes=lambda n: _ids(rng, current.calls()).token_bytes(n)
+    )
+    module["ac"] = types.SimpleNamespace(
+        sas_commitment=lambda *a: _static_commitment(current.calls())(*a),  # noqa: PLW0108 - the calls of the scenario running at call time
+        AgentConnectError=CoreError,
+        CoreError=CoreError,
+    )
+    scenarios = []
+    try:
+        for n in range(RANDOM_SCENARIOS + len(STORIES)):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "daemon.sqlite3"
+                shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+                store = Store(path, key)
+                try:
+                    sc = current.sc = SasScenario(rng, store)
+                    if n >= RANDOM_SCENARIOS:
+                        STORIES[n - RANDOM_SCENARIOS](Story(sc))
+                    else:
+                        for _ in range(rng.randint(20, 40)):
+                            _run_op(sc)
+                    start = {"group_id": sc.w.group, "me": sc.w.me, "instance": sc.w.my_instance}
+                    scenarios.append({"start": start, "tables": sc.first, "steps": sc.steps})
+                finally:
+                    store.close()
+    finally:
+        module["secrets"], module["ac"] = real_secrets, real_ac
+    return {"scenarios": scenarios}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -256,7 +1232,11 @@ def _compact(value: Any) -> str:
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {LEAVES_OUT: render(leaves_vectors()), STORE_OUT: render(store_vectors())}
+    return {
+        LEAVES_OUT: render(leaves_vectors()),
+        STORE_OUT: render(store_vectors()),
+        RUNS_OUT: render(runs_vectors()),
+    }
 
 
 def main(argv: list[str]) -> int:

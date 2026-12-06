@@ -1,9 +1,10 @@
-"""Contract vectors ``testdata/runtime-sas-leaves.json`` and
-``testdata/runtime-sas-store.json``: what the Python runtime's SAS runs
-(``agentconnect.runtime.sas``, SPEC 11) and the store's SAS tables answer for
-a set of inputs, which the Rust runtime must answer too
-(``runtime/tests/sas_leaves_vectors.rs``,
-``runtime/tests/sas_store_vectors.rs``, ADR-011). This test recomputes every
+"""Contract vectors ``testdata/runtime-sas-leaves.json``,
+``testdata/runtime-sas-store.json`` and ``testdata/runtime-sas-runs.json``:
+what the Python runtime's SAS runs (``agentconnect.runtime.sas``, SPEC 11)
+and the store's SAS tables answer and do for a set of inputs, which the Rust
+runtime must answer and do too (``runtime/tests/sas_leaves_vectors.rs``,
+``runtime/tests/sas_store_vectors.rs``, ``runtime/tests/sas_runs_vectors.rs``,
+ADR-011). This test recomputes every
 answer from the Python modules, so the files can't drift from them: after a
 change to the SAS runs' limits, texts and checks or the store's SAS tables,
 run ``scripts/gen_sas_vectors.py``."""

@@ -1,0 +1,1562 @@
+//! The runs of one engine (`agentconnect.runtime.sas.SasService`, SPEC
+//! §11.3): the human's side, pairing and the reveal, the code, received
+//! ceremony messages and the outbox's answers.
+//!
+//! What a run keeps:
+//!
+//! - in memory ([`Runs`]): the run itself (it doesn't survive a restart),
+//!   the commitments held before a run, the ceremony budget and the
+//!   siblings' commitments;
+//! - in the store ([`crate::store::sas`]): the commitments answered in the
+//!   current epoch, written before the reveal goes out, this instance's
+//!   commitments not yet revealed, and the warning count per peer.
+//!
+//! **Human-only.** Starting a run, viewing it, answering its code
+//! ([`confirm`], [`labels`], [`mismatch`]), saying the peer started and
+//! cancelling take a [`Human`] proof, which only the human's token gives
+//! ([`crate::tokens`]). The hooks the receive path, the outbox and the timer
+//! call take none, and none of them hands back a code or a run.
+//!
+//! ```compile_fail
+//! // No human-only call without the human's proof.
+//! use agentconnect_runtime::sas::run::{self, Host, Runs};
+//! fn agent(h: &mut dyn Host, runs: &mut Runs) {
+//!     run::confirm(h, runs, "group", "run", "ac:v0:peer");
+//! }
+//! ```
+//!
+//! The core computes the commitments and the code
+//! (`agentconnect_core::sas`, pinned by `testdata/sas-commit-reveal.json`);
+//! a run passes it exactly the epoch, identities, instance and nonces it
+//! names, and shows its answer unchanged ([`Host`]).
+
+use std::collections::{BTreeMap, VecDeque};
+
+use agentconnect_core::encoding::b64;
+use agentconnect_core::sas::SasNonce;
+use serde_json::{Map, Value};
+
+use super::{
+    ALWAYS_WARNING, BUDGET, BUDGET_WINDOW_SECS, MAX_EPOCH, MAX_RESTARTS, NONCE_LEN, OWN_ENDS,
+    PROPOSAL_PENDING, REPLICAS_TEXT, RUN_TIMEOUT_SECS, SAME_WINDOW_SECS, SAS_CANCEL, SAS_COMMIT,
+    SAS_REVEAL, SIBLING_WINDOW_SECS, STOP_TEXT, UNPAIRED_TEXT, WARNING_STOP, WARNING_TEXT,
+    canonical_b64, canonical_identity, label,
+};
+use crate::errors::{ApiError, status_for};
+use crate::platform::{StorageError, Tx};
+use crate::pyjson::Json;
+use crate::store::{self, MemberRow};
+use crate::tokens::Human;
+
+/// A commitment or a nonce.
+type Bytes32 = [u8; NONCE_LEN];
+
+/// Why a run's step failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The store failed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// The core refused (another epoch, a member gone): the run ends.
+    #[error("the core refused: {0}")]
+    Core(String),
+    /// A value the run keeps isn't one it would write.
+    #[error("unreadable SAS run state: {0}")]
+    State(&'static str),
+}
+
+/// Why a human's request about a run wasn't done.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// It was refused: the answer the API gives.
+    #[error("{0}")]
+    Refused(ApiError),
+    /// The run's step failed.
+    #[error(transparent)]
+    Failed(#[from] Error),
+}
+
+impl From<StorageError> for RunError {
+    fn from(e: StorageError) -> Self {
+        RunError::Failed(Error::Storage(e))
+    }
+}
+
+fn refused(code: &str, message: impl Into<String>) -> RunError {
+    RunError::Refused(ApiError::new(status_for(code), code, message))
+}
+
+/// A code, as the core renders it (SPEC §11.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Code {
+    /// The decimal rendering.
+    pub decimal: String,
+    /// The emoji, as indices into the SAS emoji table.
+    pub emoji_indices: Vec<u8>,
+}
+
+/// What a run needs from the runtime around it.
+pub trait Host {
+    /// The transaction the step runs in.
+    fn tx(&mut self) -> &mut dyn Tx;
+    /// Now, in unix seconds.
+    fn now(&self) -> i64;
+    /// This instance's identity.
+    fn me(&self) -> &str;
+    /// This instance's id (hex).
+    fn instance(&self) -> &str;
+    /// A fresh random id: 16 bytes, unpadded base64url.
+    fn random_id(&mut self) -> String;
+    /// The group's status, if the store has the group.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error>;
+    /// The group's members as the store keeps them, by identity.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn members(&mut self, group_id: &str) -> Result<Vec<MemberRow>, Error>;
+    /// The group's MLS epoch; 0 when the core can't say (`_core_epoch`).
+    fn core_epoch(&mut self, group_id: &str) -> u64;
+    /// Whether an own commit of the group waits for the relay.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Core`].
+    fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error>;
+    /// Whether proposals of the group wait for a commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Core`].
+    fn has_pending_proposals(&mut self, group_id: &str) -> Result<bool, Error>;
+    /// A fresh nonce.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Core`].
+    fn sas_nonce(&mut self) -> Result<SasNonce, Error>;
+    /// This instance's commitment for a run with `peer` in the group's
+    /// current epoch (`Group::sas_commitment`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Core`].
+    fn sas_commitment(
+        &mut self,
+        group_id: &str,
+        peer: &str,
+        nonce: &SasNonce,
+    ) -> Result<Bytes32, Error>;
+    /// The code of a completed run (`Group::sas_code`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Core`]: another epoch, or the peer instance isn't a member.
+    fn sas_code(
+        &mut self,
+        group_id: &str,
+        epoch: u64,
+        nonce: &SasNonce,
+        peer: &str,
+        peer_instance: u64,
+        peer_nonce: &Bytes32,
+    ) -> Result<Code, Error>;
+    /// The commitment `sender`'s `sender_instance` made to `peer` with
+    /// `nonce` in `epoch` (`agentconnect_core::sas::commitment`): what a
+    /// peer's reveal must match.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Core`].
+    fn expected_commitment(
+        &mut self,
+        group_id: &str,
+        epoch: u64,
+        sender: &str,
+        sender_instance: u64,
+        peer: &str,
+        nonce: &Bytes32,
+    ) -> Result<Bytes32, Error>;
+    /// Mark the member verified at `epoch` (`Store.set_verified`); whether
+    /// it is a member.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn set_verified(
+        &mut self,
+        group_id: &str,
+        identity: &str,
+        epoch: Option<u64>,
+    ) -> Result<bool, Error>;
+    /// Queue one ceremony message: `inner` as the engine builds it for the
+    /// human's origin, hop 0, `msg_id`, and the run's `sas` meta.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn enqueue(
+        &mut self,
+        group_id: &str,
+        kind: &str,
+        body: Json,
+        to: Vec<String>,
+        msg_id: String,
+        meta: Json,
+    ) -> Result<(), Error>;
+    /// Tell a human-only event once the transaction commits.
+    fn tell(&mut self, group_id: &str, kind: &str, data: Json);
+    /// Wake the SAS timer.
+    fn wake(&mut self);
+}
+
+/// One run of this instance with `peer` (SPEC §11.3): the Python's
+/// `Run` dataclass, field for field.
+#[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
+struct Run {
+    id: String,
+    group_id: String,
+    peer: String,
+    started_at: i64,
+    command: String,
+    restart: u32,
+    want_instance: Option<String>,
+    epoch: Option<u64>,
+    /// `None` once the run ended or the reveal is sealed.
+    nonce: Option<SasNonce>,
+    commitment: Option<Bytes32>,
+    commit_accepted: bool,
+    /// The peer instance (hex) and its commitment.
+    paired: Option<(String, Vec<u8>)>,
+    reveal_queued: bool,
+    /// The reveal is sealed: the nonce is spent.
+    revealed: bool,
+    peer_nonce: Option<Bytes32>,
+    code: Option<Code>,
+    shown_at: Option<i64>,
+    /// `starting`, `waiting`, `exchanging`, `done` or `aborted`.
+    state: &'static str,
+    reason: Option<String>,
+    warning: bool,
+    committer: Option<String>,
+    peer_started: bool,
+    unpaired_told: bool,
+    same_closed: bool,
+    answered: bool,
+    next: Option<String>,
+    acknowledged: bool,
+}
+
+impl Run {
+    fn under_way(&self) -> bool {
+        matches!(self.state, "starting" | "waiting" | "exchanging")
+    }
+
+    fn epoch_or_zero(&self) -> u64 {
+        self.epoch.unwrap_or(0)
+    }
+}
+
+#[derive(Debug)]
+struct Held {
+    commitment: Vec<u8>,
+    epoch: u64,
+    at: i64,
+}
+
+/// (group, sender identity, sender instance): an instance id is unique only
+/// within its identity (SPEC §9.2), so every key carries both.
+type SenderKey = (String, String, String);
+
+/// The runs of one engine, and what they hold in memory. Insertion order is
+/// kept where the Python's dicts make it count.
+#[derive(Debug, Default)]
+pub struct Runs {
+    all: Vec<Run>,
+    /// (group, peer) -> the run under way.
+    active: BTreeMap<(String, String), String>,
+    /// Commitments held before a run, in the order first held.
+    held: Vec<(SenderKey, Held)>,
+    /// (group, peer) -> (epoch, when) another instance of this identity
+    /// last committed to that peer.
+    siblings: BTreeMap<(String, String), (u64, i64)>,
+    budgets: BTreeMap<SenderKey, VecDeque<i64>>,
+}
+
+impl Runs {
+    /// No runs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn find(&self, run_id: &str) -> Option<usize> {
+        self.all.iter().position(|r| r.id == run_id)
+    }
+
+    /// The run of `group_id` with id `run_id`, if any.
+    fn of_group(&self, group_id: &str, run_id: &str) -> Option<usize> {
+        self.find(run_id)
+            .filter(|&i| self.all[i].group_id == group_id)
+    }
+
+    fn active_run(&self, group_id: &str, peer: &str) -> Option<usize> {
+        self.active
+            .get(&(group_id.to_owned(), peer.to_owned()))
+            .and_then(|id| self.find(id))
+    }
+
+    fn held_get(&self, key: &SenderKey) -> Option<usize> {
+        self.held.iter().position(|(k, _)| k == key)
+    }
+}
+
+/// `str.format` of a run's text: each `{key}` once, in one pass.
+fn format_text(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open..];
+        for (key, value) in values {
+            let token = format!("{{{key}}}");
+            if after.starts_with(&token) {
+                out.push_str(value);
+                rest = &after[token.len()..];
+                continue 'scan;
+            }
+        }
+        out.push('{');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn display_name(h: &mut dyn Host, group_id: &str, identity: &str) -> Result<Option<String>, Error> {
+    Ok(h.members(group_id)?
+        .into_iter()
+        .find(|m| m.identity == identity)
+        .and_then(|m| m.display_name))
+}
+
+/// `_name`: a member's display name, else its identity.
+fn name(h: &mut dyn Host, group_id: &str, identity: &str) -> Result<String, Error> {
+    Ok(display_name(h, group_id, identity)?
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| identity.to_owned()))
+}
+
+fn stop_text(
+    h: &mut dyn Host,
+    group_id: &str,
+    peer: &str,
+    committers: &[String],
+) -> Result<String, Error> {
+    let mut names: Vec<String> = committers
+        .iter()
+        .map(|c| name(h, group_id, c))
+        .collect::<Result<_, _>>()?;
+    names.sort_unstable();
+    names.dedup();
+    let said = if names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The runs were ended by commits from: {}.",
+            names.join(", ")
+        )
+    };
+    let peer_name = name(h, group_id, peer)?;
+    Ok(format_text(
+        STOP_TEXT,
+        &[("name", &peer_name), ("committers", &said)],
+    ))
+}
+
+fn group_or_refuse(h: &mut dyn Host, group_id: &str) -> Result<(), RunError> {
+    if h.group_status(group_id)?.as_deref() != Some("active") {
+        return Err(refused("not_found", "no such active group"));
+    }
+    Ok(())
+}
+
+fn text(s: &str) -> Json {
+    Json::String(s.to_owned())
+}
+
+fn opt_text(s: Option<&str>) -> Json {
+    s.map_or(Json::Null, text)
+}
+
+fn opt_u64(n: Option<u64>) -> Json {
+    n.map_or(Json::Null, |n| Json::Number(n.into()))
+}
+
+/// `_event`: tell `kind` about `run`, with `data` after its run, peer and
+/// peer's name.
+fn event(
+    h: &mut dyn Host,
+    runs: &Runs,
+    i: usize,
+    kind: &str,
+    data: Vec<(String, Json)>,
+) -> Result<(), Error> {
+    let run = &runs.all[i];
+    let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
+    let mut all = vec![
+        ("run".to_owned(), text(&run.id)),
+        ("peer".to_owned(), text(&peer)),
+        (
+            "peer_name".to_owned(),
+            opt_text(display_name(h, &group_id, &peer)?.as_deref()),
+        ),
+    ];
+    all.extend(data);
+    h.tell(&group_id, kind, Json::Object(all));
+    Ok(())
+}
+
+fn close_same(runs: &mut Runs, group_id: &str, peer: &str) {
+    for r in &mut runs.all {
+        if r.group_id == group_id && r.peer == peer {
+            r.same_closed = true;
+        }
+    }
+}
+
+/// `_send`: queue one ceremony message of `runs.all[i]` (inside a
+/// transaction). It bypasses the safety policy: own sends don't count
+/// against what this instance accepts, and ceremony messages carry no
+/// content.
+fn send(
+    h: &mut dyn Host,
+    runs: &Runs,
+    i: usize,
+    kind: &str,
+    body: Json,
+    to: Vec<String>,
+) -> Result<(), Error> {
+    let run = &runs.all[i];
+    let msg_id = h.random_id();
+    let meta = Json::Object(vec![
+        ("run".into(), text(&run.id)),
+        ("kind".into(), text(kind)),
+        ("epoch".into(), opt_u64(run.epoch)),
+    ]);
+    let group_id = run.group_id.clone();
+    h.enqueue(&group_id, kind, body, to, msg_id, meta)
+}
+
+/// `_end`: the run ends with `reason`.
+fn end(h: &mut dyn Host, runs: &mut Runs, i: usize, reason: &str) -> Result<(), Error> {
+    let run = &mut runs.all[i];
+    run.state = "aborted";
+    run.reason = Some(reason.to_owned());
+    run.nonce = None;
+    let (group_id, peer, run_id) = (run.group_id.clone(), run.peer.clone(), run.id.clone());
+    if let Some(c) = run.commitment {
+        store::sas::forget_sent(h.tx(), &group_id, &c)?;
+    }
+    let key = (group_id, peer);
+    if runs.active.get(&key) == Some(&run_id) {
+        runs.active.remove(&key);
+    }
+    Ok(())
+}
+
+/// `_warn`: count a warning with the run's peer, persisted; at
+/// [`WARNING_STOP`] the runs with it stop.
+fn warn(h: &mut dyn Host, runs: &mut Runs, i: usize, committer: Option<&str>) -> Result<(), Error> {
+    runs.all[i].warning = true;
+    let (group_id, peer) = (runs.all[i].group_id.clone(), runs.all[i].peer.clone());
+    close_same(runs, &group_id, &peer);
+    let (count, mut committers) = store::sas::warnings(h.tx(), &group_id, &peer)?;
+    if let Some(c) = committer {
+        committers.push(c.to_owned());
+    }
+    store::sas::set_warnings(h.tx(), &group_id, &peer, count + 1, &committers)?;
+    if count + 1 >= WARNING_STOP {
+        let text_ = stop_text(h, &group_id, &peer, &committers)?;
+        event(
+            h,
+            runs,
+            i,
+            "sas_stopped",
+            vec![("text".into(), text(&text_))],
+        )?;
+    }
+    Ok(())
+}
+
+/// `_abort`: the run ends with `reason`, a warning or not (SPEC §11.3).
+fn abort(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    i: usize,
+    reason: &str,
+    committer: Option<&str>,
+) -> Result<(), Error> {
+    let run = &runs.all[i];
+    let mut warning =
+        ALWAYS_WARNING.contains(&reason) || (run.revealed && !OWN_ENDS.contains(&reason));
+    if reason == "timed_out" && run.paired.is_none() && run.peer_started {
+        warning = true;
+    }
+    // Only an epoch change names its committer to the human; a warning
+    // counts whatever committer it was given.
+    let told = if reason == "epoch_changed" {
+        committer
+    } else {
+        None
+    };
+    runs.all[i].committer = told.map(str::to_owned);
+    runs.all[i].warning = warning;
+    end(h, runs, i, reason)?;
+    if warning {
+        warn(h, runs, i, committer)?;
+    }
+    let data = vec![
+        ("reason".to_owned(), text(reason)),
+        ("warning".to_owned(), Json::Bool(warning)),
+        ("committer".to_owned(), opt_text(told)),
+    ];
+    event(h, runs, i, "sas_aborted", data)
+}
+
+fn pairable(
+    h: &mut dyn Host,
+    runs: &Runs,
+    i: usize,
+    instance: &str,
+    commitment: &[u8],
+) -> Result<bool, Error> {
+    let run = &runs.all[i];
+    if run.state != "waiting"
+        || run.paired.is_some()
+        || run.want_instance.as_deref().is_some_and(|w| w != instance)
+    {
+        return Ok(false);
+    }
+    let (group_id, epoch) = (run.group_id.clone(), run.epoch_or_zero());
+    Ok(!store::sas::answered(h.tx(), &group_id, epoch, commitment)?)
+}
+
+fn pair(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    i: usize,
+    instance: &str,
+    commitment: Vec<u8>,
+) -> Result<(), Error> {
+    runs.all[i].paired = Some((instance.to_owned(), commitment));
+    runs.all[i].state = "exchanging";
+    event(
+        h,
+        runs,
+        i,
+        "sas_paired",
+        vec![("peer_instance".into(), text(instance))],
+    )?;
+    maybe_reveal(h, runs, i)
+}
+
+/// Step 3: the reveal, once paired and once the relay accepted this
+/// instance's commitment. The answered commitment is stored in the same
+/// transaction that queues the reveal, so before the reveal goes out.
+fn maybe_reveal(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
+    let run = &runs.all[i];
+    let Some((_, commitment)) = run.paired.clone() else {
+        return Ok(());
+    };
+    if run.reveal_queued || !run.commit_accepted || !run.under_way() {
+        return Ok(());
+    }
+    let nonce = run
+        .nonce
+        .as_ref()
+        .ok_or(Error::State("an under-way run's nonce"))?;
+    let body = Json::Object(vec![
+        ("answers".into(), text(&b64(&commitment))),
+        ("epoch".into(), opt_u64(run.epoch)),
+        ("nonce".into(), text(&b64(nonce.expose()))),
+    ]);
+    let (group_id, epoch, peer) = (run.group_id.clone(), run.epoch_or_zero(), run.peer.clone());
+    let own = run.commitment.map_or_else(Vec::new, |c| c.to_vec());
+    store::sas::add_answered(h.tx(), &group_id, epoch, &commitment)?;
+    store::sas::forget_sent(h.tx(), &group_id, &own)?;
+    send(h, runs, i, SAS_REVEAL, body, vec![peer])?;
+    runs.all[i].reveal_queued = true;
+    Ok(())
+}
+
+fn instance_number(hex: &str) -> Result<u64, Error> {
+    u64::from_str_radix(hex, 16).map_err(|_| Error::State("an instance id"))
+}
+
+/// Step 5: the code, under this epoch's authenticator only.
+fn maybe_done(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
+    let run = &runs.all[i];
+    let (Some((instance, _)), Some(peer_nonce)) = (run.paired.clone(), run.peer_nonce) else {
+        return Ok(());
+    };
+    if !run.revealed {
+        return Ok(());
+    }
+    let nonce = run
+        .nonce
+        .as_ref()
+        .ok_or(Error::State("a revealed run's nonce"))?;
+    let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
+    let got = h.sas_code(
+        &group_id,
+        run.epoch_or_zero(),
+        nonce,
+        &peer,
+        instance_number(&instance)?,
+        &peer_nonce,
+    );
+    let code = match got {
+        Ok(code) => code,
+        // Another epoch by now, or the peer instance left: no code.
+        Err(Error::Core(_)) => return abort(h, runs, i, "epoch_changed", None),
+        Err(e) => return Err(e),
+    };
+    let now = h.now();
+    let run = &mut runs.all[i];
+    run.code = Some(code);
+    run.shown_at = Some(now);
+    let own = run.commitment.map_or_else(Vec::new, |c| c.to_vec());
+    store::sas::forget_sent(h.tx(), &group_id, &own)?;
+    let run = &mut runs.all[i];
+    run.state = "done";
+    run.nonce = None;
+    runs.active.remove(&(group_id, peer));
+    event(h, runs, i, "sas_code", Vec::new())
+}
+
+/// `_begin`: step 1 once no own commit and no proposal is pending: the
+/// nonce and the commitment.
+fn begin(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
+    let group_id = runs.all[i].group_id.clone();
+    if h.group_status(&group_id)?.as_deref() != Some("active") {
+        return abort(h, runs, i, "group_gone", None);
+    }
+    let peer = runs.all[i].peer.clone();
+    let waits = h
+        .has_pending_commit(&group_id)
+        .and_then(|c| Ok(c || h.has_pending_proposals(&group_id)?));
+    match waits {
+        // Waits: begun after the commit is confirmed or discarded, or once
+        // the pending proposals are committed.
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(Error::Core(_)) => return abort(h, runs, i, "failed", None),
+        Err(e) => return Err(e),
+    }
+    // The epoch is the run's from here, even if the core then refuses.
+    let epoch = h.core_epoch(&group_id);
+    runs.all[i].epoch = Some(epoch);
+    let made = h
+        .sas_nonce()
+        .and_then(|nonce| Ok((h.sas_commitment(&group_id, &peer, &nonce)?, nonce)));
+    let (commitment, nonce) = match made {
+        Ok(made) => made,
+        Err(Error::Core(_)) => return abort(h, runs, i, "failed", None),
+        Err(e) => return Err(e),
+    };
+    let run = &mut runs.all[i];
+    run.nonce = Some(nonce);
+    run.commitment = Some(commitment);
+    run.state = "waiting";
+    let body = Json::Object(vec![
+        ("commitment".into(), text(&b64(&commitment))),
+        ("epoch".into(), Json::Number(epoch.into())),
+        ("peer".into(), text(&peer)),
+    ]);
+    let sent = store::sas::Sent {
+        group_id: group_id.clone(),
+        epoch,
+        peer: peer.clone(),
+        commitment: commitment.to_vec(),
+        at: h.now(),
+    };
+    // Kept until the reveal or the end, so that a restart can cancel it.
+    store::sas::add_sent(h.tx(), &sent)?;
+    send(h, runs, i, SAS_COMMIT, body, vec![peer.clone()])?;
+    // A commitment held from before the run (the peer's human started first):
+    // by when it was held, then as first held.
+    let mut held: Vec<(i64, usize)> = runs
+        .held
+        .iter()
+        .enumerate()
+        .filter(|(_, ((g, s, _), h))| *g == group_id && *s == peer && h.epoch == epoch)
+        .map(|(n, (_, h))| (h.at, n))
+        .collect();
+    held.sort_by_key(|(at, _)| *at);
+    for (_, n) in held {
+        let ((_, _, instance), h_) = &runs.held[n];
+        let (instance, commitment) = (instance.clone(), h_.commitment.clone());
+        if pairable(h, runs, i, &instance, &commitment)? {
+            runs.held.remove(n);
+            pair(h, runs, i, &instance, commitment)?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// `start`, also for a restart: `after` is the run this one restarts (same
+/// command).
+fn start_run(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    peer: &str,
+    instance: Option<&str>,
+    acknowledge: bool,
+    after: Option<usize>,
+) -> Result<usize, RunError> {
+    let restart = after.map_or(0, |a| runs.all[a].restart + 1);
+    group_or_refuse(h, group_id)?;
+    if peer == h.me() {
+        return Err(refused(
+            "bad_request",
+            "a run with one's own identity is refused",
+        ));
+    }
+    let members = h.members(group_id)?;
+    let Some(member) = members.iter().find(|m| m.identity == peer) else {
+        return Err(refused("not_found", "no such member"));
+    };
+    if let Some(want) = instance
+        && !member
+            .instances
+            .iter()
+            .any(|i| python_str(i.get("instance_id")) == want)
+    {
+        return Err(refused("not_found", "no such instance of this member"));
+    }
+    let key = (group_id.to_owned(), peer.to_owned());
+    if runs.active.contains_key(&key) {
+        return Err(refused(
+            "conflict",
+            "a comparison with this member is under way",
+        ));
+    }
+    let epoch = h.core_epoch(group_id);
+    if epoch > MAX_EPOCH {
+        return Err(refused(
+            "bad_request",
+            "the group's epoch is beyond a run's range",
+        ));
+    }
+    if let Some((e, at)) = runs.siblings.get(&key)
+        && *e == epoch
+        && h.now() - at < SIBLING_WINDOW_SECS
+    {
+        return Err(refused(
+            "conflict",
+            "another instance of your identity is comparing codes with this member",
+        ));
+    }
+    let (count, committers) = store::sas::warnings(h.tx(), group_id, peer)?;
+    if count >= WARNING_STOP && !acknowledge && restart == 0 {
+        let text_ = stop_text(h, group_id, peer, &committers)?;
+        return Err(refused("sas_stopped", text_));
+    }
+    let now = h.now();
+    let run_id = h.random_id();
+    let command = match after {
+        Some(a) => runs.all[a].command.clone(),
+        None => h.random_id(),
+    };
+    // SPEC §11.5: a new run ends the "same" window of earlier ones.
+    close_same(runs, group_id, peer);
+    runs.all.push(Run {
+        id: run_id.clone(),
+        group_id: group_id.to_owned(),
+        peer: peer.to_owned(),
+        started_at: now,
+        command,
+        restart,
+        want_instance: instance.map(str::to_owned),
+        epoch: None,
+        nonce: None,
+        commitment: None,
+        commit_accepted: false,
+        paired: None,
+        reveal_queued: false,
+        revealed: false,
+        peer_nonce: None,
+        code: None,
+        shown_at: None,
+        state: "starting",
+        reason: None,
+        warning: false,
+        committer: None,
+        peer_started: false,
+        unpaired_told: false,
+        same_closed: false,
+        answered: false,
+        next: None,
+        acknowledged: acknowledge,
+    });
+    let i = runs.all.len() - 1;
+    runs.active.insert(key, run_id);
+    begin(h, runs, i)?;
+    h.wake();
+    Ok(i)
+}
+
+/// Python's `str()` of a stored instance id.
+fn python_str(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => "None".into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn answerable(run: &Run, now: i64) -> bool {
+    run.state == "done"
+        && run.shown_at.is_some_and(|at| now - at <= SAME_WINDOW_SECS)
+        && !run.same_closed
+        && !run.answered
+}
+
+fn view_of(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Json, Error> {
+    let run = &runs.all[i];
+    let now = h.now();
+    let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
+    let (count, committers) = store::sas::warnings(h.tx(), &group_id, &peer)?;
+    let unpaired = run.under_way() && run.paired.is_none() && run.unpaired_told;
+    let stopped = count >= WARNING_STOP;
+    let mut out = vec![
+        ("run".to_owned(), text(&run.id)),
+        ("group_id".to_owned(), text(&group_id)),
+        ("peer".to_owned(), text(&peer)),
+        (
+            "peer_name".to_owned(),
+            opt_text(display_name(h, &group_id, &peer)?.as_deref()),
+        ),
+        ("epoch".to_owned(), opt_u64(run.epoch)),
+        ("state".to_owned(), text(run.state)),
+        ("unpaired".to_owned(), Json::Bool(unpaired)),
+        ("peer_started".to_owned(), Json::Bool(run.peer_started)),
+        ("reason".to_owned(), opt_text(run.reason.as_deref())),
+        ("warning".to_owned(), Json::Bool(run.warning)),
+        ("committer".to_owned(), opt_text(run.committer.as_deref())),
+        ("next".to_owned(), opt_text(run.next.as_deref())),
+        ("warnings".to_owned(), Json::Number(count.into())),
+        ("stopped".to_owned(), Json::Bool(stopped)),
+        ("answerable".to_owned(), Json::Bool(answerable(run, now))),
+        (
+            "expires_at".to_owned(),
+            Json::Number((run.started_at + RUN_TIMEOUT_SECS).into()),
+        ),
+    ];
+    if let Some((instance, _)) = &run.paired {
+        out.push(("peer_instance".to_owned(), text(instance)));
+    }
+    if let Some(code) = &run.code {
+        out.push((
+            "sas".to_owned(),
+            Json::Object(vec![
+                ("decimal".into(), text(&code.decimal)),
+                (
+                    "emoji_indices".into(),
+                    Json::Array(
+                        code.emoji_indices
+                            .iter()
+                            .map(|n| Json::Number((*n).into()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        ));
+        let peer_label = label(run.paired.as_ref().map_or("", |(i, _)| i.as_str()));
+        out.push((
+            "labels".to_owned(),
+            Json::Object(vec![
+                ("self".into(), text(&label(h.instance()))),
+                ("peer".into(), text(&peer_label)),
+            ]),
+        ));
+    }
+    if stopped {
+        let t = stop_text(h, &group_id, &peer, &committers)?;
+        out.push(("stop_text".to_owned(), text(&t)));
+    }
+    let never_paired =
+        run.state == "aborted" && run.paired.is_none() && run.reason.as_deref() != Some("mismatch");
+    if unpaired || never_paired {
+        // SPEC §11.5: a run that never pairs is how a fork can show.
+        let peer_name = name(h, &group_id, &peer)?;
+        let t = format_text(UNPAIRED_TEXT, &[("name", &peer_name)]);
+        out.push(("unpaired_text".to_owned(), text(&t)));
+    }
+    if run.warning {
+        out.push(("warning_text".to_owned(), text(WARNING_TEXT)));
+    }
+    Ok(Json::Object(out))
+}
+
+fn lookup(runs: &Runs, group_id: &str, run_id: &str, message: &str) -> Result<usize, RunError> {
+    runs.of_group(group_id, run_id)
+        .ok_or_else(|| refused("not_found", message))
+}
+
+/// **Human-only.** Start a run with `peer` (SPEC §11.3 step 1), with one of
+/// its instances if `instance` names it; `acknowledge` starts one after two
+/// warnings. Answers the run's view.
+///
+/// # Errors
+///
+/// [`RunError::Refused`]: `not_found` (the group, the member, its
+/// instance), `bad_request` (oneself, an epoch past a run's range),
+/// `conflict` (a run with the member under way, or another instance of
+/// this identity comparing with it), `sas_stopped`.
+pub fn start(
+    _human: &Human<'_>,
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    peer: &str,
+    instance: Option<&str>,
+    acknowledge: bool,
+) -> Result<Json, RunError> {
+    let i = start_run(h, runs, group_id, peer, instance, acknowledge, None)?;
+    Ok(view_of(h, runs, i)?)
+}
+
+/// **Human-only.** A run as the human sees it (SPEC §11.5).
+///
+/// # Errors
+///
+/// [`RunError::Refused`]: `not_found`.
+pub fn view(
+    _human: &Human<'_>,
+    h: &mut dyn Host,
+    runs: &Runs,
+    group_id: &str,
+    run_id: &str,
+) -> Result<Json, RunError> {
+    let i = lookup(
+        runs,
+        group_id,
+        run_id,
+        "no such comparison (runs end with a restart)",
+    )?;
+    Ok(view_of(h, runs, i)?)
+}
+
+/// **Human-only.** The human read the same code (SPEC §11.5): `peer`, which
+/// must be the run's, is verified at this instance, also after an epoch
+/// change within the window.
+///
+/// # Errors
+///
+/// [`RunError::Refused`]: `not_found`, `bad_request` (another member),
+/// `not_done` (no code), `stale_epoch` (too old, or a newer run with the
+/// member started).
+pub fn confirm(
+    _human: &Human<'_>,
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    run_id: &str,
+    peer: &str,
+) -> Result<(), RunError> {
+    group_or_refuse(h, group_id)?;
+    let i = lookup(runs, group_id, run_id, "no such comparison")?;
+    let run = &runs.all[i];
+    if run.peer != peer {
+        return Err(refused(
+            "bad_request",
+            "that comparison was with another member",
+        ));
+    }
+    if run.state != "done" {
+        return Err(refused(
+            "not_done",
+            "this comparison has no code yet, or it ended without one",
+        ));
+    }
+    if !answerable(run, h.now()) {
+        return Err(refused(
+            "stale_epoch",
+            "this code can't be confirmed any more (too old, or a newer comparison with this \
+             member started): compare again",
+        ));
+    }
+    let (group, who, epoch) = (run.group_id.clone(), run.peer.clone(), run.epoch);
+    if !h.set_verified(&group, &who, epoch)? {
+        return Err(refused("not_found", "no such member"));
+    }
+    store::sas::set_warnings(h.tx(), &group, &who, 0, &[])?;
+    runs.all[i].answered = true;
+    Ok(())
+}
+
+/// **Human-only.** The other human reads the same code but labels that
+/// don't mirror ours (SPEC §11.5); `theirs` is (their own label, their
+/// peer's). It counts as a warning either way. Only when both name
+/// instances in this instance's view are they replicas paired crosswise
+/// (`{outcome: "replicas", instance, text}`); otherwise it is treated as
+/// codes that differ (`{outcome: "mismatch"}`), and the caller leaves. A
+/// peer that left (or was removed) since its code was shown has no
+/// instances here, so the report is acted on as codes that differ: going
+/// can't suppress it.
+///
+/// # Errors
+///
+/// [`RunError::Refused`]: `not_found`, `not_done`.
+pub fn labels(
+    _human: &Human<'_>,
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    run_id: &str,
+    theirs: (&str, &str),
+) -> Result<Json, RunError> {
+    group_or_refuse(h, group_id)?;
+    let i = lookup(runs, group_id, run_id, "no such comparison")?;
+    let run = &runs.all[i];
+    let Some((paired, _)) = run.paired.clone() else {
+        return Err(refused("not_done", "this comparison has no code"));
+    };
+    if run.state != "done" {
+        return Err(refused("not_done", "this comparison has no code"));
+    }
+    let peer = run.peer.clone();
+    let members = h.members(group_id)?;
+    let ids = |who: &str| -> Vec<String> {
+        members
+            .iter()
+            .find(|m| m.identity == who)
+            .map_or_else(Vec::new, |m| {
+                m.instances
+                    .iter()
+                    .map(|i| python_str(i.get("instance_id")))
+                    .collect()
+            })
+    };
+    let (peer_ids, own_ids) = (ids(&peer), ids(h.me()));
+    let mirrored = (label(&paired), label(h.instance()));
+    runs.all[i].answered = true;
+    warn(h, runs, i, None)?;
+    let (their_self, their_peer) = theirs;
+    let replica = peer_ids.iter().find(|i| label(i) == their_self);
+    if (their_self, their_peer) != (mirrored.0.as_str(), mirrored.1.as_str())
+        && let Some(replica) = replica
+        && own_ids.iter().any(|i| label(i) == their_peer)
+    {
+        let peer_name = name(h, group_id, &peer)?;
+        return Ok(Json::Object(vec![
+            ("outcome".into(), text("replicas")),
+            ("instance".into(), text(replica)),
+            (
+                "text".into(),
+                text(&format_text(REPLICAS_TEXT, &[("name", &peer_name)])),
+            ),
+        ]));
+    }
+    Ok(Json::Object(vec![("outcome".into(), text("mismatch"))]))
+}
+
+/// **Human-only.** The human says the peer started its side: if the run
+/// then times out unpaired, that is a warning (SPEC §11.3).
+///
+/// # Errors
+///
+/// [`RunError::Refused`]: `not_found`.
+pub fn peer_started(
+    human: &Human<'_>,
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    run_id: &str,
+) -> Result<Json, RunError> {
+    let i = lookup(runs, group_id, run_id, "no such comparison")?;
+    runs.all[i].peer_started = true;
+    view(human, h, runs, group_id, run_id)
+}
+
+/// `_send_cancel`: `control.sas_cancel` for this instance's commitment,
+/// only while its nonce is unrevealed and its epoch is current.
+fn send_cancel(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<(), Error> {
+    let run = &runs.all[i];
+    let (Some(commitment), Some(epoch)) = (run.commitment, run.epoch) else {
+        return Ok(());
+    };
+    if run.reveal_queued {
+        return Ok(());
+    }
+    let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
+    if epoch != h.core_epoch(&group_id) {
+        return Ok(()); // the epoch's end dropped it everywhere already
+    }
+    let body = Json::Object(vec![
+        ("commitment".into(), text(&b64(&commitment))),
+        ("epoch".into(), Json::Number(epoch.into())),
+    ]);
+    store::sas::forget_sent(h.tx(), &group_id, &commitment)?;
+    send(h, runs, i, SAS_CANCEL, body, vec![peer])
+}
+
+/// **Human-only.** The human gives a run up. Before this instance's reveal,
+/// the peer is told (`control.sas_cancel`); after it, the peer's run ends
+/// as a warning, as any withheld reveal does.
+///
+/// # Errors
+///
+/// [`RunError::Refused`]: `not_found`.
+pub fn cancel(
+    human: &Human<'_>,
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    run_id: &str,
+) -> Result<Json, RunError> {
+    let i = lookup(runs, group_id, run_id, "no such comparison")?;
+    if runs.all[i].under_way() {
+        send_cancel(h, runs, i)?;
+        abort(h, runs, i, "cancelled", None)?;
+    }
+    view(human, h, runs, group_id, run_id)
+}
+
+/// **Human-only.** The human answered "differ" (or took the mismatch
+/// action): the run ends; the caller leaves the group.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn mismatch(
+    _human: &Human<'_>,
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    run_id: Option<&str>,
+) -> Result<(), Error> {
+    if let Some(i) = runs.of_group(group_id, run_id.unwrap_or_default()) {
+        runs.all[i].answered = true;
+        if runs.all[i].under_way() {
+            end(h, runs, i, "mismatch")?;
+        }
+    }
+    Ok(())
+}
+
+/// `_restart`: a new run in the new epoch, only for an abort before this
+/// instance's reveal, at most [`MAX_RESTARTS`] times per command, and only
+/// while the command waits. Any refusal or failure leaves it ended.
+fn restart(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
+    let run = &runs.all[i];
+    if run.restart >= MAX_RESTARTS || h.now() - run.started_at >= RUN_TIMEOUT_SECS {
+        return Ok(());
+    }
+    let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
+    let (want, acknowledged, started_at) =
+        (run.want_instance.clone(), run.acknowledged, run.started_at);
+    let (count, _) = store::sas::warnings(h.tx(), &group_id, &peer)?;
+    if count >= WARNING_STOP && !acknowledged {
+        return Ok(());
+    }
+    let Ok(new) = start_run(
+        h,
+        runs,
+        &group_id,
+        &peer,
+        want.as_deref(),
+        acknowledged,
+        Some(i),
+    ) else {
+        return Ok(());
+    };
+    runs.all[i].next = Some(runs.all[new].id.clone());
+    // The command's timeout carries over.
+    runs.all[new].started_at = started_at;
+    Ok(())
+}
+
+/// Python's `!= 0` on a JSON value: `0`, `0.0` and `false` are 0.
+fn is_zero(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
+        Some(Value::Bool(b)) => !b,
+        _ => false,
+    }
+}
+
+fn to_is(inner: &Map<String, Value>, who: &Value) -> bool {
+    inner.get("to") == Some(&Value::Array(vec![who.clone()]))
+}
+
+fn within_budget(h: &mut dyn Host, runs: &mut Runs, key: SenderKey) -> bool {
+    let now = h.now();
+    let times = runs.budgets.entry(key).or_default();
+    while times.front().is_some_and(|t| now - t >= BUDGET_WINDOW_SECS) {
+        times.pop_front();
+    }
+    if times.len() >= BUDGET {
+        return false;
+    }
+    times.push_back(now);
+    true
+}
+
+fn hold(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    key: SenderKey,
+    commitment: Vec<u8>,
+    epoch: u64,
+) -> Result<(), Error> {
+    let (group_id, identity, instance) = key.clone();
+    if store::sas::answered(h.tx(), &group_id, epoch, &commitment)? {
+        return Ok(());
+    }
+    let held = Held {
+        commitment,
+        epoch,
+        at: h.now(),
+    };
+    // A dict assignment keeps the key's first place.
+    if let Some(n) = runs.held_get(&key) {
+        runs.held[n].1 = held;
+    } else {
+        runs.held.push((key, held));
+        // One prompt per sending instance while it holds.
+        let peer_name = display_name(h, &group_id, &identity)?;
+        let data = Json::Object(vec![
+            ("peer".into(), text(&identity)),
+            ("peer_name".into(), opt_text(peer_name.as_deref())),
+            ("peer_instance".into(), text(&instance)),
+        ]);
+        h.tell(&group_id, "sas_requested", data);
+    }
+    h.wake();
+    Ok(())
+}
+
+fn addressed_commit(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    key: SenderKey,
+    epoch: u64,
+    commitment: Vec<u8>,
+) -> Result<(), Error> {
+    let (group_id, identity, instance) = key.clone();
+    let Some(i) = runs
+        .active_run(&group_id, &identity)
+        .filter(|&i| runs.all[i].state != "starting")
+    else {
+        return hold(h, runs, key, commitment, epoch);
+    };
+    match runs.all[i].paired.clone() {
+        None => {
+            if runs.all[i].epoch == Some(epoch) && pairable(h, runs, i, &instance, &commitment)? {
+                pair(h, runs, i, &instance, commitment)?;
+            }
+        }
+        Some((paired, theirs)) if paired == instance && theirs != commitment => {
+            // The paired instance committed again: never answered here.
+            abort(h, runs, i, "peer_restarted", None)?;
+            hold(h, runs, key, commitment, epoch)?;
+        }
+        // Another instance's, or the same one again: ignored.
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+fn on_commit(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    key: SenderKey,
+    epoch: u64,
+    inner: &Map<String, Value>,
+    body: &Map<String, Value>,
+) -> Result<(), Error> {
+    let commitment = canonical_b64(body.get("commitment").unwrap_or(&Value::Null), NONCE_LEN);
+    let peer = body.get("peer").cloned().unwrap_or(Value::Null);
+    let Some(commitment) = commitment else {
+        return Ok(());
+    };
+    if !canonical_identity(&peer) || !to_is(inner, &peer) {
+        return Ok(());
+    }
+    let peer = peer.as_str().unwrap_or_default().to_owned();
+    if key.1 == h.me() {
+        // Another instance of this identity compares with `peer` (step 1).
+        let now = h.now();
+        runs.siblings.insert((key.0, peer), (epoch, now));
+    } else if peer != h.me() {
+        // Addressed to another member: ignored entirely.
+    } else if within_budget(h, runs, key.clone()) {
+        addressed_commit(h, runs, key, epoch, commitment)?;
+    }
+    Ok(())
+}
+
+/// A peer gives its unrevealed commitment up: honoured for a held
+/// commitment, or a run paired with it that hasn't revealed, from that same
+/// sender instance.
+fn on_cancel(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    key: SenderKey,
+    epoch: u64,
+    inner: &Map<String, Value>,
+    body: &Map<String, Value>,
+) -> Result<(), Error> {
+    let Some(commitment) = canonical_b64(body.get("commitment").unwrap_or(&Value::Null), NONCE_LEN)
+    else {
+        return Ok(());
+    };
+    let me = Value::from(h.me());
+    if !to_is(inner, &me) || key.1 == h.me() {
+        return Ok(());
+    }
+    if !within_budget(h, runs, key.clone()) {
+        return Ok(());
+    }
+    if let Some(n) = runs.held_get(&key)
+        && runs.held[n].1.commitment == commitment
+        && runs.held[n].1.epoch == epoch
+    {
+        runs.held.remove(n);
+    }
+    let (group_id, identity, instance) = key;
+    if let Some(i) = runs.active_run(&group_id, &identity) {
+        let run = &runs.all[i];
+        if run.paired.as_ref() == Some(&(instance, commitment))
+            && run.epoch == Some(epoch)
+            && !run.revealed
+        {
+            abort(h, runs, i, "peer_cancelled", None)?;
+        }
+    }
+    Ok(())
+}
+
+fn on_reveal(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    key: SenderKey,
+    inner: &Map<String, Value>,
+    body: &Map<String, Value>,
+) -> Result<(), Error> {
+    let answers = canonical_b64(body.get("answers").unwrap_or(&Value::Null), NONCE_LEN);
+    let nonce = canonical_b64(body.get("nonce").unwrap_or(&Value::Null), NONCE_LEN);
+    let (Some(answers), Some(nonce)) = (answers, nonce) else {
+        return Ok(());
+    };
+    let me = Value::from(h.me());
+    if !to_is(inner, &me) || key.1 == h.me() {
+        return Ok(());
+    }
+    let (group_id, identity, instance) = key.clone();
+    let Some(i) = runs.active_run(&group_id, &identity) else {
+        return Ok(()); // addressed to another run, or none
+    };
+    if runs.all[i].commitment.map(|c| c.to_vec()) != Some(answers) {
+        return Ok(());
+    }
+    if !within_budget(h, runs, key) {
+        return Ok(());
+    }
+    let run = &runs.all[i];
+    let Some((paired, theirs)) = run.paired.clone() else {
+        return abort(h, runs, i, "out_of_order", None);
+    };
+    if paired != instance || run.peer_nonce.is_some() {
+        return Ok(());
+    }
+    let nonce: Bytes32 = nonce.try_into().map_err(|_| Error::State("a nonce"))?;
+    let epoch = run.epoch_or_zero();
+    let me = h.me().to_owned();
+    let expected = h.expected_commitment(
+        &group_id,
+        epoch,
+        &identity,
+        instance_number(&instance)?,
+        &me,
+        &nonce,
+    )?;
+    if expected.as_slice() != theirs.as_slice() {
+        return abort(h, runs, i, "bad_reveal", None);
+    }
+    runs.all[i].peer_nonce = Some(nonce);
+    maybe_done(h, runs, i)
+}
+
+/// A received ceremony message (inside the message's transaction), from
+/// `sender`'s `instance` (hex), sealed in `epoch`. Never delivered:
+/// whatever it is, it ends here.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn on_message(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    sender: &str,
+    instance: &str,
+    epoch: u64,
+    inner: &Map<String, Value>,
+) -> Result<(), Error> {
+    let Some(body) = inner.get("body").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let shaped = inner.get("sender").and_then(Value::as_str) == Some(sender)
+        && inner.get("instance_id").and_then(Value::as_str) == Some(instance)
+        && inner.get("origin").and_then(Value::as_str) == Some("human")
+        && is_zero(inner.get("hop"))
+        && !inner.contains_key("reply_to")
+        && !inner.contains_key("addressee")
+        && body
+            .get("epoch")
+            .filter(|e| e.is_i64() || e.is_u64())
+            .and_then(Value::as_u64)
+            == Some(epoch)
+        && epoch <= MAX_EPOCH;
+    if !shaped {
+        return Ok(());
+    }
+    if epoch != h.core_epoch(group_id) {
+        return Ok(()); // from an earlier epoch (the grace window): never pairs
+    }
+    let key = (group_id.to_owned(), sender.to_owned(), instance.to_owned());
+    match inner.get("kind").and_then(Value::as_str) {
+        Some(SAS_COMMIT) => on_commit(h, runs, key, epoch, inner, body),
+        Some(SAS_CANCEL) => on_cancel(h, runs, key, epoch, inner, body),
+        _ => on_reveal(h, runs, key, inner, body),
+    }
+}
+
+/// A ceremony message's `sas` meta: its run, kind and epoch.
+fn meta_run<'a>(runs: &Runs, meta: &'a Value) -> (Option<usize>, Option<&'a str>) {
+    let run = match meta.get("run") {
+        Some(Value::String(r)) => runs.find(r),
+        _ => None,
+    };
+    (run, meta.get("kind").and_then(Value::as_str))
+}
+
+/// The relay accepted a ceremony message (`accepted`); `meta` is its `sas`.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn on_sent(h: &mut dyn Host, runs: &mut Runs, meta: &Value) -> Result<(), Error> {
+    let (Some(i), Some(SAS_COMMIT)) = meta_run(runs, meta) else {
+        return Ok(());
+    };
+    runs.all[i].commit_accepted = true;
+    maybe_reveal(h, runs, i)
+}
+
+/// An application message was sealed (`meta` is `None` for one that isn't
+/// a ceremony message). For the reveal, the nonce is spent from here on,
+/// and the code can be derived (step 5).
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn on_sealed(h: &mut dyn Host, runs: &mut Runs, meta: Option<&Value>) -> Result<(), Error> {
+    let Some(meta) = meta else {
+        return Ok(());
+    };
+    let (Some(i), Some(SAS_REVEAL)) = meta_run(runs, meta) else {
+        return Ok(());
+    };
+    if runs.all[i].revealed {
+        return Ok(());
+    }
+    runs.all[i].revealed = true;
+    maybe_done(h, runs, i)
+}
+
+/// An `error` frame (or a stale epoch) for a ceremony message, or one that
+/// couldn't be sealed while a proposal is pending ([`PROPOSAL_PENDING`]):
+/// that run ends before its reveal, with no warning, and starts again,
+/// waiting for the commit.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn on_send_failed(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    meta: &Value,
+    code: &str,
+) -> Result<(), Error> {
+    let (Some(i), _) = meta_run(runs, meta) else {
+        return Ok(());
+    };
+    if !runs.all[i].under_way() || code == "sas_stale" {
+        return Ok(());
+    }
+    if code == PROPOSAL_PENDING && !runs.all[i].revealed {
+        abort(h, runs, i, PROPOSAL_PENDING, None)?;
+        return restart(h, runs, i);
+    }
+    abort(h, runs, i, "send_failed", None)
+}
+
+/// Whether a queued ceremony message is dropped instead of sealed in
+/// `epoch`: one of an earlier epoch, never sealed in a new one, and a
+/// reveal of a run that ended before it was sealed, whose nonce stays
+/// unspent.
+#[must_use]
+pub fn stale(runs: &Runs, meta: &Value, epoch: u64) -> bool {
+    if meta.get("epoch").and_then(Value::as_u64) != Some(epoch) {
+        return true;
+    }
+    let (run, kind) = meta_run(runs, meta);
+    kind == Some(SAS_REVEAL) && run.is_none_or(|i| !runs.all[i].under_way())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_brace_that_names_no_value_is_kept_as_it_is() {
+        // As `str.format` of the texts the run fills: only `{name}`-like
+        // tokens it was given are replaced.
+        let got = format_text("{name} said {x} and {", &[("name", "bob")]);
+        assert_eq!(got, "bob said {x} and {");
+    }
+
+    #[test]
+    fn a_storage_failure_is_a_run_failure_not_a_refusal() {
+        let got = RunError::from(StorageError::Backend("disk".into()));
+        assert!(matches!(got, RunError::Failed(Error::Storage(_))));
+    }
+
+    #[test]
+    fn only_a_number_or_a_bool_can_be_zero() {
+        // Python's `!= 0`: a string, list, object or null is never 0.
+        for v in [json_value("0"), json_value("0.0"), json_value("false")] {
+            assert!(is_zero(Some(&v)), "{v}");
+        }
+        for v in ["\"0\"", "[]", "{}", "null", "1", "true"] {
+            assert!(!is_zero(Some(&json_value(v))), "{v}");
+        }
+        assert!(!is_zero(None));
+    }
+
+    fn json_value(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+}
