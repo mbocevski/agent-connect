@@ -1,0 +1,7 @@
+{
+  "description": "The Python store's calls on a group's records (agentconnect.store: add_group, update_group, set_group_adapters, bump_messages, group, groups, set_members, set_display_name, set_verified, members, put_card, cards, delete_group_data, delete_group) on a copy of testdata/data-dir/daemon.sqlite3 seeded with rows of two groups in every table a group's data spans (seed: the statements) and kv keys of each group's state and keys that only look like one: scripted calls showing what a member keeps through a new member set, then a seeded random order; each call's arguments (JSON values as their text) and answer, or that it raised, the table each write changes after it, and every table after each delete and every 50 calls, a BLOB as {\"blob\": <b64url>}. Written by scripts/gen_group_vectors.py and recomputed by daemon/tests/test_group_vectors.py; the Rust store replays it (runtime/tests/groups_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
