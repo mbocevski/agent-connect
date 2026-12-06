@@ -178,7 +178,11 @@ Python. Don't use `pip install` or global venvs.
   `just update-branch`, `git push` or `just merge-train` in `flock`: that would
   hold the lock through the push and the calls to GitHub as well. For a heavy
   run you start by hand, such as `just test`, `just cov` or `just ci`, use
-  `scripts/suite-lock.sh just cov`.
+  `scripts/suite-lock.sh just cov`. Push with `just pr` or
+  `just update-branch`, not a bare `git push`: the connection to GitHub is
+  open while the hook waits for its turn and runs the tests, those two keep it
+  alive (`scripts/ssh-keepalive.sh`), and a bare push that waits several
+  minutes is cut off by GitHub after its tests have passed.
 - Docs change with the code they describe. `docs/MAP.toml` maps user-facing
   code to its docs, lists the components behind the README Status section
   (one `<!-- component: name -->` bullet each) and the `internal` source

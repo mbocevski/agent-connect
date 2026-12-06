@@ -36,30 +36,38 @@ fi
 
 # The descriptors this process was started with that are the lock file (the
 # same file, whatever path it was opened by): one of them is the holder's, if
-# the command was started inside the lock. And the lowest free one from 9 up,
-# for a descriptor of our own.
+# the command was started inside the lock. And a free one from 9 down to 3 for
+# a descriptor of our own: bash opens one numbered 10 or more close-on-exec, so
+# `flock`, which is another program, would be handed a number that is not open.
+refuse() { echo "suite-lock: $1; not running '$command' without the lock" >&2; exit 1; }
+command="$1"
 inherited=""
 own=""
 for ((n = 3; n < 64; n++)); do
     if [[ -e "/dev/fd/$n" ]]; then
         [[ ! -e "$lock" || ! "/dev/fd/$n" -ef "$lock" ]] || inherited="$inherited $n"
-    elif [[ -z "$own" && "$n" -ge 9 ]]; then
+    elif [[ "$n" -le 9 ]]; then
         own="$n"
     fi
 done
-[[ -n "$own" ]] || { echo "suite-lock: no free descriptor for $lock; not running '$1' without the lock" >&2; exit 1; }
+[[ -n "$own" ]] || refuse "no descriptor from 3 to 9 is free for $lock"
 
 # Opened now. Appending creates the file and changes nothing in it; a file
 # that is someone else's is opened for reading. (eval: bash 3.2 takes a
 # descriptor's number only as a literal, and $own is a number found above.)
 if ! eval "exec $own>>\"\$lock\"" 2>/dev/null && ! eval "exec $own<\"\$lock\"" 2>/dev/null; then
-    echo "suite-lock: cannot open $lock; not running '$1' without the lock" >&2
-    exit 1
+    refuse "cannot open $lock"
 fi
+[[ "/dev/fd/$own" -ef "$lock" ]] || refuse "descriptor $own is not $lock after opening it"
 
 started="$SECONDS"
 waited_for_it=0
-if ! flock -n "$own"; then
+flock -n "$own"
+taken=$?
+# 1 is `flock -n` saying someone has the lock. Anything else is the lock not
+# working, which is not a reason to wait and less of one to run.
+[[ "$taken" == 0 || "$taken" == 1 ]] || refuse "flock failed on $lock (exit $taken)"
+if [[ "$taken" == 1 ]]; then
     # Held. By whoever started us, if one of the inherited descriptors can take
     # it again: only the description that holds a lock can.
     ours=0
@@ -72,7 +80,7 @@ if ! flock -n "$own"; then
     if [[ "$ours" == 0 ]]; then
         echo "suite-lock: another test run has the lock ($lock); waiting for it" >&2
         waited_for_it=1
-        flock "$own" || { echo "suite-lock: could not take $lock; not running '$1' without the lock" >&2; exit 1; }
+        flock "$own" || refuse "waiting for $lock failed"
     fi
 fi
 waited=$((SECONDS - started))

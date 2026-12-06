@@ -8,9 +8,11 @@ second caller does is read from its own output.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -38,8 +40,10 @@ LIVE: list[subprocess.Popen[str]] = []
 def _nothing_is_left_running() -> Iterator[None]:
     yield
     for process in LIVE:
-        if process.poll() is None:
-            process.kill()
+        # Each was started in a session of its own: the script's command is a
+        # child of it, and would otherwise be left waiting on its FIFO for good.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
         process.wait()
         for stream in (process.stdout, process.stderr):
             if stream is not None:
@@ -54,6 +58,7 @@ def _start(tmp_path: Path, *command: str, **popen: Any) -> subprocess.Popen[str]
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        start_new_session=True,
         **popen,
     )
     LIVE.append(process)
@@ -217,6 +222,123 @@ def test_someone_elses_hold_is_waited_for_even_with_the_file_open_here(tmp_path:
         out, _ = second.communicate(timeout=8)
     assert out == "ran\n"
     assert _free(tmp_path)
+
+
+def test_an_unrelated_file_open_here_is_not_the_lock(tmp_path: Path) -> None:
+    """An inherited descriptor of some other file could be locked at once, being
+    free: that says nothing about the suite lock, which someone else holds."""
+    other = tmp_path / "unrelated"
+    other.write_text("", encoding="utf-8")
+    holder = Holder(tmp_path)
+    with other.open("a", encoding="utf-8") as opened:
+        second = _start(tmp_path, "echo", "ran", pass_fds=[opened.fileno()])
+        assert second.stderr is not None
+        assert second.stderr.readline().startswith("suite-lock: another test run has the lock")
+        with pytest.raises(subprocess.TimeoutExpired):
+            second.wait(timeout=0.5)
+        holder.release()
+        out, _ = second.communicate(timeout=8)
+    assert out == "ran\n"
+
+
+def _with_descriptors(
+    tmp_path: Path, opened: str, *command: str
+) -> subprocess.CompletedProcess[str]:
+    """The script started by a shell that has these descriptors open already."""
+    return subprocess.run(
+        ["bash", "-c", f'exec {opened}; exec bash "$0" "$@"', str(SCRIPT), *command],
+        env=_env(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=8,
+    )
+
+
+@pytest.mark.parametrize(
+    "opened",
+    ["9</dev/null", "9</dev/null 8</dev/null", "3</dev/null 4</dev/null 9</dev/null"],
+)
+def test_it_takes_a_free_descriptor_below_ten_when_nine_is_in_use(
+    tmp_path: Path, opened: str
+) -> None:
+    """bash opens a descriptor numbered 10 or more close-on-exec: `flock` would
+    be handed a number that isn't open, and every push would be refused."""
+    result = _with_descriptors(tmp_path, opened, "echo", "ran")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "ran\n"
+    assert "another test run" not in result.stderr
+    assert _free(tmp_path)
+
+
+def test_with_nine_in_use_the_lock_is_still_held_and_waited_for(tmp_path: Path) -> None:
+    holder = Holder(tmp_path)
+    second = subprocess.Popen(
+        ["bash", "-c", 'exec 9</dev/null; exec bash "$0" echo ran', str(SCRIPT)],
+        env=_env(tmp_path),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    LIVE.append(second)
+    assert second.stderr is not None
+    assert second.stderr.readline().startswith("suite-lock: another test run has the lock")
+    holder.release()
+    out, _ = second.communicate(timeout=8)
+    assert out == "ran\n"
+
+
+def test_with_no_descriptor_free_below_ten_it_refuses_and_says_so(tmp_path: Path) -> None:
+    every = " ".join(f"{n}</dev/null" for n in range(3, 10))
+    result = _with_descriptors(tmp_path, every, "echo", "ran")
+    assert result.returncode == 1
+    assert "suite-lock: no descriptor from 3 to 9 is free" in result.stderr
+    assert "not running 'echo' without the lock" in result.stderr
+    assert "ran" not in result.stdout
+    assert "another test run" not in result.stderr
+
+
+def test_its_own_descriptor_is_never_ten_or_more() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'elif [[ "$n" -le 9 ]]; then\n        own="$n"' in text
+
+
+def _fake_flock(tmp_path: Path, body: str) -> dict[str, str]:
+    """An environment whose `flock` is this script: $1 is -n for a try, a
+    descriptor's number for a wait."""
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "flock"
+    fake.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    fake.chmod(0o755)
+    return {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+
+def test_a_wait_for_the_lock_that_fails_refuses_the_run(tmp_path: Path) -> None:
+    """Held, by this account, and then the wait itself fails: not a reason to run."""
+    env = _fake_flock(tmp_path, 'if [ "$1" = -n ]; then exit 1; fi; exit 5')
+    result = _run(tmp_path, "echo", "ran", **env)
+    assert result.returncode == 1
+    assert "suite-lock: another test run has the lock" in result.stderr
+    assert "suite-lock: waiting for" in result.stderr
+    assert "failed; not running 'echo' without the lock" in result.stderr
+    assert "ran" not in result.stdout
+    assert not (tmp_path / "suite.lock.log").exists()
+
+
+@pytest.mark.parametrize("status", ["2", "5", "66", "127"])
+def test_a_flock_that_fails_for_another_reason_than_a_held_lock_refuses_the_run(
+    tmp_path: Path, status: str
+) -> None:
+    """Only `flock -n` answering 1 means someone has the lock. A descriptor it
+    can't use, or a flock that can't lock at all, is neither held nor free."""
+    env = _fake_flock(tmp_path, f"exit {status}")
+    result = _run(tmp_path, "echo", "ran", **env)
+    assert result.returncode == 1
+    assert f"suite-lock: flock failed on {tmp_path / 'suite.lock'} (exit {status})" in result.stderr
+    assert "another test run" not in result.stderr
+    assert "ran" not in result.stdout
 
 
 def test_the_lock_is_one_file_for_the_machine_unless_another_is_named(tmp_path: Path) -> None:
