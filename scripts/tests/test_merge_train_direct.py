@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,10 +26,21 @@ SCRIPT = Path(__file__).resolve().parents[1] / "merge-train.sh"
 CHANGES = Path(__file__).resolve().parents[1] / "changes.py"
 JUSTFILE = Path(__file__).resolve().parents[2] / "justfile"
 CONTRIBUTING = Path(__file__).resolve().parents[2] / "CONTRIBUTING.md"
-pytestmark = pytest.mark.skipif(
-    not all(shutil.which(t) for t in ("git", "jq", "bash", "python3")),
-    reason="needs git, jq, bash and python3",
-)
+# Skipped on macOS: these tests start hundreds of processes each, which took a
+# third of the macOS job's Python time. What macOS adds for the train's scripts
+# is its bash, 3.2, and the `train-tests` job runs these files under that bash on
+# Linux (scripts/train-tests-bash32.sh), where AC_REQUIRE_BASH_3_2 makes sure
+# nothing here is skipped.
+pytestmark = [
+    pytest.mark.skipif(
+        not all(shutil.which(t) for t in ("git", "jq", "bash", "python3")),
+        reason="needs git, jq, bash and python3",
+    ),
+    pytest.mark.skipif(
+        sys.platform == "darwin",
+        reason="run under bash 3.2 on Linux instead (the train-tests job)",
+    ),
+]
 
 FAKE = """#!/usr/bin/env python3
 import json, os, subprocess, sys
