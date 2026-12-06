@@ -129,7 +129,8 @@ fn cap_reached(
 /// # Errors
 ///
 /// [`StorageError`], also for a stored rule or quota the Python would fail
-/// on: nothing is approved then.
+/// on (fields not of its kind's shape, caps or a quota it can't read): the
+/// walk ends there and nothing is approved.
 pub fn decide(
     tx: &mut dyn Tx,
     request: &Request,
@@ -163,6 +164,11 @@ pub fn decide(
         let Some(spec) = trust::kind(&rule.kind) else {
             continue;
         };
+        // A rule whose fields aren't its kind's shape (a hand-edited or
+        // foreign row) ends the walk, as unreadable caps do: the Python
+        // fails on it, and a rule after it must not approve what it might
+        // have stopped.
+        trust::fields(&rule.fields, spec).map_err(|_| bad("rule fields"))?;
         match trust::anchor(spec, &Value::from(&rule.fields), request) {
             Anchor::Unproven => {
                 return Ok(Decision {
@@ -266,5 +272,6 @@ pub fn still_approves(
     let Some(spec) = trust::kind(&row.kind) else {
         return Ok(false);
     };
+    trust::fields(&row.fields, spec).map_err(|_| bad("rule fields"))?;
     Ok(trust::anchor(spec, &Value::from(&row.fields), request) == Anchor::Holds)
 }
