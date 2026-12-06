@@ -224,8 +224,7 @@ async def test_a_failing_adapter_holds_up_and_loses_nothing_for_another(
     assert len(a.daemon.store.pending_deliveries()) == len(ids) + 1 == 4
     # The endpoint comes back: it gets what it missed, in order, once.
     stuck.working = True
-    await advance(300)
-    await stuck.wait_for(lambda: len(stuck.texts(gid)) == 3, WAIT)
+    await advance_until(advance, 300, lambda: len(stuck.texts(gid)) == 3)
     assert stuck.texts(gid) == TEXTS
     await a.wait(lambda: not a.daemon.store.pending_deliveries())
     # Events it failed are told again on the next connect, to it alone.
@@ -286,10 +285,9 @@ async def test_a_crash_after_one_adapter_took_a_message(
     await until(lambda: "delivery.after_adapter" in a.daemon.failpoints.fired)
     if mode == "crash":
         await a.restart()
+        await a.wait(lambda: not a.daemon.store.pending_deliveries())
     else:
-        await until(lambda: a.clock.sleepers > 0)
-        await advance(300)
-    await a.wait(lambda: not a.daemon.store.pending_deliveries())
+        await advance_until(advance, 300, lambda: not a.daemon.store.pending_deliveries())
     counts = sorted(
         [a.adapter.texts(gid).count("one"), sum(s.texts(gid).count("one") for s in seconds)]
     )
@@ -564,8 +562,7 @@ async def test_a_dead_adapter_stops_the_early_ack_past_the_pending_limits(
     # The adapter catches up: the pending messages drain, what the relay
     # kept is acked, and the early ack is back.
     stuck.working = True
-    await advance(300)
-    await a.wait(lambda: not a.daemon.store.pending_deliveries())
+    await advance_until(advance, 300, lambda: not a.daemon.store.pending_deliveries())
     await a.wait(lambda: bool(recorded(a, "delivery_resumed")))
     await until(lambda: ids <= acked)
     # Age alone stalls it too: one message older than the relay keeps one.
@@ -629,9 +626,7 @@ async def test_an_adapter_taken_out_gets_nothing_more_of_its_batch(
         b.daemon.send_message(gid, {"text": text})
     assert await a.wait_texts(gid, 3) == TEXTS
     await gated.wait_for(lambda: gated.retry_next == 0, WAIT)
-    await until(lambda: a.clock.sleepers > 0)
-    await advance(300)
-    await gated.wait_for(lambda: gated.waiting == 1, WAIT)
+    await advance_until(advance, 300, lambda: gated.waiting == 1)
     a.daemon.set_adapters(gid, ["recording"])
     await a.wait(lambda: not a.daemon.store.pending_deliveries())
     gated.go.set()
