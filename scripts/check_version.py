@@ -21,10 +21,13 @@ version between the two forms.
 
 --release  refuse a development version: a tag, a release PR and a publish
            carry the final version (release.yml passes it).
---post-release  also fail when the version is a release whose tag
-           `v<version>` already exists, which means `main` was not moved on to
-           the next development version after that release (the nightly runs
-           it).
+--post-release  also fail when `main` was not moved on after a release (the
+           nightly runs it): the version is a release whose tag `v<version>`
+           already exists, or a development version that is not later than
+           the newest release tag. A release is cut on its own branch, so
+           `main` still carries `X.devN` when `vX` is tagged, until the PR
+           that brings the release to `main` (`just release-forward`) moves it
+           to the next development version.
 """
 
 from __future__ import annotations
@@ -206,6 +209,45 @@ def tagged(version: str) -> bool:
     return bool(out.stdout.strip())
 
 
+def release_tags() -> list[str]:
+    """The versions the repository has a release tag for (``v<version>``)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    out = subprocess.run(
+        ["git", "tag", "--list", "v*"],  # noqa: S607
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    found = [line.strip().removeprefix("v") for line in out.stdout.splitlines()]
+    return [v for v in found if PEP440.fullmatch(v) and not is_dev(v)]
+
+
+def not_moved_on(version: str) -> str | None:
+    """Why `main`, carrying ``version``, was not moved on after the last
+    release; None when it was."""
+    if not is_dev(version):
+        if tagged(version):
+            return (
+                f"{version} is released (tag v{version} exists) but main still carries it; "
+                "move main on to the next development version (scripts/set_version.py --next-dev)"
+            )
+        return None
+    released = release_tags()
+    if not released:
+        return None
+    newest = max(released, key=order)
+    # A development version sorts below the release it leads to.
+    if order(version) <= order(newest):
+        return (
+            f"main carries {version}, but {newest} is released (tag v{newest} exists): bring "
+            f"that release to main and move it on to the next development version "
+            f"(just release-forward {newest})"
+        )
+    return None
+
+
 def main(argv: list[str]) -> int:
     flags = {a for a in argv[1:] if a.startswith("--")}
     args = [a for a in argv[1:] if not a.startswith("--")]
@@ -214,11 +256,10 @@ def main(argv: list[str]) -> int:
         return 2
     version = args[0] if args else pyproject_version()
     found = problems(version, release="--release" in flags)
-    if "--post-release" in flags and not is_dev(version) and tagged(version):
-        found.append(
-            f"{version} is released (tag v{version} exists) but main still carries it; "
-            "move main on to the next development version (scripts/set_version.py --next-dev)"
-        )
+    if "--post-release" in flags:
+        why = not_moved_on(version)
+        if why is not None:
+            found.append(why)
     if found:
         for p in found:
             print(f"error: {p}", file=sys.stderr)

@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
-"""Check that `ci` passed on a release commit (CONTRIBUTING.md, Releases).
+"""Check that `ci` passed on a release commit, macOS included (CONTRIBUTING.md,
+Releases).
 
-usage: check_ci.py <commit>
+usage: check_ci.py <commit> <version>
 
-Looks at this repository's `ci` runs of <commit> itself that a push or a manual
-dispatch started (a pull request's run is of another commit). The latest, by
-when it was started, must have completed successfully, its required job
-`ci-ok` included. A re-run's result counts: what is judged is the newest
-attempt of the newest run, so a job that failed on its own can be run again.
-No run, a run still going, and a failed or cancelled one all
+A release PR merges into its release branch, `release/<version>`, and that
+merge is a push the `ci` workflow runs on with every job. A pull request's own
+run is of another commit and leaves the macOS job out, so this run is where the
+release commit was tested, there too.
+
+Looks at this repository's `ci` runs of <commit> itself on `release/<version>`
+that a push or a manual dispatch started. The latest, by when it was started,
+must have completed successfully, and in it:
+
+* the required job `ci-ok` succeeded;
+* there is a macOS job (`platforms / test (macos-arm64)`), and every job of
+  that name succeeded.
+
+A re-run's result counts: what is judged is the newest attempt of the newest
+run, so a job that failed on its own can be run again. No run, a run still
+going, a failed or cancelled one, and a list of jobs that can't all be read
 fail: a release ships only what CI passed on.
 
-A nightly on the release's tree says nothing here: `ci` runs on every push to
-`main`, so the release commit has a run of its own.
+A nightly on the release's tree says nothing here: `ci` runs on the push to the
+release branch, so the release commit has a run of its own.
 
 Reads GitHub through `gh`, in the repository `gh` resolves (or `GH_REPO`).
 Exits 1 with the reason when the check fails, or can't be made.
@@ -21,6 +32,7 @@ Exits 1 with the reason when the check fails, or can't be made.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -29,6 +41,11 @@ from typing import Any
 REPO = "repos/{owner}/{repo}"  # gh fills these in
 EVENTS = ("push", "workflow_dispatch")
 REQUIRED_JOB = "ci-ok"
+MACOS = "platforms / test (macos-arm64)"
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?")
+SHA = re.compile(r"[0-9a-f]{40}")
+ARGV = 3  # the script, the commit and the version
+PAGE = 100
 
 
 class GateError(Exception):
@@ -47,39 +64,67 @@ def gh(path: str) -> Any:
     return json.loads(out.stdout)
 
 
-def check(commit: str) -> str:
-    """The line to print when `ci` passed; raises :class:`GateError`."""
-    sha = str(gh(f"commits/{commit}")["sha"])
+def latest_run(sha: str, branch: str) -> dict[str, Any]:
+    """The latest `ci` run of this repository on ``sha``, on ``branch``, that a
+    push or a manual dispatch started."""
     runs = [
         run
-        for run in gh(f"actions/workflows/ci.yml/runs?head_sha={sha}&per_page=100")["workflow_runs"]
-        if run["head_sha"] == sha
-        and run["event"] in EVENTS
+        for run in gh(f"actions/workflows/ci.yml/runs?head_sha={sha}&per_page={PAGE}")[
+            "workflow_runs"
+        ]
+        if run.get("head_sha") == sha
+        and run.get("event") in EVENTS
+        and run.get("head_branch") == branch
         and (run.get("head_repository") or {}).get("id") == run["repository"]["id"]
     ]
     if not runs:
-        raise GateError(f"no ci run on {sha[:8]}")
-    latest = max(runs, key=lambda run: (datetime.fromisoformat(run["created_at"]), run["id"]))
+        raise GateError(f"no ci run on {sha[:8]} on {branch}")
+    return dict(
+        max(runs, key=lambda run: (datetime.fromisoformat(run["created_at"]), int(run["id"])))
+    )
+
+
+def check(sha: str, version: str) -> str:
+    """The line to print when `ci` passed; raises :class:`GateError`."""
+    if not SHA.fullmatch(sha):
+        raise GateError(f"`{sha}` is not a full commit id")
+    if not VERSION.fullmatch(version):
+        raise GateError(f"`{version}` is not a release's version")
+    branch = f"release/{version}"
+    latest = latest_run(sha, branch)
     named = str(latest["html_url"])
-    if latest["status"] != "completed":
+    if latest.get("status") != "completed":
         raise GateError(f"the latest ci run on {sha[:8]} has not finished: {named}")
-    if latest["conclusion"] != "success":
+    if latest.get("conclusion") != "success":
         raise GateError(
-            f"the latest ci run on {sha[:8]} did not succeed ({latest['conclusion']}): {named}"
+            f"the latest ci run on {sha[:8]} did not succeed ({latest.get('conclusion')}): {named}"
         )
-    jobs = gh(f"actions/runs/{latest['id']}/jobs?filter=latest&per_page=100")["jobs"]
-    required = [job["conclusion"] for job in jobs if job["name"] == REQUIRED_JOB]
+    found = gh(f"actions/runs/{latest['id']}/jobs?filter=latest&per_page={PAGE}")
+    jobs = list(found["jobs"])
+    if int(found.get("total_count", len(jobs))) != len(jobs):
+        raise GateError(f"the jobs of that run can't all be read ({len(jobs)} listed): {named}")
+    required = [job.get("conclusion") for job in jobs if job.get("name") == REQUIRED_JOB]
     if required != ["success"]:
         raise GateError(f"the latest ci run on {sha[:8]} has no successful {REQUIRED_JOB}: {named}")
-    return f"ci passed: {named} on {sha[:8]}"
+    macos = [job for job in jobs if job.get("name") == MACOS]
+    if not macos:
+        raise GateError(f"the latest ci run on {sha[:8]} has no macOS job (`{MACOS}`): {named}")
+    for job in macos:
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
+            state = job.get("conclusion") or job.get("status")
+            raise GateError(
+                f"the macOS job of the latest ci run on {sha[:8]} has not succeeded ({state}): "
+                f"{named}"
+            )
+    return f"ci passed, macOS included: {named} on {sha[:8]}"
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2 or argv[1].startswith("-"):  # noqa: PLR2004 - the script and the commit
+    if len(argv) != ARGV or argv[1].startswith("-") or argv[2].startswith("-"):
         print(__doc__, file=sys.stderr)
         return 2
     try:
-        print(check(argv[1]))
+        print(check(argv[1], argv[2]))
     except GateError as e:
         print(
             f"::error::{e}. Wait for ci on the release commit to pass, re-running it "

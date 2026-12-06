@@ -41,8 +41,11 @@ jobs:
       # openmls, so the nightly issue says the patch can go.
       - name: Fixed OpenMLS provider on crates.io
         run: uv run --no-project python scripts/check_cargo_patch.py upstream
-      # Fails when main still carries a version that is already tagged: after
-      # a release, a PR moves main on to the next .devN version.
+      # Fails when main was not moved on after the last release: it carries a
+      # version that is tagged, or a development version the newest release
+      # tag has reached or passed. A release is cut on its own branch, and
+      # `just release-forward` then brings it to main and moves main on to the
+      # next .devN version.
       - name: Main moved on after the last release
         run: |
           git fetch --force --tags origin
