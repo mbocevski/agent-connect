@@ -12,6 +12,11 @@
 # touches a branch someone is working on). On conflicts it stops and tells you
 # how to continue; it never resolves anything itself.
 #
+# The hooks that run are the checkout's own, the PR's: its commit hooks when
+# each commit is re-signed, and its pre-push hook, the fast tier among it, when
+# the branch is pushed. They are the code under test and they run as you, so
+# update only a PR you have reviewed.
+#
 # usage: scripts/update-branch.sh <pr-number>
 set -euo pipefail
 

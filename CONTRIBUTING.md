@@ -104,7 +104,14 @@ temporary worktree under `target/`, on a branch of the train's own
 there to the PR's branch. A local branch named like the PR's, and a worktree
 that has it checked out, are never used or changed: after the train's push that
 branch is behind the remote, and the train says so. (`just update-branch` takes
-a branch that tracks the PR's remote branch under another name for this.) Run
+a branch that tracks the PR's remote branch under another name for this.) The
+rebase there is done by the train's own `update-branch`, the one of the
+checkout the train is run from, not by the copy the PR's branch carries: a
+branch has the scripts as they were when it left `main`. So run the train from
+an up-to-date `main`. The hooks that run during that step are still the PR's
+own, its commit hooks when each commit is re-signed and its pre-push hook when
+the branch is pushed: they are the PR's code, run as you, so run the train only
+on PRs that have been reviewed. Run
 the train as the user whose signing key is unlocked, and expect the
 `pre-push` hook's test run for each PR it rebases (with a shared cargo target,
 `CARGO_TARGET_DIR`, it first cleans the workspace's own artifacts there, so the

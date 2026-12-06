@@ -288,7 +288,7 @@ pr *labels:
 
 # Rebase a PR branch onto main, re-sign every commit and push (run from its checkout)
 update-branch pr:
-    scripts/update-branch.sh {{ pr }}
+    "{{ justfile_directory() }}/scripts/update-branch.sh" {{ pr }}
 
 # Gated merge: refuses unless every required check is green, then puts the PR in the merge queue (a train branch: a PR of a tested batch)
 merge pr train="":

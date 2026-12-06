@@ -22,6 +22,10 @@
 # and a worktree that has it, are never used or changed: they are someone's work
 # and may be behind the remote. A rebase that stops on a conflict is aborted and
 # the worktree and its branch removed, so nothing is left of it.
+# The rebase is done by the train's own update-branch, but the hooks that run
+# during it are the PR's own: its commit hooks when each commit is re-signed and
+# its pre-push hook when the branch is pushed. They are the PR's code, run as
+# whoever runs the train, so run the train only on PRs that have been reviewed.
 # Before each rebase the workspace's artifacts in a shared cargo target
 # (CARGO_TARGET_DIR) are cleaned, so the push's tests never run a binary another
 # checkout built (scripts/clean-workspace-artifacts.sh).
@@ -121,6 +125,8 @@ progress_secs="${AC_TRAIN_PROGRESS_SECS:-300}"
 
 # Resolved now: where this script is, which may not be the repository it works on.
 here="$(cd "$(dirname "$0")" && pwd)"
+# The justfile this script belongs to: its recipes run the scripts beside it.
+own_justfile="$(cd "$here/.." && pwd)/justfile"
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 log="$(mktemp)"
@@ -229,7 +235,8 @@ rebase_in_progress() {
     )
 }
 
-# `just update-branch` in the branch's checkout. Sets expected to the new head.
+# The train's own `just update-branch`, run in the branch's checkout. Sets
+# expected to the new head.
 update_branch() {
     [[ "$branch" != merge-train/* ]] \
         || stop "its branch is $branch, and merge-train/ is where the train keeps its own branches; rename the PR's branch"
@@ -242,7 +249,12 @@ update_branch() {
         # checkouts built there, and the push's tests would run it: forget the
         # workspace's own artifacts first (see the script).
         # (Chained: errexit is off inside this `if`, and a failed clean must stop it.)
-        "$here/clean-workspace-artifacts.sh" . && just update-branch "$pr"
+        # The recipe of the train's own justfile, which runs the script beside
+        # it, in this checkout. Not the checkout's own `just update-branch`: a
+        # PR's branch has the scripts as they were when it left main, and a
+        # fault fixed since would run again on the very branches it bites.
+        "$here/clean-workspace-artifacts.sh" . \
+            && just --justfile "$own_justfile" --working-directory "$PWD" update-branch "$pr"
     ) >"$log" 2>&1 </dev/null; then
         if rebase_in_progress; then
             # The branch goes with the worktree, and with it update-branch's
