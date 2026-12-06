@@ -782,19 +782,41 @@ async def test_labels_of_crossed_replicas_or_of_a_fork(cluster: Cluster) -> None
     assert row.status == "left"
 
 
+FORGOTTEN = 2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS + 1  # a run is forgotten after this
+
+
 async def test_labels_for_a_forgotten_run_act_on_what_it_left(
     group: GroupFixture, advance: Advance
 ) -> None:
     """A run that showed a code is forgotten 2 x 600 s after it started, but
     a tombstone (its group and peer) stays for ENDED_KEEP_SECS: a labels
-    report for it is still acted on as codes that differ."""
+    report for it is still acted on as codes that differ, counting the
+    warning with the peer the tombstone recorded."""
     (a, b), gid = await group(2)
     run_a, _ = await compare(a, b, gid)
-    await advance(2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS + 1)
+    await advance(FORGOTTEN)
     await a.wait(lambda: run_a["run"] not in a.daemon.sas._runs)
+    assert run_a["run"] in a.daemon.sas._ended
+    # The service's own answer first: one warning more with the recorded
+    # peer (the engine's leave then drops the group's rows).
+    before = a.daemon.store.sas_warnings(gid, b.me)[0]
+    assert a.daemon.sas.labels(gid, run_a["run"], ("0" * 8, "f" * 8)) == {"outcome": "mismatch"}
+    assert a.daemon.store.sas_warnings(gid, b.me)[0] == before + 1
     out = await a.daemon.sas_labels(gid, run_a["run"], "0" * 8, "f" * 8)
     assert (out["outcome"], out["status"]) == ("mismatch", "left")
     assert events(a, "sas_mismatch")[-1]["run"] == run_a["run"]
+
+
+async def refused_and_stays(node: Node, gid: str, run_id: str) -> None:
+    """A labels report for ``run_id`` is refused, naming the mismatch
+    action, and the group stays active."""
+    with pytest.raises(DaemonError) as refused:
+        await node.daemon.sas_labels(gid, run_id, "0" * 8, "f" * 8)
+    assert refused.value.code == "not_found"
+    assert f"/v0/groups/{gid}/sas/mismatch" in str(refused.value)
+    row = node.daemon.store.group(gid)
+    assert row is not None
+    assert row.status == "active"
 
 
 async def test_labels_for_a_run_not_known_never_leave(
@@ -802,20 +824,54 @@ async def test_labels_for_a_run_not_known_never_leave(
 ) -> None:
     """A run id never known, or whose tombstone has gone, is refused and the
     group stays: a mistyped or stale id can't make the human leave. The
-    refusal names the mismatch action, so the human can still take it."""
+    refusal names the mismatch action, so the human can still take it. A
+    tombstone past its time is refused even before the timer purges it,
+    and the timer does purge it."""
     (a, b), gid = await group(2)
-    for run_id in ("never-a-run", (await compare(a, b, gid))[0]["run"]):
-        if run_id != "never-a-run":
-            await advance(2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS + 1)
-            await a.wait(lambda r=run_id: r not in a.daemon.sas._runs)
-            await advance(ENDED_KEEP_SECS)  # the tombstone's time is up
-        with pytest.raises(DaemonError) as refused:
-            await a.daemon.sas_labels(gid, run_id, "0" * 8, "f" * 8)
-        assert refused.value.code == "not_found"
-        assert f"/v0/groups/{gid}/sas/mismatch" in str(refused.value)
-        row = a.daemon.store.group(gid)
-        assert row is not None
-        assert row.status == "active"
+    await refused_and_stays(a, gid, "never-a-run")
+    run_id = (await compare(a, b, gid))[0]["run"]
+    await advance(FORGOTTEN)
+    await a.wait(lambda: run_id in a.daemon.sas._ended)
+    # Due but not yet purged (the timer hasn't run): refused on read too.
+    group_id, peer, at = a.daemon.sas._ended[run_id]
+    a.daemon.sas._ended[run_id] = (group_id, peer, at - ENDED_KEEP_SECS)
+    await refused_and_stays(a, gid, run_id)
+    await advance(ENDED_KEEP_SECS)  # and purged when the timer runs
+    await a.wait(lambda: run_id not in a.daemon.sas._ended)
+    await refused_and_stays(a, gid, run_id)
+
+
+async def test_labels_for_a_forgotten_run_without_a_code_never_leave(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """Only a run that showed a code leaves a tombstone: one cancelled before
+    it had one is forgotten whole."""
+    (a, b), gid = await group(2)
+    run_id = await started(a, gid, b.me)
+    a.daemon.sas_cancel(gid, run_id)
+    await ended(a, gid, run_id)
+    await advance(FORGOTTEN)
+    await a.wait(lambda: run_id not in a.daemon.sas._runs)
+    assert run_id not in a.daemon.sas._ended
+    await refused_and_stays(a, gid, run_id)
+
+
+async def test_labels_naming_another_groups_run_never_leave(
+    cluster: Cluster, advance: Advance
+) -> None:
+    """A tombstone acts only in its own group: a report in another group
+    naming its run id is refused, and neither group is left."""
+    (a, b), first = await cluster.group(2)
+    second = a.daemon.create_group("Second", "Another group of the same two")
+    await a.idle()
+    await cluster.invite(a, b, second)
+    run_id = (await compare(a, b, first))[0]["run"]
+    await advance(FORGOTTEN)
+    await a.wait(lambda: run_id in a.daemon.sas._ended)
+    await refused_and_stays(a, second, run_id)
+    row = a.daemon.store.group(first)
+    assert row is not None
+    assert row.status == "active"
 
 
 async def test_labels_after_the_peer_left_still_count_and_leave(group: GroupFixture) -> None:

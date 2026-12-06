@@ -940,12 +940,13 @@ class SasService:
         for key, (_epoch, at) in list(self._siblings.items()):
             if now - at >= SIBLING_WINDOW_SECS:
                 del self._siblings[key]
-        self._forget(now)
+        due.extend(self._forget(now))
         return min(due) if due else None
 
-    def _forget(self, now: int) -> None:
+    def _forget(self, now: int) -> list[int]:
         """Ended runs are kept for their answers, then forgotten; one that
-        showed a code leaves a tombstone for a later labels report."""
+        showed a code leaves a tombstone for a later labels report. Returns
+        when the tombstones kept are due to go."""
         for run_id, run in list(self._runs.items()):
             if not run.under_way and now - run.started_at >= 2 * RUN_TIMEOUT_SECS + (
                 SAME_WINDOW_SECS
@@ -953,9 +954,13 @@ class SasService:
                 del self._runs[run_id]
                 if run.state == "done":
                     self._ended[run_id] = (run.group_id, run.peer, now)
+        due: list[int] = []
         for run_id, (_group, _peer, at) in list(self._ended.items()):
             if now - at >= ENDED_KEEP_SECS:
                 del self._ended[run_id]
+            else:
+                due.append(at + ENDED_KEEP_SECS)
+        return due
 
     def _step_run(self, run: Run, now: int) -> list[int]:
         """One run's timers; returns when it next needs a look."""

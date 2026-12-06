@@ -777,6 +777,16 @@ def test_verify_labels_for_a_run_not_known_leave_only_on_a_yes(fake: Fake) -> No
     assert not fake.posts("/verify")
 
 
+def test_verify_labels_for_a_run_not_known_leave_not_on_enter(fake: Fake) -> None:
+    """The offer's default is no: Enter doesn't leave."""
+    sas_routes(fake)
+    labels = f"POST /v0/groups/{GID}/sas/runs/{RUN}/labels"
+    fake.routes[labels] = ApiClientError(404, "not_found", "no such comparison")
+    result = fake.run("verify", GID, input="y\nn\n2222aaaa 3333bbbb\n\n")
+    assert result.exit_code == 3, result.output
+    assert not fake.posts("/mismatch")
+
+
 def test_verify_labels_of_crossed_replicas_count_and_restart(fake: Fake) -> None:
     """Same code, labels that name replicas paired crosswise: no answer is
     recorded, and the humans start again with --instance."""
