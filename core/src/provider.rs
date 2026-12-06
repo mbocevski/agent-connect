@@ -1265,7 +1265,9 @@ impl SqliteStore {
             // The last open died before it finished: undo what it did.
             restore_in(files, &backup, name)?;
         }
-        let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        // `union`, not `|`: the flags are disjoint, so `^` would do the same, and
+        // a mutant that swaps them is one no test can tell from the original.
+        let rw = OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
         // As natively: only an existing file with a migration to run needs
         // the copy, and reading its version checks the key first.
         let migrating = files.has_content(name)? && {
@@ -1275,8 +1277,8 @@ impl SqliteStore {
         if migrating {
             files.copy(name, &backup)?;
         }
-        let opened =
-            open_keyed_in(name, vfs, key, rw | OpenFlags::SQLITE_OPEN_CREATE).and_then(|conn| {
+        let opened = open_keyed_in(name, vfs, key, rw.union(OpenFlags::SQLITE_OPEN_CREATE))
+            .and_then(|conn| {
                 // No shared memory for WAL in a browser VFS, and a journal
                 // with bytes in it would stop the VFS copying the file.
                 conn.execute_batch("PRAGMA journal_mode = TRUNCATE;")
