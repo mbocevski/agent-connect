@@ -1962,6 +1962,28 @@ async def test_withdraw_expires_a_join_whose_add_waits(owner: Owner, rng: random
     ]
 
 
+async def test_removing_a_rule_expires_its_join_though_it_is_made_again(
+    owner: Owner, rng: random.Random
+) -> None:
+    """Removing a rule ends the join approvals it made that aren't carried
+    out yet, at removal: the same rule made again under its name doesn't
+    revive the approval, and its Add can't be built."""
+    url = await owner.invite(max_uses=1)
+    bob = Joiner(rng, owner.now)
+    pin(owner, bob.client.identity)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    (approving,) = owner.engine.store.approvals("approving")
+    await owner.engine.rules.remove("partners")
+    pin(owner, bob.client.identity)
+    stored = owner.engine.store.approval(approving["request_id"])
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert owner.engine.store.uses_taken(invite_id(url)) == 0
+    assert _add_row(owner, approving["request_id"]).state == "failed"
+    with pytest.raises(DaemonError):
+        _build_add(owner, url, approving["request_id"])
+
+
 async def test_withdraw_leaves_a_built_join_add_to_the_check_after_it(
     owner: Owner, rng: random.Random
 ) -> None:

@@ -1566,7 +1566,7 @@ Response:
 
 ### `DELETE /v0/trust/rules/{name}`
 
-Remove a rule. Works outside the separate-OS-user mode. Its connections stay, `auto` with no rule, until their stored lifetime ends.
+Remove a rule. Works outside the separate-OS-user mode. Its connections stay, `auto` with no rule, until their stored lifetime ends. Its approvals not carried out yet end in the same transaction: a knock it decided fails (`knock_approval_failed`, code `rule_removed`) and a join's approval expires, giving back its invite use; a rule made again under its name doesn't revive them.
 
 Needs the **human token**.
 

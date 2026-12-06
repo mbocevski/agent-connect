@@ -822,8 +822,9 @@ again before the approval is carried out, before an approved knock's group is
 shown to the agent, before a join's Add is built, and when the relay confirms a
 join's Add, before its Welcome goes out: the rule must be enabled, unchanged,
 and its anchor must still hold, and the connection's lifetime must not have
-passed. A rule disabled, narrowed, or removed and made again under its name
-meanwhile stops it. An approved knock's knocker, or a joiner whose Add was
+passed. A rule disabled or narrowed meanwhile stops it. A rule removed ends
+what it approved and hasn't carried out yet at once (below), so a rule made
+again under its name, even the same, doesn't revive it. An approved knock's knocker, or a joiner whose Add was
 already sent, is then removed again with no Welcome (for a knock,
 `knock_approval_failed`, code `rule_disabled`), and a knock not yet carried
 out, or a join whose Add wasn't built, waits for the human instead, with the
@@ -950,7 +951,9 @@ Every rule has four caps: new connections per hour and per day, connections
 open at once, and a connection lifetime. The hour and day windows roll over the
 stored approvals, so a restart doesn't reset them, and an approval stored after
 the current time counts as now, so a clock put back can't reopen a window. Every
-approval counts, whether or not its connection was made.
+approval counts, whether or not its connection was made. A rule removed and made
+again under its name starts its own hour and day afresh, while the 80 a day
+across rules still counts the approvals it made before.
 
 A rule at a cap is passed over and the next one tried. Nothing tells the
 requester. If a rule with another anchor matched, the request waits for the
@@ -1129,6 +1132,11 @@ Everything here is the human token's. The agent hears of a connection only from
   added. An Add already built may be on its way to the relay and can't be
   called back: once the relay takes it, the knocker or joiner is removed
   again. It combines with `--end-connections`.
+- **Removing a rule ends them always.** `trust rule remove` ends the rule's
+  approvals not carried out yet in the same step, as `--withdraw` does: a
+  knock fails (`knock_approval_failed`, code `rule_removed`) and a join's
+  approval expires. A rule made again under the same name, even with the same
+  fields and caps, starts with none of them.
 - **A group a rule made closes when nobody is left.** A knock a rule
   approved got a group of its own. When a revocation, the kill switch or a
   connection's lifetime removes its peer and that removal leaves this daemon
