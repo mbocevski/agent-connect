@@ -79,12 +79,12 @@ fn storage(_: impl std::fmt::Display) -> Failure {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    fn now_secs(&self) -> i64 {
+    pub(super) fn now_secs(&self) -> i64 {
         i64::try_from(self.clock.unix_millis() / 1000).unwrap_or(i64::MAX)
     }
 
     /// Run `f` in one transaction of the runtime database.
-    fn tx<R>(
+    pub(super) fn tx<R>(
         &self,
         f: impl FnOnce(&mut dyn crate::platform::Tx) -> Result<R, crate::platform::StorageError>,
     ) -> Result<R, Failure> {
@@ -415,15 +415,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
             .and_then(|g| u64::try_from(g.epoch).ok())
     }
 
-    /// Recording an event (MAR-389 N3a-3).
     fn emit<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: &'a str,
-        _: Json,
+        group_id: &'a str,
+        kind: &'a str,
+        cause: &'a str,
+        data: Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("MAR-389 N3a-3")) })
+        let emitted = self.emit_event(Some(group_id), kind, Some(cause), &data);
+        Box::pin(async move { emitted })
     }
 
     /// Marking a group out of sync (2c groups).

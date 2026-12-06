@@ -30,6 +30,7 @@ use crate::platform::{
 };
 use crate::relay::{FRAME_QUEUE, RelayError, RelayLink};
 
+mod events;
 mod inbound;
 
 /// The supervisor's backoff after a worker ended, 1 s up to 60 s
@@ -147,6 +148,7 @@ pub struct Node<T: Transport, M: Timer> {
     stop: watch::Sender<bool>,
     running: watch::Sender<usize>,
     inbound: inbound::InboundState,
+    events: events::EventsState,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -266,6 +268,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             stop: watch::Sender::new(false),
             running: watch::Sender::new(0),
             inbound: inbound::InboundState::default(),
+            events: events::EventsState::new(rng(options.testing, "event-ids")?),
         })
     }
 
