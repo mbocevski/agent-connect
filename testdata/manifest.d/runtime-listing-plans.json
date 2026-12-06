@@ -1,0 +1,7 @@
+{
+  "description": "What each step of the Python runtime's listing manager (agentconnect.runtime.listing.ListingManager) writes and raises, through a stand-in store and engine around the real methods: _retry_later (backoff, stale after an hour or at once on a refusal, a withdrawal reported after an hour and given up after 7 days, each at its edge), _restore (the state and text a refused publish goes back to), _stop_renewing, _published (doors retired and made current, the renewal time, the directory's owner state), _expire, _token_warning, _door_checks, _key_still_pinned, withdraw's checks and the row it starts from, _withdraw_round's end, status and _next_due. Each case's row and doors, the row's update and the doors' states, and each event's kind, cause and data as the JSON text it is stored as. Real signed listings and tokens from the seeds the file records. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/listing_plans_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
