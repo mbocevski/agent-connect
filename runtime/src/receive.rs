@@ -662,7 +662,11 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
 /// `Engine._malformed` makes.
 pub trait Malforming: Sync {
     /// The epoch this instance holds for the group, if it holds it.
-    fn group_epoch(&self, group_id: &str) -> Option<u64>;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the envelope is retried, unacked.
+    fn group_epoch(&self, group_id: &str) -> Result<Option<u64>, Failure>;
 
     /// Raise `kind` for the group, with `cause` and `data` (`emit`).
     fn emit<'a>(
@@ -710,7 +714,10 @@ pub async fn malformed<M: Malforming + ?Sized>(
 ) -> Result<(), Failure> {
     tracing::info!(problem, "envelope_malformed");
     let kind = text(env, "kind");
-    let held = text(env, "group_id").and_then(|g| m.group_epoch(g).map(|e| (g, e)));
+    let held = match text(env, "group_id") {
+        Some(g) => m.group_epoch(g)?.map(|e| (g, e)),
+        None => None,
+    };
     if let Some((group_id, epoch)) = held {
         let cause = format!("malformed_envelope/{group_id}/{problem}/{epoch}");
         let data = Json::Object(vec![
@@ -768,7 +775,11 @@ pub trait Finishing {
     fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()>;
 
     /// Whether this instance holds the group and it is active.
-    fn group_active(&self, group_id: &str) -> bool;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried.
+    fn group_active(&self, group_id: &str) -> Result<bool, Failure>;
 
     /// In one transaction (`_apply`): record the message as dropped.
     ///
@@ -863,7 +874,7 @@ pub async fn finish<F: Finishing + ?Sized>(
     let mut state = f.inbox_state(sender, msg_id)?;
     if state.is_some() {
         f.settle_recorded(env).await;
-    } else if !f.group_active(group_id) {
+    } else if !f.group_active(group_id)? {
         state = Some(f.apply_dropped(path, env)?);
     } else {
         state = Some(match f.apply_effects(path, env, from_relay) {

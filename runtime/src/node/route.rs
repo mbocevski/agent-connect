@@ -13,16 +13,19 @@
 //! fills it ([`not_ported`]): a knock (the knocks' port), a join request,
 //! a Welcome and marking a group out of sync (the joins' and groups' port),
 //! and a message's effects and its failing alone (N3b). Their frames wait
-//! unacked. Until the knocks' port says whether a knock waits, a Welcome may
+//! unacked. So does a message whose checks before the core would mark its
+//! group out of sync after acking it (an epoch ahead, a commit labelled as
+//! another kind): it waits for the groups' port, never acked with its mark
+//! lost. Until the knocks' port says whether a knock waits, a Welcome may
 //! always still come, so a message for a group this node doesn't hold is
-//! parked (unacked, bounded) rather than dropped. Until the delivery
-//! decision (N3b) says whether a group's pending messages are over their
-//! limits, a pending message's copy stays at the relay (unacked), as it
-//! does when they are.
+//! parked; parking keeps nothing until the joins' port releases it, so the
+//! message is left unacked and the relay delivers it again. Until the
+//! delivery decision (N3b) says whether a group's pending messages are over
+//! their limits, a pending message's copy stays at the relay (unacked), as
+//! it does when they are.
 
-use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
 
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{MessageHeader, peek_header};
@@ -36,56 +39,16 @@ use crate::journal;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::receive::{
-    self, CoreRefusal, Finishing, Grouping, Handling, Lookups, Malforming, core_error,
+    self, BeforeCore, CoreRefusal, Finishing, Grouping, Handling, Lookups, Malforming, core_error,
 };
 use crate::settle;
 use crate::store::{groups, inbox};
-
-/// At most this many groups have messages parked (`MAX_PARKED_GROUPS`).
-pub const MAX_PARKED_GROUPS: usize = 8;
-/// At most this many messages are parked for a group
-/// (`MAX_PARKED_PER_GROUP`).
-pub const MAX_PARKED_PER_GROUP: usize = 256;
-
-/// Messages held for groups this node may be about to join (`_parked`).
-#[derive(Default)]
-pub(super) struct Parked(Mutex<BTreeMap<String, Vec<Value>>>);
 
 fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
     env.get(key).and_then(Value::as_str)
 }
 
-fn same_message(a: &Value, b: &Value) -> bool {
-    a.get("sender") == b.get("sender") && a.get("msg_id") == b.get("msg_id")
-}
-
-impl Parked {
-    /// Hold `env` for `group_id` (`_park`): bounded, and once per
-    /// `(sender, msg_id)`, so a relay can't grow it without limit.
-    fn park(&self, group_id: &str, env: &Value) {
-        let mut parked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if !parked.contains_key(group_id) && parked.len() >= MAX_PARKED_GROUPS {
-            return;
-        }
-        let held = parked.entry(group_id.to_owned()).or_default();
-        if held.len() < MAX_PARKED_PER_GROUP && !held.iter().any(|e| same_message(e, env)) {
-            held.push(env.clone());
-        }
-    }
-
-    fn count(&self) -> usize {
-        let parked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        parked.values().map(Vec::len).sum()
-    }
-}
-
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// How many messages the node holds for groups it may join.
-    #[must_use]
-    pub fn parked(&self) -> usize {
-        self.parked.count()
-    }
-
     /// Act on a delivered envelope (`Engine._handle_env`): a well-formed
     /// one's events take their ids from its journal key.
     pub(super) async fn route_env(&self, env: &Value) -> Result<(), Failure> {
@@ -101,8 +64,30 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         handled
     }
 
-    fn group_row(&self, group_id: &str) -> Option<crate::store::GroupRow> {
-        self.tx(|tx| groups::get(tx, group_id)).ok().flatten()
+    /// Whether the checks before the core would mark the group out of
+    /// sync for `env` (`BeforeCore::EpochAhead`, or a drop with
+    /// `out_of_sync`).
+    fn marks_out_of_sync(&self, group_id: &str, epoch: u64, env: &Value) -> bool {
+        let gid = b64_decode(group_id, "group_id").unwrap_or_default();
+        let checked = receive::before_core(
+            env,
+            &gid,
+            epoch,
+            |ct| Grouping::peek(self, ct).ok_or(()),
+            || Grouping::core_epoch(self, &gid),
+        );
+        matches!(
+            checked,
+            BeforeCore::EpochAhead
+                | BeforeCore::Dropped {
+                    out_of_sync: true,
+                    ..
+                }
+        )
+    }
+
+    fn group_row(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, Failure> {
+        self.tx(|tx| groups::get(tx, group_id))
     }
 }
 
@@ -112,7 +97,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Lookups for Node<T, M> {
     }
 
     fn group_status(&self, group_id: &str) -> Result<Option<String>, Failure> {
-        Ok(self.tx(|tx| groups::get(tx, group_id))?.map(|g| g.status))
+        Ok(self.group_row(group_id)?.map(|g| g.status))
     }
 
     /// A join is pending or a knock waits (`_may_join`): until the knocks'
@@ -163,9 +148,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
         Box::pin(async { Err(not_ported("2c joins")) })
     }
 
-    fn park(&self, group_id: &str, env: &Value) {
-        self.parked.park(group_id, env);
-    }
+    /// Nothing is kept: a parked message is released when its group's
+    /// join completes, which is the joins' port (2c). Until then it is left
+    /// unacked, and the relay delivers it again (so a relay can't grow the
+    /// node's memory with them).
+    fn park(&self, _: &str, _: &Value) {}
 
     fn group_message<'a>(
         &'a self,
@@ -176,18 +163,26 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
             // Routed here as active, so the row was there a moment ago; one
             // gone since waits for the next delivery.
             let epoch = self
-                .group_row(group_id)
+                .group_row(group_id)?
                 .and_then(|g| u64::try_from(g.epoch).ok())
                 .ok_or_else(|| storage("the group's row is gone"))?;
+            // The checks before the core may mark the group out of sync
+            // after acking the message (an epoch ahead, a commit labelled
+            // as another kind): the groups' port (2c). Until then such a
+            // message waits unacked, its mark never lost.
+            if self.marks_out_of_sync(group_id, epoch, env) {
+                return Err(not_ported("2c groups"));
+            }
             receive::on_group_message(self, group_id, epoch, env).await
         })
     }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Malforming for Node<T, M> {
-    fn group_epoch(&self, group_id: &str) -> Option<u64> {
-        self.group_row(group_id)
-            .and_then(|g| u64::try_from(g.epoch).ok())
+    fn group_epoch(&self, group_id: &str) -> Result<Option<u64>, Failure> {
+        Ok(self
+            .group_row(group_id)?
+            .and_then(|g| u64::try_from(g.epoch).ok()))
     }
 
     fn emit<'a>(
@@ -338,23 +333,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
             .client()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let processed = catch_unwind(AssertUnwindSafe(|| {
+        guarded(|| {
             let mut group = client
                 .load_group(group_id)?
                 .ok_or(agentconnect_core::Error::Malformed("unknown group id"))?;
-            group.process_journaled(&client, &key, sender, &context, ct)
-        }));
-        match processed {
-            Ok(Ok(journaled)) => Ok(serde_json::to_value(&journaled.value).unwrap_or(Value::Null)),
-            Ok(Err(e)) => Err(CoreRefusal {
-                kind: Some(e.kind().as_str().to_owned()),
-            }),
-            Err(_) => Err(transient()),
-        }
+            group
+                .process_journaled(&client, &key, sender, &context, ct)
+                .map(|journaled| journaled.value)
+        })
     }
 
     fn finish<'a>(&'a self, env: &'a Value, _: Value) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(receive::finish(self, env, true, "receive"))
+    }
+}
+
+/// Run a call into the core: its event as JSON, or its refusal by kind. A
+/// panic in the core is `transient` (`CoreError` in the Python): the
+/// message is retried, unacked, never taken as refused.
+fn guarded(
+    call: impl FnOnce() -> agentconnect_core::Result<agentconnect_core::group::Event>,
+) -> Result<Value, CoreRefusal> {
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(Ok(event)) => Ok(serde_json::to_value(&event).unwrap_or(Value::Null)),
+        Ok(Err(e)) => Err(CoreRefusal {
+            kind: Some(e.kind().as_str().to_owned()),
+        }),
+        Err(_) => Err(CoreRefusal {
+            kind: Some("transient".into()),
+        }),
     }
 }
 
@@ -367,9 +374,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
         Box::pin(settle::settle_recorded(self, env))
     }
 
-    fn group_active(&self, group_id: &str) -> bool {
-        self.group_row(group_id)
-            .is_some_and(|g| g.status == "active")
+    fn group_active(&self, group_id: &str) -> Result<bool, Failure> {
+        Ok(self
+            .group_row(group_id)?
+            .is_some_and(|g| g.status == "active"))
     }
 
     /// Recording a message whose group is no longer active: N3b.
@@ -437,32 +445,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
-    fn env(n: usize) -> Value {
-        json!({"sender": "s", "msg_id": format!("m-{n}")})
-    }
-
-    /// Parking is bounded: so many groups, so many messages each, and a
-    /// message once.
+    /// A panic in the core is a transient failure, retried; a refusal keeps
+    /// its kind.
     #[test]
-    fn parking_is_bounded() {
-        let parked = Parked::default();
-        for g in 0..=MAX_PARKED_GROUPS {
-            parked.park(&format!("g-{g}"), &env(0));
-        }
-        assert_eq!(parked.count(), MAX_PARKED_GROUPS, "no group past the bound");
-        parked.park("g-0", &env(0));
-        assert_eq!(parked.count(), MAX_PARKED_GROUPS, "a message once");
-        for n in 1..=MAX_PARKED_PER_GROUP {
-            parked.park("g-0", &env(n));
-        }
+    fn a_panic_in_the_core_is_transient() {
+        let panicked = guarded(|| panic!("in the core"));
         assert_eq!(
-            parked.count(),
-            MAX_PARKED_GROUPS - 1 + MAX_PARKED_PER_GROUP,
-            "no message past a group's bound"
+            panicked,
+            Err(CoreRefusal {
+                kind: Some("transient".into())
+            })
+        );
+        let refused = guarded(|| Err(agentconnect_core::Error::SenderMismatch));
+        assert_eq!(
+            refused,
+            Err(CoreRefusal {
+                kind: Some("sender_mismatch".into())
+            })
         );
     }
 }
