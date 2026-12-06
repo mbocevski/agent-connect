@@ -1097,15 +1097,97 @@ def test_a_stale_local_branch_of_the_prs_name_is_neither_used_nor_changed(
 
 
 def test_what_a_killed_train_left_behind_doesnt_stop_the_next(train: Train) -> None:
+    """Its worktree and its branch carry the train's mark, and are cleared."""
     train.prs(p1={"behind": [1]})
     left = train.repo / "target" / "merge-train" / "pr-1"
     left.parent.mkdir(parents=True)
     train.git("worktree", "add", "-q", "-b", "merge-train/pr-1", str(left), "main")
+    train.git("config", "branch.merge-train/pr-1.mergeTrain", "true")
+    Path(train.git("rev-parse", "--absolute-git-dir", cwd=left), "merge-train").touch()
     result = train.run("1")
     assert result.returncode == 0, result.stderr
     assert train.recipes() == ["update-branch 1", "merge 1"]
     assert train.git("branch", "--list", "merge-train/*") == ""
     assert "merge-train" not in train.git("worktree", "list")
+
+
+def test_the_train_marks_the_branch_and_the_worktree_it_makes(train: Train) -> None:
+    """Seen while `just update-branch` runs there: the mark is what lets a later
+    train clear them, and the checkout itself stays clean."""
+    train.prs(p1={"behind": [1], "update": "refuse"})
+    seen = train.repo.parent / "seen.txt"
+    hook = train.repo.parent / "bin" / "cargo"
+    hook.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in metadata) echo \'{"packages": [{"name": "alpha"}]}\' ;; esac\n'
+        "{ git config --get branch.merge-train/pr-1.mergeTrain;"
+        ' ls "$(git rev-parse --absolute-git-dir)"/merge-train; git status --porcelain; }'
+        f' >>"{seen}" 2>&1\n',
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    result = train.run("1")
+    assert result.returncode == 1
+    lines = seen.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "true"
+    assert lines[1].endswith("/merge-train")
+    assert len(lines) % 2 == 0  # nothing from `git status`: the checkout is clean
+    assert train.git("branch", "--list", "merge-train/*") == ""
+
+
+def test_a_branch_of_that_name_that_isnt_the_trains_survives_and_stops_it(train: Train) -> None:
+    """Someone has a branch called merge-train/pr-1, with a commit that is nowhere
+    else. The train deletes only what it made."""
+    train.prs(p1={"behind": [1]}, p2={})
+    train.git("switch", "-q", "-c", "merge-train/pr-1", "main")
+    (train.repo / "mine.txt").write_text("unpushed\n", encoding="utf-8")
+    train.git("add", "mine.txt")
+    train.git("commit", "-q", "-m", "mine")
+    mine = train.git("rev-parse", "HEAD")
+    train.git("switch", "-q", "main")
+    result = train.run("1", "2")
+    assert result.returncode == 1
+    assert "stopped at #1: a branch merge-train/pr-1 exists and isn't the train's" in result.stderr
+    assert "not started: #2" in result.stderr
+    assert train.recipes() == []
+    assert train.git("rev-parse", "merge-train/pr-1") == mine
+
+
+def test_a_worktree_at_that_path_that_isnt_the_trains_survives_and_stops_it(train: Train) -> None:
+    train.prs(p1={"behind": [1]})
+    theirs = train.repo / "target" / "merge-train" / "pr-1"
+    theirs.parent.mkdir(parents=True)
+    train.git("worktree", "add", "-q", "-b", "their-work", str(theirs), "main")
+    (theirs / "wip.txt").write_text("not committed\n", encoding="utf-8")
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "pr-1 exists and isn't the train's" in result.stderr
+    assert train.recipes() == []
+    assert (theirs / "wip.txt").read_text(encoding="utf-8") == "not committed\n"
+    assert train.git("rev-parse", "--abbrev-ref", "HEAD", cwd=theirs) == "their-work"
+
+
+def test_a_plain_directory_at_that_path_survives_and_stops_it(train: Train) -> None:
+    train.prs(p1={"behind": [1]})
+    theirs = train.repo / "target" / "merge-train" / "pr-1"
+    theirs.mkdir(parents=True)
+    (theirs / "notes.txt").write_text("keep\n", encoding="utf-8")
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "pr-1 exists and isn't the train's" in result.stderr
+    assert train.recipes() == []
+    assert (theirs / "notes.txt").read_text(encoding="utf-8") == "keep\n"
+
+
+def test_a_pr_whose_branch_is_under_the_trains_own_prefix_is_refused(train: Train) -> None:
+    head = train.branch("merge-train/pr-9")
+    train.prs(p1={"branch": "merge-train/pr-9", "head": head, "behind": [1]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "stopped at #1: its branch is merge-train/pr-9" in result.stderr
+    assert "rename the PR's branch" in result.stderr
+    assert train.recipes() == []
+    assert train.git("rev-parse", "merge-train/pr-9") == head
 
 
 def test_without_a_worktree_it_uses_a_temporary_one_on_disk_and_removes_it(train: Train) -> None:

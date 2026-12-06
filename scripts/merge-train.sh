@@ -175,19 +175,40 @@ behind_by() { gh api "repos/{owner}/{repo}/compare/$base...$head" --jq .behind_b
 # merge-train/pr-<n>, at the head the remote has and tracking it. Never a local
 # branch named like the PR's: that one is whoever's work it is, it may be behind
 # the remote, and git lets one worktree have it. Sets checkout.
+#
+# The train marks what it makes: `branch.<name>.mergeTrain` in the git config
+# and a file `merge-train` in the worktree's own git directory (not in the
+# checkout, which has to stay clean). What a train that was killed left behind
+# is removed only when it carries the mark; a branch or a directory of that name
+# that doesn't is someone's, and stops the train.
 find_checkout() {
-    local own="merge-train/pr-$pr"
+    local own="merge-train/pr-$pr" dir
     # Under target/: a test run builds there, and it is ignored by git.
     checkout="$root/target/merge-train/pr-$pr"
     mkdir -p "$(dirname "$checkout")"
-    # What a train that was killed left behind.
-    git worktree remove --force "$checkout" >/dev/null 2>&1 || true
     git worktree prune >/dev/null 2>&1 || true
-    git branch -q -D "$own" >/dev/null 2>&1 || true
+    if [[ -e "$checkout" ]]; then
+        dir="$(git -C "$checkout" rev-parse --absolute-git-dir 2>/dev/null || true)"
+        [[ -n "$dir" && "$dir" != "$(git rev-parse --absolute-git-dir)" && -f "$dir/merge-train" ]] \
+            || stop "$checkout exists and isn't the train's; move it away, then run the train again"
+        git worktree remove --force "$checkout" >"$log" 2>&1 || return 1
+    fi
+    if git show-ref --verify --quiet "refs/heads/$own"; then
+        [[ "$(git config --get "branch.$own.mergeTrain" || true)" == "true" ]] \
+            || stop "a branch $own exists and isn't the train's; rename or delete it, then run the train again"
+        git branch -q -D "$own" >"$log" 2>&1 || return 1
+    fi
     git fetch --quiet "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" >"$log" 2>&1 || return 1
-    git worktree add -q --track -b "$own" "$checkout" "$remote/$branch" >"$log" 2>&1 || return 1
+    if ! git worktree add -q --track -b "$own" "$checkout" "$remote/$branch" >"$log" 2>&1; then
+        # Whatever of it got made is the train's own.
+        git worktree remove --force "$checkout" >/dev/null 2>&1 || true
+        git branch -q -D "$own" >/dev/null 2>&1 || true
+        return 1
+    fi
     temp_branch="$own"
     temp_worktree="$checkout"
+    git config "branch.$own.mergeTrain" true || return 1
+    : >"$(git -C "$checkout" rev-parse --absolute-git-dir)/merge-train" || return 1
 }
 
 rebase_in_progress() {
@@ -199,6 +220,8 @@ rebase_in_progress() {
 
 # `just update-branch` in the branch's checkout. Sets expected to the new head.
 update_branch() {
+    [[ "$branch" != merge-train/* ]] \
+        || stop "its branch is $branch, and merge-train/ is where the train keeps its own branches; rename the PR's branch"
     find_checkout || { show_log; remove_temp_worktree; stop "couldn't check out the head of $branch"; }
     if ! (
         cd "$checkout"
