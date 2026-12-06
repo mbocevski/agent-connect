@@ -7,7 +7,11 @@ permissions and leaves nothing behind: no cache, no scan results, no image."""
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 CI = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
@@ -132,9 +136,65 @@ def test_the_script_runs_exactly_the_three_train_test_files_and_checks_the_bash(
     text = (SCRIPTS / "train-tests-bash32.sh").read_text(encoding="utf-8")
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     assert sorted(re.findall(r"scripts/tests/(test_\w+\.py)", code)) == sorted(TRAIN_TESTS)
-    assert '*"version 3.2."*)' in code
-    assert "export AC_REQUIRE_BASH_3_2=1" in code
     assert "set -eu" in code
+    assert "3.2.*)" in code
+    # After pytest, and not replaced by it: the report decides.
+    assert code.index("python3 -m pytest") < code.index(
+        'python3 scripts/junit_all_ran.py "$report"'
+    )
+    assert "exec " not in code
+
+
+def _run_the_script(tmp_path: Path, without: str | None = None) -> subprocess.CompletedProcess[str]:
+    """The script on this machine, with only the tools it names on PATH, less one."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("git", "jq", "bash", "python3", "uv", "dirname", "mktemp"):
+        target = shutil.which(tool)
+        assert target is not None, tool
+        if tool != without:
+            (bin_dir / tool).symlink_to(target)
+    sh = shutil.which("sh")
+    assert sh is not None
+    return subprocess.run(
+        [sh, str(SCRIPTS / "train-tests-bash32.sh")],
+        env={"PATH": str(bin_dir), "TMPDIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+needs_the_tools = pytest.mark.skipif(
+    not all(shutil.which(t) for t in ("git", "jq", "bash", "python3", "uv", "sh")),
+    reason="needs git, jq, bash, python3, uv and sh",
+)
+
+
+@needs_the_tools
+@pytest.mark.parametrize("tool", ["git", "jq", "bash", "python3", "uv"])
+def test_a_missing_tool_fails_the_job_before_any_test_is_skipped(tmp_path: Path, tool: str) -> None:
+    """Without one of them the three test files skip every test, pytest exits 0,
+    and the required check would be green with nothing run."""
+    result = _run_the_script(tmp_path, without=tool)
+    assert result.returncode == 1
+    assert f"train-tests: {tool} is missing" in result.stderr
+    assert "would be skipped" in result.stderr
+    assert "passed" not in result.stdout
+    assert "skipped" not in result.stdout
+
+
+@needs_the_tools
+def test_a_bash_that_isnt_3_2_fails_the_job_before_any_test_runs(tmp_path: Path) -> None:
+    version = subprocess.run(
+        ["bash", "-c", "echo $BASH_VERSION"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    if version.startswith("3.2."):
+        pytest.skip("this machine's bash is 3.2: the script would run the tests")
+    result = _run_the_script(tmp_path)
+    assert result.returncode == 1
+    assert f"is bash {version}, not 3.2" in result.stderr
+    assert "passed" not in result.stdout
 
 
 def test_the_three_files_are_skipped_on_macos_and_nothing_else_is() -> None:

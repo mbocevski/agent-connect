@@ -29,8 +29,8 @@ CONTRIBUTING = Path(__file__).resolve().parents[2] / "CONTRIBUTING.md"
 # Skipped on macOS: these tests start hundreds of processes each, which took a
 # third of the macOS job's Python time. What macOS adds for the train's scripts
 # is its bash, 3.2, and the `train-tests` job runs these files under that bash on
-# Linux (scripts/train-tests-bash32.sh), where AC_REQUIRE_BASH_3_2 makes sure
-# nothing here is skipped.
+# Linux (scripts/train-tests-bash32.sh), which fails if anything here is
+# skipped.
 pytestmark = [
     pytest.mark.skipif(
         not all(shutil.which(t) for t in ("git", "jq", "bash", "python3")),
