@@ -555,10 +555,21 @@ fn connection_detail(tx: &dyn Tx, c: &AutoConnection) -> Result<Option<String>, 
 
 /// The connection lifetime of rule `rule` (`_lifetime`), if it has one.
 fn rule_lifetime(tx: &dyn Tx, rule: &str) -> Result<Option<i64>, StorageError> {
-    Ok(store::rule(tx, rule)?.and_then(|row| {
-        let rule = serde_json::json!({"caps": Value::from(&row.caps), "profile": row.profile});
-        lifetime(Some(&rule))
-    }))
+    let Some(row) = store::rule(tx, rule)? else {
+        return Ok(None);
+    };
+    let caps = Value::from(&row.caps);
+    // A lifetime the store wouldn't write is its failure, never "none":
+    // that would keep the rule's connections open for good.
+    if !caps.is_object()
+        || caps
+            .get("lifetime_secs")
+            .is_some_and(|l| !l.is_null() && l.as_i64().is_none())
+    {
+        return Err(backend(format!("rule {rule}: a lifetime that isn't one")));
+    }
+    let rule = serde_json::json!({"caps": caps, "profile": row.profile});
+    Ok(lifetime(Some(&rule)))
 }
 
 /// A rule's approval, for the human: `auto_approved` and an audit row
@@ -701,7 +712,9 @@ pub fn instances_gone(
 ///
 /// The store's.
 pub fn expiry(tx: &dyn Tx, rule: &str, now: i64) -> Result<Option<i64>, StorageError> {
-    Ok(rule_lifetime(tx, rule)?.map(|l| now + l))
+    // Saturating: an end past `i64::MAX` is never, as the Python's (whose
+    // integers don't overflow) is never due.
+    Ok(rule_lifetime(tx, rule)?.map(|l| now.saturating_add(l)))
 }
 
 /// When a connection ends (`ends_at`): its own lifetime from its approval,
@@ -720,10 +733,10 @@ pub fn ends_at(
 ) -> Result<Option<i64>, StorageError> {
     let mut ends: Vec<i64> = c.expires_at.into_iter().collect();
     if let Some(l) = rule_lifetime(tx, &c.rule)? {
-        ends.push(c.approved_at + l);
+        ends.push(c.approved_at.saturating_add(l));
     }
     if let Some(t) = h.tier_lifetime(tx, &c.group_id)? {
-        ends.push(c.approved_at + t);
+        ends.push(c.approved_at.saturating_add(t));
     }
     Ok(ends.into_iter().min())
 }
