@@ -298,6 +298,10 @@ merge pr train="":
 merge-train +prs:
     scripts/merge-train.sh {{ prs }}
 
+# Local branches and worktrees whose PR has merged: lists them; removes yours with --mine PATTERN --yes
+clean-merged *args:
+    scripts/clean-merged.sh {{ args }}
+
 # Sync .github/rulesets/main.json and required checks to GitHub
 apply-ruleset:
     scripts/apply-ruleset.sh
