@@ -35,11 +35,13 @@ pub fn take(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<bool, StorageEr
             Some(r) if int(&r[0], "day")? == day => int(&r[1], "used")?,
             _ => 0,
         };
-        if now + item.amount > item.limit {
+        // A total past i64 (a corrupt stored `used`) is over any limit: it
+        // fails closed, never wraps below the limit.
+        let Some(total) = now.checked_add(item.amount).filter(|t| *t <= item.limit) else {
             return Ok(false);
-        }
+        };
         // A message's items have distinct keys (`budget::items`).
-        used.push((&item.key, now + item.amount));
+        used.push((&item.key, total));
     }
     for (key, value) in used {
         tx.execute(

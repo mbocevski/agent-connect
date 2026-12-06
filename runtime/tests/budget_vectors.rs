@@ -261,3 +261,25 @@ fn a_budget_last_used_before_a_day_is_forgotten() {
     let (rows, _) = tables(&store);
     assert_eq!(rows, json!([["new", 12, 1]]));
 }
+
+#[test]
+fn a_corrupt_total_near_the_top_of_i64_is_over_the_limit() {
+    let (_dir, store) = open();
+    let taken = store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO tier_budgets (key, day, used) VALUES ('sends/g', 7, ?)",
+                &[SqlValue::Integer(i64::MAX)],
+            )?;
+            let item = Item {
+                key: "sends/g".into(),
+                amount: 1,
+                limit: 100,
+            };
+            budgets::take(tx, &[item], 7)
+        })
+        .unwrap();
+    assert!(!taken);
+    let (rows, _) = tables(&store);
+    assert_eq!(rows, json!([["sends/g", 7, i64::MAX]]));
+}
