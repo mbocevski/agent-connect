@@ -75,20 +75,20 @@ fn each_kinds_anchor_holds_as_the_pythons_does() {
     }
     for case in cases {
         let spec = kind(case["kind"].as_str().unwrap()).unwrap();
-        let got = anchor(spec, &case["fields"], &request(&case["request"]));
+        let got = anchor(spec, &case["fields"], &request(&case["request"])).unwrap();
         assert_eq!(got.as_str(), case["anchor"], "{case}");
     }
 }
 
-/// Fail closed: a rule whose stored fields aren't its kind's shape covers
-/// nothing, where the Python raises and never approves. Every recorded case
-/// whose anchor holds is tried again with each field given a value of no
-/// type it takes: none holds any more. And a key the row lacks takes the
+/// Fail closed: a rule whose stored fields aren't its kind's shape gives no
+/// anchor at all but the error the Python raises. Every recorded case whose
+/// anchor holds is tried again with each field given a value of no type it
+/// takes: each is refused. And a key the row lacks takes the
 /// kind's default: an introductions rule without `require_verified` and an
 /// introducer who isn't verified is not covered (the review's case: that
 /// key read as `false` let it through).
 #[test]
-fn fields_not_of_the_kinds_shape_cover_nothing() {
+fn fields_not_of_the_kinds_shape_are_refused() {
     let v = vectors();
     let mut tried = 0;
     for case in v["cases"].as_array().unwrap() {
@@ -100,8 +100,8 @@ fn fields_not_of_the_kinds_shape_cover_nothing() {
         for key in case["fields"].as_object().unwrap().keys() {
             let mut fields = case["fields"].clone();
             fields[key] = json!([[]]);
-            let got = anchor(spec, &fields, &req);
-            assert_eq!(got.as_str(), "not_covered", "{key} {case}");
+            let got = anchor(spec, &fields, &req).unwrap_err();
+            assert_eq!(got.code, "bad_request", "{key} {case}");
             tried += 1;
         }
     }
@@ -121,12 +121,15 @@ fn fields_not_of_the_kinds_shape_cover_nothing() {
         ..Request::default()
     };
     let missing = json!({"from": [introducer], "accept_agent": false});
-    assert_eq!(anchor(spec, &missing, &req).as_str(), "not_covered");
+    assert_eq!(
+        anchor(spec, &missing, &req).unwrap().as_str(),
+        "not_covered"
+    );
     // Verified, the same rule holds: the default is require_verified, not
     // "never".
     let mut verified = req;
     verified.introductions[0].verified = true;
-    assert_eq!(anchor(spec, &missing, &verified).as_str(), "holds");
+    assert_eq!(anchor(spec, &missing, &verified).unwrap().as_str(), "holds");
     // Fields that aren't an object at all: an open rule's listing compared
     // with a knock that names none would otherwise read as the same.
     let open = kind("open").unwrap();
@@ -136,6 +139,7 @@ fn fields_not_of_the_kinds_shape_cover_nothing() {
         ..Request::default()
     };
     for odd in [json!("x"), json!([]), json!(null)] {
-        assert_eq!(anchor(open, &odd, &knock).as_str(), "not_covered", "{odd}");
+        let got = anchor(open, &odd, &knock).unwrap_err();
+        assert_eq!(got.message, "fields must be an object", "{odd}");
     }
 }

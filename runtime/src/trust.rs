@@ -1102,20 +1102,16 @@ fn open(fields: &Value, request: &Request) -> Anchor {
 
 /// The anchor check of a rule of `spec` with `fields` for `request`
 /// (`KindSpec.match`), reading nothing but its arguments. It reads the
-/// fields as [`fields`] makes them clean: ones that aren't the kind's shape
-/// cover nothing, and a key left out takes its kind's default.
-#[must_use]
-pub fn anchor(spec: &KindSpec, fields: &Value, request: &Request) -> Anchor {
-    // Fail closed: fields that aren't the kind's shape (a value of the wrong
-    // type, as in a hand-edited or foreign row) cover nothing; the Python
-    // raises on them and never approves. The check reads the clean fields,
-    // so a key the row lacks takes its kind's default (`require_verified`
-    // true), never a reading of its own.
-    let Json::Object(members) = Json::from(fields) else {
-        return Anchor::NotCovered;
-    };
-    match (spec.validate)(&members) {
-        Ok(clean) => (spec.check)(&Value::from(&clean), request),
-        Err(_) => Anchor::NotCovered,
-    }
+/// fields as [`fields`] makes them clean, so a key left out takes its kind's
+/// default (`require_verified` true), never a reading of its own.
+///
+/// # Errors
+///
+/// `bad_request`, as [`fields`] gives it, for fields that aren't the
+/// kind's shape (a value of the wrong type, as in a hand-edited or foreign
+/// row): the Python raises on them, and no anchor is read from them, not
+/// even "not covered", which a caller could take for an answer.
+pub fn anchor(spec: &KindSpec, fields: &Value, request: &Request) -> Result<Anchor, ApiError> {
+    let clean = self::fields(&Json::from(fields), spec)?;
+    Ok((spec.check)(&Value::from(&clean), request))
 }
