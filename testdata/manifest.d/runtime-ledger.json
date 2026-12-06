@@ -1,0 +1,4 @@
+{
+  "description": "The Python runtime's replay ledgers (agentconnect.runtime.ledger, SPEC 6.2 Replays and 6.6.3 step 6): join_quota over uses and per-invite limits, the reason each refusal kind is dropped with, the key the core gives an entry; then scenarios on copies of testdata/data-dir/daemon.sqlite3, each on one ledger at a small capacity, of requests remembered (a remember_in that inserts into the real core ReplayLedger, which refuses a seen entry, a full ledger and a knock id that is not 16 bytes, or one that refuses with a chosen kind), loads at a capacity and purges at random times, with each answer, the core ledger's entries and the knock_ledger and join_ledger rows after every call, and a scripted purge at exactly an entry's forget_after and a second later. Written by scripts/gen_ledger_vectors.py and recomputed by daemon/tests/test_ledger_vectors.py; the Rust ledgers replay it (runtime/tests/ledger_vectors.rs).",
+  "suites": ["rust", "python"]
+}
