@@ -29,15 +29,19 @@
 #   - the PR's head is the one the batch recorded;
 #   - main is where the batch expects it: the batch's start plus exactly the
 #     PRs before this one, with the tree the train branch has at that point;
-#   - GitHub's own merge of the PR (refs/pull/<n>/merge) is built on that main
-#     and on that head, and its tree is the train branch's tree for this PR.
-#     GitHub computes that ref some time after main moves: this waits for it,
-#     for up to AC_MERGE_REF_TIMEOUT_SECS (120), and never acts on a stale one.
+#   - the merge of that head into that main, computed here (git merge-tree),
+#     has the tree the train branch has for this PR. That is the tree a squash
+#     leaves. GitHub's own test merge (refs/pull/<n>/merge) can't be asked: it
+#     is built when the PR is pushed and not rebuilt when main moves. When it
+#     does happen to be built on this main and this head it has to agree; a
+#     stale one says nothing and is never a reason to merge.
 # Each of these checks prints what it compared (commits, trees, the run), so the
 # output of a merge shows why it was allowed.
 # After the merge it checks that main is the old main plus one commit with that
-# tree, and fails loudly if not (exit 3): a merge by someone else in between is
-# the one thing this can't prevent without the up-to-date rule.
+# tree, and fails loudly if not (exit 3). That is where a squash by GitHub that
+# differed from the merge computed here would show, and a merge by someone else
+# in between, which is the one thing this can't prevent without the up-to-date
+# rule.
 #
 # usage: scripts/merge.sh <pr-number> [<train-branch>]
 set -euo pipefail
@@ -54,7 +58,6 @@ if [[ -n "$train" && ! "$train" =~ ^train/[A-Za-z0-9._-]+$ ]]; then
     exit 2
 fi
 remote="${AC_REMOTE:-origin}"
-merge_ref_timeout="${AC_MERGE_REF_TIMEOUT_SECS:-120}"
 # Resolved now: where this script is, which may not be the repository it works on.
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(git rev-parse --show-toplevel)"
@@ -163,7 +166,7 @@ done <"$root/.github/required-checks.txt"
 check_train() {
     local tip start listing commit tree its_pr its_head recorded="" position=0 found="" index=0
     local before_tree expected_tree="" main_tree landed runs newest
-    local deadline mergeable merged merged_sha="" first="" second="" merged_tree="" run waited=0
+    local fetched predicted status merged merged_sha="" first="" second="" merged_tree="" run
     said() { echo "  $train: $*"; }
 
     git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" \
@@ -220,32 +223,51 @@ check_train() {
         || fail "main's tree is not the one the batch has before #$pr; main moved during the batch"
     said "main is at ${main_before:0:12}, $landed commits after the start, with the train's tree before #$pr (${main_tree:0:12})"
 
-    # What GitHub will squash: its own merge of the head into main. It lags
-    # behind a push to main, so wait until it is built on this main and head.
-    deadline=$((SECONDS + merge_ref_timeout))
-    while :; do
-        mergeable="$(gh pr view "$pr" --json mergeable --jq .mergeable 2>/dev/null || true)"
-        [[ "$mergeable" != "CONFLICTING" ]] || fail "GitHub can't merge #$pr into main without conflicts"
-        if [[ "$mergeable" == "MERGEABLE" ]] \
-            && git fetch --quiet "$remote" "+refs/pull/$pr/merge:refs/remotes/$remote/pull-merge/$pr" 2>/dev/null; then
-            # Its commit, both parents and its tree, in one call. For a commit
-            # without two parents git prints the name it could not resolve,
-            # which is no commit ID and matches nothing below.
-            merged="refs/remotes/$remote/pull-merge/$pr"
-            { read -r merged_sha; read -r first; read -r second; read -r merged_tree; } < <(
-                git rev-parse "$merged" "$merged^1" "$merged^2" "$merged^{tree}" 2>/dev/null || true
-            ) || true
-            if [[ "${first:-}" == "$main_before" && "${second:-}" == "$head" && -n "${merged_tree:-}" ]]; then
-                break
-            fi
+    # What the squash will leave on main: the merge of the PR's head into this
+    # main, computed here. Not GitHub's own test merge (refs/pull/<n>/merge):
+    # GitHub builds that when the PR is pushed and does not rebuild it when
+    # main moves, so for a PR behind main it is a merge into an older main.
+    git fetch --quiet "$remote" "+refs/pull/$pr/head:refs/remotes/$remote/pull-head/$pr" 2>/dev/null \
+        || fail "couldn't fetch the head of #$pr"
+    fetched="$(git rev-parse "refs/remotes/$remote/pull-head/$pr")"
+    [[ "$fetched" == "$head" ]] \
+        || fail "the head of #$pr on GitHub (${fetched:0:12}) is not the one the PR reports (${head:0:12}); nothing was merged"
+    set +e
+    predicted="$(git merge-tree --write-tree --no-messages "$main_before" "$head" 2>/dev/null)"
+    status=$?
+    set -e
+    case "$status" in
+        0) ;;
+        1) fail "#$pr doesn't merge into main at ${main_before:0:12} without conflicts; nothing was merged" ;;
+        *) fail "couldn't compute the merge of #$pr into main (git merge-tree --write-tree, git 2.38 or later); nothing was merged" ;;
+    esac
+    predicted="${predicted%%$'\n'*}"
+    [[ "$predicted" =~ ^[0-9a-f]{40,64}$ ]] || fail "couldn't compute the merge of #$pr into main; nothing was merged"
+    [[ "$predicted" == "$landing_tree" ]] \
+        || fail "merging #$pr into main at ${main_before:0:12} gives the tree ${predicted:0:12}, not the tree CI tested on $train (${landing_tree:0:12}); nothing was merged"
+    said "merging head ${head:0:12} into main ${main_before:0:12} gives the tree ${predicted:0:12}, the train's tree for #$pr"
+
+    # GitHub's own test merge, when it happens to be built on this main and this
+    # head, has to agree. One that is built on anything else says nothing, and
+    # is never a reason to merge.
+    if git fetch --quiet "$remote" "+refs/pull/$pr/merge:refs/remotes/$remote/pull-merge/$pr" 2>/dev/null; then
+        # Its commit, both parents and its tree, in one call. For a commit
+        # without two parents git prints the name it could not resolve, which is
+        # no commit ID and matches nothing below.
+        merged="refs/remotes/$remote/pull-merge/$pr"
+        { read -r merged_sha; read -r first; read -r second; read -r merged_tree; } < <(
+            git rev-parse "$merged" "$merged^1" "$merged^2" "$merged^{tree}" 2>/dev/null || true
+        ) || true
+        if [[ "${first:-}" == "$main_before" && "${second:-}" == "$head" ]]; then
+            [[ "${merged_tree:-}" == "$landing_tree" ]] \
+                || fail "GitHub's own merge of #$pr (${merged_sha:0:12}, tree ${merged_tree:0:12}) is built on this main and this head, and is not the tree CI tested on $train (${landing_tree:0:12}); nothing was merged"
+            said "GitHub's own merge of #$pr (${merged_sha:0:12}) is built on this main and this head, and has that tree too"
+        else
+            said "GitHub's own merge of #$pr (${merged_sha:0:12}) is built on ${first:0:12}, not on this main and this head: not used"
         fi
-        ((SECONDS < deadline)) || fail "GitHub hasn't rebuilt its merge of #$pr on main at ${main_before:0:12} within ${merge_ref_timeout}s (it says $mergeable, and its merge has the parents ${first:-none} and ${second:-none}); nothing was merged"
-        sleep 5
-        waited=$((waited + 1))
-    done
-    [[ "$merged_tree" == "$landing_tree" ]] \
-        || fail "GitHub's merge of #$pr (${merged_sha:0:12}, tree ${merged_tree:0:12}) is not the tree CI tested on $train (${landing_tree:0:12}); nothing was merged"
-    said "GitHub's merge of #$pr is ${merged_sha:0:12} (after $waited waits), with the parents ${main_before:0:12} (main) and ${head:0:12} (head) and the train's tree for #$pr (${landing_tree:0:12})"
+    else
+        said "GitHub has no merge of #$pr to compare: not used"
+    fi
 }
 
 # After a batch merge: main is the main that was checked plus one commit, with
