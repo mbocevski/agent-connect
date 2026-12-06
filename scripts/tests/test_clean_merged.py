@@ -410,6 +410,79 @@ def test_a_branch_the_train_rebased_before_merging_is_removed(repo: Repo) -> Non
     assert not where.exists()
 
 
+def test_a_commit_that_only_changes_whitespace_is_still_a_commit_to_keep(repo: Repo) -> None:
+    """After the merge someone re-indents a line of Python on the branch, which
+    changes what the code does. A comparison that passes over whitespace would
+    call the branch merged and delete the commit with it."""
+    where = repo.branch("feat-1")
+    (where / "code.py").write_text("if ready:\n    start()\nreport()\n", encoding="utf-8")
+    repo.git("add", "code.py", cwd=where)
+    repo.git("commit", "-q", "-m", "add code", cwd=where)
+    repo.pr("feat-1")
+    (where / "code.py").write_text("if ready:\n    start()\n    report()\n", encoding="utf-8")
+    repo.git("commit", "-q", "-am", "report only when ready", cwd=where)
+    unpushed = repo.tip("feat-1")
+    result = repo.run("--yes", "--mine", "feat-*")
+    assert result.returncode == 0, result.stderr
+    assert "it has commits that are not in its merged pull request" in result.stdout
+    assert where.is_dir()
+    assert repo.tip("feat-1") == unpushed
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("a = 1\n", "a = 1 \n"),
+        ("a = 1\n", "a  =  1\n"),
+        ("a = 1\n", "a = 1\n\n"),
+        ("\ta = 1\n", "    a = 1\n"),
+        ("a = 1\n", "a = 1\r\n"),
+    ],
+    ids=["trailing-space", "inner-spaces", "blank-line", "tab-to-spaces", "line-ending"],
+)
+def test_no_difference_in_whitespace_is_passed_over(repo: Repo, before: str, after: str) -> None:
+    where = repo.branch("feat-1")
+    (where / "data.txt").write_bytes(before.encode())
+    repo.git("add", "data.txt", cwd=where)
+    repo.git("commit", "-q", "-m", "add data", cwd=where)
+    repo.pr("feat-1")
+    (where / "data.txt").write_bytes(after.encode())
+    repo.git("commit", "-q", "-am", "whitespace", cwd=where)
+    result = repo.run("--yes", "--mine", "feat-*")
+    assert result.returncode == 0, result.stderr
+    assert "it has commits that are not in its merged pull request" in result.stdout
+    assert where.is_dir()
+    assert "feat-1" in repo.branches()
+
+
+def test_a_git_that_cant_compare_changes_exactly_keeps_the_branch(repo: Repo) -> None:
+    """`git patch-id --verbatim` is what compares without passing over whitespace.
+    Where git hasn't got it, a rebased branch is kept, not compared loosely."""
+    where = repo.branch("feat-1")
+    repo.commit("main-moved.txt")
+    repo.git("push", "-q", "origin", "main")
+    repo.git("switch", "-q", "--detach", "main")
+    repo.git("cherry-pick", repo.tip("feat-1"))
+    rebased = repo.git("rev-parse", "HEAD")
+    repo.git("switch", "-q", "main")
+    repo.pr("feat-1", head=rebased)
+    real = shutil.which("git")
+    assert real is not None
+    wrapper = repo.main.parent / "bin" / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = patch-id ]; then echo "error: unknown option verbatim" >&2; exit 129; fi\n'
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    result = repo.run("--yes", "--mine", "feat-*")
+    assert result.returncode == 0, result.stderr
+    assert "it has commits that are not in its merged pull request" in result.stdout
+    assert where.is_dir()
+    assert "feat-1" in repo.branches()
+
+
 def test_a_branch_with_another_change_than_the_one_that_merged_is_kept(repo: Repo) -> None:
     where = repo.branch("feat-1")
     repo.git("switch", "-q", "--detach", "main")

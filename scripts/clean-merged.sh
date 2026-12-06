@@ -17,8 +17,9 @@
 #     branch (`gh pr list --head`), never guessed from its name, and no open one;
 #   - nothing on it would be lost: its tip is the merged PR's head or an
 #     ancestor of it, or its whole change against main is the change the PR's
-#     squash commit made (a branch the merge train rebased before merging looks
-#     like that: other commits, the same change);
+#     squash commit made, to the byte, whitespace included (a branch the merge
+#     train rebased before merging looks like that: other commits, the same
+#     change);
 #   - it is not main, and not the branch of the checkout this runs in.
 # A worktree that has the branch is removed with it, but only if:
 #   - it is not the repository's main checkout;
@@ -124,9 +125,12 @@ finished_with() {
         [[ -n "$merged" && "$merged" != "null" ]] || continue
         git cat-file -e "$merged^{commit}" 2>/dev/null || continue
         base="$(git merge-base "$tip" "refs/remotes/$remote/main" 2>/dev/null)" || continue
-        ours="$(git diff "$base" "$tip" | git patch-id --stable | cut -d' ' -f1)"
-        theirs="$(git diff "$merged~1" "$merged" | git patch-id --stable | cut -d' ' -f1)"
-        if [[ -n "$ours" && "$ours" == "$theirs" ]]; then
+        # --verbatim: every byte of the change counts, whitespace too. (--stable
+        # alone passes over whitespace, and a re-indented line of Python is
+        # another program.) A git without it compares nothing: the branch stays.
+        ours="$(git diff "$base" "$tip" | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1)" || continue
+        theirs="$(git diff "$merged~1" "$merged" | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1)" || continue
+        if [[ "$ours" =~ ^[0-9a-f]{40,64}$ && "$ours" == "$theirs" ]]; then
             echo "#$number merged the same change"
             return 0
         fi
