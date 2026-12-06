@@ -44,10 +44,18 @@ pub enum Route {
 /// What [`route`] asks the runtime.
 pub trait Lookups {
     /// The inbox state of `sender`'s message `msg_id`, if recorded.
-    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried, never taken as new.
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure>;
 
     /// The status of the group `group_id`, if this instance holds it.
-    fn group_status(&self, group_id: &str) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried.
+    fn group_status(&self, group_id: &str) -> Result<Option<String>, Failure>;
 
     /// Whether a join this instance started may still complete.
     fn may_join(&self) -> bool;
@@ -58,31 +66,34 @@ fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// Where `env` goes (`_handle_env_inner`).
-#[must_use]
-pub fn route(env: &Value, lookups: &dyn Lookups) -> Route {
+///
+/// # Errors
+///
+/// The store's failure, as the Python's store raises it.
+pub fn route(env: &Value, lookups: &dyn Lookups) -> Result<Route, Failure> {
     if let Some(problem) = envelope::problem(env) {
-        return Route::Malformed(problem);
+        return Ok(Route::Malformed(problem));
     }
     // Well formed: the ids and the kind are strings. A Welcome, a join
     // request and a knock are keyed in their own key spaces.
     let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
-    if let Some(state) = lookups.inbox_state(&sender, &msg_id) {
-        return Route::Recorded(state);
+    if let Some(state) = lookups.inbox_state(&sender, &msg_id)? {
+        return Ok(Route::Recorded(state));
     }
-    match text(env, "kind").unwrap_or_default() {
+    Ok(match text(env, "kind").unwrap_or_default() {
         "knock" => Route::Knock,
         "join_request" => Route::JoinRequest,
         "welcome_wrapped" => Route::Welcome,
         "application" | "commit" | "proposal" => {
             let group_id = text(env, "group_id").unwrap_or_default();
-            match lookups.group_status(group_id) {
+            match lookups.group_status(group_id)? {
                 Some(status) if status == "active" => Route::Group(group_id.to_owned()),
                 None if lookups.may_join() => Route::Park(group_id.to_owned()),
                 _ => Route::Dropped,
             }
         }
         _ => Route::Dropped,
-    }
+    })
 }
 
 /// What the checks before the core make of a group message
@@ -315,7 +326,7 @@ pub trait Handling: Lookups + Sync {
 ///
 /// The failure of what it was handed to.
 pub async fn handle_env<H: Handling>(h: &H, env: &Value) -> Result<(), Failure> {
-    match route(env, h) {
+    match route(env, h)? {
         Route::Malformed(problem) => h.malformed(env, problem).await,
         Route::Recorded(state) => {
             h.settle_recorded(env).await;
@@ -744,7 +755,12 @@ pub fn frame_key(
 /// The runtime's side of finishing a processed group message.
 pub trait Finishing {
     /// The inbox state of `sender`'s message `msg_id`, if recorded.
-    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried, its effects never
+    /// applied twice.
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure>;
 
     /// Finish what follows a recorded message's effects
     /// (`_settle_recorded`, [`crate::settle::settle_recorded`]);
@@ -844,7 +860,7 @@ pub async fn finish<F: Finishing + ?Sized>(
         text(env, "sender").unwrap_or_default(),
         text(env, "msg_id").unwrap_or_default(),
     );
-    let mut state = f.inbox_state(sender, msg_id);
+    let mut state = f.inbox_state(sender, msg_id)?;
     if state.is_some() {
         f.settle_recorded(env).await;
     } else if !f.group_active(group_id) {
@@ -882,11 +898,11 @@ mod tests {
     struct None_;
 
     impl Lookups for None_ {
-        fn inbox_state(&self, _: &str, _: &str) -> Option<String> {
-            None
+        fn inbox_state(&self, _: &str, _: &str) -> Result<Option<String>, Failure> {
+            Ok(None)
         }
-        fn group_status(&self, _: &str) -> Option<String> {
-            None
+        fn group_status(&self, _: &str) -> Result<Option<String>, Failure> {
+            Ok(None)
         }
         fn may_join(&self) -> bool {
             false
@@ -897,7 +913,7 @@ mod tests {
     fn a_group_message_for_a_group_not_held_and_no_join_is_dropped() {
         let env = serde_json::json!({"v": 0, "kind": "proposal", "msg_id": "m",
             "sender": "s", "ct": "", "group_id": "g", "epoch": 1});
-        assert_eq!(route(&env, &None_), Route::Dropped);
+        assert_eq!(route(&env, &None_).unwrap(), Route::Dropped);
     }
 
     /// A frame's `msg_id` reads as Python's `str()` of it, whatever the

@@ -107,14 +107,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Lookups for Node<T, M> {
-    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String> {
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure> {
         self.tx(|tx| inbox::state(tx, sender, msg_id))
-            .ok()
-            .flatten()
     }
 
-    fn group_status(&self, group_id: &str) -> Option<String> {
-        self.group_row(group_id).map(|g| g.status)
+    fn group_status(&self, group_id: &str) -> Result<Option<String>, Failure> {
+        Ok(self.tx(|tx| groups::get(tx, group_id))?.map(|g| g.status))
     }
 
     /// A join is pending or a knock waits (`_may_join`): until the knocks'
@@ -361,7 +359,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
-    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String> {
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure> {
         Lookups::inbox_state(self, sender, msg_id)
     }
 
