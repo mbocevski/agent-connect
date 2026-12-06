@@ -33,7 +33,7 @@ def test_the_runtime_vectors_are_what_the_python_answers() -> None:
     ``runtime-receive.json``, ``runtime-settle.json``, ``runtime-effects.json``,
     ``runtime-make.json``, ``runtime-deliver.json``, ``runtime-emit.json``,
     ``runtime-notify.json``, ``runtime-retention.json``, ``runtime-violations.json``,
-    ``runtime-forget.json`` and ``runtime-safety-purge.json``."""
+    ``runtime-forget.json``, ``runtime-safety-purge.json`` and ``runtime-expire.json``."""
     for path, text in gen.outputs().items():
         committed = path.read_text(encoding="utf-8")
         assert committed == text, f"{path.name} is stale: run scripts/gen_runtime_vectors.py"

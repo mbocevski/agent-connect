@@ -123,6 +123,10 @@
       "description": "The Python store's event calls (add_event, the agent's and restricted tier's sequences, release_agent_events, notification and per-adapter acks, events_purge and its marks, the three readers) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each answer, and the events, event_acks and events' kv rows every 25 calls. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust store replays it (runtime/tests/events_vectors.rs).",
       "suites": ["rust", "python"]
     },
+    "runtime-expire.json": {
+      "description": "The Python runtime's housekeeping pass (Engine.expire, with _forget_secret, _forget_kept_secrets and _welcome_waiting) against a stand-in engine: kept secrets retried, open invites and pending joins past their expiry (a join's expires_at any JSON value, past the grace), a Welcome waiting (fresh, stale or not a number), parked frames, the keystore deleting, deferring or refusing each secret, the store failing at a given call, then the retention steps: every call in order, the key-value entries after and whether the pass failed. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/expire_vectors.rs).",
+      "suites": ["rust", "python"]
+    },
     "runtime-forget.json": {
       "description": "Store.forget_hops on copies of the data-directory fixture, with rows stamped around the cutoff in each hop-memory table and the rows kept after, and Engine._forget_old against a stand-in store and core, either failing: the calls made and whether it failed. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/forget_vectors.rs).",
       "suites": ["rust", "python"]
