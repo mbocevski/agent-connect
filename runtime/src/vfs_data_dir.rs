@@ -22,8 +22,12 @@
 //! files together, looks like a new member: nothing inside the origin can
 //! tell the two apart, and only the page or app can know there was one.
 //!
-//! An existing member's key is checked against both files before either is
-//! made, prepared or migrated, so a wrong key changes nothing.
+//! Lost state is decided only from what is there before any connection is
+//! opened (which files have content, and the keystore), never from what an
+//! open changes: an open may finish rolling back a transaction a writer that
+//! died left, whatever the key. An existing member's key is checked against
+//! both files before either is made, prepared or migrated, so a wrong key
+//! never changes a database's content.
 
 use agentconnect_core::db::DAEMON_DB_INFO;
 use agentconnect_core::{DbKey, SqliteStore, VfsFiles};
@@ -172,6 +176,8 @@ impl VfsDataDir {
                 }
             }
             Found::Both => {
+                // What is there, before any connection: an open below may
+                // change a file's bytes (a rollback), never which files exist.
                 for (file, gone) in [(&daemon, DAEMON_DB), (&mls, MLS_DB)] {
                     if !files.has_content(file).map_err(backend)? {
                         return Err(StorageError::Lost(format!("{gone} is gone")));
