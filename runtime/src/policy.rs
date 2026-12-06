@@ -474,6 +474,18 @@ impl Settings {
         self.values.get(name)
     }
 
+    /// These settings with knob `name` set to `value` as it is, unchecked
+    /// (`dataclasses.replace`): for a value the runtime derives from checked
+    /// ones (the restricted tier's clamp, [`crate::tier`]), never one from
+    /// outside. An unknown name changes nothing.
+    #[must_use]
+    pub(crate) fn replaced(mut self, name: &str, value: Value) -> Self {
+        if let Some(k) = knob(name) {
+            self.values.insert(k.name, value);
+        }
+        self
+    }
+
     /// The §10.2 limits for `sender` (its overrides applied).
     #[must_use]
     pub fn limits(&self, sender: Option<&str>) -> Limits {

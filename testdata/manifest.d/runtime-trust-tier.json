@@ -1,0 +1,4 @@
+{
+  "description": "The Python runtime's restricted profile (agentconnect.runtime.tier, ADR-007 Decision 6): the limits table with each default and ceiling; restricted_limits over seeded changes (whole numbers in range and at its edges, past a ceiling, zero, negative, booleans, floats, strings, null, lists, objects, huge numbers, and unknown names spelled to exercise repr: either quote, backslash, newline, tab, controls, non-ASCII that is and isn't printable, emoji, a tag character), each change list also as text since the first refused is the first in order, with the limits or the refusal's message; and clamp_settings over groups' stored overrides and their senders' overrides, with the clamped settings in full. Written by scripts/gen_trust_vectors.py and recomputed by daemon/tests/test_trust_vectors.py; the Rust runtime checks it (runtime/tests/trust_tier_vectors.rs).",
+  "suites": ["rust", "python"]
+}
