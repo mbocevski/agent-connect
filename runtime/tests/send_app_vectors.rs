@@ -440,3 +440,89 @@ fn canonical_is_json_dumps_sorted_compact_and_unescaped() {
         "{\"a\":\"ü\\n\\\"\\u0001\u{7f}😀\",\"b\":[1,1.5,true,null]}"
     );
 }
+
+/// A case with every answer a run may ask for: nothing due, no ceremony,
+/// the relay takes it.
+fn plain_case(payload: &str, answers: &[&str]) -> Value {
+    json!({
+        "payload_text": payload,
+        "group": {"out_of_sync": false, "epoch": 1},
+        "update_due": [true],
+        "defer": false,
+        "epochs": [1],
+        "stale": false,
+        "pending": false,
+        "seal_fails": false,
+        "floor_event_text": "null",
+        "answers": answers,
+        "refusals": [],
+        "update_seq": 7,
+        "update_state": null,
+        "commit": "done",
+        "group_after": null,
+    })
+}
+
+fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
+    let host = Host {
+        case,
+        calls: Mutex::default(),
+        taken: Mutex::default(),
+        scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+    };
+    let row = OutboxRow {
+        seq: 1,
+        kind: "app".into(),
+        group_id: Some(GROUP.into()),
+        payload: loads(case["payload_text"].as_str().unwrap()),
+        state: "queued".into(),
+    };
+    let result = block_on(run_app(&host, &row, group(&case["group"])));
+    let calls = host.calls.lock().unwrap().clone();
+    (result, calls)
+}
+
+#[test]
+fn a_row_that_isnt_one_the_engine_queues_stops_with_an_error() {
+    // An Update row that isn't a seq, a message with no inner message and
+    // one with no msg_id: the Python engine raises on each.
+    for payload in [
+        r#"{"msg_id": "m", "inner": {}, "update_row": "x"}"#,
+        r#"{"msg_id": "m", "inner": {}, "update_row": 1.5}"#,
+        r#"{"msg_id": "m"}"#,
+        r#"{"inner": {}}"#,
+    ] {
+        let (result, _) = run_plain(&plain_case(payload, &["ok"]));
+        assert!(
+            matches!(result, Err(Stop::Error(_))),
+            "{payload}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_msg_id_of_another_type_is_sent_as_python_prints_it() {
+    for (msg_id, sent) in [
+        ("true", "True"),
+        ("false", "False"),
+        ("[1]", "[1]"),
+        ("null", "None"),
+    ] {
+        let payload = format!(r#"{{"msg_id": {msg_id}, "inner": {{}}, "update_row": 7}}"#);
+        let (result, calls) = run_plain(&plain_case(&payload, &["ok"]));
+        assert_eq!(result, Ok(Ran::Done), "{msg_id}");
+        let request = calls.iter().find(|c| c.starts_with("request:")).unwrap();
+        assert!(request.ends_with(&format!(":{sent}:ok")), "{request}");
+    }
+}
+
+#[test]
+fn the_scheduler_prints_its_state() {
+    let mut scheduler = Scheduler::new(Box::new(|| 0.0));
+    scheduler.postpone(3, 10.0);
+    let printed = format!("{scheduler:?}");
+    assert!(
+        printed.contains("postponed") && printed.contains("throttled_until"),
+        "{printed}"
+    );
+}
