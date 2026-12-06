@@ -2,7 +2,9 @@
 //! `_cadence_update`; SPEC §3.1, §7, §8.3).
 //!
 //! A row is sealed in the group's current epoch, stored with its envelope
-//! in the same transaction (so a crash after the relay took it resends the
+//! in the same transaction (the envelope names the epoch the core sealed
+//! in; if a commit merged since the epoch was read, the transaction rolls
+//! back and the row is sealed again later) (so a crash after the relay took it resends the
 //! same envelope, never a second one), and sent. Before it is sealed, the
 //! cadence Update runs if one is due (SPEC §3.1): its commit has an outbox
 //! row of its own, remembered in the message's row, so a reconnect or a
@@ -81,12 +83,13 @@ pub trait SealTx {
     /// A beacon's body is filled as it is sealed (`Freshness.seal`).
     fn freshness_seal(&mut self, inner: &mut Json, epoch: u64);
 
-    /// The ciphertext of `plaintext` in the group's current epoch.
+    /// The ciphertext of `plaintext` in the group's current epoch, and that
+    /// epoch: the one the envelope names, read with the ciphertext.
     ///
     /// # Errors
     ///
     /// The core's.
-    fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<Vec<u8>, Stop>;
+    fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop>;
 
     /// Store the row's payload, its envelope included.
     ///
@@ -441,7 +444,13 @@ pub async fn run_app<H: AppHost + ?Sized>(
                     .ok_or_else(|| Stop::Error("inner".into()))?;
                 tx.freshness_seal(&mut inner, epoch);
                 set(&mut p, "inner", inner.clone());
-                let ct = tx.seal(&group_id, &canonical(&inner))?;
+                let (ct, sealed_in) = tx.seal(&group_id, &canonical(&inner))?;
+                if sealed_in != epoch {
+                    // A commit merged since the epoch was read: the floor's
+                    // and the beacon's fills name the old one. Nothing is
+                    // stored, and the row is sealed again after a backoff.
+                    return Err(Stop::Transient);
+                }
                 let msg_id = p
                     .get("msg_id")
                     .cloned()
@@ -450,7 +459,7 @@ pub async fn run_app<H: AppHost + ?Sized>(
                     ("v".into(), Json::Number(0.into())),
                     ("kind".into(), Json::String("application".into())),
                     ("group_id".into(), Json::String(group_id.clone())),
-                    ("epoch".into(), Json::Number(epoch.into())),
+                    ("epoch".into(), Json::Number(sealed_in.into())),
                     ("msg_id".into(), msg_id),
                     ("sender".into(), Json::String(mailbox.clone())),
                     (

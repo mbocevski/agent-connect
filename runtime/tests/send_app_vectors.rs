@@ -71,6 +71,7 @@ struct Host<'a> {
     calls: Mutex<Vec<String>>,
     taken: Mutex<std::collections::BTreeMap<&'static str, usize>>,
     scheduler: Mutex<Scheduler>,
+    last_epoch: Mutex<u64>,
 }
 
 impl Host<'_> {
@@ -128,7 +129,7 @@ impl SealTx for Tx<'_, '_> {
         }
     }
 
-    fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<Vec<u8>, Stop> {
+    fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop> {
         self.0.call(format!(
             "seal:{group_id}:{}",
             String::from_utf8(plaintext.to_vec()).unwrap()
@@ -136,7 +137,11 @@ impl SealTx for Tx<'_, '_> {
         if self.0.case["seal_fails"].as_bool().unwrap() {
             return Err(Stop::Transient);
         }
-        Ok(Sha256::digest(plaintext)[..8].to_vec())
+        // The epoch the core is in when it seals: the one last read, moved
+        // on by a commit merged meanwhile when the case says so.
+        let moved = self.0.case["epoch_moves"].as_u64().unwrap_or(0);
+        let epoch = *self.0.last_epoch.lock().unwrap() + moved;
+        Ok((Sha256::digest(plaintext)[..8].to_vec(), epoch))
     }
 
     fn store_payload(&mut self, seq: i64, payload: &Json) -> Result<(), Stop> {
@@ -163,6 +168,7 @@ impl AppHost for Host<'_> {
 
     fn epoch(&self, group_id: &str) -> Result<u64, Stop> {
         let e = self.next("epochs").as_u64().unwrap();
+        *self.last_epoch.lock().unwrap() = e;
         self.call(format!("epoch:{group_id}:{e}"));
         Ok(e)
     }
@@ -262,7 +268,11 @@ impl AppHost for Host<'_> {
         code: &'a str,
     ) -> BoxFuture<'a, Result<(), Stop>> {
         self.call(format!("on_group_refused:{group_id}:{code}"));
-        ready(Ok(()))
+        ready(if self.case["refused_raises"].as_bool().unwrap_or(false) {
+            Err(Stop::Transient)
+        } else {
+            Ok(())
+        })
     }
 
     fn bump_messages(&self, group_id: &str) -> Result<(), Stop> {
@@ -365,6 +375,7 @@ fn an_application_message_is_sealed_and_sent_as_the_python_does() {
             calls: Mutex::default(),
             taken: Mutex::default(),
             scheduler: Mutex::new(scheduler),
+            last_epoch: Mutex::new(0),
         };
         let row = OutboxRow {
             seq: 1,
@@ -469,6 +480,7 @@ fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
         calls: Mutex::default(),
         taken: Mutex::default(),
         scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+        last_epoch: Mutex::new(0),
     };
     let row = OutboxRow {
         seq: 1,
@@ -525,4 +537,29 @@ fn the_scheduler_prints_its_state() {
         printed.contains("postponed") && printed.contains("throttled_until"),
         "{printed}"
     );
+}
+
+#[test]
+fn an_epoch_that_moves_between_its_read_and_the_seal_rolls_the_seal_back() {
+    // A commit merged after the epoch was read and before the core sealed:
+    // the floor's and the beacon's fills name the old epoch, so nothing is
+    // stored and the row is sealed again later, never sent with an envelope
+    // older than its ciphertext.
+    let mut case = plain_case(r#"{"msg_id": "m", "inner": {"kind": "beacon"}}"#, &["ok"]);
+    case["update_due"] = json!([false]);
+    case["epoch_moves"] = json!(1);
+    let (result, calls) = run_plain(&case);
+    assert_eq!(result, Err(Stop::Transient));
+    assert_eq!(calls.last().map(String::as_str), Some("tx_rollback"));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("request:") || c.starts_with("update_outbox:"))
+    );
+    // Without the move, the envelope names the epoch the core sealed in.
+    case["epoch_moves"] = json!(0);
+    let (result, calls) = run_plain(&case);
+    assert_eq!(result, Ok(Ran::Done));
+    let request = calls.iter().find(|c| c.starts_with("request:")).unwrap();
+    assert!(request.contains(r#""epoch": 1,"#), "{request}");
 }

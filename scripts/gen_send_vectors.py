@@ -864,6 +864,8 @@ def _app_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per pie
 
     async def on_group_refused(group_id: str, code: str) -> None:
         script.call(f"on_group_refused:{group_id}:{code}")
+        if case["refused_raises"]:
+            raise TransientError(group_id, "refused")
 
     e = types.SimpleNamespace(
         store=store,
@@ -961,9 +963,13 @@ def _app_run(case: dict[str, Any]) -> dict[str, Any]:
 def send_app_vectors() -> dict[str, Any]:
     """``Engine._run_app`` over seeded cases, for ``testdata/runtime-send-app.json``."""
     rng = random.Random(SEED + 3)  # noqa: S311 - test vectors, not secrets
+    # Drawn apart, so the cases the other draws make stay as they were.
+    refusals = random.Random(SEED + 7)  # noqa: S311 - test vectors, not secrets
     cases = []
     for _ in range(170):
         case = _app_case(rng)
+        # Telling the group of a refusal fails for now: the row stays queued.
+        case["refused_raises"] = refusals.random() < 0.2
         # Key order matters to what is sealed and stored: the payload and
         # the floor's event are kept as their JSON text too.
         texts = {
