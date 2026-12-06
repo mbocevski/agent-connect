@@ -228,23 +228,30 @@ pub trait ConnectionsHost: Sync {
     fn tier_lifetime(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError>;
 
     /// A knock's approval is withdrawn before its Add: its group goes
-    /// (`Knocks.add_failed`). Runs on its own.
+    /// (`Knocks.add_failed`). In the caller's transaction, so a recheck's
+    /// verdict and the withdrawal commit together; what it tells the human
+    /// goes after the commit, as [`ConnectionsHost::notify_soon`] does.
     ///
     /// # Errors
     ///
     /// The store's.
-    fn add_failed(&self, request_id: &str, reason: &str) -> Result<(), StorageError>;
+    fn add_failed(
+        &self,
+        tx: &mut dyn Tx,
+        request_id: &str,
+        reason: &str,
+    ) -> Result<(), StorageError>;
 
     /// How long the audit is kept, in days (`Safety.audit_retention_days`).
     fn audit_retention_days(&self) -> i64;
 }
 
-fn backend(e: impl std::fmt::Display) -> StorageError {
+pub(super) fn backend(e: impl std::fmt::Display) -> StorageError {
     StorageError::Backend(e.to_string())
 }
 
 /// `f` in a transaction of its own, and what it returned.
-fn in_tx<R>(
+pub(super) fn in_tx<R>(
     h: &dyn ConnectionsHost,
     mut f: impl FnMut(&mut dyn Tx) -> Result<R, StorageError>,
 ) -> Result<R, StorageError> {
@@ -256,11 +263,11 @@ fn in_tx<R>(
     out.ok_or_else(|| backend("the transaction ran nothing"))
 }
 
-fn text(s: &str) -> Json {
+pub(super) fn text(s: &str) -> Json {
     Json::String(s.to_owned())
 }
 
-fn opt_text(s: Option<&str>) -> Json {
+pub(super) fn opt_text(s: Option<&str>) -> Json {
     s.map_or(Json::Null, text)
 }
 
@@ -272,7 +279,7 @@ fn opt_number(n: Option<i64>) -> Json {
     n.map_or(Json::Null, number)
 }
 
-fn object(members: Vec<(&str, Json)>) -> Json {
+pub(super) fn object(members: Vec<(&str, Json)>) -> Json {
     Json::Object(
         members
             .into_iter()
@@ -782,7 +789,7 @@ pub fn end_due(h: &dyn ConnectionsHost) -> Result<(), StorageError> {
             h.transaction(&mut |tx| end_now(h, tx, &c, "lifetime", false))?;
         } else if c.via == "knock" {
             // Not added yet: the approval is withdrawn, its group goes.
-            h.add_failed(&c.request_id, "lifetime")?;
+            h.transaction(&mut |tx| h.add_failed(tx, &c.request_id, "lifetime"))?;
         } else {
             h.transaction(&mut |tx| withdraw_join(h, tx, &c.group_id, &c.identity, &c.request_id))?;
         }
