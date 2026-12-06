@@ -129,6 +129,7 @@ pub struct KindSpec {
     pub anchor: &'static str,
     validate: Validate,
     narrows: fn(&Value, &Value) -> bool,
+    check: fn(&Value, &Request) -> Anchor,
 }
 
 /// ADR-007 Decision 4: exact identities, one rule named `pinned`.
@@ -139,6 +140,7 @@ pub static PINNED: KindSpec = KindSpec {
     anchor: "pinned",
     validate: pins,
     narrows: fewer_pins,
+    check: pinned,
 };
 
 /// ADR-007 Decision 3: exact owner domains whose file vouches for the
@@ -150,6 +152,7 @@ pub static OWNER_DOMAIN: KindSpec = KindSpec {
     anchor: "owner_domain",
     validate: domains,
     narrows: fewer_domains,
+    check: vouched,
 };
 
 /// ADR-007 Decision 5: identities chosen peers introduce, one hop only.
@@ -160,6 +163,7 @@ pub static INTRODUCTIONS: KindSpec = KindSpec {
     anchor: INTRODUCTION_ANCHOR,
     validate: introducers,
     narrows: fewer_introducers,
+    check: introduced,
 };
 
 /// ADR-007 Decision 6: any knock on one listing, into the restricted tier.
@@ -170,6 +174,7 @@ pub static OPEN: KindSpec = KindSpec {
     anchor: "open",
     validate: listing_fields,
     narrows: same_listing,
+    check: open,
 };
 
 /// Every kind, as the Python registers them.
@@ -1053,11 +1058,5 @@ fn open(fields: &Value, request: &Request) -> Anchor {
 /// (`KindSpec.match`), reading nothing but its arguments.
 #[must_use]
 pub fn anchor(spec: &KindSpec, fields: &Value, request: &Request) -> Anchor {
-    match spec.name {
-        "pinned" => pinned(fields, request),
-        "owner_domain" => vouched(fields, request),
-        "introductions" => introduced(fields, request),
-        "open" => open(fields, request),
-        _ => Anchor::NotCovered,
-    }
+    (spec.check)(fields, request)
 }
