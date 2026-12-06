@@ -34,6 +34,7 @@ usage: gen_held_vectors.py [--check]
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import random
@@ -41,6 +42,7 @@ import shutil
 import sys
 import tempfile
 import types
+from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -242,11 +244,19 @@ class HeldEngine:
             )
         )
         store.set_inbox_state = self._set_inbox_state
-        # A decision made elsewhere, between the route's check and its own.
-        real = store.set_held_status
-        store.set_held_status = lambda hold_id, status: (
-            False if hold_id in world["decided_elsewhere"] else real(hold_id, status)
-        )
+        # A decision another call commits between the route's check and its
+        # own transaction: applied as the transaction begins, outside it.
+        real_set, real_tx = store.set_held_status, store.tx
+
+        @contextlib.contextmanager
+        def tx() -> Generator[Any]:
+            for hold_id, first in list(world["decided_elsewhere"].items()):
+                real_set(hold_id, first)
+            world["decided_elsewhere"].clear()
+            with real_tx() as db:
+                yield db
+
+        store.tx = tx
         store.inbox_seq = lambda _mailbox, msg_id: world["seqs"].get(msg_id)
         store.group = lambda g: (
             None
@@ -303,6 +313,7 @@ for _name in (
     "_drop_hold",
     "reject_message",
     "_drop_group_holds",
+    "_already_decided",
 ):
     setattr(HeldEngine, _name, getattr(Engine, _name))
 
@@ -319,7 +330,7 @@ class RoutesScenario:
             "inbox": {},
             "seqs": {},
             "groups": {G1: "active", G2: "active"},
-            "decided_elsewhere": [],
+            "decided_elsewhere": {},
         }
         self.engine = HeldEngine(store, self.world)
         self.store = store
@@ -496,9 +507,8 @@ def _story_tasks(s: RoutesScenario) -> None:
     s.hold_in(G1, "ac:v0:bob", "t-3", _task("T1", "working"), 12)
     s.hold_in(G1, "ac:v0:alice", "t-4", _task("T1", "completed"), 13)
     # One of the queued updates is decided meanwhile: it isn't released.
-    s.world["decided_elsewhere"].append(s.hold_id(G1, "in", "t-4"))
+    s.world["decided_elsewhere"][s.hold_id(G1, "in", "t-4")] = "rejected"
     s.approve(s.hold_id(G1, "in", "t-1"))
-    s.world["decided_elsewhere"].clear()
     s.listing()
     s.hold_in(G1, "ac:v0:bob", "t-5", _task("T1", "completed"), 14)
     s.reject(s.hold_id(G1, "in", "t-3"))
@@ -520,13 +530,19 @@ def _story_reject_and_group_gone(s: RoutesScenario) -> None:
     s.reject(s.hold_id(G1, "in", "r-in"))
     s.reject(s.hold_id(G1, "out", "r-out"))
     s.reject(s.hold_id(G1, "out", "r-out"))
-    # Decided by a concurrent caller after the route's check: refused,
-    # nothing released.
-    s.hold_in(G1, "ac:v0:alice", "race", _msg("x"), 22)
-    s.world["decided_elsewhere"].append(s.hold_id(G1, "in", "race"))
-    s.approve(s.hold_id(G1, "in", "race"))
-    s.reject(s.hold_id(G1, "in", "race"))
-    s.world["decided_elsewhere"].clear()
+    # Decided by a concurrent call after the route's check: the answer says
+    # what happened to it, never a decision that didn't take place. An
+    # approval that lost to a reject; a reject that lost to an approval (the
+    # message was released: never "rejected"); a reject that lost to a
+    # reject, which is rejected.
+    for msg_id, first, decide in (
+        ("race-1", "rejected", s.approve),
+        ("race-2", "approved", s.reject),
+        ("race-3", "rejected", s.reject),
+    ):
+        s.hold_in(G1, "ac:v0:alice", msg_id, _msg("x"), 22)
+        s.world["decided_elsewhere"][s.hold_id(G1, "in", msg_id)] = first
+        decide(s.hold_id(G1, "in", msg_id))
     s.hold_in(G1, "ac:v0:bob", "d-in", {"body": {"text": "no kind"}}, 21)
     s.hold_in(G2, "ac:v0:bob", "n-in", {"kind": 5, "body": {}}, 23)
     s.hold_out(G1, "d-out", _msg("z"))

@@ -576,6 +576,19 @@ pub fn held_message<H: HeldRoutes + ?Sized>(
     Ok(Value::Object(out))
 }
 
+/// A held message another call decided after this call's check
+/// (`_already_decided`): the refusal names what happened to it, so the
+/// human is never told of a decision that didn't take place.
+fn already_decided<H: HeldRoutes + ?Sized>(host: &H, hold_id: &str) -> Result<RouteError, Failure> {
+    let status = host
+        .held_row(hold_id)?
+        .map_or_else(|| "decided".to_owned(), |r| r.status);
+    Ok(refused(
+        "already_decided",
+        &format!("the held message was already {status}"),
+    ))
+}
+
 /// What an approval did: the answer, and the events to notify once it has
 /// committed.
 #[derive(Debug)]
@@ -595,8 +608,9 @@ pub struct Approved {
 ///
 /// # Errors
 ///
-/// `not_found` for no pending item (or one decided meanwhile) or a group
-/// no longer active, `expired` past its window; the store's failure.
+/// `not_found` for no pending item or a group no longer active, `expired`
+/// past its window, `already_decided` for one another call decided after
+/// the check; the store's failure.
 pub fn approve_message<H: HeldRoutes + ?Sized>(
     host: &H,
     _human: &Human<'_>,
@@ -642,7 +656,7 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
         Ok(events)
     })?;
     if !decided {
-        return Err(refused("not_found", "no such held message"));
+        return Err(already_decided(host, hold_id)?);
     }
     host.released();
     Ok(Approved {
@@ -657,7 +671,9 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
 ///
 /// # Errors
 ///
-/// As [`held_message`]; the store's failure.
+/// As [`held_message`], and `already_decided` for one another call
+/// decided after the check (an approval that released it among them); the
+/// store's failure.
 pub fn reject_message<H: HeldRoutes + ?Sized>(
     host: &H,
     _human: &Human<'_>,
@@ -665,6 +681,12 @@ pub fn reject_message<H: HeldRoutes + ?Sized>(
 ) -> Result<Approved, RouteError> {
     let item = pending(host, hold_id)?;
     let events = drop_hold(host, &held_of(&item), "rejected", "rejected")?;
+    let now = host.held_row(hold_id)?;
+    if now.is_some_and(|r| r.status != "rejected") {
+        // Another call decided it after the check: say what happened to it,
+        // never "rejected" for a message an approval released.
+        return Err(already_decided(host, hold_id)?);
+    }
     Ok(Approved {
         answer: json!({"hold_id": hold_id, "group_id": item.group_id, "status": "rejected"}),
         events,

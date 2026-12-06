@@ -106,6 +106,14 @@ impl Holding for Engine<'_> {
         &self,
         body: &mut dyn FnMut() -> Result<Vec<Value>, Failure>,
     ) -> Result<Vec<Value>, Failure> {
+        // A decision another call commits between the route's check and
+        // this transaction, as the Python stand-in applies it.
+        let decided = std::mem::take(&mut self.world.borrow_mut()["decided_elsewhere"]);
+        self.world.borrow_mut()["decided_elsewhere"] = json!({});
+        for (hold_id, first) in decided.as_object().into_iter().flatten() {
+            let first = first.as_str().unwrap();
+            self.read(|tx| held_store::set_held_status(tx, hold_id, first))?;
+        }
         body()
     }
 
@@ -115,12 +123,6 @@ impl Holding for Engine<'_> {
     }
 
     fn set_held_status(&self, hold_id: &str, status: &str) -> Result<bool, Failure> {
-        let elsewhere = self.world.borrow()["decided_elsewhere"]
-            .as_array()
-            .is_some_and(|ids| ids.contains(&json!(hold_id)));
-        if elsewhere {
-            return Ok(false);
-        }
         self.read(|tx| held_store::set_held_status(tx, hold_id, status))
     }
 
@@ -409,6 +411,7 @@ fn an_approval_that_fails_releases_nothing() {
             "now": 100, "ttl": 60,
             "inbox": {"7": {"inner": {"kind": "a2a.message"}, "state": "held"}},
             "groups": {"g": "active"},
+            "decided_elsewhere": {},
         })),
         calls: RefCell::new(Vec::new()),
         fail_release: true,
@@ -447,7 +450,9 @@ fn a_hold_id_taken_by_another_message_is_refused() {
     let (_dir, store) = open();
     let host = Engine {
         store: &store,
-        world: RefCell::new(json!({"now": 100, "ttl": 60, "inbox": {}, "groups": {}})),
+        world: RefCell::new(json!({
+            "now": 100, "ttl": 60, "inbox": {}, "groups": {}, "decided_elsewhere": {}
+        })),
         calls: RefCell::new(Vec::new()),
         fail_release: false,
     };
