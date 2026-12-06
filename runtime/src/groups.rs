@@ -7,6 +7,8 @@
 //! The core checks each change again when it builds the commit, and every
 //! member's core checks it when the commit arrives (SPEC 9.2).
 
+use std::collections::BTreeSet;
+
 use crate::errors::{ApiError, status_for};
 use crate::pyjson::Json;
 
@@ -790,6 +792,1361 @@ pub fn transfer_to<H: PolicyHost + ?Sized>(
     change_policy(host, group_id, &intent)
 }
 
+// -- closing and revoking invites (GroupService) ----------------------------------
+
+/// The relay's answers to an invite revocation that are worth trying again
+/// later (`RELAY_RETRY`).
+pub const RELAY_RETRY: [&str; 3] = ["relay_unreachable", "rate_limited", "internal"];
+
+/// Why the relay didn't revoke an invite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevokeFailure {
+    /// The relay answered with this error code (`RelayError.code`).
+    Relay(String),
+    /// Anything else, such as a dropped connection: the pass stops there,
+    /// as the Python's exception does.
+    Other(String),
+}
+
+/// The relay's answer to a revocation.
+pub type Revoked<'a> = crate::send::BoxFuture<'a, Result<(), RevokeFailure>>;
+
+/// When to try a refused revocation again (`Backoff`).
+pub trait Delay {
+    /// The next delay, in seconds.
+    fn next(&mut self) -> f64;
+    /// Start again from the shortest delay.
+    fn reset(&mut self);
+}
+
+impl Delay for crate::backoff::Backoff {
+    fn next(&mut self) -> f64 {
+        self.next_delay()
+    }
+
+    fn reset(&mut self) {
+        crate::backoff::Backoff::reset(self);
+    }
+}
+
+/// What closing and revoking invites ask of the rest of the runtime.
+pub trait InviteHost {
+    /// The clock, in unix seconds.
+    fn now(&self) -> i64;
+
+    /// This runtime's invites in `status`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn invites(&self, status: &str) -> Result<Vec<crate::store::invites::InviteRow>, GroupError>;
+
+    /// Set an invite's status.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn set_invite_status(&self, invite_id: &str, status: &str) -> Result<(), GroupError>;
+
+    /// The group, as stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn group(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, GroupError>;
+
+    /// Delete a secret whose invite ended, or keep its name to delete
+    /// later (`_forget_secret`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forget_secret(&self, name: &str) -> Result<(), GroupError>;
+
+    /// Forget an ended invite's join requests (`_forget_invite_requests`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forget_invite_requests(&self, invite_id: &str) -> Result<(), GroupError>;
+
+    /// Forget an invite of a group that is gone, with its join requests
+    /// ([`crate::store::membership::forget_ended_invite`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forget_ended_invite(&self, invite_id: &str) -> Result<(), GroupError>;
+
+    /// Whether the relay link is up.
+    fn connected(&self) -> bool;
+
+    /// Revoke an invite at the relay.
+    fn revoke_invite<'a>(&'a self, invite_id: &'a str) -> Revoked<'a>;
+
+    /// Wake the invite timer once the caller's transaction commits.
+    fn wake(&self);
+}
+
+/// Close this instance's open invites for the group, because it may no
+/// longer invite or is no longer in the group (`close_invites`). They are
+/// `revoking` at once, so a join request for one is ignored, and the timer
+/// revokes them at the relay ([`revoke_closed_invites`]). `keep_replica`
+/// keeps the replica invites open: adding an instance of one's own identity
+/// needs no `invite` permission (SPEC 9.2).
+///
+/// # Errors
+///
+/// The store's.
+pub fn close_invites<H: InviteHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    keep_replica: bool,
+) -> Result<(), GroupError> {
+    let ids: Vec<String> = host
+        .invites("open")?
+        .into_iter()
+        .filter(|i| i.group_id == group_id && !(keep_replica && i.replica))
+        .map(|i| i.invite_id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for invite_id in &ids {
+        host.set_invite_status(invite_id, "revoking")?;
+    }
+    host.wake();
+    Ok(())
+}
+
+/// Drop the secrets of the invites [`close_invites`] closed and revoke them
+/// at the relay (`revoke_closed_invites`). One the relay refused for now
+/// (while connected) stays `revoking`: the answer is when to try again,
+/// after `delay`. Offline, the reconnect wakes the timer. An invite of a
+/// group this instance is no longer in goes once the relay revoked it, or
+/// once it expired (the relay refuses it then anyway).
+///
+/// # Errors
+///
+/// The store's, or a revocation that failed other than with a relay code.
+pub async fn revoke_closed_invites<H: InviteHost + ?Sized>(
+    host: &H,
+    delay: &mut dyn Delay,
+) -> Result<Option<f64>, GroupError> {
+    let mut retry = false;
+    for invite in host.invites("revoking")? {
+        let invite_id = invite.invite_id.as_str();
+        host.forget_secret(&format!("invite/{invite_id}"))?;
+        host.forget_invite_requests(invite_id)?;
+        let gone = host
+            .group(&invite.group_id)?
+            .is_none_or(|g| g.status != "active");
+        if gone && host.now() >= invite.expires_at {
+            host.forget_ended_invite(invite_id)?;
+            continue;
+        }
+        if !host.connected() {
+            continue;
+        }
+        match host.revoke_invite(invite_id).await {
+            Err(RevokeFailure::Relay(code)) if RELAY_RETRY.contains(&code.as_str()) => {
+                retry = true;
+                continue;
+            }
+            Err(RevokeFailure::Other(why)) => return Err(GroupError::Failed(why)),
+            Ok(()) | Err(RevokeFailure::Relay(_)) => {}
+        }
+        host.set_invite_status(invite_id, "revoked")?;
+        if gone {
+            host.forget_ended_invite(invite_id)?;
+        }
+    }
+    if !retry {
+        delay.reset();
+        return Ok(None);
+    }
+    // `float(now + delay)`: the timer's due time.
+    #[allow(clippy::cast_precision_loss)] // unix seconds, well within f64
+    Ok(Some(host.now() as f64 + delay.next()))
+}
+
+// -- the events of a merged commit ----------------------------------------------
+
+/// One event to tell: its kind and data, in the order to tell them.
+pub type GroupEvent = (&'static str, Json);
+
+fn text_of(v: &Json, key: &str) -> String {
+    py_str(v.get(key).unwrap_or(&Json::Null))
+}
+
+/// An instance as `(instance_id, mailbox_id)` (`_leaf_key`): a leaf that
+/// repeats an instance id with another key is never taken for that
+/// instance.
+fn leaf_key(m: &Json) -> (String, String) {
+    (
+        text_of(m, "instance_id_hex"),
+        m.get("mailbox_id").map_or_else(String::new, py_str),
+    )
+}
+
+/// Each identity's instances, sorted (`_by_identity`), the identities in
+/// order.
+fn by_identity(members: &[Json]) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for m in members {
+        let identity = text_of(m, "identity");
+        match out.iter_mut().find(|(i, _)| *i == identity) {
+            Some((_, keys)) => keys.push(leaf_key(m)),
+            None => out.push((identity, vec![leaf_key(m)])),
+        }
+    }
+    for (_, keys) in &mut out {
+        keys.sort();
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn list<'a>(v: &'a Json, key: &str) -> &'a [Json] {
+    match v.get(key) {
+        Some(Json::Array(a)) => a,
+        _ => &[],
+    }
+}
+
+fn object(members: Vec<(&str, Json)>) -> Json {
+    Json::Object(
+        members
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
+/// The membership events of a merged commit, from its summary and the
+/// members after it (`Client.members`), in a stable order
+/// (`membership_events`). An identity all of whose instances the commit
+/// added joined (`member_joined`); a new instance of an identity already in
+/// the group is `instance_joined`. An identity with no instance left is
+/// `member_left` when every removed instance proposed its own leave
+/// (`left`), else `member_removed`; one that keeps an instance gets
+/// `instance_left` or `instance_removed` per instance.
+#[must_use]
+pub fn membership_events(summary: &Json, current: &[Json]) -> Vec<GroupEvent> {
+    let by = Json::String(text_of(
+        summary.get("committer").unwrap_or(&Json::Null),
+        "identity",
+    ));
+    let after = by_identity(current);
+    let after_of = |identity: &str| after.iter().find(|(i, _)| i == identity).map(|(_, k)| k);
+    let left: Vec<(String, String)> = list(summary, "left").iter().map(leaf_key).collect();
+    let mut out = Vec::new();
+    for (identity, keys) in by_identity(list(summary, "added")) {
+        if after_of(&identity).is_none_or(|have| have.iter().all(|k| keys.contains(k))) {
+            let ids = keys.iter().map(|(i, _)| Json::String(i.clone())).collect();
+            out.push((
+                "member_joined",
+                object(vec![
+                    ("identity", Json::String(identity)),
+                    ("instances", Json::Array(ids)),
+                    ("by", by.clone()),
+                ]),
+            ));
+            continue;
+        }
+        for (i, _) in keys {
+            out.push((
+                "instance_joined",
+                object(vec![
+                    ("identity", Json::String(identity.clone())),
+                    ("instance_id", Json::String(i)),
+                    ("by", by.clone()),
+                ]),
+            ));
+        }
+    }
+    for (identity, keys) in by_identity(list(summary, "removed")) {
+        if after_of(&identity).is_none() {
+            let kind = if keys.iter().all(|k| left.contains(k)) {
+                "member_left"
+            } else {
+                "member_removed"
+            };
+            out.push((
+                kind,
+                object(vec![
+                    ("identity", Json::String(identity)),
+                    ("by", by.clone()),
+                ]),
+            ));
+            continue;
+        }
+        for k in keys {
+            let kind = if left.contains(&k) {
+                "instance_left"
+            } else {
+                "instance_removed"
+            };
+            out.push((
+                kind,
+                object(vec![
+                    ("identity", Json::String(identity.clone())),
+                    ("instance_id", Json::String(k.0)),
+                    ("by", by.clone()),
+                ]),
+            ));
+        }
+    }
+    out
+}
+
+/// `policy_changed` and one `role_changed` per identity whose role (owner,
+/// admin, member) the commit changed, or that became or stopped being the
+/// `floor_moderator`, from the policies in the summary (`policy_events`).
+/// `current` is the policy the core holds now. A summary journalled before
+/// the core reported the policies says `policy_changed` with neither: its
+/// event carries the current policy, `previous_policy: null` and
+/// `roles_known: false`, and no `role_changed` is made up for it.
+///
+/// # Errors
+///
+/// A policy in the summary that isn't JSON.
+pub fn policy_events(summary: &Json, current: &Json) -> Result<Vec<GroupEvent>, GroupError> {
+    let by = Json::String(text_of(
+        summary.get("committer").unwrap_or(&Json::Null),
+        "identity",
+    ));
+    let raw = |key: &str| match summary.get(key) {
+        None | Some(Json::Null) => None,
+        Some(v) => Some(v.clone()),
+    };
+    let (Some(previous_raw), Some(policy_raw)) = (raw("previous_policy"), raw("policy")) else {
+        return Ok(vec![(
+            "policy_changed",
+            object(vec![
+                ("policy", current.clone()),
+                ("previous_policy", Json::Null),
+                ("roles_known", Json::Bool(false)),
+                ("by", by),
+            ]),
+        )]);
+    };
+    let parse = |v: &Json| {
+        let Json::String(text) = v else {
+            return Err(GroupError::Failed(
+                "a policy in the summary isn't text".into(),
+            ));
+        };
+        crate::pyjson::loads(text.as_bytes(), crate::limits::MAX_DEPTH)
+            .map_err(|e| GroupError::Failed(format!("a policy in the summary: {e:?}")))
+    };
+    let (previous, policy) = (parse(&previous_raw)?, parse(&policy_raw)?);
+    let mut out = vec![(
+        "policy_changed",
+        object(vec![
+            ("policy", policy.clone()),
+            ("previous_policy", previous.clone()),
+            ("roles_known", Json::Bool(true)),
+            ("by", by.clone()),
+        ]),
+    )];
+    let mut named: Vec<String> = Vec::new();
+    for p in [&previous, &policy] {
+        let mut take = |v: Option<&Json>| {
+            if let Some(Json::String(s)) = v {
+                named.push(s.clone());
+            }
+        };
+        take(p.get("owner"));
+        if let Some(Json::Array(admins)) = p.get("admins") {
+            for a in admins {
+                take(Some(a));
+            }
+        }
+        take(p.get("floor_moderator"));
+    }
+    named.sort();
+    named.dedup();
+    for identity in named {
+        let (before, now) = (role_of(&previous, &identity), role_of(&policy, &identity));
+        let was = is(previous.get("floor_moderator"), &identity);
+        let moderator = is(policy.get("floor_moderator"), &identity);
+        if before != now || was != moderator {
+            out.push((
+                "role_changed",
+                object(vec![
+                    ("identity", Json::String(identity)),
+                    ("from", Json::String(before.into())),
+                    ("to", Json::String(now.into())),
+                    ("moderator_from", Json::Bool(was)),
+                    ("moderator_to", Json::Bool(moderator)),
+                    ("by", by.clone()),
+                ]),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+// -- member state (GroupService) -------------------------------------------------
+
+/// What refreshing a group's members and following its policy ask of the
+/// rest of the runtime, beyond [`PolicyHost`] and [`InviteHost`].
+pub trait MemberHost: PolicyHost + InviteHost {
+    /// This instance's mailbox id.
+    fn mailbox(&self) -> &str;
+
+    /// The group's epoch in the core.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn epoch(&self, group_id: &str) -> Result<i64, GroupError>;
+
+    /// The group's leaves in the core (`Client.members`): `identity`,
+    /// `instance_id_hex`, `mailbox_id`, `leaf_index`.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn leaves(&self, group_id: &str) -> Result<Vec<Json>, GroupError>;
+
+    /// Replace the stored member set, `(identity, role, instances)` in
+    /// order (`Store.set_members`): the identities that joined and that are
+    /// gone, each sorted.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn set_members(
+        &self,
+        group_id: &str,
+        members: &[(&str, &str, &Json)],
+    ) -> Result<(Vec<String>, Vec<String>), GroupError>;
+
+    /// Set the group's stored `policy` and `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn update_group(&self, group_id: &str, fields: &[(&str, Json)]) -> Result<(), GroupError>;
+
+    /// Set the store's value at `key`; empty deletes it in effect.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), GroupError>;
+
+    /// Delete the store's value at `key`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn kv_delete(&self, key: &str) -> Result<(), GroupError>;
+
+    /// The group entered `epoch` (`Freshness.entered_epoch`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn freshness_entered_epoch(&self, group_id: &str, epoch: i64) -> Result<(), GroupError>;
+
+    /// A rule's connection with `identity` ended for `why`
+    /// (`Rules.connection_ended`): the events to tell.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn connection_ended(
+        &self,
+        group_id: &str,
+        identity: &str,
+        why: &str,
+    ) -> Result<Vec<Json>, GroupError>;
+
+    /// `identity`'s pending introductions in the group are void
+    /// (`Introductions.void_from`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn void_introductions(&self, group_id: &str, identity: &str) -> Result<(), GroupError>;
+
+    /// Tell `events` once the caller's transaction commits.
+    fn notify_soon(&self, events: Vec<Json>);
+
+    /// The group's rule connections, by identity (`Store.auto_connections`):
+    /// rows with `ended_at`, `anchor` and `ending`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn auto_connections(&self, group_id: &str) -> Result<Vec<(String, Json)>, GroupError>;
+
+    /// The outbox's rows.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn outbox(&self) -> Result<Vec<crate::store::outbox::OutboxRow>, GroupError>;
+
+    /// Whether departed identities' roles are cleaned up
+    /// (`groups_cleanup_departed_roles`).
+    fn cleanup_departed_roles(&self) -> bool;
+}
+
+fn instance_text(v: &serde_json::Value, key: &str) -> String {
+    match v.get(key) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => crate::pyjson::dumps(
+            &crate::pyjson::loads(other.to_string().as_bytes(), 8).unwrap_or(Json::Null),
+        ),
+        None => String::new(),
+    }
+}
+
+/// An instance's stored first epoch (`int(i.get("joined_epoch", 0))`):
+/// 0 when absent, and an error when it isn't a number, as Python's `int()`
+/// raises; never 0, which would make a departed role-holder look new.
+fn joined_epoch_of(v: &serde_json::Value) -> Result<i64, GroupError> {
+    v.get("joined_epoch")
+        .map_or(Some(0), py_int_value)
+        .ok_or_else(|| GroupError::Failed("an instance's joined epoch isn't a number".into()))
+}
+
+/// Re-read the group's members, roles, policy and epoch from the core
+/// (`refresh`). The epoch each instance was first seen in is kept while it
+/// stays, by id and mailbox, so a leaf repeating an id never inherits it.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub fn refresh<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<(), GroupError> {
+    let policy = host.policy(group_id)?;
+    let epoch = host.epoch(group_id)?;
+    let mut seen: Vec<((String, String), i64)> = Vec::new();
+    for m in host.members(group_id)? {
+        for i in &m.instances {
+            let key = (
+                instance_text(i, "instance_id"),
+                instance_text(i, "mailbox_id"),
+            );
+            match seen.iter_mut().find(|(k, _)| *k == key) {
+                Some(entry) => entry.1 = joined_epoch_of(i)?,
+                None => seen.push((key, joined_epoch_of(i)?)),
+            }
+        }
+    }
+    let mut grouped: Vec<(String, Vec<Json>)> = Vec::new();
+    for m in host.leaves(group_id)? {
+        let key = leaf_key(&m);
+        let joined = seen
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(epoch, |(_, e)| *e);
+        let instance = object(vec![
+            (
+                "instance_id",
+                m.get("instance_id_hex").cloned().unwrap_or(Json::Null),
+            ),
+            (
+                "mailbox_id",
+                m.get("mailbox_id").cloned().unwrap_or(Json::Null),
+            ),
+            (
+                "leaf_index",
+                m.get("leaf_index").cloned().unwrap_or(Json::Null),
+            ),
+            ("joined_epoch", Json::Number(joined.into())),
+        ]);
+        let identity = text_of(&m, "identity");
+        match grouped.iter_mut().find(|(i, _)| *i == identity) {
+            Some((_, list)) => list.push(instance),
+            None => grouped.push((identity, vec![instance])),
+        }
+    }
+    let instances: Vec<(String, &'static str, Json)> = grouped
+        .into_iter()
+        .map(|(identity, list)| {
+            let role = role_of(&policy, &identity);
+            (identity, role, Json::Array(list))
+        })
+        .collect();
+    let members: Vec<(&str, &str, &Json)> = instances
+        .iter()
+        .map(|(i, r, l)| (i.as_str(), *r, l))
+        .collect();
+    let (_joined, gone) = host.set_members(group_id, &members)?;
+    let before = PolicyHost::group(host, group_id)?;
+    host.update_group(
+        group_id,
+        &[("policy", policy), ("epoch", Json::Number(epoch.into()))],
+    )?;
+    if before.is_some_and(|b| b.epoch != epoch) {
+        host.freshness_entered_epoch(group_id, epoch)?;
+        host.kv_delete(&crate::commit::no_winner_key(group_id))?;
+    }
+    member_gone(host, group_id, &gone)
+}
+
+/// Members no longer in the group (`member_gone`): a connection a rule
+/// made with one has ended, and the human hears why; its pending
+/// introductions here are void.
+///
+/// # Errors
+///
+/// The store's.
+pub fn member_gone<H: MemberHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    identities: &[String],
+) -> Result<(), GroupError> {
+    let mut events = Vec::new();
+    for identity in identities {
+        events.extend(host.connection_ended(group_id, identity, "left")?);
+        host.void_introductions(group_id, identity)?;
+    }
+    host.notify_soon(events);
+    Ok(())
+}
+
+fn live_auto<H: MemberHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<Vec<(String, Json)>, GroupError> {
+    Ok(host
+        .auto_connections(group_id)?
+        .into_iter()
+        .filter(|(_, r)| matches!(r.get("ended_at"), None | Some(Json::Null)))
+        .collect())
+}
+
+/// SPEC 10.1 (`trust_state`): a member a rule connected counts as not
+/// verified.
+///
+/// # Errors
+///
+/// The store's.
+pub fn trust_state<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<Json, GroupError> {
+    let members = host.members(group_id)?;
+    let others: Vec<_> = members.iter().filter(|m| m.identity != host.me()).collect();
+    let verified = others.iter().filter(|m| m.verified).count();
+    let auto = live_auto(host, group_id)?;
+    let auto_members = others
+        .iter()
+        .filter(|m| !m.verified && auto.iter().any(|(i, _)| *i == m.identity))
+        .count();
+    let me = if !others.is_empty() && verified == others.len() {
+        "verified"
+    } else {
+        "unverified"
+    };
+    Ok(object(vec![
+        ("self", Json::String(me.into())),
+        ("verified_members", Json::Number(verified.into())),
+        ("auto_members", Json::Number(auto_members.into())),
+        ("members", Json::Number(members.len().into())),
+    ]))
+}
+
+fn own_leaf(leaves: &[Json], mailbox: &str) -> Option<i64> {
+    leaves
+        .iter()
+        .find(|m| matches!(m.get("mailbox_id"), Some(Json::String(s)) if s == mailbox))
+        .and_then(|m| m.get("leaf_index").and_then(py_int))
+}
+
+fn drop_queued<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<bool, GroupError> {
+    Ok(host.outbox()?.iter().any(|r| {
+        r.kind == "commit"
+            && r.group_id.as_deref() == Some(group_id)
+            && r.payload.get("env").is_none()
+            && is(
+                r.payload.get("intent").and_then(|i| i.get("type")),
+                "drop_roles",
+            )
+    }))
+}
+
+/// Keep the departed-role record current (`_record_departures`): an
+/// identity that held a role and lost its last instance in this commit is
+/// recorded with the commit's epoch; one that holds no role any more, or
+/// was granted one again in this commit, is forgotten.
+///
+/// # Errors
+///
+/// The store's, or a previous policy in the summary that isn't JSON.
+pub fn record_departures<H: MemberHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    summary: &Json,
+    policy: &Json,
+) -> Result<(), GroupError> {
+    let roles = role_holders(policy);
+    let present = host.identities(group_id)?;
+    let removed: Vec<String> = list(summary, "removed")
+        .iter()
+        .map(|m| text_of(m, "identity"))
+        .collect();
+    let before = match summary.get("previous_policy") {
+        Some(Json::String(text)) if !text.is_empty() => Some(
+            crate::pyjson::loads(text.as_bytes(), crate::limits::MAX_DEPTH)
+                .map_err(|e| GroupError::Failed(format!("{e:?}")))?,
+        ),
+        _ => None,
+    };
+    let granted: Vec<String> = before.as_ref().map_or_else(Vec::new, |b| {
+        let had = role_holders(b);
+        roles.iter().filter(|r| !had.contains(r)).cloned().collect()
+    });
+    let old = departed(host, group_id)?;
+    let mut record: Vec<(String, i64)> = old
+        .iter()
+        .filter(|(k, _)| roles.contains(k) && !granted.contains(k))
+        .cloned()
+        .collect();
+    let epoch = summary.get("epoch").and_then(py_int).unwrap_or_default();
+    let mut newly: Vec<&String> = removed
+        .iter()
+        .filter(|i| !present.contains(i) && roles.contains(i))
+        .collect();
+    newly.sort();
+    newly.dedup();
+    for identity in newly {
+        match record.iter_mut().find(|(k, _)| k == identity) {
+            Some(entry) => entry.1 = epoch,
+            None => record.push((identity.clone(), epoch)),
+        }
+    }
+    // Read again, as the Python compares with a fresh `_departed`.
+    let now = departed(host, group_id)?;
+    let same = record.len() == now.len() && record.iter().all(|r| now.contains(r));
+    if !same {
+        let text = if record.is_empty() {
+            String::new()
+        } else {
+            let obj = Json::Object(
+                record
+                    .into_iter()
+                    .map(|(k, v)| (k, Json::Number(v.into())))
+                    .collect(),
+            );
+            crate::pyjson::dumps_sorted(&obj)
+        };
+        host.kv_set(&format!("departed_roles/{group_id}"), &text)?;
+    }
+    Ok(())
+}
+
+/// Whether this instance is leaving the group (`leaving`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn leaving<H: PolicyHost + ?Sized>(host: &H, group_id: &str) -> Result<bool, GroupError> {
+    Ok(host.kv(&format!("leaving/{group_id}"))?.as_deref() == Some("1"))
+}
+
+/// After a merged commit (`_follow_policy`): close this identity's open
+/// invites for the group once the policy no longer lets it invite, and on
+/// the owner's first instance queue a commit that drops identities the
+/// commit removed from `admins` and `floor_moderator` (SPEC 9.2,
+/// "Departed roles").
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub fn follow_policy<H: MemberHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    summary: &Json,
+) -> Result<(), GroupError> {
+    let policy = host.policy(group_id)?;
+    if !may_invite(&policy, host.me()) {
+        close_invites(host, group_id, true)?;
+    }
+    let out_of_sync = PolicyHost::group(host, group_id)?.is_some_and(|g| g.out_of_sync);
+    if !host.cleanup_departed_roles() || leaving(host, group_id)? || out_of_sync {
+        return Ok(());
+    }
+    record_departures(host, group_id, summary, &policy)?;
+    let leaves = host.leaves(group_id)?;
+    let owner = policy.get("owner");
+    let mut owner_leaves: Vec<i64> = leaves
+        .iter()
+        .filter(|m| m.get("identity") == owner && owner.is_some())
+        .filter_map(|m| m.get("leaf_index").and_then(py_int))
+        .collect();
+    owner_leaves.sort_unstable();
+    if owner_leaves.is_empty() || own_leaf(&leaves, host.mailbox()) != owner_leaves.first().copied()
+    {
+        return Ok(());
+    }
+    let present: Vec<String> = leaves.iter().map(|m| text_of(m, "identity")).collect();
+    let departed_ids: Vec<String> = departed(host, group_id)?
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    let mut gone: Vec<String> = departed_ids
+        .iter()
+        .filter(|d| !present.contains(d))
+        .cloned()
+        .collect();
+    gone.extend(returned(host, group_id, &departed_ids)?);
+    gone.sort();
+    gone.dedup();
+    if !gone.is_empty() && !drop_queued(host, group_id)? {
+        let intent = object(vec![
+            ("type", Json::String("drop_roles".into())),
+            (
+                "identities",
+                Json::Array(gone.into_iter().map(Json::String).collect()),
+            ),
+        ]);
+        host.enqueue_commit(group_id, &object(vec![("intent", intent)]))?;
+    }
+    Ok(())
+}
+
+// -- after a merged commit, and leaving (GroupService) ---------------------------
+
+/// Why a leave waits: the owner's last instance must hand ownership over
+/// first (`OWNER_MUST_TRANSFER`).
+pub const OWNER_MUST_TRANSFER: &str = "owner_must_transfer";
+/// A blocked leave's warning for the owner's last instance
+/// (`LEAVE_BLOCKED_WARNING`).
+pub const LEAVE_BLOCKED_WARNING: &str = "This instance is the group owner's last one, so it can't \
+     leave yet (SPEC 9.2). Hand ownership over to another member first; the leave goes on after \
+     that.";
+/// A timed-out leave's warning for another of the owner's instances
+/// (`OWNER_LEAVE_WARNING`).
+pub const OWNER_LEAVE_WARNING: &str = "No member committed this instance's leave, and an \
+     instance of the group's owner never times out on its own: it may not have seen that it is \
+     the owner's last one. Hand ownership over, or remove this instance from another instance of \
+     the owner.";
+
+/// A future a [`FollowupHost`] answers with.
+pub type Followup<'a> = crate::send::BoxFuture<'a, Result<(), GroupError>>;
+
+/// What following a merged commit asks of the rest of the runtime, beyond
+/// [`MemberHost`].
+pub trait FollowupHost: MemberHost {
+    /// Record and tell an event (`Engine.emit`): its kind, its cause, and
+    /// its data, keys in order.
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        cause: Option<&'a str>,
+        data: Json,
+    ) -> Followup<'a>;
+
+    /// The fork watch's other views before the commit (`Forks.others`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forks_others(&self, group_id: &str) -> Result<BTreeSet<String>, GroupError>;
+
+    /// The fork watch after the commit (`Forks.after_commit`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forks_after_commit(
+        &self,
+        group_id: &str,
+        epoch: u64,
+        own: bool,
+        before: &BTreeSet<String>,
+    ) -> Result<(), GroupError>;
+
+    /// A rule's connections whose instances the commit removed end
+    /// (`Rules.instances_gone`): the events to tell.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn instances_gone(&self, group_id: &str, removed: &[Json]) -> Result<Vec<Json>, GroupError>;
+
+    /// Send this instance's Agent Card to `to` (`_send_card`).
+    fn send_card<'a>(&'a self, group_id: &'a str, to: Vec<String>) -> Followup<'a>;
+
+    /// Succession after the commit (`Succession.after_commit`).
+    fn succession_after_commit<'a>(&'a self, group_id: &'a str, summary: &'a Json) -> Followup<'a>;
+
+    /// The floor after the commit (`Floor.after_commit`).
+    fn floor_after_commit<'a>(
+        &'a self,
+        group_id: &'a str,
+        summary: &'a Json,
+        joined: &'a [String],
+    ) -> Followup<'a>;
+
+    /// Freshness after the commit (`Freshness.after_commit`).
+    fn freshness_after_commit<'a>(
+        &'a self,
+        group_id: &'a str,
+        summary: &'a Json,
+        joined: &'a [String],
+    ) -> Followup<'a>;
+
+    /// The SAS state after an epoch change by `committer`
+    /// (`Sas.on_epoch_changed`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn sas_on_epoch_changed(&self, group_id: &str, committer: &str) -> Result<(), GroupError>;
+
+    /// Drop the group's held messages (`_drop_group_holds`).
+    fn drop_group_holds<'a>(&'a self, group_id: &'a str) -> Followup<'a>;
+
+    /// Delete the group's data ([`crate::store::membership::delete_data`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn delete_group_data(&self, group_id: &str) -> Result<(), GroupError>;
+
+    /// Once the caller's transaction commits: forget the group's safety
+    /// state and its MLS state in the core (`gone`'s deferred `forget`).
+    fn forget_group_later(&self, group_id: &str);
+
+    /// Queue an outbox row (`_enqueue`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn enqueue(&self, kind: &str, group_id: Option<&str>, payload: &Json)
+    -> Result<(), GroupError>;
+
+    /// A new random message id.
+    fn new_msg_id(&self) -> String;
+
+    /// The leaves whose leave proposals are pending in the core
+    /// (`Client.pending_leaves`).
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn pending_leaves(&self, group_id: &str) -> Result<Vec<Json>, GroupError>;
+
+    /// The invites being registered at the relay right now
+    /// (`Engine._registering`, read from the store).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn registering_invites(&self) -> Result<Vec<crate::store::invites::InviteRow>, GroupError>;
+
+    /// Whether a join request for the group waits for the human
+    /// (`Store.approvals("pending")`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn pending_approval(&self, group_id: &str) -> Result<bool, GroupError>;
+}
+
+fn ending<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<Vec<String>, GroupError> {
+    Ok(host
+        .auto_connections(group_id)?
+        .into_iter()
+        .filter(|(_, c)| {
+            matches!(c.get("ended_at"), None | Some(Json::Null))
+                && !matches!(c.get("ending"), None | Some(Json::Null))
+        })
+        .map(|(i, _)| i)
+        .collect())
+}
+
+/// Whether this instance is the owner's last one, counting the instances
+/// whose leave is pending as gone (`owner_must_transfer`).
+///
+/// # Errors
+///
+/// The core's.
+pub fn owner_must_transfer<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<bool, GroupError> {
+    if !is(host.policy(group_id)?.get("owner"), host.me()) {
+        return Ok(false);
+    }
+    let pending: Vec<i64> = host
+        .pending_leaves(group_id)?
+        .iter()
+        .filter_map(|m| m.get("leaf_index").and_then(py_int))
+        .collect();
+    let leaves = host.leaves(group_id)?;
+    let own = own_leaf(&leaves, host.mailbox());
+    Ok(!leaves.iter().any(|m| {
+        let leaf = m.get("leaf_index").and_then(py_int);
+        is(m.get("identity"), host.me())
+            && leaf != own
+            && leaf.is_none_or(|l| !pending.contains(&l))
+    }))
+}
+
+fn proposal_queued<H: FollowupHost + ?Sized>(host: &H, group_id: &str) -> Result<bool, GroupError> {
+    let epoch = host.epoch(group_id)?;
+    Ok(host.outbox()?.iter().any(|r| {
+        r.kind == "proposal"
+            && r.group_id.as_deref() == Some(group_id)
+            && match r.payload.get("env") {
+                None => true,
+                Some(env) => env.get("epoch").and_then(py_int) == Some(epoch),
+            }
+    }))
+}
+
+async fn blocked<H: FollowupHost + ?Sized>(host: &H, group_id: &str) -> Result<(), GroupError> {
+    let key = format!("leave_blocked/{group_id}");
+    let state = host.kv(&key)?.unwrap_or_default();
+    if state == "blocked" || state == "timeout" {
+        return Ok(());
+    }
+    host.kv_set(&key, "blocked")?;
+    let since = host
+        .kv(&format!("leaving_since/{group_id}"))?
+        .unwrap_or_default();
+    let cause = format!("leave_blocked/{since}/blocked");
+    let data = object(vec![
+        ("reason", Json::String(OWNER_MUST_TRANSFER.into())),
+        ("timed_out", Json::Bool(false)),
+        ("warning", Json::String(LEAVE_BLOCKED_WARNING.into())),
+    ]);
+    host.emit(group_id, "leave_blocked", Some(&cause), data)
+        .await
+}
+
+/// After a commit while leaving (`_propose_again`): the epoch ended this
+/// instance's proposal, so it proposes again, unless it is now the owner's
+/// last instance.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub async fn propose_again<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<(), GroupError> {
+    if owner_must_transfer(host, group_id)? {
+        return blocked(host, group_id).await;
+    }
+    if !host
+        .kv(&format!("leave_blocked/{group_id}"))?
+        .unwrap_or_default()
+        .is_empty()
+    {
+        // Unblocked: the timeout counts from this proposal.
+        host.kv_set(&format!("leave_blocked/{group_id}"), "")?;
+        host.kv_set(
+            &format!("leaving_since/{group_id}"),
+            &InviteHost::now(host).to_string(),
+        )?;
+    }
+    if !proposal_queued(host, group_id)? {
+        host.enqueue("proposal", Some(group_id), &Json::Object(Vec::new()))?;
+    }
+    Ok(())
+}
+
+/// Whether the commit just merged, which ended the connections of `ended`,
+/// leaves this instance alone in a group a rule made for a knock, with
+/// nothing else to keep it (`_alone_now`, ADR-007 Decision 8).
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub fn alone_now<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    ended: &[String],
+) -> Result<bool, GroupError> {
+    let Some(group) = PolicyHost::group(host, group_id)? else {
+        return Ok(false);
+    };
+    let knock = group
+        .origin
+        .as_ref()
+        .and_then(|o| o.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("knock");
+    if group.status != "active"
+        || leaving(host, group_id)?
+        || !knock
+        || host.leaves(group_id)?.len() != 1
+    {
+        return Ok(false);
+    }
+    if host
+        .auto_connections(group_id)?
+        .iter()
+        .any(|(_, c)| matches!(c.get("ended_at"), None | Some(Json::Null)))
+    {
+        return Ok(false);
+    }
+    let mut invites = host.invites("open")?;
+    invites.extend(host.invites("registering")?);
+    invites.extend(host.registering_invites()?);
+    if invites.iter().any(|i| i.group_id == group_id) || host.pending_approval(group_id)? {
+        return Ok(false);
+    }
+    let removal = |r: &crate::store::outbox::OutboxRow| {
+        let intent = r.payload.get("intent");
+        let kind = intent.and_then(|i| i.get("type"));
+        r.kind == "commit"
+            && (is(kind, "remove") || is(kind, "remove_instances"))
+            && matches!(intent.and_then(|i| i.get("identity")), Some(Json::String(s)) if ended.contains(s))
+    };
+    Ok(!host.outbox()?.iter().any(|r| {
+        r.group_id.as_deref() == Some(group_id)
+            && (r.kind == "commit" || r.kind == "proposal")
+            && !removal(r)
+    }))
+}
+
+/// This instance is no longer in the group, removed or left (`gone`). The
+/// daemon's record goes first and the core's state after it, once the
+/// caller's transaction commits.
+///
+/// # Errors
+///
+/// The store's.
+pub async fn gone<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    kind: &str,
+    cause: Option<&str>,
+    data: Json,
+) -> Result<(), GroupError> {
+    host.update_group(group_id, &[("status", Json::String(kind.into()))])?;
+    host.drop_group_holds(group_id).await?;
+    // Who was in it, kept for a rejoin's check of its inviter (SPEC §9.1).
+    let mut roster: Vec<String> = PolicyHost::members(host, group_id)?
+        .into_iter()
+        .map(|m| m.identity)
+        .collect();
+    roster.sort();
+    let roster = Json::Array(roster.into_iter().map(Json::String).collect());
+    host.kv_set(
+        &format!("group_roster/{group_id}"),
+        &crate::pyjson::dumps(&roster),
+    )?;
+    host.delete_group_data(group_id)?;
+    for key in ["leaving", "leaving_since", "leave_blocked", "leave_seen"] {
+        host.kv_delete(&format!("{key}/{group_id}"))?;
+    }
+    close_invites(host, group_id, false)?;
+    host.emit(group_id, kind, cause, data).await?;
+    host.forget_group_later(group_id);
+    Ok(())
+}
+
+/// Queue `group.delete` (`release`, SPEC §8.3): this instance was the
+/// group's sole member and has closed it.
+///
+/// # Errors
+///
+/// The store's.
+pub fn release<H: FollowupHost + ?Sized>(host: &H, group_id: &str) -> Result<(), GroupError> {
+    let msg_id = host.new_msg_id();
+    let frame = object(vec![
+        ("t", Json::String("group.delete".into())),
+        ("group_id", Json::String(group_id.into())),
+        ("msg_id", Json::String(msg_id.clone())),
+    ]);
+    host.enqueue(
+        "frame",
+        None,
+        &object(vec![("frame", frame), ("msg_id", Json::String(msg_id))]),
+    )
+}
+
+/// A commit removed this instance (`on_removed`): a leave if the commit
+/// carried its own leave proposal, otherwise a removal. Only a summary
+/// replayed from an older daemon's journal (`legacy`) may lack `left`.
+///
+/// # Errors
+///
+/// The store's.
+pub async fn on_removed<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    summary: &Json,
+    legacy: bool,
+) -> Result<(), GroupError> {
+    let by = Json::String(text_of(
+        summary.get("committer").unwrap_or(&Json::Null),
+        "identity",
+    ));
+    let own_leave = list(summary, "left")
+        .iter()
+        .any(|m| matches!(m.get("mailbox_id"), Some(Json::String(s)) if s == host.mailbox()));
+    if own_leave || (legacy && leaving(host, group_id)?) {
+        let data = object(vec![("confirmed", Json::Bool(true)), ("by", by)]);
+        return gone(host, group_id, "left", None, data).await;
+    }
+    gone(host, group_id, "removed", None, object(vec![("by", by)])).await
+}
+
+fn sorted_texts(v: Option<&Json>) -> Vec<String> {
+    let mut out: Vec<String> = match v {
+        Some(Json::Array(a)) => a.iter().map(py_str).collect(),
+        _ => Vec::new(),
+    };
+    out.sort();
+    out
+}
+
+/// Bookkeeping after any merged commit, own or another member's
+/// (`after_commit`): the cached state is re-read from the core first, and
+/// the events come from the commit's summary, so a replay of the same
+/// journal entry emits the same ones.
+///
+/// # Errors
+///
+/// The store's or the core's.
+#[allow(clippy::too_many_lines)] // one Python method, step for step
+pub async fn after_commit<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    summary: &Json,
+    env: Option<&Json>,
+    own: bool,
+) -> Result<(), GroupError> {
+    let was_ending = ending(host, group_id)?;
+    let before = host.forks_others(group_id)?;
+    refresh(host, group_id)?;
+    let epoch = summary.get("epoch").and_then(py_int).unwrap_or_default();
+    // A summary's epoch is never negative; a corrupt one fails.
+    let epoch_u64 = u64::try_from(epoch)
+        .map_err(|_| GroupError::Failed("a commit's epoch is negative".into()))?;
+    host.forks_after_commit(group_id, epoch_u64, own, &before)?;
+    if let Some(env) = env {
+        let hinted = env
+            .get("routing")
+            .cloned()
+            .unwrap_or(Json::Object(Vec::new()));
+        let expected = summary
+            .get("routing")
+            .cloned()
+            .unwrap_or(Json::Object(Vec::new()));
+        if sorted_texts(hinted.get("add")) != sorted_texts(expected.get("add"))
+            || sorted_texts(hinted.get("remove")) != sorted_texts(expected.get("remove"))
+        {
+            let data = object(vec![
+                ("reason", Json::String("routing_mismatch".into())),
+                ("epoch", summary.get("epoch").cloned().unwrap_or(Json::Null)),
+            ]);
+            host.emit(group_id, "relay_misbehaviour", None, data)
+                .await?;
+        }
+        if let Some(sent) = env.get("epoch").filter(|e| **e != Json::Null)
+            // Python's `sent + 1 != epoch`, exactly: no overflow, and a float
+            // compared as Python compares it.
+            && epoch
+                .checked_sub(1)
+                .is_none_or(|before| !py_eq(sent, &Json::Number(before.into())))
+        {
+            let data = object(vec![
+                ("reason", Json::String("epoch_mismatch".into())),
+                ("epoch", summary.get("epoch").cloned().unwrap_or(Json::Null)),
+            ]);
+            host.emit(group_id, "relay_misbehaviour", None, data)
+                .await?;
+        }
+    }
+    if own {
+        host.update_group(
+            group_id,
+            &[
+                (
+                    "last_own_commit_at",
+                    Json::Number(InviteHost::now(host).into()),
+                ),
+                ("msgs_since_commit", Json::Number(0.into())),
+            ],
+        )?;
+    }
+    // A rule's connection ends once the instances it brought in are gone.
+    let events = host.instances_gone(group_id, list(summary, "removed"))?;
+    host.notify_soon(events);
+    let mut joined: Vec<String> = Vec::new();
+    for (kind, data) in membership_events(summary, &host.leaves(group_id)?) {
+        let identity = text_of(&data, "identity");
+        host.emit(group_id, kind, None, data).await?;
+        if kind == "member_joined" {
+            host.send_card(group_id, vec![identity.clone()]).await?;
+        }
+        if kind == "member_joined" || kind == "instance_joined" {
+            joined.push(identity);
+        }
+    }
+    if summary.get("policy_changed").is_some_and(truthy) {
+        let current = host.policy(group_id)?;
+        for (kind, data) in policy_events(summary, &current)? {
+            host.emit(group_id, kind, None, data).await?;
+        }
+    }
+    host.succession_after_commit(group_id, summary).await?;
+    host.floor_after_commit(group_id, summary, &joined).await?;
+    host.freshness_after_commit(group_id, summary, &joined)
+        .await?;
+    follow_policy(host, group_id, summary)?;
+    let trust = trust_state(host, group_id)?;
+    let count = |k: &str| trust.get(k).and_then(py_int).unwrap_or_default();
+    let verified = format!(
+        "{} of {} verified",
+        count("verified_members"),
+        count("members") - 1
+    );
+    let data = object(vec![
+        ("epoch", summary.get("epoch").cloned().unwrap_or(Json::Null)),
+        ("verified", Json::String(verified)),
+    ]);
+    host.emit(group_id, "epoch_changed", None, data).await?;
+    // SPEC 11.3: runs of the earlier epoch end. A commit of ours that
+    // carried another member's leave is that member's doing.
+    let committer = text_of(summary.get("committer").unwrap_or(&Json::Null), "identity");
+    let others: Vec<String> = list(summary, "left")
+        .iter()
+        .map(|m| text_of(m, "identity"))
+        .filter(|i| i != host.me())
+        .collect();
+    let target = match others.first() {
+        Some(other) if committer == host.me() => other.clone(),
+        _ => committer,
+    };
+    host.sas_on_epoch_changed(group_id, &target)?;
+    let now_ending = ending(host, group_id)?;
+    let ended: Vec<String> = was_ending
+        .into_iter()
+        .filter(|i| !now_ending.contains(i))
+        .collect();
+    if !ended.is_empty() && alone_now(host, group_id, &ended)? {
+        // As a sole member's own leave, in this commit's transaction.
+        let cause = format!("alone/{group_id}");
+        gone(
+            host,
+            group_id,
+            "left",
+            Some(&cause),
+            object(vec![("confirmed", Json::Bool(true))]),
+        )
+        .await?;
+        return release(host, group_id);
+    }
+    if leaving(host, group_id)? {
+        propose_again(host, group_id).await?;
+    }
+    host.wake();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,5 +2297,78 @@ mod tests {
         // Python's all() stops at the first that joined before: past it,
         // nothing is read.
         assert!(!came_back(&v(r#"[{"joined_epoch": 2}, {"joined_epoch": "x"}]"#), 3).unwrap());
+    }
+
+    #[test]
+    fn dropping_a_gone_moderators_role_clears_the_moderator() {
+        let current =
+            json(r#"{"owner": "ac:v0:o", "admins": ["ac:v0:m"], "floor_moderator": "ac:v0:m"}"#);
+        let out = planned_policy(
+            &current,
+            &json(r#"{"type": "drop_roles", "identities": ["ac:v0:m"]}"#),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(out.get("floor_moderator"), Some(&Json::Null));
+        assert_eq!(out.get("admins"), Some(&json("[]")));
+    }
+
+    #[test]
+    fn the_backoff_is_the_revocations_delay() {
+        let mut b = crate::backoff::Backoff::new(
+            1.0,
+            300.0,
+            2.0,
+            agentconnect_core::rng::Rng::for_test("revoke"),
+        )
+        .unwrap();
+        let delay: &mut dyn Delay = &mut b;
+        let first = delay.next();
+        assert!((0.5..=1.0).contains(&first), "{first}");
+        delay.next();
+        delay.reset();
+        let again = delay.next();
+        assert!((0.5..=1.0).contains(&again), "{again}");
+    }
+
+    #[test]
+    fn a_policy_in_a_summary_that_cant_be_read_fails() {
+        for summary in [
+            r#"{"committer": {"identity": "a"}, "previous_policy": {}, "policy": "{}"}"#,
+            r#"{"committer": {"identity": "a"}, "previous_policy": "{", "policy": "{}"}"#,
+        ] {
+            assert!(matches!(
+                policy_events(&json(summary), &json("{}")),
+                Err(GroupError::Failed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn an_instances_ids_are_read_as_python_strs_them() {
+        let v = serde_json::json!({"instance_id": 7, "mailbox_id": "m", "flag": true});
+        assert_eq!(instance_text(&v, "instance_id"), "7");
+        assert_eq!(instance_text(&v, "mailbox_id"), "m");
+        assert_eq!(instance_text(&v, "none"), "");
+    }
+
+    #[test]
+    fn a_stored_first_epoch_that_isnt_a_number_is_an_error() {
+        let v = |x: serde_json::Value| x;
+        assert_eq!(joined_epoch_of(&v(serde_json::json!({}))).unwrap(), 0);
+        assert_eq!(
+            joined_epoch_of(&v(serde_json::json!({"joined_epoch": "4"}))).unwrap(),
+            4
+        );
+        for bad in [
+            serde_json::json!("x"),
+            serde_json::json!([1]),
+            serde_json::json!(null),
+        ] {
+            assert!(matches!(
+                joined_epoch_of(&serde_json::json!({ "joined_epoch": bad })),
+                Err(GroupError::Failed(_))
+            ));
+        }
     }
 }

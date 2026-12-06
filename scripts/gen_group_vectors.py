@@ -24,6 +24,25 @@ checked against them.
   recording stand-in core client and store, call by call
   (``runtime/tests/group_policy_vectors.rs``).
 
+* ``testdata/runtime-group-invites.json``: closing and revoking a group's
+  invites (``GroupService.close_invites``, ``revoke_closed_invites``) over a
+  recording stand-in engine, with scripted relay answers and backoff
+  (``runtime/tests/group_invites_vectors.rs``).
+
+* ``testdata/runtime-group-events.json``: the events of a merged commit
+  (``membership_events``, ``policy_events``) over random summaries,
+  members and policies (``runtime/tests/group_events_vectors.rs``).
+
+* ``testdata/runtime-group-members.json``: a group's member state after a
+  commit (``GroupService.refresh``, ``member_gone``, ``trust_state``,
+  ``_follow_policy`` and ``_record_departures``) over a recording stand-in
+  engine (``runtime/tests/group_members_vectors.rs``).
+
+* ``testdata/runtime-group-followup.json``: following a merged commit and
+  a removal (``GroupService.after_commit``, ``on_removed``, ``gone``,
+  ``release``, ``_propose_again``, ``_alone_now``) over a recording
+  stand-in engine (``runtime/tests/group_members_vectors.rs``).
+
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
 
@@ -52,6 +71,10 @@ GROUPS_OUT = ROOT / "testdata" / "runtime-groups.json"
 INVITES_OUT = ROOT / "testdata" / "runtime-invites.json"
 POLICY_OUT = ROOT / "testdata" / "runtime-group-policy.json"
 POLICY_OPS_OUT = ROOT / "testdata" / "runtime-group-policy-ops.json"
+INVITE_OPS_OUT = ROOT / "testdata" / "runtime-group-invites.json"
+EVENTS_OUT = ROOT / "testdata" / "runtime-group-events.json"
+MEMBERS_OUT = ROOT / "testdata" / "runtime-group-members.json"
+FOLLOWUP_OUT = ROOT / "testdata" / "runtime-group-followup.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -1204,6 +1227,779 @@ def service_vectors() -> dict[str, Any]:
     return {"cases": [{"case": case, **_service_run(case)} for case in cases]}
 
 
+# -- closing and revoking invites (GroupService) ----------------------------------
+
+RELAY_ANSWERS = (
+    None,
+    None,
+    "relay_unreachable",
+    "rate_limited",
+    "internal",
+    "invite_not_open",
+    "oserror",
+)
+
+
+def _invite_rows(rng: random.Random) -> list[dict[str, Any]]:
+    rows = []
+    for i in range(rng.randint(0, 6)):
+        rows.append(
+            {
+                "invite_id": f"inv{i}",
+                "group_id": rng.choice([GROUP, OTHER_GROUP]),
+                "expires_at": START + rng.choice([-10, 0, 1, 600]),
+                "max_uses": 5,
+                "status": rng.choice(["open", "open", "revoking", "revoking", "revoked"]),
+                "replica": rng.random() < 0.3,
+                "instance": None,
+                "pinned_only": False,
+                "no_fallback": False,
+                "or_introduced": False,
+            }
+        )
+    return rows
+
+
+def _invites_run(case: dict[str, Any]) -> dict[str, Any]:
+    import asyncio  # noqa: PLC0415
+
+    from agentconnect.relay import RelayError  # noqa: PLC0415
+    from agentconnect.runtime.groups import GroupService  # noqa: PLC0415
+    from agentconnect.store import GroupRow  # noqa: PLC0415
+
+    rec = _Calls()
+    rows = [dict(r) for r in case["invites"]]
+    answers = list(case["answers"])
+    delays = iter([1.5, 3.25, 7.0])
+
+    def invites(status: str) -> list[dict[str, Any]]:
+        rec.call(f"invites:{status}")
+        return [dict(r) for r in rows if r["status"] == status]
+
+    def set_invite_status(invite_id: str, status: str) -> None:
+        rec.call(f"set_invite_status:{invite_id}:{status}")
+        for r in rows:
+            if r["invite_id"] == invite_id:
+                r["status"] = status
+
+    def group(group_id: str) -> Any:
+        rec.call(f"group:{group_id}")
+        status = case["groups"].get(group_id)
+        if status is None:
+            return None
+        return GroupRow(group_id, "n", "", {}, "", status, False, None, 1, 0, 0, 0)
+
+    async def revoke_invite(invite_id: str) -> None:
+        answer = answers.pop(0) if answers else None
+        rec.call(f"revoke_invite:{invite_id}:{answer}")
+        if answer == "oserror":
+            raise OSError("connection reset")
+        if answer is not None:
+            raise RelayError(answer, "no")
+
+    class Backoff:
+        def next(self) -> float:
+            d = next(delays)
+            rec.call(f"backoff_next:{d}")
+            return d
+
+        def reset(self) -> None:
+            rec.call("backoff_reset")
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            invites=invites,
+            set_invite_status=set_invite_status,
+            group=group,
+            forget_ended_invite=lambda i: rec.call(f"forget_ended_invite:{i}"),
+        ),
+        now=lambda: START,
+        link=types.SimpleNamespace(connected=case["connected"]),
+        rest=types.SimpleNamespace(revoke_invite=revoke_invite),
+        _forget_secret=lambda name: rec.call(f"forget_secret:{name}"),
+        _forget_invite_requests=lambda *ids: rec.call(f"forget_invite_requests:{','.join(ids)}"),
+        _defer=lambda f: rec.call(f"defer:{f.__name__}"),
+    )
+    service = types.SimpleNamespace(_engine=engine, _revoke_backoff=Backoff(), wake=lambda: None)
+    service.wake.__name__ = "wake"
+    service._now = lambda: START
+    for name in ("close_invites", "_group_gone", "revoke_closed_invites"):
+        setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+    try:
+        if case["op"] == "close":
+            service.close_invites(case["group_id"], keep_replica=case["keep_replica"])
+            ended: dict[str, Any] = {"ok": None}
+        else:
+            ended = {"ok": asyncio.run(service.revoke_closed_invites())}
+    except OSError as exc:
+        ended = {"failed": str(exc)}
+    return {"calls": rec.calls, "ended": ended}
+
+
+def invite_ops_vectors() -> dict[str, Any]:
+    """Closing and revoking invites over a recording stand-in, for
+    ``testdata/runtime-group-invites.json``."""
+    rng = random.Random(SEED + 5)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for _ in range(300):
+        case = {
+            "op": rng.choice(["close", "revoke", "revoke"]),
+            "group_id": rng.choice([GROUP, OTHER_GROUP]),
+            "keep_replica": rng.random() < 0.4,
+            "invites": _invite_rows(rng),
+            "groups": {
+                g: rng.choice(["active", "active", "left", "removed", None])
+                for g in (GROUP, OTHER_GROUP)
+            },
+            "connected": rng.random() < 0.75,
+            "answers": [rng.choice(RELAY_ANSWERS) for _ in range(6)],
+        }
+        cases.append({"case": case, **_invites_run(case)})
+    return {"cases": cases}
+
+
+# -- the events of a merged commit -----------------------------------------------
+
+
+def _instance(rng: random.Random, identity: str) -> dict[str, Any]:
+    return {
+        "identity": identity,
+        "instance_id_hex": rng.choice(["00", "01", "02", "ff"]) * 8,
+        "mailbox_id": rng.choice(["m1", "m2", "m3"]),
+        "leaf_index": rng.randint(0, 9),
+    }
+
+
+def _leaves(rng: random.Random, n: int) -> list[dict[str, Any]]:
+    return [_instance(rng, rng.choice(MEMBERS)) for _ in range(n)]
+
+
+def events_vectors() -> dict[str, Any]:
+    """The events of merged commits, for ``testdata/runtime-group-events.json``."""
+    from agentconnect.runtime import groups  # noqa: PLC0415
+
+    rng = random.Random(SEED + 6)  # noqa: S311 - test vectors, not secrets
+    membership = []
+    for _ in range(200):
+        added = _leaves(rng, rng.randint(0, 3))
+        removed = _leaves(rng, rng.randint(0, 3))
+        left = rng.sample(removed, rng.randint(0, len(removed))) + _leaves(rng, rng.randint(0, 1))
+        summary = {
+            "epoch": rng.randint(1, 9),
+            "committer": _instance(rng, rng.choice(MEMBERS)),
+            "added": added,
+            "removed": removed,
+            "left": left,
+        }
+        if rng.random() < 0.1:
+            del summary["left"]
+        current = _leaves(rng, rng.randint(0, 5)) + rng.sample(added, rng.randint(0, len(added)))
+        membership.append(
+            {
+                "summary": json.dumps(summary),
+                "current": json.dumps(current),
+                "events": json.dumps(groups.membership_events(summary, current)),
+            }
+        )
+    policy = []
+    for _ in range(150):
+        previous, after = _a_policy(rng), _a_policy(rng)
+        if rng.random() < 0.5:
+            after = {**previous, **{k: _value(rng, k) for k in rng.sample(POLICY_KEYS, 2)}}
+        summary = {
+            "committer": _instance(rng, rng.choice(MEMBERS)),
+            "policy_changed": True,
+            "previous_policy": json.dumps(previous),
+            "policy": json.dumps(after),
+        }
+        if rng.random() < 0.1:
+            del summary[rng.choice(["previous_policy", "policy"])]
+        current = _a_policy(rng)
+        policy.append(
+            {
+                "summary": json.dumps(summary),
+                "current": json.dumps(current),
+                "events": json.dumps(groups.policy_events(summary, current)),
+            }
+        )
+    return {"membership": membership, "policy": policy}
+
+
+# -- member state (GroupService) -------------------------------------------------
+
+MAILBOX = "m1"
+
+
+def _members_case(rng: random.Random) -> dict[str, Any]:
+    op = rng.choice(["refresh", "refresh", "trust", "follow", "follow"])
+    ids = [ME, *MEMBERS]
+    leaves = []
+    for n in range(rng.randint(1, 5)):
+        leaves.append(
+            {
+                "identity": rng.choice(ids),
+                "instance_id_hex": rng.choice(["00", "01", "02"]) * 8,
+                "mailbox_id": MAILBOX
+                if n == 0 and rng.random() < 0.8
+                else rng.choice(["m2", "m3", "m4"]),
+                "leaf_index": n if rng.random() < 0.9 else 7 - n,
+            }
+        )
+    stored = []
+    for identity in rng.sample(ids, rng.randint(0, 4)):
+        instances = [
+            {
+                "instance_id": rng.choice(["00", "01", "02"]) * 8,
+                "mailbox_id": rng.choice([MAILBOX, "m2", "m3"]),
+                "joined_epoch": rng.choice([1, 2, 5, "3"]),
+            }
+            for _ in range(rng.randint(0, 2))
+        ]
+        stored.append(
+            {"identity": identity, "verified": rng.random() < 0.5, "instances": instances}
+        )
+    policy = _a_policy(rng)
+    if rng.random() < 0.7:
+        policy["owner"] = rng.choice(ids)
+    if rng.random() < 0.6:
+        policy["admins"] = rng.sample(ids, rng.randint(0, 3))
+    if rng.random() < 0.3:
+        policy["floor_moderator"] = rng.choice(ids)
+    if op == "follow" and rng.random() < 0.6:
+        # This instance is the owner's first leaf: it cleans up departed roles.
+        policy["owner"] = ME
+        leaves[0] |= {"identity": ME, "mailbox_id": MAILBOX, "leaf_index": 0}
+    removed = [_instance(rng, rng.choice(ids)) for _ in range(rng.randint(0, 2))]
+    summary: dict[str, Any] = {"epoch": rng.randint(2, 9), "removed": removed}
+    if rng.random() < 0.6:
+        summary["previous_policy"] = json.dumps(_a_policy(rng) | {"admins": rng.sample(ids, 2)})
+    departed = {i: rng.randint(1, 9) for i in rng.sample(ids, rng.randint(0, 3))}
+    return {
+        "op": op,
+        "group_id": GROUP,
+        "epoch": rng.choice([3, 3, 4]),
+        "stored_epoch": rng.choice([3, 4, None]),
+        "out_of_sync": rng.random() < 0.15,
+        "leaving": rng.random() < 0.15,
+        "cleanup": rng.random() < 0.85,
+        "policy": json.dumps(policy),
+        "leaves": leaves,
+        "stored": stored,
+        "summary": json.dumps(summary),
+        "kv": {
+            f"departed_roles/{GROUP}": rng.choice([json.dumps(departed), json.dumps(departed), ""]),
+            f"leaving/{GROUP}": "1" if rng.random() < 0.15 else "",
+        },
+        "auto": {
+            i: {"ended_at": rng.choice([None, None, 5]), "anchor": "x", "ending": None}
+            for i in rng.sample(ids, rng.randint(0, 2))
+        },
+        "outbox": [
+            {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "drop_roles"}}}
+        ]
+        if rng.random() < 0.2
+        else [],
+        "invites": [
+            {
+                "invite_id": f"i{n}",
+                "group_id": GROUP,
+                "replica": rng.random() < 0.4,
+                "status": "open",
+            }
+            for n in range(rng.randint(0, 2))
+        ],
+    }
+
+
+def _member_service(case: dict[str, Any], rec: _Calls) -> Any:
+    """A stand-in GroupService over a recording engine, with the real
+    member-state methods bound to it."""
+    from agentconnect.runtime.groups import GroupService  # noqa: PLC0415
+    from agentconnect.store import GroupRow, MemberRow  # noqa: PLC0415
+
+    kv = dict(case["kv"])
+
+    def kv_get(key: str) -> Any:
+        rec.call(f"kv:{key}")
+        return kv.get(key)
+
+    def kv_set(key: str, value: str) -> None:
+        rec.call(f"kv_set:{key}:{value}")
+        kv[key] = value
+
+    def kv_delete(key: str) -> None:
+        rec.call(f"kv_delete:{key}")
+        kv.pop(key, None)
+
+    def group(group_id: str) -> Any:
+        rec.call(f"group:{group_id}")
+        if case["stored_epoch"] is None:
+            return None
+        row = GroupRow(
+            group_id,
+            "n",
+            "",
+            {},
+            "",
+            case.get("status", "active"),
+            case["out_of_sync"],
+            None,
+            case["stored_epoch"],
+            0,
+            0,
+            0,
+        )
+        row.origin = case.get("origin")
+        return row
+
+    def members(group_id: str) -> list[Any]:
+        rec.call(f"members:{group_id}")
+        return [
+            MemberRow(m["identity"], None, "member", m["verified"], m["instances"])
+            for m in case["stored"]
+        ]
+
+    def set_members(group_id: str, new: dict[str, Any]) -> Any:
+        rec.call(f"set_members:{group_id}:{json.dumps(new)}")
+        had = {m["identity"] for m in case["stored"]}
+        # Sorted, as the Rust store answers; the Python's sets have no order.
+        return sorted(set(new) - had), sorted(had - set(new))
+
+    engine = types.SimpleNamespace(
+        me=ME,
+        mailbox=MAILBOX,
+        config=types.SimpleNamespace(groups_cleanup_departed_roles=case["cleanup"]),
+        client=types.SimpleNamespace(
+            policy=lambda gid: (rec.call(f"policy:{_b64(gid)}"), case["policy"].encode())[1],
+            epoch=lambda gid: (rec.call(f"epoch:{_b64(gid)}"), case["epoch"])[1],
+            members=lambda gid: (
+                rec.call(f"leaves:{_b64(gid)}"),
+                [dict(m) for m in case["leaves"]],
+            )[1],
+        ),
+        store=types.SimpleNamespace(
+            kv_get=kv_get,
+            kv_set=kv_set,
+            kv_delete=kv_delete,
+            group=group,
+            members=members,
+            set_members=set_members,
+            update_group=lambda g, **f: rec.call(f"update_group:{g}:{json.dumps(f)}"),
+            auto_connections=lambda g: (rec.call(f"auto_connections:{g}"), dict(case["auto"]))[1],
+            outbox=lambda: (
+                rec.call("outbox"),
+                [types.SimpleNamespace(**r) for r in case["outbox"]],
+            )[1],
+            invites=lambda status: (
+                rec.call(f"invites:{status}"),
+                [dict(i) for i in case["invites"] if i["status"] == status],
+            )[1],
+            set_invite_status=lambda i, st: rec.call(f"set_invite_status:{i}:{st}"),
+        ),
+        freshness=types.SimpleNamespace(
+            entered_epoch=lambda g, ep: rec.call(f"entered_epoch:{g}:{ep}")
+        ),
+        rules=types.SimpleNamespace(
+            connection_ended=lambda g, i, why: (
+                rec.call(f"connection_ended:{g}:{i}:{why}"),
+                [{"type": "connection_ended", "identity": i}],
+            )[1]
+        ),
+        introductions=types.SimpleNamespace(void_from=lambda g, i: rec.call(f"void_from:{g}:{i}")),
+        _notify_soon=lambda events: rec.call(f"notify_soon:{json.dumps(events)}"),
+        _enqueue=lambda kind, g, payload: rec.call(f"enqueue:{kind}:{g}:{json.dumps(payload)}"),
+        _defer=lambda f: rec.call(f"defer:{f.__name__}"),
+    )
+
+    def wake() -> None:
+        pass
+
+    service = types.SimpleNamespace(_engine=engine, _client=engine.client, wake=wake)
+    for name in (
+        "_kv",
+        "_policy",
+        "_identities",
+        "refresh",
+        "member_gone",
+        "trust_state",
+        "_live_auto",
+        "_follow_policy",
+        "_record_departures",
+        "_departed",
+        "_returned",
+        "_drop_queued",
+        "_own_leaf",
+        "close_invites",
+        "leaving",
+    ):
+        setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+    return service
+
+
+def _members_run(case: dict[str, Any]) -> dict[str, Any]:
+    rec = _Calls()
+    service = _member_service(case, rec)
+    op = case["op"]
+    if op == "refresh":
+        service.refresh(case["group_id"])
+        out: Any = None
+    elif op == "trust":
+        out = service.trust_state(case["group_id"])
+    else:
+        service._follow_policy(case["group_id"], json.loads(case["summary"]))
+        out = None
+    return {"calls": rec.calls, "ended": json.dumps(out)}
+
+
+def members_vectors() -> dict[str, Any]:
+    """A group's member state after commits, for
+    ``testdata/runtime-group-members.json``."""
+    rng = random.Random(SEED + 7)  # noqa: S311 - test vectors, not secrets
+    cases = [_members_case(rng) for _ in range(220)]
+    cases += _scripted_members(_members_case(rng))
+    return {"cases": [{"case": case, **_members_run(case)} for case in cases]}
+
+
+def _scripted_members(base: dict[str, Any]) -> list[dict[str, Any]]:
+    """The owner's first instance cleaning up a departed role: the commit
+    queued, or not again while one waits."""
+    cleanup = base | {
+        "op": "follow",
+        "cleanup": True,
+        "out_of_sync": False,
+        "stored_epoch": 3,
+        "policy": json.dumps({"owner": ME, "admins": ["ac:v0:dave"]}),
+        "leaves": [
+            {"identity": ME, "instance_id_hex": "00" * 8, "mailbox_id": MAILBOX, "leaf_index": 0}
+        ],
+        "kv": {f"departed_roles/{GROUP}": json.dumps({"ac:v0:dave": 2}), f"leaving/{GROUP}": ""},
+        "summary": json.dumps({"epoch": 3, "removed": []}),
+        "outbox": [],
+        "invites": [],
+    }
+    queued = {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "drop_roles"}}}
+    return [cleanup, cleanup | {"outbox": [queued]}]
+
+
+# -- after a merged commit, and leaving (GroupService) ---------------------------
+
+
+def _followup_case(rng: random.Random) -> dict[str, Any]:
+    case = _members_case(rng)
+    ids = [ME, *MEMBERS]
+    removed = [_instance(rng, rng.choice(ids)) for _ in range(rng.randint(0, 2))]
+    added = [_instance(rng, rng.choice(ids)) for _ in range(rng.randint(0, 2))]
+    left = rng.sample(removed, rng.randint(0, len(removed)))
+    if rng.random() < 0.3:
+        left.append(_instance(rng, ME) | {"mailbox_id": rng.choice([MAILBOX, "m9"])})
+    epoch = rng.randint(2, 9)
+    summary: dict[str, Any] = {
+        "epoch": epoch,
+        "committer": _instance(rng, rng.choice(ids)),
+        "added": added,
+        "removed": removed,
+        "left": left,
+        "routing": {"add": ["a", "b"], "remove": ["c"]},
+        "policy_changed": rng.random() < 0.4,
+    }
+    if summary["policy_changed"] and rng.random() < 0.8:
+        summary["previous_policy"] = json.dumps(_a_policy(rng))
+        summary["policy"] = case["policy"]
+    env = None
+    if rng.random() < 0.7:
+        env = {
+            "routing": rng.choice(
+                [
+                    {"add": ["b", "a"], "remove": ["c"]},
+                    {"add": ["a"], "remove": []},
+                    {"add": ["a"], "remove": ["c"]},
+                    {"add": ["a", "b"], "remove": []},
+                    {},
+                ]
+            ),
+            "epoch": rng.choice([epoch - 1, epoch - 1, epoch, None]),
+        }
+    auto = {
+        i: {
+            "ended_at": rng.choice([None, None, 5]),
+            "anchor": "x",
+            "ending": rng.choice([None, "revoked"]),
+        }
+        for i in rng.sample(MEMBERS, rng.randint(0, 2))
+    }
+    return case | {
+        "op": rng.choice(["after_commit"] * 4 + ["removed"]),
+        "summary": json.dumps(summary),
+        "env": env,
+        "own": rng.random() < 0.4,
+        "legacy": rng.random() < 0.3,
+        "status": rng.choice(["active"] * 5 + ["left"]),
+        "origin": {"kind": "knock"} if rng.random() < 0.3 else None,
+        "auto": auto,
+        "auto_after": {
+            k: v | ({"ending": None} if rng.random() < 0.5 else {}) for k, v in auto.items()
+        },
+        "pending_leaves": [rng.randint(0, 3) for _ in range(rng.randint(0, 2))],
+        "approvals": rng.random() < 0.2,
+        "proposal": rng.random() < 0.3,
+        "leave_blocked": rng.choice(["", "", "blocked", "timeout"]),
+    }
+
+
+def _followup_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - one stand-in per piece
+    import asyncio  # noqa: PLC0415
+
+    import agentconnect.runtime.groups as groups_module  # noqa: PLC0415
+    from agentconnect.runtime.groups import GroupService  # noqa: PLC0415
+
+    rec = _Calls()
+    service = _member_service(case, rec)
+    e = service._engine
+    e.store.kv_set(f"leave_blocked/{GROUP}", case["leave_blocked"])
+    e.store.kv_set(f"leaving_since/{GROUP}", "7")
+    rec.calls.clear()
+    reads = {"n": 0}
+
+    def auto_connections(g: str) -> Any:
+        # The connections before the commit, then after it.
+        rec.call(f"auto_connections:{g}")
+        reads["n"] += 1
+        return dict(case["auto"] if reads["n"] == 1 else case["auto_after"])
+
+    async def emit(group_id: str, kind: str, *, cause: str | None = None, **data: Any) -> None:
+        rec.call(f"emit:{group_id}:{kind}:{cause}:{json.dumps(data)}")
+
+    async def send_card(group_id: str, to: list[str]) -> None:
+        rec.call(f"send_card:{group_id}:{json.dumps(to)}")
+
+    async def drop_holds(group_id: str) -> None:
+        rec.call(f"drop_group_holds:{group_id}")
+
+    def hook(name: str) -> Any:
+        async def run(group_id: str, _summary: Any, *rest: Any) -> None:
+            extra = f":{json.dumps(rest[0])}" if rest else ""
+            rec.call(f"{name}:{group_id}{extra}")
+
+        return run
+
+    base_outbox = e.store.outbox
+
+    def outbox() -> Any:
+        rows = base_outbox()
+        if case["proposal"]:
+            rows.append(types.SimpleNamespace(kind="proposal", group_id=GROUP, payload={}))
+        return rows
+
+    e.store.auto_connections = auto_connections
+    e.store.delete_group_data = lambda g: rec.call(f"delete_group_data:{g}")
+    e.store.approvals = lambda status: (
+        rec.call(f"approvals:{status}"),
+        [{"group_id": GROUP}] if case["approvals"] else [],
+    )[1]
+    e.store.outbox = outbox
+    e.store.invite = lambda _i: None
+    e._registering = []
+    e.emit = emit
+    e._send_card = send_card
+    e._drop_group_holds = drop_holds
+    e.now = lambda: START
+    e.forks = types.SimpleNamespace(
+        others=lambda g: (rec.call(f"forks_others:{g}"), {"x"})[1],
+        after_commit=lambda g, ep, own, _before: rec.call(f"forks_after_commit:{g}:{ep}:{own}"),
+    )
+    e.rules.instances_gone = lambda g, removed: (
+        rec.call(f"instances_gone:{g}:{json.dumps(removed)}"),
+        [],
+    )[1]
+    e.succession = types.SimpleNamespace(after_commit=hook("succession_after_commit"))
+    e.floor = types.SimpleNamespace(after_commit=hook("floor_after_commit"))
+    e.freshness.after_commit = hook("freshness_after_commit")
+    e.sas = types.SimpleNamespace(
+        on_epoch_changed=lambda g, who: rec.call(f"sas_on_epoch_changed:{g}:{who}")
+    )
+    e.safety = types.SimpleNamespace(forget_group=lambda _g: None)
+    e.client.pending_leaves = lambda gid: (
+        rec.call(f"pending_leaves:{_b64(gid)}"),
+        [{"leaf_index": n} for n in case["pending_leaves"]],
+    )[1]
+    service._now = lambda: START
+    for name in (
+        "after_commit",
+        "_ending",
+        "_alone_now",
+        "gone",
+        "release",
+        "_end_leave",
+        "_propose_again",
+        "owner_must_transfer",
+        "_proposal_queued",
+        "_blocked",
+        "on_removed",
+    ):
+        setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+
+    def fixed_msg_id() -> str:
+        return "d1"
+
+    saved = groups_module.new_msg_id
+    setattr(groups_module, "new_msg_id", fixed_msg_id)  # noqa: B010 - a stand-in for one run
+    try:
+        summary = json.loads(case["summary"])
+        if case["op"] == "after_commit":
+            asyncio.run(service.after_commit(GROUP, summary, case["env"], case["own"]))
+        else:
+            asyncio.run(service.on_removed(GROUP, summary, legacy=case["legacy"]))
+    finally:
+        setattr(groups_module, "new_msg_id", saved)  # noqa: B010
+    return {"calls": rec.calls}
+
+
+def followup_vectors() -> dict[str, Any]:
+    """Following merged commits and removals, for
+    ``testdata/runtime-group-followup.json``."""
+    rng = random.Random(SEED + 8)  # noqa: S311 - test vectors, not secrets
+    cases = [_followup_case(rng) for _ in range(80)]
+    cases += _scripted_followups(_followup_case(rng))
+    return {"cases": [{"case": case, **_followup_run(case)} for case in cases]}
+
+
+def _scripted_followups(base: dict[str, Any]) -> list[dict[str, Any]]:
+    """Paths the random cases rarely reach: a knock's group left alone by
+    the commit that ended its connection, kept by a waiting approval, and a
+    leave under way (the owner's last instance, and any other)."""
+    stranger = "ac:v0:bob"
+    alone = base | {
+        "op": "after_commit",
+        "status": "active",
+        "origin": {"kind": "knock"},
+        "leaves": [
+            {"identity": ME, "instance_id_hex": "00" * 8, "mailbox_id": MAILBOX, "leaf_index": 0}
+        ],
+        "auto": {stranger: {"ended_at": None, "anchor": "x", "ending": "revoked"}},
+        "auto_after": {stranger: {"ended_at": 9, "anchor": "x", "ending": "revoked"}},
+        "invites": [],
+        "outbox": [],
+        "proposal": False,
+        "approvals": False,
+        "env": None,
+        "kv": {f"departed_roles/{GROUP}": "", f"leaving/{GROUP}": ""},
+        "stored_epoch": 3,
+    }
+    leaving = base | {
+        "op": "after_commit",
+        "status": "active",
+        "origin": None,
+        "kv": {f"departed_roles/{GROUP}": "", f"leaving/{GROUP}": "1"},
+        "stored_epoch": 3,
+        "proposal": False,
+    }
+    owner = json.dumps({"owner": ME})
+    own_leaf = [
+        {"identity": ME, "instance_id_hex": "00" * 8, "mailbox_id": MAILBOX, "leaf_index": 0}
+    ]
+    second_leaf = {"identity": ME, "instance_id_hex": "01" * 8, "mailbox_id": "m2", "leaf_index": 3}
+    return [
+        alone,
+        alone | {"approvals": True},
+        leaving | {"policy": owner, "leave_blocked": "", "leaves": own_leaf},
+        leaving | {"policy": owner, "leave_blocked": "blocked", "leaves": own_leaf},
+        leaving | {"policy": json.dumps({"owner": stranger}), "leave_blocked": "blocked"},
+        # An open invite of the group keeps it.
+        alone
+        | {"invites": [{"invite_id": "i0", "group_id": GROUP, "replica": False, "status": "open"}]},
+        # The envelope's epoch as Python compares it: no overflow at the top
+        # of i64, and a float compared exactly.
+        *(
+            base
+            | {
+                "op": "after_commit",
+                "status": "active",
+                "kv": {f"departed_roles/{GROUP}": "", f"leaving/{GROUP}": ""},
+                "env": {"routing": {"add": ["a", "b"], "remove": ["c"]}, "epoch": sent},
+            }
+            for sent in (
+                2**63 - 1,
+                float(json.loads(base["summary"])["epoch"] - 1),
+                json.loads(base["summary"])["epoch"] - 0.5,
+            )
+        ),
+        # Only the ended connection's removal is queued: still alone, and
+        # released. Another commit queued keeps the group.
+        alone
+        | {
+            "outbox": [
+                {
+                    "kind": "commit",
+                    "group_id": GROUP,
+                    "payload": {"intent": {"type": "remove", "identity": stranger}},
+                }
+            ]
+        },
+        alone
+        | {
+            "outbox": [
+                {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "update"}}}
+            ]
+        },
+        # The owner has a second instance: one whose leave is pending doesn't
+        # count, so this one must still hand ownership over; one that stays
+        # lets it go on.
+        leaving
+        | {
+            "policy": owner,
+            "leave_blocked": "",
+            "leaves": [*own_leaf, second_leaf],
+            "pending_leaves": [3],
+        },
+        leaving
+        | {
+            "policy": owner,
+            "leave_blocked": "",
+            "leaves": [*own_leaf, second_leaf],
+            "pending_leaves": [],
+        },
+        # A proposal built in this epoch is still queued; one built in an
+        # earlier epoch is for an epoch that ended.
+        leaving
+        | {
+            "policy": json.dumps({"owner": stranger}),
+            "leave_blocked": "",
+            "outbox": [
+                {
+                    "kind": "proposal",
+                    "group_id": GROUP,
+                    "payload": {"env": {"epoch": base["epoch"]}},
+                }
+            ],
+        },
+        leaving
+        | {
+            "policy": json.dumps({"owner": stranger}),
+            "leave_blocked": "",
+            "outbox": [
+                {
+                    "kind": "proposal",
+                    "group_id": GROUP,
+                    "payload": {"env": {"epoch": base["epoch"] - 1}},
+                }
+            ],
+        },
+        # This instance committed another member's leave: SAS runs end on
+        # that member's doing.
+        leaving
+        | {
+            "kv": {f"departed_roles/{GROUP}": "", f"leaving/{GROUP}": ""},
+            "summary": json.dumps(
+                json.loads(base["summary"])
+                | {
+                    "committer": _instance(random.Random(1), ME),  # noqa: S311 - not a secret
+                    "left": [_instance(random.Random(2), stranger)],  # noqa: S311
+                }
+            ),
+        },
+    ]
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -1233,6 +2029,10 @@ def outputs() -> dict[Path, str]:
         INVITES_OUT: render(invites_vectors()),
         POLICY_OUT: render(policy_vectors()),
         POLICY_OPS_OUT: render(service_vectors()),
+        INVITE_OPS_OUT: render(invite_ops_vectors()),
+        EVENTS_OUT: render(events_vectors()),
+        MEMBERS_OUT: render(members_vectors()),
+        FOLLOWUP_OUT: render(followup_vectors()),
     }
 
 

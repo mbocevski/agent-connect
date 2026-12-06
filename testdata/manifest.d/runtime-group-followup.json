@@ -1,0 +1,7 @@
+{
+  "description": "Following a merged commit and a removal in agentconnect.runtime.groups: GroupService.after_commit (the core re-read, the relay's routing and epoch checks, own-commit bookkeeping, the membership and policy events with each newcomer's card, the succession, floor and freshness hooks in that order, the policy followed, epoch_changed, the SAS runs of the earlier epoch ended on the committer's or the leaver's doing, a knock's group left alone and released, and a leave proposed again or blocked for the owner's last instance) and on_removed with gone, the real methods bound to a recording stand-in engine: 80 random cases and 16 scripted ones (an envelope epoch of 2**63 - 1, an integral float, and a fractional one; alone and released, kept by an open invite, alone with only its connection's removal queued or kept by another commit, kept by a waiting approval, the owner with a second instance pending or staying, a proposal queued in this epoch or an ended one, a leave blocked, already blocked or unblocked, and this instance committing another member's leave). Each case records every call in order with its arguments. Written by scripts/gen_group_vectors.py and recomputed by daemon/tests/test_group_vectors.py; the Rust runtime checks it (runtime/tests/group_members_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
