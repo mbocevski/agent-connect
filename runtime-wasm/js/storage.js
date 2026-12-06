@@ -3,22 +3,30 @@
 // time, and a Web Lock says which: taken before the pool is installed, held
 // until release() is called or the worker ends.
 
-// The lock `name`, if no one holds it: a function that lets it go, or null.
-export async function storageLock(name) {
+// The lock `name`, waiting up to `waitMs` for it: a function that lets it
+// go, or null if someone else still holds it then. A worker the page ended
+// while it was busy can keep its locks a moment longer (Chromium), so a new
+// owner waits briefly rather than taking a live owner for one.
+export async function storageLock(name, waitMs) {
   let release;
   const held = new Promise((resolve) => {
     release = resolve;
   });
-  const got = await new Promise((resolve, reject) => {
-    navigator.locks
-      .request(name, { ifAvailable: true }, (lock) => {
-        resolve(lock !== null);
-        // Held while this promise is pending.
-        return lock === null ? undefined : held;
-      })
-      .catch(reject);
-  });
-  return got ? release : null;
+  try {
+    await new Promise((resolve, reject) => {
+      navigator.locks
+        .request(name, { signal: AbortSignal.timeout(waitMs) }, () => {
+          resolve();
+          // Held while this promise is pending.
+          return held;
+        })
+        .catch(reject);
+    });
+  } catch (e) {
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") return null;
+    throw e;
+  }
+  return release;
 }
 
 // Whether the origin's storage is persistent (not evicted under pressure).

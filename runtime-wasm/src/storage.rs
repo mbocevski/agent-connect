@@ -89,7 +89,10 @@ where
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/js/storage.js")]
 extern "C" {
     #[wasm_bindgen(js_name = storageLock, catch)]
-    async fn storage_lock(name: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    async fn storage_lock(
+        name: &str,
+        wait_ms: f64,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
     #[wasm_bindgen(js_name = storagePersisted)]
     async fn storage_persisted() -> wasm_bindgen::JsValue;
 }
@@ -105,9 +108,9 @@ pub async fn persisted() -> bool {
 /// The Web Lock that says which worker or tab owns the storage.
 pub const OWNER_LOCK: &str = "agentconnect-storage";
 
-/// How long a new owner waits for the SAH pool's files while a worker that
-/// held them is going away: Chromium lets them go about 2 s after the page
-/// ends a busy worker (spike B).
+/// How long a new owner waits for the owner lock, and then for the SAH
+/// pool's files, while a worker that held them is going away: Chromium lets
+/// them go about 2 s after the page ends a busy worker (spike B).
 const HANDLE_WAIT: Duration = Duration::from_secs(3);
 const HANDLE_RETRY: Duration = Duration::from_millis(50);
 
@@ -130,7 +133,7 @@ impl OpfsStorage {
     /// [`StorageError::Backend`] if another worker or tab owns the storage,
     /// outside a dedicated worker, or if OPFS refuses.
     pub async fn install() -> Result<Self, StorageError> {
-        let release = storage_lock(OWNER_LOCK)
+        let release = storage_lock(OWNER_LOCK, HANDLE_WAIT.as_secs_f64() * 1000.0)
             .await
             .map_err(|e| backend(js_text(&e)))?;
         if release.is_null() {
