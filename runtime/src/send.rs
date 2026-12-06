@@ -515,6 +515,526 @@ pub async fn run_app<H: AppHost + ?Sized>(
     Ok(Ran::Failed("attempts_exhausted".into()))
 }
 
+// -- queueing an application message (Engine.queue_message) ---------------------
+
+/// The daemon's own controls that still go out while a connection in the
+/// group is ending: they carry nothing of the agent's, so the human can
+/// always leave (ADR-007 Decision 8, `UNHELD_KINDS`).
+pub const UNHELD_KINDS: [&str; 2] = ["control.leave", "control.capabilities"];
+/// The kinds an instance hint (SPEC 9.4) can narrow: the ones that trigger
+/// (`HINTED_KINDS`).
+pub const HINTED_KINDS: [&str; 4] = [
+    "a2a.message",
+    "a2a.task_status",
+    "a2a.task_artifact",
+    "a2a.task_cancel",
+];
+/// Kinds only the human may send (`HUMAN_ONLY_KINDS`).
+pub const HUMAN_ONLY_KINDS: [&str; 1] = ["control.resume"];
+/// SPEC 7.2: the most members an `addressee` may name, at most the group's
+/// size (`MAX_ADDRESSEE`).
+pub const MAX_ADDRESSEE: usize = 50;
+/// SPEC 7.2: the most message ids a `reply_to` may name (`MAX_REPLY_TO`).
+pub const MAX_REPLY_TO: usize = 16;
+const INSTANCE_ID_RULE: &str = "must be an instance id: 16 lowercase hex characters";
+
+/// Why a message wasn't queued: the caller's answer (`DaemonError`), or the
+/// run stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueError {
+    /// Refused, with its code and message.
+    Refused(crate::errors::ApiError),
+    /// A failure of the store's or the core's.
+    Stop(Stop),
+}
+
+impl From<Stop> for QueueError {
+    fn from(stop: Stop) -> Self {
+        QueueError::Stop(stop)
+    }
+}
+
+fn refused(code: &str, message: &str) -> QueueError {
+    QueueError::Refused(crate::errors::ApiError::new(
+        crate::errors::status_for(code),
+        code,
+        message,
+    ))
+}
+
+/// What the safety policy refused, as the caller hears it
+/// (`OUTBOUND_PROBLEMS`); `bad_request`/`malformed` for any other reason.
+#[must_use]
+pub fn outbound_problem(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "unknown_kind" => ("bad_request", "unknown message kind"),
+        "too_large" => (
+            "too_large",
+            "message too large (SPEC 10.2: 256 KiB, or the group's limit)",
+        ),
+        "part_kind" => (
+            "forbidden",
+            "only text and data parts are allowed (SPEC 10.2), and file parts where the \
+             group's policy allows them",
+        ),
+        "file_too_large" => (
+            "too_large",
+            "file part larger than the group's max_file_bytes",
+        ),
+        "rate_limited" => ("rate_limited", "over the SPEC 10.2 message rate"),
+        "hold_overflow" => (
+            "rate_limited",
+            "too many messages already wait for the human's approval",
+        ),
+        "hold_queue_full" => ("rate_limited", "the group's approval queue is full"),
+        "task_pending" => (
+            "forbidden",
+            "the task's first update waits for the human's approval",
+        ),
+        "task_rejected" => ("forbidden", "the human rejected this task"),
+        "not_for_agents" => (
+            "forbidden",
+            "control messages and Agent Cards come from the daemon or the human, not the agent",
+        ),
+        _ => ("bad_request", "malformed"),
+    }
+}
+
+/// Who may queue a message of `kind` as `origin` (SPEC 7.3, `_check_kind`).
+///
+/// # Errors
+///
+/// The refusal, if nobody here may.
+pub fn check_kind(
+    kind: &str,
+    origin: &str,
+    internal: bool,
+    floor_grant: bool,
+) -> Result<(), QueueError> {
+    if !crate::limits::KNOWN_KINDS.contains(&kind) {
+        return Err(refused("bad_request", "unknown message kind"));
+    }
+    if kind == "control.beacon" && !internal {
+        // SPEC 9.5: its `at` is this daemon's clock, set as it is sealed.
+        return Err(refused("forbidden", "control.beacon is the daemon's own"));
+    }
+    if origin != "agent" && origin != "human" {
+        return Err(refused("bad_request", "origin must be agent or human"));
+    }
+    if HUMAN_ONLY_KINDS.contains(&kind) && origin != "human" {
+        return Err(refused(
+            "forbidden",
+            &format!("{kind} must come from the human"),
+        ));
+    }
+    if kind == "control.floor" && !(internal || floor_grant) {
+        // The grant checks the role first (FloorService.grant).
+        return Err(refused(
+            "bad_request",
+            "grant the floor with POST /v0/groups/{gid}/floor",
+        ));
+    }
+    Ok(())
+}
+
+fn instance_id(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `body` with the instance hint `instance` (SPEC 9.4) as
+/// `metadata.instance`, replacing any the body had (`with_instance`).
+/// Without `instance`, a hint the body carries must be well formed too.
+///
+/// # Errors
+///
+/// The refusal of a malformed hint, or one on a kind it can't narrow.
+pub fn with_instance(kind: &str, body: &Json, instance: Option<&str>) -> Result<Json, QueueError> {
+    let metadata = body.get("metadata");
+    let Some(instance) = instance else {
+        if let Some(Json::Object(_)) = metadata
+            && let Some(hint) = metadata.and_then(|m| m.get("instance"))
+            && HINTED_KINDS.contains(&kind)
+            && *hint != Json::Null
+            && !matches!(hint, Json::String(s) if instance_id(s))
+        {
+            return Err(refused(
+                "bad_request",
+                &format!("body.metadata.instance {INSTANCE_ID_RULE}"),
+            ));
+        }
+        return Ok(body.clone());
+    };
+    if !instance_id(instance) {
+        return Err(refused(
+            "bad_request",
+            &format!("instance {INSTANCE_ID_RULE}"),
+        ));
+    }
+    if !HINTED_KINDS.contains(&kind) {
+        let mut kinds = HINTED_KINDS.to_vec();
+        kinds.sort_unstable();
+        return Err(refused(
+            "bad_request",
+            &format!("an instance hint goes on {} only", kinds.join(", ")),
+        ));
+    }
+    let mut metadata = match metadata {
+        None | Some(Json::Null) => Json::Object(Vec::new()),
+        Some(m @ Json::Object(_)) => m.clone(),
+        Some(_) => return Err(refused("bad_request", "body.metadata must be an object")),
+    };
+    set(&mut metadata, "instance", Json::String(instance.to_owned()));
+    let mut out = body.clone();
+    set(&mut out, "metadata", metadata);
+    Ok(out)
+}
+
+/// A message to queue (`Engine.queue_message`'s arguments).
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // the Python method's flags
+pub struct Message {
+    /// The group.
+    pub group_id: String,
+    /// Its body.
+    pub body: Json,
+    /// Who it's for; `["*"]` when `None` or empty.
+    pub to: Option<Vec<String>>,
+    /// Its kind.
+    pub kind: String,
+    /// `agent` or `human`.
+    pub origin: String,
+    /// The message ids it answers.
+    pub reply_to: Option<Vec<String>>,
+    /// The daemon's own message: never held, nor counted against the rate.
+    pub internal: bool,
+    /// Who it triggers (SPEC 9.3).
+    pub addressee: Option<Vec<String>>,
+    /// A `control.floor` the floor checked (`FloorService.grant`).
+    pub floor_grant: bool,
+    /// A control the daemon sends on its own, on nobody's behalf.
+    pub daemon_control: bool,
+    /// The one instance it triggers (SPEC 9.4).
+    pub instance: Option<String>,
+}
+
+/// The steps of the transaction that records a queued message.
+pub trait QueueTx {
+    /// Remember the message's hop (SPEC 10.3).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn record_hop(&mut self, group_id: &str, msg_id: &str, hop: i64, now: i64) -> Result<(), Stop>;
+
+    /// Link the message to the tasks it answers (`_record_task_links`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn record_task_links(
+        &mut self,
+        group: &GroupRow,
+        msg_id: &str,
+        kind: &str,
+        inner: &Json,
+        task_refs: &[String],
+    ) -> Result<(), Stop>;
+
+    /// Audit the safety policy's decision.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn audit(
+        &mut self,
+        group_id: &str,
+        msg_id: &str,
+        kind: &str,
+        size: usize,
+        decision: &crate::policy::Decision,
+    ) -> Result<(), Stop>;
+
+    /// Hold the message for the human's approval (`_hold_outbound`); the
+    /// events to tell.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn hold(&mut self, group: &GroupRow, payload: &Json, size: usize) -> Result<Vec<Value>, Stop>;
+
+    /// Queue an outbox row (`_enqueue`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn enqueue(&mut self, kind: &str, group_id: &str, payload: &Json) -> Result<(), Stop>;
+
+    /// Keep the message in the group's transcript.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn transcribe(&mut self, group_id: &str, msg_id: &str, inner: &Json) -> Result<(), Stop>;
+}
+
+/// The body of the transaction [`QueueHost::record`] runs: the events to
+/// tell.
+pub type RecordSteps<'a> = dyn FnMut(&mut dyn QueueTx) -> Result<Vec<Value>, Stop> + Send + 'a;
+
+/// What [`queue_message`] asks of the rest of the runtime.
+pub trait QueueHost {
+    /// This instance's identity.
+    fn me(&self) -> &str;
+    /// This instance's id, as 16 hex characters.
+    fn instance_id(&self) -> &str;
+    /// The clock, in unix seconds.
+    fn now(&self) -> i64;
+
+    /// The group, as stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, Stop>;
+
+    /// Whether a connection in the group is ending (`Store.auto_ending`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn auto_ending(&self, group_id: &str) -> Result<bool, Stop>;
+
+    /// An agent's message's hop, the ids it replies to and the task ones
+    /// among them (`_agent_refs`).
+    ///
+    /// # Errors
+    ///
+    /// Its refusal, or the store's.
+    fn agent_refs(
+        &self,
+        group_id: &str,
+        kind: &str,
+        body: &Json,
+        reply_to: Option<&[String]>,
+        addressee: Option<&[String]>,
+    ) -> Result<(i64, Vec<String>, Vec<String>), QueueError>;
+
+    /// The next per-instance inner `seq` (SPEC 7.2).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn next_seq(&self) -> Result<i64, Stop>;
+
+    /// Whether the message is a trigger of this instance's own
+    /// (`_own_trigger`).
+    fn own_trigger(&self, group_id: &str, inner: &Json) -> bool;
+
+    /// The safety policy's decision on the message
+    /// (`SafetyPolicy.outbound`).
+    fn outbound(
+        &self,
+        group_id: &str,
+        inner: &Json,
+        size: usize,
+        internal: bool,
+        grant: bool,
+        trigger: bool,
+    ) -> crate::policy::Decision;
+
+    /// Audit a refused message (no msg id).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn audit_refused(
+        &self,
+        group_id: &str,
+        kind: &str,
+        size: usize,
+        decision: &crate::policy::Decision,
+    ) -> Result<(), Stop>;
+
+    /// A new random message id.
+    fn new_msg_id(&self) -> String;
+
+    /// Run `f` as one transaction of the store.
+    ///
+    /// # Errors
+    ///
+    /// What `f` returned, or the store's.
+    fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Value>, Stop>;
+
+    /// Tell `events` once the caller has its answer (`_notify_soon`).
+    fn notify_soon(&self, events: Vec<Value>);
+
+    /// The human resumed the group: the loop guard starts again.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn reset_loop_guard(&self, group_id: &str) -> Result<(), Stop>;
+
+    /// Wake the outbox: a row was queued.
+    fn wake_outbox(&self);
+}
+
+/// Queue an application message (`Engine.queue_message`): its msg id and
+/// `queued`, or `held` when the group's `require_approval` holds it for
+/// the human.
+///
+/// # Errors
+///
+/// [`QueueError::Refused`] with the caller's answer, or the store's
+/// failure.
+#[allow(clippy::too_many_lines)] // one Python method, step for step
+pub fn queue_message<H: QueueHost + ?Sized>(
+    host: &H,
+    m: &Message,
+) -> Result<(String, &'static str), QueueError> {
+    let internal = m.internal || m.daemon_control;
+    // A leave notice and capabilities still go while a connection is
+    // ending; everything else waits, the Agent Card included.
+    let held = !(internal && UNHELD_KINDS.contains(&m.kind.as_str()));
+    let group = host
+        .group(&m.group_id)?
+        .filter(|g| g.status == "active")
+        .ok_or_else(|| refused("not_found", "no such active group"))?;
+    if held && host.auto_ending(&m.group_id)? {
+        return Err(refused(
+            "not_sent",
+            "nothing can be sent to this group right now",
+        ));
+    }
+    if m.kind == "control.close"
+        && group.policy.get("owner").and_then(Value::as_str) != Some(host.me())
+    {
+        // SPEC 7.3: every receiver drops another member's close.
+        return Err(refused("forbidden", "only the group's owner may close it"));
+    }
+    if let Some(addressee) = &m.addressee
+        && (addressee.is_empty()
+            || addressee.len() > MAX_ADDRESSEE
+            || addressee.iter().any(|a| !short_str(a)))
+    {
+        return Err(refused(
+            "bad_request",
+            &format!("addressee must list 1 to {MAX_ADDRESSEE} members"),
+        ));
+    }
+    check_kind(&m.kind, &m.origin, internal, m.floor_grant)?;
+    let mut body = with_instance(&m.kind, &m.body, m.instance.as_deref())?;
+    let (hop, refs, task_refs) = if m.daemon_control {
+        (0, Vec::new(), Vec::new())
+    } else if m.origin == "human" {
+        let refs: Vec<String> = m
+            .reply_to
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .take(MAX_REPLY_TO)
+            .collect();
+        (0, refs.clone(), refs)
+    } else {
+        host.agent_refs(
+            &group.group_id,
+            &m.kind,
+            &body,
+            m.reply_to.as_deref(),
+            m.addressee.as_deref(),
+        )?
+    };
+    // A control or cancel goes out in its schema's shape only; a card as
+    // built (a signature covers it).
+    if let Some(shaped) = crate::schemas::normalize_ordered(&m.kind, &body)
+        && m.kind != "a2a.agent_card"
+    {
+        body = shaped;
+    }
+    let to =
+        m.to.clone()
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| vec!["*".into()]);
+    let strings = |v: &[String]| Json::Array(v.iter().map(|s| Json::String(s.clone())).collect());
+    let mut inner = Json::Object(vec![
+        ("v".into(), Json::Number(0.into())),
+        ("seq".into(), Json::Number(host.next_seq()?.into())),
+        ("sender".into(), Json::String(host.me().into())),
+        (
+            "instance_id".into(),
+            Json::String(host.instance_id().into()),
+        ),
+        ("to".into(), strings(&to)),
+        ("hop".into(), Json::Number(hop.into())),
+        ("origin".into(), Json::String(m.origin.clone())),
+        ("kind".into(), Json::String(m.kind.clone())),
+        ("body".into(), body),
+    ]);
+    if !refs.is_empty() {
+        set(&mut inner, "reply_to", strings(&refs));
+    }
+    if let Some(addressee) = &m.addressee {
+        set(&mut inner, "addressee", strings(addressee));
+    }
+    let size = canonical(&inner).len();
+    let trigger = !task_refs.is_empty() && host.own_trigger(&group.group_id, &inner);
+    let decision = host.outbound(
+        &group.group_id,
+        &inner,
+        size,
+        internal,
+        m.floor_grant,
+        trigger,
+    );
+    if decision.verdict == crate::policy::Verdict::Drop {
+        host.audit_refused(&group.group_id, &m.kind, size, &decision)?;
+        let (code, text) = outbound_problem(&decision.reason);
+        return Err(refused(code, text));
+    }
+    let msg_id = host.new_msg_id();
+    let mut payload = Json::Object(vec![
+        ("inner".into(), inner.clone()),
+        ("msg_id".into(), Json::String(msg_id.clone())),
+    ]);
+    if m.kind == "control.floor" {
+        // This instance's own: taken when sealed.
+        set(&mut payload, "floor", Json::Bool(true));
+    }
+    let for_human = decision.verdict == crate::policy::Verdict::HoldForApproval;
+    let now = host.now();
+    let events = host.record(&mut |tx| {
+        tx.record_hop(&group.group_id, &msg_id, hop, now)?;
+        tx.record_task_links(&group, &msg_id, &m.kind, &inner, &task_refs)?;
+        tx.audit(&group.group_id, &msg_id, &m.kind, size, &decision)?;
+        if for_human {
+            return tx.hold(&group, &payload, size);
+        }
+        tx.enqueue("app", &group.group_id, &payload)?;
+        tx.transcribe(&group.group_id, &msg_id, &inner)?;
+        Ok(Vec::new())
+    })?;
+    if for_human {
+        host.notify_soon(events);
+        return Ok((msg_id, "held"));
+    }
+    host.wake_outbox();
+    if HUMAN_ONLY_KINDS.contains(&m.kind.as_str()) {
+        host.reset_loop_guard(&group.group_id)?;
+    }
+    Ok((msg_id, "queued"))
+}
+
+/// The longest id a message may name (`MAX_ID_LEN`), in characters.
+const MAX_ID_LEN: usize = 64;
+
+/// A short string, as `_short_str` checks one: 1 to [`MAX_ID_LEN`]
+/// characters.
+fn short_str(s: &str) -> bool {
+    (1..=MAX_ID_LEN).contains(&s.chars().count())
+
 #[cfg(test)]
 mod tests {
     use super::*;
