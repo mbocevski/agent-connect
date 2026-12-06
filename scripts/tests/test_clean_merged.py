@@ -159,7 +159,13 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
         "GIT_CONFIG_NOSYSTEM": "1",
         "FAKE_STATE": str(tmp_path / "state.json"),
         "FAKE_LOG": str(tmp_path / "gh.log"),
+        # A list of processes with nobody in it, so that what the script does
+        # with a worktree nobody is using can be tested on a machine without
+        # /proc (macOS), where it removes no worktree at all. The tests about a
+        # process in a worktree point it at the real /proc.
+        "AC_CLEAN_PROC": str(tmp_path / "no-processes"),
     }
+    (tmp_path / "no-processes").mkdir()
     origin = tmp_path / "origin.git"
     main = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=env, check=True)
@@ -549,7 +555,7 @@ def test_a_worktree_some_process_is_working_in_is_kept(repo: Repo, below: bool) 
         cwd.mkdir()
     sitting = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=cwd)
     try:
-        result = repo.run("--yes", "--mine", "feat-*")
+        result = repo.run("--yes", "--mine", "feat-*", AC_CLEAN_PROC="/proc")
     finally:
         sitting.kill()
         sitting.wait()
@@ -564,7 +570,21 @@ def test_once_the_process_has_gone_the_worktree_goes(repo: Repo) -> None:
     where = merged(repo, "feat-1")
     sitting = subprocess.Popen([sys.executable, "-c", "pass"], cwd=where)
     sitting.wait()
-    result = repo.run("--yes", "--mine", "feat-*")
+    result = repo.run("--yes", "--mine", "feat-*", AC_CLEAN_PROC="/proc")
+    assert result.returncode == 0, result.stderr
+    assert not where.exists()
+
+
+def test_without_being_told_otherwise_processes_are_read_from_proc() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'proc="${AC_CLEAN_PROC:-/proc}"' in text
+
+
+@needs_proc
+def test_on_this_machines_own_proc_a_worktree_nobody_is_in_goes(repo: Repo) -> None:
+    """With the real list of processes, none of which is in the worktree."""
+    where = merged(repo, "feat-1")
+    result = repo.run("--yes", "--mine", "feat-*", AC_CLEAN_PROC="/proc")
     assert result.returncode == 0, result.stderr
     assert not where.exists()
 
