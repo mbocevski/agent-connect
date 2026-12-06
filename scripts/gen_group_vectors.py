@@ -65,6 +65,7 @@ DATA_TABLES = (
     "sas_answered",
     "sas_sent",
     "sas_warnings",
+    "succession_votes",
     "auto_connections",
     "inbox",
     "held",
