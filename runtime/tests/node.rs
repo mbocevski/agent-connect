@@ -1061,6 +1061,17 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .await
         .unwrap();
     assert_eq!(node.acks_sent(), 3);
+    // Settling a group that ended deletes it from the core.
+    agentconnect_runtime::settle::Settle::delete_group(&node, &gid).unwrap();
+    assert!(
+        databases
+            .client()
+            .lock()
+            .unwrap()
+            .load_group(&gid)
+            .unwrap()
+            .is_none()
+    );
     let rows = databases
         .store()
         .transaction(|tx| tx.query("SELECT sender, msg_id, group_id, state FROM inbox", &[]))
@@ -1179,7 +1190,7 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
 #[tokio::test]
 async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     use agentconnect_runtime::platform::{SqlValue, Storage as _};
-    use agentconnect_runtime::receive::{CoreRefusal, Dispatching, Finishing, Grouping};
+    use agentconnect_runtime::receive::{CoreRefusal, Dispatching, Finishing, Grouping, Handling};
 
     let (dir, keys) = fixture();
     let clock = clock();
@@ -1247,6 +1258,28 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     // Nothing journalled under the key: consuming it is a no-op.
     Finishing::consume(&node, &env("m-x", &group)).unwrap();
     Finishing::refresh(&node, &group);
+    // The core's checks found an envelope malformed: reported for the
+    // group it names, then acked.
+    Grouping::malformed(&node, &env("m-bad", &group), "ct")
+        .await
+        .unwrap();
+    assert_eq!(node.acks_sent(), 3);
+    assert_eq!(
+        sql(
+            "SELECT data FROM events WHERE type = 'relay_misbehaviour' AND group_id = ?",
+            &[SqlValue::Text(group.clone())],
+        ),
+        [vec![SqlValue::Text(
+            r#"{"reason": "malformed_envelope", "problem": "ct"}"#.into()
+        )]]
+    );
+    // A group whose row went after the message was routed to it: retried.
+    let gone = agentconnect_core::encoding::b64(b"a group gone");
+    let retried = Handling::group_message(&node, &gone, &env("m-gone", &gone))
+        .await
+        .unwrap_err();
+    assert_eq!(retried.kind, agentconnect_runtime::inbound::Kind::Transient);
+    assert_eq!(node.acks_sent(), 3);
     drop(databases);
     node.stop().await;
     // A stopped node can't reach its core: transient, so retried.
