@@ -258,6 +258,7 @@ code = ["testdata/*.json"]
 # and keep on disk (ADR-011), not what goes on the wire.
 exclude = [
     "testdata/MANIFEST.json",
+    "testdata/manifest.d/*",
     "testdata/runtime-*.json",
     "testdata/data-dir.json",
     "testdata/store-schema.json",

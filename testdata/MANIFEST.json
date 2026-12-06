@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Cross-language contract data. Every file in this directory must be listed here, with the suites that must consume it. Checked by scripts/check_manifest.py (just contract).",
+  "description": "Cross-language contract data. Every file in this directory must have an entry, here or in a sidecar under manifest.d/, with the suites that must consume it. Checked by scripts/check_manifest.py (just contract).",
   "files": {
     "a2a-parts.json": {
       "description": "Valid and malformed A2A v1.0 parts, SPEC sections 7.2 and 10.2. The daemon (agentconnect.limits) and the SDK (agentconnect_sdk.models) must classify every entry the same way. Hand-written.",

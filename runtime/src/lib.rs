@@ -6,40 +6,8 @@
 //! needs from its host comes through the [`platform`] traits, each with a
 //! test implementation and, where it is thin, a native one.
 //!
-//! Ported so far (ADR-011, phase 1), each with the Python module's tests:
-//!
-//! - [`backoff`]: exponential backoff with jitter (`agentconnect.backoff`)
-//! - [`identity`]: the identity, its instance and the database key, from
-//!   the keystore (`agentconnect.identity`)
-//! - [`limits`]: the SPEC §10.2 endpoint limits and the §7.2 kind, part and
-//!   depth checks (`agentconnect.limits`)
-//! - [`policy`]: the safety policy's settings and decisions (SPEC §10),
-//!   with the store left out (`agentconnect.policy`)
-//! - [`relay`]: the relay client, its WebSocket session and signed REST
-//!   calls (`agentconnect.relay`), over [`platform::Transport`];
-//!   [`platform::NativeTransport`] is the native one
-//! - [`schemas`]: the schemas of the kinds that carry no content: controls,
-//!   Agent Cards and task cancellations (`agentconnect.schemas`)
-//!
-//! The engine's records (phase 2): [`store`] reads and writes the Python
-//! store's tables through the storage seam, typed, one table at a time as
-//! each path is ported.
-//!
-//! Discovery (phase 2f): [`directory`], the requests to a pinned directory
-//! and what its answers mean (`agentconnect.directory_client`);
-//! [`ownerfile`], the checks on an answer from a host that untrusted text
-//! names (`agentconnect.ownerfile`); and [`listing`], the human's listing
-//! drafts and their preview (`agentconnect.runtime.listing`), with the API
-//! errors they answer with ([`errors`]); and [`owner_domains`], the door
-//! owner's verdicts on an owner-domain claim
-//! (`agentconnect.runtime.owner_domains`).
-//!
-//! And the native storage (phase 1b): [`data_dir`] opens a data directory
-//! the Python runtime made, both databases under the same keys, with no
-//! migration; [`platform::SqlCipherStorage`] is the daemon database behind
-//! the [`platform::Storage`] seam. `tests/data_dir.rs` opens
-//! `testdata/data-dir/`, which `scripts/gen_data_dir_fixture.py` makes with
-//! the Python runtime.
+//! It is ported path by path (ADR-011). Each module's own documentation says
+//! what of the Python runtime it ports; the module list below is the index.
 //!
 //! "The same behaviour" is checked, not only asserted: the Python modules
 //! write their answers for seeded random and edge inputs to
@@ -86,6 +54,7 @@
 #![recursion_limit = "256"]
 
 pub mod backoff;
+pub mod commit;
 pub mod config;
 #[cfg(feature = "native")]
 pub mod data_dir;
@@ -96,14 +65,27 @@ pub mod effects;
 pub mod emit;
 pub mod envelope;
 pub mod errors;
+pub mod evaluation;
 pub mod expire;
+pub mod floor;
+pub mod frame;
+pub mod groups;
+pub mod held;
 pub mod identity;
 pub mod inbound;
+pub mod introductions;
+pub mod joins;
 pub mod journal;
+pub mod knocks;
+pub mod ledger;
 pub mod limits;
 pub mod listing;
+pub mod log;
 pub mod make;
+#[cfg(feature = "native")]
+pub mod node;
 pub mod notify;
+pub mod outbox;
 pub mod owner_domains;
 pub mod ownerfile;
 pub mod platform;
@@ -113,7 +95,14 @@ pub mod receive;
 pub mod relay;
 pub mod retention;
 pub mod runner;
+pub mod sas;
 pub mod schemas;
+pub mod send;
 pub mod settle;
 pub mod store;
+pub mod tier;
+pub mod tokens;
+pub mod trust;
 pub mod violations;
+pub mod welcome;
+pub mod worker;
