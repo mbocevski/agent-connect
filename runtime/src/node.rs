@@ -35,6 +35,7 @@ mod event;
 mod events;
 mod inbound;
 mod route;
+mod tx;
 
 /// The supervisor's backoff after a worker ended, 1 s up to 60 s
 /// (`Engine._supervised`).
