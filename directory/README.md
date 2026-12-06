@@ -148,7 +148,9 @@ commit, `unknown` for a build that wasn't given one.
 and the MCP library at `error` (its warnings quote request headers),
 whatever `RUST_LOG` says: at `trace`, `axum::serve` would log client
 addresses. Colours are used only when stdout is a terminal. Rate-limit
-windows live in memory, are never logged, and are capped in number.
+windows live in memory, are never logged, and are capped in number. A panic
+is logged as one `panic` error with its thread, file and line, never its
+message, which can quote data.
 
 ### Connection limits
 
