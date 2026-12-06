@@ -103,12 +103,12 @@ fn cap_reached(
     }
     // Every rule's approvals in the day, removed rules' included: no rule
     // disabled, removed or made anew gets the ceiling back.
-    if rules::all_uses_since(tx, now - DAY)? >= DAILY_CONNECTIONS_CEILING {
+    if rules::all_uses_since(tx, now.saturating_sub(DAY))? >= DAILY_CONNECTIONS_CEILING {
         return Ok(Some("daily_ceiling"));
     }
     let caps = Value::from(&rule.caps);
     for (name, window) in [("new_per_hour", HOUR), ("new_per_day", DAY)] {
-        if rules::uses_since(tx, &rule.name, now - window)? >= cap(&caps, name)? {
+        if rules::uses_since(tx, &rule.name, now.saturating_sub(window))? >= cap(&caps, name)? {
             return Ok(Some(name));
         }
     }
@@ -195,7 +195,13 @@ pub fn decide(
         let mut reached = cap_reached(tx, rule, now)?;
         if reached.is_none()
             && rule.kind == trust::OPEN.name
-            && rules::open_identity_seen(tx, &rule.name, &request.identity, now - DAY, fresh)?
+            && rules::open_identity_seen(
+                tx,
+                &rule.name,
+                &request.identity,
+                now.saturating_sub(DAY),
+                fresh,
+            )?
         {
             // One new connection per identity a day.
             reached = Some("per_identity");

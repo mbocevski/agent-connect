@@ -592,7 +592,45 @@ def checks_vectors(rng: random.Random) -> dict[str, Any]:
         except ApiError as err:
             case["error"] = _error(err)
         kinds.append(case)
-    return {"profiles": profiles, "purposes": purposes, "rules": rules, "kinds": kinds}
+    return {
+        "profiles": profiles,
+        "purposes": purposes,
+        "rules": rules,
+        "kinds": kinds,
+        "lifetimes": _lifetime_cases(),
+    }
+
+
+def _lifetime_cases() -> list[dict[str, Any]]:
+    """A stored lifetime that isn't an integer, read as Python's int() reads
+    it, or refused: never as no lifetime. Drawing nothing."""
+    lifetimes = []
+    for raw in (
+        600,
+        "600",
+        " +600 ",
+        "6_00",
+        "-60",
+        600.9,
+        -5.5,
+        True,
+        False,
+        None,
+        "x",
+        "6__0",
+        "",
+        [600],
+        {"a": 1},
+    ):
+        for profile in ("standard", "restricted"):
+            rule = {"caps": {"lifetime_secs": raw}, "profile": profile}
+            case: dict[str, Any] = {"rule": rule}
+            try:
+                case["lifetime"] = trust._lifetime(rule)
+            except (TypeError, ValueError):
+                case["error"] = True
+            lifetimes.append(case)
+    return lifetimes
 
 
 def widens_vectors(rng: random.Random) -> list[dict[str, Any]]:
