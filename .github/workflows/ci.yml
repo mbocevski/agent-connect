@@ -435,6 +435,7 @@ jobs:
   # thing its job caught in the train's scripts. They run here, in the official
   # bash 3.2 image, and are skipped on macOS, where their hundreds of process
   # starts were a third of that job's Python time (scripts/train-tests-bash32.sh).
+  # The suite lock's tests run here too: macOS has no flock for them.
   # Always runs, and `ci-ok` waits for it: the coverage is required, not just
   # present. The checkout is mounted read-only and the container gets no token.
   train-tests:

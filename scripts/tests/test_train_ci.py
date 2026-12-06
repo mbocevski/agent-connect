@@ -89,6 +89,10 @@ def test_mains_gate_judges_a_train_branch() -> None:
 
 SCRIPTS = WORKFLOWS.parents[1] / "scripts"
 TRAIN_TESTS = ("test_merge_train.py", "test_merge_train_direct.py", "test_merge_train_batch.py")
+# The suite lock's script is written for bash 3.2 as well. Its tests run on
+# macOS too, but nearly all of them need `flock`, which macOS doesn't have.
+LOCK_TESTS = ("test_suite_lock.py",)
+TOOLS = ("git", "jq", "bash", "python3", "uv", "flock")
 
 
 def _jobs() -> dict[str, str]:
@@ -132,10 +136,12 @@ def test_the_image_is_the_official_bash_3_2_pinned_by_digest() -> None:
     assert re.fullmatch(r"bash:3\.2\.\d+@sha256:[0-9a-f]{64}", image)
 
 
-def test_the_script_runs_exactly_the_three_train_test_files_and_checks_the_bash() -> None:
+def test_the_script_runs_exactly_the_train_and_lock_test_files_and_checks_the_bash() -> None:
     text = (SCRIPTS / "train-tests-bash32.sh").read_text(encoding="utf-8")
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    assert sorted(re.findall(r"scripts/tests/(test_\w+\.py)", code)) == sorted(TRAIN_TESTS)
+    assert sorted(re.findall(r"scripts/tests/(test_\w+\.py)", code)) == sorted(
+        TRAIN_TESTS + LOCK_TESTS
+    )
     assert "set -eu" in code
     assert "3.2.*)" in code
     # After pytest, and not replaced by it: the report decides.
@@ -149,7 +155,7 @@ def _run_the_script(tmp_path: Path, without: str | None = None) -> subprocess.Co
     """The script on this machine, with only the tools it names on PATH, less one."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool in ("git", "jq", "bash", "python3", "uv", "dirname", "mktemp"):
+    for tool in (*TOOLS, "dirname", "mktemp"):
         target = shutil.which(tool)
         assert target is not None, tool
         if tool != without:
@@ -166,16 +172,17 @@ def _run_the_script(tmp_path: Path, without: str | None = None) -> subprocess.Co
 
 
 needs_the_tools = pytest.mark.skipif(
-    not all(shutil.which(t) for t in ("git", "jq", "bash", "python3", "uv", "sh")),
-    reason="needs git, jq, bash, python3, uv and sh",
+    not all(shutil.which(t) for t in (*TOOLS, "sh")),
+    reason="needs git, jq, bash, python3, uv, flock and sh",
 )
 
 
 @needs_the_tools
-@pytest.mark.parametrize("tool", ["git", "jq", "bash", "python3", "uv"])
+@pytest.mark.parametrize("tool", TOOLS)
 def test_a_missing_tool_fails_the_job_before_any_test_is_skipped(tmp_path: Path, tool: str) -> None:
-    """Without one of them the three test files skip every test, pytest exits 0,
-    and the required check would be green with nothing run."""
+    """Without one of them a test file skips its tests, pytest exits 0, and the
+    required check would be green with those not run. `flock` is among them:
+    the lock's tests skip themselves without it."""
     result = _run_the_script(tmp_path, without=tool)
     assert result.returncode == 1
     assert f"train-tests: {tool} is missing" in result.stderr
@@ -197,7 +204,7 @@ def test_a_bash_that_isnt_3_2_fails_the_job_before_any_test_runs(tmp_path: Path)
     assert "passed" not in result.stdout
 
 
-def test_the_three_files_are_skipped_on_macos_and_nothing_else_is() -> None:
+def test_the_three_train_files_are_skipped_on_macos_and_nothing_else_is() -> None:
     tests = SCRIPTS / "tests"
     skipping = sorted(
         path.name
@@ -205,3 +212,12 @@ def test_the_three_files_are_skipped_on_macos_and_nothing_else_is() -> None:
         if re.search(r"skipif\(\s*sys\.platform == \"darwin\"", path.read_text(encoding="utf-8"))
     )
     assert skipping == sorted(TRAIN_TESTS)
+
+
+def test_the_lock_tests_that_the_job_runs_skip_themselves_without_flock() -> None:
+    """Why the job insists on `flock`: this is the skip it must never meet."""
+    for name in LOCK_TESTS:
+        text = (SCRIPTS / "tests" / name).read_text(encoding="utf-8")
+        assert re.search(
+            r"skipif\(\s*not all\(shutil\.which\(tool\) for tool in \(\"bash\", \"flock\"\)\)", text
+        )
