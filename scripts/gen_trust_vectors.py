@@ -1959,13 +1959,31 @@ def _svc_create_and_checks(s: ServiceScenario) -> None:
         fields={"from": [S_INTRO]},
         caps={**caps, "new_per_hour": 70, "new_per_day": 70},
     )
-    # The others take 20: 60 more is the ceiling exactly, and allowed.
+    # The others take 20: 61 more is one past the ceiling, refused; 60 is
+    # the ceiling exactly, and allowed.
+    s.create(
+        "over",
+        "introductions",
+        fields={"from": [S_INTRO]},
+        caps={**caps, "new_per_hour": 61, "new_per_day": 61},
+    )
     s.create(
         "fits",
         "introductions",
         fields={"from": [S_INTRO]},
         caps={**caps, "new_per_hour": 60, "new_per_day": 60},
     )
+    # A disabled rule's caps don't count: with "fits" off, 60 more fits
+    # again; enabling "fits" then would take the total past the ceiling.
+    s.disable("fits")
+    s.create(
+        "again",
+        "introductions",
+        fields={"from": [S_INTRO]},
+        caps={**caps, "new_per_hour": 60, "new_per_day": 60},
+    )
+    enable = {"action": "enable", "name": "fits"}
+    s.commit({**enable, "hash": s.preview(enable)})
     s.call("list", {}, s.svc.list)
     s.call("get", {"name": "pinned"}, lambda: s.svc.get("pinned"))
     s.call("get", {"name": "nope"}, lambda: s.svc.get("nope"))
