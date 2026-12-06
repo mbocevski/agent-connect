@@ -9,20 +9,83 @@ bound to the head that was checked, with an empty body.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "merge.sh"
-pytestmark = pytest.mark.skipif(
-    not all(shutil.which(t) for t in ("git", "jq", "bash")), reason="needs git, jq and bash"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not all(shutil.which(t) for t in ("git", "jq", "bash")), reason="needs git, jq and bash"
+    ),
+    # The limit is for a test's own work, not for the fixture below, which may
+    # have a Python environment to build.
+    pytest.mark.timeout(func_only=True),
+]
+
+# The script checks a PR's title and body with `uv run --frozen python
+# scripts/hygiene.py`, from the repository. In a checkout without a Python
+# environment the first such call builds one, the native module included, which
+# takes longer than a test may: the first tests to get there timed out, and the
+# build they were killed in could be left half done. So the environment is built
+# before any test here runs, once for the whole run however many workers it has,
+# and a build that fails says what to run instead of timing tests out.
+BUILD_HINT = "run `uv sync --all-packages` in this checkout, then run the tests again"
+
+
+def _environment_problem(repo: Path = REPO, uv: str = "uv") -> str:
+    """Build the project's environment as the script's `uv run` would; why that
+    failed, or the empty string."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        done = subprocess.run(
+            [uv, "run", "--frozen", "python", "-c", "pass"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=1800,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"the project's Python environment could not be built ({error}): {BUILD_HINT}"
+    if done.returncode != 0:
+        last = (done.stderr.strip().splitlines() or ["no output"])[-1]
+        return f"the project's Python environment could not be built (uv: {last}): {BUILD_HINT}"
+    return ""
+
+
+def _once_for_the_run(shared: Path, build: Callable[[], str]) -> str:
+    """What `build` returned, calling it at most once among every process that
+    names the same directory: the first one in builds, the others wait and read."""
+    result = shared / "merge-tests-environment.result"
+    with (shared / "merge-tests-environment.lock").open("w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not result.exists():
+            result.write_text(build(), encoding="utf-8")
+        return result.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def project_environment(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    base = tmp_path_factory.getbasetemp()
+    # Under xdist each worker has a directory of its own inside the run's.
+    shared = base.parent if hasattr(request.config, "workerinput") else base
+    problem = _once_for_the_run(shared, _environment_problem)
+    if problem:
+        pytest.fail(problem, pytrace=False)
+
 
 FAKE_GH = """#!/usr/bin/env bash
 case "$1 $2" in
@@ -632,3 +695,77 @@ def test_main_is_never_deleted_even_when_it_isnt_the_base(tmp_path: Path) -> Non
 
 def test_on_its_own_the_function_leaves_a_forks_branch(tmp_path: Path) -> None:
     assert _delete_merged_branch(tmp_path, "feat/x", "main", fork=True) == ""
+
+
+# -- the environment the script's hygiene check runs in -------------------------------
+
+
+def test_the_environment_is_built_once_however_many_ask(tmp_path: Path) -> None:
+    built: list[int] = []
+
+    def build() -> str:
+        built.append(1)
+        return ""
+
+    assert [_once_for_the_run(tmp_path, build) for _ in range(5)] == [""] * 5
+    assert len(built) == 1
+
+
+def test_a_build_that_failed_is_not_tried_again_and_everyone_hears_why(tmp_path: Path) -> None:
+    built: list[int] = []
+
+    def build() -> str:
+        built.append(1)
+        return "it broke"
+
+    assert [_once_for_the_run(tmp_path, build) for _ in range(3)] == ["it broke"] * 3
+    assert len(built) == 1
+
+
+def test_processes_that_ask_at_the_same_time_build_once(tmp_path: Path) -> None:
+    """As xdist's workers do: each its own process, all at the start of the run."""
+    count = tmp_path / "builds.txt"
+    program = (
+        "import sys, importlib.util, pathlib\n"
+        f"spec = importlib.util.spec_from_file_location('m', {str(Path(__file__))!r})\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "def build():\n"
+        f"    with open({str(count)!r}, 'a') as f: f.write('x')\n"
+        "    import time; time.sleep(0.3)\n"
+        "    return ''\n"
+        f"print(repr(m._once_for_the_run(pathlib.Path({str(tmp_path)!r}), build)))\n"
+    )
+    running = [
+        subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True)
+        for _ in range(4)
+    ]
+    assert [process.communicate(timeout=8)[0].strip() for process in running] == ["''"] * 4
+    assert count.read_text(encoding="utf-8") == "x"
+
+
+def test_a_build_that_fails_says_what_to_run(tmp_path: Path) -> None:
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\necho 'error: failed to build agentconnect-core' >&2\nexit 2\n")
+    uv.chmod(0o755)
+    problem = _environment_problem(tmp_path, str(uv))
+    assert "could not be built" in problem
+    assert "failed to build agentconnect-core" in problem
+    assert "run `uv sync --all-packages`" in problem
+
+
+def test_a_uv_that_isnt_there_says_what_to_run_too(tmp_path: Path) -> None:
+    problem = _environment_problem(tmp_path, str(tmp_path / "no-such-uv"))
+    assert "could not be built" in problem
+    assert "run `uv sync --all-packages`" in problem
+
+
+def test_a_build_that_works_is_no_problem(tmp_path: Path) -> None:
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\nexit 0\n")
+    uv.chmod(0o755)
+    assert _environment_problem(tmp_path, str(uv)) == ""
+
+
+def test_the_time_limit_here_is_for_the_tests_not_for_building_the_environment() -> None:
+    text = Path(__file__).read_text(encoding="utf-8")
+    assert "pytest.mark.timeout(func_only=True)" in text
