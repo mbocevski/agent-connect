@@ -10,8 +10,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use agentconnect_runtime::groups::{
-    CoreRefusal, GroupError, InviteHost, MemberHost, PolicyHost, Revoked, follow_policy, refresh,
-    trust_state,
+    CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, PolicyHost, Revoked,
+    after_commit, follow_policy, on_removed, refresh, trust_state,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::invites::InviteRow;
@@ -30,10 +30,17 @@ fn load_text(v: &Value) -> Json {
     pyjson::loads(v.as_str().unwrap().as_bytes(), 64).unwrap()
 }
 
+const START: i64 = 1_735_689_600;
+
 struct Host<'a> {
     case: &'a Value,
     kv: Mutex<Vec<(String, String)>>,
     calls: Mutex<Vec<String>>,
+    auto_reads: Mutex<usize>,
+}
+
+fn py(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
 }
 
 impl Host<'_> {
@@ -58,7 +65,7 @@ impl PolicyHost for Host<'_> {
             purpose: String::new(),
             policy: json!({}),
             adapter: String::new(),
-            status: "active".into(),
+            status: self.case["status"].as_str().unwrap_or("active").into(),
             out_of_sync: self.case["out_of_sync"].as_bool().unwrap(),
             out_of_sync_reason: None,
             epoch,
@@ -66,7 +73,7 @@ impl PolicyHost for Host<'_> {
             last_own_commit_at: 0,
             msgs_since_commit: 0,
             hidden: false,
-            origin: None,
+            origin: self.case.get("origin").filter(|o| !o.is_null()).cloned(),
             adapters: None,
             tier: false,
         }))
@@ -135,7 +142,7 @@ impl PolicyHost for Host<'_> {
 
 impl InviteHost for Host<'_> {
     fn now(&self) -> i64 {
-        0
+        START
     }
 
     fn invites(&self, status: &str) -> Result<Vec<InviteRow>, GroupError> {
@@ -312,7 +319,15 @@ impl MemberHost for Host<'_> {
 
     fn auto_connections(&self, group_id: &str) -> Result<Vec<(String, Json)>, GroupError> {
         self.call(format!("auto_connections:{group_id}"));
-        Ok(self.case["auto"]
+        // The connections before the commit, then after it.
+        let mut reads = self.auto_reads.lock().unwrap();
+        *reads += 1;
+        let key = if *reads > 1 && self.case.get("auto_after").is_some() {
+            "auto_after"
+        } else {
+            "auto"
+        };
+        Ok(self.case[key]
             .as_object()
             .unwrap()
             .iter()
@@ -322,7 +337,7 @@ impl MemberHost for Host<'_> {
 
     fn outbox(&self) -> Result<Vec<OutboxRow>, GroupError> {
         self.call("outbox".into());
-        Ok(self.case["outbox"]
+        let mut rows: Vec<OutboxRow> = self.case["outbox"]
             .as_array()
             .unwrap()
             .iter()
@@ -334,11 +349,223 @@ impl MemberHost for Host<'_> {
                 payload: load(&r["payload"]),
                 state: "queued".into(),
             })
-            .collect())
+            .collect();
+        if self.case["proposal"].as_bool() == Some(true) {
+            rows.push(OutboxRow {
+                seq: 99,
+                kind: "proposal".into(),
+                group_id: Some(self.case["group_id"].as_str().unwrap().into()),
+                payload: Json::Object(Vec::new()),
+                state: "queued".into(),
+            });
+        }
+        Ok(rows)
     }
 
     fn cleanup_departed_roles(&self) -> bool {
         self.case["cleanup"].as_bool().unwrap()
+    }
+}
+
+impl FollowupHost for Host<'_> {
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        cause: Option<&'a str>,
+        data: Json,
+    ) -> Followup<'a> {
+        self.call(format!(
+            "emit:{group_id}:{kind}:{}:{}",
+            cause.unwrap_or("None"),
+            pyjson::dumps(&data)
+        ));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn forks_others(&self, group_id: &str) -> Result<Json, GroupError> {
+        self.call(format!("forks_others:{group_id}"));
+        Ok(Json::Null)
+    }
+
+    fn forks_after_commit(
+        &self,
+        group_id: &str,
+        epoch: i64,
+        own: bool,
+        _: &Json,
+    ) -> Result<(), GroupError> {
+        self.call(format!("forks_after_commit:{group_id}:{epoch}:{}", py(own)));
+        Ok(())
+    }
+
+    fn instances_gone(&self, group_id: &str, removed: &[Json]) -> Result<Vec<Value>, GroupError> {
+        self.call(format!(
+            "instances_gone:{group_id}:{}",
+            pyjson::dumps(&Json::Array(removed.to_vec()))
+        ));
+        Ok(Vec::new())
+    }
+
+    fn send_card<'a>(&'a self, group_id: &'a str, to: Vec<String>) -> Followup<'a> {
+        self.call(format!(
+            "send_card:{group_id}:{}",
+            pyjson::dumps(&Json::Array(to.into_iter().map(Json::String).collect()))
+        ));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn succession_after_commit<'a>(&'a self, group_id: &'a str, _: &'a Json) -> Followup<'a> {
+        self.call(format!("succession_after_commit:{group_id}"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn floor_after_commit<'a>(
+        &'a self,
+        group_id: &'a str,
+        _: &'a Json,
+        joined: &'a [String],
+    ) -> Followup<'a> {
+        self.call(format!("floor_after_commit:{group_id}:{}", strings(joined)));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn freshness_after_commit<'a>(
+        &'a self,
+        group_id: &'a str,
+        _: &'a Json,
+        joined: &'a [String],
+    ) -> Followup<'a> {
+        self.call(format!(
+            "freshness_after_commit:{group_id}:{}",
+            strings(joined)
+        ));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn sas_on_epoch_changed(&self, group_id: &str, committer: &str) -> Result<(), GroupError> {
+        self.call(format!("sas_on_epoch_changed:{group_id}:{committer}"));
+        Ok(())
+    }
+
+    fn drop_group_holds<'a>(&'a self, group_id: &'a str) -> Followup<'a> {
+        self.call(format!("drop_group_holds:{group_id}"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_group_data(&self, group_id: &str) -> Result<(), GroupError> {
+        self.call(format!("delete_group_data:{group_id}"));
+        Ok(())
+    }
+
+    fn forget_group_later(&self, _: &str) {
+        self.call("defer:forget".into());
+    }
+
+    fn enqueue(
+        &self,
+        kind: &str,
+        group_id: Option<&str>,
+        payload: &Json,
+    ) -> Result<(), GroupError> {
+        self.call(format!(
+            "enqueue:{kind}:{}:{}",
+            group_id.unwrap_or("None"),
+            pyjson::dumps(payload)
+        ));
+        Ok(())
+    }
+
+    fn new_msg_id(&self) -> String {
+        "d1".into()
+    }
+
+    fn pending_leaves(&self, group_id: &str) -> Result<Vec<Json>, GroupError> {
+        self.call(format!("pending_leaves:{group_id}"));
+        Ok(self.case["pending_leaves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| load(&json!({"leaf_index": n})))
+            .collect())
+    }
+
+    fn registering_invites(&self) -> Result<Vec<InviteRow>, GroupError> {
+        Ok(Vec::new())
+    }
+
+    fn pending_approval(&self, _: &str) -> Result<bool, GroupError> {
+        self.call("approvals:pending".into());
+        Ok(self.case["approvals"].as_bool().unwrap())
+    }
+}
+
+fn strings(v: &[String]) -> String {
+    pyjson::dumps(&Json::Array(v.iter().cloned().map(Json::String).collect()))
+}
+
+fn host_for<'a>(case: &'a Value) -> Host<'a> {
+    let mut kv: Vec<(String, String)> = case["kv"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+        .collect();
+    if let Some(blocked) = case.get("leave_blocked").and_then(Value::as_str) {
+        let gid = case["group_id"].as_str().unwrap();
+        kv.push((format!("leave_blocked/{gid}"), blocked.into()));
+        kv.push((format!("leaving_since/{gid}"), "7".into()));
+    }
+    Host {
+        case,
+        kv: Mutex::new(kv),
+        calls: Mutex::default(),
+        auto_reads: Mutex::new(0),
+    }
+}
+
+fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+#[test]
+fn a_commit_and_a_removal_are_followed_as_the_python_does() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-followup.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 95);
+    for (i, c) in cases.iter().enumerate() {
+        let case = &c["case"];
+        let host = host_for(case);
+        let gid = case["group_id"].as_str().unwrap();
+        let summary = load_text(&case["summary"]);
+        if case["op"] == "after_commit" {
+            let env = case.get("env").filter(|e| !e.is_null()).map(load);
+            block_on(after_commit(
+                &host,
+                gid,
+                &summary,
+                env.as_ref(),
+                case["own"].as_bool().unwrap(),
+            ))
+        } else {
+            block_on(on_removed(
+                &host,
+                gid,
+                &summary,
+                case["legacy"].as_bool().unwrap(),
+            ))
+        }
+        .unwrap();
+        assert_eq!(
+            json!(host.calls.lock().unwrap().clone()),
+            c["calls"],
+            "case {i}: {case}"
+        );
     }
 }
 
@@ -350,17 +577,7 @@ fn member_state_follows_a_commit_as_the_python_does() {
     assert!(cases.len() >= 200);
     for (i, c) in cases.iter().enumerate() {
         let case = &c["case"];
-        let kv = case["kv"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
-            .collect();
-        let host = Host {
-            case,
-            kv: Mutex::new(kv),
-            calls: Mutex::default(),
-        };
+        let host = host_for(case);
         let gid = case["group_id"].as_str().unwrap();
         let ended = match case["op"].as_str().unwrap() {
             "refresh" => refresh(&host, gid).map(|()| "null".to_owned()),
