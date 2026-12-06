@@ -239,3 +239,34 @@ fn a_withdrawn_mark_reads_back_and_nothing_else_does() {
     assert_eq!(knocks::knock_withdrawn(&row), Some("rule_disabled"));
     assert_eq!(Decision::default().expect, ["pending"]);
 }
+
+/// A stored knock that is text, not bytes (a row this runtime wouldn't
+/// write), is an error, never read as a knock.
+#[test]
+fn a_knock_stored_as_text_is_an_error() {
+    let (_dir, store) = open();
+    let row = KnockRequestRow {
+        request_id: "kn-text".into(),
+        knock_id: "k-text".into(),
+        door_id: "door-a".into(),
+        directory: "directory.example.org".into(),
+        name: "alice".into(),
+        identity: "ac:v0:alice".into(),
+        mailbox_id: "mb-0".into(),
+        kp_ref: "kp-0".into(),
+        status: "pending".into(),
+        ..KnockRequestRow::default()
+    };
+    store
+        .transaction(|tx| {
+            knocks::add(tx, &row, &[7; 24])?;
+            assert_eq!(knocks::secret(tx, "kn-text")?, Some(vec![7; 24]));
+            tx.execute(
+                "UPDATE knock_requests SET knock = 'text' WHERE request_id = ?",
+                &[SqlValue::Text("kn-text".into())],
+            )?;
+            assert!(knocks::secret(tx, "kn-text").is_err());
+            Ok(())
+        })
+        .unwrap();
+}
