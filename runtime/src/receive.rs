@@ -265,6 +265,230 @@ pub fn refused(kind: Option<&str>, group_id: &str, epoch: u64) -> Refused {
     Refused::Rejected
 }
 
+/// What acting on a routed envelope needs from the runtime: the calls
+/// `Engine._handle_env_inner` makes once [`route`] decided.
+pub trait Handling: Lookups + Sync {
+    /// Drop a malformed envelope, for `problem` (`_malformed`).
+    fn malformed<'a>(
+        &'a self,
+        env: &'a Value,
+        problem: &'static str,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Finish what follows a recorded message (`_settle_recorded`).
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()>;
+
+    /// Ack a message recorded in `state` ([`ack_recorded`]).
+    fn ack_recorded<'a>(&'a self, env: &'a Value, state: &'a str) -> BoxFuture<'a, ()>;
+
+    /// Ack the relay's copy.
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
+
+    /// A knock for one of this runtime's doors (`knocks.on_knock`).
+    fn knock<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// A join request for one of this runtime's invites
+    /// (`_on_join_request`, which records its inbox row).
+    fn join_request<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// A Welcome (`_on_welcome_env`).
+    fn welcome<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Keep a message for a group this runtime is joining (`_park`).
+    fn park(&self, group_id: &str, env: &Value);
+
+    /// A message of an active group (`_on_group_message`, [`on_group_message`]).
+    fn group_message<'a>(
+        &'a self,
+        group_id: &'a str,
+        env: &'a Value,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+}
+
+/// Act on a delivered envelope as `Engine._handle_env_inner` does: route it
+/// ([`route`]), then malformed, recorded already (settled and acked again),
+/// a knock, a join request (then acked), a Welcome, parked, a group's, or
+/// dropped (acked, with no inbox row: nothing checked its sender).
+///
+/// # Errors
+///
+/// The failure of what it was handed to.
+pub async fn handle_env<H: Handling>(h: &H, env: &Value) -> Result<(), Failure> {
+    match route(env, h) {
+        Route::Malformed(problem) => h.malformed(env, problem).await,
+        Route::Recorded(state) => {
+            h.settle_recorded(env).await;
+            h.ack_recorded(env, &state).await;
+            let msg = crate::log::hid_str(text(env, "msg_id"));
+            tracing::debug!(msg = %msg, "duplicate_ignored");
+            Ok(())
+        }
+        Route::Knock => h.knock(env).await,
+        Route::JoinRequest => {
+            h.join_request(env).await?;
+            h.ack(text(env, "msg_id").unwrap_or_default()).await;
+            Ok(())
+        }
+        Route::Welcome => h.welcome(env).await,
+        Route::Park(group_id) => {
+            h.park(&group_id, env);
+            Ok(())
+        }
+        Route::Group(group_id) => h.group_message(&group_id, env).await,
+        Route::Dropped => {
+            h.ack(text(env, "msg_id").unwrap_or_default()).await;
+            Ok(())
+        }
+    }
+}
+
+/// How the core refused a message it was given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreRefusal {
+    /// The refusal's kind, if the core gave one (`sender_mismatch`, ...).
+    pub kind: Option<String>,
+}
+
+/// What a group message's way to the core needs from the runtime: the
+/// calls `Engine._on_group_message` makes.
+pub trait Grouping: Sync {
+    /// Drop a malformed envelope, for `problem` (`_malformed`).
+    fn malformed<'a>(
+        &'a self,
+        env: &'a Value,
+        problem: &'static str,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// The core refused the message, or its header (`_rejected`).
+    fn rejected<'a>(
+        &'a self,
+        group_id: &'a str,
+        env: &'a Value,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Ack the relay's copy.
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
+
+    /// Raise `relay_misbehaviour` for `reason`, with `cause`.
+    fn misbehaving<'a>(
+        &'a self,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Mark the group out of sync, for `reason`, with `cause`.
+    fn out_of_sync<'a>(
+        &'a self,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// The unprotected MLS header of `ct` (`ac.peek_header`); `None` if it
+    /// doesn't parse.
+    fn peek(&self, ct: &[u8]) -> Option<MessageHeader>;
+
+    /// The epoch the core holds for the group.
+    fn core_epoch(&self, group_id: &[u8]) -> u64;
+
+    /// Process `ct` in the core, journalled, the envelope's `sender` bound
+    /// to the MLS sender (`client.process`): the event, or the refusal.
+    ///
+    /// # Errors
+    ///
+    /// The core's refusal.
+    fn process(
+        &self,
+        group_id: &[u8],
+        ct: &[u8],
+        env: &Value,
+        sender: &str,
+    ) -> Result<Value, CoreRefusal>;
+
+    /// Finish the processed message ([`finish`], `_finish`).
+    fn finish<'a>(&'a self, env: &'a Value, event: Value) -> BoxFuture<'a, Result<(), Failure>>;
+}
+
+/// Take a message of the active group `group_id` (base64url, at
+/// `group_epoch` in the store) to the core and on, as
+/// `Engine._on_group_message` does: the checks before the core
+/// ([`before_core`]), then the core, then [`Grouping::finish`]. A
+/// `sender_mismatch` refusal is acked and raised as `relay_misbehaviour`
+/// with no inbox row; any other refusal is `rejected`.
+///
+/// # Errors
+///
+/// The failure of what it was handed to.
+pub async fn on_group_message<G: Grouping + ?Sized>(
+    g: &G,
+    group_id: &str,
+    group_epoch: u64,
+    env: &Value,
+) -> Result<(), Failure> {
+    let gid = b64_decode(group_id, "group_id").unwrap_or_default();
+    let msg_id = text(env, "msg_id").unwrap_or_default();
+    let dropped = |reason: &'static str, cause: String| async move {
+        g.ack(msg_id).await;
+        g.misbehaving(group_id, reason, &cause).await
+    };
+    let flag = |flagged: bool| async move {
+        if flagged {
+            let cause = header_cause(group_id, "group_mismatch", group_epoch);
+            g.misbehaving(group_id, "group_mismatch", &cause).await
+        } else {
+            Ok(())
+        }
+    };
+    match before_core(
+        env,
+        &gid,
+        group_epoch,
+        |ct| g.peek(ct).ok_or(()),
+        || g.core_epoch(&gid),
+    ) {
+        BeforeCore::Malformed => g.malformed(env, "ct").await,
+        BeforeCore::Rejected => g.rejected(group_id, env).await,
+        BeforeCore::Dropped {
+            reason,
+            out_of_sync,
+        } => {
+            dropped(reason, header_cause(group_id, reason, group_epoch)).await?;
+            if out_of_sync {
+                let cause = kind_mismatch_cause(group_id, group_epoch);
+                g.out_of_sync(group_id, "kind_mismatch", &cause).await?;
+            }
+            Ok(())
+        }
+        BeforeCore::EpochAhead => {
+            g.ack(msg_id).await;
+            let cause = epoch_ahead_cause(group_id, group_epoch);
+            g.out_of_sync(group_id, "epoch_ahead", &cause).await
+        }
+        BeforeCore::OutOfEpoch { flagged } => {
+            flag(flagged).await?;
+            dropped("epoch_mismatch", proposal_cause(group_id, group_epoch)).await
+        }
+        BeforeCore::Process {
+            ct,
+            flagged,
+            sender,
+        } => {
+            flag(flagged).await?;
+            match g.process(&gid, &ct, env, &sender) {
+                Ok(event) => g.finish(env, event).await,
+                Err(refusal) => match refused(refusal.kind.as_deref(), group_id, group_epoch) {
+                    Refused::SenderMismatch { cause } => {
+                        g.ack(msg_id).await;
+                        g.misbehaving(group_id, "sender_mismatch", &cause).await
+                    }
+                    Refused::Rejected => g.rejected(group_id, env).await,
+                },
+            }
+        }
+    }
+}
+
 /// The runtime's side of finishing a processed group message.
 pub trait Finishing {
     /// The inbox state of `sender`'s message `msg_id`, if recorded.
