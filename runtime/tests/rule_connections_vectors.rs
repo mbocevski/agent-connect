@@ -13,6 +13,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use agentconnect_core::encoding::b64;
+use agentconnect_core::rng::Rng;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError, Tx,
@@ -24,6 +26,7 @@ use agentconnect_runtime::rules::connections::{
 use agentconnect_runtime::rules::revoke::{self, QueuedRemoval, RevokeError, RevokeHost};
 use agentconnect_runtime::store::Store;
 use agentconnect_runtime::store::trust;
+use agentconnect_runtime::tokens::{Human, HumanDigest};
 use agentconnect_runtime::trust::Introduced;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -427,6 +430,15 @@ fn connection(tx: &dyn Tx, group_id: &Value, identity: &Value) -> trust::AutoCon
         .unwrap()
 }
 
+/// The human's proof, from a token derived from the run's seed: the
+/// revokes are human-only.
+fn human() -> Human<'static> {
+    static TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        b64(&Rng::for_test("rule-revoke/human").array::<32>().unwrap())
+    });
+    HumanDigest::for_tests(&TOKEN).admit(&TOKEN).unwrap()
+}
+
 /// How a step stopped: refused as the local API refuses, or otherwise.
 #[derive(Debug)]
 enum Failed {
@@ -468,6 +480,7 @@ fn step(h: &Replay, s: &Value) -> Result<Value, Failed> {
     Ok(match s["op"].as_str().unwrap() {
         "revoke" => {
             return answer(revoke::revoke(
+                &human(),
                 h,
                 text(0),
                 a[1].as_str(),
@@ -476,7 +489,12 @@ fn step(h: &Replay, s: &Value) -> Result<Value, Failed> {
             ));
         }
         "revoke_introduced" => {
-            return answer(revoke::revoke_introduced(h, text(0), &strings(&a[1])));
+            return answer(revoke::revoke_introduced(
+                &human(),
+                h,
+                text(0),
+                &strings(&a[1]),
+            ));
         }
         "introduced_by" => Value::Array(
             revoke::introduced_by(h, text(0))?

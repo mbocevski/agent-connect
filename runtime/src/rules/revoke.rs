@@ -7,6 +7,10 @@
 //!
 //! Ending a connection is [`super::connections`]'s; this module decides
 //! which to end and answers the human.
+//!
+//! **Human-only.** [`revoke`] and [`revoke_introduced`] take a [`Human`]
+//! proof, which only the human's token gives (`crate::tokens`), so an
+//! agent's request, or a peer's message, can't end anyone's connection.
 
 use std::collections::BTreeSet;
 
@@ -20,6 +24,7 @@ use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::kv;
 use crate::store::trust::{self as store, AutoConnection};
+use crate::tokens::Human;
 use crate::trust::{Anchor, Introduced, OWNER_DOMAIN, Request, anchor, kind};
 
 /// A commit in the outbox that removes a peer (`Store.queued_removals`).
@@ -208,6 +213,7 @@ fn names(rules: Vec<String>) -> Json {
 ///
 /// [`RevokeError::Api`] for a request the Python refuses, else the store's.
 pub fn revoke(
+    _human: &Human<'_>,
     h: &dyn RevokeHost,
     group_id: &str,
     identity: Option<&str>,
@@ -293,6 +299,7 @@ fn introduced(
 ///
 /// [`RevokeError::Api`] (`stale_preview`), else the store's.
 pub fn revoke_introduced(
+    _human: &Human<'_>,
     h: &dyn RevokeHost,
     introducer: &str,
     expect: &[String],
