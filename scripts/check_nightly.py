@@ -3,10 +3,16 @@
 
 usage: check_nightly.py <commit> [--tag <tag>]
 
-Looks at the completed `nightly` runs on <commit> and on its first parent (the
-release base: the release commit only adds the version and the changelog). The
-latest of them, by when it was started, must have succeeded; no run at all
-fails too.
+Looks at the completed `nightly` runs whose commit has the same tree as
+<commit> or as its first parent, the release base. The parent counts only when
+<commit> changes nothing beyond a release's own changes
+(`check_release_commit.beyond_release_set`, read from the repository the
+current directory is in). The same tree is the same files, the nightly
+workflow among them, whatever the commit is called: a run on the release
+branch counts for its squash commit, a run on a rebased or re-signed commit for
+its copy. The latest of those runs, by when it was started, must have
+succeeded; no such run fails too. Only this repository's runs count, and only
+the 100 latest completed ones are looked at.
 
 --tag  the commit is already tagged (release.yml): count only runs started
        before <tag> was made. After a tag, a nightly on the tagged commit fails
@@ -19,14 +25,18 @@ Exits 1 with the reason when the check fails, or can't be made.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
 from datetime import datetime
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 REPO = "repos/{owner}/{repo}"  # gh fills these in
 DISPATCH = "gh workflow run nightly.yml --ref main"
+NAMED = 5  # how many of a commit's other changes a message names
 
 
 class GateError(Exception):
@@ -45,6 +55,33 @@ def gh(path: str) -> Any:
     return json.loads(out.stdout)
 
 
+def _release_commit() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "check_release_commit", Path(__file__).with_name("check_release_commit.py")
+    )
+    if spec is None or spec.loader is None:
+        raise GateError("scripts/check_release_commit.py cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def why_not_the_base(sha: str) -> str | None:
+    """Why a nightly of the commit's parent says nothing about the commit, or
+    None when it does."""
+    release = _release_commit()
+    try:
+        beyond = release.beyond_release_set(sha)
+    except release.RefusedError as e:
+        return f"what {sha[:8]} changes can't be established ({e})"
+    if not beyond:
+        return None
+    named = ", ".join(beyond[:NAMED]) + (", ..." if len(beyond) > NAMED else "")
+    return (
+        f"{sha[:8]} changes more than a release does ({named}), so its base's nightly doesn't count"
+    )
+
+
 def when(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp)
 
@@ -59,30 +96,52 @@ def tagged_at(tag: str) -> datetime:
     return when(gh(f"git/tags/{obj['sha']}")["tagger"]["date"])
 
 
-def runs_on(sha: str) -> list[dict[str, Any]]:
-    path = f"actions/workflows/nightly.yml/runs?head_sha={sha}&status=completed&per_page=100"
-    return list(gh(path)["workflow_runs"])
+def commit_of(ref: str) -> tuple[str, str, list[str]]:
+    """The commit's sha, its tree's and its parents'."""
+    found = gh(f"commits/{ref}")
+    return (
+        str(found["sha"]),
+        str(found["commit"]["tree"]["sha"]),
+        [str(p["sha"]) for p in found["parents"]],
+    )
+
+
+def runs_of(trees: set[str]) -> list[dict[str, Any]]:
+    """The latest completed nightly runs of this repository on one of ``trees``."""
+    path = "actions/workflows/nightly.yml/runs?status=completed&per_page=100"
+    return [
+        run
+        for run in gh(path)["workflow_runs"]
+        if (run.get("head_commit") or {}).get("tree_id") in trees
+        and (run.get("head_repository") or {}).get("id") == run["repository"]["id"]
+    ]
 
 
 def check(commit: str, tag: str | None = None) -> str:
     """The line to print when the gate passes; raises :class:`GateError`."""
-    found = gh(f"commits/{commit}")
-    sha = str(found["sha"])
-    commits = [sha, *[str(p["sha"]) for p in found["parents"][:1]]]
-    runs = [run for c in commits for run in runs_on(c) if run["head_sha"] == c]
+    sha, tree, parents = commit_of(commit)
+    commits, trees, note = [sha], {tree}, ""
+    for parent in parents[:1]:
+        why = why_not_the_base(sha)
+        if why is None:
+            commits.append(parent)
+            trees.add(commit_of(parent)[1])
+        else:
+            note = f" ({why})"
+    runs = runs_of(trees)
     before = None if tag is None else tagged_at(tag)
     if before is not None:
         runs = [run for run in runs if when(run["created_at"]) < before]
-    on = " or its parent ".join(c[:8] for c in commits)
+    on = "the tree of " + " or its parent ".join(c[:8] for c in commits)
     if not runs:
         raise GateError(
-            f"no completed nightly on {on}" + ("" if tag is None else f" from before {tag}")
+            f"no completed nightly on {on}" + ("" if tag is None else f" from before {tag}") + note
         )
     latest = max(runs, key=lambda run: (when(run["created_at"]), run["id"]))
     named = f"{latest['html_url']} on {latest['head_sha'][:8]}"
     if latest["conclusion"] != "success":
         raise GateError(
-            f"the latest nightly on {on} did not succeed ({latest['conclusion']}): {named}"
+            f"the latest nightly on {on} did not succeed ({latest['conclusion']}): {named}{note}"
         )
     return f"green nightly: {named}"
 
