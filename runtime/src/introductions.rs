@@ -1033,3 +1033,34 @@ fn read<R>(
     })?;
     out.ok_or_else(|| backend("the transaction ran nothing"))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The check `listed` and `pick` share: fields that aren't the
+    /// introductions kind's shape list no introducer, never one a rule can't
+    /// vouch for; well-formed fields do (the control).
+    #[test]
+    fn fields_not_of_the_kinds_shape_list_no_introducer() {
+        let introducer = format!("ac:v0:{}", "B".repeat(43));
+        let intro = Introduced {
+            intro_id: "i1".into(),
+            introducer: introducer.clone(),
+            origin: "human".into(),
+            verified: true,
+            eligible: true,
+        };
+        assert!(holds(&json!({"from": [introducer]}), &intro));
+        for odd in [
+            json!({"from": introducer}),
+            json!({"from": [introducer], "require_verified": "yes"}),
+            json!({"from": [introducer], "colour": "red"}),
+            json!([]),
+        ] {
+            assert!(!holds(&odd, &intro), "{odd}");
+        }
+    }
+}

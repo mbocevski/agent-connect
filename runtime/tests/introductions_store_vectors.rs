@@ -195,3 +195,48 @@ fn the_introductions_table_is_the_pythons_call_by_call() {
     }
     assert!(refused > 0, "no step adds an intro_id already kept");
 }
+
+/// An introductions rule whose stored fields aren't its kind's shape picks
+/// no introduction, never one a rule can't vouch for; the same rule with
+/// well-formed fields picks it (the control).
+#[test]
+fn a_rule_whose_fields_arent_its_kinds_shape_picks_nothing() {
+    use agentconnect_runtime::introductions::pick;
+    use agentconnect_runtime::trust::Introduced;
+
+    let introducer = format!("ac:v0:{}", "B".repeat(43));
+    let intro = Introduced {
+        intro_id: "i1".into(),
+        introducer: introducer.clone(),
+        origin: "human".into(),
+        verified: true,
+        eligible: true,
+    };
+    let (_dir, store) = open();
+    let picked = |fields: &str| {
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO trust_rules (name, kind, enabled, created_at, \
+                     changed_at, caps, profile, purpose, fields) \
+                     VALUES ('friends', 'introductions', 1, 0, 0, '{}', 'standard', NULL, ?)",
+                    &[agentconnect_runtime::platform::SqlValue::Text(
+                        fields.into(),
+                    )],
+                )?;
+                pick(tx, "friends", std::slice::from_ref(&intro))
+            })
+            .unwrap()
+    };
+    let well_formed = format!(r#"{{"from": ["{introducer}"], "require_verified": true}}"#);
+    assert_eq!(picked(&well_formed), Some(intro.clone()));
+    for odd in [
+        format!(r#"{{"from": "{introducer}"}}"#),
+        format!(r#"{{"from": ["{introducer}"], "require_verified": "yes"}}"#),
+        format!(r#"{{"from": ["{introducer}"], "colour": "red"}}"#),
+        r#"{"require_verified": true}"#.to_owned(),
+        "[]".to_owned(),
+    ] {
+        assert_eq!(picked(&odd), None, "{odd}");
+    }
+}
