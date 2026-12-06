@@ -29,18 +29,23 @@ use std::task::{Context, Poll, Waker};
 use serde_json::Value;
 
 use super::Node;
-use super::inbound::not_ported;
+use super::inbound::{not_ported, storage};
+use super::introductions::IntroHost;
 use super::tx::InTx;
 use crate::commit::own_confirmed_key;
 use crate::effects::{self, Effects};
 use crate::envelope;
 use crate::forkwatch::{self, ForkHost};
 use crate::inbound::{BoxFuture, Failure, Kind};
+use crate::introductions::Sender;
+use crate::limits::{self, MAX_PAYLOAD_DEPTH};
 use crate::make::Made;
 use crate::platform::{StorageError, Tx};
 use crate::platform::{Timer, Transport};
 use crate::policy::Decision;
+use crate::pyjson;
 use crate::pyjson::Json;
+use crate::sas::SAS_KINDS;
 use crate::store::{MemberRow, inbox, kv, members, membership};
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -125,11 +130,45 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ready(heard)
     }
 
-    /// Never answered "not the daemon's" until each kind's port lands: an
-    /// introduction or a succession vote (the implementer), a SAS ceremony
-    /// message (porter3) must never reach an adapter.
-    fn daemon_only(&self, _: &Value) -> Result<bool, Failure> {
-        Err(not_ported("daemon_only: introductions, succession, SAS"))
+    /// A message the daemon keeps to itself, never delivered to an adapter
+    /// (`_daemon_only`): an introduction, a succession vote or a SAS
+    /// ceremony message, each only within the SPEC §7.2 bounds (one outside
+    /// them is any other message, which the delivery drops as malformed).
+    /// A replayed one is the daemon's but not handled again. An
+    /// introduction goes to the introductions; a succession vote and a
+    /// ceremony message wait for their ports, never answered "not the
+    /// daemon's".
+    fn daemon_only(&self, event: &Value) -> Result<bool, Failure> {
+        let plaintext = super::event::plaintext(event);
+        let Some(inner) = limits::parse_inner(&plaintext) else {
+            return Ok(false);
+        };
+        if limits::inner_problem(&inner).is_some() {
+            return Ok(false);
+        }
+        let kind = inner
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let daemons = match kind {
+            "control.introduction" => DaemonOnly::Introduction,
+            "control.succession_vote" => DaemonOnly::SuccessionVote,
+            k if SAS_KINDS.contains(&k) => DaemonOnly::Ceremony,
+            _ => return Ok(false),
+        };
+        if event
+            .get("replayed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+        match daemons {
+            DaemonOnly::Introduction => self.introduction(event, &plaintext)?,
+            DaemonOnly::SuccessionVote => return Err(not_ported("succession: the implementer")),
+            DaemonOnly::Ceremony => return Err(not_ported("SAS ceremony: porter3")),
+        }
+        Ok(true)
     }
 
     /// The delivery and its decision (`Safety::admit`): N3b.
@@ -206,6 +245,55 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// A leave proposal: porter2.
     fn leave_proposed<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
         ready(Err(not_ported("groups: porter2")))
+    }
+}
+
+/// The kinds of message the daemon keeps to itself.
+enum DaemonOnly {
+    Introduction,
+    SuccessionVote,
+    Ceremony,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
+    /// A received `control.introduction` (`introductions.on_message`), over
+    /// the message's transaction; its sender as MLS authenticated it.
+    fn introduction(&self, event: &Value, plaintext: &[u8]) -> Result<(), Failure> {
+        let sender = &event["sender"];
+        let text = |k: &str| {
+            sender
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let sender = Sender {
+            identity: text("identity"),
+            instance_id_hex: text("instance_id_hex"),
+            signature_key: sender
+                .get("signature_key")
+                .and_then(Value::as_str)
+                .and_then(|k| agentconnect_core::encoding::b64_decode(k, "signature_key").ok()),
+        };
+        let inner = pyjson::loads(plaintext, MAX_PAYLOAD_DEPTH).map_err(|_| Failure {
+            kind: Kind::Fails,
+            group_id: Some(self.group_id.to_owned()),
+            reason: "ValueError".into(),
+        })?;
+        let host = IntroHost::new(self.t);
+        let mut tx = self.t.lend();
+        let handled = self.t.node.introductions().on_message(
+            &host,
+            &mut **tx,
+            self.group_id,
+            &sender,
+            &inner,
+        );
+        match (handled, host.seam()) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Some(port)) => Err(not_ported(port)),
+            (Err(e), None) => Err(storage(e)),
+        }
     }
 }
 
@@ -622,6 +710,63 @@ mod tests {
             .unwrap_err();
         assert_eq!(failed.kind, Kind::Fails);
         assert_eq!(failed.reason, "ForkWatchState");
+    }
+
+    /// An application event from a peer, its inner message `inner`.
+    fn event_of(inner: &Value, replayed: bool) -> Value {
+        let plaintext = serde_json::to_vec(inner).unwrap();
+        json!({"type": "application", "epoch": 0, "replayed": replayed,
+            "sender": {"identity": "ac:v0:peer", "instance_id_hex": "00", "mailbox_id": "mb-peer"},
+            "plaintext": agentconnect_core::encoding::b64(&plaintext)})
+    }
+
+    fn inner_of(kind: &str, body: &Value) -> Value {
+        json!({"v": 0, "seq": 1, "sender": "ac:v0:peer", "instance_id": "00", "to": ["*"],
+            "hop": 0, "origin": "agent", "kind": kind, "body": body})
+    }
+
+    /// What the daemon keeps to itself, by kind, within the SPEC §7.2
+    /// bounds: an introduction goes to the introductions (whose refusal's
+    /// audit row waits for its port), a succession vote and a SAS ceremony
+    /// message wait for theirs; replayed, each is the daemon's and isn't
+    /// handled again. Nothing else is the daemon's: an agent message, one
+    /// whose body names a daemon kind, a daemon kind outside the bounds (the
+    /// delivery drops it as malformed), or a kind spelled differently.
+    #[tokio::test]
+    async fn the_daemon_keeps_its_own_messages_by_kind() {
+        let (_dir, node, group) = node();
+        let daemon_only = |inner: Value, replayed: bool| {
+            let event = event_of(&inner, replayed);
+            let mut answer = None;
+            let _ = node.apply("receive", &env(&group, "m"), |a| {
+                answer = Some(a.daemon_only(&event));
+                Some(Err(not_ported("test: roll back")))
+            });
+            answer.unwrap()
+        };
+        let waits = |answer: Result<bool, Failure>, port: &str| {
+            let failure = answer.unwrap_err();
+            assert_eq!(failure.kind, Kind::WaitsUnbounded, "{port}");
+        };
+        let intro = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
+        waits(daemon_only(intro.clone(), false), "audit");
+        assert!(daemon_only(intro, true).unwrap(), "replayed: the daemon's");
+        let vote = inner_of("control.succession_vote", &json!({}));
+        waits(daemon_only(vote.clone(), false), "succession");
+        assert!(daemon_only(vote, true).unwrap());
+        for kind in crate::sas::SAS_KINDS {
+            let ceremony = inner_of(kind, &json!({}));
+            waits(daemon_only(ceremony.clone(), false), "SAS");
+            assert!(daemon_only(ceremony, true).unwrap());
+        }
+        let agent = inner_of("a2a.message", &json!({"kind": "control.introduction"}));
+        assert!(!daemon_only(agent, false).unwrap(), "an agent message");
+        let mut outside = inner_of("control.introduction", &json!({}));
+        outside["to"] = json!("not a list");
+        assert!(!daemon_only(outside, false).unwrap(), "outside the bounds");
+        let spelled = inner_of("Control.Introduction", &json!({}));
+        assert!(!daemon_only(spelled, false).unwrap(), "another kind");
+        assert!(!daemon_only(json!("not an object"), false).unwrap());
     }
 
     /// A failure, or a body that would suspend, rolls the whole of it back:
