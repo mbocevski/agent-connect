@@ -296,6 +296,24 @@ fn a_replica_keeps_a_one_to_one_free_and_a_third_identity_switches_it() {
 }
 
 /// D3 negative: a member that adds its own replica to a 1:1 and switches
+/// A policy no core would read back (more admins than a group has members:
+/// 399 of them are about 21 KB) is refused when it is set, and nothing is
+/// committed.
+#[test]
+fn a_policy_longer_than_a_core_reads_is_refused_when_set() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = Members::new(client("long-a", &clock), None);
+    let epoch = m.gs[0].epoch();
+    let mut policy = m.policy();
+    policy.admins = (0..399)
+        .map(|i| identity(&format!("long-admin-{i}")).id())
+        .collect();
+    let err = m.gs[0].set_policy(&m.cs[0], &policy).unwrap_err();
+    assert_eq!(err, Error::InvalidGroupContext("policy admins"));
+    assert_eq!(m.gs[0].epoch(), epoch);
+    assert_eq!(m.policy().admins.len(), 0);
+}
+
 /// the floor in the same commit is rejected; the same switch on the Add of
 /// a third identity is accepted.
 #[test]
