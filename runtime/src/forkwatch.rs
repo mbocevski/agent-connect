@@ -22,7 +22,8 @@
 //! can't raise the report cheaply, and only by withholding traffic it
 //! could also withhold anyway; the codes decide.
 //!
-//! A further commit ends the watch. The state is one `kv` row per group,
+//! Only an instance with a text mailbox id is watched: one without can
+//! never be heard. A further commit ends the watch. The state is one `kv` row per group,
 //! written in the transaction of the message or commit that changes it. A
 //! row that isn't the Python's shape is an error, never read as no watch:
 //! a corrupt row must not end a watch silently.
@@ -181,15 +182,11 @@ fn forget(h: &mut dyn ForkHost, group_id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// `str(i.get("mailbox_id", ""))` of a stored instance.
-fn mailbox_of(instance: &Value) -> String {
-    match instance.get("mailbox_id") {
-        None => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) => "None".into(),
-        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.into(),
-        Some(other) => pyjson::dumps(&Json::from(other)),
-    }
+/// A stored instance's mailbox id, if it is text: an instance stored
+/// without one, or with one that isn't text, can never be heard, so it is
+/// never watched.
+fn mailbox_of(instance: &Value) -> Option<&str> {
+    instance.get("mailbox_id").and_then(Value::as_str)
 }
 
 /// The mailboxes of the group's other instances, as recorded now
@@ -202,8 +199,9 @@ pub fn others(h: &mut dyn ForkHost, group_id: &str) -> Result<BTreeSet<String>, 
     let own = h.mailbox().to_owned();
     Ok(h.members(group_id)?
         .iter()
-        .flat_map(|m| m.instances.iter().map(mailbox_of))
+        .flat_map(|m| m.instances.iter().filter_map(mailbox_of))
         .filter(|m| *m != own && !m.is_empty())
+        .map(str::to_owned)
         .collect())
 }
 

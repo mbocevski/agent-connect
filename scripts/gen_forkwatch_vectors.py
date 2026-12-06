@@ -204,11 +204,12 @@ def _story_identity(s: Scenario) -> None:
 
 
 def _story_odd_instances(s: Scenario) -> None:
-    """Instances stored without a mailbox id, or with one that isn't text:
-    read as the Python's ``str()`` reads it, never as this instance's."""
+    """Instances stored without a mailbox id, or with one that isn't text
+    (null, a bool, a number, a list, an object): never watched, since they
+    can never be heard."""
     s.world["members"] = {
         "ac:v0:me": [ME],
-        "ac:v0:alice": [NO_MAILBOX, None, True, 7, "mb-a1"],
+        "ac:v0:alice": [NO_MAILBOX, None, True, 7, ["mb-a1"], {"a": 1}, "mb-a1"],
     }
     s.others()
     s.commit(2, own=True, members=s.world["members"])
