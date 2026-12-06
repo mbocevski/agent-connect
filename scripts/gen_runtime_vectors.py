@@ -96,6 +96,7 @@ SAFETY_PURGE_OUT = ROOT / "testdata" / "runtime-safety-purge.json"
 EXPIRE_OUT = ROOT / "testdata" / "runtime-expire.json"
 STORE_SCHEMA_OUT = ROOT / "testdata" / "runtime-store-schema.json"
 LOG_OUT = ROOT / "testdata" / "runtime-log.json"
+HELD_OUT = ROOT / "testdata" / "runtime-held.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -6213,6 +6214,161 @@ def log_vectors() -> dict[str, Any]:
     }
 
 
+def _held_case(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
+    """The real ``Engine.expire_held`` (with ``_drop_hold``, ``_task_holds``,
+    ``_audit_hold`` and ``_held_event``) on a stand-in engine whose held
+    items leave the pending list once decided: every call in order, and
+    whether the pass failed."""
+    import asyncio  # noqa: PLC0415 - only these vectors
+    import contextlib  # noqa: PLC0415
+    import sqlite3  # noqa: PLC0415
+    import types  # noqa: PLC0415
+
+    from agentconnect.runtime import engine as eng  # noqa: PLC0415
+
+    calls: list[str] = []
+    items = [dict(i) for i in case["items"]]
+    status = {i["hold_id"]: "pending" for i in items}
+    inbox = dict(case["inbox"])
+
+    def call(line: str) -> None:
+        calls.append(line)
+        if len(calls) - 1 == case.get("fail_at"):
+            raise sqlite3.OperationalError("injected")
+
+    @contextlib.contextmanager
+    def tx() -> Any:
+        calls.append("tx")
+        saved = (dict(status), dict(inbox))
+        try:
+            yield
+        except BaseException:
+            status.clear()
+            status.update(saved[0])
+            inbox.clear()
+            inbox.update(saved[1])
+            calls.append("rollback")
+            raise
+        calls.append("commit")
+
+    def held_items() -> list[dict[str, Any]]:
+        call("held_items")
+        return [dict(i) for i in items if status[i["hold_id"]] == "pending"]
+
+    def set_held_status(hold_id: str, to: str) -> bool:
+        call(f"set_held_status:{hold_id}:{to}")
+        if status[hold_id] != "pending" or hold_id in case["decided_elsewhere"]:
+            return False
+        status[hold_id] = to
+        return True
+
+    def inbox_row(seq: int) -> Any:
+        call(f"inbox_row:{seq}")
+        state = inbox.get(str(seq))
+        return None if state is None else types.SimpleNamespace(seq=seq, state=state)
+
+    def set_inbox_state(seq: int, state: str) -> None:
+        call(f"set_inbox_state:{seq}:{state}")
+        inbox[str(seq)] = state
+
+    def record(group_id: str, kind: str, cause: str, data: dict[str, Any]) -> Any:
+        call(f"record:{group_id}:{kind}:{cause}:{json.dumps(data)}")
+        if cause in case["known_events"]:
+            return None
+        return {"kind": kind, "cause": cause}
+
+    async def notify(event: Any) -> None:
+        call(f"notify:{event['kind']}:{event['cause']}")
+
+    engine = types.SimpleNamespace(
+        now=lambda: case["now"],
+        store=types.SimpleNamespace(
+            tx=tx,
+            held_items=held_items,
+            set_held_status=set_held_status,
+            inbox_row=inbox_row,
+            set_inbox_state=set_inbox_state,
+        ),
+        safety=types.SimpleNamespace(
+            decide_task=lambda g, s, t, *, approved: call(f"decide_task:{g}:{s}:{t}:{approved}"),
+            audit=lambda g, d, **kw: call(
+                f"audit:{g}:{d}:{kw['sender']}:{kw['msg_id']}:{kw['kind']}:{kw['size']}:"
+                f"{kw['decision']}"
+            ),
+        ),
+        _record=record,
+        _notify=notify,
+        _held_wake=types.SimpleNamespace(set=lambda: calls.append("wake")),
+    )
+    for name in ("_drop_hold", "_task_holds", "_audit_hold", "_held_event"):
+        setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
+    failed = False
+    try:
+        asyncio.run(eng.Engine.expire_held(cast("eng.Engine", engine)))
+    except sqlite3.OperationalError:
+        failed = True
+    return {**case, "calls": calls, "failed": failed, "status_after": status}
+
+
+def held_vectors() -> dict[str, Any]:
+    """``Engine.expire_held``, for ``testdata/runtime-held.json``."""
+    rng = random.Random(SEED + 45)  # noqa: S311 - test vectors, not secrets
+    now = START + 5000
+    cases = []
+    for _ in range(200):
+        items = []
+        inbox: dict[str, str] = {}
+        for i in range(rng.randint(0, 5)):
+            direction = rng.choice(["in", "in", "out"])
+            seq = 100 + i if direction == "in" and rng.random() < 0.7 else None
+            if seq is not None and rng.random() < 0.85:
+                inbox[str(seq)] = rng.choice(["held", "held", "pending", "done"])
+            items.append(
+                {
+                    "hold_id": f"h{i}",
+                    "group_id": rng.choice(["g", "h"]),
+                    "direction": direction,
+                    "sender": rng.choice(["ac:v0:a", "ac:v0:b"]),
+                    "msg_id": f"m{i}",
+                    "kind": rng.choice(["a2a.message", "a2a.task_update"]),
+                    "size": rng.randint(1, 500),
+                    "task_id": rng.choice([None, "t1", "t2"]),
+                    "inbox_seq": seq,
+                    "created_at": now - 100 + i,
+                    "expires_at": now + rng.choice([-50, -1, 0, 1, 50]),
+                }
+            )
+        hold_ids = [i["hold_id"] for i in items]
+        case: dict[str, Any] = {
+            "now": now,
+            "items": items,
+            "inbox": inbox,
+            "decided_elsewhere": rng.sample(hold_ids, min(len(hold_ids), rng.randint(0, 1))),
+            "known_events": [
+                f"hold={h}/expired" for h in rng.sample(hold_ids, min(len(hold_ids), 1))
+            ]
+            if rng.random() < 0.2
+            else [],
+        }
+        if rng.random() < 0.15:
+            case["fail_at"] = rng.randint(0, 10)
+        cases.append(_held_case(case))
+    return {
+        "description": (
+            "The Python runtime's held-message expiry (Engine.expire_held, with _drop_hold, "
+            "_task_holds, _audit_hold and _held_event, SPEC 10.2) against a stand-in engine: "
+            "pending held items in and out, some past their expires_at, some linked to a task "
+            "with further held updates, some with an inbox row still held, some decided "
+            "elsewhere first, some whose event the adapter already has, and the store failing "
+            "at call fail_at (a transaction rolls back what it changed). calls is every call "
+            "in order (tx, commit and rollback included), status_after each item's status and "
+            "failed whether the pass ended on an error. The Rust runtime must do the same "
+            "(ADR-011). Written by scripts/gen_runtime_vectors.py."
+        ),
+        "cases": cases,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -6243,6 +6399,7 @@ def outputs() -> dict[Path, str]:
         EXPIRE_OUT: render(expire_vectors()),
         STORE_SCHEMA_OUT: render(store_schema_vectors()),
         LOG_OUT: render(log_vectors()),
+        HELD_OUT: render(held_vectors()),
     }
 
 
