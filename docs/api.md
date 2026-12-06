@@ -1177,7 +1177,7 @@ Response:
 
 ### `POST /v0/groups/{gid}/sas/runs/{run}/labels`
 
-The other human reads the same code, but instance labels that don't mirror yours (a code that differs goes to `sas/mismatch`, whatever the labels): `self` is the label they read as theirs, `peer` the one they read as yours. It counts as a warning. If both name instances in your view (theirs one of the member's, `peer` one of your identity's), two comparisons of replicas paired crosswise: `outcome` is `replicas` and `instance` the member's instance to name with `--instance`. Otherwise it is treated as codes that differ: the daemon leaves the group (`outcome` `mismatch`, SPEC 11.5).
+The other human reads the same code, but instance labels that don't mirror yours (a code that differs goes to `sas/mismatch`, whatever the labels): `self` is the label they read as theirs, `peer` the one they read as yours. It counts as a warning. If both name instances in your view (theirs one of the member's, `peer` one of your identity's), two comparisons of replicas paired crosswise: `outcome` is `replicas` and `instance` the member's instance to name with `--instance`. Otherwise it is treated as codes that differ: the daemon leaves the group (`outcome` `mismatch`, SPEC 11.5). So is a report for a comparison the daemon has forgotten, for 7 days after: it remembers which member it was with. An id it never knew (or a restart since) is `not_found`, and the group stays: report the mismatch with `sas/mismatch` instead.
 
 Needs the **human token**.
 

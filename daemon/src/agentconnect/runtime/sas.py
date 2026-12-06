@@ -58,6 +58,9 @@ BUDGET = 12  # ceremony messages a minute from one sending instance
 BUDGET_WINDOW_SECS = 60
 UPDATE_DEFER_SECS = 600  # SPEC 3.1, 11.3: all deferrals of commits that can wait
 MAX_EPOCH = (1 << 53) - 1
+# A run that showed a code leaves a tombstone (its group and peer) when it is
+# forgotten, so a labels report for it can still be acted on (SPEC 11.5).
+ENDED_KEEP_SECS = 7 * 24 * 3600
 NONCE_LEN = 32
 
 # Human-only by type (SPEC 11.5): a prompt, a run's progress and its code.
@@ -204,6 +207,9 @@ class SasService:
         self._budgets: dict[tuple[str, str, str], _Budget] = {}
         # group -> since when this instance defers commits that can wait.
         self._defer_since: dict[str, int] = {}
+        # run id -> (group, peer identity, forgotten at): the tombstones of
+        # runs that showed a code, kept for ENDED_KEEP_SECS.
+        self._ended: dict[str, tuple[str, str, int]] = {}
         self._wake = asyncio.Event()
 
     # -- helpers ----------------------------------------------------------------
@@ -438,7 +444,23 @@ class SasService:
         e._group_or_raise(group_id)
         run = self._runs.get(run_id)
         if run is None or run.group_id != group_id:
-            raise SasError("not_found", "no such comparison")
+            ended = self._ended.get(run_id)
+            if (
+                ended is not None
+                and ended[0] == group_id
+                and self._now() - ended[2] < ENDED_KEEP_SECS
+            ):
+                # Forgotten after it showed a code: no replicas can be checked
+                # any more, so codes that differ, with the peer it recorded.
+                self._count_warning(group_id, ended[1])
+                return {"outcome": "mismatch"}
+            # Never known (or long gone): nothing to act on, and a mistyped
+            # id must not leave the group; the human can still report it.
+            raise SasError(
+                "not_found",
+                "no such comparison (runs end with a restart): if the codes or the "
+                f"labels differ, report the mismatch (POST /v0/groups/{group_id}/sas/mismatch)",
+            )
         if run.state != "done" or run.paired is None:
             raise SasError("not_done", "this comparison has no code")
         their_self, their_peer = theirs
@@ -852,16 +874,23 @@ class SasService:
             self._warn(run, committer)
         self._event(run, "sas_aborted", reason=reason, warning=warning, committer=run.committer)
 
+    def _count_warning(
+        self, group_id: str, peer: str, committer: str | None = None
+    ) -> tuple[int, list[str]]:
+        """One more warning with ``peer``, persisted: the count and committers."""
+        count, committers = self._e.store.sas_warnings(group_id, peer)
+        if committer is not None:
+            committers = [*committers, committer]
+        self._e.store.set_sas_warnings(group_id, peer, count + 1, committers)
+        return count + 1, committers
+
     def _warn(self, run: Run, committer: str | None = None) -> None:
         """Count a warning with the run's peer (SPEC 11.3), persisted; at 2
         the runs with it stop."""
         run.warning = True
         self._close_same(run.group_id, run.peer)
-        count, committers = self._e.store.sas_warnings(run.group_id, run.peer)
-        if committer is not None:
-            committers = [*committers, committer]
-        self._e.store.set_sas_warnings(run.group_id, run.peer, count + 1, committers)
-        if count + 1 >= WARNING_STOP:
+        count, committers = self._count_warning(run.group_id, run.peer, committer)
+        if count >= WARNING_STOP:
             self._event(
                 run, "sas_stopped", text=self._stop_text(run.group_id, run.peer, committers)
             )
@@ -911,13 +940,27 @@ class SasService:
         for key, (_epoch, at) in list(self._siblings.items()):
             if now - at >= SIBLING_WINDOW_SECS:
                 del self._siblings[key]
-        # Ended runs are kept for their answers, then forgotten.
+        due.extend(self._forget(now))
+        return min(due) if due else None
+
+    def _forget(self, now: int) -> list[int]:
+        """Ended runs are kept for their answers, then forgotten; one that
+        showed a code leaves a tombstone for a later labels report. Returns
+        when the tombstones kept are due to go."""
         for run_id, run in list(self._runs.items()):
             if not run.under_way and now - run.started_at >= 2 * RUN_TIMEOUT_SECS + (
                 SAME_WINDOW_SECS
             ):
                 del self._runs[run_id]
-        return min(due) if due else None
+                if run.state == "done":
+                    self._ended[run_id] = (run.group_id, run.peer, now)
+        due: list[int] = []
+        for run_id, (_group, _peer, at) in list(self._ended.items()):
+            if now - at >= ENDED_KEEP_SECS:
+                del self._ended[run_id]
+            else:
+                due.append(at + ENDED_KEEP_SECS)
+        return due
 
     def _step_run(self, run: Run, now: int) -> list[int]:
         """One run's timers; returns when it next needs a look."""
