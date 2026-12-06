@@ -116,7 +116,6 @@ pub mod owner_domains;
 pub mod policy;
 pub mod queue;
 pub mod sas;
-#[cfg(feature = "native")]
 pub mod schema;
 pub mod settled;
 pub mod trust;

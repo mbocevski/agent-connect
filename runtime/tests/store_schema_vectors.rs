@@ -3,14 +3,17 @@
 //! case runs its setup on a new file, then `schema::prepare`, and the file
 //! must hold what the Python store left: the same version, the same
 //! `sqlite_master` rows and the same table rows; a newer file is refused
-//! and left as it was. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! and left as it was. Each case runs twice: on the native SQLCipher file,
+//! and on a storage that is only the `Storage` seam (in memory), as the
+//! browser's is. The Python side is `daemon/tests/test_runtime_vectors.py`.
 
 use std::path::Path;
 
 use agentconnect_core::DbKey;
 use agentconnect_core::encoding::b64;
-use agentconnect_runtime::platform::{SqlCipherStorage, SqlValue, Storage, StorageError};
+use agentconnect_runtime::platform::{
+    MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError,
+};
 use agentconnect_runtime::store::schema::{self, SCHEMA, SCHEMA_VERSION};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +33,7 @@ fn value(v: SqlValue) -> Value {
     }
 }
 
-fn query(db: &SqlCipherStorage, sql: &str) -> Vec<Vec<Value>> {
+fn query<S: Storage>(db: &S, sql: &str) -> Vec<Vec<Value>> {
     db.transaction(|tx| tx.query(sql, &[]))
         .unwrap()
         .into_iter()
@@ -38,7 +41,7 @@ fn query(db: &SqlCipherStorage, sql: &str) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn master(db: &SqlCipherStorage) -> Vec<Vec<Value>> {
+fn master<S: Storage>(db: &S) -> Vec<Vec<Value>> {
     query(
         db,
         "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
@@ -47,7 +50,7 @@ fn master(db: &SqlCipherStorage) -> Vec<Vec<Value>> {
 
 /// What the file holds, as the generator's `_store_state` and `_against`
 /// read it: its schema as it differs from a new file's (`fresh`).
-fn state(db: &SqlCipherStorage, fresh: &[Value]) -> Value {
+fn state<S: Storage>(db: &S, fresh: &[Value]) -> Value {
     let master = master(db);
     let mut rows = serde_json::Map::new();
     for row in &master {
@@ -67,7 +70,7 @@ fn state(db: &SqlCipherStorage, fresh: &[Value]) -> Value {
         .map(|f| json!([f[0], f[1]]))
         .collect();
     json!({
-        "user_version": db.schema_version().unwrap(),
+        "user_version": schema::version(db).unwrap(),
         "master_extra": extra,
         "master_missing": missing,
         "rows": rows,
@@ -81,18 +84,16 @@ fn the_schema_is_the_python_stores() {
     assert_eq!(SCHEMA_VERSION, v["version"].as_i64().unwrap());
 }
 
-#[test]
-fn files_are_made_and_migrated_as_the_python_store_makes_them() {
+/// Run each case on a storage `open` gives (once for its setup, once for
+/// `prepare`), through the `Storage` seam alone.
+fn replay<S: Storage>(open: impl Fn(&str, &tempfile::TempDir) -> S) {
     let v = vectors();
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 15);
     let fresh = v["fresh_master"].as_array().unwrap();
     for case in cases {
         let name = case["name"].as_str().unwrap();
-        let label = case["key_label"].as_str().unwrap();
-        let key = DbKey::from_bytes(&Sha256::digest(label.as_bytes())).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("daemon.sqlite3");
         let base = match case["base"].as_str() {
             Some(base) => v["bases"][base].as_array().unwrap().clone(),
             None => Vec::new(),
@@ -101,13 +102,11 @@ fn files_are_made_and_migrated_as_the_python_store_makes_them() {
             .into_iter()
             .chain(case["setup"].as_array().unwrap().iter().cloned())
             .collect();
-        if !setup.is_empty() {
-            let db = SqlCipherStorage::create(&path, &key).unwrap();
-            for sql in setup {
-                db.execute_batch(sql.as_str().unwrap()).unwrap();
-            }
+        let db = open(case["key_label"].as_str().unwrap(), &dir);
+        for sql in setup {
+            db.transaction(|tx| tx.execute(sql.as_str().unwrap(), &[]).map(drop))
+                .unwrap();
         }
-        let db = SqlCipherStorage::create(&path, &key).unwrap();
         match (schema::prepare(&db), &case["refused"]) {
             (Ok(()), Value::Null) => {}
             (Err(StorageError::UnknownSchema { found, known }), refused) => {
@@ -117,6 +116,34 @@ fn files_are_made_and_migrated_as_the_python_store_makes_them() {
         }
         assert_eq!(state(&db, fresh), case["after"], "{name}");
     }
+}
+
+#[test]
+fn files_are_made_and_migrated_as_the_python_store_makes_them() {
+    replay(|label, dir| {
+        let key = DbKey::from_bytes(&Sha256::digest(label.as_bytes())).unwrap();
+        SqlCipherStorage::create(&dir.path().join("daemon.sqlite3"), &key).unwrap()
+    });
+}
+
+/// The same over the `Storage` seam alone, as a browser storage runs it.
+#[test]
+fn any_storage_is_made_and_migrated_the_same() {
+    replay(|_, _| MemoryStorage::new());
+}
+
+/// The schema splits into its statements, and they put back together are
+/// the schema.
+#[test]
+fn the_schema_splits_into_its_statements() {
+    let statements: Vec<&str> = schema::statements().collect();
+    assert_eq!(statements.len(), 72);
+    assert!(
+        statements
+            .iter()
+            .all(|s| s.trim_start().starts_with("CREATE"))
+    );
+    assert_eq!(statements.concat().trim(), SCHEMA.trim());
 }
 
 /// A new file's schema is the one `testdata/store-schema.json` records for
