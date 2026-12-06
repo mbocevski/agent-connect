@@ -87,10 +87,12 @@ def _dues(row: dict[str, Any] | None, round_: int | None) -> dict[str, int]:
     return {str(k): int(v) for k, v in dues.items()} if isinstance(dues, dict) else {}
 
 
-def _order(vote: dict[str, Any]) -> tuple[int, int, int]:
-    """Which of one voter's votes about one owner it made later: by round,
-    then counter, then time (SPEC 7.3)."""
-    return int(vote["round"]), int(vote["seq"]), int(vote["issued_at"])
+def _order(vote: dict[str, Any]) -> tuple[int, int, int, bytes]:
+    """Which of one voter's signed votes about one owner it made later: by
+    round, then counter, then time, then (two instances voting in the same
+    second) the canonical bytes, so every member orders them alike (SPEC
+    7.3)."""
+    return int(vote["round"]), int(vote["seq"]), int(vote["issued_at"]), canonical(vote)
 
 
 def vote_inner(inner: dict[str, Any]) -> dict[str, Any] | None:
@@ -169,7 +171,7 @@ class SuccessionService:
             self._drop(group_id, sender, getattr(e, "kind", "malformed"))
             return
         kept = self._kept(group_id, vote["voter"], vote["old_owner"])
-        if kept is not None and _order(vote) <= _order(kept):
+        if kept is not None and _order(obj) <= _order(kept):
             # Not the voter's latest: the relay chooses the delivery order,
             # so the last vote delivered isn't the last one made.
             self._drop(group_id, sender, "stale")
