@@ -209,6 +209,10 @@ impl<S: Storage> Attempts for Store<S> {
     }
 }
 
+/// The frame the inbound worker takes first after each start: finish what
+/// the processing journal holds (`REPLAY_JOURNAL`).
+pub const REPLAY_JOURNAL: &str = "_replay_journal";
+
 /// Counts each message's handlings for the current frame: the first ask
 /// during a frame counts it, in a write of its own, and later ones read the
 /// count (`Engine._count`). Shared by the worker and the journal replay, so

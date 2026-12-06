@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::envelope;
 use crate::inbound::{BoxFuture, Failure, Kind};
+use crate::pyjson::Json;
 
 /// Where a delivered envelope goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -487,6 +488,238 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
             }
         }
     }
+}
+
+/// Python's `str()` of a JSON value a relay sent, for the few places it
+/// stringifies one (a frame's `msg_id`).
+fn py_str(value: Option<&Value>) -> String {
+    match value {
+        None => String::new(),
+        Some(Value::Null) => "None".into(),
+        Some(Value::Bool(true)) => "True".into(),
+        Some(Value::Bool(false)) => "False".into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// A relay-sent value as event data (`serde_json` keeps no key order; the
+/// values passed on here are scalars).
+fn json_of(value: Option<&Value>) -> Json {
+    match value {
+        None | Some(Value::Null) => Json::Null,
+        Some(Value::Bool(b)) => Json::Bool(*b),
+        Some(Value::Number(n)) => Json::Number(n.clone()),
+        Some(Value::String(s)) => Json::String(s.clone()),
+        Some(Value::Array(items)) => Json::Array(items.iter().map(|v| json_of(Some(v))).collect()),
+        Some(Value::Object(map)) => Json::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), json_of(Some(v))))
+                .collect(),
+        ),
+    }
+}
+
+/// What handling one of the relay's frames needs from the runtime: the
+/// calls `Engine._dispatch_frame` makes.
+pub trait Dispatching: Sync {
+    /// Finish what the processing journal holds (`_replay_journal`).
+    fn replay_journal(&self) -> BoxFuture<'_, Result<(), Failure>>;
+
+    /// Hand the adapters what they haven't taken (`_renotify`).
+    fn renotify(&self) -> BoxFuture<'_, Result<(), Failure>>;
+
+    /// A delivered envelope ([`handle_env`]).
+    fn handle_env<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// The runtime is online, as of now (`_note_online`).
+    fn note_online(&self);
+
+    /// The connection the last frame given up came on (`_gave_up`).
+    fn gave_up(&self) -> u64;
+
+    /// The reconnect drain of `connection` is done with nothing given up
+    /// (`_caught_up`): what waited for it may go (the outbox is woken).
+    fn caught_up(&self, connection: u64);
+
+    /// Wake the group timers (`groups.wake`).
+    fn wake_groups(&self);
+
+    /// The epoch this instance holds for the group, if it holds it.
+    fn group_epoch(&self, group_id: &str) -> Option<u64>;
+
+    /// Raise `kind` for the group, with `cause` and `data` (`emit`).
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        cause: &'a str,
+        data: Json,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Mark the group out of sync, for `reason`, with `data` and no cause of
+    /// its own (`mark_out_of_sync`).
+    fn out_of_sync<'a>(
+        &'a self,
+        group_id: &'a str,
+        reason: &'a str,
+        data: Json,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Ack the relay's copy.
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
+}
+
+/// Handle one of the relay's frames as `Engine._dispatch_frame` does: the
+/// journal replay (then the adapters are told again), a delivered envelope,
+/// the reconnect drain caught up (online now; caught up unless a frame of
+/// this connection was given up; the group timers woken), a queue overflow
+/// (SPEC §8.3: application messages lost raise `application_gap` once per
+/// group and epoch, anything else puts the group out of sync; acked either
+/// way), and anything else ignored.
+///
+/// # Errors
+///
+/// The failure of what it was handed to.
+pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Result<(), Failure> {
+    let t = frame.get("t").and_then(Value::as_str);
+    match t {
+        Some(crate::inbound::REPLAY_JOURNAL) => {
+            d.replay_journal().await?;
+            d.renotify().await
+        }
+        Some("deliver") if frame.get("env").is_some_and(Value::is_object) => {
+            d.handle_env(&frame["env"]).await
+        }
+        Some(crate::relay::CAUGHT_UP) => {
+            d.note_online();
+            let connection = frame.get("connection").and_then(Value::as_u64).unwrap_or(0);
+            if connection > d.gave_up() {
+                d.caught_up(connection);
+            }
+            d.wake_groups();
+            Ok(())
+        }
+        Some("queue_overflow") => {
+            let group_id = text(frame, "group_id").unwrap_or_default();
+            if let Some(epoch) = d.group_epoch(group_id) {
+                let data = Json::Object(vec![
+                    ("msg_id".into(), json_of(frame.get("msg_id"))),
+                    ("epoch".into(), json_of(frame.get("epoch"))),
+                ]);
+                if frame.get("lost").and_then(Value::as_str) == Some("application") {
+                    let cause = format!("application_gap/{group_id}/{epoch}");
+                    d.emit(group_id, "application_gap", &cause, data).await?;
+                } else {
+                    d.out_of_sync(group_id, "queue_overflow", data).await?;
+                }
+            }
+            d.ack(&py_str(frame.get("msg_id"))).await;
+            Ok(())
+        }
+        _ => {
+            let code = frame
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            tracing::info!(t = t.unwrap_or_default(), code, "relay_frame_ignored");
+            Ok(())
+        }
+    }
+}
+
+/// What dropping a malformed envelope needs from the runtime: the calls
+/// `Engine._malformed` makes.
+pub trait Malforming: Sync {
+    /// The epoch this instance holds for the group, if it holds it.
+    fn group_epoch(&self, group_id: &str) -> Option<u64>;
+
+    /// Raise `kind` for the group, with `cause` and `data` (`emit`).
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        cause: &'a str,
+        data: Json,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Mark the group out of sync, for `reason`, with `cause`.
+    fn out_of_sync<'a>(
+        &'a self,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Tell the human of a malformed join request or Welcome
+    /// (`_malformed_join`).
+    fn malformed_join<'a>(
+        &'a self,
+        env: &'a Value,
+        kind: &'a str,
+        problem: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Ack the relay's copy.
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
+}
+
+/// Drop a malformed envelope as `Engine._malformed` does (SPEC §7.1): in a
+/// group this instance holds, `relay_misbehaviour` once per group, problem
+/// and epoch, and for a commit the group is out of sync too (it is behind
+/// now); a malformed join request or Welcome is told with no group; then
+/// the relay's copy is acked if its `msg_id` is text.
+///
+/// # Errors
+///
+/// The failure of what it was handed to.
+pub async fn malformed<M: Malforming + ?Sized>(
+    m: &M,
+    env: &Value,
+    problem: &'static str,
+) -> Result<(), Failure> {
+    tracing::info!(problem, "envelope_malformed");
+    let kind = text(env, "kind");
+    let held = text(env, "group_id").and_then(|g| m.group_epoch(g).map(|e| (g, e)));
+    if let Some((group_id, epoch)) = held {
+        let cause = format!("malformed_envelope/{group_id}/{problem}/{epoch}");
+        let data = Json::Object(vec![
+            ("reason".into(), Json::String("malformed_envelope".into())),
+            ("problem".into(), Json::String(problem.into())),
+        ]);
+        m.emit(group_id, "relay_misbehaviour", &cause, data).await?;
+        if kind == Some("commit") {
+            let cause = format!("out_of_sync/{group_id}/commit_dropped/{epoch}");
+            m.out_of_sync(group_id, "commit_dropped", &cause).await?;
+        }
+    } else if let Some(kind @ ("join_request" | "welcome_wrapped")) = kind {
+        m.malformed_join(env, kind, problem).await?;
+    }
+    if let Some(msg_id) = text(env, "msg_id") {
+        m.ack(msg_id).await;
+    }
+    Ok(())
+}
+
+/// The message a frame carries, to count its handlings by
+/// (`Engine._frame_key`): `None` for any other frame, and for a message
+/// recorded already (a redelivery, only acked). `inbox_state` answers the
+/// inbox row of a sender's message; a lookup that fails counts as none.
+pub fn frame_key(
+    frame: &Value,
+    inbox_state: impl Fn(&str, &str) -> Result<Option<String>, Failure>,
+) -> Option<String> {
+    let env = frame
+        .get("env")
+        .filter(|_| frame.get("t").and_then(Value::as_str) == Some("deliver"))?;
+    let (Some(_), Some(msg_id)) = (text(env, "sender"), text(env, "msg_id")) else {
+        return None;
+    };
+    let sender = envelope::inbox_sender(env);
+    if let Ok(Some(_)) = inbox_state(&sender, msg_id) {
+        return None;
+    }
+    Some(envelope::journal_key(&sender, msg_id))
 }
 
 /// The runtime's side of finishing a processed group message.

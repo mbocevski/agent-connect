@@ -8,8 +8,10 @@ use std::fmt::Write as _;
 
 use agentconnect_core::group::{MessageHeader, MessageKind};
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::receive::{
-    CoreRefusal, Finishing, Grouping, Handling, Lookups, finish, handle_env, on_group_message,
+    CoreRefusal, Dispatching, Finishing, Grouping, Handling, Lookups, Malforming, dispatch_frame,
+    finish, frame_key, handle_env, malformed, on_group_message,
 };
 use serde_json::Value;
 
@@ -376,5 +378,200 @@ async fn finishing_a_message_makes_the_pythons_calls() {
             .map(|c| c.as_str().unwrap().to_owned())
             .collect();
         assert_eq!(*f.calls.lock().unwrap(), want, "{case}");
+    }
+}
+
+fn receive_vectors() -> Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/runtime-receive.json"
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A runtime answering `_dispatch_frame`'s and `_malformed`'s questions
+/// from a case and recording what it was asked to do, as the Python's
+/// stand-in did.
+struct Frames<'a> {
+    case: &'a Value,
+    calls: std::sync::Mutex<Vec<String>>,
+    caught_up: std::sync::Mutex<u64>,
+}
+
+impl<'a> Frames<'a> {
+    fn new(case: &'a Value) -> Self {
+        Self {
+            case,
+            calls: std::sync::Mutex::default(),
+            caught_up: std::sync::Mutex::new(0),
+        }
+    }
+
+    fn push(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    fn done<'b>(&'b self, call: String) -> BoxFuture<'b, Result<(), Failure>> {
+        self.push(call);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn held(&self) -> Option<u64> {
+        self.case["group"]["epoch"].as_u64()
+    }
+}
+
+impl Dispatching for Frames<'_> {
+    fn replay_journal(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        self.done("replay_journal".into())
+    }
+
+    fn renotify(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        self.done("renotify".into())
+    }
+
+    fn handle_env<'b>(&'b self, _: &'b Value) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done("handle_env".into())
+    }
+
+    fn note_online(&self) {
+        self.push("note_online:True".into());
+    }
+
+    fn gave_up(&self) -> u64 {
+        self.case["gave_up"].as_u64().unwrap()
+    }
+
+    fn caught_up(&self, connection: u64) {
+        *self.caught_up.lock().unwrap() = connection;
+        self.push("outbox_wake".into());
+    }
+
+    fn wake_groups(&self) {
+        self.push("groups_wake".into());
+    }
+
+    fn group_epoch(&self, _: &str) -> Option<u64> {
+        self.held()
+    }
+
+    fn emit<'b>(
+        &'b self,
+        _: &'b str,
+        kind: &'b str,
+        cause: &'b str,
+        data: Json,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("emit:{kind}:{cause}:{}", pyjson::dumps(&data)))
+    }
+
+    fn out_of_sync<'b>(
+        &'b self,
+        _: &'b str,
+        reason: &'b str,
+        data: Json,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("out_of_sync:{reason}:{}", pyjson::dumps(&data)))
+    }
+
+    fn ack<'b>(&'b self, msg_id: &'b str) -> BoxFuture<'b, ()> {
+        self.push(format!("ack:{msg_id}"));
+        Box::pin(async {})
+    }
+}
+
+impl Malforming for Frames<'_> {
+    fn group_epoch(&self, _: &str) -> Option<u64> {
+        self.held()
+    }
+
+    fn emit<'b>(
+        &'b self,
+        _: &'b str,
+        kind: &'b str,
+        cause: &'b str,
+        data: Json,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("emit:{kind}:{cause}:{}", pyjson::dumps(&data)))
+    }
+
+    fn out_of_sync<'b>(
+        &'b self,
+        _: &'b str,
+        reason: &'b str,
+        cause: &'b str,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("out_of_sync:{reason}:{cause}"))
+    }
+
+    fn malformed_join<'b>(
+        &'b self,
+        _: &'b Value,
+        kind: &'b str,
+        problem: &'b str,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("malformed_join:{kind}:{problem}"))
+    }
+
+    fn ack<'b>(&'b self, msg_id: &'b str) -> BoxFuture<'b, ()> {
+        self.push(format!("ack:{msg_id}"));
+        Box::pin(async {})
+    }
+}
+
+#[test]
+fn frames_are_handled_as_the_python_handles_them() {
+    let v = receive_vectors();
+    let cases = v["dispatch"].as_array().unwrap();
+    assert!(cases.len() >= 50);
+    for case in cases {
+        let frames = Frames::new(case);
+        block_on(dispatch_frame(&frames, &case["frame"])).unwrap();
+        assert_eq!(
+            frames.calls.into_inner().unwrap(),
+            strings(&case["calls"]),
+            "{case}"
+        );
+        assert_eq!(
+            *frames.caught_up.lock().unwrap(),
+            case["caught_up"].as_u64().unwrap(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn malformed_envelopes_are_dropped_as_the_python_drops_them() {
+    let v = receive_vectors();
+    let cases = v["malformed"].as_array().unwrap();
+    assert!(cases.len() >= 100);
+    for case in cases {
+        let frames = Frames::new(case);
+        block_on(malformed(&frames, &case["env"], "ct")).unwrap();
+        assert_eq!(
+            frames.calls.into_inner().unwrap(),
+            strings(&case["calls"]),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn frames_are_keyed_as_the_python_keys_them() {
+    let v = receive_vectors();
+    let cases = v["frame_key"].as_array().unwrap();
+    assert!(cases.len() >= 40);
+    for case in cases {
+        let recorded = case["recorded"].as_str().unwrap();
+        let key = frame_key(&case["frame"], |_, _| match recorded {
+            "raises" => Err(Failure {
+                kind: Kind::Transient,
+                group_id: None,
+                reason: "store".into(),
+            }),
+            "recorded" => Ok(Some("done".into())),
+            _ => Ok(None),
+        });
+        assert_eq!(key.as_deref(), case["key"].as_str(), "{case}");
     }
 }
