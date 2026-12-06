@@ -95,6 +95,131 @@ def test_python_non_test_files_do_not_count(repo: Path) -> None:
     assert check_manifest.check(repo) == ["vec.json: no python test references it"]
 
 
+NAMES = """def output_names(sections):
+    return {names}
+"""
+
+
+def _generated(repo: Path, monkeypatch: pytest.MonkeyPatch, **entry: object) -> None:
+    """``runtime-a.json``, written by ``scripts/gen.py``, a registered generator."""
+    monkeypatch.setattr(
+        check_manifest, "GENERATORS", {"scripts/gen.py": ("scripts/names.py", "scripts/sections")}
+    )
+    _write(repo / "testdata" / "runtime-a.json", "[]")
+    _write(repo / "scripts" / "gen.py", "")
+    _write(repo / "scripts" / "names.py", NAMES.format(names={"runtime-a.json"}))
+    _write(repo / "scripts" / "sections" / "one.py", "")
+    _write(repo / "daemon" / "tests" / "test_gen.py", "SCRIPT = 'scripts/gen.py'")
+    _manifest(
+        repo,
+        {
+            "vec.json": {"suites": ["rust", "python"]},
+            "runtime-a.json": {"generated_by": ["scripts/gen.py"], "suites": ["python"]} | entry,
+        },
+    )
+
+
+@pytest.mark.parametrize("paths", [["scripts/gen.py"], ["scripts/gen.py", "scripts/sections"]])
+def test_a_generated_file_is_referenced_by_the_test_that_loads_its_script(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str]
+) -> None:
+    _generated(repo, monkeypatch, generated_by=paths)
+    assert check_manifest.check(repo) == []
+
+
+def test_a_generated_file_its_script_doesnt_write_is_refused(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _generated(repo, monkeypatch)
+    _write(repo / "scripts" / "names.py", NAMES.format(names={"runtime-b.json"}))
+    assert check_manifest.check(repo) == ["runtime-a.json: scripts/gen.py doesn't write it"]
+
+
+def test_a_note_that_names_the_file_doesnt_make_it_written(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _generated(repo, monkeypatch, generated_by=["scripts/gen.py", "scripts/sections"])
+    _write(repo / "scripts" / "gen.py", "# runtime-a.json\n")
+    _write(repo / "scripts" / "names.py", NAMES.format(names=set()) + "# runtime-a.json\n")
+    _write(repo / "scripts" / "sections" / "_note.py", "# runtime-a.json")
+    _write(repo / "scripts" / "sections" / "note.py", "# runtime-a.json")
+    assert check_manifest.check(repo) == ["runtime-a.json: scripts/gen.py doesn't write it"]
+
+
+def test_a_generated_file_needs_a_test_that_loads_the_script(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _generated(repo, monkeypatch)
+    _write(repo / "daemon" / "tests" / "test_gen.py", "")
+    assert check_manifest.check(repo) == ["runtime-a.json: no python test references it"]
+
+
+def test_a_generated_files_rust_suite_still_needs_its_name(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _generated(repo, monkeypatch, suites=["rust", "python"])
+    assert check_manifest.check(repo) == ["runtime-a.json: no rust test references it"]
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        [],
+        "scripts/gen.py",
+        [""],
+        [3],
+        ["../gen.py"],
+        ["/etc/passwd"],
+        ["scripts/missing.py"],
+        # A real script that doesn't write it, or not a script, with a note naming the file.
+        ["scripts/check_manifest.py", "scripts/probe_note.py"],
+        ["daemon", "scripts/probe_note.py"],
+        ["scripts/gen.py", "scripts/probe_note.py"],
+        ["scripts/gen.py", "daemon/tests"],
+        ["scripts/gen.py", "scripts/sections", "scripts/probe_note.py"],
+    ],
+)
+def test_generated_by_names_a_listed_generator_and_its_sections_only(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, paths: object
+) -> None:
+    _generated(repo, monkeypatch, generated_by=paths)
+    _write(repo / "scripts" / "probe_note.py", "# runtime-a.json")
+    problems = check_manifest.check(repo)
+    assert len(problems) == 1
+    assert problems[0].startswith("runtime-a.json: 'generated_by' must be one of")
+
+
+def test_a_generator_that_cant_say_what_it_writes_is_reported(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _generated(repo, monkeypatch)
+    _write(repo / "scripts" / "names.py", "raise RuntimeError('boom')")
+    (problem,) = check_manifest.check(repo)
+    assert problem.startswith("runtime-a.json: scripts/names.py can't list the files")
+
+
+@pytest.mark.parametrize("where", ["test", "comment", "fixture"])
+def test_text_naming_a_glob_makes_a_file_no_test_reads_pass_for_nothing(
+    repo: Path, where: str
+) -> None:
+    """A glob in a docstring, a comment or a fixture is text, not a reference."""
+    _write(repo / "testdata" / "runtime-orphan.json", "{}")
+    _manifest(
+        repo,
+        {
+            "vec.json": {"suites": ["rust", "python"]},
+            "runtime-orphan.json": {"suites": ["python"]},
+        },
+    )
+    text = {
+        "test": '"""Every ``testdata/runtime-*.json``."""',
+        "comment": "# see testdata/run*",
+        "fixture": 'GLOB = "testdata/runtime-*.json"',
+    }[where]
+    _write(repo / "daemon" / "tests" / "test_set.py", text)
+    assert check_manifest.check(repo) == ["runtime-orphan.json: no python test references it"]
+
+
 def test_bad_suites_are_reported(repo: Path) -> None:
     _manifest(repo, {"vec.json": {"suites": []}})
     assert "non-empty list" in check_manifest.check(repo)[0]

@@ -243,6 +243,12 @@ part of `just test` and a CI job) fails when:
 - a file has an entry both in the manifest and in a sidecar;
 - a declared suite has no test source that mentions the file name.
 
+The vectors of the Rust runtime (`testdata/runtime-*.json`) are written by
+`scripts/gen_runtime_vectors.py`. A new file takes a module of its own in
+[`scripts/runtime_vector_sections/`](scripts/runtime_vector_sections/README.md),
+found by glob, for the same reason; their entries say `generated_by` that script, and
+`daemon/tests/test_runtime_vectors.py` holds the script's files to those entries.
+
 Vendored vectors are kept byte-for-byte; the pre-commit hooks exempt them from
 the end-of-file fixer, the typo check and the attribution scan. First vector: `testdata/sas-emoji.json`, the Matrix SAS
 emoji table (64 entries, Apache-2.0) used by SPEC section 11. It is checked

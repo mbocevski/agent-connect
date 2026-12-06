@@ -5,6 +5,10 @@ of inputs, so the Rust runtime (ADR-011) can be checked against them
 recomputes every answer, so the file can't drift from the Python.
 
 usage: gen_runtime_vectors.py [--check]
+
+A new vector file takes a module of its own in ``scripts/runtime_vector_sections/``
+(its README), found by glob, so that changes that each add a file don't edit the
+same lines of this one.
 """
 
 # The probabilities and sizes below shape random test inputs; naming each
@@ -16,10 +20,12 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import importlib.util
 import itertools
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import tempfile
@@ -64,7 +70,7 @@ from agentconnect.relay import b64, unb64
 from agentconnect.schemas import INTERFACE_FIELDS, normalize
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
     from agentconnect.store import Store
 
@@ -95,8 +101,8 @@ FORGET_OUT = ROOT / "testdata" / "runtime-forget.json"
 SAFETY_PURGE_OUT = ROOT / "testdata" / "runtime-safety-purge.json"
 EXPIRE_OUT = ROOT / "testdata" / "runtime-expire.json"
 STORE_SCHEMA_OUT = ROOT / "testdata" / "runtime-store-schema.json"
-LOG_OUT = ROOT / "testdata" / "runtime-log.json"
 HELD_OUT = ROOT / "testdata" / "runtime-held.json"
+LOG_OUT = ROOT / "testdata" / "runtime-log.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -6369,38 +6375,102 @@ def held_vectors() -> dict[str, Any]:
     }
 
 
+SECTIONS = ROOT / "scripts" / "runtime_vector_sections"
+SECTION_FILE = re.compile(r"runtime-[a-z0-9]+(-[a-z0-9]+)*\.json")
+
+
+def _sections(directory: Path = SECTIONS, taken: frozenset[Path] = frozenset()) -> dict[Path, Any]:
+    """The modules in ``directory`` by the file each writes, in the order of their
+    names. Each has ``FILE``, the name of its file in ``testdata/``
+    (``runtime-<name>.json``), and ``vectors(gen)``, which is given this module
+    and answers what the file holds. A name that starts with ``_`` isn't one."""
+    found: dict[Path, Any] = {}
+    for path in sorted(directory.glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        spec = importlib.util.spec_from_file_location(f"runtime_vector_sections.{path.stem}", path)
+        if spec is None or spec.loader is None:
+            raise SystemExit(f"{path.name}: cannot be loaded")
+        section = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(section)
+        name = str(section.FILE)
+        if not SECTION_FILE.fullmatch(name):
+            raise SystemExit(f"{path.name}: FILE {name!r} is not runtime-<name>.json")
+        out = ROOT / "testdata" / name
+        if out in found or out in taken:
+            raise SystemExit(f"{path.name}: {name} is written by another section")
+        found[out] = section
+    return found
+
+
+def section_outputs(
+    directory: Path = SECTIONS, taken: frozenset[Path] = frozenset()
+) -> dict[Path, str]:
+    """The vector files of the modules in ``directory``, in the order of their
+    names, and what each holds."""
+    return {
+        out: render(section.vectors(sys.modules[__name__]))
+        for out, section in _sections(directory, taken).items()
+    }
+
+
+def _builtin() -> dict[Path, Callable[[], str]]:
+    """The vector files this module writes itself, each with what renders it."""
+    return {
+        OUT: render,
+        POLICY_OUT: lambda: render(policy_vectors()),
+        SCHEMAS_OUT: lambda: render(schemas_vectors()),
+        JSON_OUT: lambda: render(json_vectors()),
+        BASE64URL_OUT: lambda: render(base64url_vectors()),
+        CONFIG_OUT: lambda: render(config_vectors()),
+        INBOX_OUT: lambda: render(inbox_vectors()),
+        EVENTS_OUT: lambda: render(events_vectors()),
+        QUEUE_OUT: lambda: render(queue_vectors()),
+        INBOUND_OUT: lambda: render(inbound_vectors()),
+        ENVELOPES_OUT: lambda: render(envelope_vectors()),
+        JOURNAL_OUT: lambda: render(journal_vectors()),
+        BARE_OUT: lambda: render(bare_vectors()),
+        RECEIVE_OUT: lambda: render(receive_vectors()),
+        SETTLE_OUT: lambda: render(settle_vectors()),
+        EFFECTS_OUT: lambda: render(effects_vectors()),
+        MAKE_OUT: lambda: render(make_vectors()),
+        DELIVER_OUT: lambda: render(deliver_vectors()),
+        EMIT_OUT: lambda: render(emit_vectors()),
+        NOTIFY_OUT: lambda: render(notify_vectors()),
+        RETENTION_OUT: lambda: render(retention_vectors()),
+        VIOLATIONS_OUT: lambda: render(violations_vectors()),
+        FORGET_OUT: lambda: render(forget_vectors()),
+        SAFETY_PURGE_OUT: lambda: render(safety_purge_vectors()),
+        EXPIRE_OUT: lambda: render(expire_vectors()),
+        STORE_SCHEMA_OUT: lambda: render(store_schema_vectors()),
+        LOG_OUT: lambda: render(log_vectors()),
+        HELD_OUT: lambda: render(held_vectors()),
+    }
+
+
+def output_names() -> set[str]:
+    """The names of the files :func:`outputs` writes, from the list
+    ``check_manifest`` reads (``scripts/runtime_vector_names.py``)."""
+    spec = importlib.util.spec_from_file_location(
+        "runtime_vector_names", ROOT / "scripts" / "runtime_vector_names.py"
+    )
+    if spec is None or spec.loader is None:
+        raise SystemExit("scripts/runtime_vector_names.py cannot be loaded")
+    names = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(names)
+    return set(names.output_names(SECTIONS))
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {
-        OUT: render(),
-        POLICY_OUT: render(policy_vectors()),
-        SCHEMAS_OUT: render(schemas_vectors()),
-        JSON_OUT: render(json_vectors()),
-        BASE64URL_OUT: render(base64url_vectors()),
-        CONFIG_OUT: render(config_vectors()),
-        INBOX_OUT: render(inbox_vectors()),
-        EVENTS_OUT: render(events_vectors()),
-        QUEUE_OUT: render(queue_vectors()),
-        INBOUND_OUT: render(inbound_vectors()),
-        ENVELOPES_OUT: render(envelope_vectors()),
-        JOURNAL_OUT: render(journal_vectors()),
-        BARE_OUT: render(bare_vectors()),
-        RECEIVE_OUT: render(receive_vectors()),
-        SETTLE_OUT: render(settle_vectors()),
-        EFFECTS_OUT: render(effects_vectors()),
-        MAKE_OUT: render(make_vectors()),
-        DELIVER_OUT: render(deliver_vectors()),
-        EMIT_OUT: render(emit_vectors()),
-        NOTIFY_OUT: render(notify_vectors()),
-        RETENTION_OUT: render(retention_vectors()),
-        VIOLATIONS_OUT: render(violations_vectors()),
-        FORGET_OUT: render(forget_vectors()),
-        SAFETY_PURGE_OUT: render(safety_purge_vectors()),
-        EXPIRE_OUT: render(expire_vectors()),
-        STORE_SCHEMA_OUT: render(store_schema_vectors()),
-        LOG_OUT: render(log_vectors()),
-        HELD_OUT: render(held_vectors()),
-    }
+    found = {path: render_it() for path, render_it in _builtin().items()}
+    found |= section_outputs(taken=frozenset(found))
+    if {path.name for path in found} != output_names():
+        raise SystemExit(
+            "scripts/runtime_vector_names.py lists other files than this script writes: "
+            f"{sorted({p.name for p in found} ^ output_names())}"
+        )
+    return found
 
 
 def main(argv: list[str]) -> int:

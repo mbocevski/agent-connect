@@ -11,6 +11,7 @@ from them: after a change to ``agentconnect.backoff`` or
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -25,16 +26,30 @@ sys.modules["gen_runtime_vectors"] = gen
 _spec.loader.exec_module(gen)
 
 
+def _declared() -> set[str]:
+    """The files whose manifest entry or sidecar says this generator writes them."""
+    testdata = ROOT / "testdata"
+    entries = json.loads((testdata / "MANIFEST.json").read_text(encoding="utf-8"))["files"]
+    for sidecar in (testdata / "manifest.d").glob("*.json"):
+        entries[sidecar.name] = json.loads(sidecar.read_text(encoding="utf-8"))
+    return {
+        name
+        for name, entry in entries.items()
+        if entry.get("generated_by", [""])[0] == "scripts/gen_runtime_vectors.py"
+    }
+
+
+def test_the_generator_writes_the_files_the_manifest_says_it_does() -> None:
+    """A file one side lists and the other doesn't is one no test reads."""
+    written = {path.name for path in gen.outputs()}
+    assert written == gen.output_names()  # what check_manifest asks the script
+    assert written == _declared()
+
+
 def test_the_runtime_vectors_are_what_the_python_answers() -> None:
-    """``runtime-leaves.json``, ``runtime-policy.json``, ``runtime-schemas.json``,
-    ``runtime-json.json``, ``base64url.json``, ``runtime-inbox.json``,
-    ``runtime-events.json``, ``runtime-queue.json``, ``runtime-inbound.json``,
-    ``runtime-envelopes.json``, ``runtime-journal.json``, ``runtime-bare.json``,
-    ``runtime-receive.json``, ``runtime-settle.json``, ``runtime-effects.json``,
-    ``runtime-make.json``, ``runtime-deliver.json``, ``runtime-emit.json``,
-    ``runtime-notify.json``, ``runtime-retention.json``, ``runtime-violations.json``,
-    ``runtime-forget.json``, ``runtime-safety-purge.json``, ``runtime-expire.json``,
-    ``runtime-store-schema.json``, ``runtime-log.json`` and ``runtime-held.json``."""
+    """Every ``testdata/runtime-*.json`` and ``base64url.json``: the files this
+    generator writes, the older ones in it and each module of
+    ``scripts/runtime_vector_sections/``."""
     for path, text in gen.outputs().items():
         committed = path.read_text(encoding="utf-8")
         assert committed == text, f"{path.name} is stale: run scripts/gen_runtime_vectors.py"

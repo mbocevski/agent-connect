@@ -1,4 +1,5 @@
 {
   "description": "The Python runtime's log tags and lines (agentconnect.log): hid of texts, bytes and None, the redacted field names, and logged events rendered as their JSON lines after the content fields are redacted. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime's log seam replays it (runtime/tests/log_vectors.rs).",
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"],
   "suites": ["rust", "python"]
 }
