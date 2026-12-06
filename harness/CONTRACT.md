@@ -22,7 +22,8 @@ stay as they are and every runtime runs them.
   `harness/browser/tests`), outside `just test`: runtime-wasm in Chromium,
   Firefox and WebKit against the harness relay, today the relay link over
   the browser's WebSocket, the transport's refusals and the keystore on
-  real IndexedDB. The real OPFS storage joins it with the browser storage.
+  real IndexedDB, and the browser storage on real OPFS in a dedicated
+  worker.
 
 - **The contract tests in `daemon/tests`**, the `[contract]` table of
   [`daemon/tests/contract.toml`](../daemon/tests/contract.toml). Each takes

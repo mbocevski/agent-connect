@@ -11,18 +11,23 @@ and REST over `fetch` is checked in Node (runtime-wasm/tests/transport.mjs).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import threading
 from collections.abc import AsyncIterator, Iterator
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
 from playwright.async_api import Page, async_playwright
 
 from agentconnect_harness.relay import RelayProcess
+
+REPO = Path(__file__).resolve().parents[3]
 
 # A browser starts in seconds, not the harness's tens of milliseconds.
 pytestmark = pytest.mark.timeout(120)
@@ -36,8 +41,59 @@ window.call = async (name, ...args) => {
   const out = await wasm[name](...args);
   try { return JSON.parse(out); } catch { return out; }
 };
+// A dedicated worker running the module: OPFS's SAH pool needs one.
+window.inWorker = (name, ...args) => {
+  window.worker ??= new Promise((ready) => {
+    const w = new Worker("./worker.js", { type: "module" });
+    w.addEventListener("message", (e) => e.data === "ready" && ready(w), { once: true });
+  });
+  return window.worker.then((w) => new Promise((done, fail) => {
+    const id = Math.random();
+    const reply = ({ data }) => {
+      if (data[0] !== id) return;
+      w.removeEventListener("message", reply);
+      data[1] ? done(JSON.parse(data[2])) : fail(new Error(data[2]));
+    };
+    w.addEventListener("message", reply);
+    w.postMessage([id, name, args]);
+  }));
+};
+// Ends the worker (its OPFS handles go with it), then reads every OPFS file
+// raw: whether `marker` is in any, and how many bytes there were.
+window.scanOpfs = async (marker) => {
+  (await window.worker)?.terminate();
+  window.worker = undefined;
+  const needle = new TextEncoder().encode(marker);
+  let bytes = 0, found = false;
+  const walk = async (dir) => {
+    for await (const [, entry] of dir.entries()) {
+      if (entry.kind === "directory") { await walk(entry); continue; }
+      const data = new Uint8Array(await (await entry.getFile()).arrayBuffer());
+      bytes += data.length;
+      outer: for (let i = 0; i + needle.length <= data.length; i++) {
+        for (let j = 0; j < needle.length; j++) if (data[i + j] !== needle[j]) continue outer;
+        found = true;
+        break;
+      }
+    }
+  };
+  await walk(await navigator.storage.getDirectory());
+  return { bytes, found };
+};
 window.ready = true;
 </script>
+"""
+
+WORKER = """import init, * as wasm from "./agentconnect_runtime_wasm.js";
+await init();
+self.onmessage = async ({ data: [id, name, args] }) => {
+  try {
+    postMessage([id, true, await wasm[name](...args)]);
+  } catch (e) {
+    postMessage([id, false, String(e?.message ?? e)]);
+  }
+};
+postMessage("ready");
 """
 
 
@@ -60,6 +116,7 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     root = tmp_path_factory.mktemp("site")
     shutil.copytree(bindings, root, dirs_exist_ok=True)
     (root / "index.html").write_text(PAGE)
+    (root / "worker.js").write_text(WORKER)
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -157,3 +214,71 @@ async def test_two_opens_of_a_new_keystore_share_one_wrapping_key(page: Page) ->
         "kept_first": True,
         "kept_second": True,
     }
+
+
+async def in_worker(page: Page, name: str, *args: object) -> Any:
+    return await page.evaluate(
+        "([name, args]) => window.inWorker(name, ...args)", [name, list(args)]
+    )
+
+
+async def scan_opfs(page: Page, marker: str) -> dict[str, Any]:
+    return await page.evaluate("(marker) => window.scanOpfs(marker)", marker)
+
+
+MARKER = "PLAINTEXT-MARKER-browser-storage"
+
+
+async def test_both_databases_live_on_opfs_encrypted_and_reopen(page: Page) -> None:
+    """A member's databases are made on OPFS with the native schema; after
+    the worker ends, no OPFS byte holds the marker written into both, and a
+    new worker opens them again."""
+    made = await in_worker(page, "opfsMember", "member")
+    assert made["daemon_version"] == 2
+    assert made["group"]
+    scanned = await scan_opfs(page, MARKER)
+    assert scanned["bytes"] > 8192, "both databases are on OPFS"
+    assert not scanned["found"], "plaintext in an OPFS file"
+    assert await in_worker(page, "opfsReopen", "member") == {"marker": MARKER}
+
+
+async def test_a_wrong_key_is_refused_before_any_write(page: Page) -> None:
+    await in_worker(page, "opfsMember", "member")
+    await scan_opfs(page, MARKER)
+    said = await in_worker(page, "opfsWrongKey", "someone-else")
+    assert said == {"refused": "the database key doesn't open this file", "unchanged": True}
+
+
+async def test_a_newer_daemon_database_is_refused_untouched(page: Page) -> None:
+    await in_worker(page, "opfsMember", "member")
+    await scan_opfs(page, MARKER)
+    said = await in_worker(page, "opfsNewer", "member")
+    assert said == {
+        "refused": "database schema version 3; this runtime knows only 2",
+        "unchanged": True,
+    }
+
+
+async def test_the_python_made_data_directory_opens_on_opfs(page: Page) -> None:
+    """testdata/data-dir, imported as it is: the daemon database at the
+    current version with its group, the MLS store migrated through its
+    guarded copy, which is gone after."""
+    fixture = REPO / "testdata" / "data-dir"
+    meta = json.loads((REPO / "testdata" / "data-dir.json").read_text())
+    # As the fixture's README says: SHA-256 of its label; no key is kept.
+    db_key = list(hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest())
+    opened = await page.evaluate(
+        """async ([daemon, mls, key]) => window.inWorker("opfsFixture", "fixture",
+             new Uint8Array(daemon), new Uint8Array(mls), new Uint8Array(key))""",
+        [
+            list((fixture / "daemon.sqlite3").read_bytes()),
+            list((fixture / "mls.sqlite3").read_bytes()),
+            db_key,
+        ],
+    )
+    assert opened == {"daemon_version": 2, "group": meta["group_id"], "copy_left": False}
+
+
+async def test_the_storage_checks_the_randomness_source_again(page: Page) -> None:
+    said = await in_worker(page, "storageRandomness", "member", False)
+    assert "randomness source is broken" in said

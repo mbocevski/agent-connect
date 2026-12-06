@@ -471,3 +471,331 @@ pub async fn keystore_refusals(name: String, in_memory: bool) -> Result<String, 
     let after_close = keys.get("identity").err().map(|e| e.to_string());
     Ok(json!({"human": human, "exportable": exportable, "after_close": after_close}).to_string())
 }
+
+// -- the browser storage (phase 4a) -------------------------------------------
+
+/// [`VfsFiles`](agentconnect_core::VfsFiles) for Node's memory VFS, whose
+/// file manager can't be reached safely: it refuses everything, so only what
+/// is refused before a file is touched runs over it.
+struct NoFiles;
+
+impl agentconnect_core::VfsFiles for NoFiles {
+    fn has_content(&self, _: &str) -> agentconnect_core::Result<bool> {
+        Err(agentconnect_core::Error::Storage(
+            "no file manager here".into(),
+        ))
+    }
+
+    fn copy(&self, _: &str, _: &str) -> agentconnect_core::Result<()> {
+        Err(agentconnect_core::Error::Storage(
+            "no file manager here".into(),
+        ))
+    }
+
+    fn remove(&self, _: &str) -> agentconnect_core::Result<()> {
+        Err(agentconnect_core::Error::Storage(
+            "no file manager here".into(),
+        ))
+    }
+}
+
+/// `f` with a `crypto.getRandomValues` that returns without filling, as a
+/// broken polyfill would; the real one is put back after.
+fn with_broken_randomness<T>(f: impl FnOnce() -> T) -> Result<T, JsError> {
+    let crypto = js_sys::Reflect::get(&js_sys::global(), &"crypto".into())
+        .map_err(|_| JsError::new("no crypto"))?;
+    let real = js_sys::Reflect::get(&crypto, &"getRandomValues".into())
+        .map_err(|_| JsError::new("no getRandomValues"))?;
+    let noop = js_sys::Function::new_with_args("a", "return a");
+    js_sys::Reflect::set(&crypto, &"getRandomValues".into(), &noop)
+        .map_err(|_| JsError::new("can't replace it"))?;
+    let out = f();
+    js_sys::Reflect::set(&crypto, &"getRandomValues".into(), &real)
+        .map_err(|_| JsError::new("can't put it back"))?;
+    Ok(out)
+}
+
+/// A member's keys in keystore `name` (`in_memory` in Node), made and
+/// flushed: what the storage opens with.
+async fn member_keys(
+    name: &str,
+    in_memory: bool,
+) -> Result<(Arc<BrowserKeyStore>, agentconnect_core::Instance), JsError> {
+    use agentconnect_runtime::identity::{load_db_key, load_identity, load_instance};
+
+    let keys = Arc::new(
+        BrowserKeyStore::open_in(name, in_memory)
+            .await
+            .map_err(js)?,
+    );
+    let identity = load_identity(keys.as_ref(), None).map_err(js)?;
+    let instance = load_instance(keys.as_ref(), &identity, None, &DateClock).map_err(js)?;
+    load_db_key(keys.as_ref(), &[]).map_err(js)?;
+    keys.flush().await.map_err(js)?;
+    Ok((keys, instance))
+}
+
+/// The daemon database over Node's memory VFS, as the browser opens it:
+/// made and prepared, kept across a reopen, a wrong key refused, and a file
+/// stamped newer refused and left at that version.
+#[wasm_bindgen(js_name = storageMemory)]
+pub async fn storage_memory(name: String) -> Result<String, JsError> {
+    use agentconnect_core::DbKey;
+    use agentconnect_runtime::platform::{SqlCipherStorage, SqlValue, Storage as _};
+    use agentconnect_runtime::store::schema;
+
+    use crate::storage::MEMORY_VFS;
+
+    let rng = Rng::os().map_err(js)?;
+    let (key, other) = (
+        DbKey::generate(&rng).map_err(js)?,
+        DbKey::generate(&rng).map_err(js)?,
+    );
+    let kv = |db: &SqlCipherStorage| -> Result<Vec<Vec<SqlValue>>, JsError> {
+        db.transaction(|tx| tx.query("SELECT value FROM kv WHERE key = 'marker'", &[]))
+            .map_err(js)
+    };
+    let db = SqlCipherStorage::create_in(MEMORY_VFS, &name, &key).map_err(js)?;
+    schema::prepare(&db).map_err(js)?;
+    db.transaction(|tx| {
+        tx.execute("INSERT INTO kv VALUES ('marker', 'kept')", &[])
+            .map(drop)
+    })
+    .map_err(js)?;
+    drop(db);
+    let again = SqlCipherStorage::open_in(MEMORY_VFS, &name, &key).map_err(js)?;
+    let version = again.schema_version().map_err(js)?;
+    let kept = kv(&again)? == [vec![SqlValue::Text("kept".into())]];
+    again
+        .transaction(|tx| tx.execute("PRAGMA user_version = 3", &[]).map(drop))
+        .map_err(js)?;
+    drop(again);
+    let wrong_key = SqlCipherStorage::open_in(MEMORY_VFS, &name, &other)
+        .err()
+        .map(|e| e.to_string());
+    let newer = SqlCipherStorage::open_in(MEMORY_VFS, &name, &key).map_err(js)?;
+    let refused = schema::prepare(&newer).err().map(|e| e.to_string());
+    Ok(json!({
+        "version": version,
+        "kept": kept,
+        "wrong_key": wrong_key,
+        "newer": refused,
+        "left_at": newer.schema_version().map_err(js)?,
+        "still_kept": kv(&newer)? == [vec![SqlValue::Text("kept".into())]],
+    })
+    .to_string())
+}
+
+/// The host opens no storage while the keystore has unflushed writes.
+#[wasm_bindgen(js_name = storageGate)]
+pub async fn storage_gate(name: String) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let (keys, _) = member_keys(&name, true).await?;
+    let mut unflushed = [0u8; 32];
+    Rng::os().map_err(js)?.fill(&mut unflushed).map_err(js)?;
+    keys.put("db_key_unflushed", &unflushed).map_err(js)?;
+    let host = BrowserHost::new(Arc::clone(&keys));
+    let before = host
+        .data_dir(crate::storage::MEMORY_VFS, &NoFiles)
+        .err()
+        .map(|e| e.to_string());
+    keys.flush().await.map_err(js)?;
+    // Flushed, it gets as far as the files, which NoFiles refuses.
+    let after = host
+        .data_dir(crate::storage::MEMORY_VFS, &NoFiles)
+        .err()
+        .map(|e| e.to_string());
+    Ok(json!({"before": before, "after": after}).to_string())
+}
+
+/// The storage checks the randomness source again, after the keystore
+/// opened: a getRandomValues broken since is refused before a file opens.
+#[wasm_bindgen(js_name = storageRandomness)]
+pub async fn storage_randomness(name: String, in_memory: bool) -> Result<String, JsError> {
+    let (keys, _) = member_keys(&name, in_memory).await?;
+    let host = BrowserHost::new(keys);
+    let refused = if in_memory {
+        with_broken_randomness(|| host.data_dir(crate::storage::MEMORY_VFS, &NoFiles).err())?
+    } else {
+        let files = crate::storage::install_opfs().await.map_err(js)?;
+        let out = with_broken_randomness(|| host.data_dir(crate::storage::OPFS_VFS, &files).err())?;
+        files.0.pause().map_err(js)?;
+        out
+    };
+    Ok(refused.map_or_else(|| "opened".to_owned(), |e| e.to_string()))
+}
+
+/// The marker written into both databases, as text and in a group's name.
+const MARKER: &str = "PLAINTEXT-MARKER-browser-storage";
+
+/// A member's keys in keystore `name` (IndexedDB), both databases on OPFS,
+/// and the marker written into each: a `kv` row in the daemon database, and
+/// a group named with it in the MLS store. Run in a dedicated worker; the
+/// pool lets its files go after. `{daemon_version, group}`.
+#[wasm_bindgen(js_name = opfsMember)]
+pub async fn opfs_member(name: String) -> Result<String, JsError> {
+    use agentconnect_core::group::Client;
+    use agentconnect_runtime::platform::Storage as _;
+
+    use crate::storage::OPFS_VFS;
+
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, instance) = member_keys(&name, false).await?;
+    let dir = BrowserHost::new(keys)
+        .data_dir(OPFS_VFS, &files)
+        .map_err(js)?;
+    let daemon_version = dir.daemon.schema_version().map_err(js)?;
+    dir.daemon
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO kv VALUES ('marker', ?)",
+                &[agentconnect_runtime::platform::SqlValue::Text(
+                    MARKER.into(),
+                )],
+            )
+            .map(drop)
+        })
+        .map_err(js)?;
+    let client = Client::new(
+        dir.mls,
+        Rng::os().map_err(js)?,
+        instance,
+        Arc::new(DateClock),
+    )
+    .map_err(js)?;
+    let group = client.create_group(MARKER, MARKER).map_err(js)?;
+    let group = b64(group.group_id());
+    drop(client);
+    drop(dir.daemon);
+    files.0.pause().map_err(js)?;
+    Ok(json!({"daemon_version": daemon_version, "group": group}).to_string())
+}
+
+/// Both databases opened again in a new worker: the marker row is there,
+/// and the MLS store opens. `{marker}`.
+#[wasm_bindgen(js_name = opfsReopen)]
+pub async fn opfs_reopen(name: String) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::Storage as _;
+
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, _) = member_keys(&name, false).await?;
+    let dir = BrowserHost::new(keys)
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .map_err(js)?;
+    let rows = dir
+        .daemon
+        .transaction(|tx| tx.query("SELECT value FROM kv WHERE key = 'marker'", &[]))
+        .map_err(js)?;
+    drop(dir);
+    files.0.pause().map_err(js)?;
+    Ok(json!({"marker": rows.first().and_then(|r| match r.first() {
+        Some(agentconnect_runtime::platform::SqlValue::Text(t)) => Some(t.clone()),
+        _ => None,
+    })})
+    .to_string())
+}
+
+/// The files as the pool holds them, for comparing before and after.
+fn snapshot(
+    files: &crate::storage::PoolFiles<sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil>,
+) -> Result<Vec<Vec<u8>>, JsError> {
+    use sqlite_wasm_rs::vfs::transfer::DbTransfer as _;
+
+    [crate::storage::DAEMON_DB, crate::storage::MLS_DB]
+        .iter()
+        .map(|n| files.0.export_db(n).map_err(js))
+        .collect()
+}
+
+/// Opening with keystore `other`'s database key, after `name`'s made the
+/// files: refused as a wrong key, the files' bytes unchanged.
+#[wasm_bindgen(js_name = opfsWrongKey)]
+pub async fn opfs_wrong_key(other: String) -> Result<String, JsError> {
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, _) = member_keys(&other, false).await?;
+    let before = snapshot(&files)?;
+    let refused = BrowserHost::new(keys)
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .err()
+        .map(|e| e.to_string());
+    let unchanged = snapshot(&files)? == before;
+    files.0.pause().map_err(js)?;
+    Ok(json!({"refused": refused, "unchanged": unchanged}).to_string())
+}
+
+/// The daemon database stamped at a version this runtime doesn't know:
+/// refused before anything is written, the files' bytes unchanged.
+#[wasm_bindgen(js_name = opfsNewer)]
+pub async fn opfs_newer(name: String) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::Storage as _;
+
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, _) = member_keys(&name, false).await?;
+    let host = BrowserHost::new(keys);
+    let dir = host
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .map_err(js)?;
+    dir.daemon
+        .transaction(|tx| tx.execute("PRAGMA user_version = 3", &[]).map(drop))
+        .map_err(js)?;
+    drop(dir);
+    let before = snapshot(&files)?;
+    let refused = host
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .err()
+        .map(|e| e.to_string());
+    let unchanged = snapshot(&files)? == before;
+    files.0.pause().map_err(js)?;
+    Ok(json!({"refused": refused, "unchanged": unchanged}).to_string())
+}
+
+/// The data directory the Python runtime made (`testdata/data-dir`), its
+/// files and database key given: imported into OPFS as they are, then
+/// opened, the MLS store migrated through its guarded copy.
+/// `{daemon_version, group, copy_left}`.
+#[wasm_bindgen(js_name = opfsFixture)]
+pub async fn opfs_fixture(
+    name: String,
+    daemon: Vec<u8>,
+    mls: Vec<u8>,
+    db_key: Vec<u8>,
+) -> Result<String, JsError> {
+    use agentconnect_core::VfsFiles as _;
+    use agentconnect_runtime::identity::DB_KEY;
+    use agentconnect_runtime::platform::{KeyStore as _, SqlValue, Storage as _};
+    use sqlite_wasm_rs::vfs::transfer::DbTransfer as _;
+
+    use crate::storage::{DAEMON_DB, MLS_DB};
+
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    for (file, bytes) in [(DAEMON_DB, &daemon), (MLS_DB, &mls)] {
+        files.remove(file).map_err(js)?;
+        files.0.import_db_unchecked(file, bytes).map_err(js)?;
+    }
+    let keys = Arc::new(BrowserKeyStore::open(&name).await.map_err(js)?);
+    keys.put(DB_KEY, &db_key).map_err(js)?;
+    keys.flush().await.map_err(js)?;
+    let dir = BrowserHost::new(keys)
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .map_err(js)?;
+    let group = dir
+        .daemon
+        .transaction(|tx| tx.query("SELECT group_id FROM groups", &[]))
+        .map_err(js)?;
+    let daemon_version = dir.daemon.schema_version().map_err(js)?;
+    drop(dir);
+    let copy_left = files
+        .has_content(&format!("{MLS_DB}.premigration"))
+        .map_err(js)?;
+    files.0.pause().map_err(js)?;
+    Ok(json!({
+        "daemon_version": daemon_version,
+        "group": match group.first().and_then(|r| r.first()) {
+            Some(SqlValue::Text(t)) => Some(t.clone()),
+            _ => None,
+        },
+        "copy_left": copy_left,
+    })
+    .to_string())
+}
