@@ -880,6 +880,39 @@ def test_a_first_pr_that_conflicts_with_main_is_left_out_and_the_rest_go_on(worl
     assert world.train_branches() == []
 
 
+@pytest.mark.parametrize("status", [2, 128])
+def test_a_merge_that_fails_without_being_a_conflict_stops_the_train(
+    world: World, status: int
+) -> None:
+    """git ends a merge with status 1 for a conflict. Anything else is git not
+    having been able to merge at all, which says nothing about the PR: the train
+    stops and says so, and doesn't hand the PR back as conflicting."""
+    world.prs(1, 2)
+    real = shutil.which("git")
+    assert real is not None
+    wrapper = world.repo.parent / "bin" / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in *" merge --squash "*)\n'
+        f'    echo "fatal: something else went wrong" >&2; exit {status} ;;\n'
+        "esac\n"
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "fatal: something else went wrong" in result.stderr
+    assert "stopped: couldn't merge #1 into train/" in result.stderr
+    assert f"(git merge, status {status})" in result.stderr
+    assert "left out" not in result.stdout + result.stderr
+    assert "not merged: #1 #2" in result.stderr
+    assert world.merged() == []
+    assert world.calls("ci ") == []
+    assert world.train_branches() == []
+    assert not list((world.repo / "target" / "merge-train").glob("*"))
+
+
 def test_a_pr_github_already_reports_as_conflicting_is_left_out_too(world: World) -> None:
     world.prs(1, 2)
     state = world.state()
