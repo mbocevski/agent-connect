@@ -351,3 +351,22 @@ fn a_row_the_python_store_wouldnt_write_is_refused() {
         })
         .unwrap();
 }
+
+/// A budget whose stored sum is near the top of an `i64` is refused, as the
+/// Python's unbounded sum is over its limit: the sum saturates, never wraps
+/// round below the limit and lets the request through.
+#[test]
+fn a_budget_near_the_top_of_an_i64_is_refused_not_wrapped() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO tier_budgets (key, day, used) VALUES ('k', 7, ?)",
+                &[SqlValue::Integer(i64::MAX - 1)],
+            )?;
+            let items = [("k".to_owned(), 5, 10)];
+            assert!(!trust::budget_take(tx, &items, 7)?);
+            Ok(())
+        })
+        .unwrap();
+}
