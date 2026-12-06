@@ -11,6 +11,10 @@
 //! caller's transaction ([`RulesHost::tx`]); effects outside this module
 //! (the knocks, a connection's ending, events, the audit row) are the
 //! host's.
+//!
+//! And what happens to the connections the rules made ([`connections`]).
+
+pub mod connections;
 
 use std::collections::BTreeSet;
 use std::fmt;

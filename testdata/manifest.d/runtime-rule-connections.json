@@ -1,0 +1,4 @@
+{
+  "description": "What the Python runtime's RuleService (agentconnect.runtime.trust, ADR-007) does with the connections the standing rules made, in a seeded run on a copy of testdata/data-dir/daemon.sqlite3: approved, connection_ended, instances_gone, _end_now, removal_failed, withdraw_join, detail, expiry, ends_at, next_end, end_due and automatic; each operation's answer or that it raised (on a connection whose held instances the store would not write), the calls it made to the rest of the runtime (members, approvals, knocks, the outbox, the audit, events, introductions, the tier) with what a stand-in answered, and a SHA-256 of the trust tables after each step, with the tables themselves at the end. Written by scripts/gen_connections_vectors.py and recomputed by daemon/tests/test_rule_connections_vectors.py; the Rust runtime replays it (runtime/tests/rule_connections_vectors.rs).",
+  "suites": ["rust", "python"]
+}
