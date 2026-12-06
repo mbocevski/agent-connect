@@ -182,8 +182,18 @@ def _ran(pushed: Pushed, result: subprocess.CompletedProcess[str], why: str) -> 
 
 def test_an_ordinary_push_of_new_work_runs_it(pushed: Pushed) -> None:
     new = pushed.commit("c.txt", "c\n", "feat: c")
-    _ran(pushed, pushed.hook(), "the branch is not on top of origin/main")
+    _ran(pushed, pushed.hook(), "the push adds commits to what the remote has")
     assert new == pushed.head()
+
+
+def test_new_work_on_a_branch_that_is_on_main_already_runs_it(pushed: Pushed) -> None:
+    """On top of main, with every earlier commit as it was: all that is new is
+    the commit on top, and that is what has never been tested."""
+    pushed.rebase()
+    pushed.git("push", "-qf", "origin", "feat")
+    pushed.old = pushed.head()
+    pushed.commit("c.txt", "c\n", "feat: c")
+    _ran(pushed, pushed.hook(), "the push adds commits to what the remote has")
 
 
 def test_a_rebase_with_one_more_commit_runs_it(pushed: Pushed) -> None:
@@ -253,8 +263,17 @@ def test_commits_in_another_order_run_it(pushed: Pushed) -> None:
 
 
 def test_a_branch_with_a_merge_commit_runs_it(pushed: Pushed) -> None:
-    pushed.git("merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+    pushed.rebase()
+    pushed.git("switch", "-qc", "side", "HEAD~1")
+    pushed.commit("side.txt", "side\n", "feat: on a side branch")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
     _ran(pushed, pushed.hook(), "the branch has a merge commit")
+
+
+def test_main_merged_into_the_branch_is_not_a_rebase(pushed: Pushed) -> None:
+    pushed.git("merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+    _ran(pushed, pushed.hook(), "the push adds commits to what the remote has")
 
 
 def test_a_commit_whose_change_cant_be_identified_runs_it(pushed: Pushed) -> None:
@@ -283,6 +302,50 @@ def test_a_new_branch_runs_it(pushed: Pushed) -> None:
     _ran(pushed, pushed.hook(old="<unset>"), "the branch is new on the remote")
     (pushed.tmp / "just.log").unlink()
     _ran(pushed, pushed.hook(old="0" * 40), "the branch is new on the remote")
+
+
+def test_a_new_branch_is_new_whatever_commit_the_runner_names_for_it(pushed: Pushed) -> None:
+    """For a branch the remote doesn't have, the hook runner gives the nearest
+    ancestor some other branch there has. Here that is the tip of `feat` as the
+    remote has it, and the new branch is `feat` rebased: the very commits a
+    rebase of `feat` would push, under another name."""
+    pushed.rebase()
+    pushed.git("switch", "-qc", "feat-again")
+    for named in (pushed.old, pushed.git("rev-parse", "origin/main")):
+        result = pushed.hook(old=named, PRE_COMMIT_REMOTE_BRANCH="refs/heads/feat-again")
+        _ran(pushed, result, "the branch is new on the remote")
+        (pushed.tmp / "just.log").unlink()
+
+
+def test_a_branch_someone_else_pushed_to_since_runs_it(pushed: Pushed) -> None:
+    """The commit the push replaces is not the one this repository last saw on
+    the remote's branch: what was tested there is not known."""
+    stale = pushed.old
+    pushed.commit("d.txt", "d\n", "feat: pushed from elsewhere")
+    pushed.git("push", "-q", "origin", "feat")
+    pushed.git("reset", "-q", "--hard", stale)
+    pushed.rebase()
+    result = pushed.hook(old=stale)
+    assert pushed.tested(), result.stdout
+    assert "is not the commit this repository last saw there" in result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_the_commit_of_another_branch_named_as_the_remotes_runs_it(pushed: Pushed) -> None:
+    """Two branches with the same two changes: the push to one is judged against
+    that one, not against the other."""
+    pushed.git("push", "-q", "origin", f"{pushed.old}:refs/heads/twin")
+    pushed.git("fetch", "-q", "origin")
+    pushed.commit("e.txt", "e\n", "feat: only on feat")
+    pushed.git("push", "-q", "origin", "feat")
+    moved = pushed.head()
+    pushed.git("reset", "-q", "--hard", pushed.old)
+    pushed.rebase()
+    twin = pushed.git("rev-parse", "origin/twin")
+    assert twin == pushed.old != moved
+    result = pushed.hook(old=twin)
+    assert pushed.tested(), result.stdout
+    assert "skipped" not in result.stdout
 
 
 @pytest.mark.parametrize(

@@ -8,7 +8,9 @@
 # here a second time is most of what keeps pushes waiting for each other. The
 # push is such a rebase only when all of this holds, and anything that can't be
 # established runs the tests:
-#   - it updates a branch that is on the remote already, and not main;
+#   - it updates a branch that is on the remote already, and not main: one this
+#     repository has fetched, at the commit the push replaces, which the
+#     pushed commit doesn't simply build on;
 #   - what is pushed is what is checked out (HEAD);
 #   - the pushed commit is on top of the remote's main as this repository has
 #     it (<remote>/main);
@@ -67,7 +69,15 @@ main="refs/remotes/$remote/main"
 git rev-parse --quiet --verify "$main^{commit}" >/dev/null 2>&1 || run_tests "there is no $remote/main here"
 [[ "$(git rev-parse HEAD 2>/dev/null)" == "$new" ]] || run_tests "what is pushed is not what is checked out"
 git cat-file -e "$old^{commit}" 2>/dev/null || run_tests "the remote's commit ${old:0:12} is not in this repository"
+# For a branch that is new on the remote the hook runner gives, as the remote's
+# commit, the nearest ancestor that some other branch there has. So the branch
+# has to be one this repository has seen on the remote, at that very commit,
+# and the push must not be that commit with more on top.
+seen="$(git rev-parse --quiet --verify "refs/remotes/$remote/${target#refs/heads/}^{commit}" 2>/dev/null)" \
+    || run_tests "the branch is new on the remote"
+[[ "$seen" == "$old" ]] || run_tests "the remote's copy of the branch is not the commit this repository last saw there"
 [[ "$old" != "$new" ]] || run_tests "nothing changed"
+! git merge-base --is-ancestor "$old" "$new" 2>/dev/null || run_tests "the push adds commits to what the remote has"
 git merge-base --is-ancestor "$main" "$new" 2>/dev/null || run_tests "the branch is not on top of $remote/main"
 left="$(git merge-base "$old" "$main" 2>/dev/null)" || run_tests "the remote's commit shares no history with $remote/main"
 [[ "$left" =~ $sha ]] || run_tests "the remote's commit shares no history with $remote/main"
