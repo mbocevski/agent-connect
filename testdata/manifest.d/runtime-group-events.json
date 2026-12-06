@@ -1,0 +1,7 @@
+{
+  "description": "The events of a merged commit in agentconnect.runtime.groups: membership_events over 200 random summaries (instances added, removed and left, with repeated instance ids and mailboxes, a summary without left) and members after them, and policy_events over 150 random pairs of previous and new policies (owners, admins of each shape, floor moderators) and current policies, including summaries journalled without the policies. Each case is JSON text in and the events as JSON text out, so their order and their data's key order are pinned. Written by scripts/gen_group_vectors.py and recomputed by daemon/tests/test_group_vectors.py; the Rust runtime checks it (runtime/tests/group_events_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

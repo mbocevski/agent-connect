@@ -29,6 +29,10 @@ checked against them.
   recording stand-in engine, with scripted relay answers and backoff
   (``runtime/tests/group_invites_vectors.rs``).
 
+* ``testdata/runtime-group-events.json``: the events of a merged commit
+  (``membership_events``, ``policy_events``) over random summaries,
+  members and policies (``runtime/tests/group_events_vectors.rs``).
+
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
 
@@ -58,6 +62,7 @@ INVITES_OUT = ROOT / "testdata" / "runtime-invites.json"
 POLICY_OUT = ROOT / "testdata" / "runtime-group-policy.json"
 POLICY_OPS_OUT = ROOT / "testdata" / "runtime-group-policy-ops.json"
 INVITE_OPS_OUT = ROOT / "testdata" / "runtime-group-invites.json"
+EVENTS_OUT = ROOT / "testdata" / "runtime-group-events.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -1341,6 +1346,73 @@ def invite_ops_vectors() -> dict[str, Any]:
     return {"cases": cases}
 
 
+# -- the events of a merged commit -----------------------------------------------
+
+
+def _instance(rng: random.Random, identity: str) -> dict[str, Any]:
+    return {
+        "identity": identity,
+        "instance_id_hex": rng.choice(["00", "01", "02", "ff"]) * 8,
+        "mailbox_id": rng.choice(["m1", "m2", "m3"]),
+        "leaf_index": rng.randint(0, 9),
+    }
+
+
+def _leaves(rng: random.Random, n: int) -> list[dict[str, Any]]:
+    return [_instance(rng, rng.choice(MEMBERS)) for _ in range(n)]
+
+
+def events_vectors() -> dict[str, Any]:
+    """The events of merged commits, for ``testdata/runtime-group-events.json``."""
+    from agentconnect.runtime import groups  # noqa: PLC0415
+
+    rng = random.Random(SEED + 6)  # noqa: S311 - test vectors, not secrets
+    membership = []
+    for _ in range(200):
+        added = _leaves(rng, rng.randint(0, 3))
+        removed = _leaves(rng, rng.randint(0, 3))
+        left = rng.sample(removed, rng.randint(0, len(removed))) + _leaves(rng, rng.randint(0, 1))
+        summary = {
+            "epoch": rng.randint(1, 9),
+            "committer": _instance(rng, rng.choice(MEMBERS)),
+            "added": added,
+            "removed": removed,
+            "left": left,
+        }
+        if rng.random() < 0.1:
+            del summary["left"]
+        current = _leaves(rng, rng.randint(0, 5)) + rng.sample(added, rng.randint(0, len(added)))
+        membership.append(
+            {
+                "summary": json.dumps(summary),
+                "current": json.dumps(current),
+                "events": json.dumps(groups.membership_events(summary, current)),
+            }
+        )
+    policy = []
+    for _ in range(150):
+        previous, after = _a_policy(rng), _a_policy(rng)
+        if rng.random() < 0.5:
+            after = {**previous, **{k: _value(rng, k) for k in rng.sample(POLICY_KEYS, 2)}}
+        summary = {
+            "committer": _instance(rng, rng.choice(MEMBERS)),
+            "policy_changed": True,
+            "previous_policy": json.dumps(previous),
+            "policy": json.dumps(after),
+        }
+        if rng.random() < 0.1:
+            del summary[rng.choice(["previous_policy", "policy"])]
+        current = _a_policy(rng)
+        policy.append(
+            {
+                "summary": json.dumps(summary),
+                "current": json.dumps(current),
+                "events": json.dumps(groups.policy_events(summary, current)),
+            }
+        )
+    return {"membership": membership, "policy": policy}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -1371,6 +1443,7 @@ def outputs() -> dict[Path, str]:
         POLICY_OUT: render(policy_vectors()),
         POLICY_OPS_OUT: render(service_vectors()),
         INVITE_OPS_OUT: render(invite_ops_vectors()),
+        EVENTS_OUT: render(events_vectors()),
     }
 
 

@@ -968,6 +968,224 @@ pub async fn revoke_closed_invites<H: InviteHost + ?Sized>(
     Ok(Some(host.now() as f64 + delay.next()))
 }
 
+// -- the events of a merged commit ----------------------------------------------
+
+/// One event to tell: its kind and data, in the order to tell them.
+pub type GroupEvent = (&'static str, Json);
+
+fn text_of(v: &Json, key: &str) -> String {
+    py_str(v.get(key).unwrap_or(&Json::Null))
+}
+
+/// An instance as `(instance_id, mailbox_id)` (`_leaf_key`): a leaf that
+/// repeats an instance id with another key is never taken for that
+/// instance.
+fn leaf_key(m: &Json) -> (String, String) {
+    (
+        text_of(m, "instance_id_hex"),
+        m.get("mailbox_id").map_or_else(String::new, py_str),
+    )
+}
+
+/// Each identity's instances, sorted (`_by_identity`), the identities in
+/// order.
+fn by_identity(members: &[Json]) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for m in members {
+        let identity = text_of(m, "identity");
+        match out.iter_mut().find(|(i, _)| *i == identity) {
+            Some((_, keys)) => keys.push(leaf_key(m)),
+            None => out.push((identity, vec![leaf_key(m)])),
+        }
+    }
+    for (_, keys) in &mut out {
+        keys.sort();
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn list<'a>(v: &'a Json, key: &str) -> &'a [Json] {
+    match v.get(key) {
+        Some(Json::Array(a)) => a,
+        _ => &[],
+    }
+}
+
+fn object(members: Vec<(&str, Json)>) -> Json {
+    Json::Object(
+        members
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
+/// The membership events of a merged commit, from its summary and the
+/// members after it (`Client.members`), in a stable order
+/// (`membership_events`). An identity all of whose instances the commit
+/// added joined (`member_joined`); a new instance of an identity already in
+/// the group is `instance_joined`. An identity with no instance left is
+/// `member_left` when every removed instance proposed its own leave
+/// (`left`), else `member_removed`; one that keeps an instance gets
+/// `instance_left` or `instance_removed` per instance.
+#[must_use]
+pub fn membership_events(summary: &Json, current: &[Json]) -> Vec<GroupEvent> {
+    let by = Json::String(text_of(
+        summary.get("committer").unwrap_or(&Json::Null),
+        "identity",
+    ));
+    let after = by_identity(current);
+    let after_of = |identity: &str| after.iter().find(|(i, _)| i == identity).map(|(_, k)| k);
+    let left: Vec<(String, String)> = list(summary, "left").iter().map(leaf_key).collect();
+    let mut out = Vec::new();
+    for (identity, keys) in by_identity(list(summary, "added")) {
+        if after_of(&identity).is_none_or(|have| have.iter().all(|k| keys.contains(k))) {
+            let ids = keys.iter().map(|(i, _)| Json::String(i.clone())).collect();
+            out.push((
+                "member_joined",
+                object(vec![
+                    ("identity", Json::String(identity)),
+                    ("instances", Json::Array(ids)),
+                    ("by", by.clone()),
+                ]),
+            ));
+            continue;
+        }
+        for (i, _) in keys {
+            out.push((
+                "instance_joined",
+                object(vec![
+                    ("identity", Json::String(identity.clone())),
+                    ("instance_id", Json::String(i)),
+                    ("by", by.clone()),
+                ]),
+            ));
+        }
+    }
+    for (identity, keys) in by_identity(list(summary, "removed")) {
+        if after_of(&identity).is_none() {
+            let kind = if keys.iter().all(|k| left.contains(k)) {
+                "member_left"
+            } else {
+                "member_removed"
+            };
+            out.push((
+                kind,
+                object(vec![
+                    ("identity", Json::String(identity)),
+                    ("by", by.clone()),
+                ]),
+            ));
+            continue;
+        }
+        for k in keys {
+            let kind = if left.contains(&k) {
+                "instance_left"
+            } else {
+                "instance_removed"
+            };
+            out.push((
+                kind,
+                object(vec![
+                    ("identity", Json::String(identity.clone())),
+                    ("instance_id", Json::String(k.0)),
+                    ("by", by.clone()),
+                ]),
+            ));
+        }
+    }
+    out
+}
+
+/// `policy_changed` and one `role_changed` per identity whose role (owner,
+/// admin, member) the commit changed, or that became or stopped being the
+/// `floor_moderator`, from the policies in the summary (`policy_events`).
+/// `current` is the policy the core holds now. A summary journalled before
+/// the core reported the policies says `policy_changed` with neither: its
+/// event carries the current policy, `previous_policy: null` and
+/// `roles_known: false`, and no `role_changed` is made up for it.
+///
+/// # Errors
+///
+/// A policy in the summary that isn't JSON.
+pub fn policy_events(summary: &Json, current: &Json) -> Result<Vec<GroupEvent>, GroupError> {
+    let by = Json::String(text_of(
+        summary.get("committer").unwrap_or(&Json::Null),
+        "identity",
+    ));
+    let raw = |key: &str| match summary.get(key) {
+        None | Some(Json::Null) => None,
+        Some(v) => Some(v.clone()),
+    };
+    let (Some(previous_raw), Some(policy_raw)) = (raw("previous_policy"), raw("policy")) else {
+        return Ok(vec![(
+            "policy_changed",
+            object(vec![
+                ("policy", current.clone()),
+                ("previous_policy", Json::Null),
+                ("roles_known", Json::Bool(false)),
+                ("by", by),
+            ]),
+        )]);
+    };
+    let parse = |v: &Json| {
+        let Json::String(text) = v else {
+            return Err(GroupError::Failed(
+                "a policy in the summary isn't text".into(),
+            ));
+        };
+        crate::pyjson::loads(text.as_bytes(), crate::limits::MAX_DEPTH)
+            .map_err(|e| GroupError::Failed(format!("a policy in the summary: {e:?}")))
+    };
+    let (previous, policy) = (parse(&previous_raw)?, parse(&policy_raw)?);
+    let mut out = vec![(
+        "policy_changed",
+        object(vec![
+            ("policy", policy.clone()),
+            ("previous_policy", previous.clone()),
+            ("roles_known", Json::Bool(true)),
+            ("by", by.clone()),
+        ]),
+    )];
+    let mut named: Vec<String> = Vec::new();
+    for p in [&previous, &policy] {
+        let mut take = |v: Option<&Json>| {
+            if let Some(Json::String(s)) = v {
+                named.push(s.clone());
+            }
+        };
+        take(p.get("owner"));
+        if let Some(Json::Array(admins)) = p.get("admins") {
+            for a in admins {
+                take(Some(a));
+            }
+        }
+        take(p.get("floor_moderator"));
+    }
+    named.sort();
+    named.dedup();
+    for identity in named {
+        let (before, now) = (role_of(&previous, &identity), role_of(&policy, &identity));
+        let was = is(previous.get("floor_moderator"), &identity);
+        let moderator = is(policy.get("floor_moderator"), &identity);
+        if before != now || was != moderator {
+            out.push((
+                "role_changed",
+                object(vec![
+                    ("identity", Json::String(identity)),
+                    ("from", Json::String(before.into())),
+                    ("to", Json::String(now.into())),
+                    ("moderator_from", Json::Bool(was)),
+                    ("moderator_to", Json::Bool(moderator)),
+                    ("by", by.clone()),
+                ]),
+            ));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
