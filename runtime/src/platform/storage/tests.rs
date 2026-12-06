@@ -343,3 +343,29 @@ fn a_database_this_user_cant_open_is_a_backend_error() {
     let err = SqlCipherStorage::open(&path, &k).err();
     assert!(matches!(err, Some(StorageError::Backend(_))), "{err:?}");
 }
+
+#[test]
+fn execute_batch_runs_several_statements_and_reports_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("batch");
+    let s = SqlCipherStorage::open(&made(&dir, &k), &k).unwrap();
+    s.execute_batch(
+        "CREATE TABLE b (n INTEGER); INSERT INTO b VALUES (1); INSERT INTO b VALUES (2);",
+    )
+    .unwrap();
+    let count = s
+        .transaction(|tx| tx.query("SELECT COUNT(*) FROM b", &[]))
+        .unwrap();
+    assert_eq!(count, vec![vec![SqlValue::Integer(2)]]);
+    assert!(matches!(
+        s.execute_batch("NOT SQL"),
+        Err(StorageError::Backend(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_file_cannot_be_made_where_a_directory_is() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(private_file(dir.path()).is_err());
+}
