@@ -1,3 +1,440 @@
-//! The engine's host: the assembled Rust node.
+//! The assembled Rust runtime (ADR-011 phase 2): a node on one data
+//! directory, as `Engine.__init__`, `Engine.start` and `Engine.stop` run
+//! the Python one.
 //!
-//! Not ported yet (ADR-011).
+//! [`Node::open`] takes the data directory's lock, then loads the
+//! identity, its instance and the database key from the keystore (made on
+//! first start only), opens both databases and the core's client over the
+//! MLS store, and makes the relay link. If any step fails, the lock is
+//! released. [`Node::start`] starts the workers; [`Node::stop`] stops them
+//! and releases the lock.
+//!
+//! The ported paths join the node as their hosts land: today it runs the
+//! relay link, under the supervisor every worker runs under (a worker that
+//! ends is logged as `worker_died` and started again after a backoff).
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use agentconnect_core::provider::SqliteStore;
+use agentconnect_core::{Client, Identity, Instance, Rng};
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
+
+use crate::backoff::Backoff;
+use crate::config::Config;
+use crate::data_dir::{DAEMON_DB, DataDir, DataDirLock, Holder, LockError, MLS_DB};
+use crate::identity::{IdentityError, Seeded, load_db_key, load_identity, load_instance};
+use crate::platform::{
+    Clock, KeyStore, Spawn, SqlCipherStorage, StorageError, Task, Timer, Transport,
+};
+use crate::relay::{FRAME_QUEUE, RelayError, RelayLink};
+
+/// The supervisor's backoff after a worker ended, 1 s up to 60 s
+/// (`Engine._supervised`).
+const SUPERVISOR_BASE: f64 = 1.0;
+const SUPERVISOR_CAP: f64 = 60.0;
+
+/// What a node is opened with, besides its config (the Python's
+/// `Options`).
+#[derive(Debug)]
+pub struct Options {
+    /// Seeded randomness, for tests: the same identity, instance and
+    /// client randomness on every run (`Options.testing`).
+    pub testing: Option<Seeded>,
+    /// Who holds the data directory's lock, as its note names it.
+    pub holder: Holder,
+    /// The keystore's kind, as the start is logged (`keystore.kind`).
+    pub keystore_kind: &'static str,
+    /// The backoff jitter's randomness (`Options.backoff_rng`); the
+    /// operating system's if none.
+    pub backoff_rng: Option<Rng>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            testing: None,
+            holder: Holder::Daemon,
+            keystore_kind: "file",
+            backoff_rng: None,
+        }
+    }
+}
+
+/// Why a node didn't open.
+#[derive(Debug, thiserror::Error)]
+pub enum NodeError {
+    /// Another runtime holds the data directory.
+    #[error(transparent)]
+    Lock(#[from] LockError),
+    /// The config names no relay (`Config.require_relay`).
+    #[error("no relay is configured")]
+    NoRelay,
+    /// The identity, its instance or the database key.
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    /// A database.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// The core.
+    #[error(transparent)]
+    Core(#[from] agentconnect_core::Error),
+    /// The relay link.
+    #[error(transparent)]
+    Relay(#[from] RelayError),
+    /// The randomness.
+    #[error("no randomness: {0}")]
+    Rng(String),
+}
+
+/// A data directory's open databases, and its lock: the lock is released
+/// only once both databases have closed, whoever holds them last, as
+/// `Engine.stop` closes them before it releases the lock. The order is
+/// [`Drop`]'s, not the fields': both are closed there, then the lock goes.
+pub struct Databases {
+    // `Some` until dropped: `Drop` takes them out to close them first.
+    client: Option<Mutex<Client<SqliteStore>>>,
+    store: Option<SqlCipherStorage>,
+    lock: DataDirLock,
+}
+
+impl Drop for Databases {
+    fn drop(&mut self) {
+        drop(self.client.take());
+        drop(self.store.take());
+        self.lock.release();
+    }
+}
+
+impl std::fmt::Debug for Databases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Databases")
+    }
+}
+
+impl Databases {
+    /// The runtime database.
+    #[must_use]
+    pub fn store(&self) -> &SqlCipherStorage {
+        self.store
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("open until dropped"))
+    }
+
+    /// The core's client, over the MLS store.
+    #[must_use]
+    pub fn client(&self) -> &Mutex<Client<SqliteStore>> {
+        self.client
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("open until dropped"))
+    }
+}
+
+/// A runtime on one data directory.
+pub struct Node<T: Transport, M: Timer> {
+    identity: Identity,
+    instance: Arc<Instance>,
+    databases: Mutex<Option<Arc<Databases>>>,
+    link: Arc<RelayLink<T, M>>,
+    frames: Mutex<Option<mpsc::Receiver<Value>>>,
+    clock: Arc<dyn Clock>,
+    timer: Arc<M>,
+    keystore_kind: &'static str,
+    backoff_rng: Rng,
+    stop: watch::Sender<bool>,
+    running: watch::Sender<usize>,
+}
+
+impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Node")
+    }
+}
+
+fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn rng(testing: Option<Seeded>, label: &str) -> Result<Rng, NodeError> {
+    match testing {
+        Some(seeded) => Ok(Rng::from_u64(seeded.derive(label))),
+        None => Rng::os().map_err(|e| NodeError::Rng(e.to_string())),
+    }
+}
+
+/// A generator of its own, seeded from `rng`.
+fn child(rng: &Rng) -> Rng {
+    let mut seed = [0_u8; 32];
+    let _ = rng.fill(&mut seed);
+    Rng::seeded(seed)
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Open the node on `config`'s data directory, its keys in `keys`.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError`]; the data directory is released.
+    pub fn open(
+        config: &Config,
+        keys: &dyn KeyStore,
+        clock: Arc<dyn Clock>,
+        timer: Arc<M>,
+        transport: Arc<T>,
+        options: Options,
+    ) -> Result<Self, NodeError> {
+        // Released by its drop if the rest fails: after what was opened,
+        // which `open_locked` dropped as it failed.
+        let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
+        Self::open_locked(config, keys, clock, timer, transport, options, held)
+    }
+
+    fn open_locked(
+        config: &Config,
+        keys: &dyn KeyStore,
+        clock: Arc<dyn Clock>,
+        timer: Arc<M>,
+        transport: Arc<T>,
+        options: Options,
+        held: DataDirLock,
+    ) -> Result<Self, NodeError> {
+        let url = config.relay_ws().ok_or(NodeError::NoRelay)?;
+        let identity = load_identity(keys, options.testing)?;
+        let instance = load_instance(keys, &identity, options.testing, clock.as_ref())?;
+        let dir: &Path = &config.data_dir;
+        load_db_key(keys, &[&dir.join(MLS_DB), &dir.join(DAEMON_DB)])?;
+        let DataDir { mls, daemon } = DataDir::open(dir, keys)?;
+        // The client gets its own copy of the instance, from its secret, as
+        // the Python's `open_core_client` makes it.
+        let own = Instance::from_secret_bytes(&instance.to_secret_bytes()?)?;
+        let client = Client::new(
+            mls,
+            rng(options.testing, "client")?,
+            own,
+            Arc::clone(&clock),
+        )?;
+        let instance = Arc::new(instance);
+        let backoff_rng = match options.backoff_rng {
+            Some(r) => r,
+            None => rng(options.testing, "backoff")?,
+        };
+        let link_backoff = Backoff::new(
+            Backoff::DEFAULT_BASE,
+            Backoff::DEFAULT_CAP,
+            Backoff::DEFAULT_FACTOR,
+            child(&backoff_rng),
+        )
+        .expect("constant settings");
+        let (frames_tx, frames) = mpsc::channel(FRAME_QUEUE);
+        let link = RelayLink::new(
+            url,
+            config.relay_host.clone(),
+            Arc::clone(&instance),
+            Arc::clone(&clock),
+            Arc::clone(&timer),
+            transport,
+            link_backoff,
+            frames_tx,
+        )?;
+        Ok(Self {
+            identity,
+            instance,
+            databases: Mutex::new(Some(Arc::new(Databases {
+                client: Some(Mutex::new(client)),
+                store: Some(daemon),
+                lock: held,
+            }))),
+            link: Arc::new(link),
+            frames: Mutex::new(Some(frames)),
+            clock,
+            timer,
+            keystore_kind: options.keystore_kind,
+            backoff_rng,
+            stop: watch::Sender::new(false),
+            running: watch::Sender::new(0),
+        })
+    }
+
+    /// This node's identity (`ac:v0:…`).
+    #[must_use]
+    pub fn me(&self) -> String {
+        self.identity.id()
+    }
+
+    /// This node's instance.
+    #[must_use]
+    pub fn instance(&self) -> &Arc<Instance> {
+        &self.instance
+    }
+
+    /// The open databases, until the node stops. A holder keeps them, and
+    /// the data directory's lock, until it lets go.
+    #[must_use]
+    pub fn databases(&self) -> Option<Arc<Databases>> {
+        lock(&self.databases).clone()
+    }
+
+    /// The relay link.
+    #[must_use]
+    pub fn link(&self) -> &Arc<RelayLink<T, M>> {
+        &self.link
+    }
+
+    /// The frames the link received, once: the inbound worker takes them.
+    pub fn take_frames(&self) -> Option<mpsc::Receiver<Value>> {
+        lock(&self.frames).take()
+    }
+
+    /// Start the workers on `spawn`, each under the supervisor
+    /// (`Engine.start`).
+    pub fn start(self: &Arc<Self>, spawn: &dyn Spawn) {
+        let link = Arc::clone(&self.link);
+        self.spawn_worker(spawn, "relay_link", move || {
+            let link = Arc::clone(&link);
+            Box::pin(async move { link.run().await })
+        });
+        let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
+        tracing::info!(identity = %identity, keystore, "daemon_started");
+    }
+
+    /// Run `worker` on `spawn`, under [`supervised`], until the node stops:
+    /// [`Node::stop`] waits for it to end, so what its tasks hold (the
+    /// databases) is let go before the data directory is released.
+    ///
+    /// A worker must yield: one that blocks without awaiting keeps `stop`
+    /// waiting. And it must not hand [`Node::databases`] to a task outside
+    /// the supervisor: `stop` can't wait for that task, so the databases,
+    /// and the data directory's lock with them, would stay held until it
+    /// ends (safe, since the lock is kept, but a leak).
+    ///
+    /// # Panics
+    ///
+    /// Never: the supervisor's backoff settings are constants.
+    pub fn spawn_worker(
+        self: &Arc<Self>,
+        spawn: &dyn Spawn,
+        name: &'static str,
+        worker: impl Fn() -> Task + Send + 'static,
+    ) {
+        let node = Arc::clone(self);
+        let stop = self.stop.subscribe();
+        let backoff = Backoff::new(
+            SUPERVISOR_BASE,
+            SUPERVISOR_CAP,
+            Backoff::DEFAULT_FACTOR,
+            child(&self.backoff_rng),
+        )
+        .expect("constant settings");
+        self.running.send_modify(|n| *n += 1);
+        spawn.spawn(Box::pin(async move {
+            let (clock, timer) = (Arc::clone(&node.clock), Arc::clone(&node.timer));
+            supervised(name, worker, stop, clock.as_ref(), timer.as_ref(), backoff).await;
+            node.running.send_modify(|n| *n -= 1);
+        }));
+    }
+
+    /// Stop the workers and the relay link, wait for the workers to end,
+    /// then let go of the databases (`Engine.stop`): they close, and then
+    /// the data directory is released, unless something still holds them;
+    /// then both wait for it.
+    pub async fn stop(&self) {
+        self.stop.send_replace(true);
+        self.link.stop();
+        let mut running = self.running.subscribe();
+        let _ = running.wait_for(|n| *n == 0).await;
+        drop(lock(&self.databases).take());
+        tracing::info!("daemon_stopped");
+    }
+}
+
+/// Run `worker` until `stop` says so: if it ever returns, it is logged as
+/// `worker_died` and started again after `backoff` (`Engine._supervised`).
+pub async fn supervised<M: Timer>(
+    name: &'static str,
+    worker: impl Fn() -> Task,
+    mut stop: watch::Receiver<bool>,
+    clock: &dyn Clock,
+    timer: &M,
+    mut backoff: Backoff,
+) {
+    loop {
+        tokio::select! {
+            // The stop first: a worker that returns because the node stops
+            // (the link does) didn't die.
+            biased;
+            _ = stop.wait_for(|s| *s) => return,
+            () = worker() => {}
+        }
+        tracing::error!(worker = name, reason = "returned", "worker_died");
+        let at = clock.now() + backoff.next_duration();
+        tokio::select! {
+            () = timer.sleep_until(at) => {}
+            _ = stop.wait_for(|s| *s) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use agentconnect_core::clock::FakeClock;
+
+    use super::*;
+    use crate::platform::ManualTimer;
+
+    /// A worker that returns is started again after the backoff, each time,
+    /// until the node stops.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_that_returns_is_started_again_after_a_backoff() {
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1_000)));
+        let timer = ManualTimer::new(Arc::clone(&clock));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&starts);
+        let worker = move || -> Task {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        };
+        let (stop, stopped) = watch::channel(false);
+        let backoff = Backoff::new(1.0, 60.0, 2.0, Rng::for_test("supervisor")).unwrap();
+        let run = supervised("w", worker, stopped, clock.as_ref(), &timer, backoff);
+        tokio::pin!(run);
+        assert!(poll(run.as_mut()).is_pending());
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "waits out the backoff");
+        timer.advance(Duration::from_secs(61));
+        assert!(poll(run.as_mut()).is_pending());
+        assert_eq!(starts.load(Ordering::SeqCst), 2, "started again");
+        stop.send_replace(true);
+        assert!(poll(run.as_mut()).is_ready(), "ends when the node stops");
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    /// A worker that returns as the node stops (the link does) is neither
+    /// reported dead nor started again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_ending_with_the_node_isnt_restarted() {
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1_000)));
+        let timer = ManualTimer::new(Arc::clone(&clock));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&starts);
+        let worker = move || -> Task {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        };
+        let (_stop, stopped) = watch::channel(true);
+        let backoff = Backoff::new(1.0, 60.0, 2.0, Rng::for_test("supervisor")).unwrap();
+        let run = supervised("w", worker, stopped, clock.as_ref(), &timer, backoff);
+        tokio::pin!(run);
+        // Ended at once: not reported dead, so no backoff sleep and no
+        // second start (the select makes the worker's future, unpolled).
+        assert!(poll(run.as_mut()).is_ready());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        let waker = std::task::Waker::noop();
+        f.poll(&mut std::task::Context::from_waker(waker))
+    }
+}
