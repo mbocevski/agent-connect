@@ -53,6 +53,27 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    use (a Conventional Commit title without AI-tool references), so a title
    edited after `just merge` is still checked.
 
+`just merge` leaves your local branch and its worktree in place, so they add up.
+`just clean-merged` lists the local branches whose PR has merged, with their
+worktrees, and what it would keep and why; it removes nothing. To remove yours,
+say which they are and confirm: `just clean-merged --mine 'feat/*' --yes`. A
+pattern is a shell glob, matched against the branch name and the worktree's
+path (relative to the main checkout where it is inside it), and `--mine` can be
+given more than once. It asks GitHub for each branch's pull requests and never
+goes by a name. It keeps:
+
+- a branch with no merged PR, with an open one, or with commits that are not in
+  what merged (a branch the train rebased before merging counts as merged: other
+  commits, the same change);
+- a worktree with an uncommitted change, an untracked file or a rebase or merge
+  under way;
+- a worktree some process has as its working directory, such as a shell sitting
+  in it (and every worktree, where `/proc` can't be read);
+- `main`, the main checkout and the checkout you run it from.
+
+Files git ignores in a removed worktree, build output and a Python environment
+among them, go with it.
+
 To merge several PRs, use `just merge-train <pr-number> [<pr-number>...]`. It
 takes them in order: `just update-branch` if the PR is behind, a wait for its
 gates of up to 90 minutes (only the newest run of each workflow counts, so a
