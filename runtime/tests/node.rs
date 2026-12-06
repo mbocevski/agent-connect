@@ -355,3 +355,292 @@ async fn a_started_node_connects_to_the_relay_and_logs_its_start_and_stop() {
     assert!(records.iter().any(|r| r.event == "daemon_stopped"));
     assert!(!records.iter().any(|r| r.event == "worker_died"));
 }
+
+/// A delivery the node can't handle yet (its path not ported) waits: it is
+/// never acked, never recorded and never counted, however often it comes,
+/// so the relay redelivers it once the path lands and none is lost.
+#[tokio::test]
+async fn a_frame_whose_path_isnt_ported_waits_unacked() {
+    use agentconnect_runtime::backoff::Backoff;
+    use agentconnect_runtime::inbound::{Attempts as _, Counter, Frames as _, Inbound};
+    use agentconnect_runtime::platform::Storage as _;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let counter = Counter::new(&node, clock.as_ref());
+    let backoff = Backoff::new(
+        1.0,
+        300.0,
+        2.0,
+        agentconnect_core::Rng::for_test("node-inbound"),
+    )
+    .unwrap();
+    let timer = TokioTimer;
+    let mut worker = Inbound::new(&node, &counter, clock.as_ref(), &timer, backoff);
+    for kind in ["knock", "join_request", "welcome_wrapped", "application"] {
+        let frame = json!({"t": "deliver", "env": {
+            "v": 0, "kind": kind, "msg_id": format!("m-{kind}"), "sender": "ac:v0:peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q",
+        }});
+        let key = node.key(&frame).expect("a message's frame");
+        for _ in 0..10 {
+            worker.process(&frame).await;
+        }
+        assert_eq!(node.count(&key).unwrap(), 0, "{kind}: never counted");
+    }
+    assert_eq!(node.acks_sent(), 0, "never acked");
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT COUNT(*) FROM inbox", &[]))
+        .unwrap();
+    assert_eq!(
+        rows[0][0],
+        agentconnect_runtime::platform::SqlValue::Integer(0),
+        "nothing recorded"
+    );
+    node.stop().await;
+}
+
+/// The handlings of a message are counted in the store, and cleared.
+#[tokio::test]
+async fn a_messages_handlings_are_counted_in_the_store() {
+    use agentconnect_runtime::inbound::{Attempts as _, Frames as _};
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    assert_eq!(node.attempt("k", 5).unwrap(), 1);
+    assert_eq!(node.attempt("k", 6).unwrap(), 2);
+    assert_eq!(node.count("k").unwrap(), 2);
+    node.clear("k").unwrap();
+    assert_eq!(node.count("k").unwrap(), 0);
+    // A frame of no message has nothing to record: settled as it is.
+    let settled = node
+        .fail_frame(
+            &json!({"t": "accepted", "msg_id": "m"}),
+            agentconnect_runtime::inbound::Cause::Exhausted,
+            true,
+        )
+        .await;
+    assert!(settled);
+    assert_eq!(node.acks_sent(), 0);
+    node.stop().await;
+}
+
+/// The node's hosts answer from its store and core: groups, the journal,
+/// the bare settling of a failing frame, and the paths not ported yet,
+/// which fail closed.
+#[tokio::test]
+async fn the_node_hosts_answer_from_its_store_and_core() {
+    use agentconnect_runtime::inbound::{Cause, Failure, Frames, Kind};
+    use agentconnect_runtime::journal::{Bare as _, Write};
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    use agentconnect_runtime::receive::Dispatching;
+    use agentconnect_runtime::settle::Settle;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+
+    // Groups and the journal, from the store and the core.
+    assert_eq!(node.group_status(&group).as_deref(), Some("active"));
+    assert_eq!(node.group_status("missing"), None);
+    assert_eq!(node.group_epoch(&group), expected()["epoch"].as_u64());
+    assert!(Settle::pending(&node).unwrap().is_empty());
+    node.consume("no-such-key", Some(&gid)).unwrap();
+    node.delete_group(b"no-such-group").unwrap();
+    assert!(node.followup().is_none());
+
+    // The caught-up gate and the give-up.
+    node.caught_up(3);
+    assert_eq!(Dispatching::gave_up(&node), 0);
+    Frames::gave_up(&node, Some(&group), "failure_unrecorded").await;
+    node.note_online();
+    node.wake_groups();
+    node.wake_delivery();
+    node.housekeeping().await;
+    node.processed(&json!({}));
+    node.renotify().await.unwrap();
+
+    // Paths not ported yet fail closed: nothing is written.
+    let not_ported = |r: Result<(), Failure>| matches!(r, Err(f) if f.kind == Kind::WaitsUnbounded);
+    assert!(not_ported(node.replay_journal().await));
+    assert!(not_ported(node.handle_env(&json!({})).await));
+    assert!(not_ported(
+        Dispatching::emit(
+            &node,
+            &group,
+            "k",
+            "c",
+            agentconnect_runtime::pyjson::Json::Null
+        )
+        .await
+    ));
+    assert!(not_ported(
+        Dispatching::out_of_sync(&node, &group, "r", agentconnect_runtime::pyjson::Json::Null)
+            .await
+    ));
+    assert!(node.forget_join_secrets().is_err());
+    let joined = Write::JoinedOutOfSync {
+        group_id: group.clone(),
+        invite_id: None,
+    };
+    assert!(node.atomically(vec![joined]).await.is_err());
+
+    // A frame whose message fails for good, its handlings exhausted, is
+    // settled bare: marked failed under its unchecked key, then acked.
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-9", "sender": "ac:v0:peer",
+        "group_id": group, "epoch": 0, "ct": "Y3Q"});
+    let frame = json!({"t": "deliver", "env": env});
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    assert!(
+        !node
+            .fail_frame(&frame, Cause::Failed(failure.clone()), false)
+            .await,
+        "not yet"
+    );
+    assert!(
+        node.fail_frame(&frame, Cause::Failed(failure), true).await,
+        "settled bare"
+    );
+    assert_eq!(node.acks_sent(), 1);
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT sender, msg_id, group_id, state FROM inbox", &[]))
+        .unwrap();
+    let unchecked = agentconnect_runtime::envelope::unchecked_sender(&env);
+    assert_eq!(
+        rows,
+        [vec![
+            SqlValue::Text(unchecked),
+            SqlValue::Text("m-9".into()),
+            SqlValue::Text(group.clone()),
+            SqlValue::Text("failed".into()),
+        ]]
+    );
+    // Recorded once: a second bare settle writes nothing new.
+    let again = Write::RecordFailed {
+        sender: agentconnect_runtime::envelope::inbox_sender(&env),
+        row: agentconnect_runtime::envelope::unchecked_sender(&env),
+        msg_id: "m-9".into(),
+        group_id: Some(group.clone()),
+    };
+    node.atomically(vec![again]).await.unwrap();
+    let count = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT COUNT(*) FROM inbox", &[]))
+        .unwrap();
+    assert_eq!(count[0][0], SqlValue::Integer(1));
+    node.stop().await;
+    // A stopped node holds no databases: its hosts fail, closed.
+    assert!(node.group_status(&group).is_none());
+    assert!(Settle::pending(&node).is_err());
+}
+
+/// A started node whose frames nobody took runs the inbound worker on them:
+/// the journal's replay first, which waits for its port, so the frame is
+/// given up and the link asked to reconnect.
+#[tokio::test]
+async fn a_started_node_runs_its_inbound_worker() {
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node =
+        Arc::new(open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap());
+    node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    node.stop().await;
+    assert_eq!(node.acks_sent(), 0);
+}
+
+/// A journal entry whose failure couldn't be recorded is settled bare
+/// through the node: its message marked failed, the entry consumed. A
+/// Welcome's entry waits for the joins' port: nothing is written.
+#[tokio::test]
+async fn a_journal_entry_is_settled_bare_through_the_node() {
+    use agentconnect_core::journal::JournalEntry;
+    use agentconnect_runtime::inbound::{Failure, FrameFailing, Frames, Kind};
+    use agentconnect_runtime::journal::Bare;
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-5", "sender": "ac:v0:peer",
+        "group_id": group, "epoch": 0, "ct": "Y3Q"});
+    let entry = JournalEntry {
+        group_id: gid.clone(),
+        key: agentconnect_runtime::envelope::journal_key("ac:v0:peer", "m-5"),
+        welcome: false,
+        context: json!({"env": env, "from_relay": true})
+            .to_string()
+            .into_bytes(),
+        event: None,
+    };
+    assert_eq!(Frames::entry_key(&node, &entry), entry.key);
+    assert_eq!(Bare::key(&node, &entry), entry.key);
+    assert!(!Bare::welcome(&node, &entry));
+    assert_eq!(Bare::group_id(&node, &entry), gid.as_slice());
+    assert_eq!(FrameFailing::joined(&node, &entry), None);
+    assert_eq!(FrameFailing::event(&node, &entry), Value::Null);
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    assert!(
+        !Frames::fail_entry(&node, &entry, failure).await,
+        "reported in N3b"
+    );
+    assert!(Frames::fail_entry_bare(&node, &entry).await);
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT sender, msg_id, state FROM inbox", &[]))
+        .unwrap();
+    assert_eq!(
+        rows,
+        [vec![
+            SqlValue::Text("ac:v0:peer".into()),
+            SqlValue::Text("m-5".into()),
+            SqlValue::Text("failed".into()),
+        ]]
+    );
+    // A Welcome's: its group recorded out of sync is the joins' port.
+    let welcome = JournalEntry {
+        welcome: true,
+        key: "welcome:ac:v0:peer/w".into(),
+        ..entry
+    };
+    assert!(FrameFailing::joined(&node, &welcome).is_some());
+    assert!(!Frames::fail_entry_bare(&node, &welcome).await);
+    // What a frame's settling and acking go through.
+    FrameFailing::settle_recorded(&node, &env).await.unwrap();
+    assert!(
+        FrameFailing::ack_recorded(&node, &env, "done")
+            .await
+            .is_err()
+    );
+    Dispatching::ack(&node, "m-5").await;
+    assert_eq!(node.acks_sent(), 1);
+    node.stop().await;
+}

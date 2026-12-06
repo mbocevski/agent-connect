@@ -1,0 +1,426 @@
+//! The node's inbound plumbing (MAR-389, N3a-2): the frames the relay link
+//! delivers, the handlings each message has had, failing a frame's message
+//! alone, the processing journal's last resorts, and settling what was
+//! recorded, over the typed store and the core's journal.
+//!
+//! Paths not ported yet fail closed. Their frames fail as
+//! [`Kind::WaitsUnbounded`] (`not_ported`): retried, never counted, given up
+//! unacked, so the relay redelivers them and none is lost or recorded before
+//! its port lands. Each such method names the issue that fills it.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use agentconnect_core::journal::JournalEntry;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use super::Node;
+use crate::envelope;
+use crate::inbound::{Attempts, BoxFuture, Cause, Failure, FrameFailing, Frames, Kind};
+use crate::journal::{self, Bare, Write};
+use crate::platform::{Storage, Timer, Transport};
+use crate::pyjson::Json;
+use crate::receive::{self, Dispatching};
+use crate::settle::{self, Settle};
+use crate::store::{attempts, groups, inbox};
+
+/// What the inbound worker keeps between frames.
+#[derive(Default)]
+pub(super) struct InboundState {
+    /// Frames a handling queued to follow (`_followups`).
+    followups: Mutex<VecDeque<Value>>,
+    /// The journal entry the last replay stopped at.
+    stopped: Mutex<Option<JournalEntry>>,
+    /// The connection whose reconnect drain finished with nothing given up.
+    caught_up: AtomicU64,
+    /// The connection the last frame given up came on.
+    gave_up: AtomicU64,
+    /// Wakes the delivery workers (N4).
+    delivery_wake: Notify,
+    /// The acks sent to the relay, for the node's own checks.
+    acks: AtomicU64,
+}
+
+fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A path the node doesn't run yet: the frame waits, unacked, for the port
+/// named by `owner` (the issue that fills it).
+fn not_ported(owner: &str) -> Failure {
+    tracing::warn!(owner, "not_ported");
+    Failure {
+        kind: Kind::WaitsUnbounded,
+        group_id: None,
+        reason: "not_ported".into(),
+    }
+}
+
+fn stopped() -> Failure {
+    Failure {
+        kind: Kind::Transient,
+        group_id: None,
+        reason: "stopped".into(),
+    }
+}
+
+/// A storage failure, by its type only: `Failure.reason` is a code, never
+/// an error's text (it reaches the logs and `processing_failed`).
+fn storage(_: impl std::fmt::Display) -> Failure {
+    Failure {
+        kind: Kind::Transient,
+        group_id: None,
+        reason: "StorageError".into(),
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    fn now_secs(&self) -> i64 {
+        i64::try_from(self.clock.unix_millis() / 1000).unwrap_or(i64::MAX)
+    }
+
+    /// Run `f` in one transaction of the runtime database.
+    fn tx<R>(
+        &self,
+        f: impl FnOnce(&mut dyn crate::platform::Tx) -> Result<R, crate::platform::StorageError>,
+    ) -> Result<R, Failure> {
+        let databases = self.databases().ok_or_else(stopped)?;
+        databases.store().transaction(f).map_err(storage)
+    }
+
+    /// The core's pending journal entries.
+    fn journal_pending(&self) -> Result<Vec<JournalEntry>, String> {
+        let databases = self.databases().ok_or("stopped")?;
+        let client = lock(databases.client());
+        client.journal_pending().map_err(|e| e.to_string())
+    }
+
+    /// How many acks the node has sent to the relay.
+    #[must_use]
+    pub fn acks_sent(&self) -> u64 {
+        self.inbound.acks.load(Ordering::SeqCst)
+    }
+
+    /// Send the relay an ack for `msg_id` (`_ack`): a link that is down
+    /// drops it, and the relay redelivers.
+    async fn send_ack(&self, msg_id: &str) {
+        self.inbound.acks.fetch_add(1, Ordering::SeqCst);
+        let _ = self.link.send(&json!({"t": "ack", "msg_id": msg_id})).await;
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Attempts for Node<T, M> {
+    fn attempt(&self, key: &str, now: i64) -> Result<i64, String> {
+        self.tx(|tx| attempts::attempt(tx, key, now))
+            .map_err(|f| f.reason)
+    }
+
+    fn count(&self, key: &str) -> Result<i64, String> {
+        self.tx(|tx| attempts::count(tx, key)).map_err(|f| f.reason)
+    }
+
+    fn clear(&self, key: &str) -> Result<(), String> {
+        self.tx(|tx| attempts::clear(tx, key)).map_err(|f| f.reason)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
+    type Frame = Value;
+    type Entry = JournalEntry;
+
+    fn key(&self, frame: &Value) -> Option<String> {
+        receive::frame_key(frame, |sender, msg_id| {
+            self.tx(|tx| inbox::state(tx, sender, msg_id))
+        })
+    }
+
+    fn entry_key(&self, entry: &JournalEntry) -> String {
+        entry.key.clone()
+    }
+
+    fn dispatch<'a>(&'a self, frame: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            *lock(&self.inbound.stopped) = None;
+            receive::dispatch_frame(self, frame).await
+        })
+    }
+
+    fn stopped_at(&self) -> Option<JournalEntry> {
+        lock(&self.inbound.stopped).clone()
+    }
+
+    fn fail_frame<'a>(
+        &'a self,
+        frame: &'a Value,
+        cause: Cause,
+        exhausted: bool,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let failure = match cause {
+                Cause::Failed(failure) => failure,
+                Cause::Exhausted => Failure {
+                    kind: Kind::Fails,
+                    group_id: None,
+                    reason: "exhausted".into(),
+                },
+            };
+            crate::inbound::fail_frame(self, frame, &failure, exhausted).await
+        })
+    }
+
+    /// Failing a journalled message alone needs its report (`_fail_entry`):
+    /// MAR-389 N3b. Until then it isn't settled, and the entry is settled
+    /// bare.
+    fn fail_entry<'a>(&'a self, _: &'a JournalEntry, _: Failure) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn fail_entry_bare<'a>(&'a self, entry: &'a JournalEntry) -> BoxFuture<'a, bool> {
+        Box::pin(journal::fail_entry_bare(self, entry))
+    }
+
+    fn gave_up<'a>(&'a self, group_id: Option<&'a str>, reason: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // `_unsettled`: not caught up until a later drain completes.
+            self.inbound.caught_up.store(0, Ordering::SeqCst);
+            self.inbound
+                .gave_up
+                .store(self.link.connections(), Ordering::SeqCst);
+            let group = crate::log::hid_str(group_id);
+            tracing::warn!(group = %group, reason, "processing_failed");
+            self.link.kick();
+        })
+    }
+
+    /// The housekeeping pass runs on its own timer (MAR-389 N4).
+    fn housekeeping(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn followup(&self) -> Option<Value> {
+        lock(&self.inbound.followups)
+            .pop_front()
+            .map(|env| json!({"t": "deliver", "env": env}))
+    }
+
+    fn processed(&self, _: &Value) {}
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> FrameFailing for Node<T, M> {
+    type Entry = JournalEntry;
+
+    fn journal_entry(&self, env: &Value) -> Result<Option<JournalEntry>, Failure> {
+        let msg_id = env.get("msg_id").and_then(Value::as_str).unwrap_or("None");
+        let key = envelope::journal_key(&envelope::inbox_sender(env), msg_id);
+        let pending = self.journal_pending().map_err(storage)?;
+        Ok(pending.into_iter().find(|e| e.key == key))
+    }
+
+    fn joined(&self, entry: &JournalEntry) -> Option<(String, Option<String>)> {
+        journal::joined(entry.welcome, &entry.group_id, &entry.context)
+    }
+
+    fn event(&self, entry: &JournalEntry) -> Value {
+        serde_json::to_value(&entry.event).unwrap_or(Value::Null)
+    }
+
+    /// A message failing alone is reported (`_fail_message`): MAR-389 N3b.
+    fn fail_message<'a>(
+        &'a self,
+        _: &'a Value,
+        _: &'a Failure,
+        _: Option<Value>,
+        _: Option<(String, Option<String>)>,
+        _: bool,
+    ) -> BoxFuture<'a, Result<String, Failure>> {
+        Box::pin(async { Err(not_ported("MAR-389 N3b")) })
+    }
+
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            settle::settle_recorded(self, env).await;
+            Ok(())
+        })
+    }
+
+    /// Acking a recorded message by its group's pending limits
+    /// (`_ack_recorded`): MAR-389 N3a-3.
+    fn ack_recorded<'a>(&'a self, _: &'a Value, _: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("MAR-389 N3a-3")) })
+    }
+
+    fn fail_bare<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, bool> {
+        Box::pin(settle::fail_bare(self, env))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
+    type Entry = JournalEntry;
+
+    fn key(&self, entry: &JournalEntry) -> String {
+        entry.key.clone()
+    }
+
+    fn welcome(&self, entry: &JournalEntry) -> bool {
+        entry.welcome
+    }
+
+    fn group_id<'e>(&self, entry: &'e JournalEntry) -> &'e [u8] {
+        &entry.group_id
+    }
+
+    fn context<'e>(&self, entry: &'e JournalEntry) -> &'e [u8] {
+        &entry.context
+    }
+
+    fn atomically(&self, writes: Vec<Write>) -> BoxFuture<'_, Result<(), String>> {
+        let now = self.now_secs();
+        let made = self.tx(|tx| {
+            for write in &writes {
+                match write {
+                    Write::RecordFailed {
+                        sender,
+                        row,
+                        msg_id,
+                        group_id,
+                    } => {
+                        // `_record_failed`: unless recorded already, under
+                        // either key.
+                        if inbox::state(tx, sender, msg_id)?.is_none()
+                            && inbox::state(tx, row, msg_id)?.is_none()
+                        {
+                            inbox::record(
+                                tx,
+                                row,
+                                msg_id,
+                                group_id.as_deref(),
+                                "failed",
+                                now,
+                                None,
+                                None,
+                            )?;
+                        }
+                    }
+                    // A joined group recorded out of sync, its join over
+                    // (`_joined_out_of_sync`): the joins' port (2c). Until
+                    // then nothing is written and the entry stays.
+                    Write::JoinedOutOfSync { .. } => {
+                        return Err(crate::platform::StorageError::Backend(
+                            "not_ported: 2c joins".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        });
+        Box::pin(async move { made.map_err(|f| f.reason) })
+    }
+
+    fn consume(&self, key: &str, group_id: Option<&[u8]>) -> Result<(), String> {
+        let databases = self.databases().ok_or("stopped")?;
+        let client = lock(databases.client());
+        client
+            .journal_consume(group_id, key)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deleting the secrets of joins that ended (`_forget_join_secrets`):
+    /// the joins' port (2c). Until then a Welcome's entry stays.
+    fn forget_join_secrets(&self) -> Result<(), String> {
+        Err("not_ported: 2c joins".into())
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
+    fn pending(&self) -> Result<Vec<JournalEntry>, String> {
+        self.journal_pending()
+    }
+
+    fn group_status(&self, group_id: &str) -> Option<String> {
+        self.tx(|tx| groups::get(tx, group_id))
+            .ok()
+            .flatten()
+            .map(|g| g.status)
+    }
+
+    fn delete_group(&self, group_id: &[u8]) -> Result<(), String> {
+        let databases = self.databases().ok_or("stopped")?;
+        let client = lock(databases.client());
+        match client.load_group(group_id).map_err(|e| e.to_string())? {
+            Some(group) => group.delete(&client).map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    fn wake_delivery(&self) {
+        self.inbound.delivery_wake.notify_one();
+    }
+
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(self.send_ack(msg_id))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
+    /// The journal replay finishes each entry's message (MAR-389 N3a-3).
+    fn replay_journal(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("MAR-389 N3a-3")) })
+    }
+
+    /// The adapters' events (MAR-389 N4).
+    fn renotify(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Routing a delivered envelope (MAR-389 N3a-3).
+    fn handle_env<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("MAR-389 N3a-3")) })
+    }
+
+    fn note_online(&self) {}
+
+    fn gave_up(&self) -> u64 {
+        self.inbound.gave_up.load(Ordering::SeqCst)
+    }
+
+    fn caught_up(&self, connection: u64) {
+        self.inbound.caught_up.store(connection, Ordering::SeqCst);
+    }
+
+    fn wake_groups(&self) {}
+
+    fn group_epoch(&self, group_id: &str) -> Option<u64> {
+        self.tx(|tx| groups::get(tx, group_id))
+            .ok()
+            .flatten()
+            .and_then(|g| u64::try_from(g.epoch).ok())
+    }
+
+    /// Recording an event (MAR-389 N3a-3).
+    fn emit<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: Json,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("MAR-389 N3a-3")) })
+    }
+
+    /// Marking a group out of sync (2c groups).
+    fn out_of_sync<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Json,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("2c groups")) })
+    }
+
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(self.send_ack(msg_id))
+    }
+}
