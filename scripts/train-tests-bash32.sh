@@ -26,10 +26,15 @@ set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
-# In the image; anywhere else the tools have to be there already.
+# In the image; anywhere else the tools have to be there already, and nothing
+# of the machine's is changed.
 if command -v apk >/dev/null 2>&1; then
     apk add --no-cache --quiet git jq python3 uv \
         py3-pytest py3-pytest-xdist py3-pytest-timeout py3-pytest-asyncio py3-hypothesis
+    # The checkout belongs to another user than the one in the container. In
+    # the container's own git configuration: the tests give git an environment
+    # of their own, so a variable set here would not reach it.
+    git config --global --add safe.directory "$root"
 fi
 
 # What the tests need. Without one of them they skip themselves, all of them.
@@ -54,9 +59,6 @@ for shell in bash "/usr/bin/env bash"; do
     esac
 done
 
-# The checkout belongs to another user than the one in the container. Said in
-# the environment, so that no configuration file is written.
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$root"
 cd "$root"
 
 export AC_TESTS_WITHOUT_HARNESS=1 PYTHONPATH=daemon/src
