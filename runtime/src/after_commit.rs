@@ -86,10 +86,12 @@ impl Savepoint {
 impl Drop for Savepoint {
     fn drop(&mut self) {
         if !self.released {
+            // The outer transaction's queue is open while a savepoint is.
             QUEUE.with(|queue| {
-                if let Some(actions) = queue.borrow_mut().as_mut() {
-                    actions.truncate(self.at);
-                }
+                queue
+                    .borrow_mut()
+                    .iter_mut()
+                    .for_each(|actions| actions.truncate(self.at));
             });
         }
     }
@@ -104,7 +106,23 @@ impl Drop for Savepoint {
 /// # Errors
 ///
 /// `commit`'s.
+///
+/// # Panics
+///
+/// If `commit` does: it rolls back, and the panic goes on.
 pub fn transaction<R, E>(commit: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
+    let mut commit = Some(commit);
+    let mut result = None;
+    transact(&mut || {
+        result = commit.take().map(|commit| commit());
+        matches!(result, Some(Ok(_)))
+    });
+    result.expect("a transaction runs its body once")
+}
+
+/// [`transaction`], whatever its result's type: `commit` runs the body and
+/// says whether it committed.
+fn transact(commit: &mut dyn FnMut() -> bool) {
     let nested = QUEUE.with(|queue| {
         let mut queue = queue.borrow_mut();
         if let Some(actions) = queue.as_ref() {
@@ -118,24 +136,22 @@ pub fn transaction<R, E>(commit: impl FnOnce() -> Result<R, E>) -> Result<R, E> 
             at,
             released: false,
         };
-        let result = commit();
-        if result.is_ok() {
+        if commit() {
             savepoint.release();
         }
-        return result;
+        return;
     }
     let open = Open;
-    let result = commit();
+    let committed = commit();
     let actions = QUEUE
         .with(|queue| queue.borrow_mut().take())
         .unwrap_or_default();
     drop(open);
-    if result.is_ok() {
+    if committed {
         for action in actions {
             run(action);
         }
     }
-    result
 }
 
 #[cfg(test)]

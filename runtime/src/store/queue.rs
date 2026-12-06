@@ -449,11 +449,8 @@ pub fn feed_last(tx: &dyn Tx, audience: Audience) -> Result<i64, StorageError> {
         "SELECT seq FROM sqlite_sequence WHERE name = ?",
         &[t(table)],
     )?;
-    Ok(rows
-        .first()
-        .map(|r| int(&r[0], "sqlite_sequence.seq"))
-        .transpose()?
-        .unwrap_or(0))
+    rows.first()
+        .map_or(Ok(0), |r| int(&r[0], "sqlite_sequence.seq"))
 }
 
 #[cfg(test)]
