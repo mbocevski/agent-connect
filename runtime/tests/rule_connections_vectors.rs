@@ -418,3 +418,67 @@ fn the_connection_paths_are_the_pythons_step_by_step() {
     }
     assert!(refused > 0, "no step reads a row the store wouldn't write");
 }
+
+/// A host for the lifetime cases: no tier, and each call as `Replay` takes
+/// it.
+fn lifetime_host(caps: &str) -> (tempfile::TempDir, Replay) {
+    let (dir, store) = open();
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, \
+                 profile, purpose, fields) VALUES ('pinned', 'pinned', 1, 0, 0, ?, 'standard', \
+                 NULL, '{\"entries\": []}')",
+                &[SqlValue::Text(caps.into())],
+            )?;
+            tx.execute(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                 request_id, rule_hash, approved_at) VALUES ('g', 'ac:v0:x', 'pinned', \
+                 'pinned', 'knock', 'req', 'h', 1000)",
+                &[],
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    let host = Replay {
+        store,
+        now: Mutex::new(1000),
+        calls: Mutex::new(VecDeque::new()),
+        retention: 30,
+    };
+    (dir, host)
+}
+
+/// A lifetime past `i64::MAX` from now is never: the Python's integers
+/// don't overflow, and its end is never due. Wrapping would make it due at
+/// once, and remove every peer the rule connected.
+#[test]
+fn a_lifetime_too_long_to_add_never_ends() {
+    let (_dir, h) = lifetime_host(&format!("{{\"lifetime_secs\": {}}}", i64::MAX));
+    *h.calls.lock().unwrap() = [json!(["tier_lifetime", ["g"], null])].into();
+    let got = h
+        .store
+        .transaction(|tx| {
+            let c = trust::autos(tx, "g")?.remove("ac:v0:x").unwrap();
+            Ok((
+                connections::expiry(tx, "pinned", 1000)?,
+                connections::ends_at(&h, tx, &c)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(got, (Some(i64::MAX), Some(i64::MAX)));
+}
+
+/// A lifetime the store wouldn't write (a string, a float, a bool) is the
+/// store's failure, never "no lifetime": that would keep the connection
+/// open for good.
+#[test]
+fn a_lifetime_that_isnt_an_integer_is_refused() {
+    for bad in ["\"600\"", "600.5", "true", "[600]"] {
+        let (_dir, h) = lifetime_host(&format!("{{\"lifetime_secs\": {bad}}}"));
+        let got = h
+            .store
+            .transaction(|tx| connections::expiry(tx, "pinned", 1000));
+        assert!(got.is_err(), "{bad}: {got:?}");
+    }
+}
