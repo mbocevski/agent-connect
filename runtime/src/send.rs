@@ -944,6 +944,8 @@ impl Safety {
     /// SPEC §10.2 before anything else reads a received message
     /// (`SafetyPolicy.admit`): a refusal, or an [`Admitted`] token for
     /// [`Safety::inbound`], which then doesn't count the message twice.
+    /// `delivery` names this delivery of it (the envelope's msg id, or its
+    /// journal entry's): the token holds for that delivery only.
     /// The rates and the tier's daily budgets count it.
     ///
     /// # Errors
@@ -952,12 +954,15 @@ impl Safety {
     pub fn admit(
         &self,
         m: &Inbound,
+        delivery: &str,
         drain_exempt: &mut dyn FnMut() -> bool,
     ) -> Result<Admission, Stop> {
         let refused = self.with_policy(&m.group_id, |policy| policy.admit(m, drain_exempt))?;
         Ok(match refused {
             Some(decision) => Admission::Refused(decision),
-            None => Admission::Admitted(Admitted { on: admitted_on(m) }),
+            None => Admission::Admitted(Admitted {
+                on: admitted_on(m, delivery),
+            }),
         })
     }
 
@@ -974,12 +979,13 @@ impl Safety {
     pub fn inbound(
         &self,
         m: &Inbound,
+        delivery: &str,
         admitted: Option<Admitted>,
         drain_exempt: &mut dyn FnMut() -> bool,
     ) -> Result<Decision, Stop> {
         let mut m = m.clone();
         // The token is consumed here: one admission, one delivery.
-        m.admitted = admitted.is_some_and(|a| a.on == admitted_on(&m));
+        m.admitted = admitted.is_some_and(|a| a.on == admitted_on(&m, delivery));
         self.with_policy(&m.group_id, |policy| {
             policy.inbound(&m, &mut |r| (self.hold)(r), drain_exempt)
         })
@@ -1005,37 +1011,37 @@ pub enum Admission {
 /// use agentconnect_runtime::send::{Admitted, Safety};
 ///
 /// fn twice(s: &Safety, m: &Inbound, token: Admitted) {
-///     let _ = s.inbound(m, Some(token), &mut || false);
-///     let _ = s.inbound(m, Some(token), &mut || false);
+///     let _ = s.inbound(m, "d1", Some(token), &mut || false);
+///     let _ = s.inbound(m, "d1", Some(token), &mut || false);
 /// }
 /// ```
 #[derive(Debug)]
 pub struct Admitted {
-    on: (
-        String,
-        String,
-        String,
-        serde_json::Map<String, Value>,
-        usize,
-    ),
+    on: AdmittedOn,
 }
 
-fn admitted_on(
-    m: &Inbound,
-) -> (
-    String,
-    String,
-    String,
-    serde_json::Map<String, Value>,
-    usize,
-) {
-    (
-        m.group_id.clone(),
-        m.sender.clone(),
-        m.instance.clone(),
-        m.inner.clone(),
-        m.size,
-    )
+/// What an [`Admitted`] holds for: the delivery (the envelope's msg id, or
+/// its journal entry's), and the message's group, sender, instance, inner
+/// message and size.
+#[derive(Debug, PartialEq)]
+struct AdmittedOn {
+    delivery: String,
+    group_id: String,
+    sender: String,
+    instance: String,
+    inner: serde_json::Map<String, Value>,
+    size: usize,
+}
+
+fn admitted_on(m: &Inbound, delivery: &str) -> AdmittedOn {
+    AdmittedOn {
+        delivery: delivery.to_owned(),
+        group_id: m.group_id.clone(),
+        sender: m.sender.clone(),
+        instance: m.instance.clone(),
+        inner: m.inner.clone(),
+        size: m.size,
+    }
 }
 
 /// The steps of the transaction that records a queued message.
