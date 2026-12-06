@@ -30,6 +30,8 @@ use crate::platform::{
 };
 use crate::relay::{FRAME_QUEUE, RelayError, RelayLink};
 
+mod inbound;
+
 /// The supervisor's backoff after a worker ended, 1 s up to 60 s
 /// (`Engine._supervised`).
 const SUPERVISOR_BASE: f64 = 1.0;
@@ -144,6 +146,7 @@ pub struct Node<T: Transport, M: Timer> {
     backoff_rng: Rng,
     stop: watch::Sender<bool>,
     running: watch::Sender<usize>,
+    inbound: inbound::InboundState,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -160,6 +163,15 @@ fn rng(testing: Option<Seeded>, label: &str) -> Result<Rng, NodeError> {
     match testing {
         Some(seeded) => Ok(Rng::from_u64(seeded.derive(label))),
         None => Rng::os().map_err(|e| NodeError::Rng(e.to_string())),
+    }
+}
+
+/// The node's clock, sized, for the generic workers.
+struct ClockRef(Arc<dyn Clock>);
+
+impl agentconnect_core::clock::Clock for ClockRef {
+    fn now(&self) -> std::time::SystemTime {
+        self.0.now()
     }
 }
 
@@ -253,6 +265,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             backoff_rng,
             stop: watch::Sender::new(false),
             running: watch::Sender::new(0),
+            inbound: inbound::InboundState::default(),
         })
     }
 
@@ -294,8 +307,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let link = Arc::clone(&link);
             Box::pin(async move { link.run().await })
         });
+        // The link's frames, unless a caller took them (its own reader).
+        if let Some(frames) = self.take_frames() {
+            let frames = Arc::new(tokio::sync::Mutex::new(frames));
+            let node = Arc::clone(self);
+            self.spawn_worker(spawn, "inbound", move || {
+                let (node, frames) = (Arc::clone(&node), Arc::clone(&frames));
+                Box::pin(async move { node.inbound(&frames).await })
+            });
+        }
         let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
         tracing::info!(identity = %identity, keystore, "daemon_started");
+    }
+
+    /// The inbound worker (`Engine._inbound`): the processing journal's
+    /// replay first, then each frame the link delivers, in order, under
+    /// the failure rules of [`crate::inbound::Inbound`].
+    async fn inbound(&self, frames: &tokio::sync::Mutex<mpsc::Receiver<Value>>) {
+        let clock = ClockRef(Arc::clone(&self.clock));
+        let counter = crate::inbound::Counter::new(self, &clock);
+        let backoff = Backoff::new(
+            1.0,
+            300.0,
+            Backoff::DEFAULT_FACTOR,
+            child(&self.backoff_rng),
+        )
+        .expect("constant settings");
+        let mut worker =
+            crate::inbound::Inbound::new(self, &counter, &clock, self.timer.as_ref(), backoff);
+        worker
+            .take(serde_json::json!({"t": crate::inbound::REPLAY_JOURNAL}))
+            .await;
+        let mut frames = frames.lock().await;
+        while let Some(frame) = frames.recv().await {
+            worker.take(frame).await;
+        }
     }
 
     /// Run `worker` on `spawn`, under [`supervised`], until the node stops:

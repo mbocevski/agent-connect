@@ -5122,6 +5122,107 @@ def _inbound_case(case: dict[str, Any]) -> dict[str, Any]:
     return {**case, "calls": calls, "counts": dict(sorted(counts.items()))}
 
 
+def _fail_frame_case(
+    frame: dict[str, Any], entry: str, fails_at: str | None, exhausted: bool
+) -> dict[str, Any]:
+    """The calls ``Engine._fail_frame`` makes for ``frame``, the core holding
+    ``entry`` for its message ("none", "message" or "welcome", a Welcome the
+    core joined through an invite), the call named ``fails_at`` raising, and
+    the handlings ``exhausted`` or not: recorded by a stand-in engine."""
+    import asyncio  # noqa: PLC0415
+    from types import MethodType, SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    calls: list[str] = []
+
+    def step(name: str) -> None:
+        calls.append(name)
+        if name.partition(":")[0] == fails_at:
+            raise RuntimeError("injected")
+
+    def journal_entry(_env: dict[str, Any]) -> Any:
+        step("journal_entry")
+        if entry == "none":
+            return None
+        context = json.dumps({"invite_id": "inv-1"}) if entry == "welcome" else "{}"
+        return {
+            "key": "k",
+            "welcome": entry == "welcome",
+            "group_id": b"\x01" * 16,
+            "context": context,
+            "event": {"type": "message"},
+        }
+
+    async def fail_message(_env: dict[str, Any], error: Exception, event: Any, **kw: Any) -> str:
+        named = event is not None
+        step(f"fail_message:{type(error).__name__}:{named}:{kw['joined']}:{kw['checked']}")
+        return "failed"
+
+    async def settle(_env: dict[str, Any]) -> None:
+        step("settle")
+
+    async def ack_recorded(sender: str, msg_id: str, group_id: Any, state: str) -> None:
+        step(f"ack_recorded:{sender}:{msg_id}:{group_id}:{state}")
+
+    async def fail_bare(_env: dict[str, Any]) -> bool:
+        calls.append("fail_bare")
+        return fails_at != "fail_bare"
+
+    engine = SimpleNamespace(
+        _journal_entry=journal_entry,
+        _fail_message=fail_message,
+        _settle_recorded=settle,
+        _ack_recorded=ack_recorded,
+        _fail_bare=fail_bare,
+    )
+    engine._joined = MethodType(Engine._joined, engine)
+    settled = asyncio.run(
+        Engine._fail_frame(cast("Engine", engine), frame, ValueError("bad"), exhausted=exhausted)
+    )
+    return {
+        "frame": frame,
+        "entry": entry,
+        "fails_at": fails_at,
+        "exhausted": exhausted,
+        "calls": calls,
+        "settled": settled,
+    }
+
+
+def fail_frame_vectors() -> list[dict[str, Any]]:
+    """``Engine._fail_frame``, for ``testdata/runtime-inbound.json``."""
+    env = {
+        "v": 0,
+        "kind": "application",
+        "sender": "ac:v0:a",
+        "msg_id": "m-1",
+        "group_id": "Z3JvdXA",
+    }
+    frames: list[dict[str, Any]] = [
+        {"t": "deliver", "env": env},
+        {"t": "deliver", "env": {**env, "kind": "welcome_wrapped", "group_id": None}},
+        {"t": "deliver", "env": {**env, "sender": 4}},
+        {"t": "deliver", "env": {**env, "msg_id": None}},
+        {"t": "deliver", "env": "x"},
+        {"t": "_replay_journal"},
+    ]
+    cases = []
+    for frame in frames:
+        for entry in ("none", "message", "welcome"):
+            for fails_at in (
+                None,
+                "journal_entry",
+                "fail_message",
+                "settle",
+                "ack_recorded",
+                "fail_bare",
+            ):
+                for exhausted in (False, True):
+                    cases.append(_fail_frame_case(frame, entry, fails_at, exhausted))
+    return cases
+
+
 def inbound_vectors() -> dict[str, Any]:
     """``Engine._process_frame``'s failure rules, for
     ``testdata/runtime-inbound.json``."""
@@ -5166,13 +5267,17 @@ def inbound_vectors() -> dict[str, Any]:
             "whether failing the entry, and failing it bare, consume it. 'calls' is every "
             "call the worker made, in order, and 'counts' the handlings counted after. "
             "'failures' is the group and reason each kind is given up with (_retry_reason). "
-            "The Rust worker must make the same calls (ADR-011). Written by "
+            "The Rust worker must make the same calls (ADR-011). fail_frame: "
+            "Engine._fail_frame for frames of a message or not, the core holding no entry, "
+            "a message's or a joined Welcome's, each call failing in turn, and the handlings "
+            "exhausted or not: the calls it made and whether the frame was settled. Written by "
             "scripts/gen_runtime_vectors.py."
         ),
         "max_entry_attempts": most,
         "max_transient_retries": eng.MAX_TRANSIENT_RETRIES,
         "failures": {kind: list(eng._retry_reason(_inbound_error(kind))) for kind in INBOUND_KINDS},
         "cases": cases,
+        "fail_frame": fail_frame_vectors(),
     }
 
 

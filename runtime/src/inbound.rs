@@ -41,6 +41,7 @@ use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 
 use agentconnect_core::clock::Clock;
+use serde_json::Value;
 
 use crate::backoff::Backoff;
 use crate::platform::{Storage, Timer};
@@ -212,6 +213,95 @@ impl<S: Storage> Attempts for Store<S> {
 /// The frame the inbound worker takes first after each start: finish what
 /// the processing journal holds (`REPLAY_JOURNAL`).
 pub const REPLAY_JOURNAL: &str = "_replay_journal";
+
+/// What failing a frame's message alone needs from the runtime: the calls
+/// `Engine._fail_frame` makes.
+pub trait FrameFailing: Sync {
+    /// A pending journal entry.
+    type Entry: Send + Sync;
+
+    /// The core's pending journal entry for the message `env` carries
+    /// (`_journal_entry`).
+    ///
+    /// # Errors
+    ///
+    /// The core's failure.
+    fn journal_entry(&self, env: &Value) -> Result<Option<Self::Entry>, Failure>;
+
+    /// For a Welcome's entry (the core joined): the group and its invite
+    /// (`_joined`).
+    fn joined(&self, entry: &Self::Entry) -> Option<(String, Option<String>)>;
+
+    /// The event the core recorded in the entry.
+    fn event(&self, entry: &Self::Entry) -> Value;
+
+    /// The message fails alone (`_fail_message`); the state recorded.
+    /// `checked`: the core checked its sender (it journalled the message).
+    fn fail_message<'a>(
+        &'a self,
+        env: &'a Value,
+        failure: &'a Failure,
+        event: Option<Value>,
+        joined: Option<(String, Option<String>)>,
+        checked: bool,
+    ) -> BoxFuture<'a, Result<String, Failure>>;
+
+    /// Finish what follows the recorded failure (`_settle_recorded`).
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// Ack the message recorded in `state` (`_ack_recorded`).
+    fn ack_recorded<'a>(
+        &'a self,
+        env: &'a Value,
+        state: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
+    /// The last resort ([`crate::settle::fail_bare`], `_fail_bare`):
+    /// whether it settled.
+    fn fail_bare<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, bool>;
+}
+
+/// Fail a frame's message alone, as `Engine._fail_frame` does: a frame of
+/// no message (not a delivery, or its sender or `msg_id` not text) has
+/// nothing to record and counts as settled; otherwise the message fails
+/// alone (with the core's event unless it is a joined Welcome's, and as
+/// unchecked when the core never journalled it), what follows is settled
+/// and the relay acked. If any of that fails the frame isn't settled,
+/// unless the handlings are `exhausted`: then it is settled bare.
+/// Whether it was settled.
+pub async fn fail_frame<F: FrameFailing + ?Sized>(
+    f: &F,
+    frame: &Value,
+    failure: &Failure,
+    exhausted: bool,
+) -> bool {
+    let t = frame.get("t").and_then(Value::as_str).unwrap_or_default();
+    let env = frame.get("env").filter(|e| t == "deliver" && e.is_object());
+    let Some(env) = env.filter(|e| {
+        e.get("sender").is_some_and(Value::is_string)
+            && e.get("msg_id").is_some_and(Value::is_string)
+    }) else {
+        tracing::error!(t, error = %failure.reason, "inbound_failed");
+        return true;
+    };
+    let failed = async {
+        let entry = f.journal_entry(env)?;
+        let joined = entry.as_ref().and_then(|e| f.joined(e));
+        let event = entry
+            .as_ref()
+            .filter(|_| joined.is_none())
+            .map(|e| f.event(e));
+        let checked = entry.is_some();
+        let state = f.fail_message(env, failure, event, joined, checked).await?;
+        f.settle_recorded(env).await?;
+        f.ack_recorded(env, &state).await
+    };
+    if let Err(e) = failed.await {
+        tracing::error!(t, error = %e.reason, "inbound_failed");
+        return exhausted && f.fail_bare(env).await;
+    }
+    true
+}
 
 /// Counts each message's handlings for the current frame: the first ask
 /// during a frame counts it, in a write of its own, and later ones read the
