@@ -24,7 +24,15 @@ from agentconnect.sockets import bind_path
 from agentconnect.sse import SseAdapter
 from agentconnect.tokens import API_TOKEN_FILE
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node, a2a_of
-from agentconnect_harness.cluster import WAIT, Cluster, EmbeddedTap, Node, unpaired, verify
+from agentconnect_harness.cluster import (
+    WAIT,
+    Cluster,
+    EmbeddedTap,
+    Node,
+    advance_until,
+    unpaired,
+    verify,
+)
 from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.proxy import RelayProxy
 
@@ -690,13 +698,17 @@ async def test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connect
         cluster, monkeypatch, default_adapter="sse", make_adapters=_with(hub)
     )
     live = hub.subscribe(gid, None)
+    msg_id = b.daemon.send_message(gid, {"text": "from bob, in the feed"})
     # The adapter refuses a delivery while nobody listens (a message of the
     # join, if it came before the subscription), and the daemon then waits out
     # a backoff on the fake clock, which holds up the messages behind it in the
-    # group: move the clock past it.
-    await cluster.advance(300)
-    msg_id = b.daemon.send_message(gid, {"text": "from bob, in the feed"})
-    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "done")
+    # group: move the clock past it, as often as it takes, since the backoff may
+    # not be waiting yet when the clock first moves.
+    await advance_until(
+        cluster.advance,
+        300,
+        lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "done",
+    )
     await a.daemon.rules.revoke(gid)
     assert _decisions(a, msg_id)[-1] == ("drop", "connection_ending")
     await a.wait(_gone(a, b, gid))
