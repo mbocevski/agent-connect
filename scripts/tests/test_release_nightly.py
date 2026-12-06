@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,28 @@ print(json.dumps(replies[path]))
 """
 
 
+# A nightly counts for a release for seven days, so the runs here are recent:
+# "02T03:00:00" is 03:00 on the second of six days that end today.
+FIRST_DAY = (datetime.now(UTC) - timedelta(days=5)).replace(
+    hour=0, minute=0, second=0, microsecond=0
+)
+
+
+def stamp(started: str) -> str:
+    """When a run started or a tag was made: a day and time within the last
+    days ("02T03:00:00"), or a full timestamp as it is."""
+    if "-" in started:
+        return started
+    day, clock = started.split("T")
+    hours, minutes, seconds = (int(part) for part in clock.split(":"))
+    at = FIRST_DAY + timedelta(days=int(day) - 1, hours=hours, minutes=minutes, seconds=seconds)
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def days_ago(days: float) -> str:
+    return (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def tree_of(sha: str) -> str:
     return "t" + sha[1:]
 
@@ -74,7 +97,7 @@ def run_of(  # noqa: PLR0913
         "head_repository": {"id": source},
         "repository": {"id": 1},
         "conclusion": conclusion,
-        "created_at": f"2026-01-{started}Z",
+        "created_at": stamp(started),
         "html_url": f"https://example.test/runs/{number}",
     }
 
@@ -153,7 +176,7 @@ def replies(
     }
     if tagged is not None:
         out["git/ref/tags/v1.0.0"] = {"object": {"type": "tag", "sha": "d" * 40}}
-        out[f"git/tags/{'d' * 40}"] = {"tagger": {"date": f"2026-01-{tagged}Z"}}
+        out[f"git/tags/{'d' * 40}"] = {"tagger": {"date": stamp(tagged)}}
     return out
 
 
@@ -847,6 +870,157 @@ def test_a_release_commit_that_changes_more_than_a_release_is_never_tagged(
     tagged = repo.tag()
     assert tagged.returncode == 1
     assert repo.tags() == ("", "")
+
+
+# -- a release can't go back ---------------------------------------------------
+#
+# Anyone who can push can make a `release/<version>` branch, at any commit, so
+# `just release-branch` choosing well is not enough: the tag refuses.
+
+
+@needs_tools
+@pytest.mark.parametrize("newer", ["1.0.1", "1.0.0", "1.1.0a1", "2.0.0", "1.0.1rc1"])
+def test_a_version_that_isnt_above_every_release_is_refused(tmp_path: Path, newer: str) -> None:
+    repo = Checkout(tmp_path)
+    if newer != "1.0.0":
+        repo.git("tag", f"v{newer}", repo.base)
+        out = repo.release_check(repo.head)
+        assert out.returncode == 1
+        assert f"1.0.0 is not above the newest release, {newer} (tag v{newer})" in out.stderr
+        assert repo.tag().returncode == 1
+        assert repo.git("tag", "--list") == f"v{newer}"
+    else:
+        # Its own tag is not another release: the workflow checks a tag that exists.
+        repo.git("tag", "v1.0.0", repo.head)
+        assert repo.release_check(repo.head).returncode == 0
+
+
+@needs_tools
+@pytest.mark.parametrize("older", ["0.9.0", "0.9.9", "1.0.0rc1", "1.0.0a3", "1.0.0b2"])
+def test_a_version_above_every_release_is_taken(tmp_path: Path, older: str) -> None:
+    repo = Checkout(tmp_path)
+    repo.git("tag", f"v{older}", repo.base)
+    out = repo.release_check(repo.head)
+    assert out.returncode == 0, out.stderr
+
+
+@needs_tools
+def test_a_release_cut_from_before_the_last_one_is_refused(cut: Cut) -> None:
+    """main: c0 - c1 - c2 - c3, and 0.9.5 was cut from c2. A branch for 1.0.0 made
+    at c1 would ship less than 0.9.5 did, under a higher version."""
+    repo = cut.repo
+    repo.git("switch", "-qc", "release/0.9.5", cut.commits[2])
+    last = repo.commit("chore: release 0.9.5 (#3)")
+    repo.git("tag", "v0.9.5", last)
+    for at, taken in ((1, False), (0, False), (2, True), (3, True)):
+        repo.git("switch", "-q", "--detach", cut.commits[at])
+        repo.git("branch", "-qf", "release/1.0.0", cut.commits[at])
+        repo.git("switch", "-q", "release/1.0.0")
+        repo.release_edits()
+        repo.head = repo.commit("chore: release 1.0.0 (#12)")
+        repo.base = cut.commits[at]
+        repo.git("push", "-qf", "origin", "release/1.0.0")
+        repo.git("fetch", "-q", "origin")
+        out = repo.release_check(repo.head)
+        assert (out.returncode == 0) == taken, (at, out.stderr)
+        if not taken:
+            assert (
+                f"the release's base, {cut.commits[at][:8]}, doesn't include the commit the "
+                f"newest release (0.9.5) was cut from, {cut.commits[2][:8]}"
+            ) in out.stderr
+            assert repo.tag().returncode == 1
+            assert "v1.0.0" not in repo.git("tag", "--list")
+        repo.git("switch", "-q", "main")
+
+
+@needs_tools
+def test_the_newest_release_is_the_one_a_base_is_held_to(cut: Cut) -> None:
+    """An older release cut from a later commit doesn't matter, and a newer one
+    cut from an earlier commit does."""
+    repo = cut.repo
+    repo.git("tag", "-d", "v0.9.0")
+    repo.git("tag", "v0.9.8", cut.commits[3])
+    repo.git("tag", "v0.9.9", cut.commits[2])
+    repo.git("switch", "-qc", "release/1.0.0", cut.commits[1])
+    repo.release_edits()
+    repo.head = repo.commit("chore: release 1.0.0 (#12)")
+    repo.git("push", "-qf", "origin", "release/1.0.0")
+    repo.git("fetch", "-q", "origin")
+    out = repo.release_check(repo.head)
+    # v0.9.9 is on c2, so it was cut from c1: the base, c1, includes that.
+    assert out.returncode == 0, out.stderr
+    repo.git("tag", "-d", "v0.9.9")
+    repo.git("tag", "v0.9.9", cut.commits[3])
+    out = repo.release_check(repo.head)
+    assert out.returncode == 1
+    assert "newest release (0.9.9) was cut from" in out.stderr
+
+
+# -- how old a nightly may be --------------------------------------------------
+
+
+@needs_tools
+def test_a_green_nightly_from_more_than_seven_days_ago_doesnt_count(gate: Gate) -> None:
+    """The nightly audits the dependencies; the release branch's ci run checks
+    the Rust advisories again and not the Python ones."""
+    old = run_of(1, gate.sha("base"), "success", days_ago(7.1))
+    out = gate.check(gate.replies(old))
+    assert out.returncode == 1
+    assert "started more than 7 days before now" in out.stderr
+    assert "gh workflow run nightly.yml --ref main" in out.stderr
+    recent = run_of(1, gate.sha("base"), "success", days_ago(6.9))
+    assert gate.check(gate.replies(recent)).returncode == 0
+
+
+@needs_tools
+def test_for_a_tag_the_age_is_counted_from_when_the_tag_was_made(gate: Gate) -> None:
+    """A release from long ago can be published again: its nightly was recent then."""
+    run = run_of(1, gate.sha("base"), "success", "2025-03-01T03:00:00Z")
+    week = gate.replies(run, tagged="2025-03-08T02:00:00Z")
+    out = gate.check(week, "--tag", "v1.0.0")
+    assert out.returncode == 0, out.stderr
+    late = gate.replies(run, tagged="2025-03-08T04:00:00Z")
+    out = gate.check(late, "--tag", "v1.0.0")
+    assert out.returncode == 1
+    assert "started more than 7 days before v1.0.0" in out.stderr
+
+
+@needs_tools
+def test_an_old_green_nightly_is_no_base_for_a_release(cut: Cut) -> None:
+    old = run_of(1, cut.commits[3], "success", days_ago(8), tree=cut.tree(cut.commits[3]))
+    out = cut.base(old)
+    assert out.returncode == 1
+    assert out.stdout == ""
+    recent = run_of(2, cut.commits[1], "success", days_ago(2), tree=cut.tree(cut.commits[1]))
+    out = cut.base(old, recent)
+    assert out.stdout.strip() == cut.commits[1]
+    assert cut.base(old, commit_sha=cut.commits[3]).returncode == 1
+
+
+@needs_tools
+def test_the_base_is_a_commit_main_itself_went_through(cut: Cut) -> None:
+    """A commit that reached main inside a merge is not one main was at: only
+    the first-parent history is walked."""
+    repo = cut.repo
+    repo.git("switch", "-qc", "side", cut.commits[1])
+    repo.write("daemon/src/agentconnect/side.py", "x = 0\n")
+    side = repo.commit("feat: on a side branch")
+    repo.git("switch", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+    merged = repo.git("rev-parse", "HEAD")
+    repo.git("push", "-qf", "origin", "main")
+    repo.git("fetch", "-q", "origin")
+    assert side in repo.git("rev-list", "origin/main").split()
+    on_side = run_of(1, side, "success", "03T03:00:00", tree=cut.tree(side))
+    earlier = cut.nightly(2, 1, "success", "02T03:00:00")
+    out = cut.base(on_side, earlier)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == cut.commits[1]
+    # The merge itself is a commit of main, and can be the base.
+    on_merge = run_of(3, merged, "success", "04T03:00:00", tree=cut.tree(merged))
+    assert cut.base(on_side, earlier, on_merge).stdout.strip() == merged
+    # Named, the side commit is refused all the same.
+    assert cut.base(on_side, commit_sha=side).returncode == 1
 
 
 # -- the ci run of the push to the release branch ------------------------------

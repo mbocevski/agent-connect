@@ -28,7 +28,8 @@ fail() { echo "release-tag refused: $*" >&2; exit 1; }
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]] || fail "'$version' is not a release's version (1.2.3, 1.2.3a4, b or rc)"
 tag="v$version"
 branch="release/$version"
-git fetch --quiet origin main
+# The tags too: the release has to come after every one there is.
+git fetch --quiet --tags origin main
 git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null \
     || fail "there is no $branch on origin; a release is cut on its branch (just release-branch $version)"
 main="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"

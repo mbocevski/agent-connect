@@ -6,8 +6,9 @@ usage: release_base.py [<commit>]
 A release ships the code of a commit of `main` that passed a full nightly, and
 `main` goes on taking merges meanwhile. This prints that commit: the newest one
 on the first-parent history of `origin/main` whose files (its tree) have a
-completed nightly, the latest of which succeeded. With <commit>, it checks that
-one instead and prints it.
+completed nightly, the latest of which succeeded and started in the last seven
+days (`check_nightly.py` refuses an older one at the tag). With <commit>, it
+checks that one instead and prints it.
 
 It doesn't look past the last release: a commit whose version is not later
 than the newest release tag is from before that release was brought to `main`
@@ -100,7 +101,9 @@ def find(commit: str | None) -> tuple[str, str]:
 
     def green(sha: str) -> dict[str, Any] | None:
         run = latest.get(git("rev-parse", f"{sha}^{{tree}}"))
-        return run if run is not None and run.get("conclusion") == "success" else None
+        if run is None or run.get("conclusion") != "success" or nightly.too_old(run):
+            return None
+        return run
 
     if commit is not None:
         sha = git("rev-parse", "--verify", f"{commit}^{{commit}}")

@@ -3,6 +3,9 @@
 
 usage: check_nightly.py <commit> [--tag <tag>]
 
+A nightly counts for seven days: it has to have started no more than that
+before the tag was made (before now, when there is no tag yet).
+
 Looks at the completed `nightly` runs whose commit has the same tree as
 <commit> or as its first parent, the release base. The parent counts only when
 <commit> changes nothing beyond a release's own changes
@@ -29,13 +32,15 @@ import importlib.util
 import json
 import subprocess
 import sys
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 REPO = "repos/{owner}/{repo}"  # gh fills these in
 DISPATCH = "gh workflow run nightly.yml --ref main"
+#: How long before the tag (or now) a release's nightly may have started.
+MAX_AGE = timedelta(days=7)
 NAMED = 5  # how many of a commit's other changes a message names
 
 
@@ -84,6 +89,17 @@ def why_not_the_base(sha: str) -> str | None:
 
 def when(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp)
+
+
+def too_old(run: dict[str, Any], at: datetime | None = None) -> bool:
+    """Whether the run started more than MAX_AGE before ``at`` (now, when None).
+
+    The nightly is what audits every dependency against the advisory databases
+    (cargo-deny and pip-audit); the release branch's ci run checks the Rust
+    ones again and not the Python ones. So a nightly stands for a release only
+    for so long, however little the code has changed since."""
+    reference = datetime.now(UTC) if at is None else at
+    return reference - when(run["created_at"]) > MAX_AGE
 
 
 def tagged_at(tag: str) -> datetime:
@@ -142,6 +158,12 @@ def check(commit: str, tag: str | None = None) -> str:
     if latest["conclusion"] != "success":
         raise GateError(
             f"the latest nightly on {on} did not succeed ({latest['conclusion']}): {named}{note}"
+        )
+    if too_old(latest, before):
+        raise GateError(
+            f"the latest nightly on {on} started more than {MAX_AGE.days} days before "
+            + ("now" if tag is None else tag)
+            + f", and the dependencies have not been audited since: {named}{note}"
         )
     return f"green nightly: {named}"
 

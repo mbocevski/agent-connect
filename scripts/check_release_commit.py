@@ -20,7 +20,11 @@ commit must:
 * change nothing against its parent but a release's own files (the version
   where `set_version.py` writes it, the lock files' own versions, the changelog
   and the release notes): the code that ships is the parent's, which the
-  nightly tested.
+  nightly tested;
+* come after every release there is: <version> is above every other release
+  tag, and the commit the newest of them was cut from is the parent or an
+  ancestor of it. A release branch can be made by anyone who can push, at any
+  commit, so the tag is where going back is refused.
 
 The checks are the scripts beside this one, run on the commit's files. Reads
 the repository the current directory is in; exits 1 with the reason.
@@ -181,6 +185,36 @@ def beyond_release_set(sha: str) -> list[str]:
     return beyond
 
 
+def after_every_release(parent: str, version: str) -> None:
+    """Refuse a release that goes back: a version that is not above every other
+    release tag, or a base from before the newest of those releases was cut."""
+    versions = script("check_version")
+    others = [v for v in versions.release_tags() if v != version]
+    if not others:
+        return
+    newest = max(others, key=versions.order)
+    if versions.order(version) <= versions.order(newest):
+        raise RefusedError(
+            f"{version} is not above the newest release, {newest} (tag v{newest}): "
+            "a release can't go back"
+        )
+    released = git("rev-parse", "--verify", f"refs/tags/v{newest}^{{commit}}").decode().strip()
+    cut_from = git("rev-list", "--parents", "-n", "1", released).decode().split()[1:2]
+    # A release commit sits on the commit of main it was cut from.
+    earlier = cut_from[0] if cut_from else released
+    inside = subprocess.run(  # noqa: S603
+        ["git", "merge-base", "--is-ancestor", earlier, parent],  # noqa: S607
+        capture_output=True,
+        check=False,
+    )
+    if inside.returncode != 0:
+        raise RefusedError(
+            f"the release's base, {parent[:8]}, doesn't include the commit the newest release "
+            f"({newest}) was cut from, {earlier[:8]}: a release can't be cut from before the "
+            "last one"
+        )
+
+
 def check(commit: str, version: str) -> str:
     """The commit's sha, when it is the release commit; raises :class:`RefusedError`."""
     if not VERSION.fullmatch(version):
@@ -218,6 +252,7 @@ def check(commit: str, version: str) -> str:
             f"{sha[:8]} changes more than a release does ({named}): what ships has to be "
             f"its parent's code, which the nightly tested"
         )
+    after_every_release(parents[0], version)
     return sha
 
 

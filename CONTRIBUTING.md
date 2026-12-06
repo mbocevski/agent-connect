@@ -373,8 +373,9 @@ the next release, and so is a fix found while the release is made: it goes to
 `main`, and a release branch takes no second commit.
 
 1. `just release-branch X.Y.Z` finds the newest commit on `main` whose files
-   have a completed nightly, the latest of which succeeded
-   (`scripts/release_base.py`), and says how many commits of `main` are after
+   have a completed nightly, the latest of which succeeded and started in the
+   last seven days (`scripts/release_base.py`), and says how many commits of
+   `main` are after
    it. `just release-branch X.Y.Z <commit>` checks a commit you name instead.
    If none has a green nightly, run one (`gh workflow run nightly.yml --ref
    main`; it takes two to four hours) and cut the release when it has passed.
@@ -416,11 +417,18 @@ the next release, and so is a fix found while the release is made: it goes to
      with its changelog section, whose one parent is on `main`'s first-parent
      history and carries another version, and which changes nothing against
      that parent but a release's own changes;
+   - the release doesn't go back: X.Y.Z is above every other release tag, and
+     the commit the newest of those releases was cut from is that parent or an
+     ancestor of it. Anyone who can push can make a `release/` branch at any
+     commit, so this is checked at the tag, not only when the branch is made;
    - the newest `ci` run of the push to the release branch succeeded on that
      commit, and its macOS job with it (`scripts/check_release_ci.py`);
    - the latest completed nightly of the commit's files, or of its parent's,
      succeeded (`scripts/check_nightly.py`). A nightly counts for any commit
-     with the same files as the one it ran on.
+     with the same files as the one it ran on, and for seven days from when
+     it started: the nightly is what audits every dependency (`cargo deny`
+     and `pip-audit`), and the release branch's `ci` run checks the Rust
+     advisories again (`just deny`) but not the Python ones.
 6. The tag starts the `release` workflow, which makes the same checks before
    it builds anything, counting nightly runs from before the tag. If it fails
    there, nothing was published: delete the tag, fix what it named and tag
