@@ -94,6 +94,7 @@ VIOLATIONS_OUT = ROOT / "testdata" / "runtime-violations.json"
 FORGET_OUT = ROOT / "testdata" / "runtime-forget.json"
 SAFETY_PURGE_OUT = ROOT / "testdata" / "runtime-safety-purge.json"
 EXPIRE_OUT = ROOT / "testdata" / "runtime-expire.json"
+STORE_SCHEMA_OUT = ROOT / "testdata" / "runtime-store-schema.json"
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
 SEED = 2026_11_30
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -5931,6 +5932,239 @@ def expire_vectors() -> dict[str, Any]:
     }
 
 
+#: The columns the Python store adds to an older file (``Store.__init__``,
+#: ``_migrate_delivery``, ``_migrate_knock_requests``): a development file
+#: lacks some of them.
+_ADDED_COLUMNS = [
+    ("events", ["event_id", "notified", "agent_seq", "restricted_seq"]),
+    ("groups", ["hidden", "origin", "adapters", "tier"]),
+    ("inbox", ["unacked"]),
+    ("asked_requests", ["sender"]),
+    ("members", ["verified_epoch"]),
+    ("knock_requests", ["rule", "anchor", "rule_hash", "owner_domain", "owner_check", "intro_id"]),
+    (
+        "auto_connections",
+        [
+            "expires_at",
+            "display_name",
+            "note",
+            "directory",
+            "name",
+            "ending",
+            "instances",
+            "owner_domain",
+            "mailbox_id",
+            "introducer",
+            "intro_id",
+            "intro_group",
+        ],
+    ),
+    ("invites", ["replica", "instance", "pinned_only", "no_fallback", "or_introduced"]),
+    ("approvals", ["instance_id"]),
+    ("feed", ["at"]),
+    ("adapter_events", ["group_id", "addressed"]),
+]
+
+#: The indexes the Python store makes after its migrations: an older file
+#: lacks them, and a column they cover can't be dropped while they stand.
+_LATE_INDEXES = [
+    "events_event_id",
+    "events_agent_seq",
+    "events_restricted_seq",
+    "events_unnotified",
+    "inbox_pending",
+    "inbox_unacked",
+    "adapter_events_group",
+    "adapter_events_addressed",
+    "audit_class",
+    "audit_group",
+    "audit_sender",
+    "audit_security",
+    "transcript_group",
+    "transcript_sender",
+]
+
+
+def _sql_json(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return {"blob": _b64(value)}
+    return value
+
+
+def _store_state(path: Path, key: bytes) -> dict[str, Any]:
+    """A daemon database as the vectors compare it: its version, its schema
+    (``sqlite_master`` by type and name) and every table's rows in order."""
+    db = ac.Database(str(path), key)
+    try:
+        master = db.query(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name", []
+        )
+        tables = [r[1] for r in master if r[0] == "table" and not str(r[1]).startswith("sqlite_")]
+        rows = {}
+        for table in tables:
+            found = db.query(f"SELECT * FROM {table} ORDER BY rowid", [])  # noqa: S608
+            if found:
+                rows[table] = [[_sql_json(v) for v in row] for row in found]
+        return {
+            "user_version": int(db.query("PRAGMA user_version", [])[0][0]),
+            "master": [list(r) for r in master],
+            "rows": rows,
+        }
+    finally:
+        db.close()
+
+
+def _store_case(
+    name: str, base: str | None, bases: dict[str, list[str]], setup: list[str]
+) -> dict[str, Any]:
+    """Run the ``base`` statements and ``setup`` on a new file, then open it
+    with the Python store."""
+    from agentconnect.store import SchemaTooNewError, Store  # noqa: PLC0415 - these vectors
+
+    key = hashlib.sha256(f"agentconnect/test/store-schema/{name}".encode()).digest()
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "daemon.sqlite3"
+        statements = [*(bases[base] if base is not None else []), *setup]
+        if statements:
+            db = ac.Database(str(path), key)
+            for sql in statements:
+                db.execute_script(sql)
+            db.close()
+        refused = None
+        try:
+            Store(path, key).close()
+        except SchemaTooNewError as e:
+            refused = {"found": e.found, "known": e.known}
+        return {
+            "name": name,
+            "key_label": f"agentconnect/test/store-schema/{name}",
+            "base": base,
+            "setup": setup,
+            "refused": refused,
+            "after": _store_state(path, key),
+        }
+
+
+def _against(case: dict[str, Any], fresh: list[list[Any]]) -> dict[str, Any]:
+    """The case's schema as it differs from a new file's: the rows it has
+    that a new file doesn't (changed ones included), and the names of the
+    new file's rows it lacks."""
+    master = case["after"].pop("master")
+    case["after"]["master_extra"] = [r for r in master if r not in fresh]
+    names = {(r[0], r[1]) for r in master}
+    case["after"]["master_missing"] = [[t, n] for t, n, *_ in fresh if (t, n) not in names]
+    return case
+
+
+def store_schema_vectors() -> dict[str, Any]:
+    """``Store.__init__``'s creation and migrations of ``daemon.sqlite3``,
+    for ``testdata/runtime-store-schema.json``."""
+    from agentconnect import store  # noqa: PLC0415 - only these vectors
+
+    rng = random.Random(SEED + 47)  # noqa: S311 - test vectors, not secrets
+    fresh = _store_case("fresh", None, {}, [])
+    master = fresh["after"]["master"]
+    # The CREATE statements in the order the file holds them: tables before
+    # the indexes on them. SQLite's own tables are made by SQLite.
+    creates = [
+        r[3] + ";" for r in master if r[3] is not None and not str(r[1]).startswith("sqlite_")
+    ]
+    creates.sort(key=lambda sql: (not sql.startswith("CREATE TABLE"), sql))
+    bases = {
+        "current": creates,
+        "version_1": [c for c in creates if "succession_votes" not in c],
+    }
+    rows = [
+        "INSERT INTO members (group_id, identity, role, verified) "
+        "VALUES ('g', 'ac:v0:a', 'member', 1);",
+        "INSERT INTO kv (key, value) VALUES ('schema/handled_keys', 'bare');",
+        "INSERT INTO handled (key) VALUES ('m-1');",
+        'INSERT INTO handled (key) VALUES (\'["msg", "g", "ac:v0:a", "m-2"]\');',
+        "INSERT INTO adapter_events (adapter, event_id, payload) VALUES "
+        '(\'a\', \'e1\', \'{"group": {"id": "g"}, "addressed_to_me": 1}\');',
+        "INSERT INTO adapter_events (adapter, event_id, payload) VALUES "
+        "('a', 'e2', '{\"addressed_to_me\": 0}');",
+        "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) "
+        "VALUES ('ac:v0:a', 'm-3', 'g', '{\"text\": \"\u00e9t\u00e9\"}', 'pending', 5);",
+        "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) "
+        "VALUES ('ac:v0:a', 'm-4', 'g', '{}', 'done', 6);",
+        "INSERT INTO inbox_pending_bytes (group_id, bytes) VALUES ('h', 99);",
+    ]
+    cases = [fresh, _store_case("version_1", "version_1", bases, ["PRAGMA user_version = 1;"])]
+    for n in range(12):
+        late = [f"DROP INDEX IF EXISTS {i};" for i in _LATE_INDEXES]
+        drops = []
+        for table, columns in _ADDED_COLUMNS:
+            for column in columns:
+                if rng.random() < 0.4:
+                    drops.append(f"ALTER TABLE {table} DROP COLUMN {column};")
+        version = rng.choice([0, 0, 1])
+        data = rng.sample(rows, rng.randint(0, len(rows)))
+        base = "version_1" if version == 1 else "current"
+        setup = [*late, *drops, *data, f"PRAGMA user_version = {version};"]
+        cases.append(_store_case(f"development_{n}", base, bases, setup))
+    version = store.SCHEMA_VERSION
+    cases.append(
+        _store_case(
+            "current_unverified", "current", bases, [rows[0], f"PRAGMA user_version = {version};"]
+        )
+    )
+    verified = (
+        "INSERT INTO members (group_id, identity, role, verified, verified_epoch) "
+        "VALUES ('g', 'ac:v0:b', 'member', 1, 3);"
+    )
+    # SPEC 11.8's reset clears the epoch with the flag, and runs once: a
+    # file that has its marker keeps the members a SAS run verified since.
+    cases.append(
+        _store_case(
+            "verified_before_the_reset",
+            "current",
+            bases,
+            [verified, f"PRAGMA user_version = {version};"],
+        )
+    )
+    cases.append(
+        _store_case(
+            "verified_after_the_reset",
+            "current",
+            bases,
+            [
+                verified,
+                "INSERT INTO kv (key, value) VALUES ('schema/sas_run', '1');",
+                f"PRAGMA user_version = {version};",
+            ],
+        )
+    )
+    cases.append(
+        _store_case("newer", "current", bases, [rows[0], f"PRAGMA user_version = {version + 1};"])
+    )
+    fresh_master = [list(r) for r in master]
+    cases = [_against(c, fresh_master) for c in cases]
+    return {
+        "description": (
+            "The Python store's creation and migrations of daemon.sqlite3 (Store.__init__, "
+            "_migrate_delivery, _migrate_knock_requests, _reset_verified_once): schema is the "
+            "SQL a new file runs (store.SCHEMA) and version store.SCHEMA_VERSION. Each case "
+            "runs the statements of its base (bases, none for a new file) then setup on a new "
+            "SQLCipher file (keyed by SHA-256 of key_label), opens it with the Python store, "
+            "and records what it holds after: its user_version, its sqlite_master rows (type, "
+            "name, tbl_name, sql, by type and name) as they differ from a new file's "
+            "(fresh_master: master_extra has the rows a new file lacks or holds otherwise, "
+            "master_missing the type and name of its rows the file lacks) and every table's "
+            "rows by rowid (a blob as base64url), or refused when the file is at a newer "
+            "version (left unchanged). The cases: a new file, a version 1 file, "
+            "development files missing later columns and indexes, and current and newer "
+            "files. The Rust runtime must make and migrate the same (ADR-011). Written by "
+            "scripts/gen_runtime_vectors.py."
+        ),
+        "version": store.SCHEMA_VERSION,
+        "schema": store.SCHEMA,
+        "fresh_master": fresh_master,
+        "bases": bases,
+        "cases": cases,
+    }
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -5959,6 +6193,7 @@ def outputs() -> dict[Path, str]:
         FORGET_OUT: render(forget_vectors()),
         SAFETY_PURGE_OUT: render(safety_purge_vectors()),
         EXPIRE_OUT: render(expire_vectors()),
+        STORE_SCHEMA_OUT: render(store_schema_vectors()),
     }
 
 

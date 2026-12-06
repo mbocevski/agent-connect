@@ -222,6 +222,30 @@ impl std::fmt::Debug for SqlCipherStorage {
     }
 }
 
+/// Create `path` empty if it is missing and make it 0600, its directory
+/// (and parents) made 0700 (`keystore.private_file`).
+#[cfg(feature = "native")]
+pub(crate) fn private_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    drop(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?,
+    );
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
 #[cfg(feature = "native")]
 impl SqlCipherStorage {
     /// Opens the existing database at `path` under `key` (the file's own
@@ -256,6 +280,30 @@ impl SqlCipherStorage {
         Ok(Self {
             sql: Sql::new(conn),
         })
+    }
+
+    /// Opens the database at `path` under `key`, creating it first if it is
+    /// missing: an empty file, mode 0600, in a directory made 0700, as the
+    /// Python's `private_file` makes it (an existing file is made 0600 too).
+    ///
+    /// # Errors
+    ///
+    /// As [`SqlCipherStorage::open`], or [`StorageError::Backend`] if the
+    /// file or its directory can't be made.
+    pub fn create(path: &Path, key: &DbKey) -> Result<Self, StorageError> {
+        private_file(path).map_err(backend)?;
+        Self::open(path, key)
+    }
+
+    /// Runs `sql`, one statement or several, outside any transaction (the
+    /// Python store's `executescript`): each statement commits as it runs.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`]: the statements before the failing one
+    /// stay done.
+    pub fn execute_batch(&self, sql: &str) -> Result<(), StorageError> {
+        self.sql.lock().execute_batch(sql).map_err(backend)
     }
 
     /// The file's schema version (`PRAGMA user_version`).

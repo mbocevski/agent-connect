@@ -264,20 +264,26 @@ drop the mark.
 
 ### Daemon database schema
 
-The Rust runtime opens a data directory the Python runtime made, and refuses
-a daemon database at any schema version but its own (ADR-011). So **every
-change to the daemon database's schema** (a table, a column, an index, a
-migration in `daemon/src/agentconnect/store.py`) also:
+Both runtimes make and migrate the daemon database with the same statements
+(ADR-011), and refuse a file at a newer schema version. So **every change to
+the daemon database's schema** (a table, a column, an index, a migration in
+`daemon/src/agentconnect/store.py`) also:
 
 1. raises `SCHEMA_VERSION` in `store.py` by one;
 2. runs `uv run --all-packages python scripts/gen_data_dir_fixture.py`,
    which records the new version's schema hash in
    `testdata/store-schema.json` and remakes `testdata/data-dir/`;
-3. raises `DAEMON_SCHEMA_VERSION` in `runtime/src/data_dir.rs` to match.
+3. makes the same change in `runtime/src/store/schema.rs` and
+   `runtime/src/store/schema.sql` (the Python store's `SCHEMA`, word for
+   word), with `SCHEMA_VERSION` raised to match;
+4. runs `uv run --all-packages python scripts/gen_runtime_vectors.py`,
+   which records how the Python store makes and migrates a file in
+   `testdata/runtime-store-schema.json`.
 
 `daemon/tests/test_store_schema.py` fails a schema change that keeps the
-version, with a message naming these steps, and the Rust tests fail until the
-runtime's version matches.
+version, with a message naming these steps, and
+`runtime/tests/store_schema_vectors.rs` fails until the Rust runtime makes
+and migrates the same file.
 
 ## README quickstart
 

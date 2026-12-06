@@ -83,7 +83,7 @@ def schema_record() -> dict[str, Any]:
         msg = (
             f"the daemon database's schema changed but SCHEMA_VERSION is still {SCHEMA_VERSION}: "
             "raise it in daemon/src/agentconnect/store.py, run scripts/gen_data_dir_fixture.py "
-            "again, and raise DAEMON_SCHEMA_VERSION in runtime/src/data_dir.rs to match "
+            "again, and make the same change in runtime/src/store/schema.rs and schema.sql "
             "(TESTING.md, Daemon database schema)"
         )
         raise SystemExit(msg)

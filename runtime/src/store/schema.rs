@@ -1,3 +1,278 @@
-//! The schema of the runtime's database.
+//! Making and migrating `daemon.sqlite3` as the Python store does
+//! (`Store.__init__`, `_migrate_delivery`, `_migrate_knock_requests`,
+//! `_reset_verified_once`): the same statements in the same order, so a
+//! file either runtime made or migrated is the same file
+//! (`testdata/runtime-store-schema.json`).
 //!
-//! Not ported yet (ADR-011).
+//! [`SCHEMA`] is the Python store's `SCHEMA`, word for word: a change to it
+//! is made in both, in the same change, with the version raised (TESTING.md,
+//! "Daemon database schema"). A file at a newer version than
+//! [`SCHEMA_VERSION`] is refused before anything is written to it.
+
+use crate::platform::{SqlCipherStorage, SqlValue, Storage as _, StorageError, Tx};
+
+/// The SQL a new file runs (`store.SCHEMA`).
+pub const SCHEMA: &str = include_str!("schema.sql");
+
+/// The version this code leaves a file at (`store.SCHEMA_VERSION`).
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// The one-time reset of verified flags (SPEC §11.8): its kv marker.
+pub const SAS_RUN_MARKER: (&str, &str) = ("schema/sas_run", "1");
+/// How many flags the reset cleared, for the human's notice.
+pub const SAS_RESET_NOTICE: &str = "notice/sas_reset";
+/// Set when the `adapters` column is added to an older file
+/// (`Engine.start` pins the groups' adapters then).
+pub const GROUP_ADAPTERS_KEY: &str = "schema/group_adapters";
+
+/// The indexes made after the migrations: their columns may have just been
+/// added.
+const INDEXES: &str = "CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events (event_id);\
+CREATE UNIQUE INDEX IF NOT EXISTS events_agent_seq ON events (agent_seq);\
+CREATE UNIQUE INDEX IF NOT EXISTS events_restricted_seq ON events (restricted_seq);\
+CREATE INDEX IF NOT EXISTS events_unnotified ON events (notified, group_id, seq);\
+CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (state, group_id, seq);\
+CREATE INDEX IF NOT EXISTS inbox_unacked ON inbox (unacked, group_id);\
+CREATE INDEX IF NOT EXISTS adapter_events_group ON adapter_events (adapter, group_id, seq);\
+CREATE INDEX IF NOT EXISTS adapter_events_addressed \
+ON adapter_events (adapter, addressed, group_id, seq);\
+CREATE INDEX IF NOT EXISTS audit_class ON audit (class, seq);\
+CREATE INDEX IF NOT EXISTS audit_group ON audit (group_id, class, seq);\
+CREATE INDEX IF NOT EXISTS audit_sender ON audit (group_id, sender, class, seq);\
+CREATE INDEX IF NOT EXISTS audit_security ON audit (group_id, sender, decision, seq) \
+WHERE class = 'security';\
+CREATE INDEX IF NOT EXISTS transcript_group ON transcript (group_id, seq);\
+CREATE INDEX IF NOT EXISTS transcript_sender ON transcript (group_id, sender, seq);";
+
+/// Make `db`'s schema, or migrate an older file to it, and stamp the
+/// version.
+///
+/// # Errors
+///
+/// [`StorageError::UnknownSchema`] for a file at a newer version (left as it
+/// was), or the database's failure.
+pub fn prepare(db: &SqlCipherStorage) -> Result<(), StorageError> {
+    let found = db.schema_version()?;
+    if found > SCHEMA_VERSION {
+        return Err(StorageError::UnknownSchema {
+            found,
+            known: SCHEMA_VERSION,
+        });
+    }
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+    db.execute_batch(SCHEMA)?;
+    add_columns(
+        db,
+        "events",
+        &[
+            ("event_id", "TEXT"),
+            ("notified", "INTEGER NOT NULL DEFAULT 0"),
+            ("agent_seq", "INTEGER"),
+            ("restricted_seq", "INTEGER"),
+        ],
+    )?;
+    migrate_delivery(db)?;
+    add_columns(db, "members", &[("verified_epoch", "INTEGER")])?;
+    migrate_knock_requests(db)?;
+    add_columns(
+        db,
+        "invites",
+        &[
+            ("replica", "INTEGER NOT NULL DEFAULT 0"),
+            ("instance", "TEXT"),
+            ("pinned_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("no_fallback", "INTEGER NOT NULL DEFAULT 0"),
+            ("or_introduced", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    )?;
+    add_columns(db, "approvals", &[("instance_id", "TEXT")])?;
+    add_columns(db, "feed", &[("at", "INTEGER NOT NULL DEFAULT 0")])?;
+    // Handled-id keys were bare ids before they were namespaced: an old
+    // row can't be migrated and, being peer-chosen, could equal a new key
+    // and hide a delivery; so old rows are cleared, once.
+    if kv_get(db, "schema/handled_keys")?.as_deref() != Some("namespaced") {
+        db.transaction(|tx| {
+            tx.execute("DELETE FROM handled WHERE key NOT LIKE '[%'", &[])?;
+            kv_set(tx, "schema/handled_keys", "namespaced")
+        })?;
+    }
+    reset_verified_once(db)?;
+    let event_columns = columns(db, "adapter_events")?;
+    if !event_columns.iter().any(|c| c == "group_id") {
+        run(db, "ALTER TABLE adapter_events ADD COLUMN group_id TEXT")?;
+        run(
+            db,
+            "UPDATE adapter_events SET group_id = json_extract(payload, '$.group.id')",
+        )?;
+    }
+    if !event_columns.iter().any(|c| c == "addressed") {
+        run(
+            db,
+            "ALTER TABLE adapter_events ADD COLUMN addressed INTEGER NOT NULL DEFAULT 0",
+        )?;
+        run(
+            db,
+            "UPDATE adapter_events SET addressed = 1 \
+             WHERE json_extract(payload, '$.addressed_to_me') = 1",
+        )?;
+    }
+    db.execute_batch(INDEXES)?;
+    db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+}
+
+/// One statement, committed on its own (the Python store's `execute`
+/// outside a transaction).
+fn run(db: &SqlCipherStorage, sql: &str) -> Result<(), StorageError> {
+    db.transaction(|tx| tx.execute(sql, &[]).map(drop))
+}
+
+/// The table's column names (`pragma_table_info`).
+fn columns(db: &SqlCipherStorage, table: &str) -> Result<Vec<String>, StorageError> {
+    let rows = db.transaction(|tx| {
+        tx.query(
+            "SELECT name FROM pragma_table_info(?)",
+            &[SqlValue::Text(table.into())],
+        )
+    })?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| match r.into_iter().next() {
+            Some(SqlValue::Text(name)) => Some(name),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Add each of `added` (name, declaration) the table lacks, in order.
+fn add_columns(
+    db: &SqlCipherStorage,
+    table: &str,
+    added: &[(&str, &str)],
+) -> Result<(), StorageError> {
+    let have = columns(db, table)?;
+    for (column, decl) in added {
+        if !have.iter().any(|c| c == column) {
+            run(
+                db,
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn kv_get(db: &SqlCipherStorage, key: &str) -> Result<Option<String>, StorageError> {
+    let rows = db.transaction(|tx| {
+        tx.query(
+            "SELECT value FROM kv WHERE key = ?",
+            &[SqlValue::Text(key.into())],
+        )
+    })?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .and_then(|r| match r.into_iter().next() {
+            Some(SqlValue::Text(v)) => Some(v),
+            Some(SqlValue::Integer(n)) => Some(n.to_string()),
+            _ => None,
+        }))
+}
+
+fn kv_set(tx: &mut dyn Tx, key: &str, value: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO kv (key, value) VALUES (?, ?) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(key.into()), SqlValue::Text(value.into())],
+    )
+    .map(drop)
+}
+
+/// Columns and totals group mode and per-adapter delivery added
+/// (`_migrate_delivery`).
+fn migrate_delivery(db: &SqlCipherStorage) -> Result<(), StorageError> {
+    let have = columns(db, "groups")?;
+    for (column, decl) in [
+        ("hidden", "INTEGER NOT NULL DEFAULT 0"),
+        ("origin", "TEXT"),
+        ("adapters", "TEXT"),
+        ("tier", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !have.iter().any(|c| c == column) {
+            run(
+                db,
+                &format!("ALTER TABLE groups ADD COLUMN {column} {decl}"),
+            )?;
+            if column == "adapters" {
+                db.transaction(|tx| kv_set(tx, GROUP_ADAPTERS_KEY, "pending"))?;
+            }
+        }
+    }
+    add_columns(db, "inbox", &[("unacked", "INTEGER NOT NULL DEFAULT 0")])?;
+    add_columns(db, "asked_requests", &[("sender", "TEXT")])?;
+    if kv_get(db, "schema/inbox_pending_bytes")?.as_deref() != Some("1") {
+        db.transaction(|tx| {
+            tx.execute("DELETE FROM inbox_pending_bytes", &[])?;
+            tx.execute(
+                "INSERT INTO inbox_pending_bytes (group_id, bytes) SELECT group_id, \
+                 SUM(LENGTH(CAST(delivery AS BLOB))) FROM inbox WHERE state = 'pending' \
+                 AND group_id IS NOT NULL AND delivery IS NOT NULL GROUP BY group_id",
+                &[],
+            )?;
+            kv_set(tx, "schema/inbox_pending_bytes", "1")
+        })?;
+    }
+    Ok(())
+}
+
+/// The rule that approved a knock, and its anchor (ADR-007), and what the
+/// human's list of automatic approvals shows (`_migrate_knock_requests`).
+fn migrate_knock_requests(db: &SqlCipherStorage) -> Result<(), StorageError> {
+    add_columns(
+        db,
+        "knock_requests",
+        &[
+            ("rule", "TEXT"),
+            ("anchor", "TEXT"),
+            ("rule_hash", "TEXT"),
+            ("owner_domain", "TEXT"),
+            ("owner_check", "TEXT"),
+            ("intro_id", "TEXT"),
+        ],
+    )?;
+    add_columns(
+        db,
+        "auto_connections",
+        &[
+            ("expires_at", "INTEGER"),
+            ("display_name", "TEXT"),
+            ("note", "TEXT"),
+            ("directory", "TEXT"),
+            ("name", "TEXT"),
+            ("ending", "TEXT"),
+            ("instances", "TEXT"),
+            ("owner_domain", "TEXT"),
+            ("mailbox_id", "TEXT"),
+            ("introducer", "TEXT"),
+            ("intro_id", "TEXT"),
+            ("intro_group", "TEXT"),
+        ],
+    )
+}
+
+/// SPEC §11.8: reset every verified flag once, in one transaction with its
+/// marker, before anything is delivered (`_reset_verified_once`).
+fn reset_verified_once(db: &SqlCipherStorage) -> Result<(), StorageError> {
+    if kv_get(db, SAS_RUN_MARKER.0)?.as_deref() == Some(SAS_RUN_MARKER.1) {
+        return Ok(());
+    }
+    db.transaction(|tx| {
+        let reset = tx.execute(
+            "UPDATE members SET verified = 0, verified_epoch = NULL WHERE verified = 1",
+            &[],
+        )?;
+        if reset.changes > 0 {
+            kv_set(tx, SAS_RESET_NOTICE, &reset.changes.to_string())?;
+        }
+        kv_set(tx, SAS_RUN_MARKER.0, SAS_RUN_MARKER.1)
+    })
+}

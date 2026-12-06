@@ -244,11 +244,13 @@ contract.
   relational schema, and the browser keeps the same one), `SqlCipherStorage`
   opens `daemon.sqlite3` and the core's `SqliteStore` opens `mls.sqlite3`,
   under the keystore's `db_key`. The Python store records its schema
-  version as `PRAGMA user_version` (`testdata/store-schema.json`), and the
-  runtime refuses a file at any other version rather than migrating it. The
-  Python store refuses a file at a newer version than its own, before it
-  writes anything, so a downgraded daemon doesn't run on a schema it
-  doesn't know.
+  version as `PRAGMA user_version` (`testdata/store-schema.json`). The
+  runtime makes a new file and migrates an older one with the Python
+  store's own statements (`runtime/src/store/schema.rs`, checked against
+  the Python store by `testdata/runtime-store-schema.json`), so either
+  runtime starts on a new data directory or one the other left. Both refuse
+  a file at a newer version than their own, before they write anything, so
+  a downgraded runtime doesn't run on a schema it doesn't know.
   `testdata/data-dir/` is a data directory the Python runtime made, which
   the Rust tests open. Identity: the identity, its instance and the database
   key load from the keystore as `agentconnect.identity` loads them, made
