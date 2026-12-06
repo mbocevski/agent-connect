@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 use super::Node;
 use crate::emit::{self, Causes, Recording};
 use crate::inbound::Failure;
-use crate::platform::{Timer, Transport};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::{events, groups};
 
@@ -77,6 +77,38 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         )
     }
 
+    /// Raise `kind` for `group_id` through `host` (the store's side, in a
+    /// transaction under way), batched: the events to hand to the events
+    /// worker once it commits (`Engine.emit` inside `_apply`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or the random source's for a one-off's id.
+    pub(super) fn emit_batched(
+        &self,
+        host: &dyn Recording,
+        group_id: Option<&str>,
+        kind: &str,
+        data: &Json,
+        batch: &mut Vec<emit::Event>,
+    ) -> Result<(), Failure> {
+        let mut causes = self
+            .events
+            .causes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        emit::emit(
+            host,
+            group_id,
+            kind,
+            None,
+            data,
+            &mut causes,
+            &self.events.rng,
+            Some(batch),
+        )
+    }
+
     /// Events raised from now take their ids from `scope`
     /// (`Engine._causing`); returns what to [`Node::leave_scope`] with.
     pub(super) fn enter_scope(&self, scope: &str) -> Option<(String, u64)> {
@@ -109,10 +141,24 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     fn group_flags(&self, group_id: &str) -> Result<Option<(bool, bool)>, Failure> {
-        Ok(self
-            .tx(|tx| groups::get(tx, group_id))?
-            .map(|group| (group.hidden, group.tier)))
+        self.tx(|tx| flags(tx, group_id))
     }
+}
+
+/// A group's `hidden` and `tier` flags, if it has a row.
+pub(super) fn flags(tx: &dyn Tx, group_id: &str) -> Result<Option<(bool, bool)>, StorageError> {
+    Ok(groups::get(tx, group_id)?.map(|group| (group.hidden, group.tier)))
+}
+
+/// Whether a group with these flags is hidden from the agent: a group with
+/// no row (gone) is, failing closed.
+pub(super) fn hidden(flags: Option<(bool, bool)>) -> bool {
+    flags.is_none_or(|(hidden, tier)| hidden || tier)
+}
+
+/// Whether the restricted tier's agent may see a group with these flags.
+pub(super) fn restricted(flags: Option<(bool, bool)>) -> bool {
+    flags.is_some_and(|(hidden, tier)| tier && !hidden)
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Recording for Node<T, M> {
@@ -124,16 +170,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for Node<T, M> {
         let Some(group_id) = group_id else {
             return Ok(false);
         };
-        // A group with no row (gone) is hidden: fail closed.
-        Ok(self
-            .group_flags(group_id)?
-            .is_none_or(|(hidden, tier)| hidden || tier))
+        Ok(hidden(self.group_flags(group_id)?))
     }
 
     fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
-        Ok(self
-            .group_flags(group_id)?
-            .is_some_and(|(hidden, tier)| tier && !hidden))
+        Ok(restricted(self.group_flags(group_id)?))
     }
 
     fn add_event(

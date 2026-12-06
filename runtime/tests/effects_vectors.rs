@@ -56,8 +56,9 @@ impl Effects for Runtime<'_> {
         Ok(())
     }
 
-    fn emit<'a>(&'a self, kind: &'a str, data: Value) -> BoxFuture<'a, Result<(), Failure>> {
-        self.done(format!("emit:{kind}:{}", dumps(&data)))
+    fn emit<'a>(&'a self, kind: &'a str, data: Json) -> BoxFuture<'a, Result<(), Failure>> {
+        // In the keys' order: the Python stores an event's data so.
+        self.done(format!("emit:{kind}:{}", pyjson::dumps(&data)))
     }
 
     fn bump_messages(&self) -> Result<(), Failure> {
@@ -143,9 +144,11 @@ impl Effects for Runtime<'_> {
         self.done(format!("floor:{}", dumps(&grant)))
     }
 
-    fn violation(&self, identity: &str, reason: &str) -> Result<Option<Value>, Failure> {
+    fn violation(&self, identity: &str, reason: &str) -> Result<Option<Json>, Failure> {
         self.record_call(format!("violation:{identity}:{reason}"));
-        Ok(Some(self.case["alert"].clone()).filter(|a| !a.is_null()))
+        Ok(Some(self.case["alert"].clone())
+            .filter(|a| !a.is_null())
+            .map(|a| json(&a)))
     }
 
     fn hold<'a>(&'a self, _: &'a Json, size: usize) -> BoxFuture<'a, Result<(), Failure>> {
