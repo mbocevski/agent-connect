@@ -51,7 +51,7 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 
 /// A path the node doesn't run yet: the frame waits, unacked, for the port
 /// named by `owner` (the issue that fills it).
-fn not_ported(owner: &str) -> Failure {
+pub(super) fn not_ported(owner: &str) -> Failure {
     tracing::warn!(owner, "not_ported");
     Failure {
         kind: Kind::WaitsUnbounded,
@@ -70,7 +70,7 @@ fn stopped() -> Failure {
 
 /// A storage failure, by its type only: `Failure.reason` is a code, never
 /// an error's text (it reaches the logs and `processing_failed`).
-fn storage(_: impl std::fmt::Display) -> Failure {
+pub(super) fn storage(_: impl std::fmt::Display) -> Failure {
     Failure {
         kind: Kind::Transient,
         group_id: None,
@@ -120,7 +120,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// Send the relay an ack for `msg_id` (`_ack`): a link that is down
     /// drops it, and the relay redelivers.
-    async fn send_ack(&self, msg_id: &str) {
+    pub(super) async fn send_ack(&self, msg_id: &str) {
         self.inbound.acks.fetch_add(1, Ordering::SeqCst);
         let _ = self.link.send(&json!({"t": "ack", "msg_id": msg_id})).await;
     }
@@ -261,10 +261,15 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameFailing for Node<T, M> {
         })
     }
 
-    /// Acking a recorded message by its group's pending limits
-    /// (`_ack_recorded`): MAR-389 N3a-3.
-    fn ack_recorded<'a>(&'a self, _: &'a Value, _: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("MAR-389 N3a-3")) })
+    fn ack_recorded<'a>(
+        &'a self,
+        env: &'a Value,
+        state: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            receive::Handling::ack_recorded(self, env, state).await;
+            Ok(())
+        })
     }
 
     fn fail_bare<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, bool> {
@@ -391,9 +396,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         Box::pin(async { Ok(()) })
     }
 
-    /// Routing a delivered envelope (MAR-389 N3a-3).
-    fn handle_env<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("MAR-389 N3a-3")) })
+    fn handle_env<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(self.route_env(env))
     }
 
     fn note_online(&self) {}
