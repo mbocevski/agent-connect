@@ -8,17 +8,36 @@ use std::fmt::Write as _;
 
 use agentconnect_core::group::{MessageHeader, MessageKind};
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::receive::{
-    BeforeCore, Finishing, Lookups, Refused, Route, before_core, epoch_ahead_cause, finish,
-    header_cause, kind_mismatch_cause, proposal_cause, refused, route,
+    CoreRefusal, Dispatching, Finishing, Grouping, Handling, Lookups, Malforming, dispatch_frame,
+    finish, frame_key, handle_env, malformed, on_group_message,
 };
 use serde_json::Value;
 
-struct Answers<'a>(&'a Value, std::cell::RefCell<Vec<String>>);
+/// A runtime answering `_handle_env_inner`'s lookups from a case and
+/// recording what it was asked to do, as the Python's stand-in did.
+struct Router<'a>(&'a Value, std::sync::Mutex<Vec<String>>);
 
-impl Lookups for Answers<'_> {
+impl Router<'_> {
+    fn push(&self, call: String) {
+        self.1.lock().unwrap().push(call);
+    }
+
+    fn done<'a>(&'a self, call: String) -> BoxFuture<'a, Result<(), Failure>> {
+        self.push(call);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn quiet<'a>(&'a self, call: String) -> BoxFuture<'a, ()> {
+        self.push(call);
+        Box::pin(async {})
+    }
+}
+
+impl Lookups for Router<'_> {
     fn inbox_state(&self, sender: &str, _: &str) -> Option<String> {
-        self.1.borrow_mut().push(format!("inbox_state:{sender}"));
+        self.push(format!("inbox_state:{sender}"));
         self.0["inbox_state"].as_str().map(str::to_owned)
     }
 
@@ -31,19 +50,65 @@ impl Lookups for Answers<'_> {
     }
 }
 
-/// The engine calls a route makes, as the Python's stand-in recorded them.
-fn calls(route: Route) -> Vec<String> {
-    match route {
-        Route::Malformed(problem) => vec![format!("malformed:{problem}")],
-        Route::Recorded(state) => vec!["settle".into(), format!("ack_recorded:{state}")],
-        Route::Knock => vec!["knock".into()],
-        Route::JoinRequest => vec!["join_request".into(), "ack".into()],
-        Route::Welcome => vec!["welcome".into()],
-        Route::Park(group) => vec![format!("park:{group}")],
-        Route::Group(group) => vec![format!("group:{group}")],
-        // No inbox row: nothing checked its sender.
-        Route::Dropped => vec!["ack".into()],
+impl Handling for Router<'_> {
+    fn malformed<'a>(
+        &'a self,
+        _: &'a Value,
+        problem: &'static str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("malformed:{problem}"))
     }
+
+    fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, ()> {
+        self.quiet("settle".into())
+    }
+
+    fn ack_recorded<'a>(&'a self, _: &'a Value, state: &'a str) -> BoxFuture<'a, ()> {
+        self.quiet(format!("ack_recorded:{state}"))
+    }
+
+    fn ack<'a>(&'a self, _: &'a str) -> BoxFuture<'a, ()> {
+        self.quiet("ack".into())
+    }
+
+    fn knock<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("knock".into())
+    }
+
+    fn join_request<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("join_request".into())
+    }
+
+    fn welcome<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("welcome".into())
+    }
+
+    fn park(&self, group_id: &str, _: &Value) {
+        self.push(format!("park:{group_id}"));
+    }
+
+    fn group_message<'a>(
+        &'a self,
+        group_id: &'a str,
+        _: &'a Value,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("group:{group_id}"))
+    }
+}
+
+fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_owned())
+        .collect()
 }
 
 #[test]
@@ -56,16 +121,13 @@ fn envelopes_are_routed_as_the_python_routes_them() {
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() > 200);
     for case in cases {
-        let want: Vec<String> = case["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap().to_owned())
-            .collect();
-        let answers = Answers(case, std::cell::RefCell::default());
-        let routed = calls(route(&case["env"], &answers));
-        let made = [answers.1.into_inner(), routed].concat();
-        assert_eq!(made, want, "{case}");
+        let router = Router(case, std::sync::Mutex::default());
+        block_on(handle_env(&router, &case["env"])).unwrap();
+        assert_eq!(
+            router.1.into_inner().unwrap(),
+            strings(&case["calls"]),
+            "{case}"
+        );
     }
 }
 
@@ -86,72 +148,89 @@ fn hex(bytes: &[u8]) -> String {
 /// The engine calls the checks' answer makes, as the Python's stand-in
 /// recorded them, for the group `group` at the epoch this instance holds,
 /// the core refusing with `core_error` if any.
-fn before_calls(
-    before: BeforeCore,
-    group: &str,
-    epoch: u64,
-    core_error: Option<&str>,
-) -> Vec<String> {
-    let flag = |flagged: bool| {
-        if flagged {
-            let cause = header_cause(group, "group_mismatch", epoch);
-            vec![format!("emit:relay_misbehaviour:group_mismatch:{cause}")]
-        } else {
-            vec![]
+/// A runtime answering `_on_group_message`'s questions from a case (the
+/// MLS header, the core's epoch, the core's refusal) and recording what it
+/// was asked to do, as the Python's stand-in did.
+struct Grouper<'a>(&'a Value, std::sync::Mutex<Vec<String>>);
+
+impl Grouper<'_> {
+    fn done<'a>(&'a self, call: String) -> BoxFuture<'a, Result<(), Failure>> {
+        self.1.lock().unwrap().push(call);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Grouping for Grouper<'_> {
+    fn malformed<'a>(
+        &'a self,
+        _: &'a Value,
+        problem: &'static str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("malformed:{problem}"))
+    }
+
+    fn rejected<'a>(&'a self, _: &'a str, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("rejected".into())
+    }
+
+    fn ack<'a>(&'a self, _: &'a str) -> BoxFuture<'a, ()> {
+        self.1.lock().unwrap().push("ack".into());
+        Box::pin(async {})
+    }
+
+    fn misbehaving<'a>(
+        &'a self,
+        _: &'a str,
+        reason: &'a str,
+        cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("emit:relay_misbehaviour:{reason}:{cause}"))
+    }
+
+    fn out_of_sync<'a>(
+        &'a self,
+        _: &'a str,
+        reason: &'a str,
+        cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done(format!("out_of_sync:{reason}:{cause}"))
+    }
+
+    fn peek(&self, _: &[u8]) -> Option<MessageHeader> {
+        let head = &self.0["head"];
+        if head.is_null() {
+            return None;
         }
-    };
-    // Acked with no inbox row: nothing checked its sender.
-    let dropped = |reason: &str, cause: String| {
-        vec![
-            "ack".to_owned(),
-            format!("emit:relay_misbehaviour:{reason}:{cause}"),
-        ]
-    };
-    match before {
-        BeforeCore::Malformed => vec!["malformed:ct".into()],
-        BeforeCore::Rejected => vec!["rejected".into()],
-        BeforeCore::Dropped {
-            reason,
-            out_of_sync,
-        } => {
-            let mut calls = dropped(reason, header_cause(group, reason, epoch));
-            if out_of_sync {
-                // The envelope's epoch, which is the core's here.
-                let cause = kind_mismatch_cause(group, epoch);
-                calls.push(format!("out_of_sync:kind_mismatch:{cause}"));
-            }
-            calls
+        Some(MessageHeader {
+            group_id: unhex(head["group_id"].as_str().unwrap()),
+            epoch: head["epoch"].as_u64().unwrap(),
+            content_type: match head["content_type"].as_str().unwrap() {
+                "application" => MessageKind::Application,
+                "proposal" => MessageKind::Proposal,
+                _ => MessageKind::Commit,
+            },
+        })
+    }
+
+    fn core_epoch(&self, _: &[u8]) -> u64 {
+        self.0["core_epoch"].as_u64().unwrap()
+    }
+
+    fn process(&self, _: &[u8], ct: &[u8], _: &Value, sender: &str) -> Result<Value, CoreRefusal> {
+        self.1
+            .lock()
+            .unwrap()
+            .push(format!("process:{}:{sender}", hex(ct)));
+        match self.0["core_error"].as_str() {
+            Some(kind) => Err(CoreRefusal {
+                kind: Some(kind.to_owned()),
+            }),
+            None => Ok(Value::Null),
         }
-        BeforeCore::EpochAhead => vec![
-            "ack".to_owned(),
-            format!(
-                "out_of_sync:epoch_ahead:{}",
-                epoch_ahead_cause(group, epoch)
-            ),
-        ],
-        BeforeCore::OutOfEpoch { flagged } => [
-            flag(flagged),
-            dropped("epoch_mismatch", proposal_cause(group, epoch)),
-        ]
-        .concat(),
-        BeforeCore::Process {
-            ct,
-            flagged,
-            sender,
-        } => {
-            let processed = format!("process:{}:{sender}", hex(&ct));
-            let after = match core_error {
-                None => vec!["finish".to_owned()],
-                Some(kind) => match refused(Some(kind), group, epoch) {
-                    Refused::SenderMismatch { cause } => vec![
-                        "ack".to_owned(),
-                        format!("emit:relay_misbehaviour:sender_mismatch:{cause}"),
-                    ],
-                    Refused::Rejected => vec!["rejected".to_owned()],
-                },
-            };
-            [flag(flagged), vec![processed], after].concat()
-        }
+    }
+
+    fn finish<'a>(&'a self, _: &'a Value, _: Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("finish".into())
     }
 }
 
@@ -166,40 +245,13 @@ fn the_checks_before_the_core_answer_as_the_python() {
     assert!(cases.len() > 300);
     for case in cases {
         let env = &case["env"];
-        let group_id =
-            agentconnect_core::encoding::b64_decode(env["group_id"].as_str().unwrap(), "gid")
-                .unwrap();
-        let head = &case["head"];
-        let peek = |_: &[u8]| -> Result<MessageHeader, ()> {
-            if head.is_null() {
-                return Err(());
-            }
-            Ok(MessageHeader {
-                group_id: unhex(head["group_id"].as_str().unwrap()),
-                epoch: head["epoch"].as_u64().unwrap(),
-                content_type: match head["content_type"].as_str().unwrap() {
-                    "application" => MessageKind::Application,
-                    "proposal" => MessageKind::Proposal,
-                    _ => MessageKind::Commit,
-                },
-            })
-        };
-        let core_epoch = case["core_epoch"].as_u64().unwrap();
-        let want: Vec<String> = case["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap().to_owned())
-            .collect();
         let group = env["group_id"].as_str().unwrap();
+        let epoch = case["core_epoch"].as_u64().unwrap();
+        let grouper = Grouper(case, std::sync::Mutex::default());
+        block_on(on_group_message(&grouper, group, epoch, env)).unwrap();
         assert_eq!(
-            before_calls(
-                before_core(env, &group_id, core_epoch, peek, || core_epoch),
-                group,
-                core_epoch,
-                case["core_error"].as_str(),
-            ),
-            want,
+            grouper.1.into_inner().unwrap(),
+            strings(&case["calls"]),
             "{case}"
         );
     }
@@ -326,5 +378,200 @@ async fn finishing_a_message_makes_the_pythons_calls() {
             .map(|c| c.as_str().unwrap().to_owned())
             .collect();
         assert_eq!(*f.calls.lock().unwrap(), want, "{case}");
+    }
+}
+
+fn receive_vectors() -> Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/runtime-receive.json"
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A runtime answering `_dispatch_frame`'s and `_malformed`'s questions
+/// from a case and recording what it was asked to do, as the Python's
+/// stand-in did.
+struct Frames<'a> {
+    case: &'a Value,
+    calls: std::sync::Mutex<Vec<String>>,
+    caught_up: std::sync::Mutex<u64>,
+}
+
+impl<'a> Frames<'a> {
+    fn new(case: &'a Value) -> Self {
+        Self {
+            case,
+            calls: std::sync::Mutex::default(),
+            caught_up: std::sync::Mutex::new(0),
+        }
+    }
+
+    fn push(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    fn done<'b>(&'b self, call: String) -> BoxFuture<'b, Result<(), Failure>> {
+        self.push(call);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn held(&self) -> Option<u64> {
+        self.case["group"]["epoch"].as_u64()
+    }
+}
+
+impl Dispatching for Frames<'_> {
+    fn replay_journal(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        self.done("replay_journal".into())
+    }
+
+    fn renotify(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        self.done("renotify".into())
+    }
+
+    fn handle_env<'b>(&'b self, _: &'b Value) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done("handle_env".into())
+    }
+
+    fn note_online(&self) {
+        self.push("note_online:True".into());
+    }
+
+    fn gave_up(&self) -> u64 {
+        self.case["gave_up"].as_u64().unwrap()
+    }
+
+    fn caught_up(&self, connection: u64) {
+        *self.caught_up.lock().unwrap() = connection;
+        self.push("outbox_wake".into());
+    }
+
+    fn wake_groups(&self) {
+        self.push("groups_wake".into());
+    }
+
+    fn group_epoch(&self, _: &str) -> Option<u64> {
+        self.held()
+    }
+
+    fn emit<'b>(
+        &'b self,
+        _: &'b str,
+        kind: &'b str,
+        cause: &'b str,
+        data: Json,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("emit:{kind}:{cause}:{}", pyjson::dumps(&data)))
+    }
+
+    fn out_of_sync<'b>(
+        &'b self,
+        _: &'b str,
+        reason: &'b str,
+        data: Json,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("out_of_sync:{reason}:{}", pyjson::dumps(&data)))
+    }
+
+    fn ack<'b>(&'b self, msg_id: &'b str) -> BoxFuture<'b, ()> {
+        self.push(format!("ack:{msg_id}"));
+        Box::pin(async {})
+    }
+}
+
+impl Malforming for Frames<'_> {
+    fn group_epoch(&self, _: &str) -> Option<u64> {
+        self.held()
+    }
+
+    fn emit<'b>(
+        &'b self,
+        _: &'b str,
+        kind: &'b str,
+        cause: &'b str,
+        data: Json,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("emit:{kind}:{cause}:{}", pyjson::dumps(&data)))
+    }
+
+    fn out_of_sync<'b>(
+        &'b self,
+        _: &'b str,
+        reason: &'b str,
+        cause: &'b str,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("out_of_sync:{reason}:{cause}"))
+    }
+
+    fn malformed_join<'b>(
+        &'b self,
+        _: &'b Value,
+        kind: &'b str,
+        problem: &'b str,
+    ) -> BoxFuture<'b, Result<(), Failure>> {
+        self.done(format!("malformed_join:{kind}:{problem}"))
+    }
+
+    fn ack<'b>(&'b self, msg_id: &'b str) -> BoxFuture<'b, ()> {
+        self.push(format!("ack:{msg_id}"));
+        Box::pin(async {})
+    }
+}
+
+#[test]
+fn frames_are_handled_as_the_python_handles_them() {
+    let v = receive_vectors();
+    let cases = v["dispatch"].as_array().unwrap();
+    assert!(cases.len() >= 50);
+    for case in cases {
+        let frames = Frames::new(case);
+        block_on(dispatch_frame(&frames, &case["frame"])).unwrap();
+        assert_eq!(
+            frames.calls.into_inner().unwrap(),
+            strings(&case["calls"]),
+            "{case}"
+        );
+        assert_eq!(
+            *frames.caught_up.lock().unwrap(),
+            case["caught_up"].as_u64().unwrap(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn malformed_envelopes_are_dropped_as_the_python_drops_them() {
+    let v = receive_vectors();
+    let cases = v["malformed"].as_array().unwrap();
+    assert!(cases.len() >= 100);
+    for case in cases {
+        let frames = Frames::new(case);
+        block_on(malformed(&frames, &case["env"], "ct")).unwrap();
+        assert_eq!(
+            frames.calls.into_inner().unwrap(),
+            strings(&case["calls"]),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn frames_are_keyed_as_the_python_keys_them() {
+    let v = receive_vectors();
+    let cases = v["frame_key"].as_array().unwrap();
+    assert!(cases.len() >= 40);
+    for case in cases {
+        let recorded = case["recorded"].as_str().unwrap();
+        let key = frame_key(&case["frame"], |_, _| match recorded {
+            "raises" => Err(Failure {
+                kind: Kind::Transient,
+                group_id: None,
+                reason: "store".into(),
+            }),
+            "recorded" => Ok(Some("done".into())),
+            _ => Ok(None),
+        });
+        assert_eq!(key.as_deref(), case["key"].as_str(), "{case}");
     }
 }

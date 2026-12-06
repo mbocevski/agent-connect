@@ -4703,6 +4703,194 @@ def forget_vectors() -> dict[str, Any]:
     }
 
 
+def _dispatch_case(
+    frame: dict[str, Any], group: dict[str, Any] | None, gave_up: int
+) -> dict[str, Any]:
+    """The calls ``Engine._dispatch_frame`` makes for ``frame``, the group
+    it names held as ``group`` (status and epoch; ``None``: not held), and
+    the connection the last given-up frame came on: recorded by a stand-in
+    engine."""
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    calls: list[str] = []
+
+    async def note(name: str) -> None:
+        calls.append(name)
+
+    async def handle_env(_env: dict[str, Any]) -> None:
+        calls.append("handle_env")
+
+    async def emit(_g: Any, kind: str, *, cause: str | None = None, **data: Any) -> None:
+        calls.append(f"emit:{kind}:{cause}:{json.dumps(data)}")
+
+    async def mark_out_of_sync(_g: str, reason: str, **kw: Any) -> None:
+        calls.append(f"out_of_sync:{reason}:{json.dumps(kw)}")
+
+    async def ack(msg_id: str) -> None:
+        calls.append(f"ack:{msg_id}")
+
+    def held(group_id: str) -> Any:
+        if group is None:
+            return None
+        return SimpleNamespace(group_id=group_id, epoch=group["epoch"], status=group["status"])
+
+    engine = SimpleNamespace(
+        _replay_journal=lambda: note("replay_journal"),
+        _renotify=lambda: note("renotify"),
+        _handle_env=handle_env,
+        _note_online=lambda force: calls.append(f"note_online:{force}"),
+        _gave_up=gave_up,
+        _caught_up=0,
+        _outbox_wake=SimpleNamespace(set=lambda: calls.append("outbox_wake")),
+        groups=SimpleNamespace(wake=lambda: calls.append("groups_wake")),
+        store=SimpleNamespace(group=held),
+        emit=emit,
+        mark_out_of_sync=mark_out_of_sync,
+        _ack=ack,
+    )
+    asyncio.run(Engine._dispatch_frame(cast("Engine", engine), frame))
+    return {
+        "frame": frame,
+        "group": group,
+        "gave_up": gave_up,
+        "calls": calls,
+        "caught_up": engine._caught_up,
+    }
+
+
+def dispatch_vectors() -> list[dict[str, Any]]:
+    """``Engine._dispatch_frame``, for ``testdata/runtime-receive.json``."""
+    frames: list[dict[str, Any]] = [
+        {"t": "_replay_journal"},
+        {"t": "deliver", "env": {"v": 0, "kind": "application"}},
+        {"t": "deliver", "env": "not an object"},
+        {"t": "deliver"},
+        {"t": "_caught_up", "connection": 3},
+        {"t": "_caught_up", "connection": 1},
+        {"t": "_caught_up"},
+        {"t": "accepted", "msg_id": "m"},
+        {"t": "error", "code": "rate_limited"},
+        {"t": None},
+    ]
+    for lost in ("application", "handshake", None):
+        frame: dict[str, Any] = {
+            "t": "queue_overflow",
+            "group_id": "Z3JvdXA",
+            "msg_id": "m-9",
+            "epoch": 4,
+        }
+        if lost is not None:
+            frame["lost"] = lost
+        frames.append(frame)
+    frames.append({"t": "queue_overflow", "group_id": "Z3JvdXA"})
+    cases = []
+    for frame in frames:
+        for group in (None, {"status": "active", "epoch": 4}):
+            for gave_up in (0, 2):
+                cases.append(_dispatch_case(frame, group, gave_up))
+    return cases
+
+
+def _malformed_case(
+    env: dict[str, Any], problem: str, group: dict[str, Any] | None
+) -> dict[str, Any]:
+    """The calls ``Engine._malformed`` makes, recorded by a stand-in engine."""
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    calls: list[str] = []
+
+    async def emit(_g: Any, kind: str, *, cause: str | None = None, **data: Any) -> None:
+        calls.append(f"emit:{kind}:{cause}:{json.dumps(data)}")
+
+    async def mark_out_of_sync(
+        _g: str, reason: str, *, cause: str | None = None, **_kw: Any
+    ) -> None:
+        calls.append(f"out_of_sync:{reason}:{cause}")
+
+    async def malformed_join(_env: dict[str, Any], kind: str, problem: str) -> None:
+        calls.append(f"malformed_join:{kind}:{problem}")
+
+    async def ack(msg_id: str) -> None:
+        calls.append(f"ack:{msg_id}")
+
+    def held(group_id: Any) -> Any:
+        if group is None:
+            return None
+        return SimpleNamespace(group_id=group_id, epoch=group["epoch"])
+
+    engine = SimpleNamespace(
+        store=SimpleNamespace(group=held),
+        emit=emit,
+        mark_out_of_sync=mark_out_of_sync,
+        _malformed_join=malformed_join,
+        _ack=ack,
+    )
+    asyncio.run(Engine._malformed(cast("Engine", engine), env, problem))
+    return {"env": env, "problem": problem, "group": group, "calls": calls}
+
+
+def malformed_vectors() -> list[dict[str, Any]]:
+    """``Engine._malformed``, for ``testdata/runtime-receive.json``."""
+    cases = []
+    for kind in (
+        "application",
+        "commit",
+        "proposal",
+        "join_request",
+        "welcome_wrapped",
+        "knock",
+        7,
+    ):
+        for group_id in ("Z3JvdXA", None, 5):
+            for msg_id in ("m-1", None, 3):
+                env: dict[str, Any] = {"v": 0, "kind": kind}
+                if group_id is not None:
+                    env["group_id"] = group_id
+                if msg_id is not None:
+                    env["msg_id"] = msg_id
+                for group in (None, {"epoch": 6}):
+                    cases.append(_malformed_case(env, "ct", group))
+    return cases
+
+
+def frame_key_vectors() -> list[dict[str, Any]]:
+    """``Engine._frame_key``, for ``testdata/runtime-receive.json``."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415 - the vectors' subject
+
+    envs: list[Any] = [
+        {"sender": "ac:v0:a", "msg_id": "m-1", "kind": "application"},
+        {"sender": "ac:v0:a", "msg_id": "m-1", "kind": "welcome_wrapped"},
+        {"sender": "ac:v0:a", "msg_id": "m-1", "kind": "join_request"},
+        {"sender": "ac:v0:a", "msg_id": "m-1", "kind": "knock"},
+        {"sender": 4, "msg_id": "m-1"},
+        {"sender": "ac:v0:a", "msg_id": 4},
+        "not an object",
+    ]
+    cases = []
+    for t in ("deliver", "accepted"):
+        for env in envs:
+            for recorded in ("none", "recorded", "raises"):
+
+                def inbox_state(_s: str, _m: str, recorded: str = recorded) -> str | None:
+                    if recorded == "raises":
+                        raise RuntimeError("store")
+                    return "done" if recorded == "recorded" else None
+
+                engine = SimpleNamespace(store=SimpleNamespace(inbox_state=inbox_state))
+                frame = {"t": t, "env": env}
+                key = Engine._frame_key(cast("Engine", engine), frame)
+                cases.append({"frame": frame, "recorded": recorded, "key": key})
+    return cases
+
+
 def receive_vectors() -> dict[str, Any]:
     """``Engine._handle_env_inner``'s routing of delivered envelopes, for
     ``testdata/runtime-receive.json``."""
@@ -4741,13 +4929,23 @@ def receive_vectors() -> dict[str, Any]:
             "finish: Engine._finish (with the real _ack_recorded) for a message recorded or "
             "not, its group held active, ended or not, its effects recording each state or "
             "failing transiently or for good, from the relay or not, and its group's pending "
-            "messages over their limits or not: the calls it made. The "
+            "messages over their limits or not: the calls it made. dispatch: "
+            "Engine._dispatch_frame for each frame type (the journal replay, a delivery, the "
+            "drain caught up after a frame was given up or not, a queue overflow that lost "
+            "application or handshake messages, others ignored), the group held or not: the "
+            "calls and the caught-up connection after. malformed: Engine._malformed for each "
+            "kind, a group held or not and a msg_id that is text or not: the calls. "
+            "frame_key: Engine._frame_key for frames delivered or not, envelopes whose sender "
+            "and msg_id are text or not, the message recorded, not, or the lookup failing. The "
             "Rust runtime must route them the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
         "cases": cases,
         "before_core": before,
         "finish": finishes,
+        "dispatch": dispatch_vectors(),
+        "malformed": malformed_vectors(),
+        "frame_key": frame_key_vectors(),
     }
 
 
