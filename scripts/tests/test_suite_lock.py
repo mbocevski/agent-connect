@@ -9,9 +9,12 @@ second caller does is read from its own output.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -19,10 +22,42 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "suite-lock.sh"
 CONFIG = (REPO / ".pre-commit-config.yaml").read_text(encoding="utf-8")
 
-pytestmark = pytest.mark.skipif(
-    not all(shutil.which(tool) for tool in ("bash", "flock")) or not Path("/proc/self/fd").is_dir(),
-    reason="needs bash, flock and /proc",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not all(shutil.which(tool) for tool in ("bash", "flock")), reason="needs bash and flock"
+    ),
+    # A lock that is never released must fail a test, not hang the run.
+    pytest.mark.timeout(10),
+]
+
+#: Every process a test started, so that none outlives it holding the lock or a pipe.
+LIVE: list[subprocess.Popen[str]] = []
+
+
+@pytest.fixture(autouse=True)
+def _nothing_is_left_running() -> Iterator[None]:
+    yield
+    for process in LIVE:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+    LIVE.clear()
+
+
+def _start(tmp_path: Path, *command: str, **popen: Any) -> subprocess.Popen[str]:
+    process = subprocess.Popen(
+        ["bash", str(SCRIPT), *command],
+        env=_env(tmp_path),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **popen,
+    )
+    LIVE.append(process)
+    return process
 
 
 def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
@@ -37,6 +72,7 @@ def _run(tmp_path: Path, *command: str, **extra: str) -> subprocess.CompletedPro
         capture_output=True,
         text=True,
         check=False,
+        timeout=8,
     )
 
 
@@ -52,17 +88,16 @@ class Holder:
     def __init__(self, tmp_path: Path, name: str = "first") -> None:
         self.gate = tmp_path / f"{name}.gate"
         self.inside = tmp_path / f"{name}.inside"
+        #: Made by the command as the last thing it does, still inside the lock.
+        self.over = tmp_path / f"{name}.over"
         os.mkfifo(self.gate)
         os.mkfifo(self.inside)
         # It says it is inside, then waits to be let out.
-        body = f'echo in >"{self.inside}"; read -r _ <"{self.gate}"; echo "{name} done"'
-        self.process = subprocess.Popen(
-            ["bash", str(SCRIPT), "bash", "-c", body],
-            env=_env(tmp_path),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        body = (
+            f'echo in >"{self.inside}"; read -r _ <"{self.gate}"; '
+            f'echo "{name} done"; : >"{self.over}"'
         )
+        self.process = _start(tmp_path, "bash", "-c", body)
         with self.inside.open(encoding="utf-8") as said:
             assert said.readline() == "in\n"
 
@@ -94,27 +129,54 @@ def test_the_lock_is_held_while_the_command_runs_and_free_afterwards(tmp_path: P
 def test_a_second_run_says_it_is_waiting_and_starts_when_the_first_has_ended(
     tmp_path: Path,
 ) -> None:
-    order = tmp_path / "order"
     holder = Holder(tmp_path)
-    second = subprocess.Popen(
-        ["bash", str(SCRIPT), "bash", "-c", f'echo second >>"{order}"'],
-        env=_env(tmp_path),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    # What the second run finds when its command starts: has the first one's
+    # command ended? (Not whether its process is there: one that has exited and
+    # is not yet collected still answers a signal.)
+    seen = tmp_path / "seen"
+    probe = (
+        f'if [ -e "{holder.over}" ]; then echo "first gone"; '
+        f'else echo "first still running"; fi >"{seen}"; echo second ran'
     )
+    second = _start(tmp_path, "bash", "-c", probe)
     assert second.stderr is not None
     waiting = second.stderr.readline()
     assert waiting.startswith("suite-lock: another test run has the lock")
     assert str(tmp_path / "suite.lock") in waiting
-    # It is in line, and has not run.
-    assert not order.exists()
-    order.write_text("first ends\n", encoding="utf-8")
+    # It is in line: it has not exited, and its command has not run.
+    with pytest.raises(subprocess.TimeoutExpired):
+        second.wait(timeout=0.5)
+    assert second.poll() is None
+    assert not seen.exists()
     holder.release()
-    _, err = second.communicate(timeout=8)
+    out, err = second.communicate(timeout=8)
     assert second.returncode == 0, err
-    assert order.read_text(encoding="utf-8") == "first ends\nsecond\n"
+    assert out == "second ran\n"
+    # Its command started only once the first run was over.
+    assert seen.read_text(encoding="utf-8") == "first gone\n"
     assert "suite-lock: waited " in err
+
+
+def test_a_run_that_is_waiting_has_not_taken_the_lock_from_the_first(tmp_path: Path) -> None:
+    """Three in a row: each starts when the one before it has ended, never two at once."""
+    log = tmp_path / "log"
+    holder = Holder(tmp_path)
+    body = f'echo "$0 in" >>"{log}"; echo "$0 out" >>"{log}"'
+    waiting = [_start(tmp_path, "bash", "-c", body, name) for name in ("second", "third")]
+    for process in waiting:
+        assert process.stderr is not None
+        assert process.stderr.readline().startswith("suite-lock: another test run has the lock")
+    assert not log.exists()
+    holder.release()
+    for process in waiting:
+        process.communicate(timeout=8)
+        assert process.returncode == 0
+    lines = log.read_text(encoding="utf-8").splitlines()
+    # In and out are never interleaved, whichever of the two went first.
+    assert lines in (
+        ["second in", "second out", "third in", "third out"],
+        ["third in", "third out", "second in", "second out"],
+    )
 
 
 def test_a_run_inside_a_run_doesnt_wait_for_itself(tmp_path: Path) -> None:
@@ -148,14 +210,7 @@ def test_someone_elses_hold_is_waited_for_even_with_the_file_open_here(tmp_path:
     lock = tmp_path / "suite.lock"
     holder = Holder(tmp_path)
     with lock.open("a", encoding="utf-8") as opened:
-        second = subprocess.Popen(
-            ["bash", str(SCRIPT), "echo", "ran"],
-            env=_env(tmp_path),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            pass_fds=[opened.fileno()],
-        )
+        second = _start(tmp_path, "echo", "ran", pass_fds=[opened.fileno()])
         assert second.stderr is not None
         assert second.stderr.readline().startswith("suite-lock: another test run has the lock")
         holder.release()
@@ -200,6 +255,21 @@ def test_without_flock_the_command_runs_and_says_it_is_not_locked(tmp_path: Path
     assert result.returncode == 0, result.stderr
     assert result.stdout == "ran\n"
     assert "suite-lock: no flock on this machine; running without the lock" in result.stderr
+
+
+def test_the_script_is_written_for_bash_3_2_too() -> None:
+    """macOS ships bash 3.2, and a `flock` can be installed there. `exec {fd}>file`
+    needs bash 4.1: under 3.2 it runs a command called `{fd}`, and the push fails
+    with nothing said. Descriptors are plain numbers here."""
+    code = "\n".join(
+        line
+        for line in SCRIPT.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert not re.search(r"\{[A-Za-z_][A-Za-z0-9_]*\}\s*[<>]", code)
+    for newer in ("declare -A", "mapfile", "readarray", "${!", "|&", "&>>", "coproc", "wait -n"):
+        assert newer not in code, newer
+    assert "/proc/" not in code
 
 
 def test_no_command_is_a_usage_error(tmp_path: Path) -> None:

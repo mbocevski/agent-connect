@@ -14,10 +14,14 @@
 # command that is started inside the lock already (a run inside a run, or a
 # push someone wrapped in `flock` on the same file) doesn't wait for itself: it
 # finds the holder's own descriptor among those it inherited. Where there is no
-# `flock` (macOS) the command runs without the lock, and says so.
+# `flock` (macOS, unless one was installed) the command runs without the lock,
+# and says so.
 #
 # Each run adds a line to <lock>.log: when it ended, how long it waited and
 # ran, and its exit status.
+#
+# Written for the bash macOS ships, 3.2, as well: descriptors are plain
+# numbers, never `{name}` (bash 4.1), and are found through /dev/fd.
 #
 # usage: scripts/suite-lock.sh <command> [args...]
 set -uo pipefail
@@ -30,19 +34,25 @@ if ! command -v flock >/dev/null 2>&1; then
     exec "$@"
 fi
 
-# The descriptors this process was started with that are the lock file: one of
-# them is the holder's, if the command was started inside the lock.
-inherited=()
-if [[ -e "$lock" ]]; then
-    real="$(readlink -f -- "$lock")"
-    for entry in "/proc/$$/fd"/*; do
-        [[ "$(readlink -- "$entry" 2>/dev/null)" == "$real" ]] && inherited+=("${entry##*/}")
-    done
-fi
+# The descriptors this process was started with that are the lock file (the
+# same file, whatever path it was opened by): one of them is the holder's, if
+# the command was started inside the lock. And the lowest free one from 9 up,
+# for a descriptor of our own.
+inherited=""
+own=""
+for ((n = 3; n < 64; n++)); do
+    if [[ -e "/dev/fd/$n" ]]; then
+        [[ ! -e "$lock" || ! "/dev/fd/$n" -ef "$lock" ]] || inherited="$inherited $n"
+    elif [[ -z "$own" && "$n" -ge 9 ]]; then
+        own="$n"
+    fi
+done
+[[ -n "$own" ]] || { echo "suite-lock: no free descriptor for $lock; not running '$1' without the lock" >&2; exit 1; }
 
-# A descriptor of our own, opened now. (Appending creates the file and changes
-# nothing in it; a file that is someone else's is opened for reading.)
-if ! { exec {own}>>"$lock"; } 2>/dev/null && ! { exec {own}<"$lock"; } 2>/dev/null; then
+# Opened now. Appending creates the file and changes nothing in it; a file
+# that is someone else's is opened for reading. (eval: bash 3.2 takes a
+# descriptor's number only as a literal, and $own is a number found above.)
+if ! eval "exec $own>>\"\$lock\"" 2>/dev/null && ! eval "exec $own<\"\$lock\"" 2>/dev/null; then
     echo "suite-lock: cannot open $lock; not running '$1' without the lock" >&2
     exit 1
 fi
@@ -53,7 +63,7 @@ if ! flock -n "$own"; then
     # Held. By whoever started us, if one of the inherited descriptors can take
     # it again: only the description that holds a lock can.
     ours=0
-    for fd in ${inherited[@]+"${inherited[@]}"}; do
+    for fd in $inherited; do
         if flock -n "$fd" 2>/dev/null; then
             ours=1
             break
@@ -62,7 +72,7 @@ if ! flock -n "$own"; then
     if [[ "$ours" == 0 ]]; then
         echo "suite-lock: another test run has the lock ($lock); waiting for it" >&2
         waited_for_it=1
-        flock "$own" || { echo "suite-lock: could not take $lock" >&2; exit 1; }
+        flock "$own" || { echo "suite-lock: could not take $lock; not running '$1' without the lock" >&2; exit 1; }
     fi
 fi
 waited=$((SECONDS - started))
