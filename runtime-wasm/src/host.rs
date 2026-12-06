@@ -3,9 +3,8 @@
 //! ([`BrowserKeyStore::flush`]); a database key that never reached
 //! IndexedDB would leave the database it protects unreadable, and a
 //! connection could commit the member to state it can't keep. So the host
-//! connects to the relay, and opens storage (the browser storage, phase
-//! 4a, will open through here too), only while the keystore has no
-//! unflushed writes.
+//! connects to the relay, and opens its storage ([`BrowserHost::data_dir`]),
+//! only while the keystore has no unflushed writes.
 //!
 //! The gate keeps the runtime from getting ahead of its own keys. It is a
 //! check inside the runtime, not a boundary: page code can call the
@@ -13,14 +12,15 @@
 
 use std::sync::Arc;
 
-use agentconnect_core::Instance;
 use agentconnect_core::clock::Clock;
+use agentconnect_core::{Instance, VfsFiles};
 use agentconnect_runtime::backoff::Backoff;
 use agentconnect_runtime::relay::{RelayError, RelayLink, RelayRest};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::keystore::BrowserKeyStore;
+use crate::storage::BrowserDataDir;
 use crate::transport::{BrowserTimer, BrowserTransport};
 
 /// Why the host refused.
@@ -32,6 +32,9 @@ pub enum HostError {
     /// The relay client refused (a bad relay URL).
     #[error(transparent)]
     Relay(#[from] RelayError),
+    /// The storage refused (see [`BrowserDataDir`]).
+    #[error(transparent)]
+    Storage(#[from] agentconnect_runtime::platform::StorageError),
 }
 
 /// A browser member's host: its keystore, and what depends on it.
@@ -63,6 +66,18 @@ impl BrowserHost {
             return Err(HostError::Unflushed);
         }
         Ok(())
+    }
+
+    /// Both databases (see [`BrowserDataDir`]) in the SQLite VFS `vfs`,
+    /// whose files are `files`, once the keys are durable: a database key
+    /// that never reached IndexedDB would leave them unreadable.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Unflushed`], or the storage's refusal.
+    pub fn data_dir(&self, vfs: &str, files: &dyn VfsFiles) -> Result<BrowserDataDir, HostError> {
+        self.ready()?;
+        Ok(BrowserDataDir::open(vfs, files, self.keys.as_ref())?)
     }
 
     /// The relay link (see [`RelayLink::new`]), once the keys are durable.

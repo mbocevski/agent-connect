@@ -310,7 +310,15 @@ contract.
     opens and zeroizes them on close, and writes behind; the browser host
     connects only once the writes are flushed. A wrapping key gone while
     wrapped secrets remain is lost state, never made again, and a broken
-    randomness source is refused before a key is made (SPEC §12).
+    randomness source is refused before a key is made (SPEC §12). So is
+    the storage's first part: both databases as SQLCipher files on OPFS
+    (`sqlite-wasm-rs`, its SQLCipher, and the SAH pool VFS in a dedicated
+    worker), with the native schema made or migrated by the same code
+    (`store::schema`), a file at a newer version refused untouched, the
+    MLS store's migrations guarded by a copy made through the VFS, and a
+    rollback journal, since the VFS has no shared memory for WAL. The
+    databases open through the host's gate, after the randomness check
+    runs again. The crash test, eviction and one owner per database follow.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.
