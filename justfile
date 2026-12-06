@@ -199,7 +199,7 @@ nightly-relay-load:
     cargo nextest run --release -p agentconnect-core --locked --run-ignored only -E 'test(wire_sizes_fit_the_relay_caps)'
 
 nightly-py: build-relay-dev
-    AC_RUN_QUARANTINE=1 HYPOTHESIS_PROFILE=nightly uv run --all-packages --frozen pytest -q -n auto
+    AC_RUN_QUARANTINE=1 HYPOTHESIS_PROFILE=nightly scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto
 
 # Rust branch coverage (non-gating, needs a nightly toolchain)
 cov-rust-branch:
