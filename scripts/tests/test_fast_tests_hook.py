@@ -253,6 +253,126 @@ def test_a_rebase_that_needed_a_conflict_resolved_runs_it(pushed: Pushed) -> Non
     assert "is not the change" in result.stdout
 
 
+# Two blocks that look alike: a patch says which lines change and what is around
+# them, not which of the two blocks they are in.
+BLOCK = "def step(self):\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    e = 5\n    return a\n"
+TWINS = f"class First:\n{BLOCK}\n\n# ----\n\n\nclass Second:\n{BLOCK}"
+
+
+def _changed_in(block: int) -> str:
+    """The file with `c = 3` made `c = 30` in the first or the second block."""
+    parts = TWINS.split("    c = 3\n")
+    assert len(parts) == 3
+    marks = ["    c = 3\n", "    c = 3\n"]
+    marks[block] = "    c = 30\n"
+    return parts[0] + marks[0] + parts[1] + marks[1] + parts[2]
+
+
+def _with_twins(pushed: Pushed) -> None:
+    """main has the file with the two blocks, and `feat`, on top of it and
+    pushed, changes a line in the first."""
+    pushed.git("switch", "-q", "main")
+    pushed.commit("twins.py", TWINS, "feat: two blocks that look alike")
+    pushed.git("push", "-q", "origin", "main")
+    pushed.git("switch", "-q", "feat")
+    pushed.rebase()
+    pushed.commit("twins.py", _changed_in(0), "fix: c in the first block")
+    pushed.git("push", "-qf", "origin", "feat")
+    pushed.old = pushed.head()
+    pushed.git("switch", "-q", "main")
+    pushed.commit("later.txt", "later\n", "feat: main moves on")
+    pushed.git("push", "-q", "origin", "main")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("fetch", "-q", "origin")
+
+
+def _patch_id(pushed: Pushed, commit: str) -> str:
+    diff = pushed.git("diff-tree", "--patch", "-U3", "--full-index", commit)
+    done = subprocess.run(
+        ["git", "patch-id", "--verbatim"],
+        input=diff + "\n",
+        cwd=pushed.work,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.split()[0]
+
+
+def test_the_same_lines_landed_in_a_look_alike_block_run_it(pushed: Pushed) -> None:
+    """As a conflict resolved into the wrong one of two identical methods leaves
+    them. The commit is the same patch as it was, and the code is not the same."""
+    _with_twins(pushed)
+    was = pushed.old
+    a, b = pushed.git("rev-list", "--reverse", f"{was}~3..{was}~1").split()
+    pushed.git("reset", "-q", "--hard", "origin/main")
+    pushed.git("cherry-pick", a, b)
+    pushed.commit("twins.py", _changed_in(1), "fix: c in the first block")
+    # The case this is about: nothing tells the two commits apart as patches.
+    assert _patch_id(pushed, pushed.head()) == _patch_id(pushed, was)
+    result = pushed.hook()
+    assert pushed.tested(), result.stdout
+    assert "the files pushed are not what the remote's branch gives on origin/main" in result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_the_same_change_in_the_same_block_is_still_a_rebase(pushed: Pushed) -> None:
+    _with_twins(pushed)
+    new = pushed.rebase()
+    result = pushed.hook()
+    assert result.returncode == 0, result.stderr
+    assert not pushed.tested(), result.stdout
+    assert f"{new[:12]} is {pushed.old[:12]} rebased onto origin/main, 3 commit(s)" in result.stdout
+
+
+@pytest.mark.parametrize("options", ["-u0", "-U0", "--unified=0", "-u1"])
+def test_context_taken_out_of_the_patches_by_the_environment_changes_nothing(
+    pushed: Pushed, options: str
+) -> None:
+    """With no lines around a change, any place it lands in gives the same patch."""
+    _with_twins(pushed)
+    was = pushed.old
+    a, b = pushed.git("rev-list", "--reverse", f"{was}~3..{was}~1").split()
+    pushed.git("reset", "-q", "--hard", "origin/main")
+    pushed.git("cherry-pick", a, b)
+    pushed.commit("twins.py", _changed_in(1), "fix: c in the first block")
+    moved = pushed.hook(GIT_DIFF_OPTS=options)
+    assert pushed.tested(), moved.stdout
+    assert "skipped" not in moved.stdout
+    (pushed.tmp / "just.log").unlink()
+    # And a true rebase skips with it set, as without.
+    pushed.git("reset", "-q", "--hard", was)
+    pushed.rebase()
+    clean = pushed.hook(GIT_DIFF_OPTS=options)
+    assert not pushed.tested(), clean.stdout
+    assert "skipped the fast tier" in clean.stdout
+
+
+def test_a_remote_branch_that_conflicts_with_main_is_never_only_rebased(pushed: Pushed) -> None:
+    """Whatever was pushed in its place: a merge with something to resolve has no
+    one result to compare with."""
+    pushed.git("switch", "-q", "main")
+    pushed.commit("a.txt", "main's own a\n", "feat: main writes a.txt too")
+    pushed.git("push", "-q", "origin", "main")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("fetch", "-q", "origin")
+    pushed.git("rebase", "-q", "origin/main", check=False)
+    pushed.git("checkout", "--theirs", "a.txt")
+    pushed.git("add", "-A")
+    pushed.git("-c", "core.editor=true", "rebase", "--continue")
+    result = pushed.hook()
+    assert pushed.tested(), result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_the_hook_compares_the_merged_tree_and_ignores_diff_settings() -> None:
+    text = HOOK.read_text(encoding="utf-8")
+    assert 'git merge-tree --write-tree "$main" "$old"' in text
+    assert '"$new^{tree}"' in text
+    assert "unset GIT_DIFF_OPTS GIT_EXTERNAL_DIFF" in text
+    assert "git diff-tree --patch -U3 --no-ext-diff --no-textconv" in text
+
+
 def test_commits_in_another_order_run_it(pushed: Pushed) -> None:
     a, b = pushed.git("rev-list", "--reverse", "main~1..feat").split()[-2:]
     pushed.git("reset", "-q", "--hard", "origin/main")

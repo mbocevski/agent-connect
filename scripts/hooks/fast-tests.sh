@@ -18,9 +18,18 @@
 #     and after (from <remote>/main) are the same in number and order, none is
 #     a merge, and each has exactly the change it had: the same patch, to the
 #     byte (`git patch-id --verbatim`). A rebase that needed a conflict
-#     resolved changes a patch, and so does any edit, however small.
+#     resolved changes a patch, and so does any edit, however small;
+#   - the files pushed are exactly what merging the remote's branch into
+#     <remote>/main gives, with nothing to resolve (`git merge-tree`). That is
+#     what "only rebased" means, and it is where a change that landed in
+#     another place than it had shows.
 # It says what it did either way. The tests' own output is shown when they
 # fail.
+#
+# What the remote-tracking branch records is what was fetched, not what was
+# tested: commits that reached the remote's branch some other way (an edit on
+# GitHub, a bot's push) are taken as they are. CI runs on every head, theirs
+# and the rebased one.
 #
 # Reads what is pushed from the environment the hook runner gives a pre-push
 # hook: PRE_COMMIT_TO_REF (the commit pushed), PRE_COMMIT_REMOTE_BRANCH and
@@ -51,9 +60,12 @@ run_tests() {
 # The change a commit makes, as an id of its patch to the byte. Empty when it
 # can't be had (a commit with no parent, a git without --verbatim).
 patch_of() {
-    git diff-tree --patch --no-ext-diff --no-textconv --no-renames --full-index --binary "$1" 2>/dev/null \
+    git diff-tree --patch -U3 --no-ext-diff --no-textconv --no-renames --full-index --binary "$1" 2>/dev/null \
         | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1
 }
+# The lines around a change are part of what is compared: nothing in the
+# environment may take them out of the patch.
+unset GIT_DIFF_OPTS GIT_EXTERNAL_DIFF
 
 new="${PRE_COMMIT_TO_REF:-}"
 target="${PRE_COMMIT_REMOTE_BRANCH:-}"
@@ -98,6 +110,18 @@ while IFS= read -r was <&3 && IFS= read -r is <&4; do
     [[ "$had" == "$has" ]] || run_tests "${is:0:12} is not the change ${was:0:12} was"
 done
 exec 3<&- 4<&-
+
+# And the files are what the remote's branch gives when it is merged into main
+# with nothing to resolve. A patch says which lines change and what is around
+# them, not where in the file they are: the same lines landed in another of two
+# look-alike blocks, as a conflict resolved the wrong way would leave them, are
+# the same patch and other code. The merged tree is where the lines are.
+merged="$(git merge-tree --write-tree "$main" "$old" 2>/dev/null)" \
+    || run_tests "the remote's branch doesn't merge into $remote/main without a conflict, or this git can't say"
+merged="${merged%%$'\n'*}"
+[[ "$merged" =~ $sha ]] || run_tests "the merge of the remote's branch into $remote/main can't be read"
+[[ "$merged" == "$(git rev-parse --quiet --verify "$new^{tree}" 2>/dev/null)" ]] \
+    || run_tests "the files pushed are not what the remote's branch gives on $remote/main"
 
 echo "fast-tests: skipped the fast tier: ${new:0:12} is ${old:0:12} rebased onto $remote/main, $count commit(s), each the same change to the byte. The fast tier ran when ${old:0:12} was pushed, and CI runs it on ${new:0:12}."
 exit 0
