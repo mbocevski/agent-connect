@@ -242,3 +242,22 @@ fn the_vectors_reach_the_boundary_and_the_rollover() {
     );
     assert!(steps.iter().any(|s| s["advance_ms"] == 86_400_000));
 }
+
+#[test]
+fn a_budget_last_used_before_a_day_is_forgotten() {
+    let (_dir, store) = open();
+    let item = |key: &str| Item {
+        key: key.into(),
+        amount: 1,
+        limit: 9,
+    };
+    store
+        .transaction(|tx| {
+            assert!(budgets::take(tx, &[item("old")], 10)?);
+            assert!(budgets::take(tx, &[item("new")], 12)?);
+            budgets::purge(tx, 12)
+        })
+        .unwrap();
+    let (rows, _) = tables(&store);
+    assert_eq!(rows, json!([["new", 12, 1]]));
+}

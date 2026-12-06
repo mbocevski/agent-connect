@@ -38,12 +38,8 @@ pub fn take(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<bool, StorageEr
         if now + item.amount > item.limit {
             return Ok(false);
         }
-        // As the Python's dict: a key taken twice keeps its place, with the
-        // later total.
-        match used.iter_mut().find(|(k, _)| *k == item.key) {
-            Some(entry) => entry.1 = now + item.amount,
-            None => used.push((&item.key, now + item.amount)),
-        }
+        // A message's items have distinct keys (`budget::items`).
+        used.push((&item.key, now + item.amount));
     }
     for (key, value) in used {
         tx.execute(
