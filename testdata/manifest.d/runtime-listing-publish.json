@@ -1,0 +1,7 @@
+{
+  "description": "The human's publish in the Python runtime's listing manager (agentconnect.runtime.listing.ListingManager.publish), case by case on a copy of the data-directory fixture, with the relay and the directory scripted as for runtime-listing-rounds.json: a first publish, a republish over a published listing and over a retry (and what each goes back to when refused), the same token keeping its warning, the clock behind the last signature, a retried post, a refusal, and the checks before anything is registered (what the human approved, a bad draft, one listing per runtime). Each case's body, its tables before and after, the calls made, the events, and the answer or the API error. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/listing_rounds_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

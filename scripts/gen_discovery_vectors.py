@@ -26,7 +26,8 @@ be checked against them.
 * ``testdata/runtime-listing-rounds.json``: one round of the listing
   manager with the relay and the directory scripted, and
   ``testdata/runtime-listing-worker.json``: its withdrawal and its worker's
-  passes (``runtime/tests/listing_rounds_vectors.rs``).
+  passes, and ``testdata/runtime-listing-publish.json``: the human's publish
+  (``runtime/tests/listing_rounds_vectors.rs``).
 
 ``daemon/tests/test_discovery_vectors.py`` recomputes every answer, so the
 files can't drift from the Python.
@@ -111,6 +112,7 @@ OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 PLANS_OUT = ROOT / "testdata" / "runtime-listing-plans.json"
 ROUNDS_OUT = ROOT / "testdata" / "runtime-listing-rounds.json"
 WORKER_OUT = ROOT / "testdata" / "runtime-listing-worker.json"
+PUBLISH_OUT = ROOT / "testdata" / "runtime-listing-publish.json"
 SEED = 2026_12_04
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 
@@ -2050,6 +2052,7 @@ def _round_manager(  # noqa: PLR0913, PLR0917 - the case's state
         "_stop_renewing", "_current_expiry", "_retry_later", "withdraw", "_withdrawable",
         "_withdraw_round", "_send_withdrawal", "_listed_seq", "_close_due", "step",
         "_sweep_doors", "_tend", "_token_warning", "_door_checks", "_expire", "_next_due",
+        "publish", "_begin", "_draft", "_single", "_warnings",
     ):  # fmt: skip
         setattr(m, name, types.MethodType(getattr(ListingManager, name), m))
 
@@ -2061,7 +2064,9 @@ def _round_manager(  # noqa: PLR0913, PLR0917 - the case's state
     return m
 
 
-def _round_case(w: _PlanWorld, spec: dict[str, Any]) -> dict[str, Any]:
+def _round_case(  # noqa: PLR0912, PLR0915 - one case's state
+    w: _PlanWorld, spec: dict[str, Any]
+) -> dict[str, Any]:
     """One round, from the row and the doors ``spec`` sets up on a copy of
     the data-directory fixture: the calls made, the tables after, the events,
     the doors kept and their close backoff, and the outcome or the error."""
@@ -2075,7 +2080,10 @@ def _round_case(w: _PlanWorld, spec: dict[str, Any]) -> dict[str, Any]:
         store = Store(path, key)
         try:
             row = w.row(**({"state": "publishing"} | spec.get("row", {})))
-            store.put_listing(row)
+            if not spec.get("fresh"):
+                store.put_listing(row)
+            for other in spec.get("others", []):
+                store.put_listing(other)
             for i, (state, expires_at, created_at, kept) in enumerate(spec.get("doors", [])):
                 door = ac.Door._derive_for_testing(rng.randbytes(16), rng.randbytes(32), expires_at)
                 door_id = f"door-{i}" if kept is not True else _b64(door.id)
@@ -2122,6 +2130,12 @@ def _round_case(w: _PlanWorld, spec: dict[str, Any]) -> dict[str, Any]:
                 fresh = store.listing(row["directory"], row["name"])
                 if op == "round":
                     case["outcome"] = asyncio.run(m._round(fresh, interactive=case["interactive"]))
+                elif op == "publish":
+                    body = case["body"] = spec["body"]
+                    if "content_sha256" not in body:
+                        body = body | {"content_sha256": m._draft(body).sha256}
+                    case["body"] = body
+                    case["answer"] = asyncio.run(m.publish(body))
                 elif op == "withdraw":
                     case["answer"] = asyncio.run(
                         m.withdraw(force=case["force"], human=case["human"])
@@ -2238,6 +2252,68 @@ def _withdraw_specs(
             "withdraw_stale_seq_same",
             script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": [same]},
         ),
+    ]
+
+
+def _publish_specs(
+    w: _PlanWorld, renewal: dict[str, Any], current: Any, refused: Any
+) -> list[dict[str, Any]]:
+    """The human's ``publish``: a first publish, a republish over a listing
+    published (and over a retry), the directory's answers, and the checks
+    before anything is registered: what the human approved, and one listing
+    per runtime."""
+    now = PLAN_NOW
+    body = {"directory": PLAN_DIRECTORY, "card": CARD, "token": w.drafts.token()}
+    retrying = {"state": "publishing", "restore_state": "published", "attempts": 2}
+
+    def publish(name: str, **over: Any) -> dict[str, Any]:
+        return {"name": name, "op": "publish", "body": body, "doors": []} | over
+
+    other = w.row(directory=OTHER_DIRECTORY, state="published")
+    return [
+        publish("publish_first", fresh=True),
+        publish("publish_over_published", row=renewal, doors=[current]),
+        # Refused: what a republish goes back to (the state and renewal time
+        # before it, or before the retry it replaced).
+        publish(
+            "publish_over_published_refused",
+            row=renewal | {"next_renewal_at": now + 600},
+            doors=[current],
+            script={"publish": [refused("bad_card", 400)]},
+        ),
+        publish(
+            "publish_over_retry_refused",
+            row=retrying | {"restore_renewal_at": now + 900, "next_renewal_at": now + 5},
+            script={"publish": [refused("bad_card", 400)]},
+        ),
+        # The same token keeps its warning; the clock behind the last
+        # signature still signs a higher seq.
+        publish(
+            "publish_same_token",
+            row=renewal | {"token": canonical(body["token"]).decode(), "token_warned": 1},
+            doors=[current],
+        ),
+        publish("publish_new_token", row=renewal | {"token_warned": 1}, doors=[current]),
+        publish(
+            "publish_clock_behind",
+            row=renewal | {"max_signed_seq": now + 100},
+            doors=[current],
+        ),
+        publish(
+            "publish_over_retry",
+            row=retrying,
+            doors=[("registered", now + 3 * 86_400, now - 100, True)],
+        ),
+        publish("publish_retrying", fresh=True, script={"publish": [refused("timeout", 0)]}),
+        publish(
+            "publish_refused",
+            fresh=True,
+            script={"publish": [refused("name_held", 409, "taken")]},
+        ),
+        publish("publish_changed", fresh=True, body=body | {"content_sha256": "0" * 64}),
+        publish("publish_no_sha", fresh=True, body=body | {"content_sha256": 7}),
+        publish("publish_bad_draft", fresh=True, body=body | {"directory": 5}),
+        publish("publish_second_listing", fresh=True, others=[other]),
     ]
 
 
@@ -2516,6 +2592,7 @@ def round_vectors() -> dict[str, Any]:
     ]
     specs += _withdraw_specs(w, renewal, current, retiring, refused)
     specs += _step_specs(w, renewal, current, retiring)
+    specs += _publish_specs(w, renewal, current, refused)
     signed_pending, _ = w.signed(
         seq=now - 5, issued_at=now - 5, door=w.door(now + 3 * day), owner_domain=None
     )
@@ -2547,10 +2624,12 @@ def _round_outputs() -> dict[Path, str]:
     files (each under the size limit)."""
     data = round_vectors()
     rounds = [c for c in data["cases"] if c["op"] == "round"]
-    worker = [c for c in data["cases"] if c["op"] != "round"]
+    worker = [c for c in data["cases"] if c["op"] in ("withdraw", "step")]
+    publish = [c for c in data["cases"] if c["op"] == "publish"]
     return {
         ROUNDS_OUT: render(data | {"cases": rounds}),
         WORKER_OUT: render(data | {"cases": worker}),
+        PUBLISH_OUT: render(data | {"cases": publish}),
     }
 
 
