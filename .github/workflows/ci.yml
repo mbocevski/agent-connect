@@ -53,6 +53,9 @@ jobs:
   # code linters.
   changes:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run_rust: ${{ steps.classify.outputs.run_rust }}
       run_python: ${{ steps.classify.outputs.run_python }}
@@ -62,6 +65,8 @@ jobs:
       run_image: ${{ steps.classify.outputs.run_image }}
       run_integration: ${{ steps.classify.outputs.run_integration }}
       run_wasm: ${{ steps.classify.outputs.run_wasm }}
+      platform_macos: ${{ steps.classify.outputs.platform_macos }}
+      macos_label: ${{ steps.macos.outputs.label }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,9 +86,12 @@ jobs:
           # fails the step; only a clean "the base has no such file" runs
           # everything.
           everything() {
-            for job in rust python licences contract platforms image integration wasm; do
-              echo "run_$job=true"
-            done | tee -a "$GITHUB_OUTPUT"
+            {
+              for job in rust python licences contract platforms image integration wasm; do
+                echo "run_$job=true"
+              done
+              echo "platform_macos=true"
+            } | tee -a "$GITHUB_OUTPUT"
           }
           if [ "$EVENT" != pull_request ]; then
             everything
@@ -99,6 +107,27 @@ jobs:
           # --no-renames lists both paths of a rename.
           git diff --no-renames --name-only "origin/$BASE...HEAD" > changed.txt
           python3 "$RUNNER_TEMP/changes.py" classify < changed.txt | tee -a "$GITHUB_OUTPUT"
+      # The `macos` label asks for the macOS job on a pull request that would
+      # not get it (the `platforms` job). Like the skip-* labels it is read when
+      # the run starts, so a label added later takes a re-run or a push. If the
+      # labels can't be read, macOS runs.
+      - id: macos
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          if names="$(gh api "repos/$REPO/issues/$PR/labels" --paginate --jq '.[].name')"; then
+            if grep -qxF macos <<< "$names"; then
+              echo "label=true"
+            else
+              echo "label=false"
+            fi
+          else
+            echo "label=true"
+          fi | tee -a "$GITHUB_OUTPUT"
 
   lint:
     runs-on: ubuntu-24.04
@@ -344,10 +373,19 @@ jobs:
   # pushed again, and its heavy jobs would be cancelled part-way. None of the
   # three runs in the merge queue: they are not required, the pull request ran
   # them, and the push to main runs them again.
+  #
+  # macOS runs on every push (main and the train branches) and in a pull
+  # request's run only where no batch will test that pull request: one by a
+  # bot, one from a fork, one that changes .github/ (the train's own three
+  # refusals, scripts/merge-train.sh), or one with the `macos` label. Every
+  # other pull request is tested on macOS by its batch's run, and `just merge`
+  # refuses to merge one by itself without a macOS result (scripts/merge.sh).
   platforms:
     needs: [changes, lint]
     if: needs.changes.outputs.run_platforms == 'true' && github.event_name != 'merge_group'
     uses: ./.github/workflows/platform-tests.yml
+    with:
+      macos: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.type == 'Bot' || github.event.pull_request.head.repo.full_name != github.repository || needs.changes.outputs.platform_macos != 'false' || needs.changes.outputs.macos_label != 'false' }}
 
   # The relay and directory images must build for both architectures. Each
   # architecture builds on a native runner (no QEMU emulation); nothing is

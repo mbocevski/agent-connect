@@ -1,9 +1,14 @@
 # The fast tier (`just test`) on the platforms beyond x86_64 Linux. Called from
-# ci.yml (pull requests, non-required) and nightly.yml.
+# ci.yml (non-required) and nightly.yml. ci.yml leaves macOS out of a pull
+# request's run when a batch will test it there (TESTING.md).
 name: platform-tests
 
 on:
   workflow_call:
+    inputs:
+      macos:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,11 +30,7 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        include:
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-          - name: macos-arm64
-            os: macos-15
+        include: ${{ fromJSON(inputs.macos && '[{"name":"linux-arm64","os":"ubuntu-24.04-arm"},{"name":"macos-arm64","os":"macos-15"}]' || '[{"name":"linux-arm64","os":"ubuntu-24.04-arm"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
