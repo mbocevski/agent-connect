@@ -4,14 +4,23 @@ can't land on any other (CONTRIBUTING.md, Releases).
 
 usage: check_release_commit.py <commit> <version>
 
-The commit must:
+A release is cut on its own branch, `release/<version>`, made from a commit of
+`main` that has a green nightly, so that `main` goes on taking merges. The
+commit must:
 
-* be on the first-parent history of `origin/main`;
+* be the head of `origin/release/<version>`;
+* have one parent, and that parent on the first-parent history of
+  `origin/main`: the branch is that commit of `main` plus the release commit,
+  and nothing else;
 * be the release PR's squash commit: its subject is `chore: release <version>`,
   with the PR number GitHub appends;
 * carry <version> in every place that names it (`check_version.py --release`,
   run on the commit's own files) and have its CHANGELOG.md section;
-* be the commit that set the version: its parent carries another.
+* be the commit that set the version: its parent carries another;
+* change nothing against its parent but a release's own files (the version
+  where `set_version.py` writes it, the lock files' own versions, the changelog
+  and the release notes): the code that ships is the parent's, which the
+  nightly tested.
 
 The checks are the scripts beside this one, run on the commit's files. Reads
 the repository the current directory is in; exits 1 with the reason.
@@ -33,6 +42,9 @@ from types import ModuleType
 
 HERE = Path(__file__).resolve().parent
 MAIN = "refs/remotes/origin/main"
+#: A release's version, as a release branch names it: final, or a pre-release.
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?")
+NAMED = 5  # how many of the files beyond a release's own are named
 ARGV = 3  # the script, the commit and the version
 #: Run on the commit's files, from this checkout, not the commit's copies.
 CHECKS = ("check_version.py", "changelog-section.sh")
@@ -171,9 +183,26 @@ def beyond_release_set(sha: str) -> list[str]:
 
 def check(commit: str, version: str) -> str:
     """The commit's sha, when it is the release commit; raises :class:`RefusedError`."""
+    if not VERSION.fullmatch(version):
+        raise RefusedError(f"`{version}` is not a release's version (1.2.3, 1.2.3a4, b or rc)")
     sha = git("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip()
-    if sha not in git("rev-list", "--first-parent", MAIN).decode().split():
-        raise RefusedError(f"{sha[:8]} is not on the first-parent history of origin/main")
+    branch = f"origin/release/{version}"
+    try:
+        tip = git("rev-parse", "--verify", "--quiet", f"refs/remotes/{branch}^{{commit}}")
+    except RefusedError:
+        raise RefusedError(
+            f"there is no {branch}: a release is cut on its branch (just release-branch)"
+        ) from None
+    if sha != tip.decode().strip():
+        raise RefusedError(f"{sha[:8]} is not the head of {branch} ({tip.decode().strip()[:8]})")
+    parents = git("rev-list", "--parents", "-n", "1", sha).decode().split()[1:]
+    if len(parents) != 1:
+        raise RefusedError(f"{sha[:8]} has {len(parents)} parents; a release commit has one")
+    if parents[0] not in git("rev-list", "--first-parent", MAIN).decode().split():
+        raise RefusedError(
+            f"the parent of {sha[:8]}, {parents[0][:8]}, is not on the first-parent history of "
+            f"origin/main: {branch} has to be a commit of main and the release commit on it"
+        )
     subject = git("log", "-1", "--format=%s", sha).decode().strip()
     if not re.fullmatch(rf"chore: release {re.escape(version)}( \(#[0-9]+\))?", subject):
         raise RefusedError(f"{sha[:8]} is not `chore: release {version}` but `{subject}`")
@@ -181,6 +210,13 @@ def check(commit: str, version: str) -> str:
     if version_at(f"{sha}^") == version:
         raise RefusedError(
             f"{sha[:8]} didn't set the version: its parent carries {version} already"
+        )
+    beyond = beyond_release_set(sha)
+    if beyond:
+        named = ", ".join(beyond[:NAMED]) + (", ..." if len(beyond) > NAMED else "")
+        raise RefusedError(
+            f"{sha[:8]} changes more than a release does ({named}): what ships has to be "
+            f"its parent's code, which the nightly tested"
         )
     return sha
 

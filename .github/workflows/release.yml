@@ -82,6 +82,13 @@ jobs:
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: python3 scripts/check_release_commit.py "$GITHUB_SHA" "$VERSION"
+      - name: CI passed on the release commit, macOS included
+        if: steps.v.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: python3 scripts/check_release_ci.py "$GITHUB_SHA" "$VERSION"
       - name: A green nightly on the release commit or its base
         if: steps.v.outputs.publish == 'true'
         env:

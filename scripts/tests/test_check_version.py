@@ -251,7 +251,76 @@ def test_post_release_flags_a_release_version_that_is_already_tagged(
     assert check_version.main(["check_version.py", "--post-release"]) == 0
     _set_dev(tree)
     monkeypatch.setattr(check_version, "tagged", lambda _: True)
+    monkeypatch.setattr(check_version, "release_tags", lambda: ["0.1.0a8", "0.1.0a7"])
     assert check_version.main(["check_version.py", "--post-release"]) == 0
+
+
+@pytest.mark.parametrize(
+    ("tags", "moved_on"),
+    [
+        ([], True),
+        (["0.1.0a8"], True),
+        (["0.1.0a7", "0.1.0a8", "0.1.0a1"], True),
+        # The release that main's development version was heading for is out:
+        # a release is cut on its own branch, so main doesn't change with it.
+        (["0.1.0a9"], False),
+        (["0.1.0a8", "0.1.0a9"], False),
+        # Or a later one, cut from main while it still said 0.1.0a9.dev0.
+        (["0.1.0a10"], False),
+        (["0.1.0b1"], False),
+        (["0.1.0rc1"], False),
+        (["0.1.0"], False),
+        (["0.2.0a1"], False),
+        (["1.0.0"], False),
+        (["0.0.9"], True),
+    ],
+)
+def test_post_release_flags_a_development_version_the_releases_have_passed(
+    tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tags: list[str],
+    moved_on: bool,
+) -> None:
+    _set_dev(tree)  # 0.1.0a9.dev0
+    monkeypatch.setattr(check_version, "tagged", lambda _: False)
+    monkeypatch.setattr(check_version, "release_tags", lambda: tags)
+    result = check_version.main(["check_version.py", "--post-release"])
+    err = capsys.readouterr().err
+    assert (result == 0) == moved_on, err
+    if not moved_on:
+        newest = max(tags, key=check_version.order)
+        assert f"main carries 0.1.0a9.dev0, but {newest} is released" in err
+        assert f"just release-forward {newest}" in err
+    # Without the flag the tags are not looked at.
+    assert check_version.main(["check_version.py"]) == 0
+
+
+def test_releases_are_ordered_as_pep_440_orders_them() -> None:
+    ordered = ["0.1.0a2", "0.1.0a10", "0.1.0b1", "0.1.0rc1", "0.1.0", "0.1.1a1", "0.2.0", "1.0.0"]
+    assert sorted(reversed(ordered), key=check_version.order) == ordered
+
+
+def test_the_release_tags_are_read_from_the_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*args: str) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "c")
+    for tag in ("v0.1.0a7", "v0.1.0a8", "v0.1.0a9.dev0", "vnext", "0.3.0", "v1.2"):
+        git("tag", tag)
+    monkeypatch.setattr(check_version, "ROOT", tmp_path)
+    assert sorted(check_version.release_tags()) == ["0.1.0a7", "0.1.0a8"]
 
 
 def test_tagged_asks_git_for_the_tag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

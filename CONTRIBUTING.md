@@ -362,32 +362,37 @@ and install both together (`uv pip install dist/agentconnect_core-*.whl
 dist/agentconnect_cli-*.whl`); an installer skips `.dev` versions by default.
 `uv sync` in a checkout needs no extra step.
 
-A release needs a green nightly of the files it releases: of the release
-commit, or of its base, the `main` commit the release PR merges onto. A
-nightly counts for any commit with the same tree as the one it ran on. The
-base's counts only when the release PR changes nothing but a release's own
-changes: the version as `just set-version` writes it, the lock files'
-versions of this repository's packages, `CHANGELOG.md`, the deleted
-`changelog.d` fragments and `docs/releases/X.Y.Z.md`. Anything else (other
-documentation, a lock file refresh) goes in an ordinary PR before the base's
-nightly, or the release commit needs a nightly of its own. Before
-merging the release PR, hold other merges and run the nightly on `main`
-(`gh workflow run nightly.yml --ref main`; it takes two to four hours), or on
-the release PR's branch when it is up to date with `main`. Keep merges held
-until the release PR has merged; others may merge after it, before the tag.
+A release is cut on a branch of its own, `release/X.Y.Z`, made from a commit
+of `main` that has passed a full nightly. `main` goes on taking merges the
+whole time: nothing is held for a release. What ships is that commit's code
+and a release's own changes, nothing else: the version as `just set-version`
+writes it, the lock files' versions of this repository's packages,
+`CHANGELOG.md`, the deleted `changelog.d` fragments and
+`docs/releases/X.Y.Z.md`. Anything merged to `main` after that commit is in
+the next release, and so is a fix found while the release is made: it goes to
+`main`, and a release branch takes no second commit.
 
-1. In a release PR, `just set-version X.Y.Z` sets the version in `core-py`,
-   `daemon` and `sdk/python` (`pyproject.toml`, the pins between them and
-   `__version__`), in the root `Cargo.toml`, in the README's install command
-   and in the `blob/vX.Y.Z/` links of the packages' READMEs (their PyPI
-   pages), then updates the lock files: `uv lock`, `cargo update
+1. `just release-branch X.Y.Z` finds the newest commit on `main` whose files
+   have a completed nightly, the latest of which succeeded
+   (`scripts/release_base.py`), and says how many commits of `main` are after
+   it. `just release-branch X.Y.Z <commit>` checks a commit you name instead.
+   If none has a green nightly, run one (`gh workflow run nightly.yml --ref
+   main`; it takes two to four hours) and cut the release when it has passed.
+   It makes `release/X.Y.Z` on GitHub at that commit, and `release-prep/X.Y.Z`
+   in your repository for the release PR. The ruleset protects a release branch
+   as it does `main`, and it is never deleted.
+2. In a checkout of `release-prep/X.Y.Z`, `just set-version X.Y.Z` sets the
+   version in `core-py`, `daemon` and `sdk/python` (`pyproject.toml`, the pins
+   between them and `__version__`), in the root `Cargo.toml`, in the README's
+   install command and in the `blob/vX.Y.Z/` links of the packages' READMEs
+   (their PyPI pages), then updates the lock files: `uv lock`, `cargo update
    --workspace`, and `cargo update -p` for the path crates in each
    `*/fuzz/Cargo.lock`. `scripts/check_version.py` (in `just test`) fails
    until the versions all agree, and the `release` workflow refuses a `.devN`
    version, a tag or a dry run, so a release PR that forgot this step fails
    at its first job.
-2. In the same PR, `just changelog-cut X.Y.Z` turns `[Unreleased]` and the
-   fragments in `changelog.d/` into `[X.Y.Z] - <today>`, with the fragments
+3. In the same checkout, `just changelog-cut X.Y.Z` turns `[Unreleased]` and
+   the fragments in `changelog.d/` into `[X.Y.Z] - <today>`, with the fragments
    after the entries already under `[Unreleased]`, and deletes the
    fragments (`just changelog-preview` shows the result first). A preview
    that needs a data reset or a new relay
@@ -395,24 +400,42 @@ until the release PR has merged; others may merge after it, before the tag.
    present, replaces the CHANGELOG section and the install command in the
    release notes; write one when the section is over GitHub's 125000
    characters for a Release body.
-3. After it merges, run the `release` workflow by hand on `main` (the dry
-   run: everything except publishing). Then, with `origin/main` checked out,
-   `just release-tag X.Y.Z <release commit>` makes the signed tag `vX.Y.Z` on
-   it and pushes it; without a commit it tags the tip of `origin/main`. Don't
-   tag by hand. It refuses unless the commit is the version's release commit
-   (`scripts/check_release_commit.py`: the `chore: release X.Y.Z` squash on
-   `main`'s first-parent history that set the version, with its changelog
-   section) and the latest completed nightly of its tree or its base's
-   succeeded (`scripts/check_nightly.py`). The `release` workflow makes the
-   same checks on a tag before it builds anything, counting nightly runs from
-   before the tag. If it fails there, nothing was published: delete the tag,
-   fix what it named and tag again.
-4. After the tag, open a PR that runs `just next-dev`, which moves `main` on
-   to the next development version (`0.1.0a4` to `0.1.0a5.dev0`; a final
-   `0.1.0` goes to `0.1.1.dev0`, and `just set-version` sets any other
-   one) and updates the lock files. Title it `chore: start 0.1.0a5.dev0`.
-   The nightly run fails (`check_version.py --post-release`) while `main`
-   still carries a version that has a tag, so the step can't be forgotten.
+4. Commit it as `chore: release X.Y.Z` and run `just pr`, which opens the
+   release PR against `release/X.Y.Z`. When its checks are green,
+   `just merge <pr-number>` merges it there. That merge is a push to the
+   release branch, and the `ci` run it starts has every job, macOS included.
+5. When that run has passed, run the `release` workflow by hand on the release
+   branch (`gh workflow run release.yml --ref release/X.Y.Z`: the dry run,
+   everything except publishing). Then, with `origin/main` checked out,
+   `just release-tag X.Y.Z` makes the signed tag `vX.Y.Z` on the head of
+   `release/X.Y.Z` and pushes it. Don't tag by hand. It refuses unless:
+   - that head is the version's release commit
+     (`scripts/check_release_commit.py`): the `chore: release X.Y.Z` squash,
+     with its changelog section, whose one parent is on `main`'s first-parent
+     history and carries another version, and which changes nothing against
+     that parent but a release's own changes;
+   - the newest `ci` run of the push to the release branch succeeded on that
+     commit, and its macOS job with it (`scripts/check_release_ci.py`);
+   - the latest completed nightly of the commit's files, or of its parent's,
+     succeeded (`scripts/check_nightly.py`). A nightly counts for any commit
+     with the same files as the one it ran on.
+6. The tag starts the `release` workflow, which makes the same checks before
+   it builds anything, counting nightly runs from before the tag. If it fails
+   there, nothing was published: delete the tag, fix what it named and tag
+   again.
+7. After the tag, in a new branch at `origin/main`, `just release-forward
+   X.Y.Z` brings the release to `main`: `CHANGELOG.md` gets the release's
+   section, the fragments the release shipped are removed (one added since
+   stays for the next release), `docs/releases/X.Y.Z.md` is added, and the
+   version moves on to the next development version (`0.1.0a4` to
+   `0.1.0a5.dev0`; a final `0.1.0` goes to `0.1.1.dev0`, and `just
+   set-version` sets any other one) with the README naming the release.
+   Commit it as `chore: start 0.1.0a5.dev0` and open the PR with `just pr
+   skip-changelog`. `main` itself never carries the release's version. The
+   nightly run fails (`check_version.py --post-release`) while `main` carries
+   a development version that the newest release tag has reached or passed,
+   so the step can't be forgotten, and no later release can be cut from a
+   commit before it.
 
 The tag builds the artifacts and the per-architecture images on every
 platform, signs the artifacts (Sigstore), verifies the signatures and
