@@ -39,10 +39,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use serde_json::Value;
-
 use crate::backoff::Backoff;
 use crate::inbound::{BoxFuture, Failure, Kind};
+use crate::json_object;
 use crate::pyjson::{self, Json};
 
 /// Pending rows a worker reads at a time (`DELIVERY_BATCH`).
@@ -251,7 +250,7 @@ pub trait Host: Sync {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, Failure>;
+    ) -> Result<Option<Json>, Failure>;
 
     /// In one transaction: drop row `seq` and audit it as dropped because
     /// its sender's connection is ending.
@@ -318,7 +317,7 @@ pub trait Host: Sync {
     /// # Errors
     ///
     /// The store's failure.
-    fn view(&self, group: &str) -> Result<Option<Value>, Failure>;
+    fn view(&self, group: &str) -> Result<Option<Json>, Failure>;
 
     /// `identity` as a member of the group, if it is one.
     ///
@@ -366,7 +365,7 @@ pub trait Host: Sync {
     fn hand_over<'a>(
         &'a self,
         adapter: &'a str,
-        view: &'a Value,
+        view: &'a Json,
         delivery: &'a Json,
     ) -> BoxFuture<'a, Handed>;
 
@@ -384,14 +383,14 @@ pub trait Host: Sync {
         group: &'a str,
         kind: &'a str,
         cause: &'a str,
-        data: Value,
+        data: Json,
     ) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Ack `msg_id` at the relay.
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Hand recorded events to the events worker (`_notify_soon`).
-    fn notify(&self, events: Vec<Value>);
+    fn notify(&self, events: Vec<Json>);
 
     /// Something changed (`_pulse`).
     fn pulse(&self);
@@ -632,7 +631,7 @@ fn keep_card(host: &dyn Host, delivery: &Stored) -> Result<(), Failure> {
 async fn hand_over(
     host: &dyn Host,
     adapter: &str,
-    view: &Value,
+    view: &Json,
     delivery: &Stored,
 ) -> Result<bool, Failure> {
     match host.hand_over(adapter, view, &delivery.to_json()).await {
@@ -659,13 +658,13 @@ async fn undeliverable(host: &dyn Host, delivery: &Stored, adapter: &str) -> Res
     let count = host.failed_report(group, identity);
     if let Some(count) = count {
         let cause = format!("{}/{adapter}/unencodable", delivery.msg_id);
-        let data = serde_json::json!({
-            "sender": identity,
-            "msg_id": delivery.msg_id,
-            "message_kind": delivery.kind,
+        let data = json_object! {
+            "sender": identity.as_str(),
+            "msg_id": delivery.msg_id.as_str(),
+            "message_kind": delivery.kind.as_str(),
             "reason": "unencodable",
-            "count": count,
-        });
+            "count": u64::try_from(count).unwrap_or(u64::MAX),
+        };
         host.emit(group, "message_failed", &cause, data).await?;
     }
     host.failed_counted(group, identity, count.is_some());
@@ -715,7 +714,7 @@ fn int(n: i64) -> Json {
 
 /// Tell the human, once each way, when none of the group's listed
 /// adapters runs and when one does again (`_check_held`).
-fn check_held(host: &dyn Host, group: &str) -> Result<Vec<Value>, Failure> {
+fn check_held(host: &dyn Host, group: &str) -> Result<Vec<Json>, Failure> {
     let mut held = flags(host, HELD_KEY)?;
     let names = host.unavailable(group)?;
     // `held.get(group)`: a key holding null counts as absent.
@@ -747,7 +746,7 @@ fn pending_over(host: &dyn Host, group: &str) -> Result<bool, Failure> {
 /// Past its pending limits a group's messages are no longer acked early;
 /// below them again, what waited is acked (`_check_stalled`). The events,
 /// and the msg ids to ack now.
-fn check_stalled(host: &dyn Host, group: &str) -> Result<(Vec<Value>, Vec<String>), Failure> {
+fn check_stalled(host: &dyn Host, group: &str) -> Result<(Vec<Json>, Vec<String>), Failure> {
     let mut stalled = flags(host, STALLED_KEY)?;
     let over = pending_over(host, group)?;
     if over == stalled.iter().any(|(k, _)| k == group) {

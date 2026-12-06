@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use super::memory::{Inbox, MemoryHost, parts};
 use super::*;
+use crate::json_object;
 use crate::platform::{ManualTimer, TokioSpawn};
 
 /// What the test's handler does with a delivery.
@@ -73,7 +74,7 @@ impl Adapter for Arc<FakeAdapter> {
         "fake"
     }
 
-    fn deliver(&self, _: &Value, delivery: &Json) -> Handover {
+    fn deliver(&self, _: &Json, delivery: &Json) -> Handover {
         let (seq, _, _, msg_id, _) = parts(delivery).expect("a stand-in delivery");
         lock(&self.calls).push(msg_id.to_owned());
         let answer = lock(&self.script)
@@ -584,20 +585,20 @@ async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
         fn name(&self) -> &'static str {
             "quiet"
         }
-        fn deliver(&self, _: &Value, _: &Json) -> Handover {
+        fn deliver(&self, _: &Json, _: &Json) -> Handover {
             Handover {
                 outcome: Box::pin(async { Outcome::Ack }),
                 stopped: Box::pin(async {}),
             }
         }
         fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
-            self.deliver(&Value::Null, &Json::Null)
+            self.deliver(&Json::Null, &Json::Null)
         }
         fn idle(&self) -> BoxFuture<()> {
             Box::pin(async {})
         }
     }
-    let handover = Quiet.deliver(&Value::Null, &Json::Null);
+    let handover = Quiet.deliver(&Json::Null, &Json::Null);
     assert_eq!(format!("{handover:?}"), "Handover");
     Quiet.ignored_cancel("g");
     let event = Event {
@@ -662,7 +663,7 @@ async fn the_stand_in_answers_as_its_docs_say() {
     assert_eq!(host.triggered_adapter("g", &Json::Null).unwrap(), None);
     assert_eq!(
         host.view("g").unwrap(),
-        Some(serde_json::json!({"group_id": "g"}))
+        Some(json_object! {"group_id": "g"})
     );
     assert_eq!(host.pending_load("g").unwrap(), (0, None));
     assert_eq!(host.take_unacked("g", true).unwrap(), Vec::<String>::new());
@@ -675,7 +676,7 @@ async fn the_stand_in_answers_as_its_docs_say() {
     host.set_display_name("g", "p", "n").unwrap();
     assert_eq!(host.failed_report("g", "p"), None);
     host.failed_counted("g", "p", true);
-    host.emit("g", "k", "c", Value::Null).await.unwrap();
+    host.emit("g", "k", "c", Json::Null).await.unwrap();
     host.ack("m1").await.unwrap();
     host.notify(Vec::new());
     host.pulse();
@@ -691,9 +692,9 @@ async fn the_stand_in_answers_as_its_docs_say() {
     let no_seq = odd(r#"{"body": {"seq": "1"}}"#);
     let numbered = odd(r#"{"group_id": 7, "body": {"seq": 1}}"#);
     assert_eq!((parts(&no_seq), parts(&numbered)), (None, None));
-    let anywhere = host.hand_over("other", &Value::Null, &Json::Null).await;
+    let anywhere = host.hand_over("other", &Json::Null, &Json::Null).await;
     assert_eq!(anywhere, Handed::Retry, "no group, no such adapter");
-    let other = host.hand_over("other", &Value::Null, delivery).await;
+    let other = host.hand_over("other", &Json::Null, delivery).await;
     assert_eq!(other, Handed::Retry, "no such adapter");
     assert!(host.mark_delivered(seq, "fake", &names).unwrap());
     assert!(host.delivered_to(seq, "fake").unwrap());
@@ -890,7 +891,7 @@ async fn a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_f
 async fn no_hand_over_starts_while_the_workers_end() {
     let s = setup();
     s.handlers.gate.ending.send_replace(true);
-    let handed = s.handlers.hand_over("g", &Value::Null, &Json::Null).await;
+    let handed = s.handlers.hand_over("g", &Json::Null, &Json::Null).await;
     assert_eq!(handed, Handed::Retry);
     assert_eq!(calls(&s), Vec::<String>::new());
 }

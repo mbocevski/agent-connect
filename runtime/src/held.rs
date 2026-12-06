@@ -10,8 +10,6 @@
 //! the agent's `send_failed` for its own send. The events are handed to the
 //! adapters after the transaction commits.
 
-use serde_json::Value;
-
 use crate::inbound::{BoxFuture, Failure};
 use crate::pyjson::Json;
 
@@ -53,8 +51,8 @@ pub trait Holding {
     /// The body's failure, or the store's.
     fn in_transaction(
         &self,
-        body: &mut dyn FnMut() -> Result<Vec<Value>, Failure>,
-    ) -> Result<Vec<Value>, Failure>;
+        body: &mut dyn FnMut() -> Result<Vec<Json>, Failure>,
+    ) -> Result<Vec<Json>, Failure>;
 
     /// The pending held items, oldest first.
     ///
@@ -111,13 +109,13 @@ pub trait Holding {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, Failure>;
+    ) -> Result<Option<Json>, Failure>;
 
     /// Wake the held-items timer.
     fn wake(&self);
 
     /// Hand an event to the adapters.
-    fn notify<'a>(&'a self, event: &'a Value) -> BoxFuture<'a, Result<(), Failure>>;
+    fn notify<'a>(&'a self, event: &'a Json) -> BoxFuture<'a, Result<(), Failure>>;
 }
 
 /// The other held inbound updates of `item`'s task (its sender's, in its
@@ -169,7 +167,7 @@ fn drop_in_tx<H: Holding + ?Sized>(
     item: &Held,
     status: &str,
     code: &str,
-) -> Result<Option<Vec<Value>>, Failure> {
+) -> Result<Option<Vec<Json>>, Failure> {
     if !host.set_held_status(&item.hold_id, status)? {
         return Ok(None);
     }
@@ -218,7 +216,7 @@ pub fn drop_hold<H: Holding + ?Sized>(
     item: &Held,
     status: &str,
     code: &str,
-) -> Result<Vec<Value>, Failure> {
+) -> Result<Vec<Json>, Failure> {
     let mut decided = false;
     let events = host.in_transaction(&mut || {
         let events = drop_in_tx(host, item, status, code)?;

@@ -11,7 +11,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentconnect_core::clock::{Clock, FakeClock};
-use serde_json::Value;
 use tokio::sync::oneshot;
 
 use super::*;
@@ -334,7 +333,7 @@ impl Notifying for Store {
             .collect())
     }
 
-    fn view(&self, _: &str) -> Result<Option<Value>, Failure> {
+    fn view(&self, _: &str) -> Result<Option<Json>, Failure> {
         Ok(None)
     }
 

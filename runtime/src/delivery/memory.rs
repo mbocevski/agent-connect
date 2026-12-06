@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentconnect_core::clock::Clock;
-use serde_json::Value;
 
 use super::{Gate, Handlers, lock};
 use crate::deliver::{Cursors, Handed, Host, Member, Row};
 use crate::inbound::{BoxFuture, Failure};
+use crate::json_object;
 use crate::platform::Timer;
 use crate::pyjson::Json;
 
@@ -414,7 +414,7 @@ where
         _: &str,
         _: &str,
         _: &Json,
-    ) -> Result<Option<Value>, Failure> {
+    ) -> Result<Option<Json>, Failure> {
         ok(None) // no event to record
     }
 
@@ -454,8 +454,8 @@ where
         ok(false)
     }
 
-    fn view(&self, group: &str) -> Result<Option<Value>, Failure> {
-        ok(Some(serde_json::json!({"group_id": group})))
+    fn view(&self, group: &str) -> Result<Option<Json>, Failure> {
+        ok(Some(json_object! {"group_id": group}))
     }
 
     fn member(&self, _: &str, _: &str) -> Result<Option<Member>, Failure> {
@@ -481,7 +481,7 @@ where
     fn hand_over<'a>(
         &'a self,
         adapter: &'a str,
-        view: &'a Value,
+        view: &'a Json,
         delivery: &'a Json,
     ) -> BoxFuture<'a, Handed> {
         Box::pin(async move {
@@ -507,7 +507,7 @@ where
         _: &'a str,
         _: &'a str,
         _: &'a str,
-        _: Value,
+        _: Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async { ok(()) })
     }
@@ -516,7 +516,7 @@ where
         Box::pin(async { ok(()) })
     }
 
-    fn notify(&self, _: Vec<Value>) {}
+    fn notify(&self, _: Vec<Json>) {}
 
     fn pulse(&self) {}
 

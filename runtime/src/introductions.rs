@@ -156,11 +156,11 @@ pub trait IntroductionsHost {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, StorageError>;
+    ) -> Result<Option<Json>, StorageError>;
 
     /// Hand recorded events to the events worker (`Engine._notify_soon`):
     /// after the outermost commit, dropped on a rollback.
-    fn notify_soon(&self, events: Vec<Value>);
+    fn notify_soon(&self, events: Vec<Json>);
 
     /// Refuse a group that is ending, or that the agent can't send in now,
     /// as `Engine._refuse_if_ending(held=True)` does.

@@ -51,7 +51,6 @@ use std::time::Duration;
 
 use agentconnect_core::clock::Clock;
 use agentconnect_core::rng::Rng;
-use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::{Backoff, BackoffError};
@@ -66,7 +65,7 @@ use crate::runner::{self, Jobs, Table};
 pub mod memory;
 
 /// What an adapter learns about a group (`GroupView`), as JSON.
-pub type View = Value;
+pub type View = Json;
 
 /// A future the adapter boundary hands back.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -394,7 +393,7 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
     /// it the cancel grace, and keep or report one that ignores it), when
     /// close or the runner's ending began before it started, and when
     /// close cancelled it.
-    pub async fn hand_over(&self, group: &str, view: &Value, delivery: &Json) -> Handed {
+    pub async fn hand_over(&self, group: &str, view: &Json, delivery: &Json) -> Handed {
         self.handled(group, || self.adapter.deliver(view, delivery))
             .await
     }

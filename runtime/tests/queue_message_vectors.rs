@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use agentconnect_runtime::json_object;
 use agentconnect_runtime::policy::{Decision, Outbound, Verdict};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{
@@ -141,14 +142,14 @@ impl QueueTx for Tx<'_, '_> {
         payload: &Json,
         size: usize,
         cleared: &Cleared,
-    ) -> Result<Vec<Value>, Stop> {
+    ) -> Result<Vec<Json>, Stop> {
         assert_eq!(cleared.decision().verdict, Verdict::HoldForApproval);
         self.0.call(format!(
             "hold:{}:{}:{size}",
             group.group_id,
             pyjson::dumps(payload)
         ));
-        Ok(vec![json!({"type": "held", "n": 1})])
+        Ok(vec![json_object! {"type": "held", "n": 1_i64}])
     }
 
     fn enqueue(
@@ -280,17 +281,20 @@ impl QueueHost for Host<'_> {
         "q1".into()
     }
 
-    fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Value>, Stop> {
+    fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Json>, Stop> {
         self.call("tx".into());
         let out = f(&mut Tx(self));
         self.call(if out.is_ok() { "tx_end" } else { "tx_rollback" }.into());
         out
     }
 
-    fn notify_soon(&self, events: Vec<Value>) {
+    fn notify_soon(&self, events: Vec<Json>) {
         // The stand-in's hold gives this one event, its keys as the Python
         // stand-in writes them.
-        assert_eq!(events, vec![json!({"type": "held", "n": 1})]);
+        assert_eq!(
+            pyjson::dumps(&Json::Array(events)),
+            r#"[{"type": "held", "n": 1}]"#
+        );
         self.call(r#"notify_soon:[{"type": "held", "n": 1}]"#.into());
     }
 

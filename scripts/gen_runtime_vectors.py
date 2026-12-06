@@ -3548,7 +3548,7 @@ def _deliver_calls(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - o
         kv_set=lambda key, text: call(f"kv_set:{key}:{text}"),
         set_inbox_state=lambda seq, state: call(f"set_state:{seq}:{state}"),
         members=lambda g: [SimpleNamespace(**m) for m in call(f"members:{g}", "members")],
-        put_card=lambda g, i, body: call(f"put_card:{g}:{i}:{json.dumps(body, sort_keys=True)}"),
+        put_card=lambda g, i, body: call(f"put_card:{g}:{i}:{json.dumps(body)}"),
         set_display_name=lambda g, i, name: call(f"display_name:{g}:{i}:{name}"),
     )
 
@@ -3560,10 +3560,10 @@ def _deliver_calls(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - o
         )
 
     def record(g: str, kind: str, cause: str, data: Any) -> Any:
-        return call(f"record:{g}:{kind}:{cause}:{json.dumps(data, sort_keys=True)}", "record")
+        return call(f"record:{g}:{kind}:{cause}:{json.dumps(data)}", "record")
 
     async def emit(g: str, kind: str, **kw: Any) -> None:
-        call(f"emit:{g}:{kind}:{json.dumps(kw, sort_keys=True)}")
+        call(f"emit:{g}:{kind}:{json.dumps(kw)}")
 
     async def ack(msg_id: str) -> None:
         call(f"ack:{msg_id}")
@@ -3578,7 +3578,7 @@ def _deliver_calls(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - o
         return "ending" if call(f"ending:{g}:{identity}:{instance}", "ending") else None
 
     def triggered(g: str, delivery: Any) -> Any:
-        return call(f"triggered:{g}:{json.dumps(delivery.to_json(), sort_keys=True)}", "triggered")
+        return call(f"triggered:{g}:{json.dumps(delivery.to_json())}", "triggered")
 
     engine: Any = SimpleNamespace(
         me="ac:v0:me",
@@ -3605,7 +3605,7 @@ def _deliver_calls(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - o
         emit=emit,
         _ack=ack,
         _record=record,
-        _notify_soon=lambda events: call(f"notify:{json.dumps(events, sort_keys=True)}"),
+        _notify_soon=lambda events: call(f"notify:{json.dumps(events)}"),
         _pulse=lambda: call("pulse"),
         _sleep=sleep,
         _settled={("inbox", g): tuple(n) for g, n in case.get("settled", {}).items()},
@@ -3633,7 +3633,7 @@ def _deliver_calls(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - o
 
     async def deliver(view: Any, _sender: Any, _to: Any, delivery: Any) -> Any:
         got = call(
-            f"deliver:a:{json.dumps(view, sort_keys=True)}:{json.dumps(delivery.to_json())}",
+            f"deliver:a:{json.dumps(view)}:{json.dumps(delivery.to_json())}",
             "deliver",
         )
         if got == "raise":
@@ -3874,7 +3874,7 @@ def _emit_calls(case: dict[str, Any]) -> dict[str, Any]:
     def add_event(  # noqa: PLR0913 - the store's signature
         g: Any, kind: str, data: Any, now: int, event_id: str, *, agent: bool, restricted: bool
     ) -> bool:
-        line = f"add:{g}:{kind}:{json.dumps(data, sort_keys=True)}:{now}:{event_id}"
+        line = f"add:{g}:{kind}:{json.dumps(data)}:{now}:{event_id}"
         return bool(ask(f"{line}:{agent}:{restricted}", "new", True))
 
     store = SimpleNamespace(
@@ -4040,8 +4040,8 @@ def _notify_calls(case: dict[str, Any]) -> dict[str, Any]:
     )
 
     async def on_event(view: Any, event: Any) -> None:
-        shown = "None" if view is None else json.dumps(view, sort_keys=True)
-        data = json.dumps(event.data, sort_keys=True)
+        shown = "None" if view is None else json.dumps(view)
+        data = json.dumps(event.data)
         got = call(
             f"on_event:a:{shown}:{event.type}:{event.group_id}:{data}:{event.event_id}",
             "on_event",

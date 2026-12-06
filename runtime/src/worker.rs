@@ -23,9 +23,8 @@
 //! What it asks of the rest of the runtime is [`WorkerHost`] and [`Sched`];
 //! this is their order, pinned by `testdata/runtime-outbox-worker.json`.
 
-use serde_json::{Value, json};
-
 use crate::commit::BENIGN;
+use crate::json_object;
 use crate::platform::StorageError;
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
@@ -106,7 +105,7 @@ pub trait WorkerHost: Sync {
         seq: i64,
         state: &str,
         unsent: Option<(&str, &str)>,
-    ) -> Result<Option<Value>, Stop>;
+    ) -> Result<Option<Json>, Stop>;
 
     /// Fail the first queued row whose payload the store can't read, if
     /// one is ([`crate::store::outbox::fail_unreadable`]).
@@ -117,7 +116,7 @@ pub trait WorkerHost: Sync {
     fn fail_unreadable(&self) -> Result<Option<i64>, StorageError>;
 
     /// Tell an event.
-    fn notify(&self, event: Value) -> BoxFuture<'_, Result<(), Stop>>;
+    fn notify(&self, event: Json) -> BoxFuture<'_, Result<(), Stop>>;
 
     /// A ceremony message failed for good (`Sas.on_send_failed`).
     fn sas_send_failed(&self, sas: &Json, code: &str);
@@ -135,7 +134,7 @@ pub trait WorkerHost: Sync {
         &'a self,
         group_id: &'a str,
         kind: &'a str,
-        data: Value,
+        data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>>;
 
     /// Tell those watching that the outbox moved (`_pulse`).
@@ -166,8 +165,8 @@ fn py_str(v: Option<&Json>) -> String {
     }
 }
 
-fn json_of(v: Option<&Json>) -> Value {
-    v.map_or(Value::Null, Value::from)
+fn json_of(v: Option<&Json>) -> Json {
+    v.cloned().unwrap_or(Json::Null)
 }
 
 /// Run a row by its kind (`_run_row`): a frame alone, anything else only
@@ -203,7 +202,7 @@ async fn row_failed<H: WorkerHost + ?Sized>(
         return Ok(());
     };
     if row.kind == "app" {
-        let data = json!({"msg_id": json_of(row.payload.get("msg_id")), "code": code});
+        let data = json_object! {"msg_id": json_of(row.payload.get("msg_id")), "code": code};
         return host.emit(group_id, "send_failed", data).await;
     }
     let intent = row.payload.get("intent");
@@ -217,8 +216,7 @@ async fn row_failed<H: WorkerHost + ?Sized>(
             host.removal_failed(group_id, &identity, code)?;
         }
         // (An approved knock's Add failing is the human's to hear.)
-        let data =
-            json!({"cause": format!("outbox/{}", row.seq), "intent": json_of(kind), "code": code});
+        let data = json_object! {"cause": format!("outbox/{}", row.seq), "intent": json_of(kind), "code": code};
         host.emit(group_id, "commit_failed", data).await?;
     }
     Ok(())

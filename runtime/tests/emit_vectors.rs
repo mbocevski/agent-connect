@@ -14,6 +14,8 @@ use serde_json::Value;
 
 #[path = "common/log_hygiene.rs"]
 mod log_hygiene;
+#[path = "common/ordered.rs"]
+mod ordered;
 
 const START: i64 = 1_735_689_600;
 
@@ -70,7 +72,7 @@ impl Recording for Fake {
         restricted: bool,
     ) -> Result<bool, Failure> {
         let group = group_id.unwrap_or("None");
-        let data = pyjson::dumps_sorted(data);
+        let data = pyjson::dumps(data);
         let line = format!(
             "add:{group}:{kind}:{data}:{now}:{event_id}:{}:{}",
             py_bool(agent),
@@ -128,13 +130,14 @@ fn one_offs(lines: &[String], ids: &[String], want: &str) -> Vec<String> {
 fn events_are_recorded_as_the_python_records_them() {
     log_hygiene::capture();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-emit.json");
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (v, ordered) = ordered::load(path);
     assert_eq!(strings(&v["human_events"]), HUMAN_EVENTS);
     let cases = v["cases"].as_array().unwrap();
+    let ordered_cases = ordered::items(ordered::at(&ordered, "cases"));
     assert!(cases.len() > 200);
     let rng = Rng::for_test("emit-vectors");
     let mut one_off = 0;
-    for case in cases {
+    for (case, ordered_case) in cases.iter().zip(ordered_cases) {
         let answers = case["answers"]
             .as_object()
             .unwrap()
@@ -153,13 +156,14 @@ fn events_are_recorded_as_the_python_records_them() {
             causes.enter(scope);
         }
         let mut batch = case["batch"].as_bool().unwrap().then(Vec::new);
-        for e in case["emits"].as_array().unwrap() {
+        let ordered_emits = ordered::items(ordered::at(ordered_case, "emits"));
+        for (e, ordered_emit) in case["emits"].as_array().unwrap().iter().zip(ordered_emits) {
             emit(
                 &fake,
                 e["group_id"].as_str(),
                 e["kind"].as_str().unwrap(),
                 e["cause"].as_str(),
-                &json(&e["data"]),
+                ordered::at(ordered_emit, "data"),
                 &mut causes,
                 &rng,
                 batch.as_mut(),

@@ -98,7 +98,7 @@ impl SealTx for Tx<'_, '_> {
         group_id: &str,
         payload: &mut Json,
         epoch: u64,
-    ) -> Result<Option<Value>, Stop> {
+    ) -> Result<Option<Json>, Stop> {
         self.0.call(format!(
             "floor_seal:{group_id}:{}:{epoch}",
             pyjson::dumps(payload)
@@ -111,7 +111,8 @@ impl SealTx for Tx<'_, '_> {
             set(body, "counter", Json::Number((epoch + 1).into()));
         }
         let text = self.0.case["floor_event_text"].as_str().unwrap();
-        Ok(Some(serde_json::from_str::<Value>(text).unwrap()).filter(|v| !v.is_null()))
+        let event = pyjson::loads(text.as_bytes(), 64).unwrap();
+        Ok(Some(event).filter(|v| *v != Json::Null))
     }
 
     fn freshness_seal(&mut self, inner: &mut Json, epoch: u64) {
@@ -222,17 +223,17 @@ impl AppHost for Host<'_> {
         Ok(())
     }
 
-    fn seal_tx(&self, f: &mut SealSteps<'_>) -> Result<Option<Value>, Stop> {
+    fn seal_tx(&self, f: &mut SealSteps<'_>) -> Result<Option<Json>, Stop> {
         self.call("tx".into());
         let out = f(&mut Tx(self));
         self.call(if out.is_ok() { "tx_end" } else { "tx_rollback" }.into());
         out
     }
 
-    fn notify(&self, event: Value) -> BoxFuture<'_, Result<(), Stop>> {
+    fn notify(&self, event: Json) -> BoxFuture<'_, Result<(), Stop>> {
         // The floor's event as the Python stand-in wrote it, keys in order.
         let text = self.case["floor_event_text"].as_str().unwrap();
-        assert_eq!(event, serde_json::from_str::<Value>(text).unwrap());
+        assert_eq!(pyjson::dumps(&event), text);
         self.call(format!("notify:{text}"));
         ready(Ok(()))
     }
