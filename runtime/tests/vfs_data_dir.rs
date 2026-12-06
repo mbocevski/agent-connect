@@ -223,3 +223,85 @@ fn a_journal_left_beside_a_database_doesnt_stop_the_open() {
     assert!(matches!(dir.survey(&keys), Ok(Found::Both)));
     drop(dir.open(&keys, Found::Both).unwrap());
 }
+
+/// A first start's files with a hot journal beside them (the tab died
+/// mid-transaction): the key can't be checked read-only, so that is lost
+/// state, and the check writes nothing, with the first start's key or
+/// another. Read-write, it would roll the journal back first.
+#[test]
+fn an_unfinished_first_start_with_a_hot_journal_is_lost_and_left_as_it_was() {
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+
+    // Every file in `d`, by name, with its bytes.
+    let all = |d: &Dir| -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<_> = std::fs::read_dir(&d.files.0)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    for wrong_key in [false, true] {
+        let (made, keys) = (Dir::new(), MemoryKeyStore::new());
+        begin_first_start(&keys).unwrap();
+        let open = made.open(&keys, Found::Nothing).unwrap();
+        // The crash: what the files are mid-transaction, journal included,
+        // copied as a dead tab would leave them.
+        let crashed = Dir::new();
+        let filler = "x".repeat(1024);
+        let _ = open.daemon.transaction(|tx| {
+            tx.execute("PRAGMA cache_size = 1", &[])?;
+            for i in 0..3000 {
+                tx.execute(
+                    "INSERT INTO kv VALUES (?, ?)",
+                    &[
+                        SqlValue::Text(format!("crash-{i}")),
+                        SqlValue::Text(filler.clone()),
+                    ],
+                )?;
+            }
+            for f in [
+                DAEMON_DB.to_owned(),
+                MLS_DB.to_owned(),
+                format!("{DAEMON_DB}-journal"),
+            ] {
+                let from = made.files.0.join(&f);
+                if from.exists() {
+                    std::fs::copy(&from, crashed.files.0.join(&f)).unwrap();
+                }
+            }
+            Err::<(), _>(StorageError::Backend("rolled back".into()))
+        });
+        drop(open);
+        let keys = if wrong_key {
+            let other = MemoryKeyStore::new();
+            begin_first_start(&other).unwrap();
+            other
+        } else {
+            keys
+        };
+        let before = all(&crashed);
+        assert!(
+            before
+                .iter()
+                .any(|(n, b)| n.ends_with("-journal") && !b.is_empty()),
+            "no hot journal to test with"
+        );
+        assert_eq!(crashed.survey(&keys).unwrap(), Found::Unfinished);
+        assert!(
+            lost(crashed.open(&keys, Found::Unfinished)).contains("first start stopped"),
+            "wrong_key={wrong_key}"
+        );
+        assert_eq!(
+            all(&crashed),
+            before,
+            "a byte changed (wrong_key={wrong_key})"
+        );
+    }
+}
