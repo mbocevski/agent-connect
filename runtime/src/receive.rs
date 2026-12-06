@@ -880,4 +880,30 @@ mod tests {
             "sender": "s", "ct": "", "group_id": "g", "epoch": 1});
         assert_eq!(route(&env, &None_), Route::Dropped);
     }
+
+    /// A frame's `msg_id` reads as Python's `str()` of it, whatever the
+    /// relay put there.
+    #[test]
+    fn a_relay_value_reads_as_pythons_str_of_it() {
+        use serde_json::json;
+        let read = |v: Value| py_str(Some(&v));
+        assert_eq!(py_str(None), "");
+        assert_eq!(read(json!(null)), "None");
+        assert_eq!(read(json!(true)), "True");
+        assert_eq!(read(json!(false)), "False");
+        assert_eq!(read(json!("m-1")), "m-1");
+        assert_eq!(read(json!(7)), "7");
+    }
+
+    /// A relay value passed on as event data keeps its shape.
+    #[test]
+    fn a_relay_value_passes_on_as_event_data() {
+        use serde_json::json;
+        let data = json_of(Some(&json!([true, {"a": 1}, "x", null])));
+        assert_eq!(
+            crate::pyjson::dumps(&data),
+            r#"[true, {"a": 1}, "x", null]"#
+        );
+        assert_eq!(json_of(None), Json::Null);
+    }
 }
