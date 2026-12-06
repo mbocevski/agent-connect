@@ -1199,6 +1199,42 @@ def test_a_run_whose_jobs_cant_be_read_is_still_waited_for_and_said_so(world: Wo
     assert world.merged() == ["1"]
 
 
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+def test_a_job_name_is_printed_without_its_control_characters(world: World, status: str) -> None:
+    """A job's name comes from a workflow file, and the line goes to a terminal."""
+    name = "evil \x1b[2J\x1b[31mred\x07\r\nnext line\x7f\tend\x00."
+    world.prs(1, progress=[[(name, status, 3)]])
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    (line,) = _progress(result)
+    assert "evil ?[2J?[31mred???next line??end?." in line
+    assert not [c for c in result.stdout if (ord(c) < 32 and c != "\n") or ord(c) == 127]
+
+
+@pytest.mark.parametrize("value", ["08", "007", "-1", "5m", "", " 5"])
+def test_a_progress_interval_that_isnt_a_plain_number_is_refused(world: World, value: str) -> None:
+    """`08` among them: bash would take it for an octal number on every poll."""
+    world.prs(1, progress=[EARLY])
+    result = world.train("--batch", "1", AC_TRAIN_PROGRESS_SECS=value)
+    if value == "":
+        # Unset or empty: the default.
+        assert result.returncode == 0, result.stderr
+        return
+    assert result.returncode == 2
+    assert "usage: just merge-train" in result.stderr
+    assert "value too great for base" not in result.stderr
+    assert world.calls("just ") == []
+    assert world.merged() == []
+
+
+@pytest.mark.parametrize("value", ["0", "8", "300"])
+def test_a_plain_number_is_taken_as_the_progress_interval(world: World, value: str) -> None:
+    world.prs(1, progress=[EARLY])
+    result = world.train("--batch", "1", AC_TRAIN_PROGRESS_SECS=value)
+    assert result.returncode == 0, result.stderr
+    assert "value too great for base" not in result.stderr
+
+
 def test_a_run_that_is_already_done_prints_no_progress_line(world: World) -> None:
     world.prs(1)
     result = world.train("--batch", "1")

@@ -116,7 +116,8 @@ max_red="${AC_TRAIN_MAX_RED:-4}"
 [[ "$batch_size" =~ ^[1-9][0-9]*$ && "$max_red" =~ ^[1-9][0-9]*$ ]] || usage
 # How often a batch says again what it is waiting for when nothing has changed.
 progress_secs="${AC_TRAIN_PROGRESS_SECS:-300}"
-[[ "$progress_secs" =~ ^[0-9]+$ ]] || usage
+# (No leading zero: bash would read 08 as an octal number, and fail on it.)
+[[ "$progress_secs" =~ ^(0|[1-9][0-9]*)$ ]] || usage
 
 # Resolved now: where this script is, which may not be the repository it works on.
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -763,6 +764,8 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
 # longer wait of the same job is no change.
 # shellcheck disable=SC2016  # jq variables, not shell ones
 run_progress='
+    # A job name goes to the terminal: no control character of it does.
+    def shown: gsub("[\u0000-\u001f\u007f]"; "?");
     .jobs as $all
     | [$all[] | select(.status != "completed")] as $left
     | [$left[] | select(.status != "in_progress")] as $queued
@@ -770,11 +773,11 @@ run_progress='
     | if ($left | length) == 0 then ["done", "its jobs are done; waiting for it to end"]
       elif ($queued | length) > 0 then
         ($queued | min_by(.created_at)) as $oldest
-        | [$count + " queued " + $oldest.name,
-           $count + "; queued longest: " + $oldest.name + ", "
+        | [$count + " queued " + ($oldest.name | shown),
+           $count + "; queued longest: " + ($oldest.name | shown) + ", "
              + ((($now - ($oldest.created_at | fromdate)) / 60) | floor | tostring) + " min"]
       else
-        ([$left[].name] | join(", ")) as $names
+        ([$left[].name | shown] | join(", ")) as $names
         | [$count + " running " + $names, $count + ", none queued; running: " + $names]
       end
     | @tsv'
