@@ -64,7 +64,59 @@ jobs:
           sudo chown root:wheel /Volumes/ac-tests
           echo "TMPDIR=/Volumes/ac-tests/tmp" >> "$GITHUB_ENV"
           ls -ld /Volumes /Volumes/ac-tests /Volumes/ac-tests/tmp
+      # Throwaway measurement, not for merging: what the Python suite's time is
+      # made of on each platform.
+      - name: Cores and xdist workers
+        run: |
+          uv run --all-packages --frozen python -c "
+          import importlib.util, os
+          print('os.cpu_count():', os.cpu_count())
+          print('process_cpu_count:', getattr(os, 'process_cpu_count', lambda: None)())
+          if importlib.util.find_spec('psutil'):
+              import psutil
+              print('psutil physical:', psutil.cpu_count(logical=False), 'logical:', psutil.cpu_count())
+          else:
+              print('psutil: not installed')
+          from xdist.plugin import pytest_xdist_auto_num_workers
+          class Option: numprocesses = 'auto'
+          class Config: option = Option()
+          print('xdist -n auto resolves to:', pytest_xdist_auto_num_workers(Config()))
+          "
+          uname -a
+          if [ "$RUNNER_OS" = macOS ]; then sysctl -n hw.ncpu hw.physicalcpu hw.memsize machdep.cpu.brand_string; else nproc; grep -m1 MemTotal /proc/meminfo; fi
       - run: just test
+        env:
+          PYTEST_ADDOPTS: --durations=50 --durations-min=1 --junit-xml=${{ runner.temp }}/pytest.xml
+      - name: Where the Python suite's time went
+        if: always()
+        env:
+          REPORT: ${{ runner.temp }}/pytest.xml
+        run: |
+          python3 - "$REPORT" <<'PY'
+          import collections, sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().iter("testcase")
+          by_dir, by_file, slow, total, count = collections.Counter(), collections.Counter(), [], 0.0, 0
+          for case in cases:
+              name, seconds = case.get("classname", ""), float(case.get("time", 0))
+              parts = name.split(".")
+              top = ".".join(parts[:2]) if parts[0] in ("sdk", "core-py") else ".".join(parts[:2])
+              by_dir[top] += seconds
+              by_file[name] += seconds
+              slow.append((seconds, name + "::" + case.get("name", "")))
+              total += seconds
+              count += 1
+          print(f"tests: {count}, summed test seconds: {total:.0f}")
+          print("-- by directory")
+          for key, seconds in by_dir.most_common():
+              print(f"{seconds:8.0f}s {100 * seconds / total:5.1f}%  {key}")
+          print("-- 25 slowest files")
+          for key, seconds in by_file.most_common(25):
+              print(f"{seconds:8.0f}s  {key}")
+          print("-- 30 slowest tests")
+          for seconds, key in sorted(slow, reverse=True)[:30]:
+              print(f"{seconds:8.1f}s  {key}")
+          PY
       - name: Space used on the RAM disk (macOS)
         if: always() && runner.os == 'macOS'
         run: df -h /Volumes/ac-tests
