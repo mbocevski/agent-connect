@@ -890,3 +890,56 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
     fail_intent(host, &intent, "attempts_exhausted")?;
     Ok(Ran::Failed("attempts_exhausted".into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyjson;
+
+    fn json(text: &str) -> Json {
+        pyjson::loads(text.as_bytes(), 64).unwrap()
+    }
+
+    #[test]
+    fn the_truth_of_a_value_is_pythons() {
+        for (text, truth) in [
+            ("null", false),
+            ("false", false),
+            ("true", true),
+            ("0", false),
+            ("2", true),
+            (r#""""#, false),
+            (r#""x""#, true),
+            ("[]", false),
+            ("[0]", true),
+            ("{}", false),
+            (r#"{"a":0}"#, true),
+        ] {
+            assert_eq!(truthy(Some(&json(text))), truth, "{text}");
+        }
+        assert!(!truthy(None));
+    }
+
+    #[test]
+    fn a_key_is_set_in_its_place_or_last_and_popped() {
+        let mut payload = json(r#"{"a":1,"b":2}"#);
+        set(&mut payload, "a", json("3"));
+        set(&mut payload, "c", json("4"));
+        assert_eq!(pyjson::dumps(&payload), r#"{"a": 3, "b": 2, "c": 4}"#);
+        pop(&mut payload, "b");
+        assert!(has(&payload, "a") && !has(&payload, "b"));
+        // Neither touches what isn't an object.
+        let mut other = json("[1]");
+        set(&mut other, "k", json("true"));
+        pop(&mut other, "k");
+        assert_eq!(pyjson::dumps(&other), "[1]");
+    }
+
+    #[test]
+    fn a_text_field_is_a_string_or_nothing() {
+        let value = json(r#"{"s":"x","n":1}"#);
+        assert_eq!(text(&value, "s"), Some("x"));
+        assert_eq!(text(&value, "n"), None);
+        assert_eq!(text(&value, "missing"), None);
+    }
+}
