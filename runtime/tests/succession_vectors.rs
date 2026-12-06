@@ -21,9 +21,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::store::Store;
-use agentconnect_runtime::succession::{
-    self, Merged, Sender, Succession, SuccessionError, SuccessionHost,
-};
+use agentconnect_runtime::succession::{self, Sender, Succession, SuccessionError, SuccessionHost};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -110,7 +108,7 @@ fn api(v: &Value) -> ApiError {
     ApiError::new(
         u16::try_from(v["status"].as_u64().unwrap()).unwrap(),
         v["code"].as_str().unwrap(),
-        "refused",
+        v["message"].as_str().unwrap(),
     )
 }
 
@@ -266,7 +264,7 @@ impl SuccessionHost for Replay {
         );
         match signed["hex"].as_str() {
             Some(h) => Ok(unhex(h)),
-            None => Err("refused".to_owned()),
+            None => Err(signed["error"].as_str().unwrap().to_owned()),
         }
     }
 
@@ -282,7 +280,7 @@ impl SuccessionHost for Replay {
 /// or otherwise.
 #[derive(Debug)]
 enum Failed {
-    Api(u16, String),
+    Api(u16, String, String),
     Unchanged,
     Other(#[allow(dead_code, reason = "shown when a step fails")] StorageError),
 }
@@ -296,7 +294,7 @@ impl From<StorageError> for Failed {
 impl From<SuccessionError> for Failed {
     fn from(e: SuccessionError) -> Self {
         match e {
-            SuccessionError::Api(e) => Self::Api(e.status, e.code),
+            SuccessionError::Api(e) => Self::Api(e.status, e.code, e.message),
             SuccessionError::Storage(e) => Self::Other(e),
         }
     }
@@ -374,20 +372,7 @@ fn step(h: &Replay, s: &mut Succession, human: &Human<'_>, st: &Value) -> Result
             })
         }
         "after_commit" => {
-            let summary = &a[1];
-            let merged = Merged {
-                policy_changed: summary["policy_changed"].as_bool().unwrap(),
-                previous_policy: summary["previous_policy"]
-                    .as_str()
-                    .map(|p| p.as_bytes().to_vec()),
-                policy: summary["policy"].as_str().map(|p| p.as_bytes().to_vec()),
-                committer: summary["committer"]["identity"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-                epoch: summary["epoch"].as_i64().unwrap(),
-            };
-            succession::after_commit(h, text(0), &merged)?;
+            succession::after_commit(h, text(0), &a[1])?;
             Value::Null
         }
         "next_expiry" => as_float(in_tx(h, |tx| succession::next_expiry(tx))?),
@@ -424,9 +409,13 @@ fn the_succession_is_the_pythons_step_by_step() {
         let got = step(&host, &mut s, &human, st);
         match (&got, st["error"].as_str()) {
             (Ok(value), None) => assert_eq!(value, &st["result"], "step {i}: {st}"),
-            (Err(Failed::Api(status, code)), Some("ApiError")) => assert_eq!(
-                (u64::from(*status), code.as_str()),
-                (st["status"].as_u64().unwrap(), st["code"].as_str().unwrap()),
+            (Err(Failed::Api(status, code, message)), Some("ApiError")) => assert_eq!(
+                (u64::from(*status), code.as_str(), message.as_str()),
+                (
+                    st["status"].as_u64().unwrap(),
+                    st["code"].as_str().unwrap(),
+                    st["message"].as_str().unwrap()
+                ),
                 "step {i}: {st}"
             ),
             (Err(Failed::Unchanged), Some("DaemonError")) => {}

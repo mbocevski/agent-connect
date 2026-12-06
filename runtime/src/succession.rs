@@ -71,22 +71,6 @@ pub struct Sender {
     pub identity: String,
 }
 
-/// What a merged commit changed, as the succession needs it
-/// (`after_commit`'s summary).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Merged {
-    /// Whether the commit changed the policy.
-    pub policy_changed: bool,
-    /// The policy before it (JCS), if known.
-    pub previous_policy: Option<Vec<u8>>,
-    /// The policy after it (JCS), if known.
-    pub policy: Option<Vec<u8>>,
-    /// Who committed.
-    pub committer: String,
-    /// The epoch it made.
-    pub epoch: i64,
-}
-
 /// What the succession asks of the rest of the runtime.
 pub trait SuccessionHost {
     /// The runtime's clock, Unix seconds.
@@ -329,17 +313,16 @@ fn policy(h: &dyn SuccessionHost, group_id: &str) -> Result<(Vec<u8>, Json), Sto
 }
 
 /// A vote's checks against `policy` with the clock (`verify_succession_vote`
-/// with `now`): the core's kind of the first that fails.
+/// with `now`): the core's error of the first that fails.
 fn verify(
     policy: &[u8],
     group: &[u8],
     data: &[u8],
     now: i64,
-) -> Result<SuccessionVote, &'static str> {
-    let policy = GroupPolicy::from_json(policy).map_err(|e| e.kind().as_str())?;
-    let vote = SuccessionVote::from_json(data).map_err(|e| e.kind().as_str())?;
-    vote.check_received(&policy, group, seconds(now))
-        .map_err(|e| e.kind().as_str())?;
+) -> Result<SuccessionVote, agentconnect_core::Error> {
+    let policy = GroupPolicy::from_json(policy)?;
+    let vote = SuccessionVote::from_json(data)?;
+    vote.check_received(&policy, group, seconds(now))?;
     Ok(vote)
 }
 
@@ -435,10 +418,13 @@ impl Succession {
             return drop(tx, "voter");
         }
         let data = canonical(obj).into_bytes();
+        // A policy that can't be read stops the event, where the Python
+        // drops the vote: the group was just used to open the message, so no
+        // peer can cause it.
         let (raw, _) = policy(h, group_id)?;
         let vote = match verify(&raw, &gid(group_id)?, &data, h.now()) {
             Ok(vote) => vote,
-            Err(kind) => return drop(tx, kind),
+            Err(e) => return drop(tx, e.kind().as_str()),
         };
         keep(h, tx, group_id, &vote, &data)?;
         let reason = format!("for={}", vote.new_owner);
@@ -668,7 +654,9 @@ pub fn commit_votes(
 
 /// After any merged commit: a succession is told to the human with the
 /// voters it carried, and kept votes that no longer pass go
-/// (`after_commit`).
+/// (`after_commit`). `summary` is the merge's, as the groups pass it to
+/// each after-commit hook: its `policy_changed`, `previous_policy` and
+/// `policy` (their JCS), `committer.identity` and `epoch`.
 ///
 /// # Errors
 ///
@@ -676,18 +664,23 @@ pub fn commit_votes(
 pub fn after_commit(
     h: &dyn SuccessionHost,
     group_id: &str,
-    merged: &Merged,
+    summary: &Value,
 ) -> Result<(), StorageError> {
+    let policy_text = |k: &str| summary.get(k).and_then(Value::as_str);
+    let changed = summary.get("policy_changed").and_then(Value::as_bool) == Some(true);
     if let (true, Some(previous), Some(now)) = (
-        merged.policy_changed,
-        &merged.previous_policy,
-        &merged.policy,
+        changed,
+        policy_text("previous_policy"),
+        policy_text("policy"),
     ) {
-        let previous = loads(previous, "previous policy")?;
-        let policy = loads(now, "policy")?;
+        let previous = loads(previous.as_bytes(), "previous policy")?;
+        let policy = loads(now.as_bytes(), "policy")?;
         let old = previous.get("owner").cloned().unwrap_or(Json::Null);
         let new = policy.get("owner").cloned().unwrap_or(Json::Null);
-        let committer = text(&merged.committer);
+        let committer = summary["committer"]["identity"]
+            .as_str()
+            .ok_or_else(|| backend("summary: no committer"))?;
+        let committer = text(committer);
         let succeeded = old != new
             && old != committer
             && round_of(&policy)? == round_of(&previous)?.saturating_add(1);
@@ -710,7 +703,12 @@ pub fn after_commit(
                     "voters",
                     Json::Array(voters.into_iter().map(Json::String).collect()),
                 ),
-                ("epoch", int(merged.epoch)),
+                (
+                    "epoch",
+                    int(summary["epoch"]
+                        .as_i64()
+                        .ok_or_else(|| backend("summary: no epoch"))?),
+                ),
             ]);
             h.emit(group_id, "owner_succeeded", &data)?;
         }

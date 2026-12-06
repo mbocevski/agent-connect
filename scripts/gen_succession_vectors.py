@@ -242,8 +242,8 @@ class StandInEngine:
         args = [policy.decode(), _b64(gid), new_owner, kw["issued_at"], kw["lifetime_secs"]]
         try:
             data = self.me_person.sign(policy, gid, new_owner, kw["issued_at"], kw["lifetime_secs"])
-        except ac.AgentConnectError:
-            self.calls("sign_vote", args, {"error": True})
+        except ac.AgentConnectError as e:
+            self.calls("sign_vote", args, {"error": str(e)})
             raise
         self.calls("sign_vote", args, {"hex": data.hex()})
         return data
@@ -274,12 +274,14 @@ class StandInEngine:
         refused = self.world["ending"].get(group_id)
         self.calls("refuse_if_ending", [group_id], refused)
         if refused is not None:
-            raise ApiError(refused["status"], refused["code"], "refused")
+            raise ApiError(refused["status"], refused["code"], refused["message"])
         return SimpleNamespace(group_id=group_id)
 
     def _group_or_raise(self, group_id: str) -> Any:
         refused = (
-            None if group_id in self.world["policies"] else {"status": 404, "code": "not_found"}
+            None
+            if group_id in self.world["policies"]
+            else {"status": 404, "code": "not_found", "message": "no such group"}
         )
         self.calls("group_or_raise", [group_id], refused)
         if refused is not None:
@@ -314,7 +316,7 @@ class MsgIds:
 
 
 def _api(e: ApiError) -> dict[str, Any]:
-    return {"status": e.status, "code": e.code}
+    return {"status": e.status, "code": e.code, "message": str(e)}
 
 
 class ServiceRun:
@@ -402,15 +404,18 @@ class ServiceRun:
         issued = now - (8 * DAY if how == "late" else 0) + (900 if how == "early" else 0)
         sign_policy, sign_group = policy, group
         if how == "old_round":
-            sign_policy = _canonical(
-                self.world["policies"][group]
-                | {
-                    "succession_round": int(
-                        self.world["policies"][group].get("succession_round", 0)
-                    )
-                    - 1
-                }
-            )
+            # The policy as it was a round ago, spelled as the core spells it:
+            # round 0 left out, and the withdrawals of that round unknown here.
+            older = dict(self.world["policies"][group])
+            older.pop("vote_seq", None)
+            round_ = int(older.get("succession_round", 0)) - 1
+            if round_ < 0:
+                how = "good"
+            elif round_ == 0:
+                older.pop("succession_round", None)
+            else:
+                older["succession_round"] = round_
+            sign_policy = _canonical(older)
         if how == "group":
             sign_group = self.g2 if group == self.g1 else self.g1
             sign_policy = self.policy(sign_group)
@@ -540,11 +545,13 @@ class ServiceRun:
         elif op == "purge":
             self.run(op, [self.engine.clock], lambda: self.in_tx(svc.purge))
         elif op == "world":
-            change = rng.choice(["ending", "quorum", "off", "admins"])
+            change = rng.choice(["ending", "quorum", "off", "admins", "withdrawn", "withdrawn"])
             g = self.world["policies"][self.g1]
             if change == "ending":
                 self.world["ending"][self.g1] = (
-                    None if self.world["ending"].get(self.g1) else {"status": 409, "code": "ending"}
+                    None
+                    if self.world["ending"].get(self.g1)
+                    else {"status": 409, "code": "ending", "message": "the group is ending"}
                 )
             elif change == "quorum":
                 g["succession"] = {"quorum": rng.choice([1, 2, 3])}
@@ -553,6 +560,13 @@ class ServiceRun:
                     del g["succession"]
                 else:
                     g["succession"] = {"quorum": 2}
+            elif change == "withdrawn":
+                # An admin withdrew its votes: its counter goes up, and every
+                # vote it signed before no longer counts.
+                who = rng.choice([a.identity for a in self.admins])
+                seq = dict(g.get("vote_seq", {}))
+                seq[who] = int(seq.get(who, 0)) + 1
+                g["vote_seq"] = seq
             else:
                 g["admins"] = sorted(
                     rng.sample(
@@ -565,6 +579,7 @@ class ServiceRun:
         """The round ends: the owner's present commit, or a succession."""
         p = self.world["policies"][group]
         p["succession_round"] = int(p.get("succession_round", 0)) + 1
+        p.pop("vote_seq", None)  # a new round starts every counter over
         if owner is not None:
             old = p["owner"]
             p["owner"] = owner
@@ -592,6 +607,7 @@ class ServiceRun:
         policy["owner"] = self.owner.identity
         policy["admins"] = sorted(p.identity for p in (self.me, a2, a3))
         policy["succession"] = {"quorum": 2}
+        self.bump(g1)  # a round of its own: nothing queued or due in it yet
         self.changed("reset")
         self.engine.clock += 8 * DAY
         self.run("purge", [self.engine.clock], lambda: self.in_tx(svc.purge))
