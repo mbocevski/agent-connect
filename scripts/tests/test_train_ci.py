@@ -205,3 +205,119 @@ def test_the_three_files_are_skipped_on_macos_and_nothing_else_is() -> None:
         if re.search(r"skipif\(\s*sys\.platform == \"darwin\"", path.read_text(encoding="utf-8"))
     )
     assert skipping == sorted(TRAIN_TESTS)
+
+
+# -- macOS: on train branches and main, and on a pull request no batch will take ------
+
+PLATFORMS = (WORKFLOWS / "platform-tests.yml").read_text(encoding="utf-8")
+NIGHTLY = (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8")
+LINUX_ONLY = '[{"name":"linux-arm64","os":"ubuntu-24.04-arm"}]'
+BOTH = '[{"name":"linux-arm64","os":"ubuntu-24.04-arm"},{"name":"macos-arm64","os":"macos-15"}]'
+
+
+def test_the_platform_workflow_runs_macos_unless_its_caller_says_not_to() -> None:
+    assert (
+        "on:\n  workflow_call:\n    inputs:\n      macos:\n"
+        "        type: boolean\n        default: true\n"
+    ) in PLATFORMS
+    assert (
+        f"        include: ${{{{ fromJSON(inputs.macos && '{BOTH}' || '{LINUX_ONLY}') }}}}\n"
+    ) in PLATFORMS
+    # Nothing else decides which platforms run.
+    assert PLATFORMS.count("macos-15") == 1
+    assert PLATFORMS.count("inputs.macos") == 1
+
+
+def test_the_nightly_runs_macos() -> None:
+    """It calls the workflow with nothing, and the default is to run it."""
+    job = NIGHTLY.split("\n  platforms:\n", 1)[1].split("\n\n", 1)[0]
+    assert job.strip() == "uses: ./.github/workflows/platform-tests.yml"
+
+
+# The four reasons a pull request's own run includes macOS; any other event does.
+MACOS = (
+    "github.event_name != 'pull_request'"
+    " || github.event.pull_request.user.type == 'Bot'"
+    " || github.event.pull_request.head.repo.full_name != github.repository"
+    " || needs.changes.outputs.platform_macos != 'false'"
+    " || needs.changes.outputs.macos_label != 'false'"
+)
+
+
+def test_ci_runs_macos_on_pushes_and_on_pull_requests_no_batch_will_take() -> None:
+    """A push is main or a train branch. A pull request gets macOS when a batch
+    refuses it (a bot's, a fork's, one that changes .github/) or when it carries
+    the `macos` label; every other one is tested on macOS by its batch's run."""
+    job = _job("platforms")
+    assert "    uses: ./.github/workflows/platform-tests.yml\n" in job
+    assert f"    with:\n      macos: ${{{{ {MACOS} }}}}\n" in job
+
+
+def test_macos_runs_when_either_answer_is_missing() -> None:
+    """Both are compared with 'false': an answer that is missing (the base
+    branch's classifier doesn't give one yet, a step that didn't run) is not a
+    reason to leave macOS out."""
+    assert "platform_macos == 'true'" not in CI
+    assert "macos_label == 'true'" not in CI
+    for name in ("platform_macos", "macos_label"):
+        assert CI.count(f"needs.changes.outputs.{name}") == 1, name
+
+
+def test_the_changes_job_gives_both_answers() -> None:
+    job = _job("changes")
+    assert "      platform_macos: ${{ steps.classify.outputs.platform_macos }}\n" in job
+    assert "      macos_label: ${{ steps.macos.outputs.label }}\n" in job
+    # A run of everything says so itself, without the classifier.
+    assert 'echo "platform_macos=true"' in job
+
+
+def test_the_label_is_read_when_the_run_starts_and_a_failure_to_read_it_runs_macos() -> None:
+    job = _job("changes")
+    step = job[job.index("      - id: macos\n") :]
+    assert "        if: github.event_name == 'pull_request'\n" in step
+    assert "gh api \"repos/$REPO/issues/$PR/labels\" --paginate --jq '.[].name'" in step
+    assert "grep -qxF macos" in step
+    # Three outcomes, and only one of them leaves macOS out.
+    assert step.count('echo "label=true"') == 2
+    assert step.count('echo "label=false"') == 1
+    assert "    permissions:\n      contents: read\n      pull-requests: read\n" in job
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize(
+    ("labels", "status", "expected"),
+    [
+        ("macos\nskip-docs\n", 0, "label=true"),
+        ("skip-docs\nmacos-later\nnot-macos\n", 0, "label=false"),
+        ("", 0, "label=false"),
+        ("", 1, "label=true"),
+        ("macos\n", 1, "label=true"),
+    ],
+)
+def test_the_label_step_as_it_runs(tmp_path: Path, labels: str, status: int, expected: str) -> None:
+    job = _job("changes")
+    step = job[job.index("      - id: macos\n") :]
+    match = re.search(r"^ {8}run: \|\n((?: {10}.*\n|\n)+)", step, flags=re.M)
+    assert match is not None
+    script = "\n".join(line[10:] for line in match.group(1).splitlines())
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "labels").write_text(labels, encoding="utf-8")
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!/bin/sh\ncat '{tmp_path / 'labels'}'\nexit {status}\n", encoding="utf-8")
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "GITHUB_OUTPUT": str(output),
+            "REPO": "o/r",
+            "PR": "7",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.read_text(encoding="utf-8").splitlines() == [expected]
