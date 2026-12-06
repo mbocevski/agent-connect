@@ -21,8 +21,8 @@
 //! distinct voters for the same owner replacement; with no `succession` in
 //! the policy there is none.
 //!
-//! Who commits: the daemon whose own vote completes the quorum commits at
-//! once. Another admin's daemon that sees a quorum commits only if no
+//! Who commits: the daemon whose own vote completes the quorum for the
+//! replacement it votes for commits at once. Another admin's daemon that sees a quorum commits only if no
 //! succession lands within a delay of 30 to 120 seconds, drawn per instance
 //! and round ([`commit_delay`]), and two that race are ordered by the relay.
 
@@ -429,7 +429,7 @@ impl Succession {
         keep(h, tx, group_id, &vote, &data)?;
         let reason = format!("for={}", vote.new_owner);
         h.audit(tx, group_id, who, "succession_vote", &reason)?;
-        on_quorum_change(h, tx, group_id, false)
+        on_quorum_change(h, tx, group_id, None)
     }
 }
 
@@ -511,6 +511,17 @@ pub fn quorum(
     tx: &mut dyn Tx,
     group_id: &str,
 ) -> Result<Option<Vec<VoteRow>>, StorageError> {
+    quorum_of(h, tx, group_id, None)
+}
+
+/// [`quorum`], counting only `pair`'s (`(old_owner, new_owner)`) when one is
+/// given.
+fn quorum_of(
+    h: &dyn SuccessionHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    pair: Option<(&str, &str)>,
+) -> Result<Option<Vec<VoteRow>>, StorageError> {
     let (_, policy) = policy(h, group_id)?;
     let Some(succession @ Json::Object(_)) = policy.get("succession") else {
         return Ok(None);
@@ -524,7 +535,10 @@ pub fn quorum(
             None => by_pair.push((pair, vec![row])),
         }
     }
-    for (_, votes) in by_pair {
+    for ((old, new), votes) in by_pair {
+        if pair.is_some_and(|(o, n)| (o, n) != (old.as_str(), new.as_str())) {
+            continue;
+        }
         let voters: BTreeSet<&str> = votes.iter().map(|v| v.voter.as_str()).collect();
         if i64::try_from(voters.len()).unwrap_or(i64::MAX) >= needed {
             return Ok(Some(votes));
@@ -540,14 +554,17 @@ fn on_quorum_change(
     h: &dyn SuccessionHost,
     tx: &mut dyn Tx,
     group_id: &str,
-    own: bool,
+    own: Option<(&str, &str)>,
 ) -> Result<(), StorageError> {
     let (_, policy) = policy(h, group_id)?;
     if !admin(&policy, &h.me()) || quorum(h, tx, group_id)?.is_none() {
         return Ok(());
     }
     let round = round_of(&policy)?;
-    if own {
+    // Only the quorum for the replacement this human voted for skips the
+    // delay, the old owner's window to show presence: a vote for one
+    // candidate never hurries another's succession.
+    if own.is_some() && quorum_of(h, tx, group_id, own)?.is_some() {
         queue(h, tx, group_id, round)
     } else {
         h.wake_groups();
@@ -776,7 +793,12 @@ pub fn vote(
         keep(h, tx, group_id, &vote, &data)?;
         let msg_id = h.msg_id();
         h.enqueue_app(tx, group_id, &inner, &msg_id)?;
-        on_quorum_change(h, tx, group_id, true)
+        on_quorum_change(
+            h,
+            tx,
+            group_id,
+            Some((vote.old_owner.as_str(), vote.new_owner.as_str())),
+        )
     })?;
     let n = |v: u64| i64::try_from(v).map_err(backend);
     Ok(object(vec![

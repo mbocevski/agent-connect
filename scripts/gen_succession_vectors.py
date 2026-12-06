@@ -627,16 +627,18 @@ class ServiceRun:
             )
         self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
         self.run("status", [g1], lambda: svc.status(g1))
+        # This daemon's own vote for another owner, while the quorum others
+        # reached waits out its delay: it doesn't hurry that succession (the
+        # timer wakes, nothing is queued), and it isn't among the voters the
+        # succession carries.
+        self.me.client._set_time_for_testing(self.engine.clock)
+        self.run("vote", [g1, a3.identity, None], lambda: svc.vote(g1, a3.identity, None))
         due = int(json.loads(self.store.kv_get(f"succession/due/{g1}") or "{}")["due"])
         for at in (due - 1, due):
             self.engine.clock = at
             self.run("tick", [at], lambda: None)
             self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
         self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
-        # This daemon's own vote for another owner: kept, but not among the
-        # voters the succession carried.
-        self.me.client._set_time_for_testing(self.engine.clock)
-        self.run("vote", [g1, a3.identity, None], lambda: svc.vote(g1, a3.identity, None))
         self.run("build_commit", [g1], lambda: self.in_tx(lambda: svc.build_commit(_gid(g1))))
         previous = dict(policy)
         self.bump(g1, owner=a2.identity)
