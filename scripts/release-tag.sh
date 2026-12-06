@@ -7,7 +7,8 @@
 #
 # Refuses unless: HEAD is origin/main with no local changes, the commit is the
 # release commit of the version (scripts/check_release_commit.py), the tag
-# doesn't exist, and the commit has a green nightly (scripts/check_nightly.py).
+# doesn't exist, `ci` passed on the commit (scripts/check_ci.py) and it has a
+# green nightly (scripts/check_nightly.py).
 # Then it makes the signed annotated tag, verifies the signature and pushes it.
 #
 # usage: scripts/release-tag.sh <version> [commit]   (version without the v, e.g. 0.1.0a6)
@@ -29,6 +30,7 @@ python3 "$here/check_release_commit.py" "$commit" "$version" || fail "$commit is
 git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null && fail "the tag $tag exists here"
 remote="$(git ls-remote --tags origin "refs/tags/$tag")" || fail "cannot list the tags on origin"
 [[ -z "$remote" ]] || fail "the tag $tag exists on origin"
+python3 "$here/check_ci.py" "$commit" || fail "ci has not passed on $commit"
 python3 "$here/check_nightly.py" "$commit" || fail "no green nightly for $commit"
 
 git tag -s "$tag" -m "AgentConnect $version" "$commit"

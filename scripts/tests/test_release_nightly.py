@@ -23,6 +23,7 @@ REPO = Path(__file__).resolve().parents[2]
 CHECK = REPO / "scripts" / "check_nightly.py"
 TAG = REPO / "scripts" / "release-tag.sh"
 RELEASE = REPO / "scripts" / "check_release_commit.py"
+CI = REPO / "scripts" / "check_ci.py"
 SECTION = REPO / "scripts" / "changelog-section.sh"
 CHECK_VERSION = REPO / "scripts" / "check_version.py"
 SET_VERSION = REPO / "scripts" / "set_version.py"
@@ -33,6 +34,7 @@ needs_tools = pytest.mark.skipif(
 )
 
 OLDER = "c" * 40
+HELD = "f" * 40
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
 replies = json.loads(os.environ["FAKE_REPLIES"])
@@ -84,6 +86,38 @@ def replies(
     if tagged is not None:
         out["git/ref/tags/v1.0.0"] = {"object": {"type": "tag", "sha": "d" * 40}}
         out[f"git/tags/{'d' * 40}"] = {"tagger": {"date": f"2026-01-{tagged}Z"}}
+    return out
+
+
+def ci_run(  # noqa: PLR0913
+    number: int,
+    sha: str,
+    conclusion: str | None = "success",
+    started: str = "02T03:00:00",
+    *,
+    event: str = "push",
+    source: int = 1,
+) -> dict[str, Any]:
+    return {
+        "id": number,
+        "head_sha": sha,
+        "event": event,
+        "status": "in_progress" if conclusion is None else "completed",
+        "conclusion": conclusion,
+        "created_at": f"2026-01-{started}Z",
+        "head_repository": {"id": source},
+        "repository": {"id": 1},
+        "html_url": f"https://example.test/ci/{number}",
+    }
+
+
+def ci_replies(sha: str, *runs: dict[str, Any], ci_ok: str = "success") -> dict[str, Any]:
+    out: dict[str, Any] = {
+        f"actions/workflows/ci.yml/runs?head_sha={sha}&per_page=100": {"workflow_runs": list(runs)},
+    }
+    for run in runs:
+        jobs = [{"name": "lint", "conclusion": "success"}, {"name": "ci-ok", "conclusion": ci_ok}]
+        out[f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100"] = {"jobs": jobs}
     return out
 
 
@@ -355,7 +389,7 @@ class Checkout:
         self.origin = tmp_path / "origin.git"
         scripts = self.work / "scripts"
         scripts.mkdir(parents=True)
-        for script in (CHECK, TAG, RELEASE, SECTION, CHECK_VERSION, SET_VERSION):
+        for script in (CHECK, TAG, RELEASE, CI, SECTION, CHECK_VERSION, SET_VERSION):
             shutil.copy2(script, scripts / script.name)
         signer = tmp_path / "signer"
         signer.write_text(
@@ -462,13 +496,20 @@ class Checkout:
         ).stdout.strip()
 
     def tag(
-        self, version: str = "1.0.0", conclusion: str = "success", *, ref: str = "", **env: str
+        self,
+        version: str = "1.0.0",
+        conclusion: str = "success",
+        *,
+        ref: str = "",
+        ci: list[dict[str, Any]] | None = None,
+        **env: str,
     ) -> subprocess.CompletedProcess[str]:
         run = run_of(1, self.head, conclusion, "02T03:00:00")
         target = ref or self.git("rev-parse", "HEAD")
         found = replies(run, head=self.head, base=self.base)
         if target != self.head:
             found[f"commits/{target}"] = commit(target, self.head)
+        found |= ci_replies(target, *([ci_run(7, target)] if ci is None else ci))
         full = fake_gh(self.tmp, found)
         full |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **env}
         return subprocess.run(
@@ -535,6 +576,77 @@ def test_a_tag_whose_signature_fails_is_removed_and_not_pushed(tmp_path: Path) -
     repo = Checkout(tmp_path)
     out = repo.tag(FAKE_BAD_SIGNATURE="1")
     assert out.returncode != 0
+    assert repo.tags() == ("", "")
+
+
+# -- ci on the release commit -------------------------------------------------
+
+
+def check_ci(tmp_path: Path, found: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+    found = {f"commits/{HELD}": {"sha": HELD}, **found}
+    return subprocess.run(
+        [sys.executable, str(CI), HELD],
+        env=fake_gh(tmp_path, found),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
+def test_ci_passed_on_the_commit(tmp_path: Path, event: str) -> None:
+    out = check_ci(tmp_path, ci_replies(HELD, ci_run(1, HELD, event=event)))
+    assert out.returncode == 0, out.stderr
+    assert "https://example.test/ci/1" in out.stdout
+
+
+@pytest.mark.parametrize(
+    ("runs", "reason"),
+    [
+        ([], "no ci run"),
+        ([ci_run(1, HELD, "failure")], "did not succeed (failure)"),
+        ([ci_run(1, HELD, "cancelled")], "did not succeed (cancelled)"),
+        ([ci_run(1, HELD, None)], "has not finished"),
+        # A pull request's run, another repository's and another commit's don't count.
+        ([ci_run(1, HELD, event="pull_request")], "no ci run"),
+        ([ci_run(1, HELD, source=2)], "no ci run"),
+        ([ci_run(1, OLDER)], "no ci run"),
+        # The latest run decides, whatever passed before it.
+        (
+            [ci_run(1, HELD), ci_run(2, HELD, "failure", "03T03:00:00")],
+            "did not succeed (failure)",
+        ),
+        ([ci_run(1, HELD), ci_run(2, HELD, None, "03T03:00:00")], "has not finished"),
+    ],
+)
+def test_ci_that_didnt_pass_on_the_commit_is_refused(
+    tmp_path: Path, runs: list[dict[str, Any]], reason: str
+) -> None:
+    out = check_ci(tmp_path, ci_replies(HELD, *runs))
+    assert out.returncode == 1
+    assert reason in out.stderr
+
+
+def test_a_later_success_clears_a_failed_ci_run(tmp_path: Path) -> None:
+    runs = (ci_run(1, HELD, "failure"), ci_run(2, HELD, "success", "03T03:00:00"))
+    assert check_ci(tmp_path, ci_replies(HELD, *runs)).returncode == 0
+
+
+def test_a_successful_run_without_ci_ok_is_refused(tmp_path: Path) -> None:
+    out = check_ci(tmp_path, ci_replies(HELD, ci_run(1, HELD), ci_ok="skipped"))
+    assert out.returncode == 1
+    assert "no successful ci-ok" in out.stderr
+
+
+@needs_tools
+@pytest.mark.parametrize("conclusion", ["failure", None])
+def test_release_tag_refuses_without_ci_on_the_commit(
+    tmp_path: Path, conclusion: str | None
+) -> None:
+    repo = Checkout(tmp_path)
+    out = repo.tag(ci=[ci_run(7, repo.head, conclusion)])
+    assert out.returncode == 1
+    assert "ci has not passed" in out.stderr
     assert repo.tags() == ("", "")
 
 
@@ -621,6 +733,9 @@ def test_release_yml_gates_publishing_runs_on_the_nightly() -> None:
     release = release.split("- name: A green nightly")[0]
     assert "if: steps.v.outputs.publish == 'true'" in release
     assert 'check_release_commit.py "$GITHUB_SHA" "$VERSION"' in release
+    ci = version.split("- name: ci passed on the release commit")[1].split("- name:")[0]
+    assert "if: steps.v.outputs.publish == 'true'" in ci
+    assert 'check_ci.py "$GITHUB_SHA"' in ci
     # It places the commit on main's history, so it needs that history.
     assert "fetch-depth: 0" in version
     # Only this job reads the Actions API for it, and everything builds on it.
