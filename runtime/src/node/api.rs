@@ -116,6 +116,15 @@ impl From<crate::floor::register::GrantError> for Stop {
     }
 }
 
+impl From<crate::succession::SuccessionError> for Stop {
+    fn from(e: crate::succession::SuccessionError) -> Self {
+        match e {
+            crate::succession::SuccessionError::Api(e) => Self::Refused(e),
+            crate::succession::SuccessionError::Storage(e) => Self::Storage(e),
+        }
+    }
+}
+
 impl From<crate::introductions::IntroductionError> for Stop {
     fn from(e: crate::introductions::IntroductionError) -> Self {
         match e {

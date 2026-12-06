@@ -5,9 +5,9 @@
 //! Python's after every call. The Python side is
 //! `daemon/tests/test_api_vectors.py`.
 //!
-//! The introduce route waits for the groups' port (porter2): it answers
-//! `501 not_ported` here where the Python refused, and leaves every table
-//! as it was.
+//! The introduce route and the succession's vote, withdrawal and present
+//! commit wait for the groups' port (porter2): they answer `501 not_ported`
+//! here where the Python answered, and leave every table as it was.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -297,6 +297,25 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                 };
                 let caller = node.admit(Some(&presented), access, peer).unwrap();
                 node.grant_floor(&caller, s("group_id"), a["holder"].as_str())
+            }
+            "succession" => node.succession_status(&human, s("group_id")),
+            op @ ("succession_vote" | "succession_withdraw" | "succession_present") => {
+                let got = match op {
+                    "succession_vote" => node.succession_vote(
+                        &human,
+                        s("group_id"),
+                        s("new_owner"),
+                        a["old_owner"].as_str(),
+                    ),
+                    "succession_withdraw" => node.succession_withdraw(&human, s("group_id")),
+                    _ => node.succession_present(&human, s("group_id")),
+                };
+                // The groups' port first (`_refuse_if_ending`): refused
+                // before anything, and nothing written.
+                let e = got.expect_err("the succession's writes wait for the groups' port");
+                assert_eq!((e.status, e.code.as_str()), (501, "not_ported"), "step {i}");
+                assert_eq!(store_tables(&node), before, "step {i}: nothing kept");
+                continue;
             }
             "introduce" => {
                 let asker = if s("origin") == "human" {

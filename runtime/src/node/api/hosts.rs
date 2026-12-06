@@ -589,6 +589,191 @@ impl<T: Transport + 'static, M: Timer + 'static> floor::Host for FloorNode<'_, '
     }
 }
 
+/// The groups' port (`Engine._refuse_if_ending`, `Freshness`).
+pub(super) const GROUPS: &str = "groups: porter2";
+
+/// The succession routes' host over a route's transaction.
+pub(super) struct SuccessionNode<'h, 'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    host: &'h ApiHost<'b, 'a, T, M>,
+}
+
+impl<'h, 'b, 'a, T: Transport + 'static, M: Timer + 'static> SuccessionNode<'h, 'b, 'a, T, M> {
+    pub(super) fn new(host: &'h ApiHost<'b, 'a, T, M>) -> Self {
+        Self { host }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHost
+    for SuccessionNode<'_, '_, '_, T, M>
+{
+    fn now(&self) -> i64 {
+        self.host.t.now_secs()
+    }
+
+    fn me(&self) -> String {
+        self.host.t.node.me()
+    }
+
+    fn instance_id_hex(&self) -> String {
+        format!("{:016x}", self.host.t.node.instance().instance_id())
+    }
+
+    fn policy(&self, group_id: &str) -> Result<Vec<u8>, StorageError> {
+        let raw = agentconnect_core::encoding::b64_decode(group_id, "group_id")
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let databases = self
+            .host
+            .t
+            .node
+            .databases()
+            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let core = |e: agentconnect_core::Error| StorageError::Backend(e.to_string());
+        let group = client
+            .load_group(&raw)
+            .map_err(core)?
+            .ok_or_else(|| core(agentconnect_core::Error::Malformed("unknown group id")))?;
+        group.policy().and_then(|p| p.to_json()).map_err(core)
+    }
+
+    fn audit(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        sender: &str,
+        decision: &str,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        policy::audit_add(
+            tx,
+            &AuditRow {
+                group_id,
+                at: self.host.t.now_secs(),
+                direction: "in",
+                sender,
+                msg_id: "",
+                kind: crate::succession::KIND,
+                size: 0,
+                decision,
+                reason,
+            },
+            audit_keep(self.host.t.node),
+        )
+    }
+
+    /// Recorded in the route's transaction and handed on once it commits.
+    fn told(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        kind: &str,
+        cause: &str,
+        data: &Json,
+    ) -> Result<Option<Json>, StorageError> {
+        self.host
+            .t
+            .emit_with(tx, Some(group_id), kind, Some(cause), data)
+            .map_err(failure)?;
+        Ok(None)
+    }
+
+    fn notify_soon(&self, _events: Vec<Json>) {}
+
+    fn emit(&self, group_id: &str, kind: &str, data: &Json) -> Result<(), StorageError> {
+        self.host
+            .t
+            .emit(Some(group_id), kind, None, data)
+            .map_err(failure)
+    }
+
+    /// A hint to look again, not state: the group timer is the groups'
+    /// port's (porter2), and it checks every group when it starts.
+    fn wake_groups(&self) {}
+
+    fn enqueue_commit(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        intent: &Json,
+    ) -> Result<(), StorageError> {
+        ConnectionsHost::enqueue_commit(self.host, tx, group_id, intent)
+    }
+
+    /// A seam ([`SEND`]): reached only past `refuse_if_ending` and `inner`.
+    fn enqueue_app(
+        &self,
+        _tx: &mut dyn Tx,
+        _group_id: &str,
+        _inner: &Json,
+        _msg_id: &str,
+    ) -> Result<(), StorageError> {
+        Err(self.host.hit(SEND))
+    }
+
+    /// A seam ([`SEND`]): reached only past `refuse_if_ending`.
+    fn msg_id(&self) -> String {
+        let _ = self.host.hit(SEND);
+        String::new()
+    }
+
+    /// A seam ([`SEND`]): `Engine.inner`.
+    fn inner(&self, _kind: &str, _body: &Json, _to: &[String], _origin: &str, _hop: i64) -> Json {
+        let _ = self.host.hit(SEND);
+        Json::Null
+    }
+
+    /// A seam ([`GROUPS`]): `Engine._refuse_if_ending`.
+    fn refuse_if_ending(&self, _group_id: &str) -> Result<(), crate::errors::ApiError> {
+        let _ = self.host.hit(GROUPS);
+        Err(crate::errors::ApiError::new(501, "not_ported", GROUPS))
+    }
+
+    /// `Engine._group_or_raise`: the group, active.
+    fn group_or_raise(&self, group_id: &str) -> Result<(), crate::errors::ApiError> {
+        let active = self
+            .host
+            .t
+            .stored(|tx| crate::store::groups::get(tx, group_id))
+            .map(|g| g.is_some_and(|g| g.status == "active"));
+        match active {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(crate::errors::ApiError::new(
+                404,
+                "not_found",
+                "no such active group",
+            )),
+            Err(_) => Err(crate::errors::ApiError::new(
+                500,
+                "internal",
+                "internal error",
+            )),
+        }
+    }
+
+    /// A seam ([`SEND`]): reached only past `refuse_if_ending`.
+    fn sign_vote(
+        &self,
+        _policy: &[u8],
+        _group_id: &[u8],
+        _new_owner: &str,
+        _issued_at: u64,
+        _lifetime_secs: u64,
+    ) -> Result<Vec<u8>, String> {
+        let _ = self.host.hit(SEND);
+        Err(format!("not_ported: {SEND}"))
+    }
+
+    fn transaction(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        ConnectionsHost::transaction(self.host, f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

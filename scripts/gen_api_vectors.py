@@ -317,6 +317,20 @@ class TrustRun:
             )
         await self.connections(group)
         await _more_connections(self, group)
+        # Succession: the status of a group, and of one there isn't; the
+        # human's vote, withdrawal and present commit.
+        succession = self.engine.succession
+        for gid in (group, "CCCCCCCCCCCCCCCCCCCCCA"):
+            await self.call("succession", {"group_id": gid}, lambda g=gid: succession.status(g))
+        others = {"group_id": group, "new_owner": _who("peer"), "old_owner": None}
+        await self.call(
+            "succession_vote", others, lambda: succession.vote(group, _who("peer"), None)
+        )
+        for op, f in (
+            ("succession_withdraw", succession.withdraw),
+            ("succession_present", succession.present),
+        ):
+            await self.call(op, {"group_id": group}, lambda f=f: {"status": f(group)})
         # The floor: a group whose floor isn't moderated, one the store has
         # and the core doesn't, and one there isn't, granted by the human and
         # by the agent.

@@ -17,10 +17,11 @@ use super::super::Node;
 use super::super::introductions::IntroHost;
 use super::Caller;
 use super::Stop;
-use super::hosts::{ApiHost, FloorNode, RulesNode};
+use super::hosts::{ApiHost, FloorNode, RulesNode, SuccessionNode};
 use crate::emit::Recording as _;
 use crate::floor::register as floor;
 use crate::platform::StorageError;
+use crate::succession;
 
 /// A rule as the routes show it (`Store._rule`): its columns, its caps and
 /// fields as JSON.
@@ -354,4 +355,66 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             (answer, host.seam())
         })
     }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `GET /v0/groups/{gid}/succession` (`SuccessionService.status`).
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn succession_status(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.succession_route(|h| succession::status(human, h, group_id))
+    }
+
+    /// `POST /v0/groups/{gid}/succession/vote` (`SuccessionService.vote`).
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn succession_vote(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        new_owner: &str,
+        old_owner: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        self.succession_route(|h| succession::vote(human, h, group_id, new_owner, old_owner))
+    }
+
+    /// `POST /v0/groups/{gid}/succession/withdraw`
+    /// (`SuccessionService.withdraw`): `{status}`.
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn succession_withdraw(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.succession_route(|h| succession::withdraw(human, h, group_id).map(status))
+    }
+
+    /// `POST /v0/groups/{gid}/succession/present`
+    /// (`SuccessionService.present`): `{status}`.
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn succession_present(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.succession_route(|h| succession::present(human, h, group_id).map(status))
+    }
+
+    fn succession_route(
+        &self,
+        f: impl FnOnce(&SuccessionNode<'_, '_, '_, T, M>) -> Result<Json, succession::SuccessionError>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = f(&SuccessionNode::new(&host)).map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+}
+
+/// `{"status": …}`, as the Python routes answer a commit's.
+fn status(s: String) -> Json {
+    Json::Object(vec![("status".into(), Json::String(s))])
 }
