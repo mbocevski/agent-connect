@@ -1653,14 +1653,20 @@ class Store:
                 (key, key, key),
             )
 
+    #: An invite's final statuses: its secret went at the transition.
+    ENDED_INVITES = ("revoked", "expired", "exhausted")
+
     def delete_group_data(self, group_id: str) -> None:
         """Forget a group's members, cards, safety settings, held messages,
-        succession votes, join approvals and per-group keys
-        (:data:`GROUP_KEYS`); its held
-        inbox rows are dropped. Audit rows, transcript entries and the ended
-        connections rules made stay until their retention ends (the human's
-        ``approvals list``), and so do the approvals those connections name;
-        a connection still live goes with the group."""
+        succession votes, join approvals, ended invites with their join
+        requests, this instance's finished joins of it and per-group keys
+        (:data:`GROUP_KEYS`); its held inbox rows are dropped. An open or
+        revoking invite stays until it is revoked at the relay, which
+        forgets its secret (:meth:`forget_ended_invite`). Audit rows,
+        transcript entries and the ended connections rules made stay until
+        their retention ends (the human's ``approvals list``), and so do the
+        approvals those connections name; a connection still live goes with
+        the group."""
         with self.tx() as db:
             db.execute(
                 "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",
@@ -1697,7 +1703,23 @@ class Store:
                 "AND request_id NOT IN (SELECT request_id FROM auto_connections)",
                 (group_id,),
             )
+            ended = "SELECT invite_id FROM invites WHERE group_id = ? AND status IN (?, ?, ?)"
+            args = (group_id, *self.ENDED_INVITES)
+            db.execute(f"DELETE FROM join_ledger WHERE invite_id IN ({ended})", args)  # noqa: S608
+            db.execute(f"DELETE FROM invites WHERE invite_id IN ({ended})", args)  # noqa: S608
+            for (invite_id,) in db.execute(
+                "SELECT invite_id FROM joins WHERE group_id = ?", (group_id,)
+            ).fetchall():
+                db.execute("DELETE FROM kv WHERE key = ?", (f"join_closed/{invite_id}",))
+            db.execute("DELETE FROM joins WHERE group_id = ?", (group_id,))
             self._delete_group_keys(group_id, self.GROUP_KEYS)
+
+    def forget_ended_invite(self, invite_id: str) -> None:
+        """Forget an invite of a group that is gone, once it can't be used:
+        revoked at the relay, or expired. Its join requests go with it."""
+        with self.tx() as db:
+            db.execute("DELETE FROM join_ledger WHERE invite_id = ?", (invite_id,))
+            db.execute("DELETE FROM invites WHERE invite_id = ?", (invite_id,))
 
     # -- safety policy (agentconnect.policy) ----------------------------------
 
