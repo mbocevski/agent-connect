@@ -28,7 +28,6 @@ use crate::store::policy::{self, AuditKeep, AuditRow};
 use crate::store::trust::AutoConnection;
 use crate::store::{invites, knocks, kv, members, outbox};
 use crate::trust::Introduced;
-use crate::violations::MAX_AUDIT_ROWS;
 
 /// The knock service's (`Knocks.add_failed`): ending a knock's approval
 /// before its Add builds its group's deletion and tells the human.
@@ -48,15 +47,11 @@ fn limit<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>, name: &s
     node.policy_limit(name)
 }
 
-/// The audit's limits, as `Safety.audit` passes them.
+/// The audit's limits ([`Node::audit_keep`]).
 pub(in crate::node) fn audit_keep<T: Transport + 'static, M: Timer + 'static>(
     node: &Node<T, M>,
 ) -> AuditKeep {
-    AuditKeep {
-        total: Some(MAX_AUDIT_ROWS),
-        group: Some(limit(node, "audit_max_rows_per_group")),
-        sender: Some(limit(node, "audit_max_rows_per_sender")),
-    }
+    node.audit_keep()
 }
 
 /// The connection and revoke paths' host over a route's transaction.

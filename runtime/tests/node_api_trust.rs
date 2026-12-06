@@ -30,9 +30,11 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::rules::DisableOptions;
+use agentconnect_runtime::store::policy::AuditKeep;
 use agentconnect_runtime::tokens::{
     API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE,
 };
+use agentconnect_runtime::violations::MAX_AUDIT_ROWS;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -53,7 +55,9 @@ const TABLES: [(&str, &str); 8] = [
     ("outbox", "SELECT * FROM outbox ORDER BY seq"),
     (
         "events",
-        "SELECT seq, group_id, type, data, at, notified FROM events ORDER BY seq",
+        "SELECT seq, group_id, type, data, at, \
+         CASE WHEN type = 'rule_changed' THEN NULL ELSE event_id END, notified \
+         FROM events ORDER BY seq",
     ),
     ("audit", "SELECT * FROM audit ORDER BY rowid"),
     (
@@ -174,8 +178,18 @@ fn refusal(e: &ApiError) -> Value {
     json!({"status": e.status, "code": e.code, "message": e.message})
 }
 
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 fn sql_value(v: &Value) -> SqlValue {
     match v {
+        Value::Object(o) if o.contains_key("hex") => {
+            SqlValue::Blob(unhex(o["hex"].as_str().unwrap()))
+        }
         Value::Null => SqlValue::Null,
         Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
         Value::String(s) => SqlValue::Text(s.clone()),
@@ -214,6 +228,7 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
         let s = |k: &str| a[k].as_str().unwrap();
         let flag = |k: &str| a[k].as_bool().unwrap();
         let before = store_tables(&node);
+        let wakes = node.delivery_wakes();
         let got = match step["op"].as_str().unwrap() {
             "isolation" => {
                 // Off is where the node starts; on, once, as the start-up
@@ -221,7 +236,7 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                 if flag("rules_active") {
                     node.set_isolation(Isolation {
                         rules_active: true,
-                        serves_restricted: false,
+                        serves_restricted: flag("serves_restricted"),
                     })
                     .unwrap();
                 }
@@ -304,6 +319,16 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
             "step {i}: {}",
             step["op"]
         );
+        // A route that queued something for the relay wakes the sender once
+        // it commits (`Engine._enqueue`).
+        let rows = |t: &Value| t["outbox"].as_array().unwrap().len();
+        let queued = rows(&now) > rows(&before);
+        assert_eq!(
+            node.delivery_wakes() > wakes,
+            queued,
+            "step {i}: {}",
+            step["op"]
+        );
         // A refusal keeps nothing.
         if step.get("error").is_some() {
             assert_eq!(now, before, "step {i}: a refusal keeps nothing");
@@ -331,6 +356,24 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
         node.set_isolation(Isolation::default()),
         Err(IsolationSet),
         "the isolation is set once"
+    );
+    // The audit rows are written with the limits Safety.audit passes.
+    let limits = Config::from_tables(
+        &serde_json::Map::new(),
+        false,
+        Path::new("/c/config.toml"),
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .policy_limits;
+    let limit = |name: &str| limits.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+    assert_eq!(
+        node.audit_keep(),
+        AuditKeep {
+            total: Some(MAX_AUDIT_ROWS),
+            group: limit("audit_max_rows_per_group"),
+            sender: limit("audit_max_rows_per_sender"),
+        }
     );
     node.stop().await;
 }
@@ -442,6 +485,12 @@ macro_rules! human {
 /// knock service's work, so the route waits for it.
 #[tokio::test]
 async fn a_knock_to_fail_rolls_the_rule_route_back() {
+    for status in ["auto", "approving"] {
+        a_knock_to_fail(status).await;
+    }
+}
+
+async fn a_knock_to_fail(status: &str) {
     let (_dir, node, token, _group) = opened_with_rules();
     run_sql(
         &node,
@@ -451,12 +500,13 @@ async fn a_knock_to_fail_rolls_the_rule_route_back() {
                 "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, \
                  identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, rule) \
                  VALUES ('req-k', 'knock-k', 'door', 'directory.example.org', 'n', ?, 'mb-k', \
-                 'kp', ?, ?, ?, 'auto', 'pinned')",
+                 'kp', ?, ?, ?, ?, 'pinned')",
                 vec![
                     txt(PEER),
                     SqlValue::Integer(START),
                     SqlValue::Integer(START + 600),
                     SqlValue::Integer(START),
+                    txt(status),
                 ],
             ),
         ],
@@ -545,6 +595,32 @@ async fn a_listing_to_withdraw_is_refused_once_the_rule_is_off() {
     let answer = Value::from(&node.trust_rule_disable(&human, "door", withdraw).unwrap());
     assert_eq!(answer["enabled"], json!(false));
     assert_eq!(answer["withdrawal"], Value::Null);
+    // Another listing published here, not the rule's: no withdrawal either.
+    run_sql(
+        &node,
+        &[
+            (
+                "UPDATE trust_rules SET enabled = 1 WHERE name = 'door'",
+                vec![],
+            ),
+            (
+                "INSERT INTO listings (directory, name, state, content, token, \
+                 token_expires_at, created_at, updated_at) \
+                 VALUES ('directory.example.org', 'another', 'published', '{}', ?, ?, ?, ?)",
+                vec![
+                    txt(&b64(&Rng::for_test("node-api-trust/another")
+                        .array::<16>()
+                        .unwrap())),
+                    SqlValue::Integer(START + 86_400),
+                    SqlValue::Integer(START),
+                    SqlValue::Integer(START),
+                ],
+            ),
+        ],
+    );
+    let answer = Value::from(&node.trust_rule_disable(&human, "door", withdraw).unwrap());
+    assert_eq!(answer["withdrawal"], Value::Null);
+    run_sql(&node, &[("DELETE FROM listings", vec![])]);
     // Its listing published here: still disabled, and said to be published.
     let listing_token = b64(&Rng::for_test("node-api-trust/listing")
         .array::<16>()
@@ -578,5 +654,47 @@ async fn a_listing_to_withdraw_is_refused_once_the_rule_is_off() {
         "{e:?}"
     );
     assert_eq!(enabled(&node), SqlValue::Integer(0), "the rule is off");
+    node.stop().await;
+}
+
+/// While another connection in the group is still ending, abandoning one
+/// keeps the held card back: nothing for the send path, so it answers.
+#[tokio::test]
+async fn a_held_card_stays_while_another_connection_ends() {
+    let (_dir, node, token, group) = opened_with_rules();
+    let mut setup = vec![rule_row("pinned", "pinned", r#"{"entries": []}"#)];
+    setup.extend(connection(&group, Some("revoked")));
+    setup.push((
+        "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+         rule_hash, approved_at, mailbox_id, ending, instances) \
+         VALUES (?, 'ac:v0:still', 'pinned', 'pin', 'knock', 'req-2', 'h2', ?, 'mb-2', \
+         'revoked', '[]')",
+        vec![txt(&group), SqlValue::Integer(START)],
+    ));
+    setup.push((
+        "INSERT INTO kv (key, value) VALUES (?, '1')",
+        vec![txt(&format!("card_held/{group}"))],
+    ));
+    run_sql(&node, &setup);
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let answer = node
+        .trust_revoke(&human, &group, Some(PEER), false, true)
+        .unwrap();
+    assert_eq!(Value::from(&answer)["status"], json!("abandoned"));
+    let held = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT 1 FROM kv WHERE key = ?",
+                &[txt(&format!("card_held/{group}"))],
+            )
+        })
+        .unwrap();
+    assert_eq!(held.len(), 1, "the card stays held");
     node.stop().await;
 }

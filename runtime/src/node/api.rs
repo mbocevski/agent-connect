@@ -151,6 +151,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.isolation.set(isolation).map_err(|_| IsolationSet)
     }
 
+    /// The audit's limits the node's hosts write with, as `Safety.audit`
+    /// passes them: all rows of a class, and the config's per group and per
+    /// sender.
+    #[must_use]
+    pub fn audit_keep(&self) -> crate::store::policy::AuditKeep {
+        crate::store::policy::AuditKeep {
+            total: Some(crate::violations::MAX_AUDIT_ROWS),
+            group: Some(self.policy_limit("audit_max_rows_per_group")),
+            sender: Some(self.policy_limit("audit_max_rows_per_sender")),
+        }
+    }
+
     /// A limit of the config's policy (`Config::policy_limits`).
     pub(crate) fn policy_limit(&self, name: &str) -> i64 {
         let value = self

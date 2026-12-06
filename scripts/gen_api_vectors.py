@@ -164,16 +164,21 @@ def _rules() -> dict[str, Any]:
             store.close()
 
 
-# The rows of the tables the trust routes write, each in its order. Each
-# event's id is the runtime's random draw, so the vectors leave it out and
-# the replay checks they are distinct.
+# The rows of the tables the trust routes write, each in its order. An
+# event's id comes from its cause, except a rule change's, which is the
+# runtime's random draw: the vectors leave that one out, and the replay
+# checks the ids are distinct.
 TRUST_TABLES = {
     "trust_rules": "SELECT * FROM trust_rules ORDER BY name",
     "auto_connections": "SELECT * FROM auto_connections ORDER BY group_id, identity",
     "rule_uses": "SELECT * FROM rule_uses ORDER BY rowid",
     "introductions": "SELECT * FROM introductions ORDER BY intro_id",
     "outbox": "SELECT * FROM outbox ORDER BY seq",
-    "events": "SELECT seq, group_id, type, data, at, notified FROM events ORDER BY seq",
+    "events": (
+        "SELECT seq, group_id, type, data, at, "
+        "CASE WHEN type = 'rule_changed' THEN NULL ELSE event_id END, notified "
+        "FROM events ORDER BY seq"
+    ),
     "audit": "SELECT * FROM audit ORDER BY rowid",
     "kv": "SELECT * FROM kv WHERE key LIKE 'rules/%' OR key LIKE 'introductions/%' ORDER BY key",
 }
@@ -203,13 +208,16 @@ class TrustRun:
 
     def isolation(self, rules_active: bool) -> None:
         self.engine.rules.gate = PeerGate(enabled=rules_active, config_locked=rules_active)
-        self.steps.append({"op": "isolation", "args": {"rules_active": rules_active}})
+        self.steps.append(
+            {"op": "isolation", "args": {"rules_active": rules_active, "serves_restricted": False}}
+        )
 
     def sql(self, statements: list[list[Any]]) -> None:
         """Rows both sides write before the next call."""
         with self.engine.store.tx():
             for q, params in statements:
-                self.engine.store._db.execute(q, params)
+                values = [bytes.fromhex(v["hex"]) if isinstance(v, dict) else v for v in params]
+                self.engine.store._db.execute(q, values)
         self.steps.append({"op": "sql", "args": statements})
 
     async def call(self, op: str, args: dict[str, Any], f: Any) -> Any:
@@ -310,6 +318,7 @@ class TrustRun:
                 lambda g=gid, o=origin: intros.introduce(g, introduced, origin=o),
             )
         await self.connections(group)
+        await _more_connections(self, group)
 
     async def connections(self, group: str) -> None:
         """A peer a rule let into the fixture's group by a knock, and another
@@ -420,6 +429,164 @@ class TrustRun:
             lambda: revoke(group, peer, False, True),
         )
         await self.call("connections", {}, connections)
+
+
+def _who(label: str) -> str:
+    digest = hashlib.sha256(f"agentconnect/test/api/{label}".encode()).digest()
+    return "ac:v0:" + base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+async def _more_connections(run: TrustRun, group: str) -> None:
+    """The second part of the connections' story, each row in a shape a
+    path of its own reads: a connection kept before its mailbox was (its
+    knock's mailbox stands in), a join waiting on a pinned-only invite, a
+    stranger in a restricted tier's group the joiner introduced, and an
+    unused introduction from the joiner. Revoked twice, abandoned while its
+    removal is built, voided through its introducer, and ended with its
+    rule."""
+    rules, engine = run.engine.rules, run.engine
+
+    def connections() -> Any:
+        live = [c for c in engine.automatic() if c["state"] != "ended"]
+        return {"connections": live}
+
+    old, joiner, stranger, fifth = _who("old"), _who("joiner"), _who("stranger"), _who("fifth")
+    tier = "BBBBBBBBBBBBBBBBBBBBBA"
+    columns = (
+        "group_id, identity, rule, anchor, via, request_id, rule_hash, approved_at, "
+        "mailbox_id, introducer"
+    )
+    insert = f"INSERT INTO auto_connections ({columns}) VALUES ({', '.join('?' * 10)})"  # noqa: S608
+    member = "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, 'member', ?)"
+    sig_key = hashlib.sha256(b"agentconnect/test/api/joiner-key").digest()
+    run.sql(
+        [
+            [
+                "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, "
+                "last_own_commit_at, tier) VALUES (?, 'tier', 'p', 'a', 'active', ?, ?, 1)",
+                [tier, START, START],
+            ],
+            [member, [group, old, '[{"instance_id": "0b1c2d3e4f506172", "mailbox_id": "mb-old"}]']],
+            [member, [group, fifth, '[{"instance_id": "1c2d3e4f50617283", "mailbox_id": "mb-5"}]']],
+            [
+                member,
+                [tier, stranger, '[{"instance_id": "2d3e4f5061728394", "mailbox_id": "mb-s"}]'],
+            ],
+            [
+                "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, "
+                "identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status) "
+                "VALUES ('req-old', 'knock-old', 'door', 'directory.example.org', 'n', ?, "
+                "'mb-old', 'kp', ?, ?, ?, 'added')",
+                [old, START, START + 600, START],
+            ],
+            [
+                "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, "
+                "pinned_only) VALUES ('inv-1', ?, ?, 1, ?, 1)",
+                [group, START + 86_400, START],
+            ],
+            [
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, "
+                "display_name, mailbox_id, received_at, status, instance_id) "
+                "VALUES ('req-join', 'inv-1', ?, '{}', ?, 'j', 'mb-j', ?, 'pending', "
+                "'3e4f506172839405')",
+                [group, joiner, START],
+            ],
+            [
+                "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, "
+                "introduced, issued_at, expires_at, origin, object, sig_key, received_at, "
+                "status) VALUES ('intro-1', ?, ?, '3e4f506172839405', ?, ?, ?, 'human', ?, ?, "
+                "?, 'unused')",
+                [
+                    group,
+                    joiner,
+                    _who("introduced"),
+                    START,
+                    START + 3600,
+                    {"hex": b"{}".hex()},
+                    {"hex": sig_key.hex()},
+                    START,
+                ],
+            ],
+            [
+                "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, "
+                "introduced, issued_at, expires_at, origin, object, sig_key, received_at, "
+                "status) VALUES ('intro-2', ?, ?, '3e4f506172839405', ?, ?, ?, 'human', ?, ?, "
+                "?, 'unused')",
+                [
+                    tier,
+                    joiner,
+                    _who("introduced-too"),
+                    START,
+                    START + 3600,
+                    {"hex": b"{}".hex()},
+                    {"hex": sig_key.hex()},
+                    START,
+                ],
+            ],
+            [insert, [group, old, "pinned", "pin", "knock", "req-old", "h3", START, None, None]],
+            [insert, [group, joiner, "pinned", "pin", "join", "req-join", "h4", START, None, None]],
+            [insert, [group, fifth, "pinned", "pin", "knock", "req-5", "h5", START, "mb-5", None]],
+            [
+                insert,
+                [
+                    tier,
+                    stranger,
+                    "intro",
+                    "introduced",
+                    "knock",
+                    "req-s",
+                    "h6",
+                    START,
+                    "mb-s",
+                    joiner,
+                ],
+            ],
+        ]
+    )
+    await run.call("connections", {}, connections)
+
+    def revoke(group_id: str, identity: str, abandon: bool) -> Any:
+        return rules.revoke(group_id, identity, all_instances=False, abandon=abandon)
+
+    for identity, abandon in ((old, False), (old, False)):
+        args = {"group_id": group, "identity": identity, "all_instances": False, "abandon": abandon}
+        await run.call("revoke", args, lambda i=identity, a=abandon: revoke(group, i, a))
+    # The removal built and sent: the relay may still take it.
+    run.sql(
+        [
+            [
+                "UPDATE outbox SET payload = json_set(payload, '$.env', 'sent') "
+                "WHERE kind = 'commit' AND state = 'queued'",
+                [],
+            ]
+        ]
+    )
+    args = {"group_id": group, "identity": old, "all_instances": False, "abandon": True}
+    await run.call("revoke", args, lambda: revoke(group, old, True))
+    args = {"group_id": group, "identity": joiner, "all_instances": False, "abandon": False}
+    await run.call("revoke", args, lambda: revoke(group, joiner, False))
+    for expect in ([], [tier]):
+        args = {"introducer": joiner, "expect": expect}
+        await run.call(
+            "revoke_introduced", args, lambda e=expect: rules.revoke_introduced(joiner, expect=e)
+        )
+    # A rule with the restricted profile, where there is no restricted tier.
+    fingerprint = hashlib.sha256(b"agentconnect/test/api/pinned").hexdigest()[:32]
+    restricted = {
+        "action": "create",
+        "name": "pinned",
+        "kind": "pinned",
+        "profile": "restricted",
+        "fields": {"entries": [{"fingerprint": fingerprint, "label": "x"}]},
+    }
+    await run.call("preview", {"body": restricted}, lambda: rules.preview(restricted))
+    pins = {**restricted, "profile": "standard"}
+    shown = await run.call("preview", {"body": pins}, lambda: rules.preview(pins))
+    made = {**pins, "hash": shown["hash"]}
+    await run.call("commit", {"body": made}, lambda: rules.commit(made))
+    flags = {"end_connections": True, "withdraw_listing": False, "withdraw": True}
+    await run.call("disable", {"name": "pinned", **flags}, lambda: rules.disable("pinned", **flags))
+    await run.call("connections", {}, connections)
 
 
 async def _trust_run() -> dict[str, Any]:
