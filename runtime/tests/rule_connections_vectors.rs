@@ -351,9 +351,9 @@ fn step(h: &Replay, s: &Value) -> Result<Value, StorageError> {
         "failed" => in_tx(&mut |tx| {
             connections::removal_failed(h, tx, text(0), text(1), text(2)).map(|()| Value::Null)
         }),
-        "withdraw" => {
-            connections::withdraw_join(h, text(0), text(1), text(2)).map(|()| Value::Null)
-        }
+        "withdraw" => in_tx(&mut |tx| {
+            connections::withdraw_join(h, tx, text(0), text(1), text(2)).map(|()| Value::Null)
+        }),
         "detail" => in_tx(&mut |tx| connections::detail(tx, text(0), text(1)).map(|d| json!(d))),
         "expiry" => in_tx(&mut |tx| {
             connections::expiry(tx, text(0), a[1].as_i64().unwrap()).map(|e| json!(e))

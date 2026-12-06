@@ -481,28 +481,27 @@ pub fn removal_failed(
 
 /// A join a rule approved whose lifetime passed before its Add: the
 /// approval expires, which gives the invite's use back, and the connection
-/// ends. The queued Add then builds nothing (`withdraw_join`). In a
-/// transaction of its own.
+/// ends. The queued Add then builds nothing (`withdraw_join`). In the
+/// caller's transaction: a rule's removal withdraws its joins in its own,
+/// so both commit together or not at all.
 ///
 /// # Errors
 ///
 /// The store's.
 pub fn withdraw_join(
     h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
     group_id: &str,
     identity: &str,
     request_id: &str,
 ) -> Result<(), StorageError> {
-    let now = h.now();
-    h.transaction(&mut |tx| {
-        if let Some(approval) = h.approval(tx, request_id)?
-            && matches!(approval.status.as_str(), "pending" | "approving")
-        {
-            h.set_approval_status(tx, request_id, "expired")?;
-        }
-        store::end_auto(tx, group_id, identity, now)?;
-        h.fail_queued_add(tx, request_id)
-    })
+    if let Some(approval) = h.approval(tx, request_id)?
+        && matches!(approval.status.as_str(), "pending" | "approving")
+    {
+        h.set_approval_status(tx, request_id, "expired")?;
+    }
+    store::end_auto(tx, group_id, identity, h.now())?;
+    h.fail_queued_add(tx, request_id)
 }
 
 /// What the human wrote about a connection's peer: the label of the pin
@@ -775,7 +774,7 @@ pub fn end_due(h: &dyn ConnectionsHost) -> Result<(), StorageError> {
             // Not added yet: the approval is withdrawn, its group goes.
             h.add_failed(&c.request_id, "lifetime")?;
         } else {
-            withdraw_join(h, &c.group_id, &c.identity, &c.request_id)?;
+            h.transaction(&mut |tx| withdraw_join(h, tx, &c.group_id, &c.identity, &c.request_id))?;
         }
     }
     Ok(())
