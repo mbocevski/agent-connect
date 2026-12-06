@@ -4216,6 +4216,7 @@ def _trim_calls(case: dict[str, Any]) -> dict[str, Any]:
             events_purge=lambda *, before, keep: call(f"events_purge:{before}:{keep}"),
             attempts_purge=lambda *, before: call(f"attempts_purge:{before}"),
             purge_settled=lambda before: call(f"purge_settled:{before}"),
+            checkpoint=lambda: call("checkpoint") or True,
             purge_settled_inbox=lambda before, keep=(): call(
                 f"purge_settled_inbox:{before}:{json.dumps(list(keep))}"
             ),

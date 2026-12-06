@@ -2390,6 +2390,9 @@ class Engine:
             # Held messages, join approvals and sends, once settled, on the
             # same horizon (Store.purge_settled says what stays).
             self.store.purge_settled(now - HOP_MEMORY_SECS)
+            # Last: what was deleted (a decided held message's content among
+            # it) leaves the write-ahead log too, by the next pass at most.
+            self.store.checkpoint()
 
     def hidden_from_agent(self, group_id: str | None) -> bool:
         """Whether the agent can't see this group: an approved knock's group

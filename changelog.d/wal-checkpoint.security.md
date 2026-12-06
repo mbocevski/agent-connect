@@ -1,0 +1,1 @@
+- What the store deletes, a decided held message's content among it, no longer stays in the database's write-ahead log (`-wal`) until SQLite happens to reset it: the retention pass empties the log once a minute. A reader on another connection makes the pass skip it at once, never stall the daemon.

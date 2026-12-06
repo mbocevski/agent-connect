@@ -96,6 +96,16 @@ pub trait Trimming {
     ///
     /// The store's failure.
     fn purge_settled(&self, before: i64) -> Result<(), Failure>;
+
+    /// Empty the store's write-ahead log, so what the pass deleted leaves
+    /// the `-wal` file too (`Store.checkpoint`); whether it did. Never
+    /// waiting: a reader elsewhere makes it give up, and the next pass
+    /// tries again.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn checkpoint(&self) -> Result<bool, Failure>;
 }
 
 /// When the tables were last trimmed (`Engine._trimmed_at`): never, at
@@ -134,6 +144,9 @@ pub fn trim(
     // Held messages, join approvals and sends, once settled, on the same
     // horizon, whether or not the journal could be read.
     host.purge_settled(now - HOP_MEMORY_SECS)?;
+    // Last: what was deleted (a decided held message's content among it)
+    // leaves the write-ahead log too, by the next pass at most.
+    host.checkpoint()?;
     Ok(true)
 }
 
