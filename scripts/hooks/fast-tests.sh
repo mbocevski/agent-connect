@@ -9,8 +9,8 @@
 # push is such a rebase only when all of this holds, and anything that can't be
 # established runs the tests:
 #   - it updates a branch that is on the remote already, and not main: one this
-#     repository has fetched, at the commit the push replaces, which the
-#     pushed commit doesn't simply build on;
+#     repository has fetched, whose commit there the pushed commit doesn't
+#     simply build on;
 #   - what is pushed is what is checked out (HEAD);
 #   - the pushed commit is on top of the remote's main as this repository has
 #     it (<remote>/main);
@@ -23,8 +23,9 @@
 # fail.
 #
 # Reads what is pushed from the environment the hook runner gives a pre-push
-# hook: PRE_COMMIT_FROM_REF (the remote's commit), PRE_COMMIT_TO_REF (the one
-# pushed), PRE_COMMIT_REMOTE_BRANCH and PRE_COMMIT_REMOTE_NAME.
+# hook: PRE_COMMIT_TO_REF (the commit pushed), PRE_COMMIT_REMOTE_BRANCH and
+# PRE_COMMIT_REMOTE_NAME; and what the remote has from the remote-tracking
+# branch.
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -54,28 +55,25 @@ patch_of() {
         | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1
 }
 
-old="${PRE_COMMIT_FROM_REF:-}"
 new="${PRE_COMMIT_TO_REF:-}"
 target="${PRE_COMMIT_REMOTE_BRANCH:-}"
 remote="${PRE_COMMIT_REMOTE_NAME:-}"
 sha='^[0-9a-f]{40}$'
 
 [[ "$new" =~ $sha ]] || run_tests "what is pushed isn't known"
-[[ "$old" =~ $sha && "$old" != 0000000000000000000000000000000000000000 ]] \
-    || run_tests "the branch is new on the remote"
 [[ "$target" == refs/heads/* && "$target" != refs/heads/main ]] || run_tests "not a push to a branch"
 [[ "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || run_tests "the remote isn't known"
 main="refs/remotes/$remote/main"
 git rev-parse --quiet --verify "$main^{commit}" >/dev/null 2>&1 || run_tests "there is no $remote/main here"
 [[ "$(git rev-parse HEAD 2>/dev/null)" == "$new" ]] || run_tests "what is pushed is not what is checked out"
-git cat-file -e "$old^{commit}" 2>/dev/null || run_tests "the remote's commit ${old:0:12} is not in this repository"
-# For a branch that is new on the remote the hook runner gives, as the remote's
-# commit, the nearest ancestor that some other branch there has. So the branch
-# has to be one this repository has seen on the remote, at that very commit,
-# and the push must not be that commit with more on top.
-seen="$(git rev-parse --quiet --verify "refs/remotes/$remote/${target#refs/heads/}^{commit}" 2>/dev/null)" \
-    || run_tests "the branch is new on the remote"
-[[ "$seen" == "$old" ]] || run_tests "the remote's copy of the branch is not the commit this repository last saw there"
+# What the remote has for the branch: the commit this repository last fetched
+# there (`just update-branch` fetches it and pins its push to it). Not what the
+# hook runner calls the remote's commit, PRE_COMMIT_FROM_REF: for a push that
+# is no fast-forward, as every rebase is, and for a new branch, that is some
+# ancestor the two sides share, never the branch's own head on the remote.
+old="$(git rev-parse --quiet --verify "refs/remotes/$remote/${target#refs/heads/}^{commit}" 2>/dev/null)" \
+    || run_tests "the branch is new on the remote, or was never fetched from it"
+[[ "$old" =~ $sha ]] || run_tests "the branch is new on the remote, or was never fetched from it"
 [[ "$old" != "$new" ]] || run_tests "nothing changed"
 ! git merge-base --is-ancestor "$old" "$new" 2>/dev/null || run_tests "the push adds commits to what the remote has"
 git merge-base --is-ancestor "$main" "$new" 2>/dev/null || run_tests "the branch is not on top of $remote/main"
