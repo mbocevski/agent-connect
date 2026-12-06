@@ -1140,12 +1140,23 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let databases = node.databases().unwrap();
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-1", "sender": "ac:v0:peer",
+        "group_id": group, "epoch": 0, "ct": "Y3Q"});
+    // Finishing a processed message whose group can't be read: retried,
+    // never taken as a group no longer active (whose message is dropped).
+    databases
+        .store()
+        .transaction(|tx| tx.execute("DROP TABLE groups", &[]).map(drop))
+        .unwrap();
+    let failed = agentconnect_runtime::receive::finish(&node, &env, true, "receive")
+        .await
+        .unwrap_err();
+    assert_eq!(failed.reason, "StorageError");
+    assert_eq!(node.acks_sent(), 0, "not acked");
     databases
         .store()
         .transaction(|tx| tx.execute("DROP TABLE inbox", &[]).map(drop))
         .unwrap();
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-1", "sender": "ac:v0:peer",
-        "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let failed = node.handle_env(&env).await.unwrap_err();
     assert_eq!(failed.kind, Kind::Transient);
     assert_eq!(failed.reason, "StorageError");
@@ -1164,7 +1175,7 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
     // inactive, when its row can't be read: retried, unacked.
     databases
         .store()
-        .transaction(|tx| tx.execute("DROP TABLE groups", &[]).map(drop))
+        .transaction(|tx| tx.execute("DROP TABLE IF EXISTS groups", &[]).map(drop))
         .unwrap();
     let mut malformed = env.clone();
     malformed["epoch"] = json!("not a number");
