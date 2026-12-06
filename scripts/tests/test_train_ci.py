@@ -79,3 +79,69 @@ def test_mains_gate_judges_a_train_branch() -> None:
     own = gate.index("python3 scripts/changes.py gate")
     assert train < own
     assert 'git show "origin/main:scripts/changes.py"' in gate[train:own]
+
+
+# -- the train's tests under bash 3.2 -------------------------------------------------
+
+SCRIPTS = WORKFLOWS.parents[1] / "scripts"
+TRAIN_TESTS = ("test_merge_train.py", "test_merge_train_direct.py", "test_merge_train_batch.py")
+
+
+def _jobs() -> dict[str, str]:
+    body = CI.split("\njobs:\n", 1)[1]
+    parts = re.split(r"^  ([a-z][a-z0-9-]*):\n", body, flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def _job(name: str) -> str:
+    return _jobs()[name]
+
+
+def test_the_train_tests_run_under_bash_3_2_in_a_job_of_their_own() -> None:
+    job = _job("train-tests")
+    assert "    runs-on: ubuntu-24.04\n" in job
+    assert (
+        '      - run: docker run --rm --volume "$PWD:/src:ro" '
+        '"$(cat scripts/train-tests-bash32.image)" sh /src/scripts/train-tests-bash32.sh\n'
+    ) in job
+
+
+def test_that_job_always_runs_and_the_required_check_waits_for_it() -> None:
+    """Skipped on macOS, these tests are covered here alone: a pull request can't
+    merge without them."""
+    job = _job("train-tests")
+    assert not re.search(r"^    (if|needs|continue-on-error):", job, flags=re.M)
+    (needs,) = re.findall(r"^    needs: \[(.*)\]$", _job("ci-ok"), flags=re.M)
+    assert "train-tests" in [name.strip() for name in needs.split(",")]
+
+
+def test_the_container_sees_the_checkout_read_only_and_gets_no_token() -> None:
+    job = _job("train-tests")
+    assert ":/src:ro" in job
+    assert "persist-credentials: false" in job
+    for leak in ("GH_TOKEN", "GITHUB_TOKEN", "secrets.", "--env", " -e ", "permissions:"):
+        assert leak not in job
+
+
+def test_the_image_is_the_official_bash_3_2_pinned_by_digest() -> None:
+    image = (SCRIPTS / "train-tests-bash32.image").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"bash:3\.2\.\d+@sha256:[0-9a-f]{64}", image)
+
+
+def test_the_script_runs_exactly_the_three_train_test_files_and_checks_the_bash() -> None:
+    text = (SCRIPTS / "train-tests-bash32.sh").read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert sorted(re.findall(r"scripts/tests/(test_\w+\.py)", code)) == sorted(TRAIN_TESTS)
+    assert '*"version 3.2."*)' in code
+    assert "export AC_REQUIRE_BASH_3_2=1" in code
+    assert "set -eu" in code
+
+
+def test_the_three_files_are_skipped_on_macos_and_nothing_else_is() -> None:
+    tests = SCRIPTS / "tests"
+    skipping = sorted(
+        path.name
+        for path in tests.glob("test_*.py")
+        if re.search(r"skipif\(\s*sys\.platform == \"darwin\"", path.read_text(encoding="utf-8"))
+    )
+    assert skipping == sorted(TRAIN_TESTS)

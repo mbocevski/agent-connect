@@ -431,13 +431,29 @@ jobs:
           tool: just,cargo-nextest
       - run: just test-int-${{ matrix.half }}
 
+  # The merge train's tests under bash 3.2, the bash macOS ships and the one
+  # thing its job caught in the train's scripts. They run here, in the official
+  # bash 3.2 image, and are skipped on macOS, where their hundreds of process
+  # starts were a third of that job's Python time (scripts/train-tests-bash32.sh).
+  # Always runs, and `ci-ok` waits for it: the coverage is required, not just
+  # present. The checkout is mounted read-only and the container gets no token.
+  train-tests:
+    name: train tests (bash 3.2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker run --rm --volume "$PWD:/src:ro" "$(cat scripts/train-tests-bash32.image)" sh /src/scripts/train-tests-bash32.sh
+
   # Single required check for merge gating (.github/required-checks.txt).
   # Passes when every job succeeded or was skipped by `changes` (or, for the
   # pull-request-only jobs, by the event); a skip caused by a failed dependency
   # fails it (scripts/changes.py gate).
   ci-ok:
     if: always()
-    needs: [changes, lint, rust, python, quick-checks]
+    needs: [changes, lint, rust, python, quick-checks, train-tests]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

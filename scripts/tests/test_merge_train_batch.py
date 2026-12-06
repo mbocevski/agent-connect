@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,10 +35,21 @@ ROOT = SCRIPTS.parent
 # macOS runners start a process three to five times slower than Linux, and the
 # suite allows a test 10 s: keep each test to the fewest PRs and rounds that show
 # the behaviour (two PRs is about 1.2 s on Linux).
-pytestmark = pytest.mark.skipif(
-    not all(shutil.which(t) for t in ("git", "jq", "bash", "python3", "uv")),
-    reason="needs git, jq, bash, python3 and uv",
-)
+# Skipped on macOS: these tests start hundreds of processes each, which took a
+# third of the macOS job's Python time. What macOS adds for the train's scripts
+# is its bash, 3.2, and the `train-tests` job runs these files under that bash on
+# Linux (scripts/train-tests-bash32.sh), where AC_REQUIRE_BASH_3_2 makes sure
+# nothing here is skipped.
+pytestmark = [
+    pytest.mark.skipif(
+        not all(shutil.which(t) for t in ("git", "jq", "bash", "python3", "uv")),
+        reason="needs git, jq, bash, python3 and uv",
+    ),
+    pytest.mark.skipif(
+        sys.platform == "darwin",
+        reason="run under bash 3.2 on Linux instead (the train-tests job)",
+    ),
+]
 
 # Signs like gpg as far as git can tell, so `git commit -S` works without a key.
 FAKE_GPG = """#!/bin/sh

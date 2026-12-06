@@ -79,6 +79,21 @@ doesn't start the heavy jobs.
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
 
+**The merge train's tests and bash 3.2.** The train's scripts have to work
+with the bash macOS ships, 3.2. Their three test files
+(`scripts/tests/test_merge_train*.py`) start hundreds of processes each, which
+took a third of the macOS job's Python time, so they are skipped on macOS and
+run under bash 3.2 on Linux: the `train-tests` job, which always runs and
+which `ci-ok` waits for. It runs `scripts/train-tests-bash32.sh` inside the
+official bash 3.2 image, pinned by digest in `scripts/train-tests-bash32.image`,
+with the checkout mounted read-only. To run it yourself:
+
+```sh
+docker run --rm --volume "$PWD:/src:ro" "$(cat scripts/train-tests-bash32.image)" sh /src/scripts/train-tests-bash32.sh
+```
+
+The rest of `scripts/tests` still runs on macOS, where it meets the BSD tools.
+
 **Python versions.** The `python` job runs on 3.12 and 3.14 in a pull
 request, and on 3.12, 3.13, 3.14 and 3.15 on `main` (and any other run that
 isn't a pull request's), so a failure particular to 3.13 or 3.15 shows after
