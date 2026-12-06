@@ -19,6 +19,10 @@ import websockets
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import Server, ServerConnection, serve
 
+# How long a connection of the proxy waits for the other side's close frame
+# (websockets' default is 10 s). A relay that answers late would hold up a
+# test's teardown for all of it, as seen on a loaded macOS runner.
+CLOSE_WAIT = 1.0
 Frame = dict[str, Any]
 Filter = Callable[[Frame], list[Frame]]
 
@@ -54,7 +58,14 @@ class RelayProxy:
         return f"ws://127.0.0.1:{self.port}"
 
     async def start(self) -> None:
-        self._server = await serve(self._handle, "127.0.0.1", 0, max_size=4 << 20, compression=None)
+        self._server = await serve(
+            self._handle,
+            "127.0.0.1",
+            0,
+            max_size=4 << 20,
+            compression=None,
+            close_timeout=CLOSE_WAIT,
+        )
         self.port = int(next(iter(self._server.sockets)).getsockname()[1])
 
     async def wait_no_sessions(self) -> None:
@@ -312,7 +323,9 @@ class RelayProxy:
         session = _Session(client)
         self._sessions.add(session)
         try:
-            async with connect(self.upstream, max_size=4 << 20, compression=None) as upstream:
+            async with connect(
+                self.upstream, max_size=4 << 20, compression=None, close_timeout=CLOSE_WAIT
+            ) as upstream:
 
                 async def c2s() -> None:
                     async for raw in client:
