@@ -217,13 +217,14 @@ root. A release always runs it, on the commit being released.
   10 s, terminated after 30 s (`.config/nextest.toml`). A timeout is a failure.
   An intermittent one is usually a hang, not slowness: don't raise the limit.
   The other usual cause is the disk: the stores commit every write, so
-  `just test-py`, `just cov-py` and the nightly's `just nightly-py` put
-  temporary files in `/dev/shm` where it
+  `just test-py`, `just test-rust`, `just cov-py`, `just cov-rust` and the
+  nightly's `just nightly-py` put temporary files in `/dev/shm` where it
   exists (unless `TMPDIR` is set; `scripts/ram-tmp.sh`, which prints how much
   the run left there). A passing test's `tmp_path` is removed when it ends
   (`tmp_path_retention_policy = "failed"`), which keeps a whole run near
   100 MB there instead of 2.6 GB. On btrfs over LUKS with 32 workers the daemon's tests took
-  43 s there and timed out, against 5.5 s in RAM.
+  43 s there and timed out, against 5.5 s in RAM; the runtime's SQLCipher vector
+  tests took 13 to 20 s against 0.8 s.
   Reproduce it with many parallel loops under coverage (CI runs `just cov-py`)
   and `-o faulthandler_timeout=20`, which dumps the stacks. A busy loop shows up
   as a different Python frame in each dump.

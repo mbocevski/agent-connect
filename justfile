@@ -72,7 +72,7 @@ licences:
 test: contract test-rust test-py
 
 test-rust:
-    cargo nextest run --workspace --exclude agentconnect-core-py --locked
+    scripts/ram-tmp.sh cargo nextest run --workspace --exclude agentconnect-core-py --locked
 
 # Temporary files go to RAM where there is some (scripts/ram-tmp.sh).
 # The harness (harness/) runs the real relay and directory binaries; build them first.
@@ -220,10 +220,10 @@ cov-baseline: _cov-rust-run _cov-py-run
 
 _cov-rust-run:
     mkdir -p target/cov
-    cargo llvm-cov nextest -p agentconnect-core --locked --fail-under-lines {{ cov_core }} --json --summary-only --output-path target/cov/core.json
-    cargo llvm-cov nextest -p agentconnect-runtime --locked --fail-under-lines {{ cov_runtime }} --json --summary-only --output-path target/cov/runtime.json
-    cargo llvm-cov nextest -p agentconnect-relay --locked --fail-under-lines {{ cov_relay }} --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path target/cov/relay.json
-    cargo llvm-cov nextest -p agentconnect-directory --locked --fail-under-lines {{ cov_directory }} --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path target/cov/directory.json
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-core --locked --fail-under-lines {{ cov_core }} --json --summary-only --output-path target/cov/core.json
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-runtime --locked --fail-under-lines {{ cov_runtime }} --json --summary-only --output-path target/cov/runtime.json
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-relay --locked --fail-under-lines {{ cov_relay }} --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path target/cov/relay.json
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-directory --locked --fail-under-lines {{ cov_directory }} --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path target/cov/directory.json
 
 # Debug relay and directory binaries for the multi-node harness (a no-op when up to date)
 build-relay-dev:
