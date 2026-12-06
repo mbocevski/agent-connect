@@ -1,0 +1,7 @@
+{
+  "description": "The Python store's calls on joining a group (agentconnect.store: add_invite, delete_invite, invite, invites, set_invite_status; add_approval, approval, approvals, open_approval_for, pending_approvals_for, pending_approvals_of, adding_to, uses_taken, set_approval_status; ledger_add, join_ledger_count, join_ledger_forget, ledger_rows and ledger_purge on the join ledger; add_join, pending_joins, finish_join, joined_invites, join_name, join_status) on a copy of testdata/data-dir/daemon.sqlite3: scripted calls counting waiting requests across the lapse cutoff and deciding them, then 500 in a seeded random order; each call's arguments (JSON metadata as its text) and answer, or that it raised, and every 25 calls the invites, approvals, join_ledger and joins rows as stored. Written by scripts/gen_group_vectors.py and recomputed by daemon/tests/test_group_vectors.py; the Rust store replays it (runtime/tests/invites_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

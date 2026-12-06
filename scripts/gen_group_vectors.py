@@ -8,6 +8,11 @@ checked against them.
   data-directory fixture with rows of every table a group's data spans,
   with the rows as stored (``runtime/tests/groups_vectors.rs``).
 
+* ``testdata/runtime-invites.json``: the store's invites, join approvals,
+  the join replay ledger and the joiner's joins (``agentconnect.store``),
+  call by call on a copy of the data-directory fixture, with the rows as
+  stored (``runtime/tests/invites_vectors.rs``).
+
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
 
@@ -32,6 +37,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS_OUT = ROOT / "testdata" / "runtime-groups.json"
+INVITES_OUT = ROOT / "testdata" / "runtime-invites.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -457,6 +463,292 @@ def groups_vectors() -> dict[str, Any]:
     return {"seed": seed, "steps": steps}
 
 
+# -- invites, join approvals, the join ledger and joins ------------------------------
+
+INVITE_TABLES = {
+    "invites": "invite_id",
+    "approvals": "request_id",
+    "join_ledger": "request_id",
+    "joins": "invite_id",
+}
+INVITE_IDS = tuple(f"inv{i}" for i in range(6))
+REQUEST_IDS = tuple(f"req{i}" for i in range(12))
+APPROVAL_STATES = ("pending", "approving", "approved", "rejected", "expired")
+
+
+def _invite_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        t: [[_cell(v) for v in row] for row in db.execute(f"SELECT * FROM {t} ORDER BY {order}")]  # noqa: S608
+        for t, order in INVITE_TABLES.items()
+    }
+
+
+def _invite_op(  # noqa: PLR0912, PLR0915 - one branch per store call
+    rng: random.Random, store: Any, now: int
+) -> dict[str, Any]:
+    """One store call on invites, approvals, the join ledger or joins, with
+    random arguments, and what it answered (or the error it raised)."""
+    op = rng.choice(
+        ["add_invite"] * 3
+        + ["add_approval"] * 4
+        + ["set_approval_status"] * 3
+        + ["ledger_add"] * 3
+        + ["add_join"] * 2
+        + ["finish_join"] * 2
+        + [
+            "delete_invite",
+            "invite",
+            "invites",
+            "set_invite_status",
+            "approval",
+            "approvals",
+            "open_approval_for",
+            "pending_approvals_for",
+            "pending_approvals_of",
+            "adding_to",
+            "uses_taken",
+            "join_ledger_count",
+            "join_ledger_forget",
+            "ledger_rows",
+            "ledger_purge",
+            "pending_joins",
+            "joined_invites",
+            "join_name",
+            "join_status",
+        ]
+    )
+    invite_id, request_id = rng.choice(INVITE_IDS), rng.choice(REQUEST_IDS)
+    group, identity = rng.choice(GROUPS[:2]), rng.choice(IDENTITIES)
+    when = now + rng.randint(-5, 5)
+    since = now - rng.randint(0, 120)
+    until = now + rng.randint(-10, 120)
+    args: dict[str, Any]
+    call: Any
+    if op == "add_invite":
+        args = {
+            "invite_id": invite_id,
+            "group_id": group,
+            "expires_at": when,
+            "max_uses": rng.randint(1, 3),
+            "now": now,
+            "status": rng.choice(["open", "open", "exhausted"]),
+            "replica": rng.random() < 0.3,
+            "instance": rng.choice([None, "inst1"]),
+            "pinned_only": rng.random() < 0.3,
+            "no_fallback": rng.random() < 0.3,
+            "or_introduced": rng.random() < 0.3,
+        }
+        a = dict(args)
+        call = lambda: store.add_invite(  # noqa: E731
+            a.pop("invite_id"),
+            a.pop("group_id"),
+            a.pop("expires_at"),
+            a.pop("max_uses"),
+            a.pop("now"),
+            **a,
+        )
+    elif op == "delete_invite":
+        args, call = {"invite_id": invite_id}, lambda: store.delete_invite(invite_id)
+    elif op == "invite":
+        args, call = {"invite_id": invite_id}, lambda: store.invite(invite_id)
+    elif op == "invites":
+        status = rng.choice(["open", "exhausted", "revoked"])
+        args, call = {"status": status}, lambda: store.invites(status)
+    elif op == "set_invite_status":
+        status = rng.choice(["open", "exhausted", "revoked", "expired"])
+        args = {"invite_id": invite_id, "status": status}
+        call = lambda: store.set_invite_status(invite_id, status)  # noqa: E731
+    elif op == "add_approval":
+        row: dict[str, Any] = {
+            "request_id": request_id,
+            "invite_id": invite_id,
+            "group_id": group,
+            "request": json.dumps({"kp": rng.randint(0, 9), "name": "Ünï"}),
+            "identity": identity,
+            "display_name": rng.choice(["Alice", "Bob", ""]),
+            "mailbox_id": f"mb{rng.randint(0, 3)}",
+            "received_at": when,
+        }
+        if rng.random() < 0.7:
+            row["kp_ref"] = f"kp{rng.randint(0, 3)}"
+        if rng.random() < 0.5:
+            row["instance_id"] = f"inst{rng.randint(0, 2)}"
+        args, call = {"row": row}, lambda: store.add_approval(row)
+    elif op == "approval":
+        args, call = {"request_id": request_id}, lambda: store.approval(request_id)
+    elif op == "approvals":
+        status = rng.choice(APPROVAL_STATES)
+        args, call = {"status": status}, lambda: store.approvals(status)
+    elif op == "set_approval_status":
+        status = rng.choice(APPROVAL_STATES)
+        args = {"request_id": request_id, "status": status}
+        call = lambda: store.set_approval_status(request_id, status)  # noqa: E731
+    elif op == "open_approval_for":
+        kp = f"kp{rng.randint(0, 3)}"
+        args, call = {"kp_ref": kp}, lambda: store.open_approval_for(kp)
+    elif op == "pending_approvals_for":
+        args = {"invite_id": invite_id, "since": since}
+        call = lambda: store.pending_approvals_for(invite_id, since)  # noqa: E731
+    elif op == "pending_approvals_of":
+        args = {"invite_id": invite_id, "identity": identity, "since": since}
+        call = lambda: store.pending_approvals_of(invite_id, identity, since)  # noqa: E731
+    elif op == "adding_to":
+        args, call = {"group_id": group}, lambda: store.adding_to(group)
+    elif op == "uses_taken":
+        args, call = {"invite_id": invite_id}, lambda: store.uses_taken(invite_id)
+    elif op == "ledger_add":
+        kp, inv = f"kp{rng.randint(0, 3)}", rng.choice([*INVITE_IDS, None, ""])
+        args = {"request_id": request_id, "kp_ref": kp, "forget_after": until, "invite_id": inv}
+        call = lambda: store.ledger_add(request_id, kp, until, ledger="join", invite_id=inv)  # noqa: E731
+    elif op == "join_ledger_count":
+        args, call = {"invite_id": invite_id}, lambda: store.join_ledger_count(invite_id)
+    elif op == "join_ledger_forget":
+        args, call = {"invite_id": invite_id}, lambda: store.join_ledger_forget(invite_id)
+    elif op == "ledger_rows":
+        args, call = (
+            {"now": when},
+            lambda: [list(r) for r in store.ledger_rows(when, ledger="join")],
+        )
+    elif op == "ledger_purge":
+        args, call = {"now": when}, lambda: store.ledger_purge(when, ledger="join")
+    elif op == "add_join":
+        meta = {"relay": "wss://relay.example.org", "group_hint": rng.choice(["Ops", "Ünï"])}
+        if rng.random() < 0.5:
+            meta = dict(reversed(meta.items()))
+        name = rng.choice(["Alice", "ünï"])
+        args = {"invite_id": invite_id, "meta": json.dumps(meta), "display_name": name, "now": when}
+        call = lambda: store.add_join(invite_id, meta, name, when)  # noqa: E731
+    elif op == "pending_joins":
+        args = {}
+        call = lambda: [{**j, "meta": json.dumps(j["meta"])} for j in store.pending_joins()]  # noqa: E731
+    elif op == "finish_join":
+        status = rng.choice(["joined", "failed", "expired"])
+        gid = group if status == "joined" else rng.choice([None, group])
+        args = {"invite_id": invite_id, "status": status, "group_id": gid}
+        call = lambda: store.finish_join(invite_id, status, gid)  # noqa: E731
+    elif op == "joined_invites":
+        args, call = {}, store.joined_invites
+    elif op == "join_name":
+        args, call = {"invite_id": invite_id}, lambda: store.join_name(invite_id)
+    else:
+        args = {"invite_id": invite_id}
+        # A tuple, written as a JSON list.
+        call = lambda: store.join_status(invite_id)  # noqa: E731
+    try:
+        with store.tx():
+            return {"op": op, "args": args, "result": call()}
+    except Exception as e:
+        return {"op": op, "args": args, "error": type(e).__name__}
+
+
+def _scripted_invites(store: Any) -> list[dict[str, Any]]:
+    """Join requests that wait for the human, counted per invite and per
+    identity across the lapse cutoff, then decided."""
+    steps: list[dict[str, Any]] = []
+
+    def step(op: str, args: dict[str, Any], call: Any) -> None:
+        with store.tx():
+            steps.append({"op": op, "args": args, "result": call()})
+
+    for i, (identity, at) in enumerate(
+        [(IDENTITIES[0], START), (IDENTITIES[0], START + 10), (IDENTITIES[1], START + 20)]
+    ):
+        row = {
+            "request_id": f"pre{i}",
+            "invite_id": "pre-invite",
+            "group_id": GROUP,
+            "request": "{}",
+            "identity": identity,
+            "display_name": "A",
+            "mailbox_id": f"mb{i}",
+            "received_at": at,
+            "kp_ref": f"pre-kp{i}",
+        }
+        step("add_approval", {"row": row}, lambda r=row: store.add_approval(r))
+    for since in (START, START + 10, START + 11, START + 21):
+        args = {"invite_id": "pre-invite", "since": since}
+        step(
+            "pending_approvals_for",
+            args,
+            lambda s=since: store.pending_approvals_for("pre-invite", s),
+        )
+        args = {"invite_id": "pre-invite", "identity": IDENTITIES[0], "since": since}
+        step(
+            "pending_approvals_of",
+            args,
+            lambda s=since: store.pending_approvals_of("pre-invite", IDENTITIES[0], s),
+        )
+    for request, status in (("pre0", "approving"), ("pre1", "approved"), ("pre2", "rejected")):
+        args = {"request_id": request, "status": status}
+        step(
+            "set_approval_status",
+            args,
+            lambda r=request, st=status: store.set_approval_status(r, st),
+        )
+        step("approval", {"request_id": request}, lambda r=request: store.approval(r))
+        step("uses_taken", {"invite_id": "pre-invite"}, lambda: store.uses_taken("pre-invite"))
+        step("adding_to", {"group_id": GROUP}, lambda: store.adding_to(GROUP))
+        step("open_approval_for", {"kp_ref": "pre-kp0"}, lambda: store.open_approval_for("pre-kp0"))
+    # An approved request is no longer open; the ledger counts only the
+    # requests not being added or added.
+    step("open_approval_for", {"kp_ref": "pre-kp1"}, lambda: store.open_approval_for("pre-kp1"))
+    for request in ("pre0", "pre1", "pre2", "pre9"):
+        args = {
+            "request_id": request,
+            "kp_ref": "k",
+            "forget_after": START + 99,
+            "invite_id": "pre-invite",
+        }
+        step(
+            "ledger_add",
+            args,
+            lambda r=request: store.ledger_add(
+                r, "k", START + 99, ledger="join", invite_id="pre-invite"
+            ),
+        )
+    step(
+        "join_ledger_count",
+        {"invite_id": "pre-invite"},
+        lambda: store.join_ledger_count("pre-invite"),
+    )
+    step(
+        "join_ledger_forget",
+        {"invite_id": "pre-invite"},
+        lambda: store.join_ledger_forget("pre-invite"),
+    )
+    return steps
+
+
+def invites_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s invite, approval, join ledger and join calls
+    on a copy of the data-directory fixture, for
+    ``testdata/runtime-invites.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 1)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            steps.append(
+                {"op": "start", "args": {}, "result": None, "tables": _invite_tables(store)}
+            )
+            steps.extend(_scripted_invites(store))
+            for i in range(500):
+                step = _invite_op(rng, store, START + i * 2)
+                if i % 25 == 24:
+                    step["tables"] = _invite_tables(store)
+                steps.append(step)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _invite_tables(store)})
+        finally:
+            store.close()
+    return {"steps": steps}
+
+
 # -- writing the files ----------------------------------------------------------
 
 
@@ -484,7 +776,10 @@ def _compact(value: Any) -> str:
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {GROUPS_OUT: render(groups_vectors())}
+    return {
+        GROUPS_OUT: render(groups_vectors()),
+        INVITES_OUT: render(invites_vectors()),
+    }
 
 
 def main(argv: list[str]) -> int:
