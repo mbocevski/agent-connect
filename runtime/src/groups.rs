@@ -365,3 +365,388 @@ fn truthy(value: &Json) -> bool {
         Json::Object(o) => !o.is_empty(),
     }
 }
+
+// -- changing roles and the policy (GroupService) ---------------------------------
+
+/// Why a group operation didn't go ahead: the caller's answer
+/// (`DaemonError`), or a failure of the store's or the core's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupError {
+    /// Refused, with its code and message.
+    Refused(ApiError),
+    /// A failure to report as it is.
+    Failed(String),
+}
+
+impl From<ApiError> for GroupError {
+    fn from(e: ApiError) -> Self {
+        GroupError::Refused(e)
+    }
+}
+
+/// The core's refusal of a policy change: its error kind and message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreRefusal {
+    /// The core's error kind (`AgentConnectError.kind`).
+    pub kind: String,
+    /// Its message.
+    pub message: String,
+}
+
+/// What the policy operations ask of the rest of the runtime.
+pub trait PolicyHost {
+    /// This identity.
+    fn me(&self) -> &str;
+
+    /// The group, as stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn group(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, GroupError>;
+
+    /// The policy in force in the core's group state.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn policy(&self, group_id: &str) -> Result<Json, GroupError>;
+
+    /// The identities in the core's group state.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn identities(&self, group_id: &str) -> Result<Vec<String>, GroupError>;
+
+    /// The core's dry run of a change to `policy` (canonical JSON), as it
+    /// would be made now (`check_policy_change`).
+    ///
+    /// # Errors
+    ///
+    /// The core's refusal.
+    fn check_policy_change(&self, group_id: &str, policy: &[u8]) -> Result<(), CoreRefusal>;
+
+    /// The store's value at `key`, if any.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn kv(&self, key: &str) -> Result<Option<String>, GroupError>;
+
+    /// The group's members, as stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn members(&self, group_id: &str) -> Result<Vec<crate::store::MemberRow>, GroupError>;
+
+    /// Queue a commit row with `payload` (`_enqueue("commit", ...)`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn enqueue_commit(&self, group_id: &str, payload: &Json) -> Result<(), GroupError>;
+}
+
+fn active_group<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<crate::store::GroupRow, GroupError> {
+    host.group(group_id)?
+        .filter(|g| g.status == "active")
+        .ok_or_else(|| refused("not_found", "no such active group").into())
+}
+
+fn canonical(value: &Json) -> Vec<u8> {
+    crate::send::canonical(value)
+}
+
+/// A new group's policy (`initial_policy`): the SPEC 9.1 defaults, with
+/// this identity as the owner (`defaults`, the core's
+/// `default_group_policy`), and the changes `fields` ask for. A new group
+/// never starts with `succession`: its owner turns it on with a commit,
+/// which starts a round (SPEC 9.1).
+///
+/// # Errors
+///
+/// `bad_request` for `succession` or a request [`policy_changes`] refuses.
+pub fn initial_policy(defaults: &Json, fields: &Json) -> Result<Vec<u8>, ApiError> {
+    if fields.get("succession").is_some() {
+        return Err(refused(
+            "bad_request",
+            "turn succession on after the group is created (group policy)",
+        ));
+    }
+    Ok(canonical(&merged(defaults, &policy_changes(fields)?)))
+}
+
+/// Queue the commit of a policy intent (`change_policy`, see
+/// [`planned_policy`]): `committing`; or [`UNCHANGED`] when the policy
+/// already says so. The core's dry run of the change, as it would be made
+/// now, refuses one this instance may not make with `not_permitted` before
+/// anything is queued.
+///
+/// # Errors
+///
+/// The refusal, or the store's or the core's failure.
+pub fn change_policy<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    intent: &Json,
+) -> Result<&'static str, GroupError> {
+    let group = active_group(host, group_id)?;
+    let current = host.policy(&group.group_id)?;
+    let new = planned_policy(&current, intent, &host.identities(&group.group_id)?)?;
+    if py_eq(&new, &current) {
+        return Ok(UNCHANGED);
+    }
+    dry_run(host, &group.group_id, &new)?;
+    host.enqueue_commit(
+        &group.group_id,
+        &Json::Object(vec![("intent".into(), intent.clone())]),
+    )?;
+    Ok("committing")
+}
+
+fn dry_run<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    policy: &Json,
+) -> Result<(), GroupError> {
+    let Err(err) = host.check_policy_change(group_id, &canonical(policy)) else {
+        return Ok(());
+    };
+    match err.kind.as_str() {
+        // An own commit is under way; the policy passed validation (checked
+        // first). The core decides again when this one is built.
+        "commit_pending" => Ok(()),
+        "unauthorized" | "not_permitted" => Err(refused("not_permitted", err.message).into()),
+        "malformed" | "unsupported_version" => Err(refused("bad_request", err.message).into()),
+        _ => Err(GroupError::Failed(format!("{}: {}", err.kind, err.message))),
+    }
+}
+
+/// The policy a policy intent's commit sets, against the policy in force
+/// now (`build_policy_commit`), as canonical JSON for the core's
+/// `set_policy`.
+///
+/// # Errors
+///
+/// [`UNCHANGED`] for a change the policy already has (nothing to tell),
+/// [`planned_policy`]'s refusal, or the store's or the core's failure.
+pub fn build_policy_commit<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    intent: &Json,
+) -> Result<Vec<u8>, GroupError> {
+    let current = host.policy(group_id)?;
+    let mut present = host.identities(group_id)?;
+    if is(intent.get("type"), "drop_roles") {
+        // One that came back since it departed is new: it doesn't keep the
+        // role (only a later grant gives it one again).
+        let named: Vec<String> = match intent.get("identities") {
+            Some(Json::Array(a)) => a.iter().map(py_str).collect(),
+            _ => Vec::new(),
+        };
+        let back = returned(host, group_id, &named)?;
+        present.retain(|p| !back.contains(p));
+    }
+    let new = planned_policy(&current, intent, &present)?;
+    if py_eq(&new, &current) {
+        return Err(refused(UNCHANGED, "the policy already says so").into());
+    }
+    Ok(canonical(&new))
+}
+
+/// Identities that held a role when a commit took their last instance,
+/// each with the epoch that commit started (`_departed`, kv
+/// `departed_roles/{group}`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn departed<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<Vec<(String, i64)>, GroupError> {
+    let raw = host
+        .kv(&format!("departed_roles/{group_id}"))?
+        .unwrap_or_default();
+    let raw = if raw.is_empty() { "{}".to_owned() } else { raw };
+    let parsed = crate::pyjson::loads(raw.as_bytes(), 64)
+        .map_err(|e| GroupError::Failed(format!("{e:?}")))?;
+    let Json::Object(m) = parsed else {
+        return Ok(Vec::new());
+    };
+    m.into_iter()
+        .map(|(k, v)| {
+            py_int(&v)
+                .map(|n| (k, n))
+                .ok_or_else(|| GroupError::Failed("a departed role's epoch isn't a number".into()))
+        })
+        .collect()
+}
+
+/// Python's `int()` of a stored value, where it has one.
+fn py_int(value: &Json) -> Option<i64> {
+    match value {
+        Json::Bool(b) => Some(i64::from(*b)),
+        #[allow(clippy::cast_possible_truncation)] // int() truncates a float
+        Json::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Json::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Python's `int()` of a stored instance's value, where it has one.
+fn py_int_value(value: &serde_json::Value) -> Option<i64> {
+    use serde_json::Value;
+    match value {
+        Value::Bool(b) => Some(i64::from(*b)),
+        #[allow(clippy::cast_possible_truncation)] // int() truncates a float
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Those of `identities` recorded as departed whose every instance joined
+/// after the departure: they came back (`_returned`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn returned<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    identities: &[String],
+) -> Result<Vec<String>, GroupError> {
+    let departed = departed(host, group_id)?;
+    let mut out = Vec::new();
+    for m in host.members(group_id)? {
+        let Some(since) = departed
+            .iter()
+            .find(|(k, _)| *k == m.identity)
+            .map(|(_, v)| *v)
+        else {
+            continue;
+        };
+        let after = |i: &serde_json::Value| {
+            let joined = i.get("joined_epoch").map_or(Some(0), py_int_value);
+            joined.is_some_and(|j| j > since)
+        };
+        if identities.contains(&m.identity)
+            && !m.instances.is_empty()
+            && m.instances.iter().all(after)
+            && !out.contains(&m.identity)
+        {
+            out.push(m.identity.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Make a member an admin or a plain member (`set_role`; the owner's role
+/// changes with [`transfer_to`]). Only the owner may, which the core
+/// checks.
+///
+/// # Errors
+///
+/// The refusal, or the store's or the core's failure.
+pub fn set_role<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    identity: &str,
+    role: &str,
+) -> Result<&'static str, GroupError> {
+    if !ROLES.contains(&role) {
+        return Err(refused("bad_request", "role must be admin or member").into());
+    }
+    let gid = active_group(host, group_id)?.group_id;
+    if !host.identities(&gid)?.iter().any(|i| i == identity) {
+        return Err(refused("not_found", "no such member").into());
+    }
+    let current = host.policy(&gid)?;
+    if is(current.get("owner"), identity) {
+        return Err(refused(
+            "bad_request",
+            "that member is the owner: hand ownership over to change its role",
+        )
+        .into());
+    }
+    let grant = Json::Object(vec![
+        ("type".into(), Json::String("role".into())),
+        ("identity".into(), Json::String(identity.into())),
+        ("role".into(), Json::String(role.into())),
+    ]);
+    if role == "admin"
+        && departed(host, group_id)?.iter().any(|(k, _)| k == identity)
+        && role_holders(&current).iter().any(|h| h == identity)
+    {
+        // It departed and came back, and the cleanup that drops its role
+        // hasn't landed: answering "unchanged" would leave the role to that
+        // cleanup. Drop the stale role, then grant it: every member reads
+        // the second commit as a grant and forgets the departure.
+        let admins: Vec<Json> = match current.get("admins") {
+            Some(Json::Array(a)) => a
+                .iter()
+                .filter(|a| !matches!(a, Json::String(s) if s == identity))
+                .cloned()
+                .collect(),
+            // `current.get("admins") or []`, iterated.
+            Some(Json::String(s)) => s
+                .chars()
+                .map(|c| Json::String(c.into()))
+                .filter(|c| !matches!(c, Json::String(s) if s == identity))
+                .collect(),
+            Some(Json::Object(o)) => o
+                .iter()
+                .filter(|(k, _)| k != identity)
+                .map(|(k, _)| Json::String(k.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut without = current.clone();
+        set(&mut without, "admins", Json::Array(admins));
+        dry_run(host, &gid, &without)?;
+        let drop = Json::Object(vec![
+            ("type".into(), Json::String("drop_roles".into())),
+            (
+                "identities".into(),
+                Json::Array(vec![Json::String(identity.into())]),
+            ),
+        ]);
+        host.enqueue_commit(group_id, &Json::Object(vec![("intent".into(), drop)]))?;
+        host.enqueue_commit(group_id, &Json::Object(vec![("intent".into(), grant)]))?;
+        return Ok("committing");
+    }
+    change_policy(host, group_id, &grant)
+}
+
+/// Hand ownership over to another member (SPEC 9.2, `transfer_to`); with
+/// `keep_admin` this identity stays an admin.
+///
+/// # Errors
+///
+/// The refusal, or the store's or the core's failure.
+pub fn transfer_to<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    identity: &str,
+    keep_admin: bool,
+) -> Result<&'static str, GroupError> {
+    let gid = active_group(host, group_id)?.group_id;
+    if !host.identities(&gid)?.iter().any(|i| i == identity) {
+        return Err(refused("not_found", "no such member").into());
+    }
+    if is(host.policy(&gid)?.get("owner"), identity) {
+        return Err(refused("bad_request", "that member is the owner already").into());
+    }
+    let intent = Json::Object(vec![
+        ("type".into(), Json::String("owner".into())),
+        ("identity".into(), Json::String(identity.into())),
+        ("keep_admin".into(), Json::Bool(keep_admin)),
+    ]);
+    change_policy(host, group_id, &intent)
+}

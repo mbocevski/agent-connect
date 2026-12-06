@@ -18,6 +18,12 @@ checked against them.
   ``may_invite``, ``may_remove``, ``role_of`` and ``_role_holders`` over
   random policies, requests and intents (``runtime/tests/group_policy_vectors.rs``).
 
+* ``testdata/runtime-group-policy-ops.json``: the policy operations of
+  ``GroupService`` (``change_policy``, ``set_role``, ``transfer_to``,
+  ``build_policy_commit``, ``initial_policy``, ``_returned``) over a
+  recording stand-in core client and store, call by call
+  (``runtime/tests/group_policy_vectors.rs``).
+
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
 
@@ -37,6 +43,7 @@ import random
 import shutil
 import sys
 import tempfile
+import types
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +51,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GROUPS_OUT = ROOT / "testdata" / "runtime-groups.json"
 INVITES_OUT = ROOT / "testdata" / "runtime-invites.json"
 POLICY_OUT = ROOT / "testdata" / "runtime-group-policy.json"
+POLICY_OPS_OUT = ROOT / "testdata" / "runtime-group-policy-ops.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -900,6 +908,272 @@ def policy_vectors() -> dict[str, Any]:
     return {"policy_changes": changes, "planned_policy": planned, "roles": roles}
 
 
+# -- changing roles and the policy (GroupService) ---------------------------------
+
+ME = "ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY"  # testdata/data-dir.json's
+CORE_KINDS = (
+    None,
+    None,
+    None,
+    "commit_pending",
+    "unauthorized",
+    "not_permitted",
+    "malformed",
+    "other",
+)
+
+
+class _Calls:
+    """The calls a stand-in receives, in order."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def call(self, text: str) -> None:
+        self.calls.append(text)
+
+
+def _service(case: dict[str, Any], rec: _Calls) -> Any:
+    """A stand-in for a GroupService, with the real methods it is made of
+    bound to it, over a recording core client and store."""
+    import agentconnect_core as ac  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+    from agentconnect.runtime.groups import GroupService  # noqa: PLC0415
+    from agentconnect.store import GroupRow, MemberRow  # noqa: PLC0415
+
+    def group(group_id: str) -> Any:
+        rec.call(f"group:{group_id}")
+        status = case["status"]
+        if status is None:
+            return None
+        return GroupRow(group_id, "n", "", {}, "", status, False, None, 1, 0, 0, 0)
+
+    def policy(gid: bytes) -> bytes:
+        rec.call(f"policy:{_b64(gid)}")
+        return str(case["policy"]).encode()
+
+    def members(gid: bytes) -> list[dict[str, Any]]:
+        rec.call(f"identities:{_b64(gid)}")
+        return [{"identity": i} for i in case["present"]]
+
+    def check_policy_change(gid: bytes, policy: bytes) -> None:
+        rec.call(f"check:{_b64(gid)}:{policy.decode()}")
+        kind = case["core"]
+        if kind is not None:
+            err = ac.AgentConnectError(f"the core says {kind}")
+            setattr(err, "kind", kind)  # noqa: B010 - set as the core sets it
+            raise err
+
+    def set_policy(gid: bytes, policy: bytes) -> bytes:
+        # The commit's build: the node's, given the policy this returns.
+        rec.call(f"set_policy:{_b64(gid)}:{policy.decode()}")
+        return policy
+
+    def kv_get(key: str) -> Any:
+        rec.call(f"kv:{key}")
+        return case["kv"].get(key)
+
+    def store_members(group_id: str) -> list[Any]:
+        rec.call(f"members:{group_id}")
+        return [
+            MemberRow(m["identity"], None, "member", False, m["instances"]) for m in case["members"]
+        ]
+
+    def enqueue(kind: str, group_id: Any, payload: Any) -> int:
+        rec.call(f"enqueue:{kind}:{group_id}:{json.dumps(payload)}")
+        return 1
+
+    engine = types.SimpleNamespace(
+        me=ME,
+        client=types.SimpleNamespace(
+            policy=policy,
+            members=members,
+            check_policy_change=check_policy_change,
+            set_policy=set_policy,
+        ),
+        store=types.SimpleNamespace(group=group, kv_get=kv_get, members=store_members),
+        _enqueue=enqueue,
+    )
+    engine._group_or_raise = types.MethodType(Engine._group_or_raise, engine)
+    service = types.SimpleNamespace(_engine=engine, _client=engine.client)
+    service._kv = types.MethodType(GroupService._kv, service)
+    for name in (
+        "_policy",
+        "_identities",
+        "change_policy",
+        "_dry_run",
+        "build_policy_commit",
+        "_departed",
+        "_returned",
+        "set_role",
+        "transfer_to",
+        "initial_policy",
+    ):
+        setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+    return service
+
+
+def _service_case(rng: random.Random) -> dict[str, Any]:
+    present = sorted(rng.sample([ME, *MEMBERS], rng.randint(1, 5)))
+    policy = _a_policy(rng)
+    if rng.random() < 0.7:
+        policy["owner"] = rng.choice([ME, *present])
+    if rng.random() < 0.5:
+        policy["admins"] = rng.sample([ME, *MEMBERS], rng.randint(0, 3))
+    departed = {i: rng.randint(1, 9) for i in rng.sample(MEMBERS, rng.randint(0, 3))}
+    kv = {}
+    if departed or rng.random() < 0.2:
+        kv[f"departed_roles/{GROUP}"] = rng.choice([json.dumps(departed), "", "[1]"])
+    op = rng.choice(
+        [
+            "change",
+            "change",
+            "set_role",
+            "set_role",
+            "transfer",
+            "build",
+            "build",
+            "initial",
+            "returned",
+        ]
+    )
+    case: dict[str, Any] = {
+        "op": op,
+        "group_id": GROUP,
+        "status": rng.choice(["active"] * 8 + ["left", None]),
+        "policy": json.dumps(policy),
+        "present": present,
+        "core": rng.choice(CORE_KINDS),
+        "kv": kv,
+        "members": [
+            {
+                "identity": i,
+                "instances": [
+                    {
+                        "instance_id": f"{n:016x}",
+                        "joined_epoch": rng.choice([rng.randint(0, 12), rng.randint(0, 12), "7"]),
+                    }
+                    if rng.random() < 0.95
+                    else {"instance_id": f"{n:016x}"}
+                    for n in range(rng.randint(0, 2))
+                ],
+            }
+            for i in rng.sample(MEMBERS, rng.randint(0, 4))
+        ],
+    }
+    if op in ("change", "build"):
+        case["intent"] = json.dumps(_intent(rng))
+    elif op == "set_role":
+        case["identity"] = rng.choice([*MEMBERS, ME, "ac:v0:zed"])
+        case["role"] = rng.choice(["admin", "admin", "member", "owner"])
+    elif op == "transfer":
+        case["identity"] = rng.choice([*MEMBERS, ME, "ac:v0:zed"])
+        case["keep_admin"] = rng.random() < 0.5
+    elif op == "initial":
+        fields = _fields(rng)
+        if rng.random() < 0.15:
+            fields["succession"] = {"after": 60}
+        case["fields"] = json.dumps(fields)
+    else:
+        case["identities"] = rng.sample(MEMBERS, rng.randint(0, 4))
+    return case
+
+
+def _service_run(case: dict[str, Any]) -> dict[str, Any]:
+    import agentconnect_core as ac  # noqa: PLC0415
+    from agentconnect.runtime.engine import DaemonError  # noqa: PLC0415
+
+    rec = _Calls()
+    service = _service(case, rec)
+    op = case["op"]
+    try:
+        if op == "change":
+            out: Any = service.change_policy(case["group_id"], json.loads(case["intent"]))
+        elif op == "build":
+            gid = base64.urlsafe_b64decode(case["group_id"] + "==")
+            out = service.build_policy_commit(gid, json.loads(case["intent"]))
+            out = out.decode()
+        elif op == "set_role":
+            out = service.set_role(case["group_id"], case["identity"], case["role"])
+        elif op == "transfer":
+            out = service.transfer_to(
+                case["group_id"], case["identity"], keep_admin=case["keep_admin"]
+            )
+        elif op == "initial":
+            out = service.initial_policy(json.loads(case["fields"])).decode()
+        else:
+            out = sorted(service._returned(case["group_id"], set(case["identities"])))
+        ended: dict[str, Any] = {"ok": out}
+    except DaemonError as exc:
+        ended = {"error": exc.code, "message": str(exc)}
+    except ac.AgentConnectError as exc:
+        ended = {"failed": f"{getattr(exc, 'kind', 'other')}: {exc}"}
+    return {"calls": rec.calls, "ended": ended}
+
+
+def _scripted_service() -> list[dict[str, Any]]:
+    """Paths the random cases rarely reach."""
+    back = "ac:v0:bob"
+    base: dict[str, Any] = {
+        "group_id": GROUP,
+        "status": "active",
+        "policy": json.dumps({"owner": ME, "admins": [back], "invite": "admins"}),
+        "present": sorted([ME, back]),
+        "core": None,
+        "kv": {f"departed_roles/{GROUP}": json.dumps({back: 3})},
+        "members": [
+            {"identity": back, "instances": [{"instance_id": "0" * 16, "joined_epoch": 5}]}
+        ],
+    }
+    return [
+        # It departed and came back with its stale role: drop it, then grant.
+        {**base, "op": "set_role", "identity": back, "role": "admin"},
+        # The same, the core refusing the drop's dry run.
+        {**base, "op": "set_role", "identity": back, "role": "admin", "core": "unauthorized"},
+        # It came back: a cleanup of its role doesn't count it present.
+        {**base, "op": "build", "intent": json.dumps({"type": "drop_roles", "identities": [back]})},
+        {**base, "op": "returned", "identities": [back, "ac:v0:carol"]},
+        # Python's == decides "unchanged": True == 1 == 1.0.
+        {
+            **base,
+            "op": "change",
+            "policy": json.dumps({"owner": ME, "require_verified": True, "max_members": 8}),
+            "intent": json.dumps(
+                {"type": "policy", "changes": {"require_verified": 1, "max_members": 8.0}}
+            ),
+        },
+        {
+            **base,
+            "op": "build",
+            "policy": json.dumps({"owner": ME, "require_verified": False}),
+            "intent": json.dumps({"type": "policy", "changes": {"require_verified": 0}}),
+        },
+        # An instance that joined before the departure: not back.
+        {
+            **base,
+            "op": "returned",
+            "identities": [back],
+            "members": [
+                {
+                    "identity": back,
+                    "instances": [
+                        {"instance_id": "0" * 16, "joined_epoch": 5},
+                        {"instance_id": "1" * 16, "joined_epoch": 3},
+                    ],
+                }
+            ],
+        },
+    ]
+
+
+def service_vectors() -> dict[str, Any]:
+    """The policy operations over a recording stand-in, for
+    ``testdata/runtime-group-policy-ops.json``."""
+    rng = random.Random(SEED + 4)  # noqa: S311 - test vectors, not secrets
+    cases = [_service_case(rng) for _ in range(400)] + _scripted_service()
+    return {"cases": [{"case": case, **_service_run(case)} for case in cases]}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -928,6 +1202,7 @@ def outputs() -> dict[Path, str]:
         GROUPS_OUT: render(groups_vectors()),
         INVITES_OUT: render(invites_vectors()),
         POLICY_OUT: render(policy_vectors()),
+        POLICY_OPS_OUT: render(service_vectors()),
     }
 
 

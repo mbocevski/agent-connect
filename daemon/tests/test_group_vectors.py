@@ -1,5 +1,6 @@
 """Contract vectors ``testdata/runtime-groups.json``,
-``testdata/runtime-invites.json`` and ``testdata/runtime-group-policy.json``:
+``testdata/runtime-invites.json``, ``testdata/runtime-group-policy.json`` and
+``testdata/runtime-group-policy-ops.json``:
 what the Python runtime's group path answers for a set of inputs, which the
 Rust runtime must answer too (``runtime/tests/groups_vectors.rs``,
 ``runtime/tests/invites_vectors.rs``,
@@ -7,7 +8,7 @@ Rust runtime must answer too (``runtime/tests/groups_vectors.rs``,
 every answer from the Python modules, so the files can't drift from them:
 after a change to the store's groups, members, cards, invites, join
 approvals, join ledger or joins, to what forgetting a group deletes, or to
-the policy's arithmetic, run ``scripts/gen_group_vectors.py``."""
+the policy's arithmetic or operations, run ``scripts/gen_group_vectors.py``."""
 
 from __future__ import annotations
 

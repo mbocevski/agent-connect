@@ -5,13 +5,17 @@
 //! as JSON text, so their keys' order is pinned. The Python side is
 //! `daemon/tests/test_group_vectors.py`.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::groups::{
-    may_invite, may_remove, planned_policy, policy_changes, role_holders, role_of,
+    CoreRefusal, GroupError, PolicyHost, build_policy_commit, change_policy, initial_policy,
+    may_invite, may_remove, planned_policy, policy_changes, returned, role_holders, role_of,
+    set_role, transfer_to,
 };
 use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::store::{GroupRow, MemberRow};
 use serde_json::{Value, json};
 
 fn vectors() -> Value {
@@ -102,5 +106,187 @@ fn the_vectors_reach_every_branch() {
                     .contains(&format!("\"{kind}\""))),
             "{kind}"
         );
+    }
+}
+
+// -- the policy operations, over a recording stand-in -------------------------
+
+const ME: &str = "ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY";
+
+struct Host<'a> {
+    case: &'a Value,
+    calls: RefCell<Vec<String>>,
+}
+
+impl Host<'_> {
+    fn call(&self, text: String) {
+        self.calls.borrow_mut().push(text);
+    }
+}
+
+impl PolicyHost for Host<'_> {
+    fn me(&self) -> &str {
+        ME
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
+        self.call(format!("group:{group_id}"));
+        let Some(status) = self.case["status"].as_str() else {
+            return Ok(None);
+        };
+        Ok(Some(GroupRow {
+            group_id: group_id.into(),
+            name: "n".into(),
+            purpose: String::new(),
+            policy: json!({}),
+            adapter: String::new(),
+            status: status.into(),
+            out_of_sync: false,
+            out_of_sync_reason: None,
+            epoch: 1,
+            created_at: 0,
+            last_own_commit_at: 0,
+            msgs_since_commit: 0,
+            hidden: false,
+            origin: None,
+            adapters: None,
+            tier: false,
+        }))
+    }
+
+    fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
+        self.call(format!("policy:{group_id}"));
+        Ok(load(&self.case["policy"]))
+    }
+
+    fn identities(&self, group_id: &str) -> Result<Vec<String>, GroupError> {
+        self.call(format!("identities:{group_id}"));
+        Ok(strings(&self.case["present"]))
+    }
+
+    fn check_policy_change(&self, group_id: &str, policy: &[u8]) -> Result<(), CoreRefusal> {
+        self.call(format!(
+            "check:{group_id}:{}",
+            std::str::from_utf8(policy).unwrap()
+        ));
+        match self.case["core"].as_str() {
+            None => Ok(()),
+            Some(kind) => Err(CoreRefusal {
+                kind: kind.into(),
+                message: format!("the core says {kind}"),
+            }),
+        }
+    }
+
+    fn kv(&self, key: &str) -> Result<Option<String>, GroupError> {
+        self.call(format!("kv:{key}"));
+        Ok(self.case["kv"][key].as_str().map(Into::into))
+    }
+
+    fn members(&self, group_id: &str) -> Result<Vec<MemberRow>, GroupError> {
+        self.call(format!("members:{group_id}"));
+        Ok(self.case["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| MemberRow {
+                identity: m["identity"].as_str().unwrap().into(),
+                display_name: None,
+                role: "member".into(),
+                verified: false,
+                instances: m["instances"].as_array().unwrap().clone(),
+                verified_epoch: None,
+            })
+            .collect())
+    }
+
+    fn enqueue_commit(&self, group_id: &str, payload: &Json) -> Result<(), GroupError> {
+        self.call(format!(
+            "enqueue:commit:{group_id}:{}",
+            pyjson::dumps(payload)
+        ));
+        Ok(())
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn ended(out: Result<Value, GroupError>) -> Value {
+    match out {
+        Ok(v) => json!({"ok": v}),
+        Err(GroupError::Refused(e)) => json!({"error": e.code, "message": e.message}),
+        Err(GroupError::Failed(f)) => json!({"failed": f}),
+    }
+}
+
+fn run(host: &Host<'_>, case: &Value) -> Result<Value, GroupError> {
+    let gid = case["group_id"].as_str().unwrap();
+    let text = |k: &str| case[k].as_str().unwrap();
+    match text("op") {
+        "change" => change_policy(host, gid, &load(&case["intent"])).map(|s| json!(s)),
+        "build" => {
+            let policy = build_policy_commit(host, gid, &load(&case["intent"]))?;
+            let policy = String::from_utf8(policy).unwrap();
+            // The node builds the commit with the core's set_policy.
+            host.call(format!("set_policy:{gid}:{policy}"));
+            Ok(json!(policy))
+        }
+        "set_role" => set_role(host, gid, text("identity"), text("role")).map(|s| json!(s)),
+        "transfer" => transfer_to(
+            host,
+            gid,
+            text("identity"),
+            case["keep_admin"].as_bool().unwrap(),
+        )
+        .map(|s| json!(s)),
+        "initial" => {
+            // The core's defaults for this identity.
+            let policy = agentconnect_core::GroupPolicy::default_for(ME);
+            policy.validate().unwrap();
+            let defaults = load(&json!(
+                String::from_utf8(policy.to_json().unwrap()).unwrap()
+            ));
+            initial_policy(&defaults, &load(&case["fields"]))
+                .map(|p| json!(String::from_utf8(p).unwrap()))
+                .map_err(GroupError::Refused)
+        }
+        _ => {
+            let mut out = returned(host, gid, &strings(&case["identities"]))?;
+            out.sort();
+            Ok(json!(out))
+        }
+    }
+}
+
+#[test]
+fn the_policy_operations_ask_and_answer_as_the_python() {
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-policy-ops.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() > 400);
+    for (i, c) in cases.iter().enumerate() {
+        let case = &c["case"];
+        let host = Host {
+            case,
+            calls: RefCell::default(),
+        };
+        let out = ended(run(&host, case));
+        assert_eq!(
+            json!(host.calls.borrow().clone()),
+            c["calls"],
+            "case {i}: {case}"
+        );
+        assert_eq!(out, c["ended"], "case {i}: {case}");
     }
 }
