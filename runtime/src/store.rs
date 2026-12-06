@@ -120,6 +120,7 @@ pub mod queue;
 pub mod sas;
 pub mod schema;
 pub mod settled;
+pub mod succession;
 pub mod trust;
 
 /// The `kv` table: small values the runtime keeps by name.
