@@ -69,7 +69,11 @@ def _bin(tmp_path: Path) -> Path:
 
 
 def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # Nothing of a push that these tests run inside: a train exports the SKIP_
+    # variables for its own pushes, and the hook runner the PRE_COMMIT_ ones.
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "SKIP_", "PRE_COMMIT_"))
+    }
     env["PATH"] = f"{_bin(tmp_path)}{os.pathsep}{env['PATH']}"
     env["LOG"] = str(tmp_path / "calls")
     return env | extra
@@ -396,3 +400,15 @@ def test_a_listing_that_cant_be_read_or_may_be_cut_off_is_not_guessed_from(
     assert cut.returncode == 1
     assert "200 or more open PRs" in cut.stderr
     assert not any(c.startswith("gh pr create") for c in _calls(full))
+
+
+def test_the_tests_dont_inherit_a_pushs_own_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run from a train's pre-push hook, with every check waived there, a test of
+    the unset case must still see it unset."""
+    for name in ("SKIP_CHANGELOG", "SKIP_DOCS", "SKIP_README", "PRE_COMMIT_REMOTE_BRANCH"):
+        monkeypatch.setenv(name, "true")
+    env = _env(tmp_path)
+    assert not [name for name in env if name.startswith(("SKIP_", "PRE_COMMIT_", "GIT_"))]
+    assert _env(tmp_path, SKIP_DOCS="false")["SKIP_DOCS"] == "false"
