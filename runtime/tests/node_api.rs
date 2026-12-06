@@ -9,7 +9,7 @@
 //! can read them, never shown in `Debug` or in a refusal.
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::tokens::{
-    API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE,
+    API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE, TokenError,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -314,6 +314,32 @@ async fn missing_token_files_are_made_private_and_a_readable_one_is_refused() {
         open(dir.path(), &wrong),
         Err(NodeError::Tokens(_))
     ));
+    assert!(!DataDirLock::probe(dir.path()).unwrap().0);
+}
+
+/// A token file another user owns, even private to it, is refused before it
+/// is read: a link to a file of root's with no group or other bits.
+#[tokio::test]
+async fn a_token_file_another_user_owns_is_refused() {
+    let (dir, keys) = fixture(None);
+    let me = std::fs::metadata(dir.path()).unwrap().uid();
+    let Some(foreign) = [
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/ssh/ssh_host_ed25519_key",
+        "/etc/ssh/ssh_host_ecdsa_key",
+        "/etc/ssh/ssh_host_rsa_key",
+    ]
+    .into_iter()
+    .find(|p| std::fs::metadata(p).is_ok_and(|m| m.uid() != me && m.mode() & 0o077 == 0)) else {
+        eprintln!("skipped: no file of another user's, private to it, on this host");
+        return;
+    };
+    std::os::unix::fs::symlink(foreign, dir.path().join(API_TOKEN_FILE)).unwrap();
+    match open(dir.path(), &keys) {
+        Err(NodeError::Tokens(TokenError::NotPrivate(name))) => assert_eq!(name, API_TOKEN_FILE),
+        other => panic!("{other:?}"),
+    }
     assert!(!DataDirLock::probe(dir.path()).unwrap().0);
 }
 
