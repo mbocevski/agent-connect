@@ -121,6 +121,8 @@ progress_secs="${AC_TRAIN_PROGRESS_SECS:-300}"
 
 # Resolved now: where this script is, which may not be the repository it works on.
 here="$(cd "$(dirname "$0")" && pwd)"
+# The justfile this script belongs to: its recipes run the scripts beside it.
+own_justfile="$(cd "$here/.." && pwd)/justfile"
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 log="$(mktemp)"
@@ -229,7 +231,8 @@ rebase_in_progress() {
     )
 }
 
-# `just update-branch` in the branch's checkout. Sets expected to the new head.
+# The train's own `just update-branch`, run in the branch's checkout. Sets
+# expected to the new head.
 update_branch() {
     [[ "$branch" != merge-train/* ]] \
         || stop "its branch is $branch, and merge-train/ is where the train keeps its own branches; rename the PR's branch"
@@ -242,7 +245,12 @@ update_branch() {
         # checkouts built there, and the push's tests would run it: forget the
         # workspace's own artifacts first (see the script).
         # (Chained: errexit is off inside this `if`, and a failed clean must stop it.)
-        "$here/clean-workspace-artifacts.sh" . && just update-branch "$pr"
+        # The recipe of the train's own justfile, which runs the script beside
+        # it, in this checkout. Not the checkout's own `just update-branch`: a
+        # PR's branch has the scripts as they were when it left main, and a
+        # fault fixed since would run again on the very branches it bites.
+        "$here/clean-workspace-artifacts.sh" . \
+            && just --justfile "$own_justfile" --working-directory "$PWD" update-branch "$pr"
     ) >"$log" 2>&1 </dev/null; then
         if rebase_in_progress; then
             # The branch goes with the worktree, and with it update-branch's

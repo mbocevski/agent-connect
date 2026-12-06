@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -75,10 +76,21 @@ elif tool == "cargo":
     else:
         sys.exit(99)
 elif tool == "just":
+    # The train names its own justfile for a recipe it runs in a PR's checkout.
+    own = None
+    if args[:1] == ["--justfile"] and args[2:3] == ["--working-directory"]:
+        own, where, args = args[1], args[3], args[4:]
+        log(f"justfile {own} in {where}")
     recipe, n = args
     pr = state[n]
     log(f"just {recipe} {n} {os.path.realpath(os.getcwd())}")
     if recipe == "update-branch":
+        if own is None or os.path.realpath(where) != os.path.realpath(os.getcwd()):
+            # Plain `just update-branch` here is the branch's own copy of the
+            # recipe and its script: stale, for all the train knows.
+            print("update-branch: the branch's own copy ran")
+            open(os.path.join(os.path.dirname(state_path), "stale-copy-ran"), "w").close()
+            sys.exit(1)
         mode = pr.get("update", "ok")
         if mode == "conflict":
             print("update-branch: rebase stopped")
@@ -1324,3 +1336,42 @@ def test_the_recipe_and_its_docs_exist() -> None:
     assert "merge-train +prs:" in justfile
     assert "scripts/merge-train.sh {{ prs }}" in justfile
     assert "just merge-train" in CONTRIBUTING.read_text(encoding="utf-8")
+
+
+# -- whose update-branch runs in a PR's checkout --------------------------------------
+#
+# A PR's branch has the repository's scripts as they were when it left main. The
+# train rebases it in its own checkout, and must not run that checkout's copy:
+# a fault fixed on main since would run again, on exactly the old branches.
+
+
+def test_the_rebase_is_run_by_the_trains_own_recipe_in_the_prs_checkout(train: Train) -> None:
+    train.prs(p1={"behind": [1, 0], "checks": [PENDING, GREEN]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert not (train.state_path.parent / "stale-copy-ran").exists()
+    (named,) = [c for c in train.calls() if c.startswith("justfile ")]
+    justfile, _, where = named.removeprefix("justfile ").partition(" in ")
+    assert Path(justfile) == SCRIPT.parent.parent / "justfile"
+    (ran,) = [c for c in train.calls() if c.startswith("just update-branch 1 ")]
+    assert Path(where).resolve() == Path(ran.removeprefix("just update-branch 1 ")).resolve()
+    # And the merge, which is not run in the PR's checkout, is the plain recipe.
+    assert train.recipes() == ["update-branch 1", "merge 1"]
+
+
+def test_the_trains_justfile_is_the_one_beside_its_scripts() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'own_justfile="$(cd "$here/.." && pwd)/justfile"' in text
+    assert (
+        'just --justfile "$own_justfile" --working-directory "$PWD" update-branch "$pr"'
+    ) in text
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    # Nowhere is the plain recipe run: only named in messages to the reader.
+    assert not re.search(r"(^|&&|;)\s*just update-branch\b", code, flags=re.M)
+
+
+def test_the_recipe_runs_the_script_beside_its_justfile() -> None:
+    justfile = (SCRIPT.parent.parent / "justfile").read_text(encoding="utf-8")
+    assert (
+        'update-branch pr:\n    "{{ justfile_directory() }}/scripts/update-branch.sh" {{ pr }}\n'
+    ) in justfile
