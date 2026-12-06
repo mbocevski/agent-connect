@@ -45,7 +45,6 @@ ODD_NAMES = (
     "back\\slash",
     "new\nline",
     "tab\t",
-    "carriage\rreturn",
     "\x00nul",
     "\x7fdel",
     "\x85next line",
@@ -87,8 +86,10 @@ def limits_vectors(rng: random.Random) -> list[dict[str, Any]]:
         except ValueError as err:
             case["error"] = str(err)
         out.append(case)
-    # Each odd name once whatever the draws, so every way `repr` spells one is pinned.
-    for name in ODD_NAMES:
+    # Each odd name once whatever the draws, so every way `repr` spells one is
+    # pinned; and a carriage return, kept out of the draws so the sections
+    # after this one draw as they did.
+    for name in (*ODD_NAMES, "carriage\rreturn"):
         raw = {name: 1}
         case = {"raw": raw, "raw_text": json.dumps(raw)}
         try:
