@@ -94,7 +94,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: python3 scripts/check_nightly.py "$GITHUB_SHA" --tag "$GITHUB_REF_NAME"
+        run: python3 scripts/check_nightly.py "$GITHUB_SHA" --tag "$GITHUB_REF_NAME" --run "$GITHUB_RUN_ID"
 
   # One build per platform. Each signs and attests its own artifacts, so a
   # platform's job can be rerun alone. The pure-Python packages and the sdists

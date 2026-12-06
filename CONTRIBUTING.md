@@ -430,9 +430,11 @@ the next release, and so is a fix found while the release is made: it goes to
      and `pip-audit`), and the release branch's `ci` run checks the Rust
      advisories again (`just deny`) but not the Python ones.
 6. The tag starts the `release` workflow, which makes the same checks before
-   it builds anything, counting nightly runs from before the tag. If it fails
-   there, nothing was published: delete the tag, fix what it named and tag
-   again.
+   it builds anything. It counts the nightly runs from before its own run was
+   created, and their seven days to then: GitHub's time, not the date written
+   in the tag, which whoever makes the tag chooses. A re-run of that run is
+   judged as its first attempt was. If it fails there, nothing was published:
+   delete the tag, fix what it named and tag again.
 7. After the tag, in a new branch at `origin/main`, `just release-forward
    X.Y.Z` brings the release to `main`: `CHANGELOG.md` gets the release's
    section, the fragments the release shipped are removed (one added since

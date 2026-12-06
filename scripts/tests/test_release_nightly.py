@@ -161,9 +161,20 @@ def commit(sha: str, *parents: str) -> dict[str, Any]:
     }
 
 
+#: The `release` workflow's run that checks the tag.
+RUN = "77"
+
+
 def replies(
-    *runs: dict[str, Any], head: str, base: str, tagged: str | None = None
+    *runs: dict[str, Any],
+    head: str,
+    base: str,
+    tagged: str | None = None,
+    tagger: str | None = None,
 ) -> dict[str, Any]:
+    """``tagged`` is when GitHub created the release run for the tag (its first
+    attempt), which is what counts; ``tagger`` is the date written in the tag,
+    the same unless given."""
     out: dict[str, Any] = {
         f"commits/{head}": commit(head, base, OLDER),
         f"commits/{base}": commit(base),
@@ -171,7 +182,8 @@ def replies(
     }
     if tagged is not None:
         out["git/ref/tags/v1.0.0"] = {"object": {"type": "tag", "sha": "d" * 40}}
-        out[f"git/tags/{'d' * 40}"] = {"tagger": {"date": stamp(tagged)}}
+        out[f"git/tags/{'d' * 40}"] = {"tagger": {"date": stamp(tagger or tagged)}}
+        out[f"actions/runs/{RUN}/attempts/1"] = {"created_at": stamp(tagged), "head_sha": head}
     return out
 
 
@@ -292,21 +304,87 @@ def test_a_nightly_started_after_the_tag_doesnt_count(gate: Gate) -> None:
     before = gate.run(1, "base", "success", "02T03:00:00")
     after = gate.run(2, "head", "failure", "03T03:00:00")
     found = gate.replies(before, after, tagged="02T12:00:00")
-    out = gate.check(found, "--tag", "v1.0.0")
+    out = gate.check(found, "--tag", "v1.0.0", "--run", RUN)
     assert out.returncode == 0, out.stderr
     # A tag made with only a later green run has none to go by.
     late = gate.replies(gate.run(3, "base", "success", "03T03:00:00"), tagged="02T12:00:00")
-    out = gate.check(late, "--tag", "v1.0.0")
+    out = gate.check(late, "--tag", "v1.0.0", "--run", RUN)
     assert out.returncode == 1
-    assert "from before v1.0.0" in out.stderr
+    assert "from before the release run for v1.0.0 started" in out.stderr
     assert "delete the tag" in out.stderr
+
+
+# The date in a tag is written by whoever makes the tag. The age of a nightly,
+# and which runs came "after the tag", go by when GitHub created the release
+# run instead.
+
+
+@needs_tools
+def test_a_tag_dated_back_doesnt_pass_an_old_green_nightly(gate: Gate) -> None:
+    month_old = run_of(1, gate.sha("base"), "success", "2025-12-01T03:00:00Z")
+    found = gate.replies(month_old, tagged="05T12:00:00", tagger="2025-12-02T00:00:00Z")
+    out = gate.check(found, "--tag", "v1.0.0", "--run", RUN)
+    assert out.returncode == 1
+    assert "started more than 7 days before the release run for v1.0.0 started" in out.stderr
+    # Dated honestly it fails the same way, and a recent nightly passes.
+    honest = gate.replies(month_old, tagged="05T12:00:00")
+    assert gate.check(honest, "--tag", "v1.0.0", "--run", RUN).returncode == 1
+    recent = gate.replies(gate.run(2, "base", "success", "02T03:00:00"), tagged="05T12:00:00")
+    assert gate.check(recent, "--tag", "v1.0.0", "--run", RUN).returncode == 0
+
+
+@needs_tools
+def test_a_tag_dated_back_doesnt_hide_the_red_nightlies_after_that_date(gate: Gate) -> None:
+    green = gate.run(1, "base", "success", "01T03:00:00")
+    red = gate.run(2, "base", "failure", "03T03:00:00")
+    found = gate.replies(green, red, tagged="05T12:00:00", tagger="02T00:00:00")
+    out = gate.check(found, "--tag", "v1.0.0", "--run", RUN)
+    assert out.returncode == 1
+    assert "did not succeed (failure): https://example.test/runs/2" in out.stderr
+    # A tag dated forward gains nothing either: the run's time is the cut-off.
+    later = gate.run(3, "base", "success", "05T18:00:00")
+    ahead = gate.replies(red, later, tagged="05T12:00:00", tagger="2026-02-01T00:00:00Z")
+    out = gate.check(ahead, "--tag", "v1.0.0", "--run", RUN)
+    assert out.returncode == 1
+    assert "did not succeed (failure)" in out.stderr
+
+
+@needs_tools
+def test_a_re_run_is_judged_by_when_the_first_attempt_was_created(gate: Gate) -> None:
+    """Only the first attempt is asked about: a later attempt's time, and the
+    run's own, which GitHub moves on a re-run, are not read."""
+    found = gate.replies(gate.run(1, "base", "success", "02T03:00:00"), tagged="05T12:00:00")
+    found[f"actions/runs/{RUN}"] = {"created_at": stamp("2026-03-01T00:00:00Z")}
+    found[f"actions/runs/{RUN}/attempts/2"] = {
+        "created_at": "2026-03-01T00:00:00Z",
+        "head_sha": gate.repo.head,
+    }
+    out = gate.check(found, "--tag", "v1.0.0", "--run", RUN)
+    assert out.returncode == 0, out.stderr
+    text = CHECK.read_text(encoding="utf-8")
+    assert 'gh(f"actions/runs/{run}/attempts/1")' in text
+    assert text.count("actions/runs/") == 1
+    assert '["tagger"]' not in text
+
+
+@needs_tools
+def test_the_run_has_to_be_a_run_on_the_tagged_commit(gate: Gate) -> None:
+    found = gate.replies(gate.run(1, "base", "success", "02T03:00:00"), tagged="05T12:00:00")
+    found[f"actions/runs/{RUN}/attempts/1"]["head_sha"] = gate.repo.base
+    out = gate.check(found, "--tag", "v1.0.0", "--run", RUN)
+    assert out.returncode == 1
+    assert f"the workflow run {RUN} is not a run on {gate.repo.head[:8]}" in out.stderr
+    for not_an_id in ("77/attempts/2", "../78", "x", "-1", "\uff17\uff17"):
+        out = gate.check(found, "--tag", "v1.0.0", "--run", not_an_id)
+        assert out.returncode in (1, 2)
+        assert "green nightly" not in out.stdout
 
 
 @needs_tools
 def test_a_lightweight_tag_is_refused(gate: Gate) -> None:
     found = gate.replies(gate.run(1, "head", "success", "02T03:00:00"))
     found["git/ref/tags/v1.0.0"] = {"object": {"type": "commit", "sha": gate.repo.head}}
-    out = gate.check(found, "--tag", "v1.0.0")
+    out = gate.check(found, "--tag", "v1.0.0", "--run", RUN)
     assert out.returncode == 1
     assert "not an annotated tag" in out.stderr
 
@@ -318,7 +396,19 @@ def test_a_gate_that_cant_ask_github_fails(gate: Gate) -> None:
     assert "HTTP 404" in out.stderr
 
 
-@pytest.mark.parametrize("args", [["--tag"], ["--nope", "x"], ["extra"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--tag"],
+        ["--nope", "x"],
+        ["extra"],
+        # A tag is judged by the run that checks it: one without the other is no use.
+        ["--tag", "v1.0.0"],
+        ["--run", "77"],
+        ["--tag", "v1.0.0", "--run"],
+        ["--run", "77", "--tag"],
+    ],
+)
 def test_wrong_arguments_are_a_usage_error(args: list[str]) -> None:
     out = subprocess.run(
         [sys.executable, str(CHECK), "HEAD", *args], capture_output=True, text=True, check=False
@@ -1032,7 +1122,15 @@ def test_a_tags_nightly_is_counted_to_the_tag_whatever_now_is_set_to(gate: Gate)
     late = gate.replies(run, tagged="2025-03-08T04:00:00Z")
     env = _without_now(fake_gh(gate.tmp, late), AC_NOW="2025-03-02T00:00:00Z")
     out = subprocess.run(
-        [sys.executable, "scripts/check_nightly.py", gate.repo.head, "--tag", "v1.0.0"],
+        [
+            sys.executable,
+            "scripts/check_nightly.py",
+            gate.repo.head,
+            "--tag",
+            "v1.0.0",
+            "--run",
+            RUN,
+        ],
         cwd=gate.repo.work,
         env=env,
         capture_output=True,
@@ -1040,7 +1138,7 @@ def test_a_tags_nightly_is_counted_to_the_tag_whatever_now_is_set_to(gate: Gate)
         check=False,
     )
     assert out.returncode == 1
-    assert "started more than 7 days before v1.0.0" in out.stderr
+    assert "started more than 7 days before the release run for v1.0.0 started" in out.stderr
     assert "AC_NOW" not in out.stderr
 
 
@@ -1065,12 +1163,12 @@ def test_for_a_tag_the_age_is_counted_from_when_the_tag_was_made(gate: Gate) -> 
     """A release from long ago can be published again: its nightly was recent then."""
     run = run_of(1, gate.sha("base"), "success", "2025-03-01T03:00:00Z")
     week = gate.replies(run, tagged="2025-03-08T02:00:00Z")
-    out = gate.check(week, "--tag", "v1.0.0")
+    out = gate.check(week, "--tag", "v1.0.0", "--run", RUN)
     assert out.returncode == 0, out.stderr
     late = gate.replies(run, tagged="2025-03-08T04:00:00Z")
-    out = gate.check(late, "--tag", "v1.0.0")
+    out = gate.check(late, "--tag", "v1.0.0", "--run", RUN)
     assert out.returncode == 1
-    assert "started more than 7 days before v1.0.0" in out.stderr
+    assert "started more than 7 days before the release run for v1.0.0 started" in out.stderr
 
 
 @needs_tools
@@ -1288,7 +1386,9 @@ def test_release_yml_gates_publishing_runs_on_the_nightly() -> None:
     version = _job("version")
     step = version.split("- name: A green nightly on the release commit or its base")[1]
     assert "if: steps.v.outputs.publish == 'true'" in step
-    assert 'check_nightly.py "$GITHUB_SHA" --tag "$GITHUB_REF_NAME"' in step
+    assert (
+        'check_nightly.py "$GITHUB_SHA" --tag "$GITHUB_REF_NAME" --run "$GITHUB_RUN_ID"'
+    ) in step
     release = version.split("- name: The tag is on the version's release commit")[1]
     release = release.split("- name: A green nightly")[0]
     assert "if: steps.v.outputs.publish == 'true'" in release
