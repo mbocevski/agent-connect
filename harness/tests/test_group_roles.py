@@ -516,7 +516,9 @@ async def test_a_removed_member_closes_its_invites(group: GroupFixture) -> None:
     made = await b.daemon.create_invite(gid)
     a.daemon.remove_member(gid, b.me)
     await b.wait(lambda: status(b, gid) == "removed")
-    await b.wait(lambda: b.daemon.store.invite(made["invite_id"])["status"] == "revoked")  # ty: ignore[not-subscriptable]
+    # Revoked at the relay, then forgotten with the group it was for.
+    await b.wait(lambda: b.daemon.store.invite(made["invite_id"]) is None)
+    assert b.daemon.keystore.get(f"invite/{made['invite_id']}") is None
 
 
 async def test_the_view_shows_the_policy_the_floor_and_new_instances(cluster: Cluster) -> None:

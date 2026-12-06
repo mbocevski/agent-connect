@@ -944,6 +944,66 @@ async def test_closed_invites_drop_their_secrets_and_are_revoked_when_the_relay_
     assert answers == []
 
 
+async def test_a_gone_groups_invite_is_revoked_then_forgotten(
+    owner: Owner, rng: random.Random, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A group this instance left keeps none of its invites: an open one is
+    revoked at the relay, its secret gone before then, and its row and join
+    requests go once the relay took it."""
+    url = await owner.invite()
+    iid = invite_id(url)
+    gid = owner.engine.store.invite(iid)["group_id"]  # ty: ignore[not-subscriptable]
+    bob = Joiner(rng, owner.now)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    owner.engine.store.update_group(gid, status="left")
+    owner.engine.store.delete_group_data(gid)
+    assert owner.engine.store.invite(iid) is not None  # not revoked yet
+    owner.engine.groups.close_invites(gid)
+    seen: list[tuple[bool, bool]] = []
+
+    async def revoke(invite: str) -> None:
+        seen.append(
+            (
+                owner.engine.keystore.get(f"invite/{invite}") is None,
+                owner.engine.store.invite(invite) is not None,
+            )
+        )
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", revoke)
+    monkeypatch.setattr(type(owner.engine.link), "connected", property(lambda _self: True))
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert seen == [(True, True)]  # the secret went first, the row after
+    assert owner.engine.store.invite(iid) is None
+    assert owner.ledger() == 0
+
+
+async def test_a_gone_groups_invite_the_relay_keeps_refusing_goes_at_its_expiry(
+    owner: Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A revocation the relay never takes doesn't keep a gone group's
+    invite forever: past its expiry the relay refuses it anyway, so its row
+    goes then, and not before."""
+    url = await owner.invite(ttl_secs=600)
+    iid = invite_id(url)
+    gid = owner.engine.store.invite(iid)["group_id"]  # ty: ignore[not-subscriptable]
+    owner.engine.store.update_group(gid, status="left")
+    owner.engine.groups.close_invites(gid)
+
+    async def refuse(_invite: str) -> None:
+        raise RelayError("relay_unreachable", "down")
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", refuse)
+    monkeypatch.setattr(type(owner.engine.link), "connected", property(lambda _self: True))
+    assert await owner.engine.groups.revoke_closed_invites() is not None
+    owner.clock.advance(599)
+    assert await owner.engine.groups.revoke_closed_invites() is not None
+    assert owner.engine.store.invite(iid)["status"] == "revoking"  # ty: ignore[not-subscriptable]
+    assert owner.engine.keystore.get(f"invite/{iid}") is None
+    owner.clock.advance(1)
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert owner.engine.store.invite(iid) is None
+
+
 async def test_an_approval_for_a_group_already_left_is_not_held_back(
     owner: Owner, rng: random.Random
 ) -> None:

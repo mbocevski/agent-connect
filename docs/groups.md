@@ -80,7 +80,9 @@ Two things follow a merged commit on every member:
   one is told the invite was used instead of waiting. Their secrets are
   deleted, or, if the keystore can't delete them yet (a locked OS keyring,
   a failing disk), on a later housekeeping pass. A member that
-  leaves or is removed closes its invites for the group the same way.
+  leaves or is removed closes its invites for the group the same way, and
+  then forgets them: each once the relay revoked it, or at its expiry if
+  the relay never takes the revocation.
 - An identity in `admins` or the `floor_moderator` that the commit left
   with no instance loses the role ([Departed roles](#departed-roles)).
 
@@ -357,8 +359,9 @@ works like this (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)):
 4. Every member reports `member_left` (or `instance_left` if the identity
    keeps another instance), and the leaver reports `left` with
    `confirmed: true` and deletes its state: its members, its held messages
-   and join requests, and its per-group bookkeeping. It keeps the group's
-   creator and member list, which a rejoin is checked against.
+   and join requests, its ended invites, its own finished joins of the
+   group, and its per-group bookkeeping. It keeps the group's creator and
+   member list, which a rejoin is checked against.
 
 A sole member deletes its state at once (`status` is `left`). The daemon
 also leaves on its own a group a standing rule made for a knock, once the

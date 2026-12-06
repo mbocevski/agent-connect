@@ -227,11 +227,15 @@ fn delete_keys(tx: &mut dyn Tx, group_id: &str, prefixes: &[&str]) -> Result<(),
 }
 
 /// Forget a group's members, cards, safety settings, held messages,
-/// succession votes, join approvals and per-group keys ([`GROUP_KEYS`]);
-/// its held inbox rows are dropped (`delete_group_data`). Audit rows, transcript entries and the
-/// ended connections rules made stay until their retention ends, and so
-/// do the approvals those connections name; a connection still live goes
-/// with the group.
+/// succession votes, join approvals, ended invites ([`ENDED_INVITES`]) with
+/// their join requests, this instance's finished joins of it and per-group
+/// keys ([`GROUP_KEYS`]); its held inbox rows are dropped
+/// (`delete_group_data`). An open or revoking invite stays until it is
+/// revoked at the relay, which forgets its secret
+/// ([`forget_ended_invite`]). Audit rows, transcript entries and the ended
+/// connections rules made stay until their retention ends, and so do the
+/// approvals those connections name; a connection still live goes with the
+/// group.
 ///
 /// # Errors
 ///
@@ -258,7 +262,51 @@ pub fn delete_data(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> 
          AND request_id NOT IN (SELECT request_id FROM auto_connections)",
         &[t(group_id)],
     )?;
+    // Its ended invites (their secrets went as they ended) and their join
+    // requests; an open or revoking one goes once revoked at the relay.
+    let ended = "SELECT invite_id FROM invites WHERE group_id = ? AND status IN (?, ?, ?)";
+    let args = [
+        t(group_id),
+        t(ENDED_INVITES[0]),
+        t(ENDED_INVITES[1]),
+        t(ENDED_INVITES[2]),
+    ];
+    tx.execute(
+        &format!("DELETE FROM join_ledger WHERE invite_id IN ({ended})"),
+        &args,
+    )?;
+    tx.execute(
+        &format!("DELETE FROM invites WHERE invite_id IN ({ended})"),
+        &args,
+    )?;
+    // This instance's finished joins of it, and their marks.
+    tx.execute(
+        "DELETE FROM kv WHERE key IN \
+         (SELECT 'join_closed/' || invite_id FROM joins WHERE group_id = ?)",
+        &[t(group_id)],
+    )?;
+    tx.execute("DELETE FROM joins WHERE group_id = ?", &[t(group_id)])?;
     delete_keys(tx, group_id, &GROUP_KEYS)
+}
+
+/// An invite's final statuses (`ENDED_INVITES`): its secret went at the
+/// transition.
+pub const ENDED_INVITES: [&str; 3] = ["revoked", "expired", "exhausted"];
+
+/// Forget an invite of a group that is gone, once it can't be used: revoked
+/// at the relay, or expired (`forget_ended_invite`). Its join requests go
+/// with it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget_ended_invite(tx: &mut dyn Tx, invite_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM join_ledger WHERE invite_id = ?",
+        &[t(invite_id)],
+    )?;
+    tx.execute("DELETE FROM invites WHERE invite_id = ?", &[t(invite_id)])
+        .map(drop)
 }
 
 /// Forget a group entirely: its row, its data ([`delete_data`]) and the

@@ -70,8 +70,16 @@ DATA_TABLES = (
     "inbox",
     "held",
     "approvals",
+    "invites",
+    "join_ledger",
+    "joins",
     "kv",
 )
+#: Rows seeded per group, where a table needs more than two: an invite in
+#: each status, and a join in progress (no group yet), joined and failed.
+SEED_ROWS = {"invites": 5, "join_ledger": 5, "joins": 3}
+INVITE_STATUSES = ("open", "revoking", "revoked", "expired", "exhausted")
+JOIN_STATES = ("pending", "joined", "failed")
 
 
 #: The table each writing call changes, dumped after it.
@@ -112,8 +120,16 @@ def _tables(store: Any) -> dict[str, list[list[Any]]]:
 def _seed_value(table: str, column: str, kind: str, group: str, i: int) -> Any:  # noqa: PLR0911 - one per column
     """A column's value in a seeded row: the group, a state some delete
     looks for, or a value of the column's type."""
+    if table == "joins" and column == "group_id":
+        return None if i == 0 else group  # set once the join finishes
     if column == "group_id":
         return group
+    if table in ("invites", "join_ledger") and column == "invite_id":
+        return f"inv-{group[:2]}-{i}"
+    if table == "invites" and column == "status":
+        return INVITE_STATUSES[i]
+    if table == "joins" and column == "status":
+        return JOIN_STATES[i]
     if table == "auto_connections" and column == "ended_at":
         return None if i == 0 else START
     if table == "auto_connections" and column == "request_id":
@@ -144,7 +160,7 @@ def _seed(store: Any) -> list[list[Any]]:
         info = db.execute(f"SELECT name, type FROM pragma_table_info('{table}')")  # noqa: S608
         columns = [(str(r[0]), str(r[1]).upper()) for r in info]
         for group in (GROUP, OTHER_GROUP):
-            for i in (0, 1):
+            for i in range(SEED_ROWS.get(table, 2)):
                 values = [_seed_value(table, c, k, group, i) for c, k in columns]
                 names = [c for (c, _), v in zip(columns, values, strict=True) if v is not None]
                 kept = [v for v in values if v is not None]
@@ -166,6 +182,12 @@ def _seed(store: Any) -> list[list[Any]]:
                 sql = "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)"
                 statements.append([sql, [key, "1"]])
                 db.execute(sql, (key, "1"))
+        # The joiner's marks of a join whose invite has closed, per join.
+        for i in range(SEED_ROWS["joins"]):
+            key = f"join_closed/{_seed_value('joins', 'invite_id', 'TEXT', group, i)}"
+            sql = "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)"
+            statements.append([sql, [key, "1"]])
+            db.execute(sql, (key, "1"))
     return statements
 
 
