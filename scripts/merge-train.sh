@@ -823,10 +823,19 @@ wait_for_train() {
         if runs="$(gh run list --commit "$train_tip" --workflow ci --limit 50 \
             --json databaseId,attempt,status,conclusion,event,headBranch,url 2>/dev/null)"; then
             newest="$(jq -r --arg b "$train_branch" '[.[] | select(.event == "push" and .headBranch == $b)]
-                | if length == 0 then "" else max_by(.databaseId)
-                | [.status, (.conclusion // "none"), (.databaseId | tostring), (.attempt // 1 | tostring), (.url // "none")]
-                | @tsv end' <<<"$runs" 2>/dev/null || true)"
-            IFS=$'\t' read -r status conclusion id attempt train_run <<<"$newest"
+                | if length == 0 then empty else max_by(.databaseId)
+                | .status, .conclusion, .databaseId, (.attempt // 1), .url end' <<<"$runs" 2>/dev/null || true)"
+            # One field a line: a run that hasn't ended has an empty conclusion,
+            # and read on tabs takes two in a row for one, which moved every
+            # field after it up (the attempt was taken for the run).
+            status="" conclusion="" id="" attempt="" train_run=""
+            {
+                IFS= read -r status
+                IFS= read -r conclusion
+                IFS= read -r id
+                IFS= read -r attempt
+                IFS= read -r train_run
+            } <<<"$newest" || true
             if [[ "$status" == "completed" && "$conclusion" == "success" ]]; then
                 return 0
             fi
