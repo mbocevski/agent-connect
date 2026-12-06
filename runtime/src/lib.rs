@@ -54,6 +54,7 @@
 #![recursion_limit = "256"]
 
 pub mod backoff;
+pub mod budget;
 pub mod commit;
 pub mod config;
 #[cfg(feature = "native")]

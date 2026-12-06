@@ -1,0 +1,7 @@
+{
+  "description": "A restricted tier's daily budgets (ADR-007 Decision 6): 30 sequences of 30 received and sent messages through SafetyPolicy.admit and SafetyPolicy.outbound, with the engine's own Engine._tier_budget bound to a stand-in engine over a real store (Store.tier_budget_take on a copy of the data-directory fixture), on a fake clock advancing by none, a minute, an hour or a day. Each sequence has a group that is a tier group or not, the rule its budgets count against (a rule's or the group's own), and small budgets; five fill the rate limit first. Each step records the decision (none, deliver, or a drop with its reason, tier_budget among them), the human's tier_budget_exhausted notices, and the tier_budgets rows and tier/exhausted markers as stored. Written by scripts/gen_budget_vectors.py and recomputed by daemon/tests/test_budget_vectors.py; the Rust runtime checks it (runtime/tests/budget_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

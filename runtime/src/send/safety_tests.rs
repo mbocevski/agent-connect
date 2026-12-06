@@ -45,7 +45,7 @@ fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safet
             if group_id == "broken" {
                 return Err(Stop::Transient);
             }
-            Ok(if group_id == "g" {
+            Ok(if group_id.starts_with('g') {
                 overrides_of(&overrides)
             } else {
                 Map::new()
@@ -60,6 +60,12 @@ fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safet
                 verdict: Verdict::HoldForApproval,
                 reason: "require_approval".into(),
             })
+        }),
+        // A spent tier budget in `g-spent`; the store fails in `g-broken`.
+        Box::new(|m| match m.group_id() {
+            "g-spent" => Ok(false),
+            "g-broken" => Err(Stop::Transient),
+            _ => Ok(true),
         }),
     )
 }
@@ -181,4 +187,38 @@ fn a_limiter_poisoned_by_a_panic_decides_nothing() {
         refused,
         Stop::Error("the rate limiter's lock is poisoned".into())
     );
+}
+
+#[test]
+fn a_spent_budget_drops_before_the_held_queue_is_asked() {
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s = safety(
+        json!({"require_approval": "outbound"}),
+        false,
+        asked.clone(),
+    );
+    let spent = s.clear(&outbound("g-spent", "a2a.message", 40)).unwrap();
+    assert_eq!(
+        (spent.decision().verdict, spent.decision().reason.as_str()),
+        (Verdict::Drop, "tier_budget")
+    );
+    assert!(asked.lock().unwrap().is_empty());
+    let held = s.clear(&outbound("g", "a2a.message", 40)).unwrap();
+    assert_eq!(held.decision().verdict, Verdict::HoldForApproval);
+}
+
+#[test]
+fn a_budget_the_store_fails_to_take_holds_nothing_and_stops() {
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s = safety(
+        json!({"require_approval": "outbound"}),
+        false,
+        asked.clone(),
+    );
+    assert_eq!(
+        s.clear(&outbound("g-broken", "a2a.message", 40))
+            .unwrap_err(),
+        Stop::Transient
+    );
+    assert!(asked.lock().unwrap().is_empty());
 }

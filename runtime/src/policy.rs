@@ -803,13 +803,44 @@ pub type Hold<'h> = dyn FnMut(&HoldRequest<'_>) -> Option<Decision> + 'h;
 pub struct Policy<'a> {
     settings: &'a Settings,
     limiter: &'a mut RateLimiter,
+    budget: Option<&'a mut TierBudget<'a>>,
 }
+
+/// A message a restricted tier's daily budgets may take (ADR-007
+/// Decision 6).
+#[derive(Clone, Copy, Debug)]
+pub enum Budgeted<'m> {
+    /// A received message.
+    In(&'m Inbound),
+    /// A message this instance sends.
+    Out(&'m Outbound),
+}
+
+impl Budgeted<'_> {
+    /// The group the message is in.
+    #[must_use]
+    pub fn group_id(&self) -> &str {
+        match self {
+            Budgeted::In(m) => &m.group_id,
+            Budgeted::Out(m) => &m.group_id,
+        }
+    }
+}
+
+/// Whether a tier group's daily budgets take a message
+/// (`SafetyPolicy.tier_budget`), taking from them if so. Without one,
+/// everything passes.
+pub type TierBudget<'b> = dyn FnMut(Budgeted<'_>) -> bool + 'b;
 
 impl<'a> Policy<'a> {
     /// The policy over a group's settings and the daemon's rate windows.
     #[cfg(not(any(test, feature = "testing")))]
     pub(crate) fn new(settings: &'a Settings, limiter: &'a mut RateLimiter) -> Self {
-        Self { settings, limiter }
+        Self {
+            settings,
+            limiter,
+            budget: None,
+        }
     }
 
     /// The policy over a group's settings and the daemon's rate windows:
@@ -817,7 +848,33 @@ impl<'a> Policy<'a> {
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn new(settings: &'a Settings, limiter: &'a mut RateLimiter) -> Self {
-        Self { settings, limiter }
+        Self {
+            settings,
+            limiter,
+            budget: None,
+        }
+    }
+
+    /// This policy, with the restricted tier's daily budgets `budget`.
+    #[cfg(not(any(test, feature = "testing")))]
+    #[must_use]
+    pub(crate) fn with_budget(mut self, budget: &'a mut TierBudget<'a>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// This policy, with the restricted tier's daily budgets `budget`:
+    /// public for the budgets' own vector tests only.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_budget(mut self, budget: &'a mut TierBudget<'a>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Whether the tier's budgets take `m` (`SafetyPolicy.tier_budget`).
+    fn budget_takes(&mut self, m: Budgeted<'_>) -> bool {
+        self.budget.as_mut().is_none_or(|take| take(m))
     }
 }
 
@@ -871,6 +928,12 @@ impl Policy<'_> {
             } else {
                 "rate_limited"
             }));
+        }
+        // A restricted tier's daily budgets, which the reconnect drain
+        // doesn't pass (ADR-007 Decision 6). Used up: dropped, and nothing
+        // tells the sender; it is no violation of its.
+        if !m.replayed && !self.budget_takes(Budgeted::In(m)) {
+            return Some(Decision::drop("tier_budget"));
         }
         None
     }
@@ -978,6 +1041,10 @@ impl Policy<'_> {
             )
         {
             return Decision::drop("rate_limited");
+        }
+        if !m.internal && !human && !self.budget_takes(Budgeted::Out(m)) {
+            // The restricted endpoint's sends (ADR-007 Decision 6).
+            return Decision::drop("tier_budget");
         }
         if !m.internal && !human && settings.approve_outbound() && HOLDABLE_KINDS.contains(&kind) {
             let request = HoldRequest {

@@ -101,6 +101,7 @@ fn assignments(
 }
 
 pub mod attempts;
+pub mod budgets;
 pub mod doors;
 pub mod events;
 pub mod floor;

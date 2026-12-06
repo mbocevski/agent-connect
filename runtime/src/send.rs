@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use crate::limits::{MAX_KEYS, RateLimiter};
 use crate::outbox::{MAX_COMMIT_ATTEMPTS, Refused, retryable};
-use crate::policy::{Decision, Hold, HoldRequest, Outbound, Policy, Settings};
+use crate::policy::{Budgeted, Decision, Hold, HoldRequest, Outbound, Policy, Settings};
 use crate::pyjson::{self, Json};
 use crate::store::GroupRow;
 use crate::store::outbox::OutboxRow;
@@ -788,6 +788,9 @@ pub(crate) type Overrides =
 pub(crate) type TierLimits = dyn Fn(&str) -> Option<BTreeMap<&'static str, i64>> + Send + Sync;
 /// The held queue's answer on a message to hold (`SafetyPolicy._hold`).
 pub(crate) type HeldQueue = dyn Fn(&HoldRequest<'_>) -> Option<Decision> + Send + Sync;
+/// Whether a tier group's daily budgets take a message, taking from them
+/// if so (`Engine._tier_budget`, [`crate::budget::tier_budget`]).
+pub(crate) type Budgets = dyn Fn(Budgeted<'_>) -> Result<bool, Stop> + Send + Sync;
 #[cfg(any(test, feature = "testing"))]
 type Scripted = dyn Fn(&Outbound) -> Decision + Send + Sync;
 
@@ -810,6 +813,7 @@ pub struct Safety {
     overrides: Box<Overrides>,
     tier_limits: Box<TierLimits>,
     hold: Box<HeldQueue>,
+    budgets: Box<Budgets>,
     #[cfg(any(test, feature = "testing"))]
     scripted: Option<Box<Scripted>>,
 }
@@ -824,7 +828,9 @@ impl std::fmt::Debug for Safety {
 
 impl Safety {
     /// The daemon's safety policy: `defaults` from its configuration, a
-    /// limiter on `clock`, and the store's and the engine's readers.
+    /// limiter on `clock`, and the store's and the engine's readers: a
+    /// group's overrides, its tier's profile, its held queue and the tier's
+    /// daily budgets.
     #[allow(dead_code)] // the node builds it (ADR-011, phase 3)
     pub(crate) fn new(
         defaults: Settings,
@@ -832,6 +838,7 @@ impl Safety {
         overrides: Box<Overrides>,
         tier_limits: Box<TierLimits>,
         hold: Box<HeldQueue>,
+        budgets: Box<Budgets>,
     ) -> Self {
         Self {
             defaults,
@@ -839,6 +846,7 @@ impl Safety {
             overrides,
             tier_limits,
             hold,
+            budgets,
             #[cfg(any(test, feature = "testing"))]
             scripted: None,
         }
@@ -860,6 +868,7 @@ impl Safety {
                 Box::new(|_| Ok(serde_json::Map::new())),
                 Box::new(|_| None),
                 Box::new(|_| None),
+                Box::new(|_| Ok(true)),
             )
         }
     }
@@ -900,8 +909,20 @@ impl Safety {
             .limiter
             .lock()
             .map_err(|_| Stop::Error("the rate limiter's lock is poisoned".into()))?;
-        let mut policy = Policy::new(&settings, &mut limiter);
-        Ok(Cleared::by_policy(&mut policy, m, &mut |r| (self.hold)(r)))
+        // A store failure taking the tier's budgets drops the message, so
+        // nothing after the budgets runs, and then stops the queue.
+        let mut failure = None;
+        let mut budgets = |b: Budgeted<'_>| {
+            (self.budgets)(b).unwrap_or_else(|stop| {
+                failure = Some(stop);
+                false
+            })
+        };
+        let cleared = {
+            let mut policy = Policy::new(&settings, &mut limiter).with_budget(&mut budgets);
+            Cleared::by_policy(&mut policy, m, &mut |r| (self.hold)(r))
+        };
+        failure.map_or(Ok(cleared), Err)
     }
 }
 
