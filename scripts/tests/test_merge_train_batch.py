@@ -392,13 +392,33 @@ class World:
             check=False,
         )
 
-    def build_train(self, name: str, *numbers: int, tamper: int | None = None) -> str:
-        """A train branch as the train script builds it, pushed to origin."""
+    def build_train(
+        self,
+        name: str,
+        *numbers: int,
+        tamper: int | None = None,
+        resolved: dict[int, tuple[str, str]] | None = None,
+    ) -> str:
+        """A train branch as the train script builds it, pushed to origin. A PR in
+        `resolved` conflicts with what is before it: its commit takes the file and
+        text given, as someone resolving the conflict by hand would."""
         self.git("fetch", "-q", "origin")
         self.git("switch", "-q", "--detach", "origin/main")
         for n in numbers:
             head = self.state()["prs"][str(n)]["head"]
-            self.git("merge", "-q", "--squash", "--no-commit", head)
+            if resolved is not None and n in resolved:
+                file, text = resolved[n]
+                subprocess.run(
+                    ["git", "merge", "-q", "--squash", "--no-commit", head],
+                    cwd=self.repo,
+                    env=self.env,
+                    check=False,
+                    capture_output=True,
+                )
+                (self.repo / file).write_text(text, encoding="utf-8")
+                self.git("add", file)
+            else:
+                self.git("merge", "-q", "--squash", "--no-commit", head)
             if tamper == n:
                 (self.repo / "untested.txt").write_text("x\n", encoding="utf-8")
                 self.git("add", "untested.txt")
@@ -735,8 +755,20 @@ GREEN_CHECKS = [{"name": "ci-ok", "bucket": "pass"}, {"name": "CodeQL", "bucket"
         ([{"name": "ci-ok", "bucket": "pending"}, GREEN_CHECKS[1]], "timed out"),
         ([*GREEN_CHECKS, {"name": "Analyze (rust)", "bucket": "pending"}], "timed out"),
         ([*GREEN_CHECKS, {"name": "integration (stores)", "bucket": "pending"}], "timed out"),
+        # The required check is no longer there, or no longer counts as passed.
+        ([GREEN_CHECKS[1]], "timed out"),
+        ([{"name": "ci-ok", "bucket": "skipping"}, GREEN_CHECKS[1]], "timed out"),
     ],
-    ids=["integration-red", "cancelled", "required-red", "required-rerun", "scan-rerun", "wait"],
+    ids=[
+        "integration-red",
+        "cancelled",
+        "required-red",
+        "required-rerun",
+        "scan-rerun",
+        "wait",
+        "required-gone",
+        "required-skipped",
+    ],
 )
 def test_a_rerun_that_turned_red_between_batches_keeps_the_pr_out(
     world: World, after: list[dict[str, str]], said: str
@@ -783,6 +815,30 @@ def test_a_pr_that_conflicts_with_one_before_it_ends_the_batch_before_it(world: 
     assert "just update-branch 2" in result.stderr
     assert "not merged: #2 #3" in result.stderr
     assert world.train_branches() == []
+
+
+def test_a_recorded_head_that_isnt_here_stops_the_train_and_is_no_conflict(world: World) -> None:
+    """The head was fetched when the PR was let in. If git can't find it when the
+    train branch is built, that is said, and the PR is not called conflicting."""
+    world.prs(1, 2)
+    real = shutil.which("git")
+    assert real is not None
+    wrapper = world.repo.parent / "bin" / "git"
+    wrapper.write_text(
+        f'#!/bin/sh\n[ "$1" = cat-file ] && [ "$2" = -e ] && exit 1\nexec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    head = world.state()["prs"]["1"]["head"][:12]
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert f"stopped: the recorded head of #1 ({head}) is not here" in result.stderr
+    assert "conflict" not in result.stderr
+    assert "not merged: #1 #2" in result.stderr
+    assert world.merged() == []
+    assert world.calls("ci ") == []
+    assert world.train_branches() == []
+    assert not list((world.repo / "target" / "merge-train").glob("*"))
 
 
 def test_a_first_pr_that_conflicts_with_main_stops_before_anything_is_pushed(world: World) -> None:
@@ -1078,6 +1134,23 @@ def test_a_train_branch_whose_tree_is_not_what_the_merge_gives_is_refused(world:
     assert "not the tree CI tested on train/t" in result.stderr
     assert "nothing was merged" in result.stderr
     assert world.merged() == []
+
+
+def test_a_pr_that_conflicts_with_the_main_of_the_moment_is_refused_and_said_so(
+    world: World,
+) -> None:
+    """The second PR changes the file the first does, and the train branch carries
+    a resolution made by hand. Once the first has merged, the head of the second
+    doesn't merge into main: there is no tree to compare, and that is what is said."""
+    world.prs(1, 2, files={1: ("same.txt", "one\n"), 2: ("same.txt", "two\n")})
+    world.build_train("train/t", 1, 2, resolved={2: ("same.txt", "one and two\n")})
+    assert world.merge("1", "train/t").returncode == 0
+    result = world.merge("2", "train/t")
+    assert result.returncode == 1
+    assert "merge refused: #2 doesn't merge into main at " in result.stderr
+    assert "without conflicts; nothing was merged" in result.stderr
+    assert "couldn't compute" not in result.stderr
+    assert world.merged() == ["1"]
 
 
 def test_a_train_commit_that_records_no_pr_is_refused(world: World) -> None:
