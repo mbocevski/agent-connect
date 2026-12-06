@@ -101,6 +101,7 @@ async fn backup(target: &std::ffi::OsStr) -> i32 {
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    logging::install_panic_hook();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => {}

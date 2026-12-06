@@ -2259,6 +2259,9 @@ fn supports_protocol(v: u32) -> bool {
 #[pymodule]
 #[pyo3(name = "_native")]
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // A panic is reported by its thread and location only: its message can
+    // carry data (`agentconnect_core::panic`).
+    core::panic::install_hook(core::panic::report_to_stderr);
     m.add("PROTOCOL_VERSION", core::PROTOCOL_VERSION)?;
     m.add("CIPHERSUITE_V0", core::CIPHERSUITE_V0)?;
     m.add("PADDING_BUCKETS", core::padding::BUCKETS.to_vec())?;

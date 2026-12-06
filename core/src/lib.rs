@@ -54,6 +54,7 @@ mod mls;
 pub mod net;
 pub mod operator;
 pub mod padding;
+pub mod panic;
 pub mod policy;
 pub mod provider;
 mod records;

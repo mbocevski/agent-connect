@@ -1,0 +1,1 @@
+- A panic in the relay, the directory or the Python bindings is reported by its thread and location only. Rust's default hook printed the panic's message to stderr, and a message can carry data, such as a formatted error or value.

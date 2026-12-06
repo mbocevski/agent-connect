@@ -29,6 +29,14 @@ pub fn allowed(meta: &Metadata<'_>) -> bool {
         })
 }
 
+/// Report a panic through the log by its thread and location, never its
+/// message ([`agentconnect_core::panic`]); installed first thing in `main`.
+pub fn install_panic_hook() {
+    agentconnect_core::panic::install_hook(|thread, file, line| {
+        tracing::error!(thread, file, line, "panic");
+    });
+}
+
 /// The relay's subscriber: `rust_log` (the `RUST_LOG` syntax, `info` when
 /// unset or invalid) narrowed by [`allowed`], written to `writer`.
 pub fn subscriber<W>(rust_log: Option<&str>, writer: W) -> impl Subscriber + Send + Sync

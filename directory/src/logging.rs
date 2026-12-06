@@ -44,6 +44,14 @@ pub fn allowed(meta: &Metadata<'_>) -> bool {
     *meta.level() <= ceiling
 }
 
+/// Report a panic through the log by its thread and location, never its
+/// message ([`agentconnect_core::panic`]); installed first thing in `main`.
+pub fn install_panic_hook() {
+    agentconnect_core::panic::install_hook(|thread, file, line| {
+        tracing::error!(thread, file, line, "panic");
+    });
+}
+
 /// The directory's subscriber: `rust_log` (the `RUST_LOG` syntax, `info`
 /// when unset, empty or invalid) narrowed by [`allowed`], written to
 /// `writer`, with ANSI colours only if `ansi`.
