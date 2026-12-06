@@ -28,7 +28,7 @@ from agentconnect.keystore import DataDirLockedError as RuntimeLockedError
 from agentconnect.runtime import AgentApi, ApiError, Runtime
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, TokenDigest
 from agentconnect_harness.cli import run_cli
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_sdk import (
     AgentConnect,
@@ -377,8 +377,7 @@ async def test_a_failing_handler_is_retried_like_a_failing_webhook(
     # failed message (order), until the backoff ends.
     assert b.daemon.running
     assert calls == ["secret plans"]
-    await cluster.advance(300)
-    await b.wait(lambda: len(calls) == 3)
+    await advance_until(cluster.advance, 300, lambda: len(calls) == 3)
     assert calls == ["secret plans", "secret plans", "second"]
     logs = capfd.readouterr().err
     assert '"callback_failed"' in logs

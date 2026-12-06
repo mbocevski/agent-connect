@@ -11,7 +11,7 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.runtime.engine import MAX_TRANSIENT_RETRIES, _core_error
-from agentconnect_harness.cluster import Node
+from agentconnect_harness.cluster import Node, advance_until
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
@@ -83,9 +83,8 @@ async def test_transient_errors_are_retried_without_acking(
     await b.wait(lambda: core.calls == 1 and b.clock.sleepers > 0)
     # Not recorded, so not acked: the relay still holds it.
     assert b.daemon.store.inbox_state(a.daemon.mailbox, msg_id) is None
-    await advance(300)
-    await b.wait(lambda: core.calls == 2 and b.clock.sleepers > 0)
-    await advance(300)
+    await advance_until(advance, 300, lambda: core.calls == 2)
+    await advance_until(advance, 300, lambda: core.calls == 3)
     assert await b.wait_texts(gid, 1) == ["eventually"]
     assert core.calls == 3
     assert not b.adapter.of_type("out_of_sync")
@@ -99,8 +98,7 @@ async def test_persistent_transient_errors_give_up_unacked(
     core.errors = [core_error("storage error: x", "transient")] * MAX_TRANSIENT_RETRIES
     msg_id = a.daemon.send_message(gid, {"text": "later"})
     for n in range(1, MAX_TRANSIENT_RETRIES):
-        await b.wait(lambda n=n: core.calls == n and b.clock.sleepers > 0)
-        await advance(300)
+        await advance_until(advance, 300, lambda n=n: core.calls == n + 1)
     await b.adapter.wait_for(lambda: bool(b.adapter.of_type("processing_failed")))
     assert b.daemon.store.inbox_state(a.daemon.mailbox, msg_id) is None
     # A reconnect redelivers it and it goes through.
