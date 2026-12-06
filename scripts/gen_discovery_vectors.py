@@ -17,6 +17,10 @@ be checked against them.
   (``agentconnect.runtime.listing``): ``_draft`` and ``preview`` through a
   stand-in engine and store, ``trust.says_human_approves``, and the API's
   error statuses (``runtime/tests/drafts_vectors.rs``).
+* ``testdata/runtime-owner-domain-schedule.json``: which owner domains are
+  fetched, and when (``OwnerDomainChecks.allowed``, ``due``, ``next_due``,
+  ``fetch_due``), around a stand-in store
+  (``runtime/tests/owner_domain_schedule_vectors.rs``).
 * ``testdata/runtime-owner-domains.json``: the door owner's owner-domain
   checks (``agentconnect.runtime.owner_domains``) and the store's
   owner-domain tables, call by call on a copy of the data-directory fixture
@@ -43,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import random
@@ -109,6 +114,7 @@ OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
 LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
+SCHEDULE_OUT = ROOT / "testdata" / "runtime-owner-domain-schedule.json"
 PLANS_OUT = ROOT / "testdata" / "runtime-listing-plans.json"
 ROUNDS_OUT = ROOT / "testdata" / "runtime-listing-rounds.json"
 WORKER_OUT = ROOT / "testdata" / "runtime-listing-worker.json"
@@ -1359,6 +1365,163 @@ def _domain_edges(
     call("standing", START + 3)
     call("revoked", START + 3)
     return steps
+
+
+# -- which owner domains are fetched, and when ----------------------------------
+
+SCHEDULE_DOMAINS = ("a.example", "b.example", "c.example", "d.example")
+
+
+class _ScheduleStore:
+    """The tables the schedule reads, as a case sets them, and the fetch
+    table as the real store keeps it (a new fetch keeps when the human was
+    told of a failure)."""
+
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.state = state
+        self.fetches: dict[str, dict[str, Any]] = {d: dict(f) for d, f in state["fetches"].items()}
+
+    def trust_rules(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self.state["rules"]]
+
+    def open_auto_connections(self) -> list[dict[str, Any]]:
+        return [dict(c) for c in self.state["autos"]]
+
+    def knock_requests(self, state: str) -> list[dict[str, Any]]:
+        if state != "checking":  # the schedule reads only the waiting knocks
+            return []
+        return [{"owner_domain": d} for d in self.state["checking"]]
+
+    def owner_domain_fetch(self, domain: str) -> dict[str, Any] | None:
+        f = self.fetches.get(domain)
+        return None if f is None else {"domain": domain} | f
+
+    def put_owner_domain_fetch(
+        self, domain: str, at: int, data: bytes | None, failure: str | None
+    ) -> None:
+        told = self.fetches.get(domain, {}).get("failure_told_at")
+        self.fetches[domain] = {
+            "fetched_at": at,
+            "data": None if data is None else data.decode(),
+            "failure": failure,
+            "failure_told_at": told,
+        }
+
+    def told_owner_domain_failure(self, domain: str, at: int) -> None:
+        self.fetches[domain]["failure_told_at"] = at
+
+    def tx(self) -> Any:
+        return contextlib.nullcontext()
+
+
+def _schedule_checks(state: dict[str, Any], events: list[Any]) -> Any:
+    """The real ``OwnerDomainChecks`` methods around a stand-in engine: the
+    rules on or off, the store above, the clock at the case's ``now``, and
+    each domain's fetch as the case scripts it."""
+    from agentconnect.runtime.owner_domains import OwnerDomainChecks  # noqa: PLC0415
+
+    async def emit(group_id: str | None, kind: str, *, cause: str, **data: Any) -> None:
+        ids = types.SimpleNamespace(_cause=None)
+        event_id = Engine._event_id(cast("Engine", ids), group_id, kind, cause, data)
+        events.append([kind, json.dumps(data), event_id])
+
+    async def fetch(domain: str) -> OwnerFetch:
+        answer = state["answers"].get(domain)
+        if answer is None:
+            return OwnerFetch(b'{"owner": "file"}', None)
+        return OwnerFetch(None, answer)
+
+    store = _ScheduleStore(state)
+    engine = types.SimpleNamespace(
+        store=store,
+        rules=types.SimpleNamespace(active=state["active"]),
+        now=lambda: state["now"],
+        emit=emit,
+    )
+    checks = types.SimpleNamespace(
+        _engine=engine, _store=store, _fetcher=types.SimpleNamespace(fetch=fetch)
+    )
+    for name in (
+        "_rules", "allowed", "_waiting_domains", "_connected_domains", "_due_at",
+        "next_due", "due", "fetch_due", "_tell_failed",
+    ):  # fmt: skip
+        setattr(checks, name, types.MethodType(getattr(OwnerDomainChecks, name), checks))
+    return checks, store
+
+
+def _schedule_state(rng: random.Random) -> dict[str, Any]:
+    now = START + 40 * 86_400
+    pick = lambda: rng.sample(SCHEDULE_DOMAINS, rng.randint(0, 3))  # noqa: E731
+    rules = [
+        {
+            "name": f"r{i}",
+            "kind": rng.choice(["owner_domain", "owner_domain", "listing"]),
+            "enabled": rng.random() < 0.7,
+            "fields": {"domains": pick()},
+        }
+        for i in range(rng.randint(0, 3))
+    ]
+    autos = [
+        {
+            "rule": rng.choice(["r0", "r1", "r2", "gone"]),
+            "owner_domain": rng.choice([*SCHEDULE_DOMAINS, None]),
+        }
+        for _ in range(rng.randint(0, 3))
+    ]
+    fetches = {
+        d: {
+            "fetched_at": now - rng.choice([0, 299, 300, 301, 6 * 3600 - 1, 6 * 3600, 86_400]),
+            "data": None,
+            "failure": "timeout",
+            "failure_told_at": rng.choice([None, now - 86_400, now - 86_399]),
+        }
+        for d in rng.sample(SCHEDULE_DOMAINS, rng.randint(0, 4))
+    }
+    return {
+        "now": now,
+        "active": rng.random() < 0.8,
+        "rules": rules,
+        "autos": autos,
+        "checking": rng.sample([*SCHEDULE_DOMAINS, None], rng.randint(0, 3)),
+        "fetches": fetches,
+        "answers": {d: rng.choice(["timeout", "blocked"]) for d in pick()},
+    }
+
+
+def schedule_vectors() -> dict[str, Any]:
+    """Which owner domains are fetched, and when, for seeded states of the
+    rules, the open connections, the waiting knocks and the last fetches."""
+    rng = random.Random(SEED + 13)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for _ in range(150):
+        state = _schedule_state(rng)
+        events: list[Any] = []
+        checks, store = _schedule_checks(state, events)
+        allowed = {d: checks.allowed(d) for d in SCHEDULE_DOMAINS}
+        due = checks.due(state["now"])
+        nxt = checks.next_due()
+        fetched = asyncio.run(checks.fetch_due(state["now"]))
+        cases.append(
+            state
+            | {
+                "allowed": allowed,
+                "allowed_none": checks.allowed(None),
+                "due": due,
+                "next_due": None if nxt is None else int(nxt),
+                "fetched": fetched,
+                "after": store.fetches,
+                "events": events,
+            }
+        )
+    return {
+        "limits": {
+            "check_ttl_secs": CHECK_TTL_SECS,
+            "recheck_secs": RECHECK_SECS,
+            "max_fetches": MAX_FETCHES,
+            "failure_notice_secs": FAILURE_NOTICE_SECS,
+        },
+        "cases": cases,
+    }
 
 
 def owner_domain_vectors() -> dict[str, Any]:
@@ -2665,6 +2828,7 @@ def outputs() -> dict[Path, str]:
         LISTINGS_OUT: render(listings_vectors()),
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
+        SCHEDULE_OUT: render(schedule_vectors()),
         PLANS_OUT: render(plans_vectors()),
         **_round_outputs(),
     }

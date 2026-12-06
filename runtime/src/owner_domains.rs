@@ -9,12 +9,29 @@
 //! fetch ([`check`]); a decision not yet carried out is checked again
 //! against the latest fetch ([`standing`]); a live connection loses its
 //! anchor once the file stops vouching or no fetch has vouched for
-//! [`FAILURE_GRACE_SECS`] ([`revoked`]). Which domains are fetched, and when,
-//! comes with the knocks.
+//! [`FAILURE_GRACE_SECS`] ([`revoked`]).
+//!
+//! Which domains are fetched, and when: a domain a knock waits on (one an
+//! enabled owner-domain rule allows) once its fetch is no longer fresh, and
+//! one a live connection rests on every [`RECHECK_SECS`] ([`due`],
+//! [`next_due`], [`fetch_due`]). The rules, the open connections and the
+//! waiting knocks are read by their own modules and passed in ([`Rule`],
+//! [`OpenAuto`]).
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 
 use agentconnect_core::listing::{FetchResult, LatestFetch, OwnerChecks, OwnerFile, Vouch};
+use agentconnect_core::rng::Rng;
 
-use crate::platform::{StorageError, Tx};
+use crate::emit::{self, Causes, Recording};
+use crate::inbound::Failure;
+use crate::ownerfile::OwnerFetch;
+use crate::platform::{Storage, StorageError, Tx};
+use crate::pyjson::Json;
+use crate::store::Store;
 use crate::store::owner_domains::{self as table, Key, OwnerDomainFetch, OwnerDomainHistory};
 
 /// A fetch is fresh this long: at most one per domain in this window, and
@@ -243,4 +260,309 @@ pub fn revoked(tx: &dyn Tx, key: Key<'_>, now: i64) -> Result<bool, StorageError
         .last_vouched_at
         .is_none_or(|vouched| now - vouched >= FAILURE_GRACE_SECS);
     Ok(seen.latest.as_deref() == Some("failed") && lapsed)
+}
+
+// -- which domains are fetched, and when --------------------------------------
+
+/// The kind of standing rule that names owner domains (`trust.OWNER_DOMAIN`).
+pub const OWNER_DOMAIN: &str = "owner_domain";
+
+/// A standing rule, with what these checks read of it: its `name`, `kind`,
+/// whether it is `enabled`, and for an owner-domain rule, the `domains` its
+/// fields allow (empty for any other kind).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    /// The rule's name.
+    pub name: String,
+    /// Its kind (`owner_domain`, ...).
+    pub kind: String,
+    /// Whether it is enabled.
+    pub enabled: bool,
+    /// The domains an owner-domain rule allows (`fields.domains`).
+    pub domains: Vec<String>,
+}
+
+/// An open automatic connection: the `rule` it was made under, and the
+/// `owner_domain` it rests on, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenAuto {
+    /// The rule's name.
+    pub rule: String,
+    /// The owner domain the connection rests on.
+    pub owner_domain: Option<String>,
+}
+
+/// The enabled owner-domain rules, none while the rules are off (`_rules`).
+fn owner_domain_rules(active: bool, rules: &[Rule]) -> impl Iterator<Item = &Rule> {
+    rules
+        .iter()
+        .filter(move |r| active && r.kind == OWNER_DOMAIN && r.enabled)
+}
+
+/// Whether an enabled rule allows `domain`: only then is it fetched
+/// (`allowed`).
+#[must_use]
+pub fn allowed(active: bool, rules: &[Rule], domain: Option<&str>) -> bool {
+    domain.is_some_and(|d| {
+        owner_domain_rules(active, rules).any(|r| r.domains.iter().any(|x| x == d))
+    })
+}
+
+/// The domains the knocks still being decided (`checking`) claim
+/// (`_waiting_domains`).
+#[must_use]
+pub fn waiting_domains(checking: &[Option<String>]) -> BTreeSet<String> {
+    checking.iter().flatten().cloned().collect()
+}
+
+/// The domains an owner-domain rule's live connections rest on
+/// (`_connected_domains`): whatever the rule's state now.
+#[must_use]
+pub fn connected_domains(rules: &[Rule], autos: &[OpenAuto]) -> BTreeSet<String> {
+    let kind = |name: &str| {
+        rules
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| r.kind.as_str())
+    };
+    autos
+        .iter()
+        .filter(|c| kind(&c.rule) == Some(OWNER_DOMAIN))
+        .filter_map(|c| c.owner_domain.clone())
+        .collect()
+}
+
+/// When `domain` is next due: `every` after its last fetch, or at once
+/// (`_due_at`).
+fn due_at(fetched_at: &impl Fn(&str) -> Option<i64>, domain: &str, every: i64) -> i64 {
+    fetched_at(domain).map_or(0, |at| at + every)
+}
+
+/// When the next fetch is due, for the knock timer (`next_due`).
+/// `fetched_at` is when a domain was last fetched.
+#[must_use]
+pub fn next_due(
+    waiting: &BTreeSet<String>,
+    connected: &BTreeSet<String>,
+    fetched_at: impl Fn(&str) -> Option<i64>,
+) -> Option<i64> {
+    let waits = waiting
+        .iter()
+        .map(|d| due_at(&fetched_at, d, CHECK_TTL_SECS));
+    let rests = connected
+        .iter()
+        .map(|d| due_at(&fetched_at, d, RECHECK_SECS));
+    waits.chain(rests).min()
+}
+
+/// The domains to fetch now, sorted (`due`): one a knock waits on whose
+/// fetch is no longer fresh, or one a live connection rests on that wasn't
+/// read for [`RECHECK_SECS`]; of those, the ones an enabled rule allows,
+/// and any whose connection's recheck is due.
+#[must_use]
+pub fn due(
+    active: bool,
+    rules: &[Rule],
+    waiting: &BTreeSet<String>,
+    connected: &BTreeSet<String>,
+    fetched_at: impl Fn(&str) -> Option<i64>,
+    now: i64,
+) -> Vec<String> {
+    let waits = waiting
+        .iter()
+        .filter(|d| due_at(&fetched_at, d, CHECK_TTL_SECS) <= now);
+    let rests: BTreeSet<&String> = connected
+        .iter()
+        .filter(|d| due_at(&fetched_at, d, RECHECK_SECS) <= now)
+        .collect();
+    let all: BTreeSet<&String> = waits.chain(rests.iter().copied()).collect();
+    all.into_iter()
+        // A domain only a connection allows is fetched when its recheck is
+        // due, not because a knock waits on it (the Python's `connected`
+        // there is the due ones).
+        .filter(|d| allowed(active, rules, Some(d)) || rests.contains(*d))
+        .cloned()
+        .collect()
+}
+
+/// Whether the human is told that `domain`'s fetch failed: at most once a
+/// day per domain (`_tell_failed`), `told_at` being when they last were.
+#[must_use]
+pub fn tell_failure(told_at: Option<i64>, now: i64) -> bool {
+    told_at.is_none_or(|told| now - told >= FAILURE_NOTICE_SECS)
+}
+
+/// The `owner_domain_check_failed` event: its cause, one a day per domain,
+/// and its data.
+#[must_use]
+pub fn failure_event(domain: &str, failure: &str, now: i64) -> (String, Json) {
+    let cause = format!(
+        "owner_domain/{domain}/failed/{}",
+        now.div_euclid(FAILURE_NOTICE_SECS)
+    );
+    let data = Json::Object(
+        [
+            ("domain".to_owned(), Json::String(domain.to_owned())),
+            ("reason".to_owned(), Json::String(failure.to_owned())),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    (cause, data)
+}
+
+/// What fetching owner files needs from the runtime.
+pub trait DomainHost: Send + Sync {
+    /// The daemon database's storage.
+    type Storage: Storage;
+    /// The daemon database.
+    fn store(&self) -> &Store<Self::Storage>;
+    /// The time, in seconds.
+    fn now(&self) -> i64;
+    /// Fetch `domain`'s owner file (`OwnerFileFetcher.fetch`).
+    fn fetch(&self, domain: &str) -> impl Future<Output = OwnerFetch> + Send;
+    /// The engine's events.
+    fn events(&self) -> &dyn Recording;
+    /// The random source an event's id may need.
+    fn rng(&self) -> &Rng;
+}
+
+/// Why fetching stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    /// The store's.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Recording the failure event failed.
+    #[error("event: {}", .0.reason)]
+    Event(Failure),
+}
+
+/// Fetch what is [`due`], at most [`MAX_FETCHES`] at once, and store each
+/// result (`fetch_due`); a failed fetch is told to the human at most once a
+/// day. Returns the domains fetched.
+///
+/// # Errors
+///
+/// The store's, or the failure event's.
+pub async fn fetch_due<H: DomainHost>(
+    host: &H,
+    active: bool,
+    rules: &[Rule],
+    waiting: &BTreeSet<String>,
+    connected: &BTreeSet<String>,
+    now: i64,
+) -> Result<Vec<String>, FetchError> {
+    let fetches = host.store().transaction(|tx| {
+        let all: BTreeSet<&String> = waiting.union(connected).collect();
+        all.into_iter()
+            .map(|d| Ok((d.clone(), table::fetch(tx, d)?.map(|f| f.fetched_at))))
+            .collect::<Result<Vec<_>, StorageError>>()
+    })?;
+    let fetched_at = |d: &str| fetches.iter().find(|(x, _)| x == d).and_then(|(_, at)| *at);
+    let domains = due(active, rules, waiting, connected, fetched_at, now);
+    let results = bounded(domains.iter().map(|d| host.fetch(d)).collect(), MAX_FETCHES).await;
+    let at = host.now();
+    for (domain, fetched) in domains.iter().zip(results) {
+        let data = fetched.data.as_deref();
+        host.store()
+            .transaction(|tx| table::put_fetch(tx, domain, at, data, fetched.failure))?;
+        if fetched.data.is_none() {
+            tell_failed(host, domain, fetched.failure.unwrap_or_default(), at)?;
+        }
+    }
+    Ok(domains)
+}
+
+/// `owner_domain_check_failed`, at most once per domain per day
+/// (`_tell_failed`).
+fn tell_failed<H: DomainHost>(
+    host: &H,
+    domain: &str,
+    failure: &str,
+    now: i64,
+) -> Result<(), FetchError> {
+    let told = host
+        .store()
+        .transaction(|tx| table::fetch(tx, domain))?
+        .and_then(|f| f.failure_told_at);
+    if !tell_failure(told, now) {
+        return Ok(());
+    }
+    host.store()
+        .transaction(|tx| table::told_failure(tx, domain, now))?;
+    let (cause, data) = failure_event(domain, failure, now);
+    emit::emit(
+        host.events(),
+        None,
+        "owner_domain_check_failed",
+        Some(&cause),
+        &data,
+        &mut Causes::default(),
+        host.rng(),
+        None,
+    )
+    .map_err(FetchError::Event)
+}
+
+/// Run `futures`, at most `limit` at once, and their outputs in order
+/// (`asyncio.gather` under a semaphore).
+async fn bounded<F: Future>(futures: Vec<F>, limit: usize) -> Vec<F::Output> {
+    let mut futures: Vec<Option<Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut out: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut running = 0;
+        for (i, slot) in futures.iter_mut().enumerate() {
+            if running == limit {
+                break;
+            }
+            if let Some(f) = slot {
+                // Only a future still running counts against the limit: one
+                // that ends here frees its place for the next.
+                match f.as_mut().poll(cx) {
+                    Poll::Ready(v) => {
+                        out[i] = Some(v);
+                        *slot = None;
+                    }
+                    Poll::Pending => running += 1,
+                }
+            }
+        }
+        if futures.iter().all(Option::is_none) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    out.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{MAX_FETCHES, bounded};
+
+    /// At most `MAX_FETCHES` run at once, each to its end, and the outputs
+    /// come back in the order the futures were given.
+    #[tokio::test]
+    async fn bounded_runs_at_most_the_limit_at_once_and_keeps_the_order() {
+        let (active, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let one = |i: usize| {
+            let (active, most) = (&active, &most);
+            async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                i * 10
+            }
+        };
+        let got = bounded((0..9).map(one).collect(), MAX_FETCHES).await;
+        assert_eq!(got, (0..9).map(|i| i * 10).collect::<Vec<_>>());
+        assert_eq!(most.load(Ordering::SeqCst), MAX_FETCHES);
+    }
 }
