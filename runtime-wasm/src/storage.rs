@@ -20,20 +20,17 @@
 
 use std::fmt::Display;
 
-use agentconnect_core::db::DAEMON_DB_INFO;
-use agentconnect_core::{DbKey, SqliteStore, VfsFiles};
-use agentconnect_runtime::identity::DB_KEY;
-use agentconnect_runtime::platform::{KeyStore, SqlCipherStorage, StorageError};
-use agentconnect_runtime::store::schema;
+use agentconnect_core::VfsFiles;
+use agentconnect_runtime::identity::load_db_key;
+use agentconnect_runtime::platform::StorageError;
+use agentconnect_runtime::vfs_data_dir::survey;
+pub use agentconnect_runtime::vfs_data_dir::{
+    DAEMON_DB, Found, MLS_DB, VfsDataDir as BrowserDataDir,
+};
 use sqlite_wasm_rs::vfs::VfsFilesManager;
 use sqlite_wasm_rs::vfs::transfer::DbTransfer;
 
-use crate::keystore::check_randomness;
-
-/// The MLS store's file, as natively.
-pub const MLS_DB: &str = "mls.sqlite3";
-/// The runtime database's file, as natively.
-pub const DAEMON_DB: &str = "daemon.sqlite3";
+use crate::keystore::{BrowserKeyStore, check_randomness};
 /// The SQLite VFS of OPFS's SAH pool.
 pub const OPFS_VFS: &str = "opfs-sahpool";
 /// SQLite's memory VFS: nothing is kept (Node's tests).
@@ -101,49 +98,36 @@ pub async fn install_opfs()
     Ok(PoolFiles(util))
 }
 
-/// Both databases, open.
-pub struct BrowserDataDir {
-    /// The MLS store, for the core's client.
-    pub mls: SqliteStore,
-    /// The runtime's records.
-    pub daemon: SqlCipherStorage,
+/// A file's name in the browser's VFS: as it is.
+fn as_is(file: &str) -> String {
+    file.to_owned()
 }
 
-impl std::fmt::Debug for BrowserDataDir {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BrowserDataDir")
+/// Opens a member's two databases in `vfs`, whose files are `files`, with
+/// the database key in `keys`, after checking the randomness source again
+/// (SQLCipher seeds its salts and IVs from it). What is found decides the
+/// open (`vfs_data_dir`): a new member's database key is made and flushed
+/// before its files are; lost state is refused before anything is made.
+/// Use [`crate::host::BrowserHost::data_dir`], which waits for the
+/// keystore first.
+///
+/// # Errors
+///
+/// - [`StorageError::Lost`] if part of the member's state is gone.
+/// - [`StorageError::WrongKey`], [`StorageError::UnknownSchema`]: as natively.
+/// - [`StorageError::Backend`] if the randomness source is broken, or the
+///   keystore, SQLite or the VFS fails.
+pub(crate) async fn open_member(
+    vfs: &str,
+    files: &dyn VfsFiles,
+    keys: &BrowserKeyStore,
+) -> Result<BrowserDataDir, StorageError> {
+    check_randomness().map_err(backend)?;
+    let found = survey(files, &as_is, keys)?;
+    if found == Found::Nothing {
+        // No files to orphan: survey found none.
+        load_db_key(keys, &[]).map_err(backend)?;
+        keys.flush().await.map_err(backend)?;
     }
-}
-
-impl BrowserDataDir {
-    /// Opens both databases in `vfs`, making whichever is missing, with the
-    /// database key in `keys`; `files` are that VFS's. The daemon database's
-    /// version is checked before anything is written to it. Use
-    /// [`crate::host::BrowserHost::data_dir`], which waits for the keystore.
-    ///
-    /// # Errors
-    ///
-    /// - [`StorageError::Backend`] if the randomness source is broken, the
-    ///   database key is missing, or SQLite or the VFS fails.
-    /// - [`StorageError::WrongKey`] if the key doesn't open a file.
-    /// - [`StorageError::UnknownSchema`] if `daemon.sqlite3` is newer than
-    ///   this runtime knows; it is left as it was.
-    pub(crate) fn open(
-        vfs: &str,
-        files: &dyn VfsFiles,
-        keys: &dyn KeyStore,
-    ) -> Result<Self, StorageError> {
-        check_randomness().map_err(backend)?;
-        let raw = keys.get(DB_KEY).map_err(backend)?.ok_or_else(|| {
-            StorageError::Backend("the database key is missing from the keystore".into())
-        })?;
-        let root = DbKey::from_bytes(&raw).map_err(backend)?;
-        let daemon = SqlCipherStorage::create_in(vfs, DAEMON_DB, &root.derive(DAEMON_DB_INFO))?;
-        schema::prepare(&daemon)?;
-        let mls = SqliteStore::open_in(vfs, MLS_DB, &root, files).map_err(|e| match e {
-            agentconnect_core::Error::StorageKey => StorageError::WrongKey,
-            other => backend(other),
-        })?;
-        Ok(Self { mls, daemon })
-    }
+    BrowserDataDir::open(vfs, files, &as_is, keys, found)
 }

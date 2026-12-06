@@ -501,7 +501,7 @@ impl agentconnect_core::VfsFiles for NoFiles {
 
 /// `f` with a `crypto.getRandomValues` that returns without filling, as a
 /// broken polyfill would; the real one is put back after.
-fn with_broken_randomness<T>(f: impl FnOnce() -> T) -> Result<T, JsError> {
+async fn with_broken_randomness<T>(f: impl Future<Output = T>) -> Result<T, JsError> {
     let crypto = js_sys::Reflect::get(&js_sys::global(), &"crypto".into())
         .map_err(|_| JsError::new("no crypto"))?;
     let real = js_sys::Reflect::get(&crypto, &"getRandomValues".into())
@@ -509,19 +509,20 @@ fn with_broken_randomness<T>(f: impl FnOnce() -> T) -> Result<T, JsError> {
     let noop = js_sys::Function::new_with_args("a", "return a");
     js_sys::Reflect::set(&crypto, &"getRandomValues".into(), &noop)
         .map_err(|_| JsError::new("can't replace it"))?;
-    let out = f();
+    let out = f.await;
     js_sys::Reflect::set(&crypto, &"getRandomValues".into(), &real)
         .map_err(|_| JsError::new("can't put it back"))?;
     Ok(out)
 }
 
-/// A member's keys in keystore `name` (`in_memory` in Node), made and
-/// flushed: what the storage opens with.
+/// A member's identity and instance in keystore `name` (`in_memory` in
+/// Node), made and flushed. Its database key is the storage's to make
+/// (`BrowserHost::data_dir`).
 async fn member_keys(
     name: &str,
     in_memory: bool,
 ) -> Result<(Arc<BrowserKeyStore>, agentconnect_core::Instance), JsError> {
-    use agentconnect_runtime::identity::{load_db_key, load_identity, load_instance};
+    use agentconnect_runtime::identity::{load_identity, load_instance};
 
     let keys = Arc::new(
         BrowserKeyStore::open_in(name, in_memory)
@@ -530,7 +531,6 @@ async fn member_keys(
     );
     let identity = load_identity(keys.as_ref(), None).map_err(js)?;
     let instance = load_instance(keys.as_ref(), &identity, None, &DateClock).map_err(js)?;
-    load_db_key(keys.as_ref(), &[]).map_err(js)?;
     keys.flush().await.map_err(js)?;
     Ok((keys, instance))
 }
@@ -598,12 +598,14 @@ pub async fn storage_gate(name: String) -> Result<String, JsError> {
     let host = BrowserHost::new(Arc::clone(&keys));
     let before = host
         .data_dir(crate::storage::MEMORY_VFS, &NoFiles)
+        .await
         .err()
         .map(|e| e.to_string());
     keys.flush().await.map_err(js)?;
     // Flushed, it gets as far as the files, which NoFiles refuses.
     let after = host
         .data_dir(crate::storage::MEMORY_VFS, &NoFiles)
+        .await
         .err()
         .map(|e| e.to_string());
     Ok(json!({"before": before, "after": after}).to_string())
@@ -616,10 +618,18 @@ pub async fn storage_randomness(name: String, in_memory: bool) -> Result<String,
     let (keys, _) = member_keys(&name, in_memory).await?;
     let host = BrowserHost::new(keys);
     let refused = if in_memory {
-        with_broken_randomness(|| host.data_dir(crate::storage::MEMORY_VFS, &NoFiles).err())?
+        with_broken_randomness(async {
+            host.data_dir(crate::storage::MEMORY_VFS, &NoFiles)
+                .await
+                .err()
+        })
+        .await?
     } else {
         let files = crate::storage::install_opfs().await.map_err(js)?;
-        let out = with_broken_randomness(|| host.data_dir(crate::storage::OPFS_VFS, &files).err())?;
+        let out = with_broken_randomness(async {
+            host.data_dir(crate::storage::OPFS_VFS, &files).await.err()
+        })
+        .await?;
         files.0.pause().map_err(js)?;
         out
     };
@@ -653,6 +663,7 @@ pub async fn opfs_member(name: String) -> Result<String, JsError> {
     step("opfsMember", "the keys are ready; opening the storage");
     let dir = BrowserHost::new(keys)
         .data_dir(OPFS_VFS, &files)
+        .await
         .map_err(js)?;
     let daemon_version = dir.daemon.schema_version().map_err(js)?;
     dir.daemon
@@ -695,6 +706,7 @@ pub async fn opfs_reopen(name: String) -> Result<String, JsError> {
     step("opfsReopen", "the keys are ready; opening the storage");
     let dir = BrowserHost::new(keys)
         .data_dir(crate::storage::OPFS_VFS, &files)
+        .await
         .map_err(js)?;
     let rows = dir
         .daemon
@@ -731,10 +743,21 @@ pub async fn opfs_wrong_key(other: String) -> Result<String, JsError> {
     let files = crate::storage::install_opfs().await.map_err(js)?;
     step("opfsWrongKey", "the SAH pool is installed");
     let (keys, _) = member_keys(&other, false).await?;
+    // A database key of its own: without one, the files are lost state.
+    let mut key = [0u8; 32];
+    Rng::os().map_err(js)?.fill(&mut key).map_err(js)?;
+    agentconnect_runtime::platform::KeyStore::put(
+        keys.as_ref(),
+        agentconnect_runtime::identity::DB_KEY,
+        &key,
+    )
+    .map_err(js)?;
+    keys.flush().await.map_err(js)?;
     let before = snapshot(&files)?;
     step("opfsWrongKey", "the keys are ready; opening the storage");
     let refused = BrowserHost::new(keys)
         .data_dir(crate::storage::OPFS_VFS, &files)
+        .await
         .err()
         .map(|e| e.to_string());
     let unchanged = snapshot(&files)? == before;
@@ -757,6 +780,7 @@ pub async fn opfs_newer(name: String) -> Result<String, JsError> {
     step("opfsNewer", "the keys are ready; opening the storage");
     let dir = host
         .data_dir(crate::storage::OPFS_VFS, &files)
+        .await
         .map_err(js)?;
     dir.daemon
         .transaction(|tx| tx.execute("PRAGMA user_version = 3", &[]).map(drop))
@@ -765,6 +789,7 @@ pub async fn opfs_newer(name: String) -> Result<String, JsError> {
     let before = snapshot(&files)?;
     let refused = host
         .data_dir(crate::storage::OPFS_VFS, &files)
+        .await
         .err()
         .map(|e| e.to_string());
     let unchanged = snapshot(&files)? == before;
@@ -804,6 +829,7 @@ pub async fn opfs_fixture(
     step("opfsFixture", "the keys are ready; opening the storage");
     let dir = BrowserHost::new(keys)
         .data_dir(crate::storage::OPFS_VFS, &files)
+        .await
         .map_err(js)?;
     let group = dir
         .daemon
@@ -866,6 +892,58 @@ pub async fn opfs_journal_left(name: String) -> Result<String, JsError> {
         .map(|e| e.to_string());
     files.0.pause().map_err(js)?;
     Ok(json!({"reopened": reopened.unwrap_or_else(|| "opened".into())}).to_string())
+
+/// Part of a member's state gone, after keystore `name`'s member made both
+/// databases: the daemon database removed, and a keystore (`other`) without
+/// the database key. Each open is refused as lost state, before anything is
+/// made: the daemon file isn't made again, and no key is made.
+/// `{file_gone, file_made_again, key_gone, key_made}`.
+#[wasm_bindgen(js_name = opfsLost)]
+pub async fn opfs_lost(name: String, other: String) -> Result<String, JsError> {
+    use agentconnect_core::VfsFiles as _;
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    use crate::storage::{DAEMON_DB, OPFS_VFS};
+
+    step("opfsLost", "installing the SAH pool");
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, _) = member_keys(&name, false).await?;
+    let host = BrowserHost::new(Arc::clone(&keys));
+    drop(host.data_dir(OPFS_VFS, &files).await.map_err(js)?);
+    step(
+        "opfsLost",
+        "the member is made; removing its daemon database",
+    );
+    files.remove(DAEMON_DB).map_err(js)?;
+    let file_gone = host
+        .data_dir(OPFS_VFS, &files)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    let file_made_again = files.has_content(DAEMON_DB).map_err(js)?;
+    step(
+        "opfsLost",
+        "opening with a keystore that has no database key",
+    );
+    let (without, _) = member_keys(&other, false).await?;
+    let key_gone = BrowserHost::new(Arc::clone(&without))
+        .data_dir(OPFS_VFS, &files)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    let key_made = without
+        .get(agentconnect_runtime::identity::DB_KEY)
+        .map_err(js)?
+        .is_some();
+    step("opfsLost", "releasing the pool");
+    files.0.pause().map_err(js)?;
+    Ok(json!({
+        "file_gone": file_gone,
+        "file_made_again": file_made_again,
+        "key_gone": key_gone,
+        "key_made": key_made,
+    })
+    .to_string())
 }
 
 /// A member's daemon database with one committed row, then a transaction

@@ -68,16 +68,23 @@ impl BrowserHost {
         Ok(())
     }
 
-    /// Both databases (see [`BrowserDataDir`]) in the SQLite VFS `vfs`,
-    /// whose files are `files`, once the keys are durable: a database key
-    /// that never reached IndexedDB would leave them unreadable.
+    /// The member's two databases (see [`crate::storage::open_member`]) in
+    /// the SQLite VFS `vfs`, whose files are `files`, once the keys are
+    /// durable: a database key that never reached IndexedDB would leave them
+    /// unreadable. A new member's database key is made here, and kept before
+    /// its files are made.
     ///
     /// # Errors
     ///
-    /// [`HostError::Unflushed`], or the storage's refusal.
-    pub fn data_dir(&self, vfs: &str, files: &dyn VfsFiles) -> Result<BrowserDataDir, HostError> {
+    /// [`HostError::Unflushed`], or the storage's refusal (lost state among
+    /// them).
+    pub async fn data_dir(
+        &self,
+        vfs: &str,
+        files: &dyn VfsFiles,
+    ) -> Result<BrowserDataDir, HostError> {
         self.ready()?;
-        Ok(BrowserDataDir::open(vfs, files, self.keys.as_ref())?)
+        Ok(crate::storage::open_member(vfs, files, self.keys.as_ref()).await?)
     }
 
     /// The relay link (see [`RelayLink::new`]), once the keys are durable.

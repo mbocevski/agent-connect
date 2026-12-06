@@ -318,6 +318,17 @@ async def test_a_journal_left_beside_a_database_doesnt_wedge_the_storage(page: P
     still finds its database, and opens."""
     assert await in_worker(page, "opfsJournalLeft", "member") == {"reopened": "opened"}
 
+async def test_lost_state_is_refused_before_anything_is_made(page: Page) -> None:
+    """Part of a member's state gone: the daemon database removed, or the
+    database key; each open is lost state, and nothing is made in its place."""
+    said = await in_worker(page, "opfsLost", "member", "someone-else")
+    assert said == {
+        "file_gone": "lost state: daemon.sqlite3 is gone",
+        "file_made_again": False,
+        "key_gone": "lost state: the database key is gone, but encrypted files remain",
+        "key_made": False,
+    }
+
 
 async def open_when_let_go(page: Page, name: str, *args: object) -> Any:
     """Calls `name` in a new worker, again while the browser still holds the
