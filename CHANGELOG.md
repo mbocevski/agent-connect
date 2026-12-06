@@ -8,6 +8,17 @@ The wire protocol is versioned separately (see `SPEC.md` §13).
 
 ## [Unreleased]
 
+## [0.1.0a7] - 2026-12-06
+
+### Security
+
+- A short-code comparison whose labels differ is acted on even when the
+  peer has left the group, or been removed, since its code was shown: the
+  warning is counted and the group is left as for codes that differ.
+  Before, the report failed with an internal error, and neither happened.
+- Logs now redact fields named `nonce`, `invite_secret`, `db_key` and `content`, as they
+  already redacted message bodies, keys and secrets under their other names.
+
 ## [0.1.0a6] - 2026-12-05
 
 ### Added
