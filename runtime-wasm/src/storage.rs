@@ -241,7 +241,7 @@ pub(crate) async fn open_member(
         keys.flush().await.map_err(backend)?;
     }
     let dir = BrowserDataDir::open(vfs, files, &as_is, keys, found)?;
-    if found == Found::Nothing {
+    if matches!(found, Found::Nothing | Found::Unfinished) {
         finish_first_start(keys)?;
         keys.flush().await.map_err(backend)?;
     }

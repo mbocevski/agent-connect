@@ -179,11 +179,28 @@ fn a_first_start_stopped_part_way_is_finished_or_lost() {
     finish_first_start(&keys).unwrap();
     assert!(matches!(dir.survey(&keys), Ok(Found::Both)));
 
-    // Both files made, but not yet marked an existing member's.
+    // Both files made, but not yet marked an existing member's (the tab died
+    // before the marker's removal was kept): the key opens both, so that
+    // first start is finished, and the member is kept.
     let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
     begin_first_start(&keys).unwrap();
     drop(dir.open(&keys, Found::Nothing).unwrap());
-    assert!(lost(dir.survey(&keys)).contains("first start stopped"));
+    let found = dir.survey(&keys).unwrap();
+    assert_eq!(found, Found::Unfinished);
+    drop(dir.open(&keys, found).unwrap());
+    finish_first_start(&keys).unwrap();
+    assert!(matches!(dir.survey(&keys), Ok(Found::Both)));
+
+    // Both files there, and a first start's key that doesn't open them: they
+    // aren't that first start's, so that is lost state.
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    let other = MemoryKeyStore::new();
+    begin_first_start(&other).unwrap();
+    assert_eq!(dir.survey(&other).unwrap(), Found::Unfinished);
+    let before = dir.files.bytes();
+    assert!(lost(dir.open(&other, Found::Unfinished)).contains("first start stopped"));
+    assert_eq!(dir.files.bytes(), before);
 
     // One file made.
     let (dir, keys) = (Dir::new(), MemoryKeyStore::new());

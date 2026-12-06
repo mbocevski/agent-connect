@@ -11,7 +11,8 @@
 //! | none | none | a new member ([`Found::Nothing`]): [`begin_first_start`], open, [`finish_first_start`] |
 //! | none | any | lost state: a key is never made over files it would orphan |
 //! | from a first start | none | that first start, finished ([`Found::Nothing`]) |
-//! | from a first start | any | lost state: it stopped while making them |
+//! | from a first start | both | that first start, finished, if its key opens both ([`Found::Unfinished`]); else lost state |
+//! | from a first start | one | lost state: it stopped while making them |
 //! | kept | both | an existing member ([`Found::Both`]) |
 //! | kept | one | lost state: the other isn't made fresh beside it |
 //! | kept | none | lost state |
@@ -63,6 +64,10 @@ pub enum Found {
     Nothing,
     /// The database key and both files: an existing member.
     Both,
+    /// A first start's key and both files: a first start that made both
+    /// files but stopped before it was marked finished. Its key is checked
+    /// against both, read-only, before it is taken for that first start's.
+    Unfinished,
 }
 
 /// What is in the VFS whose files are `files`, with the database key in
@@ -88,6 +93,7 @@ pub fn survey(
             "the database key is gone, but encrypted files remain".into(),
         )),
         (true, false, false) if first_start => Ok(Found::Nothing),
+        (true, true, true) if first_start => Ok(Found::Unfinished),
         (true, _, _) if first_start => Err(StorageError::Lost(
             "a first start stopped while it made the databases".into(),
         )),
@@ -141,8 +147,9 @@ impl VfsDataDir {
     /// Opens both databases in `vfs`, as [`survey`] `found` them; `files`
     /// and `name` are that VFS's. For [`Found::Nothing`] the database key
     /// must have been made since, and kept: both files are made. For
-    /// [`Found::Both`], the key is checked against both before either is
-    /// made, prepared or migrated.
+    /// [`Found::Unfinished`], the key must open both, read-only, or it is lost
+    /// state. For [`Found::Both`], the key is checked against both before
+    /// either is made, prepared or migrated.
     ///
     /// # Errors
     ///
@@ -173,6 +180,31 @@ impl VfsDataDir {
                             "{file} appeared since nothing was found"
                         )));
                     }
+                }
+            }
+            Found::Unfinished => {
+                for file in [&daemon, &mls] {
+                    if !files.has_content(file).map_err(backend)? {
+                        return Err(StorageError::Lost(
+                            "a first start stopped while it made the databases".into(),
+                        ));
+                    }
+                }
+                // Read-only: files that the key doesn't open, or that need a
+                // rollback first, aren't taken for this first start's.
+                let opens = |file: &str, key: &DbKey| {
+                    agentconnect_core::provider::open_keyed_in(
+                        file,
+                        vfs,
+                        key,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .is_ok()
+                };
+                if !(opens(&daemon, &daemon_key) && opens(&mls, &root)) {
+                    return Err(StorageError::Lost(
+                        "a first start stopped while it made the databases".into(),
+                    ));
                 }
             }
             Found::Both => {
