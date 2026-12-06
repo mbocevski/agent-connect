@@ -127,7 +127,9 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   can (§9.2).
 - **One standing vote per identity and pair.** A later vote from the same
   identity for the same `old_owner` replaces its earlier one (the later
-  `expires_at` stands). Votes for different `new_owner`s are counted
+  `expires_at` stands). Later is by round, counter and `issued_at`, never by
+  arrival: the relay chooses the order votes arrive in, so a receiver drops
+  a vote older than the one it keeps. Votes for different `new_owner`s are counted
   separately, so a split vote reaches no quorum.
 - **A quorum the admins can't reach is allowed.** `quorum` is checked only
   as an integer of at least 1 when it is set: admins come and go, so a

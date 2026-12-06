@@ -1091,7 +1091,11 @@ message, it outlives its epoch: a receiver keeps a valid vote until
 `expires_at`, until the round it names ends, or until the voter withdraws it
 (§9.2), whatever other commits come between. Within one round and counter, a
 later vote from the same identity for the same `old_owner` replaces its
-earlier one. Votes for different `new_owner`s are counted separately, so a
+earlier one. Later means by `round`, then `seq`, then `issued_at`, not by
+arrival, since the relay chooses the delivery order: a receiver drops a vote
+that isn't later than the one it keeps from that voter about that owner, and
+an implementation signs a voter's new vote with an `issued_at` after its
+kept one. Votes for different `new_owner`s are counted separately, so a
 split vote reaches no quorum.
 
 Receivers handle `control.succession_vote` in the daemon alone: it is never
