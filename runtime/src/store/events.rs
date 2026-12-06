@@ -530,3 +530,38 @@ pub fn restricted(
 ) -> Result<Vec<Event>, StorageError> {
     by(tx, "restricted_seq", after, limit, group_id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{Executed, Rows};
+
+    /// A transaction that answers every query with the same rows.
+    struct Canned(Rows);
+
+    impl Tx for Canned {
+        fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Rows, StorageError> {
+            Ok(self.0.clone())
+        }
+
+        fn execute(&mut self, _sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
+            Ok(Executed {
+                changes: 0,
+                last_insert_rowid: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn an_event_that_is_not_there_is_not_visible() {
+        assert!(!agent_visible(&Canned(vec![]), "e").unwrap());
+        assert!(agent_visible(&Canned(vec![vec![SqlValue::Integer(1)]]), "e").unwrap());
+        assert!(!agent_visible(&Canned(vec![vec![SqlValue::Integer(0)]]), "e").unwrap());
+    }
+
+    #[test]
+    fn a_visibility_that_is_not_an_integer_is_refused() {
+        let rows = vec![vec![SqlValue::Text("yes".into())]];
+        assert!(agent_visible(&Canned(rows), "e").is_err());
+    }
+}

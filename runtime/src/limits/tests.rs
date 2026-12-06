@@ -669,6 +669,9 @@ fn windows_are_swept_evicted_and_forgotten() {
     let before = rl.size();
     rl.forget_group("h0");
     assert_eq!(rl.size(), before - 2);
+    // A window that isn't there is already forgotten.
+    rl.forget(&("nobody".to_owned(), "nothing".to_owned()));
+    assert_eq!(rl.size(), before - 2);
 }
 
 #[test]
