@@ -284,7 +284,9 @@ fn holds(fields: &Value, intro: &Introduced) -> bool {
         introductions: vec![intro.clone()],
         ..Request::default()
     };
-    anchor(&INTRODUCTIONS, fields, &request) == Anchor::Holds
+    // Fields that aren't the kind's shape match nothing (the Python raises
+    // on them): never a match a rule can't vouch for.
+    anchor(&INTRODUCTIONS, fields, &request).is_ok_and(|a| a == Anchor::Holds)
 }
 
 /// The group has exactly two identities: this one and `introducer`

@@ -438,7 +438,8 @@ fn moves(h: &mut dyn RulesHost, pinned: &Value) -> Result<Vec<Value>, Error> {
             identity: c.identity.clone(),
             ..Request::default()
         };
-        if trust::anchor(&PINNED, &pinned["fields"], &request) != Anchor::Holds {
+        // The plan's clean fields, so the check reads them.
+        if trust::anchor(&PINNED, &pinned["fields"], &request)? != Anchor::Holds {
             continue;
         }
         let tier = groups::get(h.tx(), &c.group_id)?.is_some_and(|g| g.tier);
