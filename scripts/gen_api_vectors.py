@@ -35,6 +35,7 @@ usage: gen_api_vectors.py [--check]
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import itertools
 import json
@@ -203,6 +204,13 @@ class TrustRun:
         self.engine.rules.gate = PeerGate(enabled=rules_active, config_locked=rules_active)
         self.steps.append({"op": "isolation", "args": {"rules_active": rules_active}})
 
+    def sql(self, statements: list[list[Any]]) -> None:
+        """Rows both sides write before the next call."""
+        with self.engine.store.tx():
+            for q, params in statements:
+                self.engine.store._db.execute(q, params)
+        self.steps.append({"op": "sql", "args": statements})
+
     async def call(self, op: str, args: dict[str, Any], f: Any) -> Any:
         step: dict[str, Any] = {"op": op, "args": args}
         try:
@@ -276,6 +284,117 @@ class TrustRun:
         )
         await self.call("remove", {"name": "pinned"}, lambda: rules.remove("pinned"))
         await self.call("remove", {"name": "pinned"}, lambda: rules.remove("pinned"))
+        await self.call("connections", {}, connections)
+        await self.connections(group)
+
+    async def connections(self, group: str) -> None:
+        """A peer a rule let into the fixture's group by a knock, and another
+        that peer introduced into a second group: listed, revoked, abandoned,
+        and the introduced one ended through its introducer."""
+        rules = self.engine.rules
+
+        def who(label: str) -> str:
+            digest = hashlib.sha256(f"agentconnect/test/api/{label}".encode()).digest()
+            return "ac:v0:" + base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+        def connections() -> Any:
+            live = [c for c in self.engine.automatic() if c["state"] != "ended"]
+            return {"connections": live}
+
+        peer, other, second = who("peer"), who("other"), "AAAAAAAAAAAAAAAAAAAAAA"
+        columns = (
+            "group_id, identity, rule, anchor, via, request_id, rule_hash, approved_at, "
+            "mailbox_id, introducer"
+        )
+        insert = f"INSERT INTO auto_connections ({columns}) VALUES ({', '.join('?' * 10)})"  # noqa: S608
+        self.sql(
+            [
+                [
+                    "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, "
+                    "last_own_commit_at) VALUES (?, 'second', 'p', 'a', 'active', ?, ?)",
+                    [second, START, START],
+                ],
+                [
+                    "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, ?, ?)",
+                    [
+                        group,
+                        peer,
+                        "member",
+                        '[{"instance_id": "5e1f0c2a9d3b7e64", "mailbox_id": "mb-peer"}]',
+                    ],
+                ],
+                [
+                    "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, ?, ?)",
+                    [
+                        second,
+                        other,
+                        "member",
+                        '[{"instance_id": "a07c3d91e2f45b68", "mailbox_id": "mb-other"}]',
+                    ],
+                ],
+                [
+                    insert,
+                    [
+                        group,
+                        peer,
+                        "pinned",
+                        "pin",
+                        "knock",
+                        "req-peer",
+                        "h1",
+                        START,
+                        "mb-peer",
+                        None,
+                    ],
+                ],
+                [
+                    insert,
+                    [
+                        second,
+                        other,
+                        "intro",
+                        "introduced",
+                        "knock",
+                        "req-other",
+                        "h2",
+                        START,
+                        "mb-other",
+                        peer,
+                    ],
+                ],
+            ]
+        )
+        await self.call("connections", {}, connections)
+
+        def revoke(group_id: str, identity: str | None, whole: bool, abandon: bool) -> Any:
+            return rules.revoke(group_id, identity, all_instances=whole, abandon=abandon)
+
+        cases: list[tuple[str, str | None, bool, bool]] = [
+            (group, None, True, True),
+            (second, peer, False, False),
+            (group, None, False, True),
+            (group, None, False, False),
+        ]
+        for g, who_, whole, abandon in cases:
+            args = {"group_id": g, "identity": who_, "all_instances": whole, "abandon": abandon}
+            await self.call(
+                "revoke",
+                args,
+                lambda c=(g, who_, whole, abandon): revoke(*c),
+            )
+        await self.call("connections", {}, connections)
+        for expect in ([], [second]):
+            args = {"introducer": peer, "expect": expect}
+            await self.call(
+                "revoke_introduced",
+                args,
+                lambda e=expect: rules.revoke_introduced(peer, expect=e),
+            )
+        await self.call(
+            "revoke",
+            {"group_id": group, "identity": peer, "all_instances": False, "abandon": True},
+            lambda: revoke(group, peer, False, True),
+        )
         await self.call("connections", {}, connections)
 
 
