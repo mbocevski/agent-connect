@@ -248,7 +248,8 @@ N − 1 others.
   "yours" one of your own identity's), two runs of replicas paired
   crosswise: start again, naming the instance with `--instance`. Anything
   else is treated as codes that differ: an attacker in the middle uses
-  instance ids of its own.
+  instance ids of its own. That includes a member that left the group, or
+  was removed, after the code appeared: it has no instances in your view.
 - Answering that the codes differ leaves the group, whatever happened
   since the code appeared (`sas_mismatch`). Answering that they match marks
   the member verified, within 600 s of the code appearing, also when the

@@ -443,7 +443,11 @@ class SasService:
             raise SasError("not_done", "this comparison has no code")
         their_self, their_peer = theirs
         members = {m.identity: m for m in e.store.members(group_id)}
-        peer_ids = [str(i["instance_id"]) for i in members[run.peer].instances]
+        # A peer that left (or was removed) after its code was shown has no
+        # instances here: no replicas can explain the labels, so the report
+        # is acted on as codes that differ. Going can't suppress it.
+        peer = members.get(run.peer)
+        peer_ids = [str(i["instance_id"]) for i in (peer.instances if peer else [])]
         own = members.get(e.me)
         own_ids = [str(i["instance_id"]) for i in (own.instances if own else [])]
         mirrored = (label(run.paired[0]), label(e.instance.instance_id_hex))

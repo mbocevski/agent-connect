@@ -781,6 +781,24 @@ async def test_labels_of_crossed_replicas_or_of_a_fork(cluster: Cluster) -> None
     assert row.status == "left"
 
 
+async def test_labels_after_the_peer_left_still_count_and_leave(group: GroupFixture) -> None:
+    """A labels report for a peer that left (or was removed) after its code
+    was shown still counts the warning and leaves as codes that differ: the
+    peer can't suppress the report by going."""
+    (a, b, _c), gid = await group(3)
+    run_a, _ = await compare(a, b, gid)
+    await b.daemon.leave(gid)
+    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
+    out = await a.daemon.sas_labels(gid, run_a["run"], "0" * 8, "f" * 8)
+    assert (out["outcome"], out["status"]) == ("mismatch", "left")
+    # The warning was counted (the group's rows go with the group it left).
+    assert run(a, run_a["run"]).warning
+    assert events(a, "sas_mismatch")[-1]["run"] == run_a["run"]
+    row = a.daemon.store.group(gid)
+    assert row is not None
+    assert row.status == "left"
+
+
 async def test_a_finished_run_waiting_for_its_answer_defers_the_update(
     group: GroupFixture,
 ) -> None:
