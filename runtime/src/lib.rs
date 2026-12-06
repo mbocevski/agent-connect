@@ -97,6 +97,7 @@ pub mod receive;
 pub mod relay;
 pub mod retention;
 pub mod runner;
+pub mod safety;
 pub mod sas;
 pub mod schemas;
 pub mod send;

@@ -1,10 +1,14 @@
-"""Contract vector ``testdata/runtime-held-store.json``: what the Python
-store's held-message and safety tables (``agentconnect.store``: ``held`` and
-``group_safety``, SPEC 10.2) answer and keep for a set of calls, which the
-Rust runtime must answer and keep too (``runtime/tests/held_store_vectors.rs``,
-ADR-011). This test recomputes every answer from the Python store, so the
-file can't drift from it: after a change to those tables, run
-``scripts/gen_held_vectors.py``."""
+"""Contract vectors ``testdata/runtime-held-store.json``,
+``testdata/runtime-held-routes.json`` and
+``testdata/runtime-held-safety.json``: what the Python store's held-message
+and safety tables (``agentconnect.store``: ``held`` and ``group_safety``,
+SPEC 10.2), and the engine's held-message and safety routes, answer, call and
+keep for a set of inputs, which the Rust runtime must answer, call and keep
+too (``runtime/tests/held_store_vectors.rs``,
+``runtime/tests/held_routes_vectors.rs``,
+``runtime/tests/held_safety_vectors.rs``, ADR-011). This test recomputes
+every answer from the Python, so the files can't drift from it: after a
+change to those tables or routes, run ``scripts/gen_held_vectors.py``."""
 
 from __future__ import annotations
 

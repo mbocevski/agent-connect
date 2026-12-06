@@ -10,8 +10,17 @@
 //! the agent's `send_failed` for its own send. The events are handed to the
 //! adapters after the transaction commits.
 
-use crate::inbound::{BoxFuture, Failure};
-use crate::pyjson::Json;
+use agentconnect_core::encoding::b64;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::errors::{ApiError, status_for};
+use crate::inbound::{BoxFuture, Failure, Kind};
+use crate::policy::task_of;
+use crate::pyjson::{self, Json};
+use crate::send::canonical;
+use crate::store::held::HeldRow;
+use crate::tokens::Human;
 
 /// A held item, as the store keeps it (`held_items`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,4 +255,438 @@ pub async fn expire_held<H: Holding + ?Sized>(host: &H) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+// -- the human's routes, and holding (`Engine._new_hold` ... `approve_message`) --
+
+/// Never in a held listing: the content, where it waits, and its status
+/// (`HELD_PRIVATE`).
+const HELD_PRIVATE: [&str; 3] = ["payload", "inbox_seq", "status"];
+
+/// What the human's held-message routes need beyond [`Holding`].
+pub trait HeldRoutes: Holding {
+    /// The held item `hold_id`, decided or not, with its payload.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn held_row(&self, hold_id: &str) -> Result<Option<HeldRow>, Failure>;
+
+    /// The pending held items, oldest first, with their payloads.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn held_rows(&self) -> Result<Vec<HeldRow>, Failure>;
+
+    /// Keep `item` for the human (`Store.add_held`): a hold id already
+    /// stored changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn add_held(&self, item: &HeldRow) -> Result<(), Failure>;
+
+    /// The group's approval window, in seconds (its safety settings').
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn approval_ttl(&self, group_id: &str) -> Result<i64, Failure>;
+
+    /// Whether the group is still active.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn group_active(&self, group_id: &str) -> Result<bool, Failure>;
+
+    /// The inner message of the inbox row `seq`, if it still has one.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn inbox_inner(&self, seq: i64) -> Result<Option<Json>, Failure>;
+
+    /// In the approval's transaction: an approved inbound message goes back
+    /// to its inbox row's queue for the adapters, triggering the agent if
+    /// it would have when it arrived, and into the transcript
+    /// (`_release_inbound`). The adapters read it once the transaction
+    /// commits.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn release_inbound(&self, item: &HeldRow) -> Result<(), Failure>;
+
+    /// In the approval's transaction: queue an approved send for the relay
+    /// and transcribe it (`_enqueue`, `transcribe`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn enqueue_send(&self, group_id: &str, payload: &Json) -> Result<(), Failure>;
+
+    /// Record the human's approval of a task's first update.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn approve_task(&self, group_id: &str, sender: &str, task_id: &str) -> Result<(), Failure>;
+
+    /// After an approval commits: wake the delivery of released messages
+    /// and the held-items timer.
+    fn released(&self);
+}
+
+/// Why a held-message route refused, or failed.
+#[derive(Debug)]
+pub enum RouteError {
+    /// Refused, with the answer the human sees.
+    Refused(ApiError),
+    /// The store or the host failed.
+    Failed(Failure),
+}
+
+impl From<Failure> for RouteError {
+    fn from(e: Failure) -> Self {
+        Self::Failed(e)
+    }
+}
+
+fn refused(code: &str, message: &str) -> RouteError {
+    RouteError::Refused(ApiError::new(status_for(code), code, message))
+}
+
+/// [`task_holds`], with each item's whole row: the release reads it.
+fn task_rows<H: HeldRoutes + ?Sized>(host: &H, item: &HeldRow) -> Result<Vec<HeldRow>, Failure> {
+    Ok(host
+        .held_rows()?
+        .into_iter()
+        .filter(|other| {
+            other.hold_id != item.hold_id
+                && other.direction == "in"
+                && other.group_id == item.group_id
+                && other.sender == item.sender
+                && other.task_id == item.task_id
+        })
+        .collect())
+}
+
+/// A held item's stable id (`_hold_id`): a replayed journal entry holds the
+/// same item, and the id names exactly one `(group, direction, msg_id)`.
+#[must_use]
+pub fn hold_id(group_id: &str, direction: &str, msg_id: &str) -> String {
+    let key = Json::Array(vec![text(group_id), text(direction), text(msg_id)]);
+    b64(&Sha256::digest(canonical(&key))[..16])
+}
+
+/// The item the drop path reads, from a full row.
+fn held_of(row: &HeldRow) -> Held {
+    Held {
+        hold_id: row.hold_id.clone(),
+        group_id: row.group_id.clone(),
+        direction: row.direction.clone(),
+        sender: row.sender.clone(),
+        msg_id: row.msg_id.clone(),
+        kind: row.kind.clone(),
+        size: row.size,
+        task_id: row.task_id.clone(),
+        inbox_seq: row.inbox_seq,
+        expires_at: row.expires_at,
+    }
+}
+
+/// What a message to hold is: who sent it, and where it waits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToHold<'a> {
+    /// The group.
+    pub group_id: &'a str,
+    /// `in` or `out`.
+    pub direction: &'a str,
+    /// The inner message.
+    pub inner: &'a Json,
+    /// Who sent it.
+    pub sender: &'a str,
+    /// The sender's instance.
+    pub instance: &'a str,
+    /// Its message id.
+    pub msg_id: &'a str,
+    /// Its plaintext's size.
+    pub size: i64,
+    /// An inbound message's inbox row.
+    pub inbox_seq: Option<i64>,
+    /// An outbound message's queued send.
+    pub payload: Option<&'a Json>,
+}
+
+/// Hold a message for the human (`_new_hold`), in the caller's
+/// transaction, and record `message_held` (metadata only). Returns the
+/// event to notify once the transaction commits.
+///
+/// A hold id already stored is the same message held again (a replayed
+/// journal entry): nothing changes. It must name the same group, direction
+/// and message id, which its hash does; a stored row that doesn't is
+/// refused, so no message can take over another's hold.
+///
+/// # Errors
+///
+/// The store's failure, or such a row.
+pub fn hold<H: HeldRoutes + ?Sized>(host: &H, m: &ToHold<'_>) -> Result<Vec<Value>, Failure> {
+    let now = host.now();
+    let inner = Value::from(m.inner);
+    let item = HeldRow {
+        hold_id: hold_id(m.group_id, m.direction, m.msg_id),
+        group_id: m.group_id.to_owned(),
+        direction: m.direction.to_owned(),
+        sender: m.sender.to_owned(),
+        instance: m.instance.to_owned(),
+        msg_id: m.msg_id.to_owned(),
+        // `str(inner.get("kind"))`: a missing kind reads "None".
+        kind: inner
+            .get("kind")
+            .map_or_else(|| "None".to_owned(), python_str),
+        size: m.size,
+        task_id: inner.as_object().and_then(task_of).map(str::to_owned),
+        inbox_seq: m.inbox_seq,
+        payload: m.payload.cloned(),
+        created_at: now,
+        expires_at: now.saturating_add(host.approval_ttl(m.group_id)?),
+        status: "pending".into(),
+    };
+    host.add_held(&item)?;
+    let taken = host.held_row(&item.hold_id)?.is_some_and(|stored| {
+        (&stored.group_id, &stored.direction, &stored.msg_id)
+            != (&item.group_id, &item.direction, &item.msg_id)
+    });
+    if taken {
+        return Err(Failure {
+            kind: Kind::Fails,
+            group_id: Some(m.group_id.to_owned()),
+            reason: "hold_id_taken".into(),
+        });
+    }
+    host.wake();
+    let cause = format!("hold={}", item.hold_id);
+    let event = host.record(
+        m.group_id,
+        "message_held",
+        &cause,
+        &held_event(&held_of(&item)),
+    )?;
+    Ok(event.into_iter().collect())
+}
+
+/// `str(value)` of a JSON value, as the Python spells it for a kind: the
+/// text itself, a number as JSON spells it. (A kind is checked to be one
+/// of the known names before a message is held, so a bool or an object,
+/// which `str()` spells otherwise, never reaches here.)
+fn python_str(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => pyjson::dumps(&Json::from(other)),
+    }
+}
+
+/// A held row as the human's listings show it: without its content, where
+/// it waits, or its status.
+fn listed(row: &HeldRow) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("hold_id".into(), json!(row.hold_id));
+    out.insert("group_id".into(), json!(row.group_id));
+    out.insert("direction".into(), json!(row.direction));
+    out.insert("sender".into(), json!(row.sender));
+    out.insert("instance".into(), json!(row.instance));
+    out.insert("msg_id".into(), json!(row.msg_id));
+    out.insert("kind".into(), json!(row.kind));
+    out.insert("size".into(), json!(row.size));
+    out.insert("task_id".into(), json!(row.task_id));
+    out.insert("created_at".into(), json!(row.created_at));
+    out.insert("expires_at".into(), json!(row.expires_at));
+    debug_assert!(HELD_PRIVATE.iter().all(|k| !out.contains_key(*k)));
+    out
+}
+
+/// The messages waiting for the human's approval, metadata only; with
+/// `direction` (`in` or `out`) only those (`held_messages`). An item past
+/// its window is not listed, though the timer hasn't dropped it yet.
+///
+/// # Errors
+///
+/// The store's failure.
+pub fn held_messages<H: HeldRoutes + ?Sized>(
+    host: &H,
+    _human: &Human<'_>,
+    direction: Option<&str>,
+) -> Result<Vec<Value>, RouteError> {
+    let now = host.now();
+    Ok(host
+        .held_rows()?
+        .iter()
+        .filter(|r| now < r.expires_at && direction.is_none_or(|d| d == r.direction))
+        .map(|r| Value::Object(listed(r)))
+        .collect())
+}
+
+/// A pending item within its window (`_pending_hold`).
+fn pending<H: HeldRoutes + ?Sized>(host: &H, hold_id: &str) -> Result<HeldRow, RouteError> {
+    let item = host
+        .held_row(hold_id)?
+        .filter(|r| r.status == "pending")
+        .ok_or_else(|| refused("not_found", "no such held message"))?;
+    if host.now() >= item.expires_at {
+        return Err(refused("expired", "the approval window has passed"));
+    }
+    Ok(item)
+}
+
+/// One held message with everything its recipient would get, for the
+/// human to decide on (`held_message`): the whole body, `to`, `addressee`
+/// and `reply_to`. A peer's message is marked untrusted.
+///
+/// # Errors
+///
+/// `not_found` for no pending item, `expired` past its window.
+pub fn held_message<H: HeldRoutes + ?Sized>(
+    host: &H,
+    _human: &Human<'_>,
+    hold_id: &str,
+) -> Result<Value, RouteError> {
+    let item = pending(host, hold_id)?;
+    let inner = if item.direction == "out" {
+        item.payload
+            .as_ref()
+            .and_then(|p| p.get("inner"))
+            .map(Value::from)
+    } else {
+        // `int(item["inbox_seq"] or 0)`: row 0, which never exists.
+        host.inbox_inner(item.inbox_seq.unwrap_or(0))?
+            .as_ref()
+            .map(Value::from)
+    }
+    .filter(Value::is_object)
+    .unwrap_or_else(|| json!({}));
+    let mut out = listed(&item);
+    out.insert("untrusted".into(), json!(item.direction == "in"));
+    for key in ["to", "addressee", "reply_to"] {
+        out.insert(key.into(), inner.get(key).cloned().unwrap_or(Value::Null));
+    }
+    let body = inner.get("body").filter(|b| b.is_object()).cloned();
+    out.insert("body".into(), body.unwrap_or_else(|| json!({})));
+    Ok(Value::Object(out))
+}
+
+/// What an approval did: the answer, and the events to notify once it has
+/// committed.
+#[derive(Debug)]
+pub struct Approved {
+    /// `{hold_id, group_id, status}`.
+    pub answer: Value,
+    /// The events, for the adapters.
+    pub events: Vec<Value>,
+}
+
+/// The human releases a held message (`approve_message`): an inbound one
+/// to the adapters, an outbound one to the relay, in one transaction.
+/// Approving a task's first update approves the updates held behind it.
+/// Nothing is released unless the transaction commits: the inbox rows and
+/// the outbox are written in it, and the delivery is woken, and the events
+/// handed back, only once it has.
+///
+/// # Errors
+///
+/// `not_found` for no pending item (or one decided meanwhile) or a group
+/// no longer active, `expired` past its window; the store's failure.
+pub fn approve_message<H: HeldRoutes + ?Sized>(
+    host: &H,
+    _human: &Human<'_>,
+    hold_id: &str,
+) -> Result<Approved, RouteError> {
+    let item = pending(host, hold_id)?;
+    if !host.group_active(&item.group_id)? {
+        return Err(refused("not_found", "the group is no longer active"));
+    }
+    let mut decided = true;
+    let events = host.in_transaction(&mut || {
+        if !host.set_held_status(hold_id, "approved")? {
+            decided = false;
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        if item.direction == "in" {
+            host.release_inbound(&item)?;
+        } else {
+            let payload = item.payload.clone().unwrap_or(Json::Object(Vec::new()));
+            host.enqueue_send(&item.group_id, &payload)?;
+            let data = Json::Object(vec![
+                ("msg_id".into(), text(&item.msg_id)),
+                ("hold_id".into(), text(hold_id)),
+            ]);
+            let cause = format!("hold={hold_id}/approved");
+            events.extend(host.record(&item.group_id, "send_approved", &cause, &data)?);
+        }
+        if let Some(task_id) = &item.task_id
+            && item.direction == "in"
+        {
+            host.approve_task(&item.group_id, &item.sender, task_id)?;
+            // The task's updates held behind this one follow the human's
+            // decision (SPEC §9.3).
+            for queued in task_rows(host, &item)? {
+                if host.set_held_status(&queued.hold_id, "approved")? {
+                    host.release_inbound(&queued)?;
+                    host.audit(&held_of(&queued), "approved")?;
+                }
+            }
+        }
+        host.audit(&held_of(&item), "approved")?;
+        Ok(events)
+    })?;
+    if !decided {
+        return Err(refused("not_found", "no such held message"));
+    }
+    host.released();
+    Ok(Approved {
+        answer: json!({"hold_id": hold_id, "group_id": item.group_id, "status": "approved"}),
+        events,
+    })
+}
+
+/// The human drops a held message (`reject_message`): nothing tells the
+/// peer; an outbound one fails like any send (`send_failed`). The events
+/// to notify, and the answer.
+///
+/// # Errors
+///
+/// As [`held_message`]; the store's failure.
+pub fn reject_message<H: HeldRoutes + ?Sized>(
+    host: &H,
+    _human: &Human<'_>,
+    hold_id: &str,
+) -> Result<Approved, RouteError> {
+    let item = pending(host, hold_id)?;
+    let events = drop_hold(host, &held_of(&item), "rejected", "rejected")?;
+    Ok(Approved {
+        answer: json!({"hold_id": hold_id, "group_id": item.group_id, "status": "rejected"}),
+        events,
+    })
+}
+
+/// The group ended (`_drop_group_holds`): its held messages are dropped,
+/// and the agent's own held sends fail with `group_gone`. The events to
+/// notify.
+///
+/// # Errors
+///
+/// The store's failure; what came before it stays done.
+pub fn drop_group_holds<H: HeldRoutes + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<Vec<Value>, Failure> {
+    let mut events = Vec::new();
+    for item in host.held_items()? {
+        if item.group_id == group_id {
+            events.extend(drop_hold(host, &item, "dropped", "group_gone")?);
+        }
+    }
+    Ok(events)
 }
