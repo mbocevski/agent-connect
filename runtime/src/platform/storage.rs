@@ -312,11 +312,32 @@ impl SqlCipherStorage {
     /// - [`StorageError::WrongKey`] if `key` doesn't decrypt the file.
     /// - [`StorageError::Backend`] if there is no such file, or SQLite fails.
     pub fn open_in(vfs: &str, name: &str, key: &DbKey) -> Result<Self, StorageError> {
+        Self::keyed_in(vfs, name, key, OpenFlags::empty())
+    }
+
+    /// Opens the database `name` in the SQLite VFS `vfs` under `key`,
+    /// creating it empty first if it is missing, as [`SqlCipherStorage::open_in`]
+    /// runs it: the browser's [`SqlCipherStorage::create`]. The schema is
+    /// `store::schema::prepare`'s to make.
+    ///
+    /// # Errors
+    ///
+    /// As [`SqlCipherStorage::open_in`].
+    pub fn create_in(vfs: &str, name: &str, key: &DbKey) -> Result<Self, StorageError> {
+        Self::keyed_in(vfs, name, key, OpenFlags::SQLITE_OPEN_CREATE)
+    }
+
+    fn keyed_in(
+        vfs: &str,
+        name: &str,
+        key: &DbKey,
+        create: OpenFlags,
+    ) -> Result<Self, StorageError> {
         let conn = agentconnect_core::provider::open_keyed_in(
             name,
             vfs,
             key,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | create,
         )
         .map_err(|e| match e {
             agentconnect_core::Error::StorageKey => StorageError::WrongKey,

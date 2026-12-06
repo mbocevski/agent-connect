@@ -126,6 +126,18 @@ fn files_are_made_and_migrated_as_the_python_store_makes_them() {
     });
 }
 
+/// The same through the browser's open (ADR-011 phase 4a): a file made by
+/// name in a SQLite VFS, here SQLite's own, with the browser's rollback
+/// journal; a newer file is refused untouched, as natively.
+#[test]
+fn files_are_made_and_migrated_by_name_in_a_vfs() {
+    replay(|label, dir| {
+        let key = DbKey::from_bytes(&Sha256::digest(label.as_bytes())).unwrap();
+        let path = dir.path().join("daemon.sqlite3");
+        SqlCipherStorage::create_in("unix", path.to_str().unwrap(), &key).unwrap()
+    });
+}
+
 /// The same over the `Storage` seam alone, as a browser storage runs it.
 #[test]
 fn any_storage_is_made_and_migrated_the_same() {
