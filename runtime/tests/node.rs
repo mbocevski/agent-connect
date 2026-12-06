@@ -552,20 +552,50 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
 }
 
 /// A started node whose frames nobody took runs the inbound worker on them:
-/// the journal's replay first, which waits for its port, so the frame is
-/// given up and the link asked to reconnect.
+/// the journal's replay first (it waits for its port: given up, unacked),
+/// then the relay's frames as they come, the drain's end among them.
 #[tokio::test]
 async fn a_started_node_runs_its_inbound_worker() {
-    let (dir, keys) = fixture();
     let clock = clock();
-    let node =
-        Arc::new(open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap());
+    let relay = Relay::new(
+        SqliteStore::in_memory().await.unwrap(),
+        clock.clone(),
+        HOST,
+        Limits::default(),
+    )
+    .with_quotas(Quotas::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        Server::new(Arc::new(relay), ServerLimits::default())
+            .serve(listener, std::future::pending()),
+    );
+    let (dir, keys) = fixture();
+    let node = Arc::new(
+        open(
+            &config(dir.path(), Some(&format!("ws://{addr}"))),
+            &keys,
+            &clock,
+        )
+        .unwrap(),
+    );
     node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(20), node.link().wait_connected())
+        .await
+        .expect("the link authenticates");
+    // The replay is given up (its port isn't in yet), the link reconnects,
+    // and the next drain's end, a frame like any other, is taken.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while node.drained() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a drain caught up");
+    assert!(node.drained() >= 2, "after the reconnect");
     node.stop().await;
-    assert_eq!(node.acks_sent(), 0);
+    assert_eq!(node.acks_sent(), 0, "nothing to ack");
+    assert!(!DataDirLock::probe(dir.path()).unwrap().0);
 }
 
 /// A journal entry whose failure couldn't be recorded is settled bare

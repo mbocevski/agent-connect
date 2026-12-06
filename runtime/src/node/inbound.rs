@@ -97,6 +97,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         client.journal_pending().map_err(|e| e.to_string())
     }
 
+    /// The connection whose reconnect drain finished with nothing given up
+    /// (0: none yet, or a frame was given up since).
+    #[must_use]
+    pub fn drained(&self) -> u64 {
+        self.inbound.caught_up.load(Ordering::SeqCst)
+    }
+
     /// How many acks the node has sent to the relay.
     #[must_use]
     pub fn acks_sent(&self) -> u64 {
