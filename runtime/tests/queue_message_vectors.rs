@@ -52,6 +52,8 @@ struct Host<'a> {
     seq: Mutex<i64>,
     /// Makes the policy's decision on a message other than the one asked.
     swap: Option<fn(&mut Outbound)>,
+    /// The store fails to say whether a connection is ending.
+    failing: bool,
 }
 
 impl<'a> Host<'a> {
@@ -61,6 +63,7 @@ impl<'a> Host<'a> {
             calls: Mutex::default(),
             seq: Mutex::new(0),
             swap: None,
+            failing: false,
         }
     }
 }
@@ -190,6 +193,9 @@ impl QueueHost for Host<'_> {
 
     fn auto_ending(&self, group_id: &str) -> Result<bool, Stop> {
         self.call(format!("auto_ending:{group_id}"));
+        if self.failing {
+            return Err(Stop::Transient);
+        }
         Ok(self.case["ending"].as_bool().unwrap())
     }
 
@@ -467,4 +473,20 @@ fn the_token_carries_the_decision_of_the_policy() {
         (Verdict::Drop, "too_large")
     );
     assert_eq!(reasons[2].verdict, Verdict::Drop);
+}
+
+#[test]
+fn a_store_failure_stops_the_queue() {
+    let cases = cases();
+    let plain = cases
+        .iter()
+        .find(|c| c["ended"]["status"] == "queued")
+        .unwrap();
+    let mut host = Host::new(&plain["case"]);
+    host.failing = true;
+    assert_eq!(
+        queue_message(&host, &message(&plain["case"])),
+        Err(QueueError::Stop(Stop::Transient))
+    );
+    assert!(!host.calls.lock().unwrap().iter().any(|c| c == "tx"));
 }

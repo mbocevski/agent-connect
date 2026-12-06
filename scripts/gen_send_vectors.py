@@ -2111,6 +2111,13 @@ def _scripted_queue() -> list[dict[str, Any]]:
             "body": {"metadata": {"instance": "ffffffffffffffff", "k": 1}, "parts": []},
             "instance": MY_INSTANCE,
         },
+        # An instance hint on a body whose metadata isn't an object.
+        {
+            **plain,
+            "kind": "a2a.message",
+            "body": {"metadata": "m", "parts": []},
+            "instance": MY_INSTANCE,
+        },
         # A message the agent's refs make a trigger of its own.
         {
             **plain,

@@ -729,6 +729,17 @@ pub struct Message {
 /// any other message, so nothing is queued or held for the human without
 /// the policy's decision on exactly what goes out. The transaction's
 /// [`QueueTx::enqueue`] and [`QueueTx::hold`] take it too.
+///
+/// Nothing else can make one; this doesn't compile:
+///
+/// ```compile_fail
+/// use agentconnect_runtime::policy::Decision;
+/// use agentconnect_runtime::send::Cleared;
+///
+/// fn waved_through(decision: Decision, on: agentconnect_runtime::policy::Outbound) -> Cleared {
+///     Cleared { decision, on }
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Cleared {
     decision: Decision,
