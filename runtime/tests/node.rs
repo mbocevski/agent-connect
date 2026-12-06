@@ -387,7 +387,7 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
     let not_held = agentconnect_core::encoding::b64(b"a group not held");
     // Well formed, each a kind whose port hasn't landed: a knock, a join
     // request, a Welcome; and a message for a group this node doesn't hold,
-    // parked while a Welcome may still come.
+    // parked (left unacked, nothing kept) while a Welcome may still come.
     let envs = [
         json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "ac:v0:peer",
             "door_id": door, "ct": "Y3Q"}),
@@ -406,8 +406,11 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
         }
         assert_eq!(node.count(&key).unwrap(), 0, "{env}: never counted");
     }
-    assert_eq!(node.acks_sent(), 0, "never acked");
-    assert_eq!(node.parked(), 1, "parked once, however often it came");
+    assert_eq!(
+        node.acks_sent(),
+        0,
+        "never acked, the parked message included"
+    );
     let rows = node
         .databases()
         .unwrap()
@@ -1038,6 +1041,40 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     assert_eq!(node.acks_sent(), 1, "the effects' frame waits unacked");
     assert_eq!(inbox(), SqlValue::Integer(0));
 
+    // The checks before the core would mark the group out of sync after
+    // acking: from an epoch ahead of the one the store holds, and an
+    // application message labelled a commit. Until the groups' port marks
+    // it, each waits unacked, and never reaches the core.
+    let set_epoch = |e: u64| {
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE groups SET epoch = ? WHERE group_id = ?",
+                    &[
+                        SqlValue::Integer(i64::try_from(e).unwrap()),
+                        SqlValue::Text(group_id.clone()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+    };
+    let ahead = group.seal(&peer, &inner).unwrap();
+    set_epoch(epoch - 1);
+    let waits = node
+        .handle_env(&env("m-ahead", &sender, &ahead))
+        .await
+        .unwrap_err();
+    assert_eq!(waits.kind, Kind::WaitsUnbounded);
+    set_epoch(epoch);
+    let mut labelled = env("m-labelled", &sender, &ahead);
+    labelled["kind"] = json!("commit");
+    let waits = node.handle_env(&labelled).await.unwrap_err();
+    assert_eq!(waits.kind, Kind::WaitsUnbounded);
+    assert_eq!(node.acks_sent(), 1, "neither acked");
+    assert_eq!(pending().len(), 1, "neither at the core");
+
     // Not an MLS message: acked and dropped, its sender unchecked.
     node.handle_env(&env("m-2", &sender, b"not mls"))
         .await
@@ -1123,6 +1160,18 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
             .is_empty(),
         "never reached the core"
     );
+    // Nor is a malformed envelope's group read as not held, nor a group as
+    // inactive, when its row can't be read: retried, unacked.
+    databases
+        .store()
+        .transaction(|tx| tx.execute("DROP TABLE groups", &[]).map(drop))
+        .unwrap();
+    let mut malformed = env.clone();
+    malformed["epoch"] = json!("not a number");
+    let failed = node.handle_env(&malformed).await.unwrap_err();
+    assert_eq!(failed.reason, "StorageError");
+    assert!(agentconnect_runtime::receive::Finishing::group_active(&node, &group).is_err());
+    assert_eq!(node.acks_sent(), 0, "not acked");
     drop(databases);
     node.stop().await;
 }

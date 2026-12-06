@@ -309,8 +309,8 @@ impl Finishing for Finisher<'_> {
         Box::pin(async {})
     }
 
-    fn group_active(&self, _: &str) -> bool {
-        self.case["group_status"].as_str() == Some("active")
+    fn group_active(&self, _: &str) -> Result<bool, Failure> {
+        Ok(self.case["group_status"].as_str() == Some("active"))
     }
 
     fn apply_dropped(&self, _: &str, _: &Value) -> Result<String, Failure> {
@@ -496,8 +496,8 @@ impl Dispatching for Frames<'_> {
 }
 
 impl Malforming for Frames<'_> {
-    fn group_epoch(&self, _: &str) -> Option<u64> {
-        self.held()
+    fn group_epoch(&self, _: &str) -> Result<Option<u64>, Failure> {
+        Ok(self.held())
     }
 
     fn emit<'b>(

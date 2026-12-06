@@ -150,7 +150,6 @@ pub struct Node<T: Transport, M: Timer> {
     running: watch::Sender<usize>,
     inbound: inbound::InboundState,
     events: events::EventsState,
-    parked: route::Parked,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -271,7 +270,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             running: watch::Sender::new(0),
             inbound: inbound::InboundState::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
-            parked: route::Parked::default(),
         })
     }
 
