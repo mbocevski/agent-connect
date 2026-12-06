@@ -79,7 +79,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// Raise `kind` for `group_id` through `host` (the store's side, in a
     /// transaction under way), batched: the events to hand to the events
-    /// worker once it commits (`Engine.emit` inside `_apply`).
+    /// worker once it commits (`Engine.emit` inside `_apply`, or
+    /// `Engine._record` with its `cause`).
     ///
     /// # Errors
     ///
@@ -89,6 +90,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         host: &dyn Recording,
         group_id: Option<&str>,
         kind: &str,
+        cause: Option<&str>,
         data: &Json,
         batch: &mut Vec<emit::Event>,
     ) -> Result<(), Failure> {
@@ -101,7 +103,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             host,
             group_id,
             kind,
-            None,
+            cause,
             data,
             &mut causes,
             &self.events.rng,
