@@ -417,7 +417,7 @@ fn step(
         "use" => {
             let intro = introduced(&a[0]);
             kept_out(Some(in_tx(h, |tx| {
-                introductions::use_one(h, tx, &intro, text(1))
+                introductions::use_introduction(h, tx, &intro, text(1))
             })?))
         }
         "kept" => kept_out(in_tx(h, |tx| introductions::kept(tx, a[0].as_str()))?),

@@ -801,12 +801,20 @@ class ServiceRun:
         # Ten a minute: the eleventh is rate limited, once audited; the next
         # one exactly a minute after the first ten is taken again.
         self.engine.clock += 120
+        flood = self.engine.clock
         for k in range(10):
             self.receive(b1, self.others[k % 4], "good")
         self.receive(b1, self.others[0], "good")
         self.receive(b1, self.others[1], "good")
+        # Another introducer flooding in the same window is audited too.
+        for k in range(11):
+            self.receive(b3, self.others[k % 4], "good")
         self.engine.clock += 60
         self.receive(b1, self.others[2], "good")
+        # Exactly an hour after the first audited flood: audited again.
+        self.engine.clock = flood + 3600
+        for k in range(11):
+            self.receive(b1, self.others[k % 4], "good")
         # Waiting from B1: exactly eight then refused; one more of an identity
         # B1 already introduced replaces it, so is kept.
         self.engine.clock += 3600
@@ -866,7 +874,8 @@ class ServiceRun:
         # B1 at eight waiting, none of them of the identity B3 introduced:
         # B3's doesn't make room for B1's.
         self.engine.clock += 61
-        self.receive(b3, self.others[2], "good")
+        fresh = Peer(self.rng, self.engine.clock).identity  # one B1 never introduced
+        self.receive(b3, fresh, "good")
         waiting = self.count(
             "SELECT COUNT(*) FROM introductions WHERE introducer = ? AND status = 'unused' "
             "AND expires_at > ?",
@@ -874,7 +883,7 @@ class ServiceRun:
             self.engine.clock,
         )
         self.fill("wait2", 8 - waiting, b1.identity, b1.instance, "unused")
-        self.receive(b1, self.others[2], "good")
+        self.receive(b1, fresh, "good")
         self.sql("DELETE FROM introductions WHERE intro_id LIKE 'wait2-%'")
         # One hop: B1's connection here revoked (also once ended), ending,
         # ended, by an open door or an introduction; then the rules count
@@ -938,15 +947,17 @@ class ServiceRun:
                     lambda: [_introduced(i) for i in svc.candidates(self.others[2], now, since)]
                 ),
             )
-        # The group no longer active: its introductions aren't eligible.
-        self.world["groups"][pair] = "left"
-        self.run(
-            "candidates",
-            [self.others[2], now, now],
-            lambda: self.in_tx(
-                lambda: [_introduced(i) for i in svc.candidates(self.others[2], now, now)]
-            ),
-        )
+        # The group no longer active, or not yet: its introductions aren't
+        # eligible.
+        for status in ("left", "pending"):
+            self.world["groups"][pair] = status
+            self.run(
+                "candidates",
+                [self.others[2], now, now],
+                lambda: self.in_tx(
+                    lambda: [_introduced(i) for i in svc.candidates(self.others[2], now, now)]
+                ),
+            )
         self.world["groups"][pair] = "active"
         self.world["members"][pair][1]["verified"] = True
         # Another instance's introductions outlive this one's removal.

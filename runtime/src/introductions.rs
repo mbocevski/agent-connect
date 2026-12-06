@@ -702,7 +702,7 @@ pub struct Kept {
 /// # Errors
 ///
 /// The store's.
-pub fn use_one(
+pub fn use_introduction(
     h: &dyn IntroductionsHost,
     tx: &mut dyn Tx,
     intro: &Introduced,
@@ -977,9 +977,23 @@ pub fn introduce(
         origin.as_str(),
         0,
     );
+    // The agent's leave and count are read again where the introduction is
+    // queued: another request may have taken the day's last one, or the
+    // human stopped the agent, while this one was signed.
+    let mut refused = None;
     h.transaction(&mut |tx| {
         if agent {
+            if !agent_allowed(tx, group_id)? {
+                let msg = "introducing needs the human token here";
+                refused = Some(ApiError::new(403, "human_only", msg));
+                return Ok(());
+            }
             let mut times = sent(tx, group_id, now)?;
+            if times.len() >= AGENT_PER_DAY {
+                let msg = format!("at most {AGENT_PER_DAY} introductions a day");
+                refused = Some(ApiError::new(429, "rate_limited", msg));
+                return Ok(());
+            }
             times.push(now);
             let list = Json::Array(times.into_iter().map(int).collect());
             kv::set(tx, &sent_key(group_id), &pyjson::dumps(&list))?;
@@ -987,6 +1001,9 @@ pub fn introduce(
         let msg_id = h.msg_id();
         h.enqueue_app(tx, group_id, &inner, &msg_id)
     })?;
+    if let Some(e) = refused {
+        return Err(e.into());
+    }
     let field = |k: &str| obj.get(k).cloned().unwrap_or(Json::Null);
     let mut out = vec![
         ("intro_id", field("intro_id")),
