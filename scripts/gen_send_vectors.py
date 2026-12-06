@@ -62,6 +62,7 @@ SEND_APP_OUT = ROOT / "testdata" / "runtime-send-app.json"
 SEND_COMMIT_OUT = ROOT / "testdata" / "runtime-send-commit.json"
 SEND_FRAME_OUT = ROOT / "testdata" / "runtime-send-frame.json"
 WORKER_OUT = ROOT / "testdata" / "runtime-outbox-worker.json"
+QUEUE_OUT = ROOT / "testdata" / "runtime-queue-message.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -1836,6 +1837,314 @@ def worker_vectors() -> dict[str, Any]:
     return {"cases": cases}
 
 
+# -- queueing an application message ----------------------------------------------
+
+QUEUE_KINDS = (
+    *("a2a.message",) * 6,
+    "a2a.task_status",
+    "a2a.agent_card",
+    "control.close",
+    "control.floor",
+    "control.pause",
+    "control.resume",
+    "control.leave",
+    "control.capabilities",
+    "control.beacon",
+    "nope",
+)
+QUEUE_VERDICTS = (
+    ("deliver", ""),
+    ("deliver", ""),
+    ("hold_for_approval", "require_approval"),
+    ("drop", "rate_limited"),
+    ("drop", "part_kind"),
+    ("drop", "something_else"),
+)
+ME = "ac:v0:me"
+MY_INSTANCE = "00112233445566ff"
+
+
+def _queue_engine(script: _Script) -> Any:
+    """A stand-in engine for ``queue_message``, recording each call, with
+    the real methods it is made of bound to it."""
+    from agentconnect.policy import Decision, Verdict  # noqa: PLC0415
+    from agentconnect.runtime.engine import DaemonError, Engine  # noqa: PLC0415
+    from agentconnect.store import GroupRow  # noqa: PLC0415
+
+    case = script.case
+    seqs = iter(range(1, 100))
+
+    class Tx:
+        def __enter__(self) -> None:
+            script.call("tx")
+
+        def __exit__(self, kind: Any, *_: Any) -> None:
+            script.call("tx_end" if kind is None else "tx_rollback")
+
+    def group(group_id: str) -> Any:
+        g = case["group"]
+        script.call(f"group:{group_id}")
+        if g is None:
+            return None
+        return GroupRow(
+            group_id, "n", "", {"owner": g["owner"]}, "", g["status"], False, None, 1, 0, 0, 0
+        )
+
+    def auto_ending(group_id: str) -> Any:
+        script.call(f"auto_ending:{group_id}")
+        return {"ac:v0:x"} if case["ending"] else set()
+
+    def next_seq() -> int:
+        n = next(seqs)
+        script.call(f"next_seq:{n}")
+        return n
+
+    def record_hop(group_id: str, msg_id: str, hop: int, now: int) -> None:
+        script.call(f"record_hop:{group_id}:{msg_id}:{hop}:{now}")
+
+    def agent_refs(group_id: str, kind: str, body: Any, reply_to: Any, addressee: Any) -> Any:
+        answer = case["refs"]
+        script.call(
+            f"agent_refs:{group_id}:{kind}:{json.dumps(body)}:{json.dumps(reply_to)}:{json.dumps(addressee)}"
+        )
+        if answer is None:
+            raise DaemonError("bad_request", "reply_to names no message of this group")
+        return answer[0], list(answer[1]), list(answer[2])
+
+    def own_trigger(group_id: str, inner: Any) -> Any:
+        script.call(f"own_trigger:{group_id}:{json.dumps(inner)}")
+        return "t1" if case["own_trigger"] else None
+
+    def outbound(m: Any) -> Any:
+        verdict, reason = case["verdict"]
+        script.call(
+            # Sorted: the policy reads fields, and the order as built is
+            # pinned where the message is queued, held or transcribed.
+            f"outbound:{m.group_id}:{m.sender}:{m.instance}"
+            f":{json.dumps(m.inner, sort_keys=True)}:{m.size}"
+            f":{m.internal}:{m.grant}:{m.trigger}"
+        )
+        return Decision(Verdict(verdict), reason)
+
+    def audit(group_id: str, direction: str, **kw: Any) -> None:
+        script.call(
+            f"audit:{group_id}:{direction}:{kw['sender']}:{kw['msg_id']}:{kw['kind']}:{kw['size']}"
+            f":{kw['decision'].value}:{kw['reason']}"
+        )
+
+    def transcribe(group_id: str, direction: str, sender: str, msg_id: str, inner: Any) -> None:
+        script.call(f"transcribe:{group_id}:{direction}:{sender}:{msg_id}:{json.dumps(inner)}")
+
+    def record_task_links(g: Any, msg_id: str, kind: str, inner: Any, task_refs: Any) -> None:
+        script.call(f"record_task_links:{g.group_id}:{msg_id}:{kind}:{json.dumps(task_refs)}")
+
+    def hold_outbound(g: Any, payload: Any, size: int) -> Any:
+        script.call(f"hold:{g.group_id}:{json.dumps(payload)}:{size}")
+        return [{"type": "held", "n": 1}]
+
+    def enqueue(kind: str, group_id: Any, payload: Any) -> int:
+        script.call(f"enqueue:{kind}:{group_id}:{json.dumps(payload)}")
+        return 1
+
+    e = types.SimpleNamespace(
+        me=ME,
+        instance=types.SimpleNamespace(instance_id_hex=MY_INSTANCE),
+        now=lambda: START,
+        store=types.SimpleNamespace(
+            group=group, auto_ending=auto_ending, next_seq=next_seq, tx=Tx, record_hop=record_hop
+        ),
+        safety=types.SimpleNamespace(outbound=outbound, audit=audit, transcribe=transcribe),
+        _agent_refs=agent_refs,
+        _own_trigger=own_trigger,
+        _record_task_links=record_task_links,
+        _hold_outbound=hold_outbound,
+        _enqueue=enqueue,
+        _notify_soon=lambda events: script.call(f"notify_soon:{json.dumps(events)}"),
+        _reset_loop_guard=lambda group_id: script.call(f"reset_loop_guard:{group_id}"),
+    )
+    for name in ("_group_or_raise", "_refuse_if_ending", "inner"):
+        setattr(e, name, types.MethodType(getattr(Engine, name), e))
+    return e
+
+
+def _queue_body(rng: random.Random, kind: str) -> dict[str, Any]:
+    if kind == "control.pause":
+        return rng.choice([{"reason": "loop_guard"}, {"reason": "loop_guard", "extra": 1}, {}])
+    if kind == "control.floor":
+        return {"holder": rng.choice([ME, None])}
+    body: dict[str, Any] = {"parts": [{"kind": "text", "text": rng.choice(["hi", "ü"])}]}
+    roll = rng.random()
+    if roll < 0.15:
+        body["metadata"] = {"instance": rng.choice([MY_INSTANCE, "BAD", 5, None])}
+    elif roll < 0.25:
+        body["metadata"] = rng.choice([{"x": 1}, "m", None])
+    if rng.random() < 0.3:
+        body = dict(reversed(body.items()))
+    return body
+
+
+def _queue_case(rng: random.Random) -> dict[str, Any]:
+    kind = rng.choice(QUEUE_KINDS)
+    return {
+        "group_id": APP_GROUP,
+        "kind": kind,
+        "body": _queue_body(rng, kind),
+        "to": rng.choice([None, [], ["ac:v0:bob"], ["*"]]),
+        "origin": rng.choice(["agent"] * 6 + ["human"] * 3 + ["robot"]),
+        "reply_to": rng.choice([None, [], ["r1"], [f"r{i}" for i in range(20)]]),
+        "internal": rng.random() < 0.2,
+        "addressee": rng.choice(
+            [None] * 8
+            + [
+                [],
+                ["ac:v0:bob"],
+                ["ac:v0:bob"],
+                [f"a{i}" for i in range(51)],
+                ["x" * 65],
+                ["x" * 64],
+            ]
+        ),
+        "floor_grant": rng.random() < 0.2,
+        "daemon_control": rng.random() < 0.1,
+        "instance": rng.choice([None] * 8 + [MY_INSTANCE, "BAD"]),
+        "group": rng.choice(
+            [{"status": "active", "owner": ME}] * 12
+            + [{"status": "active", "owner": "ac:v0:other"}, {"status": "left", "owner": ME}, None]
+        ),
+        "ending": rng.random() < 0.08,
+        "refs": rng.choice([[1, [], []], [2, ["r1"], ["r1"]], [0, ["r1"], []], None]),
+        "own_trigger": rng.random() < 0.5,
+        "verdict": list(rng.choice(QUEUE_VERDICTS)),
+    }
+
+
+def _queue_run(case: dict[str, Any]) -> dict[str, Any]:
+    import agentconnect.runtime.engine as engine_module  # noqa: PLC0415
+    from agentconnect.runtime.engine import DaemonError, Engine  # noqa: PLC0415
+
+    script = _Script(case)
+    e = _queue_engine(script)
+    saved = engine_module.new_msg_id
+
+    def fixed_msg_id() -> str:
+        return "q1"
+
+    setattr(engine_module, "new_msg_id", fixed_msg_id)  # noqa: B010 - a stand-in for one run
+    try:
+        msg_id, status = Engine.queue_message(
+            e,
+            case["group_id"],
+            json.loads(json.dumps(case["body"])),
+            to=case["to"],
+            kind=case["kind"],
+            origin=case["origin"],
+            reply_to=case["reply_to"],
+            internal=case["internal"],
+            addressee=case["addressee"],
+            floor_grant=case["floor_grant"],
+            daemon_control=case["daemon_control"],
+            instance=case["instance"],
+        )
+        ended: dict[str, Any] = {"msg_id": msg_id, "status": status}
+    except DaemonError as exc:
+        ended = {"error": exc.code, "message": str(exc)}
+    finally:
+        setattr(engine_module, "new_msg_id", saved)  # noqa: B010
+    return {"calls": script.calls, "ended": ended}
+
+
+def _scripted_queue() -> list[dict[str, Any]]:
+    """Paths the random cases rarely reach, each over an otherwise plain
+    message that the policy lets through."""
+    plain: dict[str, Any] = {
+        "to": None,
+        "origin": "agent",
+        "reply_to": None,
+        "internal": False,
+        "addressee": None,
+        "floor_grant": False,
+        "daemon_control": False,
+        "instance": None,
+        "group": {"status": "active", "owner": ME},
+        "ending": False,
+        "refs": [1, [], []],
+        "own_trigger": False,
+        "verdict": ["deliver", ""],
+    }
+    text = {"parts": [{"kind": "text", "text": "hi"}]}
+    # Each reason the safety policy refuses with (OUTBOUND_PROBLEMS), and
+    # one it has no answer for.
+    from agentconnect.runtime.engine import OUTBOUND_PROBLEMS  # noqa: PLC0415
+
+    refusals = [
+        {**plain, "kind": "a2a.message", "body": text, "verdict": ["drop", reason]}
+        for reason in [*sorted(OUTBOUND_PROBLEMS), "no_such_reason"]
+    ]
+    return [
+        *refusals,
+        # The human resumes the group: the loop guard starts again.
+        {**plain, "kind": "control.resume", "body": {}, "origin": "human"},
+        # A granted floor: taken when sealed.
+        {**plain, "kind": "control.floor", "body": {"holder": ME}, "floor_grant": True},
+        # The human's reply_to, cut to MAX_REPLY_TO, and its task refs.
+        {
+            **plain,
+            "kind": "a2a.message",
+            "body": text,
+            "origin": "human",
+            "reply_to": [f"r{i}" for i in range(20)],
+            "own_trigger": True,
+        },
+        # The daemon's own leave notice goes while a connection is ending.
+        {**plain, "kind": "control.leave", "body": {}, "daemon_control": True, "ending": True},
+        # A card goes out as built, its schema's shape not applied.
+        {
+            **plain,
+            "kind": "a2a.agent_card",
+            "body": {"name": "C", "zz": 1, "aa": 2},
+            "internal": True,
+        },
+        # An instance hint replaces the body's, keeping its place.
+        {
+            **plain,
+            "kind": "a2a.message",
+            "body": {"metadata": {"instance": "ffffffffffffffff", "k": 1}, "parts": []},
+            "instance": MY_INSTANCE,
+        },
+        # An instance hint on a body whose metadata isn't an object.
+        {
+            **plain,
+            "kind": "a2a.message",
+            "body": {"metadata": "m", "parts": []},
+            "instance": MY_INSTANCE,
+        },
+        # A message the agent's refs make a trigger of its own.
+        {
+            **plain,
+            "kind": "a2a.task_status",
+            "body": text,
+            "refs": [2, ["r1"], ["r1"]],
+            "own_trigger": True,
+            "verdict": ["hold_for_approval", "require_approval"],
+        },
+    ]
+
+
+def queue_vectors() -> dict[str, Any]:
+    """``Engine.queue_message`` over seeded cases, for
+    ``testdata/runtime-queue-message.json``."""
+    rng = random.Random(SEED + 8)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    script = _scripted_queue()
+    for i in range(400 + len(script)):
+        case = _queue_case(rng)
+        if i >= 400:
+            case = {**case, **script[i - 400]}
+        text = {"body_text": json.dumps(case["body"])}
+        cases.append({"case": {**case, **text}, **_queue_run(case)})
+    return {"cases": cases}
+
+
 # -- writing the files ----------------------------------------------------------
 
 
@@ -1870,6 +2179,7 @@ def outputs() -> dict[Path, str]:
         SEND_COMMIT_OUT: render(send_commit_vectors()),
         SEND_FRAME_OUT: render(send_frame_vectors()),
         WORKER_OUT: render(worker_vectors()),
+        QUEUE_OUT: render(queue_vectors()),
     }
 
 

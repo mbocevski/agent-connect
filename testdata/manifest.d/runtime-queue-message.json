@@ -1,0 +1,7 @@
+{
+  "description": "Engine.queue_message, queueing an application message, with the engine's own _group_or_raise, _refuse_if_ending, inner, _check_kind, with_instance and normalize, over a recording stand-in engine: 400 seeded cases and 19 scripted ones (one per reason the safety policy refuses with, and one it has no answer for) of messages (each known kind and an unknown one, bodies with and without an instance hint, a to, reply_to and addressee of each shape and size, agent, human and other origins, internal, granted and daemon controls, an instance hint good, bad or on a kind it can't narrow) in an active, ended or unknown group, owned or not, with a connection ending or not, and scripted answers (the agent's reply refs or their refusal, whether it triggers this instance's own task, and the safety policy's verdict and reason). Each case records every call in order with its arguments (the inner message as built (sorted where the policy reads it), its canonical size, the payload queued or held) and the answer: the msg id and queued or held, or the refusal's code and message. Written by scripts/gen_send_vectors.py and recomputed by daemon/tests/test_send_vectors.py; the Rust runtime checks it (runtime/tests/queue_message_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
