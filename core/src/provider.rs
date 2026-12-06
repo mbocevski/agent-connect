@@ -1009,6 +1009,38 @@ pub fn open_keyed(path: &Path, key: &DbKey, flags: OpenFlags) -> Result<Connecti
     Ok(conn)
 }
 
+/// Opens the existing database `name` in the SQLite VFS `vfs` under `key`:
+/// how the browser opens its files, which live in a VFS (OPFS's), not at a
+/// path (ADR-011 phase 4a).
+///
+/// The connection holds the file alone (`locking_mode = EXCLUSIVE`), set
+/// before the key's first read: a browser VFS gives each database one
+/// connection and no shared memory, and only an exclusive connection opens
+/// a WAL-mode file (one made natively) without it.
+///
+/// # Errors
+///
+/// [`Error::StorageKey`] if `key` doesn't decrypt the file, or a storage
+/// error if there is no such file (`flags` without `SQLITE_OPEN_CREATE`) or
+/// SQLite fails.
+#[cfg(feature = "sqlite")]
+pub fn open_keyed_in(name: &str, vfs: &str, key: &DbKey, flags: OpenFlags) -> Result<Connection> {
+    crate::db::init_sqlite();
+    let conn = Connection::open_with_flags_and_vfs(name, flags, vfs).map_err(|e| {
+        if e.sqlite_error_code() == Some(ErrorCode::CannotOpen) {
+            Error::Storage(format!(
+                "no database {name} in {vfs}, or it can't be opened"
+            ))
+        } else {
+            storage(e)
+        }
+    })?;
+    conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+        .map_err(storage)?;
+    apply_key(&conn, key)?;
+    Ok(conn)
+}
+
 /// The copy of a store taken while it is opened, before its migrations run:
 /// `<file>.premigration`.
 ///
@@ -1017,12 +1049,18 @@ pub fn open_keyed(path: &Path, key: &DbKey, flags: OpenFlags) -> Result<Connecti
 /// leaves a store whose next open applies the migration again and fails,
 /// for good. The copy puts the file back as it was when the migrations
 /// fail, and on the next open if the process died during them.
-#[cfg(feature = "sqlite")]
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 fn premigration_path(path: &Path) -> std::path::PathBuf {
     with_suffix(path, ".premigration")
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 fn with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -1030,7 +1068,10 @@ fn with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
 }
 
 /// The latest OpenMLS storage migration `conn` has applied (0 for none).
-#[cfg(feature = "sqlite")]
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 fn applied_migration(conn: &Connection) -> Result<i64> {
     let tracked: i64 = conn
         .query_row(
@@ -1053,7 +1094,10 @@ fn applied_migration(conn: &Connection) -> Result<i64> {
 
 /// The latest migration this build's OpenMLS storage has: what a new
 /// in-memory store reaches (the crate doesn't expose its runner).
-#[cfg(feature = "sqlite")]
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 fn latest_migration() -> Result<i64> {
     static LATEST: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     if let Some(v) = LATEST.get() {
@@ -1064,7 +1108,10 @@ fn latest_migration() -> Result<i64> {
 }
 
 /// Flushes `path`'s directory, so a rename or removal in it is durable.
-#[cfg(feature = "sqlite")]
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
@@ -1084,7 +1131,10 @@ fn sync_dir(path: &Path) -> Result<()> {
 
 /// Copies the database at `path` to its backup: to a temporary name
 /// first, flushed, then renamed, so a backup that exists is complete.
-#[cfg(feature = "sqlite")]
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 fn back_up(path: &Path, backup: &Path) -> Result<()> {
     let partial = with_suffix(backup, ".partial");
     std::fs::copy(path, &partial).map_err(storage)?;
@@ -1097,7 +1147,10 @@ fn back_up(path: &Path, backup: &Path) -> Result<()> {
 
 /// Puts the backup back at `path`, with no journal of the file it replaces
 /// left beside it (SQLite would apply it to the restored file).
-#[cfg(feature = "sqlite")]
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 fn restore(backup: &Path, path: &Path) -> Result<()> {
     for side in ["-journal", "-wal", "-shm"] {
         match std::fs::remove_file(with_suffix(path, side)) {
@@ -1123,6 +1176,7 @@ impl SqliteStore {
     /// pending is copied first and put back if they fail, or if the process
     /// dies during them (the next open finds the copy `<file>.premigration`):
     /// openmls#2322.
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub fn open(path: &Path, key: &DbKey) -> Result<Self> {
         let backup = premigration_path(path);
         if backup.exists() {
@@ -1156,6 +1210,7 @@ impl SqliteStore {
         opened
     }
 
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     /// Re-encrypts the existing database at `path` from `old` to `new`
     /// (SQLCipher `PRAGMA rekey`). The store must not be open anywhere else
     /// while this runs. It's one transaction: if it fails, the file stays
@@ -1464,6 +1519,62 @@ mod tests {
         let ct = ga.seal(&a, &inner).unwrap();
         assert_eq!(gb.open(&b, &ct).unwrap().plaintext, inner);
         gb.group_id().to_vec()
+    }
+
+    /// A keyed file in `dir`, with one table and one row.
+    fn keyed_file(dir: &tempfile::TempDir, k: &DbKey) -> PathBuf {
+        let path = dir.path().join("keyed.sqlite3");
+        let conn = open_keyed(
+            &path,
+            k,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn open_keyed_in_opens_a_file_by_name_in_a_vfs_and_holds_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key("vfs-open");
+        let path = keyed_file(&dir, &k);
+        let conn = open_keyed_in(
+            path.to_str().unwrap(),
+            "unix",
+            &k,
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        // Exclusive before the first read: a WAL-mode file opens without
+        // the shared-memory index a browser VFS doesn't have.
+        let mode: String = conn
+            .query_row("PRAGMA locking_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "exclusive");
+        let x: i64 = conn.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(x, 1);
+    }
+
+    #[test]
+    fn open_keyed_in_refuses_a_wrong_key_and_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = keyed_file(&dir, &key("vfs-right"));
+        let name = path.to_str().unwrap();
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+        assert!(matches!(
+            open_keyed_in(name, "unix", &key("vfs-wrong"), flags),
+            Err(Error::StorageKey)
+        ));
+        let missing = dir.path().join("missing.sqlite3");
+        assert!(matches!(
+            open_keyed_in(missing.to_str().unwrap(), "unix", &key("vfs-right"), flags),
+            Err(Error::Storage(m)) if m.starts_with("no database ")
+        ));
+        assert!(!missing.exists(), "a refused open made the file");
     }
 
     /// Every byte of every file in `dir` (database, journal, WAL).

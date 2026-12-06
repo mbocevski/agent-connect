@@ -46,7 +46,11 @@ use crate::provider::{DbKey, open_keyed};
 /// before anything else initialises OpenSSL, which SQLCipher does when it
 /// opens a connection.
 pub fn init_sqlite() {
-    #[cfg(feature = "sqlite")]
+    // In the browser SQLCipher doesn't use OpenSSL (`sqlite-wasm-rs`).
+    #[cfg(all(
+        feature = "sqlite",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ))]
     openssl_sys::init();
 }
 
