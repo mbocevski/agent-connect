@@ -365,6 +365,28 @@ async def test_an_interrupted_transaction_is_rolled_back_whatever_the_key(page: 
         "integrity": "ok",
     }
 
+async def hold(page: Page, key: str) -> None:
+    """Worker `key` opens the member's storage and holds it."""
+    async with page.expect_console_message(lambda m: "opfsHold: holding" in m.text):
+        await page.evaluate("(key) => window.startIn(key, 'opfsHold', 'member')", key)
+
+
+async def test_a_second_owner_of_the_storage_is_refused(page: Page) -> None:
+    """One worker or tab owns a member's databases at a time."""
+    await hold(page, "a")
+    with pytest.raises(Exception, match="another worker or tab owns"):
+        await page.evaluate("() => window.callIn('b', 'opfsReopen', 'member')")
+
+
+async def test_an_owner_ended_while_busy_is_waited_for(page: Page) -> None:
+    """A worker ended while it held the files: the next owner opens them as
+    soon as the browser lets them go (Chromium takes about 2 s), and doesn't
+    take them for lost."""
+    await hold(page, "a")
+    await page.evaluate("() => window.endWorker('a')")
+    said = await page.evaluate("() => window.callIn('b', 'opfsReopen', 'member')")
+    assert said == {"marker": None}
+
 
 async def test_the_storage_checks_the_randomness_source_again(page: Page) -> None:
     said = await in_worker(page, "storageRandomness", "member", False)
