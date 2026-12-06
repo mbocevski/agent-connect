@@ -8,16 +8,19 @@
 //!
 //! | database key | files | |
 //! |---|---|---|
-//! | none | none | a new member ([`Found::Nothing`]): make the key, then open |
+//! | none | none | a new member ([`Found::Nothing`]): [`begin_first_start`], open, [`finish_first_start`] |
 //! | none | any | lost state: a key is never made over files it would orphan |
+//! | from a first start | none | that first start, finished ([`Found::Nothing`]) |
+//! | from a first start | any | lost state: it stopped while making them |
 //! | kept | both | an existing member ([`Found::Both`]) |
 //! | kept | one | lost state: the other isn't made fresh beside it |
 //! | kept | none | lost state |
 //!
-//! The last row includes a first start that died between keeping its key and
-//! making its files: nothing was in them yet, and the member rejoins. Storage
-//! evicted all at once, keys and files together, looks like a new member,
-//! and nothing inside the origin can tell the two apart.
+//! A first start keeps its key marked as from a first start ([`FIRST_START`])
+//! until both files are made, so one that died before making any is told
+//! apart from databases gone since. Storage evicted all at once, keys and
+//! files together, looks like a new member: nothing inside the origin can
+//! tell the two apart, and only the page or app can know there was one.
 //!
 //! An existing member's key is checked against both files before either is
 //! made, prepared or migrated, so a wrong key changes nothing.
@@ -34,6 +37,9 @@ use crate::store::schema;
 pub const MLS_DB: &str = "mls.sqlite3";
 /// The runtime database's file.
 pub const DAEMON_DB: &str = "daemon.sqlite3";
+/// The keystore entry that marks the database key as a first start's, from
+/// [`begin_first_start`] until [`finish_first_start`].
+pub const FIRST_START: &str = "db_key_first_start";
 
 fn backend(e: impl std::fmt::Display) -> StorageError {
     StorageError::Backend(e.to_string())
@@ -69,6 +75,7 @@ pub fn survey(
     keys: &dyn KeyStore,
 ) -> Result<Found, StorageError> {
     let key = keys.get(DB_KEY).map_err(backend)?.is_some();
+    let first_start = keys.get(FIRST_START).map_err(backend)?.is_some();
     let daemon = files.has_content(&name(DAEMON_DB)).map_err(backend)?;
     let mls = files.has_content(&name(MLS_DB)).map_err(backend)?;
     match (key, daemon, mls) {
@@ -76,11 +83,40 @@ pub fn survey(
         (false, _, _) => Err(StorageError::Lost(
             "the database key is gone, but encrypted files remain".into(),
         )),
+        (true, false, false) if first_start => Ok(Found::Nothing),
+        (true, _, _) if first_start => Err(StorageError::Lost(
+            "a first start stopped while it made the databases".into(),
+        )),
         (true, true, true) => Ok(Found::Both),
         (true, false, false) => Err(StorageError::Lost("the databases are gone".into())),
         (true, false, true) => Err(StorageError::Lost(format!("{DAEMON_DB} is gone"))),
         (true, true, false) => Err(StorageError::Lost(format!("{MLS_DB} is gone"))),
     }
+}
+
+/// A first start's database key, made if there is none, and marked as a
+/// first start's until [`finish_first_start`]. The caller keeps both
+/// durable before it opens with [`Found::Nothing`].
+///
+/// # Errors
+///
+/// [`StorageError::Backend`] if the keystore or the randomness source fails.
+pub fn begin_first_start(keys: &dyn KeyStore) -> Result<(), StorageError> {
+    if keys.get(DB_KEY).map_err(backend)?.is_none() {
+        // Only a first start makes one: `survey` found no files to orphan.
+        crate::identity::load_db_key(keys, &[]).map_err(backend)?;
+    }
+    keys.put(FIRST_START, b"1").map_err(backend)
+}
+
+/// Marks the database key as an existing member's, once both files are
+/// made. The caller keeps it durable.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`] if the keystore fails.
+pub fn finish_first_start(keys: &dyn KeyStore) -> Result<(), StorageError> {
+    keys.delete(FIRST_START).map(drop).map_err(backend)
 }
 
 /// Both databases, open.

@@ -7,7 +7,10 @@
 use agentconnect_core::{DbKey, Rng, VfsFiles};
 use agentconnect_runtime::identity::DB_KEY;
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, StorageError};
-use agentconnect_runtime::vfs_data_dir::{DAEMON_DB, Found, MLS_DB, VfsDataDir, survey};
+use agentconnect_runtime::vfs_data_dir::{
+    DAEMON_DB, FIRST_START, Found, MLS_DB, VfsDataDir, begin_first_start, finish_first_start,
+    survey,
+};
 
 /// The files of `dir`, by their names in the `unix` VFS.
 struct DiskFiles(std::path::PathBuf);
@@ -73,11 +76,14 @@ fn new_key(keys: &MemoryKeyStore) {
     keys.put(DB_KEY, key.as_bytes()).unwrap();
 }
 
-/// A member's data directory, made: its key in `keys`, both files there.
+/// A member's data directory, made by a whole first start: its key in
+/// `keys`, both files there.
 fn member(dir: &Dir, keys: &MemoryKeyStore) {
     assert!(matches!(dir.survey(keys), Ok(Found::Nothing)));
-    new_key(keys);
+    begin_first_start(keys).unwrap();
     drop(dir.open(keys, Found::Nothing).unwrap());
+    finish_first_start(keys).unwrap();
+    assert!(keys.get(FIRST_START).unwrap().is_none());
 }
 
 fn lost(r: Result<impl std::fmt::Debug, StorageError>) -> String {
@@ -155,4 +161,34 @@ fn an_open_for_a_new_member_refuses_files_that_appeared_since() {
     let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
     member(&dir, &keys);
     assert!(lost(dir.open(&keys, Found::Nothing)).contains("appeared"));
+}
+
+/// A first start that stops after each of its steps: before it made a file,
+/// it is finished on the next start; after it made one or both, the member
+/// can't tell them from a later member's, so that is lost state.
+#[test]
+fn a_first_start_stopped_part_way_is_finished_or_lost() {
+    // Its key kept, no file made yet: the next start finishes it.
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    begin_first_start(&keys).unwrap();
+    let key = keys.get(DB_KEY).unwrap();
+    assert!(matches!(dir.survey(&keys), Ok(Found::Nothing)));
+    begin_first_start(&keys).unwrap();
+    assert_eq!(keys.get(DB_KEY).unwrap(), key, "a second key was made");
+    drop(dir.open(&keys, Found::Nothing).unwrap());
+    finish_first_start(&keys).unwrap();
+    assert!(matches!(dir.survey(&keys), Ok(Found::Both)));
+
+    // Both files made, but not yet marked an existing member's.
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    begin_first_start(&keys).unwrap();
+    drop(dir.open(&keys, Found::Nothing).unwrap());
+    assert!(lost(dir.survey(&keys)).contains("first start stopped"));
+
+    // One file made.
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    begin_first_start(&keys).unwrap();
+    drop(dir.open(&keys, Found::Nothing).unwrap());
+    std::fs::remove_file(dir.files.0.join(MLS_DB)).unwrap();
+    assert!(lost(dir.survey(&keys)).contains("first start stopped"));
 }
