@@ -48,7 +48,7 @@ from typing import Any
 
 from agentconnect.policy import Settings, check_changes
 from agentconnect.relay import b64
-from agentconnect.runtime import trust
+from agentconnect.runtime import evaluation, trust
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.tier import LIMITS, clamp_settings, restricted_limits
 from agentconnect.store import OpenConnectionError
@@ -592,7 +592,45 @@ def checks_vectors(rng: random.Random) -> dict[str, Any]:
         except ApiError as err:
             case["error"] = _error(err)
         kinds.append(case)
-    return {"profiles": profiles, "purposes": purposes, "rules": rules, "kinds": kinds}
+    return {
+        "profiles": profiles,
+        "purposes": purposes,
+        "rules": rules,
+        "kinds": kinds,
+        "lifetimes": _lifetime_cases(),
+    }
+
+
+def _lifetime_cases() -> list[dict[str, Any]]:
+    """A stored lifetime that isn't an integer, read as Python's int() reads
+    it, or refused: never as no lifetime. Drawing nothing."""
+    lifetimes = []
+    for raw in (
+        600,
+        "600",
+        " +600 ",
+        "6_00",
+        "-60",
+        600.9,
+        -5.5,
+        True,
+        False,
+        None,
+        "x",
+        "6__0",
+        "",
+        [600],
+        {"a": 1},
+    ):
+        for profile in ("standard", "restricted"):
+            rule = {"caps": {"lifetime_secs": raw}, "profile": profile}
+            case: dict[str, Any] = {"rule": rule}
+            try:
+                case["lifetime"] = trust._lifetime(rule)
+            except (TypeError, ValueError):
+                case["error"] = True
+            lifetimes.append(case)
+    return lifetimes
 
 
 def widens_vectors(rng: random.Random) -> list[dict[str, Any]]:
@@ -1191,6 +1229,470 @@ def _compact(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
+# --- evaluation (agentconnect.runtime.evaluation) ---------------------------------------------
+
+EVAL_OUT = ROOT / "testdata" / "runtime-trust-evaluation.json"
+E_NOW = START_AT + 10 * 86_400
+E_SMALL_CAPS = {"new_per_hour": 2, "new_per_day": 3, "open_at_once": 2, "lifetime_secs": None}
+
+
+def _who(label: str) -> str:
+    """A canonical identity, derived from ``label``."""
+    return "ac:v0:" + b64(hashlib.sha256(b"eval/" + label.encode()).digest())
+
+
+E_X, E_Y, E_INTRO = _who("x"), _who("y"), _who("introducer")
+E_DIRECTORY, E_LISTING, E_DOMAIN = "directory.example.org", "helper", "example.org"
+
+
+def _e_fields(kind: str) -> dict[str, Any]:
+    raw: dict[str, Any] = {
+        "pinned": {"entries": [{"identity": E_X}]},
+        "introductions": {"from": [E_INTRO]},
+        "owner_domain": {"domains": [E_DOMAIN]},
+        "open": {"directory": E_DIRECTORY, "name": E_LISTING},
+    }[kind]
+    return trust._fields(raw, trust.KINDS[kind])
+
+
+class EvalScenario:
+    """One store, set up call by call, and the rules' decisions on it."""
+
+    def __init__(self, store: Any, fresh: list[str]) -> None:
+        self.store, self.fresh = store, fresh
+        self.steps: list[dict[str, Any]] = []
+
+    def _record(self, op: str, args: dict[str, Any], result: Any = None) -> None:
+        step: dict[str, Any] = {"op": op, "args": args, "result": result}
+        if self.fresh:
+            step["fresh_key"] = self.fresh[0]
+            self.fresh.clear()
+        self.steps.append(step)
+
+    def rule(  # noqa: PLR0913
+        self,
+        name: str,
+        kind: str,
+        *,
+        caps: dict[str, Any] | None = None,
+        fields: dict[str, Any] | None = None,
+        profile: str = "standard",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        spec = trust.KINDS.get(kind)
+        row = {
+            "name": name,
+            "kind": kind,
+            "enabled": enabled,
+            "created_at": START_AT,
+            "changed_at": START_AT,
+            "caps": caps
+            if caps is not None
+            else (dataclasses.asdict(spec.default_caps) if spec else dict(E_SMALL_CAPS)),
+            "profile": profile,
+            "purpose": None,
+            "fields": fields if fields is not None else (_e_fields(kind) if spec else {}),
+        }
+        self.store.put_trust_rule(row)
+        self._record("put_rule", {"rule_text": json.dumps(row)})
+        return row
+
+    def remove(self, name: str) -> None:
+        """A rule removed as RuleService removes it: its row, and its uses
+        renamed away."""
+        self.store.delete_trust_rule(name)
+        self._record("delete_rule", {"name": name})
+        self.store.delete_rule_uses(name)
+        self._record("delete_uses", {"rule": name})
+
+    def use(self, rule: str, at: int, times: int = 1) -> None:
+        for _ in range(times):
+            self.store.add_rule_use(rule, at)
+            self._record("add_use", {"rule": rule, "at": at})
+
+    def seen(self, rule: str, identity: str, at: int) -> None:
+        self.store.add_open_identity(rule, identity, at)
+        self._record("add_open", {"rule": rule, "identity": identity, "at": at})
+
+    def live(self, rule: str, identity: str) -> None:
+        """A knock the rule approved, on its way: a live connection."""
+        n = len(self.steps)
+        sql = (
+            "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, "
+            "identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, rule) "
+            "VALUES (?, ?, 'door', 'dir', 'n', ?, 'mb', 'kp', 0, 0, 0, 'auto', ?)"
+        )
+        params = [f"e{n}", f"eknock{n}", identity, rule]
+        self.store._db.execute(sql, params)
+        self._record("sql", {"sql": sql, "params": params})
+
+    def connected(self, group: str, identity: str) -> None:
+        row = {
+            "group_id": group,
+            "identity": identity,
+            "rule": "elsewhere",
+            "anchor": "pinned",
+            "via": "join",
+            "request_id": "c1",
+            "rule_hash": "h",
+            "approved_at": START_AT,
+            "expires_at": None,
+        }
+        self.store.add_auto_connection(row)
+        self._record("add_auto", {"row": row}, True)
+
+    def quota(self, until: int) -> None:
+        self.store.kv_set(evaluation.RELAY_QUOTA_KEY, str(until))
+        self._record("kv_set", {"key": evaluation.RELAY_QUOTA_KEY, "value": str(until)})
+
+    def decide(
+        self, request: trust.Request, now: int, *, active: bool = True, restricted: bool = False
+    ) -> None:
+        d = evaluation.decide(self.store, request, active=active, now=now, restricted=restricted)
+        approval = None if d.approval is None else dataclasses.asdict(d.approval)
+        result = {
+            "approval": approval,
+            "drop": d.drop,
+            "capped": [list(c) for c in d.capped],
+            "pending": d.pending,
+        }
+        args = {
+            "request": dataclasses.asdict(request),
+            "now": now,
+            "active": active,
+            "restricted": restricted,
+        }
+        self._record("decide", args, result)
+
+    def still(
+        self,
+        request: trust.Request,
+        rule: str,
+        digest: str,
+        *,
+        active: bool = True,
+        restricted: bool = False,
+    ) -> None:
+        got = evaluation.still_approves(
+            self.store, request, rule, digest, active=active, restricted=restricted
+        )
+        args = {
+            "request": dataclasses.asdict(request),
+            "rule": rule,
+            "digest": digest,
+            "active": active,
+            "restricted": restricted,
+        }
+        self._record("still", args, got)
+
+
+def _knock(identity: str = E_X, **kw: Any) -> trust.Request:
+    return trust.Request(via="knock", identity=identity, **kw)
+
+
+def _open_knock(identity: str = E_X) -> trust.Request:
+    return _knock(identity, directory=E_DIRECTORY, name=E_LISTING)
+
+
+def _intro(identity: str = E_X, *, verified: bool = True) -> trust.Introduced:
+    return trust.Introduced(
+        intro_id="i1", introducer=E_INTRO, origin="human", verified=verified, eligible=True
+    )
+
+
+def _e_order(s: EvalScenario) -> None:
+    """Kind order, then name: a pinned rule before an introductions one
+    named earlier; of two pinned, the earlier name; a disabled rule passed
+    over; a rule of an unknown kind ignored."""
+    s.rule("a-intro", "introductions")
+    s.rule("z-pin", "pinned")
+    s.rule("m-pin", "pinned", enabled=False)
+    s.rule("0-nope", "nope")
+    req = _knock(introductions=(_intro(),))
+    s.decide(req, E_NOW)
+    s.decide(req, E_NOW, active=False)
+    s.rule("b-pin", "pinned")
+    s.decide(req, E_NOW)
+
+
+def _e_restricted(s: EvalScenario) -> None:
+    """A rule with the restricted profile counts only with a restricted tier
+    and only for a knock."""
+    s.rule("r-pin", "pinned", profile="restricted")
+    s.decide(_knock(), E_NOW)
+    s.decide(_knock(), E_NOW, restricted=True)
+    s.decide(trust.Request(via="join", identity=E_X, pinned_only=True), E_NOW, restricted=True)
+
+
+def _e_walk(s: EvalScenario) -> None:
+    """An unproven anchor stops the walk, though a later rule holds, keeping
+    what was capped before it; a pending one stops it too; a rule that
+    doesn't cover goes on to the next."""
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    s.use("a-pin", E_NOW - 10, 2)
+    s.rule("c-domain", "owner_domain")
+    s.rule("d-open", "open")
+    for check in ("failed", None, "vouches"):
+        req = _knock(
+            directory=E_DIRECTORY, name=E_LISTING, owner_domain=E_DOMAIN, owner_check=check
+        )
+        s.decide(req, E_NOW)
+    s.decide(_knock(E_Y, directory=E_DIRECTORY, name=E_LISTING), E_NOW)
+
+
+def _e_connected(s: EvalScenario) -> None:
+    """A connection a rule made in this group, under any rule, passes every
+    rule over; one this rule has with the identity passes it alone over."""
+    s.rule("a-pin", "pinned")
+    s.rule("b-intro", "introductions")
+    group = T_GROUPS[0]
+    s.connected(group, E_X)
+    req = trust.Request(
+        via="join",
+        identity=E_X,
+        group_id=group,
+        pinned_only=True,
+        or_introduced=True,
+        introductions=(_intro(),),
+    )
+    s.decide(req, E_NOW)
+    s.decide(_knock(introductions=(_intro(),)), E_NOW)
+    s.live("a-pin", E_X)
+    s.decide(_knock(introductions=(_intro(),)), E_NOW)
+
+
+def _e_relay_quota(s: EvalScenario) -> None:
+    """The relay's quota holds every rule until its time, not at it; the
+    first cap reported before the others."""
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    s.quota(E_NOW + 100)
+    s.use("a-pin", E_NOW - 10, 2)
+    s.decide(_knock(), E_NOW + 99)
+    s.decide(_knock(), E_NOW + 100)
+
+
+def _e_daily_ceiling(s: EvalScenario) -> None:
+    """Every rule's uses in the day count, a removed rule's included: one
+    under the ceiling approves, at it nothing does, and the ceiling's
+    report comes before a rule's own caps."""
+    s.rule("gone", "pinned")
+    s.use("gone", E_NOW - 100, 40)
+    s.remove("gone")
+    s.rule("a-pin", "pinned")
+    s.use("other", E_NOW - 100, trust.DAILY_CONNECTIONS_CEILING - 41)
+    s.decide(_knock(), E_NOW)
+    s.use("other", E_NOW - 100)
+    s.decide(_knock(), E_NOW)
+    s.decide(_knock(), E_NOW + 86_400 - 100 + 1)
+
+
+def _e_windows(s: EvalScenario) -> None:
+    """The hour's and the day's caps over rolling windows, a use counting
+    while it is newer than a window ago: one a second newer counts, one
+    exactly a window old doesn't."""
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    t0 = E_NOW - 86_400
+    s.use("a-pin", t0 + 1)
+    s.use("a-pin", t0 + 3590)
+    s.decide(_knock(), t0 + 3600)
+    s.decide(_knock(), t0 + 3601)
+    s.use("a-pin", t0 + 7200)
+    s.decide(_knock(), t0 + 86_400)
+    s.decide(_knock(), t0 + 86_401)
+
+
+def _e_open_at_once(s: EvalScenario) -> None:
+    """The live connections: one under the cap approves, at it the rule is
+    capped and the next tried."""
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    s.rule("b-intro", "introductions")
+    s.live("a-pin", E_Y)
+    req = _knock(introductions=(_intro(),))
+    s.decide(req, E_NOW)
+    s.live("a-pin", _who("z"))
+    s.decide(req, E_NOW)
+
+
+def _e_per_identity(s: EvalScenario) -> None:
+    """An open rule connects one identity once a day: seen exactly a day ago
+    counts, a second earlier doesn't. A rule of another kind ignores it. An
+    open rule capped alone drops a knock; a trusted rule's match, capped
+    too, keeps it for the human."""
+    s.rule("d-open", "open")
+    s.seen("d-open", E_X, E_NOW - 86_400)
+    s.decide(_open_knock(), E_NOW)
+    s.decide(_open_knock(), E_NOW + 1)
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    s.seen("a-pin", E_X, E_NOW - 10)
+    s.decide(_open_knock(), E_NOW)
+    s.use("a-pin", E_NOW - 10, 2)
+    s.decide(_open_knock(), E_NOW)
+
+
+def _e_remade(s: EvalScenario) -> None:
+    """A rule removed and made again under its name: what its caps and its
+    open-door memory read then, and whether an approval of the old one
+    still stands."""
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    s.use("a-pin", E_NOW - 10, 2)
+    s.decide(_knock(), E_NOW)
+    s.remove("a-pin")
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    s.decide(_knock(), E_NOW)
+    s.rule("d-open", "open")
+    s.seen("d-open", E_Y, E_NOW - 10)
+    s.remove("d-open")
+    s.rule("d-open", "open")
+    s.decide(_open_knock(E_Y), E_NOW)
+
+
+def _e_clock_back(s: EvalScenario) -> None:
+    """The clock earlier than the uses: they still count (a window reaches
+    back from now, so later uses are inside it), the relay's quota holds,
+    and an identity seen later counts as seen."""
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    s.use("a-pin", E_NOW, 2)
+    s.decide(_knock(), E_NOW - 1000)
+    s.decide(_knock(), E_NOW - 100_000)
+    s.rule("d-open", "open")
+    s.seen("d-open", E_Y, E_NOW)
+    s.decide(_open_knock(E_Y), E_NOW - 1000)
+    s.quota(E_NOW)
+    s.decide(_knock(), E_NOW - 5000)
+
+
+def _e_still(s: EvalScenario) -> None:
+    """still_approves: only while rules count, for the rule that decided,
+    unchanged and enabled, in its profile's conditions, its anchor still
+    holding. A stale owner-domain check no longer holds: false."""
+    pin = s.rule("a-pin", "pinned")
+    digest = str(trust.rule_hash(pin))
+    s.still(_knock(), "a-pin", digest)
+    s.still(_knock(), "a-pin", digest, active=False)
+    s.still(_knock(), "nope", digest)
+    s.still(_knock(), "a-pin", "0" * 64)
+    s.still(_knock(E_Y), "a-pin", digest)
+    s.rule("a-pin", "pinned", caps=dict(E_SMALL_CAPS))
+    s.still(_knock(), "a-pin", digest)
+    s.remove("a-pin")
+    s.rule("a-pin", "pinned")
+    s.still(_knock(), "a-pin", digest)
+    s.rule("a-pin", "pinned", enabled=False)
+    s.still(_knock(), "a-pin", str(trust.rule_hash(pin | {"enabled": False})))
+    r = s.rule("r-pin", "pinned", profile="restricted")
+    rd = str(trust.rule_hash(r))
+    s.still(_knock(), "r-pin", rd)
+    s.still(_knock(), "r-pin", rd, restricted=True)
+    s.still(trust.Request(via="join", identity=E_X, pinned_only=True), "r-pin", rd, restricted=True)
+    dom = s.rule("c-domain", "owner_domain")
+    dd = str(trust.rule_hash(dom))
+    for check in ("vouches", "stale", "failed", None):
+        s.still(_knock(owner_domain=E_DOMAIN, owner_check=check), "c-domain", dd)
+    odd = s.rule("n-odd", "nope")
+    s.still(_knock(), "n-odd", str(trust.rule_hash(odd)))
+
+
+E_STORIES = (
+    _e_order,
+    _e_restricted,
+    _e_walk,
+    _e_connected,
+    _e_relay_quota,
+    _e_daily_ceiling,
+    _e_windows,
+    _e_open_at_once,
+    _e_per_identity,
+    _e_remade,
+    _e_clock_back,
+    _e_still,
+)
+
+
+def _e_random(s: EvalScenario, rng: random.Random) -> None:
+    """Rules of every kind with small caps, uses, live connections and
+    sightings at random times, then requests of every kind at random times."""
+    people = [E_X, E_Y, _who("z")]
+    names = []
+    for i in range(rng.randint(1, 5)):
+        kind = rng.choice([*trust.KIND_ORDER, "nope"])
+        name = f"{rng.choice('abcde')}{i}"
+        caps = dict(E_SMALL_CAPS) if rng.random() < 0.6 else None
+        if kind in trust.KINDS and caps is None:
+            caps = dataclasses.asdict(trust.KINDS[kind].default_caps)
+        s.rule(
+            name,
+            kind,
+            caps=caps,
+            profile=rng.choice(["standard", "standard", "restricted"]),
+            enabled=rng.random() < 0.85,
+        )
+        names.append(name)
+    for _ in range(rng.randint(0, 8)):
+        s.use(rng.choice(names), E_NOW - rng.randint(0, 2 * 86_400))
+    for _ in range(rng.randint(0, 2)):
+        s.live(rng.choice(names), rng.choice(people))
+    for _ in range(rng.randint(0, 2)):
+        s.seen(rng.choice(names), rng.choice(people), E_NOW - rng.randint(0, 2 * 86_400))
+    if rng.random() < 0.2:
+        s.quota(E_NOW + rng.randint(-100, 100))
+    for _ in range(rng.randint(2, 6)):
+        req = trust.Request(
+            via=rng.choice(["knock", "knock", "join"]),
+            identity=rng.choice(people),
+            directory=rng.choice([None, E_DIRECTORY]),
+            name=rng.choice([None, E_LISTING]),
+            pinned_only=rng.random() < 0.5,
+            owner_domain=rng.choice([None, E_DOMAIN]),
+            owner_check=rng.choice([None, "vouches", "failed"]),
+            or_introduced=rng.random() < 0.5,
+            introductions=(_intro(verified=rng.random() < 0.7),) if rng.random() < 0.5 else (),
+        )
+        s.decide(req, E_NOW + rng.randint(-3600, 3600), restricted=rng.random() < 0.4)
+
+
+def evaluation_vectors() -> dict[str, Any]:
+    """The real ``decide`` and ``still_approves`` on copies of the
+    data-directory fixture, for ``testdata/runtime-trust-evaluation.json``:
+    a scripted scenario for each boundary, then seeded random ones."""
+    from agentconnect import store as store_module  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 4)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    module = vars(store_module)  # the store's randomness, patched
+    real = module["secrets"]
+    fresh: list[str] = []
+
+    def token_hex(n: int) -> str:
+        fresh.append(rng.randbytes(n).hex())
+        return fresh[-1]
+
+    module["secrets"] = types.SimpleNamespace(token_hex=token_hex)
+    scenarios = []
+    try:
+        for n in range(len(E_STORIES) + 30):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "daemon.sqlite3"
+                shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+                store = store_module.Store(path, key)
+                try:
+                    setup = _setup_sql()[:3]  # the groups only
+                    for sql, params in setup:
+                        store._db.execute(sql, params)
+                    s = EvalScenario(store, fresh)
+                    if n < len(E_STORIES):
+                        E_STORIES[n](s)
+                        name = E_STORIES[n].__name__.removeprefix("_e_")
+                    else:
+                        _e_random(s, rng)
+                        name = f"random-{n - len(E_STORIES)}"
+                    scenarios.append({"name": name, "setup": setup, "steps": s.steps})
+                finally:
+                    store.close()
+    finally:
+        module["secrets"] = real
+    return {"scenarios": scenarios}
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -1198,6 +1700,7 @@ def outputs() -> dict[Path, str]:
         RULES_OUT: render(rules_vectors()),
         ANCHORS_OUT: render(anchors_vectors()),
         STORE_OUT: render(store_vectors()),
+        EVAL_OUT: render(evaluation_vectors()),
     }
 
 
