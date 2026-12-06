@@ -233,4 +233,5 @@ async def test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite
     another = await b.daemon.create_invite(gid, replica=True)
     a.daemon.remove_member(gid, b.me)
     await b.wait(lambda: status(b, gid) == "removed")
-    await b.wait(lambda: b.daemon.store.invite(another["invite_id"])["status"] == "revoked")  # ty: ignore[not-subscriptable]
+    # Revoked at the relay, then forgotten with the group it was for.
+    await b.wait(lambda: b.daemon.store.invite(another["invite_id"]) is None)

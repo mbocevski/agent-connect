@@ -20,7 +20,7 @@ use agentconnect_runtime::store::{GroupRow, MemberRow, Store, groups, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const TABLES: [&str; 22] = [
+const TABLES: [&str; 25] = [
     "groups",
     "members",
     "agent_cards",
@@ -42,6 +42,9 @@ const TABLES: [&str; 22] = [
     "inbox",
     "held",
     "approvals",
+    "invites",
+    "join_ledger",
+    "joins",
     "kv",
 ];
 
@@ -394,4 +397,44 @@ fn a_card_that_isnt_json_is_refused() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn an_ended_invite_goes_with_its_join_requests_and_nothing_else() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            for (invite, group) in [("inv-a", "g1"), ("inv-b", "g1")] {
+                tx.execute(
+                    "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, \
+                     status) VALUES (?, ?, 1, 1, 1, 'revoked')",
+                    &[SqlValue::Text(invite.into()), SqlValue::Text(group.into())],
+                )?;
+                tx.execute(
+                    "INSERT INTO join_ledger (request_id, invite_id, kp_ref, forget_after) \
+                     VALUES (?, ?, 'kp', 9)",
+                    &[
+                        SqlValue::Text(format!("req-{invite}")),
+                        SqlValue::Text(invite.into()),
+                    ],
+                )?;
+            }
+            membership::forget_ended_invite(tx, "inv-a")
+        })
+        .unwrap();
+    let left = |table: &str| {
+        store
+            .transaction(|tx| {
+                tx.query(
+                    &format!("SELECT invite_id FROM {table} ORDER BY invite_id"),
+                    &[],
+                )
+            })
+            .unwrap()
+            .into_iter()
+            .map(|r| cell(&r[0]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(left("invites"), [json!("inv-b")]);
+    assert_eq!(left("join_ledger"), [json!("inv-b")]);
 }

@@ -734,17 +734,27 @@ class GroupService:
         LOG.info("invites_closed", group=log.hid(group_id), count=len(ids))
         e._defer(self.wake)
 
+    def _group_gone(self, group_id: str) -> bool:
+        group = self._engine.store.group(group_id)
+        return group is None or group.status != "active"
+
     async def revoke_closed_invites(self) -> float | None:
         """Drop the secrets of the invites :meth:`close_invites` closed and
         revoke them at the relay. One the relay refused for now (while this
         runtime is connected) stays ``revoking``: returns when to try again,
-        after a backoff. Offline, the reconnect wakes the timer."""
+        after a backoff. Offline, the reconnect wakes the timer. An invite of
+        a group this instance is no longer in goes once the relay revoked
+        it, or once it expired (the relay refuses it then anyway)."""
         e = self._engine
         retry = False
         for invite in e.store.invites("revoking"):
             invite_id = str(invite["invite_id"])
             e._forget_secret(f"invite/{invite_id}")
             e._forget_invite_requests(invite_id)
+            gone = self._group_gone(str(invite["group_id"]))
+            if gone and e.now() >= int(invite["expires_at"]):
+                e.store.forget_ended_invite(invite_id)
+                continue
             if not e.link.connected:
                 continue
             try:
@@ -755,6 +765,8 @@ class GroupService:
                     retry = True
                     continue
             e.store.set_invite_status(invite_id, "revoked")
+            if gone:
+                e.store.forget_ended_invite(invite_id)
         if not retry:
             self._revoke_backoff.reset()
             return None

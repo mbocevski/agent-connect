@@ -672,6 +672,37 @@ def test_a_rules_connection_never_replaces_one_that_hasnt_ended(
     assert store.auto_connections("g")["ac:v0:bob"]["rule"] == "other"
 
 
+def test_deleting_a_groups_data_forgets_its_invites_and_join_history(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """A deleted group leaves none of its ended invites, their join
+    requests or this instance's finished joins of it. An open or revoking
+    invite stays until it is revoked at the relay (its secret goes first),
+    a join in progress (no group yet) stays, and another group's rows stay."""
+    s = opened(tmp_path / "d.sqlite3")
+    statuses = ("open", "revoking", "revoked", "expired", "exhausted")
+    for gid in ("g1", "g2"):
+        for status in statuses:
+            invite_id = f"{gid}-{status}"
+            s.add_invite(invite_id, gid, 100, 5, 1, status=status)
+            s.ledger_add(
+                f"r-{invite_id}", f"kp-{invite_id}", 100, ledger="join", invite_id=invite_id
+            )
+        for state in ("joined", "failed"):
+            s.add_join(f"j-{gid}-{state}", {"inviter_name": "x"}, "me", 1)
+            s.finish_join(f"j-{gid}-{state}", state, gid)
+    s.add_join("j-pending", {"inviter_name": "x"}, "me", 1)
+    s.delete_group_data("g1")
+    kept = {i["invite_id"] for status in statuses for i in s.invites(status)}
+    assert kept == {"g1-open", "g1-revoking"} | {f"g2-{status}" for status in statuses}
+    ledger = {r[0] for r in s._db.execute("SELECT invite_id FROM join_ledger")}
+    assert ledger == kept
+    assert s.join_status("j-g1-joined") is None
+    assert s.join_status("j-g1-failed") is None
+    assert s.join_status("j-g2-joined") == ("joined", "g2")
+    assert s.join_status("j-pending") == ("pending", None)
+
+
 def test_deleting_a_groups_data_forgets_its_succession_votes(
     tmp_path: Path, opened: Opener
 ) -> None:

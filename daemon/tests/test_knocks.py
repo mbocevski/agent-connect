@@ -666,6 +666,23 @@ async def test_an_add_that_cant_be_built_fails_the_approval(world: World) -> Non
     assert owner.engine.store.knock_request_secret(request["request_id"]) is None
 
 
+async def test_a_knock_group_that_goes_closes_its_invites(world: World, rng: random.Random) -> None:
+    """A group nobody else was ever in has no invites of its own, but if it
+    had one, its going closes it like a leave does: revoked at the relay,
+    its secret gone, never left open."""
+    owner = world.node("owner")
+    request, _ = await held(world, owner)
+    gid = owner.engine.approve(request["request_id"])["group_id"]
+    store = owner.engine.store
+    store.add_invite("inv-knock", gid, owner.engine.now() + 3600, 5, owner.engine.now())
+    owner.engine.keystore.put("invite/inv-knock", rng.randbytes(32))
+    owner.knocks.add_failed(request["request_id"], "not_built")
+    assert store.group(gid) is None
+    assert (store.invite("inv-knock") or {}).get("status") == "revoking"
+    await owner.engine.groups.revoke_closed_invites()
+    assert owner.engine.keystore.get("invite/inv-knock") is None
+
+
 async def test_an_add_past_the_lapse_is_not_built(world: World) -> None:
     owner = world.node("owner")
     request, _ = await held(world, owner)
