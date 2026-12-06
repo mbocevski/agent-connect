@@ -343,6 +343,23 @@ pub async fn handle_env<H: Handling>(h: &H, env: &Value) -> Result<(), Failure> 
     }
 }
 
+/// What a core failure means for the message, by its kind
+/// (`_core_error`): `transient` for one that says nothing about the
+/// message (storage, keys, randomness, an internal failure, a panic: the
+/// node reports a panic as `transient`), `own_commit_lost` and `duplicate`
+/// as they are, `unauthorized_commit` for `unauthorized`, and `rejected`
+/// for any other, a refusal with no kind included.
+#[must_use]
+pub fn core_error(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("transient") => "transient",
+        Some("own_commit_lost") => "own_commit_lost",
+        Some("duplicate") => "duplicate",
+        Some("unauthorized") => "unauthorized_commit",
+        _ => "rejected",
+    }
+}
+
 /// How the core refused a message it was given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreRefusal {
@@ -360,11 +377,13 @@ pub trait Grouping: Sync {
         problem: &'static str,
     ) -> BoxFuture<'a, Result<(), Failure>>;
 
-    /// The core refused the message, or its header (`_rejected`).
+    /// The core refused the message, or its header, for `refusal`
+    /// (`_rejected`; what it means: [`core_error`]).
     fn rejected<'a>(
         &'a self,
         group_id: &'a str,
         env: &'a Value,
+        refusal: &'a CoreRefusal,
     ) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Ack the relay's copy.
@@ -449,7 +468,7 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
         || g.core_epoch(&gid),
     ) {
         BeforeCore::Malformed => g.malformed(env, "ct").await,
-        BeforeCore::Rejected => g.rejected(group_id, env).await,
+        BeforeCore::Rejected => g.rejected(group_id, env, &CoreRefusal { kind: None }).await,
         BeforeCore::Dropped {
             reason,
             out_of_sync,
@@ -483,7 +502,7 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
                         g.ack(msg_id).await;
                         g.misbehaving(group_id, "sender_mismatch", &cause).await
                     }
-                    Refused::Rejected => g.rejected(group_id, env).await,
+                    Refused::Rejected => g.rejected(group_id, env, &refusal).await,
                 },
             }
         }
@@ -883,6 +902,26 @@ mod tests {
 
     /// A frame's `msg_id` reads as Python's `str()` of it, whatever the
     /// relay put there.
+    /// A core failure's kind means what `_core_error` makes of it; the
+    /// kinds are the core's own names.
+    #[test]
+    fn a_core_failure_means_what_the_python_makes_of_it() {
+        use agentconnect_core::ErrorKind as K;
+        for (kind, meaning) in [
+            (K::Transient, "transient"),
+            (K::OwnCommitLost, "own_commit_lost"),
+            (K::Duplicate, "duplicate"),
+            (K::Unauthorized, "unauthorized_commit"),
+            (K::SenderMismatch, "rejected"),
+            (K::Malformed, "rejected"),
+            (K::Authentication, "rejected"),
+            (K::Other, "rejected"),
+        ] {
+            assert_eq!(core_error(Some(kind.as_str())), meaning, "{kind:?}");
+        }
+        assert_eq!(core_error(None), "rejected");
+    }
+
     #[test]
     fn a_relay_value_reads_as_pythons_str_of_it() {
         use serde_json::json;

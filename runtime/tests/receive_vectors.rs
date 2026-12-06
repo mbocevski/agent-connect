@@ -169,7 +169,22 @@ impl Grouping for Grouper<'_> {
         self.done(format!("malformed:{problem}"))
     }
 
-    fn rejected<'a>(&'a self, _: &'a str, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+    fn rejected<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Value,
+        refusal: &'a CoreRefusal,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        // The core's refusal reaches `_rejected` as it came; a header that
+        // doesn't parse, before the core, has no kind.
+        let processed = self
+            .1
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("process:"));
+        let expected = self.0["core_error"].as_str().filter(|_| processed);
+        assert_eq!(refusal.kind.as_deref(), expected);
         self.done("rejected".into())
     }
 
