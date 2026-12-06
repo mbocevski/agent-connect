@@ -9,9 +9,10 @@
 //! "not now" postpones only the row's own lane; anything else fails the row.
 //! A floor grant that fails is taken back in the transaction that fails it.
 //!
-//! **A row the store can't read** (a payload that isn't JSON the runtime
-//! accepts, NaN or an infinity among them, which `json.dumps` writes and
-//! SQLite's JSON functions refuse) **is failed, and the outbox goes on**:
+//! **A row the store can't read** (a payload this runtime's JSON refuses:
+//! NaN or Infinity, a lone surrogate, nesting past the limit, an integer of
+//! 2^64 or more, all of which Python's `json.dumps` can write) **is failed,
+//! and the outbox goes on**:
 //! it can't be sent as it is, and leaving it queued would stop every row
 //! behind it, in every lane. It is failed by its `seq` with an empty
 //! payload, as an answered row keeps no content, and nobody is told: its
@@ -153,7 +154,9 @@ fn truthy(v: Option<&Json>) -> bool {
     }
 }
 
-/// Python's `str()` of a JSON value, `None` when absent.
+/// Python's `str()` of a JSON scalar, `None` when absent. A list or an
+/// object comes out as its JSON form, which isn't Python's `str()` of it;
+/// the worker only reads scalars (message ids, identities) through it.
 fn py_str(v: Option<&Json>) -> String {
     match v {
         None | Some(Json::Null) => "None".into(),
@@ -318,11 +321,10 @@ mod tests {
     }
 
     #[test]
-    fn str_is_pythons() {
+    fn a_scalars_str_is_pythons() {
         assert_eq!(py_str(None), "None");
         assert_eq!(py_str(Some(&json("true"))), "True");
         assert_eq!(py_str(Some(&json("false"))), "False");
         assert_eq!(py_str(Some(&json("\"m1\""))), "m1");
-        assert_eq!(py_str(Some(&json("[1, \"a\"]"))), "[1, \"a\"]");
     }
 }

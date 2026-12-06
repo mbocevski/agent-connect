@@ -339,10 +339,10 @@ pub fn queued_removals(
     Ok(out)
 }
 
-/// Fail the first queued row whose payload this store can't read (not
-/// JSON the runtime accepts: NaN and the infinities, which `json.dumps`
-/// writes and SQLite's JSON functions refuse, among them), with an empty
-/// payload; its `seq`, if one was. Read without SQLite's JSON functions,
+/// Fail the first queued row whose payload this store can't read (one this
+/// runtime's JSON refuses: NaN or Infinity, a lone surrogate, nesting past
+/// the limit, an integer of 2^64 or more, all of which Python's
+/// `json.dumps` can write), with an empty payload; its `seq`, if one was. Read without SQLite's JSON functions,
 /// which fail on such a row.
 ///
 /// # Errors
