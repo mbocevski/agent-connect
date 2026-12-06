@@ -743,7 +743,10 @@ fn record(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error> {
             .unwrap_or(now);
         store::trust::put_rule(h.tx(), &row_of(after, created, now))?;
         let hash = rule_hash(Some(after)).unwrap_or_default();
-        let expires_at = trust::lifetime(Some(after)).map(|l| now + l);
+        // Saturating: a lifetime near the top of an i64 never wraps round.
+        let expires_at = trust::lifetime(Some(after))
+            .map_err(|e| unreadable(&e))?
+            .map(|l| now.saturating_add(l));
         for m in change.moves {
             let (group, identity) = (
                 m["group_id"].as_str().unwrap_or_default(),
