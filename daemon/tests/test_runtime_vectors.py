@@ -15,6 +15,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
     "gen_runtime_vectors", ROOT / "scripts" / "gen_runtime_vectors.py"
@@ -40,16 +42,19 @@ def _declared() -> set[str]:
 
 
 def test_the_generator_writes_the_files_the_manifest_says_it_does() -> None:
-    """A file one side lists and the other doesn't is one no test reads."""
-    written = {path.name for path in gen.outputs()}
-    assert written == gen.output_names()  # what check_manifest asks the script
-    assert written == _declared()
+    """A file one side lists and the other doesn't is one no test reads. The
+    generator holds its own tables and sections to the list it gives
+    ``check_manifest``."""
+    assert gen.output_names() == _declared()
 
 
-def test_the_runtime_vectors_are_what_the_python_answers() -> None:
-    """Every ``testdata/runtime-*.json`` and ``base64url.json``: the files this
-    generator writes, the older ones in it and each module of
+@pytest.mark.parametrize("name", sorted(gen.output_names()))
+def test_a_runtime_vector_file_is_what_the_python_answers(name: str) -> None:
+    """One file at a time, so that none is slower than the test timeout and a run
+    can spread them: every ``testdata/runtime-*.json`` and ``base64url.json``,
+    those the generator writes itself and each module of
     ``scripts/runtime_vector_sections/``."""
-    for path, text in gen.outputs().items():
-        committed = path.read_text(encoding="utf-8")
-        assert committed == text, f"{path.name} is stale: run scripts/gen_runtime_vectors.py"
+    committed = (ROOT / "testdata" / name).read_text(encoding="utf-8")
+    assert committed == gen.render_output(name), (
+        f"{name} is stale: run scripts/gen_runtime_vectors.py"
+    )

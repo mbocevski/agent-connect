@@ -6753,27 +6753,42 @@ def _builtin() -> dict[Path, Callable[[], str]]:
 
 def output_names() -> set[str]:
     """The names of the files :func:`outputs` writes, from the list
-    ``check_manifest`` reads (``scripts/runtime_vector_names.py``)."""
+    ``check_manifest`` reads (``scripts/runtime_vector_names.py``), which must be
+    the files this script's own tables and its sections write."""
     spec = importlib.util.spec_from_file_location(
         "runtime_vector_names", ROOT / "scripts" / "runtime_vector_names.py"
     )
     if spec is None or spec.loader is None:
         raise SystemExit("scripts/runtime_vector_names.py cannot be loaded")
-    names = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(names)
-    return set(names.output_names(SECTIONS))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    listed: set[str] = set(module.output_names(SECTIONS))
+    builtin = _builtin()
+    written = {path.name for path in builtin} | {
+        path.name for path in _sections(taken=frozenset(builtin))
+    }
+    if written != listed:
+        raise SystemExit(
+            "scripts/runtime_vector_names.py lists other files than this script writes: "
+            f"{sorted(written ^ listed)}"
+        )
+    return listed
+
+
+def render_output(name: str) -> str:
+    """What one vector file should hold, computed on its own."""
+    builtin = {path.name: render_it for path, render_it in _builtin().items()}
+    if name in builtin:
+        return builtin[name]()
+    for path, section in _sections(taken=frozenset(_builtin())).items():
+        if path.name == name:
+            return render(section.vectors(sys.modules[__name__]))
+    raise SystemExit(f"{name} is not a file this script writes")
 
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    found = {path: render_it() for path, render_it in _builtin().items()}
-    found |= section_outputs(taken=frozenset(found))
-    if {path.name for path in found} != output_names():
-        raise SystemExit(
-            "scripts/runtime_vector_names.py lists other files than this script writes: "
-            f"{sorted({p.name for p in found} ^ output_names())}"
-        )
-    return found
+    return {ROOT / "testdata" / name: render_output(name) for name in sorted(output_names())}
 
 
 def main(argv: list[str]) -> int:
