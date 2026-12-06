@@ -14,8 +14,8 @@ use agentconnect_core::clock::FakeClock;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::backoff::Backoff;
 use agentconnect_runtime::inbound::{
-    Attempts, BoxFuture, Cause, Counter, Failure, Frames, Inbound, Kind, MAX_ENTRY_ATTEMPTS,
-    MAX_TRANSIENT_RETRIES,
+    Attempts, BoxFuture, Cause, Counter, Failure, FrameFailing, Frames, Inbound, Kind,
+    MAX_ENTRY_ATTEMPTS, MAX_TRANSIENT_RETRIES, fail_frame,
 };
 use agentconnect_runtime::platform::ManualTimer;
 use serde_json::{Value, json};
@@ -272,4 +272,142 @@ async fn the_inbound_worker_makes_the_python_runtimes_calls() {
         assert_eq!(after["sleeps"], json!(sleeps), "case {i}: the backoffs");
     }
     log_hygiene::check(&vectors, &["inbound_transient"]);
+}
+
+/// A runtime answering `_fail_frame`'s questions from a case (the core's
+/// journal entry, which call fails) and recording what it was asked to do,
+/// as the Python's stand-in did.
+struct FailFrames<'a> {
+    case: &'a Value,
+    calls: Mutex<Vec<String>>,
+}
+
+/// The stand-in's journal entry: whether it is a Welcome's, and its context.
+struct Entry {
+    welcome: bool,
+    context: String,
+}
+
+fn py_bool(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
+}
+
+impl FailFrames<'_> {
+    fn step(&self, call: String) -> Result<(), Failure> {
+        let name = call.split(':').next().unwrap().to_owned();
+        self.calls.lock().unwrap().push(call);
+        if self.case["fails_at"].as_str() == Some(name.as_str()) {
+            return Err(Failure {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: "injected".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl FrameFailing for FailFrames<'_> {
+    type Entry = Entry;
+
+    fn journal_entry(&self, _: &Value) -> Result<Option<Entry>, Failure> {
+        self.step("journal_entry".into())?;
+        Ok(match self.case["entry"].as_str().unwrap() {
+            "none" => None,
+            "welcome" => Some(Entry {
+                welcome: true,
+                context: json!({"invite_id": "inv-1"}).to_string(),
+            }),
+            _ => Some(Entry {
+                welcome: false,
+                context: "{}".into(),
+            }),
+        })
+    }
+
+    fn joined(&self, entry: &Entry) -> Option<(String, Option<String>)> {
+        agentconnect_runtime::journal::joined(entry.welcome, &[1; 16], entry.context.as_bytes())
+    }
+
+    fn event(&self, _: &Entry) -> Value {
+        json!({"type": "message"})
+    }
+
+    fn fail_message<'a>(
+        &'a self,
+        _: &'a Value,
+        failure: &'a Failure,
+        event: Option<Value>,
+        joined: Option<(String, Option<String>)>,
+        checked: bool,
+    ) -> BoxFuture<'a, Result<String, Failure>> {
+        let joined = match joined {
+            None => "None".to_owned(),
+            Some((group, Some(invite))) => format!("('{group}', '{invite}')"),
+            Some((group, None)) => format!("('{group}', None)"),
+        };
+        let call = format!(
+            "fail_message:{}:{}:{joined}:{}",
+            failure.reason,
+            py_bool(event.is_some()),
+            py_bool(checked)
+        );
+        let result = self.step(call).map(|()| "failed".to_owned());
+        Box::pin(async move { result })
+    }
+
+    fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        let result = self.step("settle".into());
+        Box::pin(async move { result })
+    }
+
+    fn ack_recorded<'a>(
+        &'a self,
+        env: &'a Value,
+        state: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let group = env["group_id"].as_str().unwrap_or("None");
+        let call = format!(
+            "ack_recorded:{}:{}:{group}:{state}",
+            agentconnect_runtime::envelope::inbox_sender(env),
+            env["msg_id"].as_str().unwrap()
+        );
+        let result = self.step(call);
+        Box::pin(async move { result })
+    }
+
+    fn fail_bare<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, bool> {
+        self.calls.lock().unwrap().push("fail_bare".into());
+        let settled = self.case["fails_at"].as_str() != Some("fail_bare");
+        Box::pin(async move { settled })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_frames_message_fails_alone_as_the_python_fails_it() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-inbound.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["fail_frame"].as_array().unwrap();
+    assert!(cases.len() >= 200);
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    for case in cases {
+        let f = FailFrames {
+            case,
+            calls: Mutex::default(),
+        };
+        let exhausted = case["exhausted"].as_bool().unwrap();
+        let settled = fail_frame(&f, &case["frame"], &failure, exhausted).await;
+        let want: Vec<String> = case["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(f.calls.into_inner().unwrap(), want, "{case}");
+        assert_eq!(settled, case["settled"].as_bool().unwrap(), "{case}");
+    }
 }
