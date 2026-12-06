@@ -327,9 +327,17 @@ _lock-versions:
     cargo update --workspace
     for p in core relay directory; do (cd "$p/fuzz" && cargo update -p "agentconnect-$p"); done
 
-# Tag a release on origin/main (version without the v) and push the tag, which publishes: refuses without a green nightly on the release commit or its base
+# Start a release (version without the v): make release/<version> on GitHub at the newest commit of main with a green nightly (or the one named), and release-prep/<version> here for the release PR
+release-branch version commit="":
+    scripts/release-branch.sh {{ version }} {{ commit }}
+
+# Tag a release (version without the v) at the head of release/<version> and push the tag, which publishes: refuses unless that is the release commit on a commit of main, its ci run passed with macOS, and its base has a green nightly
 release-tag version:
     scripts/release-tag.sh {{ version }}
+
+# After a release (version without the v), in a new branch at origin/main: its changelog section, the fragments it shipped removed, and the next development version
+release-forward version:
+    scripts/release-forward.sh {{ version }}
 
 # Verify a release's provenance and cosign signatures: every release file and both images (version without the v, e.g. 0.1.0a1)
 release-verify version:
