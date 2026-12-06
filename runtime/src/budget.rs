@@ -147,3 +147,87 @@ pub fn tier_budget<H: BudgetHost + ?Sized>(host: &H, m: Budgeted<'_>) -> Result<
     }
     Ok(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, json};
+
+    use super::*;
+    use crate::policy::{Inbound, Outbound};
+
+    fn inner(kind: &str) -> Map<String, Value> {
+        let Value::Object(m) = json!({"v": 0, "kind": kind}) else {
+            unreachable!()
+        };
+        m
+    }
+
+    /// Whatever a message's group id and sender hold, the keys of one
+    /// message's items differ: each starts with a literal no other starts
+    /// with (`sends/`, `tasks/`, `messages/`), or is the rule's key (from
+    /// the host, `rule/{id}` or `group/{group}`) with a distinct suffix. A
+    /// repeated key would undercount the budget (fail open), so `take`
+    /// relies on this.
+    #[test]
+    fn a_messages_budget_keys_are_distinct_whatever_it_holds() {
+        let limits = crate::tier::restricted_limits(None).unwrap();
+        let hostile = [
+            "g",
+            "a/b",
+            "/messages",
+            "rule/r1",
+            "group/g/messages",
+            "messages/g/s",
+            "tasks/g/s",
+            "",
+        ];
+        let mut checked = 0;
+        for group in hostile {
+            for sender in hostile {
+                for rule in ["rule/r1", "rule/messages", &format!("group/{group}")] {
+                    for kind in ["a2a.message", "a2a.task_status", "a2a.task_artifact"] {
+                        let m = Inbound {
+                            group_id: group.into(),
+                            sender: sender.into(),
+                            instance: "i".into(),
+                            inner: inner(kind),
+                            size: 10,
+                            owner: None,
+                            hop: 0,
+                            max_turns: 20,
+                            addressed: true,
+                            replayed: false,
+                            card_changed: false,
+                            card_problem: String::new(),
+                            requested: true,
+                            progress: false,
+                            trigger: false,
+                            admitted: false,
+                        };
+                        let keys: Vec<String> = items(Budgeted::In(&m), &limits, rule)
+                            .into_iter()
+                            .map(|i| i.key)
+                            .collect();
+                        let mut unique = keys.clone();
+                        unique.sort();
+                        unique.dedup();
+                        assert_eq!(unique.len(), keys.len(), "{keys:?}");
+                        checked += 1;
+                    }
+                }
+            }
+            let out = Outbound {
+                group_id: group.into(),
+                sender: "s".into(),
+                instance: "i".into(),
+                inner: inner("a2a.message"),
+                size: 10,
+                internal: false,
+                grant: false,
+                trigger: false,
+            };
+            assert_eq!(items(Budgeted::Out(&out), &limits, "rule/r1").len(), 1);
+        }
+        assert!(checked > 500);
+    }
+}
