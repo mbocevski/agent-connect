@@ -8,6 +8,8 @@
 //! reporter is never handed the message or the payload. Unwinding is
 //! unchanged.
 
+use std::io::Write as _;
+
 /// Where a panic is reported: the thread's name, and the file and line.
 pub type Report = fn(thread: &str, file: &str, line: u32);
 
@@ -25,7 +27,9 @@ pub fn install_hook(report: Report) {
 }
 
 /// A [`Report`] writing one JSON line to stderr: `event` (`panic`),
-/// `level`, `thread`, `file` and `line`.
+/// `level`, `thread`, `file` and `line`. A stderr that can't be written (a
+/// closed pipe) loses the line, never the process: a panic inside the hook
+/// would abort it.
 pub fn report_to_stderr(thread: &str, file: &str, line: u32) {
     let record = serde_json::json!({
         "event": "panic",
@@ -34,7 +38,7 @@ pub fn report_to_stderr(thread: &str, file: &str, line: u32) {
         "file": file,
         "line": line,
     });
-    eprintln!("{record}");
+    let _ = writeln!(std::io::stderr().lock(), "{record}");
 }
 
 #[cfg(test)]
@@ -44,6 +48,38 @@ mod tests {
     use super::*;
 
     static REPORTED: Mutex<Vec<(String, String, u32)>> = Mutex::new(Vec::new());
+
+    /// A panic reported to a stderr nobody reads (a pipe whose reader is
+    /// gone) still unwinds to its `catch_unwind`, and the process goes on:
+    /// the report is lost, not the process. Run in a child process, whose
+    /// stderr is such a pipe from the start.
+    #[cfg(unix)]
+    #[test]
+    fn a_panic_reported_to_a_closed_stderr_still_unwinds() {
+        const CHILD: &str = "AC_TEST_PANIC_CLOSED_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            install_hook(report_to_stderr);
+            let unwound = std::panic::catch_unwind(|| panic!("in the child")).is_err();
+            println!("unwound={unwound}");
+            std::process::exit(0);
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "panic::tests::a_panic_reported_to_a_closed_stderr_still_unwinds",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{:?}: {said}", out.status);
+        assert!(said.contains("unwound=true"), "{said}");
+    }
 
     fn record(thread: &str, file: &str, line: u32) {
         REPORTED
