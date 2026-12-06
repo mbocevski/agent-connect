@@ -1,0 +1,7 @@
+{
+  "description": "Which outbox row goes next and when, through the Python engine's own methods (Engine._next_row, _app_messages_held, _postpone, _refused_for_now, _pause_outbox, _outbox_idle) on a stand-in engine over a real store on a copy of testdata/data-dir/daemon.sqlite3, with a stand-in freshness (a stale group holds its application messages, ceremony messages excepted): scripted steps for interleaved lanes with a postponed head, a stale group whose content waits while its commit goes past, the wait after a reconnect that holds an application message's lane only and ends with the drain or after APP_HOLD_SECS, a pause, a row whose last try is used up, and a postponed row at exactly its time; then 700 seeded random steps. Each step records its arguments, answer, the clock, the connection counts, the stale groups, the jitter draws it made and the whole scheduling state after it; and the engine's outbox constants (APP_HOLD_SECS, RATE_WINDOW_SECS, MAX_COMMIT_ATTEMPTS, the pause and wait codes) with RETRYABLE_RELAY_ERRORS's answer for every relay error code SPEC 8.4 names. Written by scripts/gen_send_vectors.py and recomputed by daemon/tests/test_send_vectors.py; the Rust runtime replays it (runtime/tests/outbox_schedule_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
