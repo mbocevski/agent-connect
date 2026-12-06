@@ -1,0 +1,4 @@
+{
+  "description": "The Python runtime's rule service (agentconnect.runtime.trust.RuleService: list, get, preview, commit, disable and remove, ADR-007), each scenario on its own copy of testdata/data-dir/daemon.sqlite3, set up by raw SQL steps (groups, members, connections, approvals, knock requests, built Adds, a listing) between the routes, with each answer or refusal, the host calls it made (events, the audit row, the knocks' and connections' paths, a listing's withdrawal) and the rows after it: a scripted scenario for each route and refusal, including a commit whose body, rule or moves differ from its preview. Written by scripts/gen_trust_vectors.py and recomputed by daemon/tests/test_trust_vectors.py; the Rust routes replay it (runtime/tests/trust_service_vectors.rs).",
+  "suites": ["rust", "python"]
+}

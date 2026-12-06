@@ -30,3 +30,11 @@ description = "runtime listing vectors"
 paths = [
     '''^testdata/runtime-(drafts|listing-plans|listing-rounds|listing-worker|listing-publish)\.json$''',
 ]
+
+# The standing rules' store, evaluation and service vectors hold the open rules' MAC
+# key and the HMACs under it, drawn from the generator's seeded RNG, and rule and
+# preview hashes of seeded bytes (scripts/gen_trust_vectors.py): test inputs, not
+# credentials.
+[[allowlists]]
+description = "runtime trust store, evaluation and service vectors"
+paths = ['''^testdata/runtime-trust-(store|evaluation|service)\.json$''']
