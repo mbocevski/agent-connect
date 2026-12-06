@@ -14,6 +14,13 @@
 * ``rules``: ``GET /v0/trust/rules`` and ``/v0/trust/rules/{name}``, as
   ``RuleService.list`` and ``get`` answer them on a copy of the
   data-directory fixture after the setup's rows.
+* ``trust``: the human's other trust routes (the rules' preview, commit,
+  disable and remove, the connections and their revokes, introductions and
+  the agent's leave to ask for them), as a Python runtime opened on a copy
+  of the data-directory fixture answers them, one call after another: each
+  call's answer or refusal, and a digest of the tables they write after it,
+  with those tables in full at the end. Only paths whose effects are ported
+  to the Rust node are here.
 
 ``daemon/tests/test_api_vectors.py`` recomputes the file, so it can't drift
 from the Python. ``runtime/tests/node_api.rs`` replays it.
@@ -27,9 +34,11 @@ usage: gen_api_vectors.py [--check]
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import itertools
 import json
+import logging
 import random
 import secrets
 import shutil
@@ -39,7 +48,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from agentconnect import log
+from agentconnect.clock import FakeClock
+from agentconnect.config import Config
+from agentconnect.identity import Seeded
+from agentconnect.isolation import PeerGate
+from agentconnect.keystore import FileKeystore
+from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import SCOPE, ApiServer, Connection, Route
+from agentconnect.runtime.engine import Options
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.trust import RuleService
 from agentconnect.store import Store
@@ -146,6 +163,151 @@ def _rules() -> dict[str, Any]:
             store.close()
 
 
+# The rows of the tables the trust routes write, each in its order. Each
+# event's id is the runtime's random draw, so the vectors leave it out and
+# the replay checks they are distinct.
+TRUST_TABLES = {
+    "trust_rules": "SELECT * FROM trust_rules ORDER BY name",
+    "auto_connections": "SELECT * FROM auto_connections ORDER BY group_id, identity",
+    "rule_uses": "SELECT * FROM rule_uses ORDER BY rowid",
+    "introductions": "SELECT * FROM introductions ORDER BY intro_id",
+    "outbox": "SELECT * FROM outbox ORDER BY seq",
+    "events": "SELECT seq, group_id, type, data, at, notified FROM events ORDER BY seq",
+    "audit": "SELECT * FROM audit ORDER BY rowid",
+    "kv": "SELECT * FROM kv WHERE key LIKE 'rules/%' OR key LIKE 'introductions/%' ORDER BY key",
+}
+
+
+def _cell(value: Any) -> Any:
+    return {"hex": bytes(value).hex()} if isinstance(value, bytes | memoryview) else value
+
+
+def _tables(store: Store) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {t: [[_cell(c) for c in row] for row in db.execute(q)] for t, q in TRUST_TABLES.items()}
+
+
+def _digest(tables: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(tables, sort_keys=True).encode()).hexdigest()
+
+
+class TrustRun:
+    """The trust routes on a Python runtime opened on a copy of the fixture,
+    as the Rust node opens it: one step per call."""
+
+    def __init__(self, rt: Runtime) -> None:
+        self.rt, self.engine = rt, rt._engine
+        self.steps: list[dict[str, Any]] = []
+
+    def isolation(self, rules_active: bool) -> None:
+        self.engine.rules.gate = PeerGate(enabled=rules_active, config_locked=rules_active)
+        self.steps.append({"op": "isolation", "args": {"rules_active": rules_active}})
+
+    async def call(self, op: str, args: dict[str, Any], f: Any) -> Any:
+        step: dict[str, Any] = {"op": op, "args": args}
+        try:
+            result = f()
+            if asyncio.iscoroutine(result):
+                result = await result
+            step["result"] = result
+        except ApiError as e:
+            step["error"] = {"status": e.status, "code": e.code, "message": str(e)}
+            result = None
+        step["tables"] = _digest(_tables(self.engine.store))
+        self.steps.append(step)
+        return result
+
+    async def run(self) -> None:
+        rules, intros = self.engine.rules, self.engine.introductions
+        group = json.loads((ROOT / "testdata" / "data-dir.json").read_text())["group_id"]
+
+        def connections() -> Any:
+            live = [c for c in self.engine.automatic() if c["state"] != "ended"]
+            return {"connections": live}
+
+        # A peer's fingerprint as `agentconnect status` prints one.
+        fingerprint = hashlib.sha256(b"agentconnect/test/api/pinned").hexdigest()[:32]
+        pins = {
+            "action": "create",
+            "name": "pinned",
+            "kind": "pinned",
+            "fields": {"entries": [{"fingerprint": fingerprint, "label": "the build bot"}]},
+        }
+        await self.call("connections", {}, connections)
+        # Outside the separate-OS-user mode: a rule that widens is refused.
+        self.isolation(False)
+        await self.call("preview", {"body": pins}, lambda: rules.preview(pins))
+        await self.call(
+            "agent_introductions",
+            {"group_id": group, "allow": True},
+            lambda: intros.allow_agent(group, True),
+        )
+        self.isolation(True)
+        shown = await self.call("preview", {"body": pins}, lambda: rules.preview(pins))
+        stale = {**pins, "hash": "0" * 64}
+        await self.call("commit", {"body": stale}, lambda: rules.commit(stale))
+        made = {**pins, "hash": shown["hash"]}
+        await self.call("commit", {"body": made}, lambda: rules.commit(made))
+        again = {
+            "action": "change",
+            "name": "pinned",
+            "fields": {"entries": [{"fingerprint": fingerprint, "label": "the nightly bot"}]},
+        }
+        shown = await self.call("preview", {"body": again}, lambda: rules.preview(again))
+        changed = {**again, "hash": shown["hash"]}
+        await self.call("commit", {"body": changed}, lambda: rules.commit(changed))
+        for allow in (True, False):
+            await self.call(
+                "agent_introductions",
+                {"group_id": group, "allow": allow},
+                lambda allow=allow: intros.allow_agent(group, allow),
+            )
+        await self.call(
+            "agent_introductions",
+            {"group_id": "AAAAAAAAAAAAAAAAAAAAAA", "allow": True},
+            lambda: intros.allow_agent("AAAAAAAAAAAAAAAAAAAAAA", True),
+        )
+        flags = {"end_connections": False, "withdraw_listing": False, "withdraw": False}
+        await self.call(
+            "disable", {"name": "pinned", **flags}, lambda: rules.disable("pinned", **flags)
+        )
+        await self.call(
+            "disable", {"name": "gone", **flags}, lambda: rules.disable("gone", **flags)
+        )
+        await self.call("remove", {"name": "pinned"}, lambda: rules.remove("pinned"))
+        await self.call("remove", {"name": "pinned"}, lambda: rules.remove("pinned"))
+        await self.call("connections", {}, connections)
+
+
+async def _trust_run() -> dict[str, Any]:
+    log.configure(logging.WARNING)  # the runtime's info lines aren't the vectors'
+    seed = json.loads((ROOT / "testdata" / "data-dir.json").read_text())["seed"]
+    with tempfile.TemporaryDirectory() as tmp:
+        data = Path(tmp) / "data"
+        shutil.copytree(ROOT / "testdata" / "data-dir", data)
+        keystore = FileKeystore(Path(tmp) / "keys")
+        keystore.put("db_key", hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest())
+        config = Config(
+            relay_url="ws://127.0.0.1:1",
+            relay_host="127.0.0.1:1",
+            data_dir=data,
+            keystore="file",
+            api_socket=Path(tmp) / "s.sock",
+        )
+        rt = Runtime(
+            config,
+            clock=FakeClock(),
+            keystore=keystore,
+            options=Options(testing=Seeded(seed)),
+            serve_api=False,
+        )
+        run = TrustRun(rt)
+        await run.run()
+        tables = _tables(rt._engine.store)
+        await rt.stop(flush=0)
+        return {"start": START, "steps": run.steps, "tables": tables}
+
+
 def vectors() -> dict[str, Any]:
     return {
         "description": (
@@ -156,6 +318,7 @@ def vectors() -> dict[str, Any]:
         ),
         "admission": _admission(),
         "rules": _rules(),
+        "trust": asyncio.run(_trust_run()),
     }
 
 
