@@ -13,8 +13,13 @@
 //! inside one another on it), so an action queued from that closure, or
 //! from the calls it makes that share its transaction, belongs to it; an
 //! action another task queues on another thread is never deferred into it,
-//! nor dropped with it. A [`transaction`] inside one shares the outer one:
-//! its actions run, or are dropped, with the outer transaction's.
+//! nor dropped with it. So queue only from the transaction's own thread: an
+//! action queued from a helper thread the closure starts runs at once.
+//!
+//! A [`transaction`] inside one is a savepoint, as in the store: if it
+//! fails or panics, the actions it queued are dropped (its savepoint rolled
+//! back), and the outer one goes on; if it succeeds, they wait for the
+//! outer transaction, and run, or are dropped, with its.
 //!
 //! Each action runs on its own: one that panics is logged (by the fact
 //! only, never its data) and the actions after it still run. An action that
@@ -64,10 +69,37 @@ impl Drop for Open {
     }
 }
 
+/// A savepoint in the queue: unless it is [released](Savepoint::release),
+/// the actions queued after it are dropped, however the nested transaction
+/// ends (an error or a panic): its savepoint rolled back.
+struct Savepoint {
+    at: usize,
+    released: bool,
+}
+
+impl Savepoint {
+    fn release(mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for Savepoint {
+    fn drop(&mut self) {
+        if !self.released {
+            QUEUE.with(|queue| {
+                if let Some(actions) = queue.borrow_mut().as_mut() {
+                    actions.truncate(self.at);
+                }
+            });
+        }
+    }
+}
+
 /// Run `commit`, a database transaction, with an after-commit queue: the
 /// actions it queues run after it returns `Ok`, and are dropped if it
-/// returns an error or panics. Inside a transaction already, it shares that
-/// one's queue.
+/// returns an error or panics. Inside a transaction already, it is a
+/// savepoint of that one: its actions are dropped if it fails, else they
+/// wait for the outer one.
 ///
 /// # Errors
 ///
@@ -75,14 +107,22 @@ impl Drop for Open {
 pub fn transaction<R, E>(commit: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
     let nested = QUEUE.with(|queue| {
         let mut queue = queue.borrow_mut();
-        if queue.is_some() {
-            return true;
+        if let Some(actions) = queue.as_ref() {
+            return Some(actions.len());
         }
         *queue = Some(Vec::new());
-        false
+        None
     });
-    if nested {
-        return commit();
+    if let Some(at) = nested {
+        let savepoint = Savepoint {
+            at,
+            released: false,
+        };
+        let result = commit();
+        if result.is_ok() {
+            savepoint.release();
+        }
+        return result;
     }
     let open = Open;
     let result = commit();
@@ -221,6 +261,44 @@ mod tests {
         });
         assert!(result.is_ok());
         assert_eq!(noted(&log), ["inner", "outer"]);
+    }
+
+    /// A nested transaction that fails is a savepoint rolled back: its
+    /// actions are dropped, and the outer one's still run when it commits.
+    #[test]
+    fn a_failed_nested_transactions_actions_are_dropped() {
+        let log = Log::default();
+        let result: Result<(), ()> = transaction(|| {
+            after_commit(note(&log, "before"));
+            let inner: Result<(), &str> = transaction(|| {
+                after_commit(note(&log, "rolled back"));
+                Err("the savepoint rolls back")
+            });
+            assert!(inner.is_err());
+            after_commit(note(&log, "after"));
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(noted(&log), ["before", "after"]);
+    }
+
+    /// The same for a nested transaction that panics, the panic caught.
+    #[test]
+    fn a_panicking_nested_transactions_actions_are_dropped() {
+        let log = Log::default();
+        let result: Result<(), ()> = transaction(|| {
+            after_commit(note(&log, "before"));
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _: Result<(), ()> = transaction(|| {
+                    after_commit(note(&log, "rolled back"));
+                    panic!("the inner panics");
+                });
+            }));
+            assert!(panicked.is_err());
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(noted(&log), ["before"]);
     }
 
     #[test]
