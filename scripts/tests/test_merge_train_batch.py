@@ -249,6 +249,7 @@ elif args[:2] == ["pr", "view"]:
         print(json.dumps({
             "id": "PR_" + args[2], "state": pr["state"], "isDraft": pr.get("draft", False),
             "baseRefName": "main", "headRefName": pr["branch"], "headRefOid": pr["head"],
+            "isCrossRepository": bool(pr.get("fork")),
             "mergeStateStatus": pr.get("merge_state", "CLEAN"), "labels": [],
             "title": pr["title"], "body": "", "author": {"login": "octocat"},
         }))
@@ -1435,6 +1436,25 @@ def test_without_a_train_branch_a_pr_behind_main_is_refused_whatever_github_says
     assert result.returncode == 1
     assert "branch is behind main" in result.stderr
     assert world.merged() == ["1"]
+
+
+def test_a_merge_leaves_a_local_branch_and_its_worktree_alone(world: World) -> None:
+    """Whoever works on the PR has its branch checked out in a worktree, perhaps
+    with a shell in it. The merge removes the branch on GitHub and nothing else."""
+    world.prs(1)
+    theirs = world.repo.parent / "their-worktree"
+    world.git("worktree", "add", "-q", str(theirs), "feat-1")
+    (theirs / "notes.txt").write_text("not committed\n", encoding="utf-8")
+    world.build_train("train/t", 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 0, result.stderr
+    assert world.merged() == ["1"]
+    assert world.git("rev-parse", "--abbrev-ref", "HEAD", cwd=theirs) == "feat-1"
+    assert (theirs / "notes.txt").read_text(encoding="utf-8") == "not committed\n"
+    assert world.git("rev-parse", "feat-1") == world.state()["prs"]["1"]["head"]
+    # On GitHub the branch is gone.
+    assert world.og("for-each-ref", "refs/heads/feat-1") == ""
+    assert "delete heads/feat-1" in world.calls("delete ")
 
 
 def test_an_up_to_date_pr_still_merges_without_a_train_branch(world: World) -> None:

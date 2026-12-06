@@ -41,6 +41,12 @@ case "$1 $2" in
             exit 1
         fi
         echo "${FAKE_BEHIND:-0}" ;;
+    "api -X")
+        echo "$*" >>"$FAKE_LOG"
+        if [ -n "${FAKE_DELETE_FAIL:-}" ]; then
+            echo "HTTP 422: Reference does not exist" >&2
+            exit 1
+        fi ;;
     "api graphql")
         case "$*" in
             *"mergeQueue(branch"*)
@@ -197,6 +203,8 @@ def _pr_with_ids(**kwargs: str) -> str:
             **json.loads(_pr(title="fix(core): a title", **kwargs)),
             "id": "PR_node",
             "headRefOid": "abc123",
+            "headRefName": "feat/a-change",
+            "isCrossRepository": False,
         }
     )
 
@@ -269,7 +277,7 @@ def test_without_a_queue_a_green_pr_is_squash_merged_bound_to_its_head(tmp_path:
     assert "enqueue " not in calls
     (merge,) = [line for line in calls.splitlines() if line.startswith("merge ")]
     assert "--squash" in merge
-    assert "--delete-branch" in merge
+    assert "--delete-branch" not in merge
     # The title with the PR number, and an empty body.
     assert "--subject fix(core): a title (#7)" in merge
     assert "--body  " in merge or merge.rstrip().endswith("--body")
@@ -461,3 +469,84 @@ def test_without_a_queue_a_comparison_that_cant_be_read_is_not_guessed_from(tmp_
     assert result.returncode != 0
     assert "couldn't compare the branch with main" in result.stderr
     assert "merge " not in _calls(tmp_path)
+
+
+# -- the PR's branch after a merge -------------------------------------------------
+
+DELETE = "api -X DELETE repos/{owner}/{repo}/git/refs/heads/feat/a-change"
+
+
+def _merged_directly(
+    tmp_path: Path, pr_json: str | None = None, **extra: str
+) -> subprocess.CompletedProcess[str]:
+    return _run(
+        tmp_path,
+        pr_json or _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=CHECKS,
+        FAKE_QUEUE_JSON=NO_QUEUE,
+        **extra,
+    )
+
+
+def test_the_merge_never_asks_gh_to_delete_the_branch(tmp_path: Path) -> None:
+    """`gh pr merge --delete-branch` deletes the local branch as well, and removes
+    the worktree that has it checked out: someone's checkout went from under them
+    when their PR merged. Only the branch on GitHub is ours to remove."""
+    result = _merged_directly(tmp_path)
+    assert result.returncode == 0, result.stderr
+    (merge,) = [line for line in _calls(tmp_path).splitlines() if line.startswith("merge ")]
+    assert "--delete-branch" not in merge
+    assert " -d" not in merge
+    assert "--squash" in merge
+    assert "--match-head-commit abc123" in merge
+
+
+def test_after_the_merge_the_branch_on_github_is_deleted_through_the_api(tmp_path: Path) -> None:
+    result = _merged_directly(tmp_path)
+    assert result.returncode == 0, result.stderr
+    calls = _calls(tmp_path).splitlines()
+    assert calls[-1] == DELETE
+    assert calls.index(DELETE) > next(i for i, c in enumerate(calls) if c.startswith("merge "))
+
+
+def test_a_branch_github_already_deleted_is_no_failure(tmp_path: Path) -> None:
+    """The repository deletes a merged PR's branch itself when it is set to."""
+    result = _merged_directly(tmp_path, FAKE_DELETE_FAIL="1")
+    assert result.returncode == 0, result.stderr
+    assert DELETE in _calls(tmp_path)
+
+
+def test_a_forks_branch_is_not_ours_to_delete(tmp_path: Path) -> None:
+    """Its name is a branch name in the fork: here it could be anyone's branch."""
+    fork = json.dumps({**json.loads(_pr_with_ids()), "isCrossRepository": True})
+    result = _merged_directly(tmp_path, fork)
+    assert result.returncode == 0, result.stderr
+    assert "api -X DELETE" not in _calls(tmp_path)
+
+
+def test_nothing_is_deleted_when_the_merge_fails(tmp_path: Path) -> None:
+    result = _merged_directly(tmp_path, FAKE_MERGE_FAIL="1")
+    assert result.returncode != 0
+    assert "api -X DELETE" not in _calls(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["main", "", "null", "refs/heads/x", "a b", "a..b", "-x"])
+def test_only_a_plain_branch_name_other_than_main_is_deleted(tmp_path: Path, name: str) -> None:
+    odd = json.dumps({**json.loads(_pr_with_ids()), "headRefName": name})
+    result = _merged_directly(tmp_path, odd)
+    assert result.returncode == 0, result.stderr
+    assert "api -X DELETE" not in _calls(tmp_path)
+
+
+def test_the_script_touches_no_local_branch_and_no_worktree() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    for banned in (
+        "--delete-branch",
+        "git branch -D",
+        "git branch -d",
+        "worktree remove",
+        "worktree prune",
+    ):
+        assert banned not in code

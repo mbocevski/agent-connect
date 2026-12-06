@@ -16,7 +16,9 @@
 #
 # Without a queue it merges directly, and refuses a branch that is behind main:
 # it squash-merges with the title and an empty body, bound to the head that was
-# checked. A batch can't merge while the ruleset requires an up-to-date branch,
+# checked. Afterwards it deletes the PR's branch on GitHub, and only there: your
+# local branch and any worktree that has it are left as they are. A batch can't
+# merge while the ruleset requires an up-to-date branch,
 # and where it doesn't, this script is what refuses a stale one: it asks GitHub
 # how the commits compare and never relies on the merge state alone.
 #
@@ -63,7 +65,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root="$(git rev-parse --show-toplevel)"
 fail() { echo "merge refused: $*" >&2; exit 1; }
 
-pr_json="$(gh pr view "$pr" --json id,headRefOid,state,isDraft,baseRefName,mergeStateStatus,labels,title,body,author)"
+pr_json="$(gh pr view "$pr" --json id,headRefOid,headRefName,isCrossRepository,state,isDraft,baseRefName,mergeStateStatus,labels,title,body,author)"
 field() { jq -r "$1" <<<"$pr_json"; }
 
 [[ "$(field .state)" == "OPEN" ]] || fail "PR #$pr is $(field .state)"
@@ -285,21 +287,40 @@ confirm_landing() {
     echo "  $train: main is now ${now:0:12}, one commit after ${main_before:0:12}, with the tested tree (${landing_tree:0:12})"
 }
 
+# After a direct merge: the PR's branch on GitHub, through the API. Not with
+# `gh pr merge --delete-branch`, which deletes the local branch of that name as
+# well and removes the worktree that has it checked out: local branches and
+# worktrees belong to whoever made them, and nothing here touches one. A fork's
+# branch is not in this repository, so its name is not looked for here. The
+# repository may already have deleted the branch itself (it is set to on
+# merge), so a branch that is gone is no failure.
+delete_merged_branch() {
+    local name
+    name="$(field .headRefName)"
+    [[ "$(field .isCrossRepository)" == "false" ]] || return 0
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$name" != *..* && "$name" != refs/* ]] || return 0
+    [[ "$name" != "null" && "$name" != "main" && "$name" != "$(field .baseRefName)" ]] || return 0
+    gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$name" >/dev/null 2>&1 \
+        || echo "merge: the branch $name was not deleted on GitHub (GitHub may have deleted it already)"
+}
+
 if [[ "$queue" == 0 ]]; then
     if [[ -n "$train" ]]; then
         check_train
         echo "all gates passed; squash-merging #$pr as tested on $train"
-        gh pr merge "$pr" --squash --delete-branch --subject "$title (#$pr)" --body "" \
+        gh pr merge "$pr" --squash --subject "$title (#$pr)" --body "" \
             --match-head-commit "$head"
         confirm_landing
+        delete_merged_branch
         exit 0
     fi
     echo "all gates passed; squash-merging #$pr"
     # Empty body: GitHub's default squash body would concatenate every branch
     # commit message. Bound to the head that was checked, so a push in between
     # is refused by GitHub.
-    gh pr merge "$pr" --squash --delete-branch --subject "$title (#$pr)" --body "" \
+    gh pr merge "$pr" --squash --subject "$title (#$pr)" --body "" \
         --match-head-commit "$(field .headRefOid)"
+    delete_merged_branch
     exit 0
 fi
 

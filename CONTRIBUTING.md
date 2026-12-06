@@ -43,7 +43,9 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    signatures and the ruleset then blocks the merge.
 6. Once CI is green: `just merge <pr-number>`. It checks the PR and
    squash-merges it with the PR title and an empty body, bound to the head it
-   checked. If the repository has a merge queue on `main` (GitHub offers them to
+   checked. It then deletes the PR's branch on GitHub and nothing on your
+   machine: your local branch, and a worktree that has it checked out, stay
+   until you remove them. If the repository has a merge queue on `main` (GitHub offers them to
    organisation-owned repositories only), it doesn't merge the PR itself: it puts
    it in the queue, which builds it on top of `main`, runs CI once more on that
    commit (the `merge_group` event) and squash-merges it if `ci-ok` passes. The
