@@ -758,6 +758,28 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn the_largest_policy_fits_what_from_jcs_reads() {
+        // A full group (MAX_GROUP_SIZE identities) as owner, admins, floor
+        // moderator and voters, each counter at its largest.
+        let all = ids(u64::from(MAX_GROUP_SIZE));
+        let mut policy = GroupPolicy::default_for(&all[0]);
+        policy.admins = all[1..].to_vec();
+        policy.floor_moderator = Some(all[1].clone());
+        policy.succession_round = MAX_SAFE_INTEGER;
+        policy.vote_seq = all
+            .iter()
+            .map(|id| (id.clone(), MAX_SAFE_INTEGER))
+            .collect();
+        let bytes = policy.to_json().unwrap();
+        assert!(
+            bytes.len() <= crate::encoding::MAX_JCS_LEN / 2,
+            "{} bytes leaves too little room under the limit",
+            bytes.len()
+        );
+        assert_eq!(GroupPolicy::from_json(&bytes).unwrap(), policy);
+    }
+
     fn facts(committer: &str) -> CommitFacts {
         CommitFacts {
             committer: committer.into(),

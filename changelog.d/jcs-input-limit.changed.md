@@ -1,0 +1,1 @@
+- A canonical-JSON input over 16 KiB is refused by the parser itself, before it is parsed, as a second line behind each caller's own size cap.
