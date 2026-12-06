@@ -55,6 +55,8 @@ sqlite-wasm-rs = { version = "0.6.3", default-features = false, features = [
     "sqlcipher",
     "wasm-bindgen",
 ] }
+# Its feature only, for the browser build: see runtime-wasm/Cargo.toml.
+time = "0.3.55"
 # OPFS's SAH pool VFS for that SQLite: the browser's database files.
 sqlite-wasm-vfs = { version = "0.3.0", default-features = false, features = ["sahpool"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py312"] }

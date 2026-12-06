@@ -3,7 +3,7 @@
 // and prepared as natively, kept across a reopen, a wrong key and a file at
 // a newer version are refused, the host opens no storage while the keystore
 // has unflushed writes, and a randomness source broken after the keystore
-// opened is refused before a file opens.
+// opened is refused before a file opens, and the MLS store's migrations run.
 //
 // usage: node runtime-wasm/tests/storage.mjs <dir of the testing bindings>
 
@@ -34,5 +34,9 @@ assert.match(gate.before, /unflushed/);
 assert.match(gate.after, /no file manager here/);
 
 assert.match(await wasm.storageRandomness(fresh(), true), /randomness source is broken/);
+
+// OpenMLS's migrations, which a new MLS store runs, read the time: in
+// WebAssembly that needs the browser's clock (time's wasm-bindgen feature).
+assert.equal(wasm.mlsStoreMigrates(), "migrated");
 
 console.log("storage: the daemon database is made, kept and refused as it should be");

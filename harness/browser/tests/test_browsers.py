@@ -58,7 +58,8 @@ window.inWorker = (name, ...args) => {
       if (data[0] !== id) return;
       clearTimeout(timer);
       w.removeEventListener("message", reply);
-      data[1] ? done(JSON.parse(data[2])) : fail(new Error(data[2]));
+      if (!data[1]) return fail(new Error(data[2]));
+      try { done(JSON.parse(data[2])); } catch { done(data[2]); }
     };
     w.addEventListener("message", reply);
     w.addEventListener("error", (e) => stop(e.message ?? String(e)));

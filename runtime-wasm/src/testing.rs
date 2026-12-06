@@ -825,3 +825,12 @@ pub async fn opfs_fixture(
     })
     .to_string())
 }
+
+/// The MLS store made in memory: OpenMLS's migrations run (through
+/// refinery, which stamps each with the time), as they do in a new store on
+/// OPFS. `"migrated"`.
+#[wasm_bindgen(js_name = mlsStoreMigrates)]
+pub fn mls_store_migrates() -> Result<String, JsError> {
+    agentconnect_core::SqliteStore::open_in_memory().map_err(js)?;
+    Ok("migrated".to_owned())
+}

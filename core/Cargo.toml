@@ -52,5 +52,11 @@ test-hooks = []
 proptest.workspace = true
 tempfile.workspace = true
 
+[package.metadata.cargo-shear]
+# Here for its features only, which no code names: in the browser it is
+# rusqlite's SQLite, and `sqlcipher` and `wasm-bindgen` make that SQLCipher
+# with the browser's randomness and clock.
+ignored = ["sqlite-wasm-rs"]
+
 [lints]
 workspace = true
