@@ -1,9 +1,61 @@
 //! The safety policy's tables and their retention, as the Python store
-//! keeps them (`agentconnect.store`): decided tasks, the audit log and the
-//! transcripts (SPEC §10).
+//! keeps them (`agentconnect.store`): a group's overrides, decided tasks,
+//! the audit log and the transcripts (SPEC §10).
 
-use super::{int, t, text};
+use serde_json::{Map, Value};
+
+use super::{bad, int, t, text};
 use crate::platform::{SqlValue, StorageError, Tx};
+use crate::pyjson::{self, Json};
+
+/// A group's safety overrides (`safety_overrides`); empty when it has
+/// none.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a stored value that isn't a JSON
+/// object.
+pub fn safety_overrides(tx: &dyn Tx, group_id: &str) -> Result<Map<String, Value>, StorageError> {
+    let rows = tx.query(
+        "SELECT settings FROM group_safety WHERE group_id = ?",
+        &[t(group_id)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(Map::new());
+    };
+    match serde_json::from_str(&text(&row[0], "group_safety.settings")?) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(bad("group_safety.settings")),
+    }
+}
+
+/// Keep a group's safety overrides (`set_safety_overrides`), as sorted
+/// JSON; none deletes its row.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_safety_overrides(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    overrides: &Map<String, Value>,
+) -> Result<(), StorageError> {
+    if overrides.is_empty() {
+        return tx
+            .execute(
+                "DELETE FROM group_safety WHERE group_id = ?",
+                &[t(group_id)],
+            )
+            .map(drop);
+    }
+    let text = pyjson::dumps_sorted(&Json::from(&Value::Object(overrides.clone())));
+    tx.execute(
+        "INSERT INTO group_safety (group_id, settings) VALUES (?, ?) \
+         ON CONFLICT(group_id) DO UPDATE SET settings = excluded.settings",
+        &[t(group_id), SqlValue::Text(text)],
+    )
+    .map(drop)
+}
 
 /// Forget the decided tasks not touched since `before`
 /// (`task_states_purge`); pending ones stay.
