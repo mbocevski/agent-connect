@@ -509,10 +509,35 @@ def store_vectors() -> dict[str, Any]:
                 if i % 20 == 19:
                     step["tables"] = _floor_tables(store)
                 steps.append(step)
+            steps += _store_story(store)
             steps.append({"op": "end", "args": {}, "result": None, "tables": _floor_tables(store)})
         finally:
             store.close()
     return {"steps": steps}
+
+
+def _store_story(store: Any) -> list[dict[str, Any]]:
+    """Scripted calls the random ones may miss: the same counter, sender and
+    instance written in two epochs, and one deleted; the other stays."""
+    group, steps = GROUPS[0], []
+    for epoch in (7, 8):
+        key = [epoch, 3, NAMES[0], NAMES[1]]
+        result = store.add_floor_write(group, tuple(key), "grant", NAMES[0])
+        args = {"group_id": group, "key": key, "kind": "grant", "holder": NAMES[0]}
+        steps.append({"op": "add", "args": args, "result": result})
+    key = [7, 3, NAMES[0], NAMES[1]]
+    store.delete_floor_write(group, tuple(key))
+    steps.append(
+        {
+            "op": "delete",
+            "args": {"group_id": group, "key": key},
+            "result": None,
+            "tables": _floor_tables(store),
+        }
+    )
+    result = [list(w) for w in store.floor_writes(group)]
+    steps.append({"op": "writes", "args": {"group_id": group}, "result": result})
+    return steps
 
 
 def render(data: dict[str, Any]) -> str:
