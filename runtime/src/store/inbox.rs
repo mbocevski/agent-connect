@@ -386,11 +386,8 @@ fn missing_acks(tx: &dyn Tx, seq: i64, targets: &[&str]) -> Result<bool, Storage
          WHERE a.inbox_seq = ? AND a.adapter = j.value)",
         &[targets_json(targets), SqlValue::Integer(seq)],
     )?;
-    Ok(rows
-        .first()
-        .map(|r| int(&r[0], "count"))
-        .transpose()?
-        .is_some_and(|n| n > 0))
+    rows.first()
+        .map_or(Ok(false), |r| int(&r[0], "count").map(|n| n > 0))
 }
 
 /// Mark done the group's pending rows every one of `targets` has taken.

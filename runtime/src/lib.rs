@@ -53,6 +53,7 @@
 // The config's JSON form (config::Config::to_json) is one json! literal.
 #![recursion_limit = "256"]
 
+pub mod after_commit;
 pub mod backoff;
 pub mod commit;
 pub mod config;
