@@ -648,7 +648,43 @@ def schedule_vectors() -> dict[str, Any]:
                 steps.append(step)
         finally:
             store.close()
-    return {"steps": steps}
+    return {"constants": _schedule_constants(), "steps": steps}
+
+
+def _schedule_constants() -> dict[str, Any]:
+    """The engine's outbox constants, and which relay error codes say "not
+    now": every code SPEC 8.4 names, with ``RETRYABLE_RELAY_ERRORS``'s
+    answer for each."""
+    from agentconnect.runtime import engine  # noqa: PLC0415
+
+    codes = sorted({*engine.RETRYABLE_RELAY_ERRORS, *_RELAY_CODES})
+    return {
+        "app_hold_secs": engine.APP_HOLD_SECS,
+        "rate_window_secs": engine.RATE_WINDOW_SECS,
+        "max_commit_attempts": engine.MAX_COMMIT_ATTEMPTS,
+        "pause": sorted(engine.PAUSE_RELAY_ERRORS),
+        "wait": sorted(engine.WAIT_RELAY_ERRORS),
+        "retryable": {code: code in engine.RETRYABLE_RELAY_ERRORS for code in codes},
+    }
+
+
+#: Relay error codes (SPEC 8.4) besides the retryable ones, for the
+#: constants' table: each must answer "no".
+_RELAY_CODES = (
+    "auth_failed",
+    "bad_request",
+    "door_not_open",
+    "epoch_conflict",
+    "forbidden",
+    "invite_not_open",
+    "not_member",
+    "quota_exceeded",
+    "too_large",
+    "unauthorized",
+    "unauthorized_commit",
+    "unknown_group",
+    "",
+)
 
 
 # -- writing the files ----------------------------------------------------------

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
-use agentconnect_runtime::outbox::{Queue, Refused, Scheduler, State};
+use agentconnect_runtime::outbox::{self as sched, Queue, Refused, Scheduler, State};
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, StorageError};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::Store;
@@ -237,4 +237,21 @@ fn the_vectors_reach_every_answer() {
     assert!(steps.iter().any(|s| {
         s["state"]["throttled_until"].as_f64().unwrap() * 1000.0 > s["now_millis"].as_f64().unwrap()
     }));
+}
+
+#[test]
+fn the_outbox_constants_and_not_now_codes_are_the_pythons() {
+    let text = std::fs::read_to_string(testdata("runtime-outbox-schedule.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let c = &v["constants"];
+    assert_eq!(json!(sched::APP_HOLD_SECS), c["app_hold_secs"]);
+    assert_eq!(json!(sched::RATE_WINDOW_SECS), c["rate_window_secs"]);
+    assert_eq!(json!(sched::MAX_COMMIT_ATTEMPTS), c["max_commit_attempts"]);
+    assert_eq!(json!(sched::PAUSE_RELAY_ERRORS), c["pause"]);
+    assert_eq!(json!(sched::WAIT_RELAY_ERRORS), c["wait"]);
+    let table = c["retryable"].as_object().unwrap();
+    assert!(table.len() > 10);
+    for (code, want) in table {
+        assert_eq!(json!(sched::retryable(code)), *want, "{code:?}");
+    }
 }
