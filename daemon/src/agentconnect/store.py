@@ -2916,6 +2916,17 @@ class Store:
         )
         return [dict(zip(self._VOTE_COLUMNS, r, strict=True)) for r in rows]
 
+    def succession_vote(self, group_id: str, voter: str, old_owner: str) -> dict[str, Any] | None:
+        """The vote ``voter`` has kept here about ``old_owner``, if any."""
+        row = self._one(
+            f"SELECT {', '.join(self._VOTE_COLUMNS)} FROM succession_votes "  # noqa: S608
+            "WHERE group_id = ? AND voter = ? AND old_owner = ?",
+            group_id,
+            voter,
+            old_owner,
+        )
+        return None if row is None else dict(zip(self._VOTE_COLUMNS, row, strict=True))
+
     def delete_succession_vote(self, group_id: str, voter: str, old_owner: str) -> None:
         self._db.execute(
             "DELETE FROM succession_votes WHERE group_id = ? AND voter = ? AND old_owner = ?",

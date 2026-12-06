@@ -127,8 +127,12 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   can (§9.2).
 - **One standing vote per identity and pair.** A later vote from the same
   identity for the same `old_owner` replaces its earlier one (the later
-  `expires_at` stands). Votes for different `new_owner`s are counted
-  separately, so a split vote reaches no quorum.
+  `expires_at` stands). Later is by round, counter and `issued_at`, never by
+  arrival: the relay chooses the order votes arrive in, so a receiver drops
+  a vote older than the one it keeps. Two votes alike in all three (two
+  instances of the identity voting in the same second) are ordered by their
+  canonical bytes, so every member keeps the same one. Votes for different
+  `new_owner`s are counted separately, so a split vote reaches no quorum.
 - **A quorum the admins can't reach is allowed.** `quorum` is checked only
   as an integer of at least 1 when it is set: admins come and go, so a
   `quorum` above the number of admins other than the owner is accepted, and
@@ -155,6 +159,10 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   thief can still sign votes, and make a new instance, as that identity.
   The owner takes the identity out of `admins`, or the person rotates the
   identity and re-adds it. Until then the identity's votes still count.
+  The thief can also date a vote up to 300 s ahead, which outranks a new
+  vote of the human's until then, so the human withdraws rather than votes
+  again: a withdrawal raises the counter, and that outranks every earlier
+  vote.
 - **A quorum of 1 is warned about in words.** The runtime's policy preview
   says, when `succession.quorum` is 1, that any single admin can take the
   group, before the human confirms the change.

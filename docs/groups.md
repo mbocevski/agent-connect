@@ -536,7 +536,8 @@ lost, and the agent can neither vote nor see a vote.
   `succession_vote` event. A vote stays usable until you withdraw it or the
   owner commits anything, whatever its expiry (7 days): the expiry only
   decides which votes daemons keep. A later vote of yours about the same
-  owner replaces the earlier one; votes for different new owners count
+  owner replaces the earlier one, in whatever order members receive the
+  two; votes for different new owners count
   separately.
 - **The commit.** The daemon whose own vote completes the quorum for a new
   owner commits that succession at once: the new owner, the old owner's

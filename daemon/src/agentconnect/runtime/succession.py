@@ -87,6 +87,14 @@ def _dues(row: dict[str, Any] | None, round_: int | None) -> dict[str, int]:
     return {str(k): int(v) for k, v in dues.items()} if isinstance(dues, dict) else {}
 
 
+def _order(vote: dict[str, Any]) -> tuple[int, int, int, bytes]:
+    """Which of one voter's signed votes about one owner it made later: by
+    round, then counter, then time, then (two instances voting in the same
+    second) the canonical bytes, so every member orders them alike (SPEC
+    7.3)."""
+    return int(vote["round"]), int(vote["seq"]), int(vote["issued_at"]), canonical(vote)
+
+
 def vote_inner(inner: dict[str, Any]) -> dict[str, Any] | None:
     """The ``vote`` object of a ``control.succession_vote`` inner message, or
     ``None`` when its body has none."""
@@ -162,6 +170,12 @@ class SuccessionService:
         except ac.AgentConnectError as e:
             self._drop(group_id, sender, getattr(e, "kind", "malformed"))
             return
+        kept = self._kept(group_id, vote["voter"], vote["old_owner"])
+        if kept is not None and _order(obj) <= _order(kept):
+            # Not the voter's latest: the relay chooses the delivery order,
+            # so the last vote delivered isn't the last one made.
+            self._drop(group_id, sender, "stale")
+            return
         self._keep(group_id, vote, canonical(obj))
         self._engine.safety.audit(
             group_id,
@@ -179,6 +193,11 @@ class SuccessionService:
     def _check(self, gid: bytes, data: bytes) -> dict[str, Any]:
         raw, _ = self._policy(gid)
         return ac.verify_succession_vote(data, policy=raw, group_id=gid, now=self._engine.now())
+
+    def _kept(self, group_id: str, voter: str, old_owner: str) -> dict[str, Any] | None:
+        """The vote ``voter`` has kept here about ``old_owner``, as signed."""
+        row = self._store.succession_vote(group_id, voter, old_owner)
+        return None if row is None else dict(json.loads(bytes(row["vote"])))
 
     def _keep(self, group_id: str, vote: dict[str, Any], data: bytes) -> None:
         """Store a checked vote (replacing the voter's earlier one about the
@@ -416,9 +435,13 @@ class SuccessionService:
         if old_owner is not None and old_owner != policy.get("owner"):
             raise ApiError(409, "not_permitted", "that identity is not the owner")
         now = engine.now()
+        # Made later than the vote it replaces, even within the same second,
+        # so every member keeps this one whatever order the two arrive in.
+        kept = self._kept(group.group_id, engine.me, str(policy.get("owner")))
+        issued_at = now if kept is None else max(now, int(kept["issued_at"]) + 1)
         try:
             data = engine.identity.sign_succession_vote(
-                raw, gid, new_owner, issued_at=now, lifetime_secs=LIFETIME_SECS
+                raw, gid, new_owner, issued_at=issued_at, lifetime_secs=LIFETIME_SECS
             )
             vote = ac.verify_succession_vote(data, policy=raw, group_id=gid, now=now)
         except ac.AgentConnectError as e:

@@ -16,7 +16,7 @@ import pytest
 
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.runtime.engine import DaemonError, new_msg_id
-from agentconnect.runtime.succession import KIND, VOTES_PER_MINUTE
+from agentconnect.runtime.succession import KIND, LIFETIME_SECS, VOTES_PER_MINUTE
 from agentconnect_harness.cluster import Node, converged, serve_api
 from agentconnect_harness.proxy import RelayProxy
 
@@ -527,3 +527,73 @@ async def test_a_new_group_never_starts_with_succession(group: GroupFixture) -> 
     with pytest.raises(DaemonError, match="after the group is created") as e:
         a.daemon.create_group("Fleet", "Devices", {"succession": {"quorum": 2}})
     assert e.value.code == "bad_request"
+
+
+async def test_an_older_vote_delivered_late_doesnt_replace_a_newer_one(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """A relay that holds a's first vote back and delivers it after the
+    second can't make it stand: the vote a member keeps is the voter's
+    latest, by its round, counter and time, not the last one delivered."""
+    (_, a, b, c), gid = await succession_group(group, quorum=3)
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
+    first = json.loads(vote_bytes(c, gid, a.me))
+    await advance(1)
+    a.daemon.succession.vote(gid, b.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, b.me)])
+    # The first vote, arriving again from a, as a relay delivering it late would.
+    inner = a.daemon.inner(KIND, {"vote": first}, ["*"], origin="human")
+    a.daemon._enqueue("app", gid, {"inner": inner, "msg_id": new_msg_id()})
+    await c.wait(lambda: ("drop", "succession:stale") in audit(c))
+    await b.wait(lambda: ("drop", "succession:stale") in audit(b))
+    assert kept(c, gid) == kept(b, gid) == [(a.me, b.me)]
+
+
+async def test_two_votes_in_one_second_keep_the_second_everywhere(group: GroupFixture) -> None:
+    """The human changes its vote within the second: the second vote is
+    signed as later than the first, so no member can be made to keep the
+    first by the order they arrive in."""
+    (_, a, b, c), gid = await succession_group(group, quorum=3)
+    a.daemon.succession.vote(gid, c.me)
+    first = json.loads(vote_bytes(a, gid, a.me))
+    a.daemon.succession.vote(gid, b.me)
+    second = json.loads(vote_bytes(a, gid, a.me))
+    assert second["issued_at"] > first["issued_at"]
+    await c.wait(lambda: kept(c, gid) == [(a.me, b.me)])
+    await b.wait(lambda: kept(b, gid) == [(a.me, b.me)])
+
+
+async def test_two_instances_votes_in_one_second_keep_the_same_one_everywhere(
+    group: GroupFixture,
+) -> None:
+    """Two votes of one identity alike in round, counter and time (two of
+    its instances voting in the same second): every member keeps the one
+    with the greater canonical bytes, whichever arrives first."""
+    (_, a, b, c), gid = await succession_group(group, quorum=3)
+    gid_raw, now = raw(gid), a.daemon.now()
+    policy_raw = a.daemon.client.policy(gid_raw)
+    signed = sorted(
+        (
+            json.loads(
+                a.daemon.identity.sign_succession_vote(
+                    policy_raw, gid_raw, new, issued_at=now, lifetime_secs=LIFETIME_SECS
+                )
+            )
+            for new in (b.me, c.me)
+        ),
+        key=canonical,
+    )
+    low, high = signed
+
+    def send(vote: dict[str, Any]) -> None:
+        inner = a.daemon.inner(KIND, {"vote": vote}, ["*"], origin="human")
+        a.daemon._enqueue("app", gid, {"inner": inner, "msg_id": new_msg_id()})
+
+    send(low)
+    await c.wait(lambda: kept(c, gid) == [(a.me, low["new_owner"])])
+    send(high)
+    send(low)
+    for x in (b, c):
+        await x.wait(lambda x=x: audit(x).count(("drop", "succession:stale")) == 1)
+        assert kept(x, gid) == [(a.me, high["new_owner"])]
