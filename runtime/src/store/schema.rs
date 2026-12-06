@@ -8,8 +8,13 @@
 //! is made in both, in the same change, with the version raised (TESTING.md,
 //! "Daemon database schema"). A file at a newer version than
 //! [`SCHEMA_VERSION`] is refused before anything is written to it.
+//!
+//! It runs over any [`Storage`], native or the browser's: one statement at
+//! a time, each in a transaction of its own (as the Python store's
+//! `executescript` commits each). How the file is kept on disk (WAL, its
+//! sync, its permissions) is the storage's own business, set when it opens.
 
-use crate::platform::{SqlCipherStorage, SqlValue, Storage as _, StorageError, Tx};
+use crate::platform::{SqlValue, Storage, StorageError, Tx};
 
 /// The SQL a new file runs (`store.SCHEMA`).
 pub const SCHEMA: &str = include_str!("schema.sql");
@@ -27,22 +32,46 @@ pub const GROUP_ADAPTERS_KEY: &str = "schema/group_adapters";
 
 /// The indexes made after the migrations: their columns may have just been
 /// added.
-const INDEXES: &str = "CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events (event_id);\
-CREATE UNIQUE INDEX IF NOT EXISTS events_agent_seq ON events (agent_seq);\
-CREATE UNIQUE INDEX IF NOT EXISTS events_restricted_seq ON events (restricted_seq);\
-CREATE INDEX IF NOT EXISTS events_unnotified ON events (notified, group_id, seq);\
-CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (state, group_id, seq);\
-CREATE INDEX IF NOT EXISTS inbox_unacked ON inbox (unacked, group_id);\
-CREATE INDEX IF NOT EXISTS adapter_events_group ON adapter_events (adapter, group_id, seq);\
-CREATE INDEX IF NOT EXISTS adapter_events_addressed \
-ON adapter_events (adapter, addressed, group_id, seq);\
-CREATE INDEX IF NOT EXISTS audit_class ON audit (class, seq);\
-CREATE INDEX IF NOT EXISTS audit_group ON audit (group_id, class, seq);\
-CREATE INDEX IF NOT EXISTS audit_sender ON audit (group_id, sender, class, seq);\
-CREATE INDEX IF NOT EXISTS audit_security ON audit (group_id, sender, decision, seq) \
-WHERE class = 'security';\
-CREATE INDEX IF NOT EXISTS transcript_group ON transcript (group_id, seq);\
-CREATE INDEX IF NOT EXISTS transcript_sender ON transcript (group_id, sender, seq);";
+const INDEXES: [&str; 14] = [
+    "CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events (event_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS events_agent_seq ON events (agent_seq)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS events_restricted_seq ON events (restricted_seq)",
+    "CREATE INDEX IF NOT EXISTS events_unnotified ON events (notified, group_id, seq)",
+    "CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (state, group_id, seq)",
+    "CREATE INDEX IF NOT EXISTS inbox_unacked ON inbox (unacked, group_id)",
+    "CREATE INDEX IF NOT EXISTS adapter_events_group ON adapter_events (adapter, group_id, seq)",
+    "CREATE INDEX IF NOT EXISTS adapter_events_addressed \
+     ON adapter_events (adapter, addressed, group_id, seq)",
+    "CREATE INDEX IF NOT EXISTS audit_class ON audit (class, seq)",
+    "CREATE INDEX IF NOT EXISTS audit_group ON audit (group_id, class, seq)",
+    "CREATE INDEX IF NOT EXISTS audit_sender ON audit (group_id, sender, class, seq)",
+    "CREATE INDEX IF NOT EXISTS audit_security ON audit (group_id, sender, decision, seq) \
+     WHERE class = 'security'",
+    "CREATE INDEX IF NOT EXISTS transcript_group ON transcript (group_id, seq)",
+    "CREATE INDEX IF NOT EXISTS transcript_sender ON transcript (group_id, sender, seq)",
+];
+
+/// [`SCHEMA`]'s statements, in order: each ends with `;` at the end of a
+/// line, and none holds one inside (it has no triggers), so the pieces put
+/// back together are [`SCHEMA`].
+pub fn statements() -> impl Iterator<Item = &'static str> {
+    SCHEMA
+        .split_inclusive(";\n")
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// The file's version (`PRAGMA user_version`).
+///
+/// # Errors
+///
+/// The database's failure.
+pub fn version<S: Storage>(db: &S) -> Result<i64, StorageError> {
+    let rows = db.transaction(|tx| tx.query("PRAGMA user_version", &[]))?;
+    match rows.first().and_then(|r| r.first()) {
+        Some(SqlValue::Integer(n)) => Ok(*n),
+        _ => Err(StorageError::Backend("no user_version".into())),
+    }
+}
 
 /// Make `db`'s schema, or migrate an older file to it, and stamp the
 /// version.
@@ -51,16 +80,17 @@ CREATE INDEX IF NOT EXISTS transcript_sender ON transcript (group_id, sender, se
 ///
 /// [`StorageError::UnknownSchema`] for a file at a newer version (left as it
 /// was), or the database's failure.
-pub fn prepare(db: &SqlCipherStorage) -> Result<(), StorageError> {
-    let found = db.schema_version()?;
+pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
+    let found = version(db)?;
     if found > SCHEMA_VERSION {
         return Err(StorageError::UnknownSchema {
             found,
             known: SCHEMA_VERSION,
         });
     }
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-    db.execute_batch(SCHEMA)?;
+    for statement in statements() {
+        run(db, statement)?;
+    }
     add_columns(
         db,
         "events",
@@ -116,18 +146,20 @@ pub fn prepare(db: &SqlCipherStorage) -> Result<(), StorageError> {
              WHERE json_extract(payload, '$.addressed_to_me') = 1",
         )?;
     }
-    db.execute_batch(INDEXES)?;
-    db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+    for index in INDEXES {
+        run(db, index)?;
+    }
+    run(db, &format!("PRAGMA user_version = {SCHEMA_VERSION}"))
 }
 
 /// One statement, committed on its own (the Python store's `execute`
 /// outside a transaction).
-fn run(db: &SqlCipherStorage, sql: &str) -> Result<(), StorageError> {
+fn run<S: Storage>(db: &S, sql: &str) -> Result<(), StorageError> {
     db.transaction(|tx| tx.execute(sql, &[]).map(drop))
 }
 
 /// The table's column names (`pragma_table_info`).
-fn columns(db: &SqlCipherStorage, table: &str) -> Result<Vec<String>, StorageError> {
+fn columns<S: Storage>(db: &S, table: &str) -> Result<Vec<String>, StorageError> {
     let rows = db.transaction(|tx| {
         tx.query(
             "SELECT name FROM pragma_table_info(?)",
@@ -144,8 +176,8 @@ fn columns(db: &SqlCipherStorage, table: &str) -> Result<Vec<String>, StorageErr
 }
 
 /// Add each of `added` (name, declaration) the table lacks, in order.
-fn add_columns(
-    db: &SqlCipherStorage,
+fn add_columns<S: Storage>(
+    db: &S,
     table: &str,
     added: &[(&str, &str)],
 ) -> Result<(), StorageError> {
@@ -161,7 +193,7 @@ fn add_columns(
     Ok(())
 }
 
-fn kv_get(db: &SqlCipherStorage, key: &str) -> Result<Option<String>, StorageError> {
+fn kv_get<S: Storage>(db: &S, key: &str) -> Result<Option<String>, StorageError> {
     let rows = db.transaction(|tx| {
         tx.query(
             "SELECT value FROM kv WHERE key = ?",
@@ -189,7 +221,7 @@ fn kv_set(tx: &mut dyn Tx, key: &str, value: &str) -> Result<(), StorageError> {
 
 /// Columns and totals group mode and per-adapter delivery added
 /// (`_migrate_delivery`).
-fn migrate_delivery(db: &SqlCipherStorage) -> Result<(), StorageError> {
+fn migrate_delivery<S: Storage>(db: &S) -> Result<(), StorageError> {
     let have = columns(db, "groups")?;
     for (column, decl) in [
         ("hidden", "INTEGER NOT NULL DEFAULT 0"),
@@ -226,7 +258,7 @@ fn migrate_delivery(db: &SqlCipherStorage) -> Result<(), StorageError> {
 
 /// The rule that approved a knock, and its anchor (ADR-007), and what the
 /// human's list of automatic approvals shows (`_migrate_knock_requests`).
-fn migrate_knock_requests(db: &SqlCipherStorage) -> Result<(), StorageError> {
+fn migrate_knock_requests<S: Storage>(db: &S) -> Result<(), StorageError> {
     add_columns(
         db,
         "knock_requests",
@@ -261,7 +293,7 @@ fn migrate_knock_requests(db: &SqlCipherStorage) -> Result<(), StorageError> {
 
 /// SPEC §11.8: reset every verified flag once, in one transaction with its
 /// marker, before anything is delivered (`_reset_verified_once`).
-fn reset_verified_once(db: &SqlCipherStorage) -> Result<(), StorageError> {
+fn reset_verified_once<S: Storage>(db: &S) -> Result<(), StorageError> {
     if kv_get(db, SAS_RUN_MARKER.0)?.as_deref() == Some(SAS_RUN_MARKER.1) {
         return Ok(());
     }
