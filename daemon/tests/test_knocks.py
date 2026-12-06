@@ -4030,6 +4030,32 @@ async def test_withdraw_fails_a_knock_the_rule_decided_before_its_approval(
     assert _knock_groups(owner) == []
 
 
+async def test_removing_a_rule_fails_its_knock_though_it_is_made_again(
+    world: World, kinds: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Removing a rule ends the approvals it decided that aren't carried out
+    yet, at removal: a rule made again under its name with the same content
+    (so the same hash) doesn't revive the knock it approved before."""
+    owner = world.node("owner")
+    rules_on(owner)
+    bob = world.knocker_client()
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    monkeypatch.setattr(owner.knocks, "_approve_soon", lambda _request_id: None)
+    row = await rule_knock(world, owner, bob)
+    assert row["status"] == "auto"
+    await owner.engine.rules.remove("partners")
+    put_rule(owner, "partners", "pinned", identities=[bob.identity])
+    owner.knocks.approve_auto(row["request_id"])
+    stored = owner.engine.store.knock_request(row["request_id"])
+    assert stored is not None
+    assert stored["status"] == "failed"
+    (failed,) = owner.events("knock_approval_failed")
+    assert failed["code"] == "rule_removed"
+    await owner.knocks.step()
+    assert owner.knocks.approvals() == []
+    assert _knock_groups(owner) == []
+
+
 async def test_withdraw_fails_a_knock_whose_add_waits_and_ends_with_the_connections(
     world: World, kinds: None
 ) -> None:

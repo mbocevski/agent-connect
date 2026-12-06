@@ -1556,10 +1556,10 @@ class RuleService:
             rule["withdrawal"] = await self._withdraw(before["fields"])
         return rule
 
-    def _withdraw_in_flight(self, name: str) -> None:
+    def _withdraw_in_flight(self, name: str, reason: str = "rule_disabled") -> None:
         """End the rule's approvals not carried out yet (ADR-007 Decision 8),
         in the current transaction, rather than handing them to the human: a
-        knock it decided fails (``rule_disabled``) and its group goes, and a
+        knock it decided fails (``reason``) and its group goes, and a
         join's approval expires, which gives the invite's use back and fails
         the queued Add. An Add already built may be on its way and can't be
         called back: the check once the relay takes it removes the knocker or
@@ -1569,7 +1569,7 @@ class RuleService:
             request_id = str(r["request_id"])
             if r["rule"] != name or store.knock_add_built(request_id):
                 continue
-            self._engine.knocks.add_failed(request_id, "rule_disabled")
+            self._engine.knocks.add_failed(request_id, reason)
         for c in store.open_auto_connections():
             if c["rule"] != name or c["via"] != "join":
                 continue
@@ -1591,8 +1591,12 @@ class RuleService:
         return await manager.withdraw(human=True)
 
     async def remove(self, name: str) -> dict[str, Any]:
+        """Removing a rule ends the approvals it decided that aren't carried
+        out yet, in the same transaction (:meth:`_withdraw_in_flight`, code
+        ``rule_removed``): a rule made again under its name, even with the
+        same content, can't revive them."""
         before = self._existing(name)
-        await self._record("remove", name, before, None)
+        await self._record("remove", name, before, None, withdraw=True)
         return {"name": name, "status": "removed"}
 
     async def _record(  # noqa: PLR0913 - keyword-only options
@@ -1631,7 +1635,8 @@ class RuleService:
                         engine.store.update_group(str(move["group_id"]), tier=False)
             if withdraw:
                 # First, so that what it ends isn't ended again below.
-                self._withdraw_in_flight(name)
+                reason = "rule_removed" if after is None else "rule_disabled"
+                self._withdraw_in_flight(name, reason)
             if end_connections:
                 for c in engine.store.open_auto_connections():
                     if c["rule"] == name:

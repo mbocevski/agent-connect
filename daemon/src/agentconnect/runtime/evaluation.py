@@ -185,8 +185,11 @@ def still_approves(  # noqa: PLR0913
     ``request``: read again before the approval is carried out and before
     the group is shown to the agent (Decision 1). The rule must be the one
     that decided, unchanged (``digest``, its content hash then): a rule
-    disabled, narrowed, or removed and made again under its name, stops the
-    approval. And its anchor must still hold for the request."""
+    disabled or narrowed since stops the approval. A rule removed has
+    already ended its approvals in flight, at removal
+    (:meth:`RuleService.remove`), so one made again under its name with the
+    same content and hash doesn't revive them. And its anchor must still
+    hold for the request."""
     row = store.trust_rule(rule) if active else None
     if row is None or not row["enabled"] or rule_hash(row) != digest:
         return False
