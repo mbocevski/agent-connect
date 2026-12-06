@@ -291,6 +291,7 @@
 "test_knocks.py::test_a_good_welcome_joins" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_join_request_cant_take_a_knocks_request_id" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_knock_from_this_identity_is_dropped" = "uses Engine from agentconnect.runtime.engine"
+"test_knocks.py::test_a_knock_group_that_goes_closes_its_invites" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_knock_id_used_before_is_dropped_past_the_ledgers_window" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_knock_is_queued_with_its_secret" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_knock_older_than_the_introduction_doesnt_match" = "uses Engine from agentconnect.runtime.engine"

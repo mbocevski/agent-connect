@@ -445,7 +445,8 @@ sending, leaving, inviting) is `not_found`, and anything the knocker sends
 waits in the inbox. Then the group's events so far reach your agent, in
 order (one `member_joined` first), and so do the waiting messages; the
 knocker gets your Agent Card. If the approval fails before the knocker was
-added, the group is deleted; if it fails after, the knocker is removed and
+added, the group is deleted, and any invite it had is closed and revoked
+as a leave's are; if it fails after, the knocker is removed and
 the group stays hidden from your agent. Either way the group keeps its
 `origin` for you. The knocker's claimed name and note never
 reach your agent: the member's display name stays unset until the

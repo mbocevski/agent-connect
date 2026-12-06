@@ -1017,7 +1017,10 @@ class KnockService:
                     )
                 else:
                     # Nobody else was ever in it: it goes, here and in the core.
+                    # Any invite it had is closed like a leaver's: revoked at
+                    # the relay, its secret forgotten, its row gone after.
                     store.delete_group(group.group_id)
+                    engine.groups.close_invites(group.group_id)
                     end = True
             event = engine._record(
                 None,
