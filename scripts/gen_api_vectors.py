@@ -189,7 +189,8 @@ def _tables(store: Store) -> dict[str, list[list[Any]]]:
 
 
 def _digest(tables: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(tables, sort_keys=True).encode()).hexdigest()
+    text = json.dumps(tables, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 class TrustRun:

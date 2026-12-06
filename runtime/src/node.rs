@@ -164,6 +164,8 @@ pub struct Node<T: Transport, M: Timer> {
     /// The received introductions' rates (`Introductions`).
     introductions: Mutex<crate::introductions::Introductions>,
     tokens: Tokens,
+    isolation: std::sync::OnceLock<api::Isolation>,
+    policy_limits: Vec<(&'static str, i64)>,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -289,6 +291,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             tokens,
+            isolation: std::sync::OnceLock::new(),
+            policy_limits: config.policy_limits.clone(),
         })
     }
 

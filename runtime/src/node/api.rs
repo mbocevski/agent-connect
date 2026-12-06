@@ -10,13 +10,35 @@
 //! ([`Presented`], zeroized when dropped and never shown): a [`Human`] can't
 //! cross into the host, so a proof never outlives the request that gave it.
 
+pub(super) mod hosts;
+mod tier;
 pub mod trust;
 
+use std::cell::Cell;
+
 use crate::errors::ApiError;
+use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::tokens::{Human, Presented};
 
 use super::Node;
+
+/// What the host's start-up check found of the separate-OS-user mode
+/// (`PeerGate`): whether standing rules count (`RuleService.active`: the
+/// mode on, with a config file root owns), and whether there is a
+/// restricted tier to connect into. Until the host sets it, neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Isolation {
+    /// Standing rules count.
+    pub rules_active: bool,
+    /// There is a restricted tier.
+    pub serves_restricted: bool,
+}
+
+/// [`Node::set_isolation`] was called before.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("the isolation is set once, by the start-up check")]
+pub struct IsolationSet;
 
 /// Who a route lets in: its `RouteSpec`'s `human` and `restricted`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +74,61 @@ pub enum Caller<'req> {
     Restricted,
 }
 
+/// How a route's body stopped short of an answer.
+pub(super) enum Stop {
+    /// A refusal for the caller: the route rolls back and answers it.
+    Refused(ApiError),
+    /// The store or a host failed.
+    Storage(StorageError),
+}
+
+impl From<StorageError> for Stop {
+    fn from(e: StorageError) -> Self {
+        Self::Storage(e)
+    }
+}
+
+impl From<crate::rules::Error> for Stop {
+    fn from(e: crate::rules::Error) -> Self {
+        match e {
+            crate::rules::Error::Refused(e) => Self::Refused(e),
+            crate::rules::Error::Storage(e) => Self::Storage(e),
+        }
+    }
+}
+
+impl From<crate::rules::revoke::RevokeError> for Stop {
+    fn from(e: crate::rules::revoke::RevokeError) -> Self {
+        match e {
+            crate::rules::revoke::RevokeError::Api(e) => Self::Refused(e),
+            crate::rules::revoke::RevokeError::Storage(e) => Self::Storage(e),
+        }
+    }
+}
+
+impl From<crate::introductions::IntroductionError> for Stop {
+    fn from(e: crate::introductions::IntroductionError) -> Self {
+        match e {
+            crate::introductions::IntroductionError::Api(e) => Self::Refused(e),
+            crate::introductions::IntroductionError::Storage(e) => Self::Storage(e),
+        }
+    }
+}
+
+/// A path the node doesn't run yet, named by the port that fills it.
+fn not_ported(port: &str) -> ApiError {
+    tracing::warn!(port, "api_not_ported");
+    refuse(501, "not_ported", port)
+}
+
+fn rolled_back() -> Failure {
+    Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "rolled_back".into(),
+    }
+}
+
 fn refuse(status: u16, code: &str, message: &str) -> ApiError {
     ApiError::new(status, code, message)
 }
@@ -64,6 +141,32 @@ fn internal(reason: &str) -> ApiError {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Set what the start-up check found, once: nothing later in the
+    /// process's life can turn the rules on without it.
+    ///
+    /// # Errors
+    ///
+    /// [`IsolationSet`] on a second call.
+    pub fn set_isolation(&self, isolation: Isolation) -> Result<(), IsolationSet> {
+        self.isolation.set(isolation).map_err(|_| IsolationSet)
+    }
+
+    /// A limit of the config's policy (`Config::policy_limits`).
+    pub(crate) fn policy_limit(&self, name: &str) -> i64 {
+        let value = self
+            .policy_limits
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v);
+        debug_assert!(value.is_some(), "the config has every policy limit: {name}");
+        value.unwrap_or_default()
+    }
+
+    /// What the start-up check found; neither until it set it.
+    pub(crate) fn isolation(&self) -> Isolation {
+        self.isolation.get().copied().unwrap_or_default()
+    }
+
     /// Check the request's token against the route (`ApiServer._authorize`
     /// and the restricted-tier check of `_route`). `token` is the bearer
     /// token, or `None` when the request had no bearer authorization. The
@@ -126,6 +229,54 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             )),
             None => Ok(Caller::Agent),
         }
+    }
+
+    /// Run a route's `body` in one transaction ([`Node::transact`]): what
+    /// it writes, the events it raises and what it wakes are kept together
+    /// on an answer, and dropped together on a refusal (as the Python's
+    /// `with store.tx()` drops what it wrote when it raises), a failure, or
+    /// a seam. `body` answers with the first seam its hosts hit, if any: a
+    /// seam rolls the route back and answers `501 not_ported` naming its
+    /// port, even where a service swallowed its failure.
+    pub(super) fn route<R>(
+        &self,
+        body: impl FnOnce(&super::tx::InTx<'_, T, M>) -> (Result<R, Stop>, Option<&'static str>),
+    ) -> Result<R, ApiError> {
+        let refused: Cell<Option<ApiError>> = Cell::new(None);
+        let seam = Cell::new(None);
+        let out = self.transact(None, |t| {
+            let (answer, hit) = body(t);
+            if let Some(port) = hit {
+                debug_assert!(answer.is_err(), "a seam's failure was swallowed: {port}");
+                seam.set(Some(port));
+                return Err(rolled_back());
+            }
+            match answer {
+                Ok(answer) => Ok(answer),
+                Err(Stop::Refused(e)) => {
+                    refused.set(Some(e));
+                    Err(rolled_back())
+                }
+                Err(Stop::Storage(e)) => Err(Failure {
+                    kind: Kind::Transient,
+                    group_id: None,
+                    reason: if e.to_string().starts_with("not_ported") {
+                        "not_ported".into()
+                    } else {
+                        "StorageError".into()
+                    },
+                }),
+            }
+        });
+        out.map_err(|failure| {
+            if let Some(port) = seam.take() {
+                not_ported(port)
+            } else if let Some(e) = refused.take() {
+                e
+            } else {
+                internal(&failure.reason)
+            }
+        })
     }
 
     /// Run `f` in one transaction of the daemon store ([`Node::tx`], the
