@@ -34,6 +34,7 @@ usage: gen_trust_vectors.py [--check]
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import hashlib
@@ -44,7 +45,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from agentconnect.policy import Settings, check_changes
 from agentconnect.relay import b64
@@ -52,6 +53,9 @@ from agentconnect.runtime import evaluation, trust
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.tier import LIMITS, clamp_settings, restricted_limits
 from agentconnect.store import OpenConnectionError
+
+if TYPE_CHECKING:
+    from agentconnect.runtime.engine import Engine
 
 ROOT = Path(__file__).resolve().parents[1]
 TIER_OUT = ROOT / "testdata" / "runtime-trust-tier.json"
@@ -1693,6 +1697,470 @@ def evaluation_vectors() -> dict[str, Any]:
     return {"scenarios": scenarios}
 
 
+# --- the rule service's human routes (agentconnect.runtime.trust.RuleService) ------------------
+
+SERVICE_OUT = ROOT / "testdata" / "runtime-trust-service.json"
+S_NOW = START_AT + 20 * 86_400
+S_GROUPS = ("gSVCAAAAAAAAAAAAAAAAAA", "gSVCBBBBBBBBBBBBBBBBBB", "gSVCCCCCCCCCCCCCCCCCCC")
+S_DIRECTORY, S_LISTING = "directory.example.org", "helper"
+
+
+def _s_who(label: str) -> str:
+    return "ac:v0:" + b64(hashlib.sha256(b"service/" + label.encode()).digest())
+
+
+S_X, S_Y, S_Z, S_W = _s_who("x"), _s_who("y"), _s_who("z"), _s_who("w")
+S_INTRO = _s_who("introducer")
+S_TABLES = {
+    "trust_rules": "name",
+    "auto_connections": "group_id, identity",
+    "rule_uses": "rule, at",
+    "knock_requests": "request_id",
+    "groups": "group_id",
+}
+
+
+def _s_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    cols = {
+        "knock_requests": "request_id, status, rule, rule_hash",
+        "groups": "group_id, status, tier",
+    }
+    return {
+        t: [
+            [_cell(v) for v in r]
+            for r in db.execute(f"SELECT {cols.get(t, '*')} FROM {t} ORDER BY {order}")  # noqa: S608
+        ]
+        for t, order in S_TABLES.items()
+    }
+
+
+class ServiceEngine:
+    """The engine as RuleService's human routes see it: the real store, and
+    each effect outside them written to ``calls``. RS2's connection paths
+    (``_end_now``, ``withdraw_join``, ``ends_at``), the knock service and the
+    listing's withdrawal are stand-ins here, as they are host calls in Rust."""
+
+    def __init__(self, store: Any, calls: list[list[Any]], world: dict[str, Any]) -> None:
+        self.store, self.calls, self.world = store, calls, world
+        self.knocks = types.SimpleNamespace(
+            add_failed=lambda rid, code: calls.append(["knock_failed", rid, code]),
+            wake=lambda: calls.append(["wake"]),
+        )
+        self.safety = types.SimpleNamespace(
+            audit=lambda *_a, **kw: calls.append(["audit", kw["decision"], kw["reason"]])
+        )
+        self.listings = types.SimpleNamespace(
+            withdrawable=lambda: world.get("listing"), withdraw=self._withdraw_listing
+        )
+
+    def now(self) -> int:
+        return int(self.world["now"])
+
+    async def emit(self, group_id: str | None, kind: str, **data: Any) -> None:
+        self.calls.append(["emit", group_id, kind, json.dumps(data, sort_keys=True)])
+
+    async def _apply(self, _path: str, body: Any) -> str:
+        with self.store.tx():
+            return str(await body())
+
+    async def _withdraw_listing(self, *, human: bool) -> dict[str, Any]:
+        self.calls.append(["withdraw_listing", human])
+        return {"status": "withdrawn"}
+
+
+class ServiceScenario:
+    """One store, set up by raw SQL, and the human's rule routes on it."""
+
+    def __init__(self, store: Any) -> None:
+        self.store = store
+        self.calls: list[list[Any]] = []
+        self.world: dict[str, Any] = {
+            "now": S_NOW,
+            "active": True,
+            "serves_restricted": True,
+            "listing": None,
+        }
+        self.engine = ServiceEngine(store, self.calls, self.world)
+        svc = trust.RuleService(cast("Engine", self.engine))
+        calls = self.calls
+        self.gate_ns = types.SimpleNamespace(
+            enabled=True, config_locked=True, serves_restricted=True
+        )
+        # The gate and RS2's connection paths, stood in (vars: the instance's
+        # own attributes, over the class's).
+        vars(svc).update(
+            gate=self.gate_ns,
+            _end_now=lambda c, reason, **_kw: calls.append(
+                ["end_now", c["group_id"], c["identity"], reason]
+            ),
+            withdraw_join=lambda g, i, r: calls.append(["withdraw_join", g, i, r]),
+            ends_at=lambda c: c["expires_at"],
+        )
+        self.svc = svc
+        self.steps: list[dict[str, Any]] = []
+        self.shown: dict[str, Any] | None = None
+        self.tables = _s_tables(store)
+
+    def gate(self, *, active: bool = True, serves_restricted: bool = True) -> None:
+        self.world["active"], self.world["serves_restricted"] = active, serves_restricted
+        self.gate_ns.enabled = self.gate_ns.config_locked = active
+        self.gate_ns.serves_restricted = serves_restricted
+
+    def _record(self, op: str, args: dict[str, Any], result: Any) -> None:
+        step: dict[str, Any] = {"op": op, "args": args, "result": result, "calls": self.calls[:]}
+        self.calls.clear()
+        if self.world != self.shown:
+            step["world"] = self.shown = dict(self.world)
+        after = _s_tables(self.store)
+        if after != self.tables:
+            step["tables"] = self.tables = after
+        self.steps.append(step)
+
+    def sql(self, sql: str, params: list[Any]) -> None:
+        self.store._db.execute(sql, params)
+        self._record("sql", {"sql": sql, "params": params}, None)
+
+    def call(self, op: str, args: dict[str, Any], run: Any) -> Any:
+        try:
+            result: Any = {"ok": run()}
+        except ApiError as err:
+            result = {"error": _error(err)}
+        self._record(op, args, json.loads(json.dumps(result)))
+        return result
+
+    def preview(self, body: dict[str, Any]) -> str | None:
+        got = self.call("preview", {"body": body}, lambda: self.svc.preview(body))
+        return str(got["ok"]["hash"]) if "ok" in got else None
+
+    def commit(self, body: dict[str, Any]) -> Any:
+        return self.call("commit", {"body": body}, lambda: asyncio.run(self.svc.commit(body)))
+
+    def create(self, name: str, kind: str, **extra: Any) -> Any:
+        body = {"action": "create", "name": name, "kind": kind, **extra}
+        digest = self.preview(body)
+        return self.commit({**body, "hash": digest})
+
+    def disable(self, name: str, **kw: bool) -> Any:
+        args = {"name": name, **kw}
+        return self.call("disable", args, lambda: asyncio.run(self.svc.disable(name, **kw)))
+
+    def remove(self, name: str) -> Any:
+        return self.call("remove", {"name": name}, lambda: asyncio.run(self.svc.remove(name)))
+
+
+def _cell(v: Any) -> Any:
+    return v.hex() if isinstance(v, bytes) else v
+
+
+def _s_group(s: ServiceScenario, group: str, *, status: str = "active", tier: int = 0) -> None:
+    s.sql(
+        "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, "
+        "last_own_commit_at, tier) VALUES (?, 'g', 'p', 'a', ?, 0, 0, ?)",
+        [group, status, tier],
+    )
+
+
+def _s_member(s: ServiceScenario, group: str, identity: str) -> None:
+    s.sql("INSERT INTO members (group_id, identity) VALUES (?, ?)", [group, identity])
+
+
+def _s_auto(  # noqa: PLR0913
+    s: ServiceScenario,
+    group: str,
+    identity: str,
+    rule: str,
+    anchor: str,
+    *,
+    via: str = "knock",
+    request_id: str = "r1",
+    ending: str | None = None,
+    expires_at: int | None = None,
+) -> None:
+    s.sql(
+        "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
+        "rule_hash, approved_at, expires_at, ending) VALUES (?, ?, ?, ?, ?, ?, 'h', ?, ?, ?)",
+        [group, identity, rule, anchor, via, request_id, S_NOW - 100, expires_at, ending],
+    )
+
+
+def _s_knock(s: ServiceScenario, request_id: str, rule: str, status: str, identity: str) -> None:
+    s.sql(
+        "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, identity, "
+        "mailbox_id, kp_ref, ts, lapses_at, received_at, status, rule, rule_hash) "
+        "VALUES (?, ?, 'door', 'dir', 'n', ?, 'mb', 'kp', 0, 0, 0, ?, ?, 'h')",
+        [request_id, "k" + request_id, identity, status, rule],
+    )
+
+
+def _s_built(s: ServiceScenario, request_id: str) -> None:
+    payload = {"intent": {"type": "knock_add", "request_id": request_id}, "env": {"t": "commit"}}
+    s.sql(
+        "INSERT INTO outbox (kind, group_id, payload, state, created_at) "
+        "VALUES ('commit', ?, ?, 'queued', 0)",
+        [S_GROUPS[0], json.dumps(payload)],
+    )
+
+
+def _s_approval(s: ServiceScenario, request_id: str, identity: str, status: str) -> None:
+    s.sql(
+        "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, "
+        "display_name, mailbox_id, received_at, status) "
+        "VALUES (?, 'inv', ?, '{}', ?, 'n', 'mb', 0, ?)",
+        [request_id, S_GROUPS[0], identity, status],
+    )
+
+
+def _s_listing(s: ServiceScenario, content: str) -> None:
+    s.sql(
+        "INSERT INTO listings (directory, name, state, content, token, token_expires_at, "
+        "created_at, updated_at) VALUES (?, ?, 'published', ?, 't', 0, 0, 0)",
+        [S_DIRECTORY, S_LISTING, content],
+    )
+
+
+def _pins(*who: str) -> dict[str, Any]:
+    return {"entries": [{"identity": w} for w in who]}
+
+
+def _svc_create_and_checks(s: ServiceScenario) -> None:
+    """Making rules: a pin, then each refusal of a create (a bad name, an
+    unknown field, an action that isn't one, a second rule of the name, the
+    singleton's name, caps.restricted on a standard rule, accept_agent
+    without the restricted profile, the day's total past the ceiling)."""
+    s.create("pinned", "pinned", fields=_pins(S_X))
+    s.create("pinned", "pinned", fields=_pins(S_Y))
+    s.create("friends", "pinned", fields=_pins(S_Y))
+    s.preview({"action": "create", "name": "Bad Name", "kind": "pinned"})
+    s.preview({"action": "create", "name": "a", "kind": "pinned", "colour": "red"})
+    s.preview({"action": "rename", "name": "a"})
+    caps = {"new_per_hour": 5, "new_per_day": 20, "open_at_once": 20, "lifetime_secs": None}
+    s.preview(
+        {
+            "action": "create",
+            "name": "intros",
+            "kind": "introductions",
+            "fields": {"from": [S_INTRO]},
+            "caps": {**caps, "restricted": {}},
+        }
+    )
+    s.preview(
+        {
+            "action": "create",
+            "name": "intros",
+            "kind": "introductions",
+            "fields": {"from": [S_INTRO], "accept_agent": True},
+            "profile": "standard",
+        }
+    )
+    s.create(
+        "big",
+        "introductions",
+        fields={"from": [S_INTRO]},
+        caps={**caps, "new_per_hour": 70, "new_per_day": 70},
+    )
+    # The others take 20: 61 more is one past the ceiling, refused; 60 is
+    # the ceiling exactly, and allowed.
+    s.create(
+        "over",
+        "introductions",
+        fields={"from": [S_INTRO]},
+        caps={**caps, "new_per_hour": 61, "new_per_day": 61},
+    )
+    s.create(
+        "fits",
+        "introductions",
+        fields={"from": [S_INTRO]},
+        caps={**caps, "new_per_hour": 60, "new_per_day": 60},
+    )
+    # A disabled rule's caps don't count: with "fits" off, 60 more fits
+    # again; enabling "fits" then would take the total past the ceiling.
+    s.disable("fits")
+    s.create(
+        "again",
+        "introductions",
+        fields={"from": [S_INTRO]},
+        caps={**caps, "new_per_hour": 60, "new_per_day": 60},
+    )
+    enable = {"action": "enable", "name": "fits"}
+    s.commit({**enable, "hash": s.preview(enable)})
+    s.call("list", {}, s.svc.list)
+    s.call("get", {"name": "pinned"}, lambda: s.svc.get("pinned"))
+    s.call("get", {"name": "nope"}, lambda: s.svc.get("nope"))
+
+
+def _svc_hash_binding(s: ServiceScenario) -> None:
+    """A commit carries the plan the human previewed: a body changed after
+    its preview, a hash from before the rule changed, and no hash at all
+    are refused, writing nothing."""
+    s.create("pinned", "pinned", fields=_pins(S_X))
+    body = {"action": "change", "name": "pinned", "fields": _pins(S_X, S_Y)}
+    digest = s.preview(body)
+    s.commit({**body, "fields": _pins(S_X, S_Z), "hash": digest})
+    s.commit({"action": "change", "name": "pinned", "fields": _pins(S_X)})
+    s.commit({**body, "hash": "0" * 64})
+    lower = {"new_per_hour": 1, "new_per_day": 2, "open_at_once": 3, "lifetime_secs": 600}
+    s.preview({"action": "change", "name": "pinned", "caps": lower, "profile": "restricted"})
+    other = {"action": "change", "name": "pinned", "purpose": "colleagues"}
+    other_hash = s.preview(other)
+    s.commit({**body, "hash": digest})
+    s.commit({**other, "hash": other_hash})
+
+
+def _svc_gate(s: ServiceScenario) -> None:
+    """Outside the mode, a widening change (a create, an enable, a pin) is
+    refused, and a narrowing one works; a restricted rule needs a
+    restricted endpoint."""
+    s.create("pinned", "pinned", fields=_pins(S_X, S_Y))
+    s.gate(active=False)
+    s.create("intros", "introductions", fields={"from": [S_X]})
+    narrow = {"action": "change", "name": "pinned", "fields": _pins(S_X)}
+    s.commit({**narrow, "hash": s.preview(narrow)})
+    s.disable("pinned")
+    enable = {"action": "enable", "name": "pinned"}
+    s.preview(enable)
+    s.gate(active=True, serves_restricted=False)
+    s.preview({**enable, "extra": 1})
+    s.preview({**enable, "purpose": "colleagues"})
+    s.commit({**enable, "hash": s.preview(enable)})
+    s.create("door", "open", fields={"directory": S_DIRECTORY, "name": S_LISTING})
+    s.preview({"action": "change", "name": "pinned", "kind": "open"})
+
+
+def _svc_one_hop_and_open(s: ServiceScenario) -> None:
+    """An introducer connected only by an introduction or an open door can't
+    be listed; a second open rule for a listing, and one for a listing that
+    says a human approves every connection, are refused."""
+    _s_group(s, S_GROUPS[0])
+    _s_member(s, S_GROUPS[0], S_INTRO)
+    _s_auto(s, S_GROUPS[0], S_INTRO, "door", "open")
+    s.create("friends", "introductions", fields={"from": [S_INTRO]})
+    _s_group(s, S_GROUPS[1])
+    _s_member(s, S_GROUPS[1], S_INTRO)
+    s.create("friends", "introductions", fields={"from": [S_INTRO]})
+    s.create("door", "open", fields={"directory": S_DIRECTORY, "name": S_LISTING})
+    s.create("door-2", "open", fields={"directory": S_DIRECTORY, "name": S_LISTING})
+    s.remove("door")
+    _s_listing(s, "A human approves every connection to this agent.")
+    s.create("door-3", "open", fields={"directory": S_DIRECTORY, "name": S_LISTING})
+
+
+def _svc_moves(s: ServiceScenario) -> None:
+    """Pinning an identity moves another rule's live, settled connections
+    to the pinned rule (and out of a restricted tier unless the pin is
+    restricted too); one still being made, or ending, stays. A connection
+    that appears after the preview makes the commit's hash stale."""
+    _s_group(s, S_GROUPS[0])
+    _s_group(s, S_GROUPS[1], tier=1)
+    _s_auto(
+        s,
+        S_GROUPS[0],
+        S_X,
+        "friends",
+        "introduced",
+        via="join",
+        request_id="j1",
+        expires_at=S_NOW + 500,
+    )
+    _s_approval(s, "j1", S_X, "approved")
+    _s_auto(s, S_GROUPS[1], S_X, "door", "open", request_id="k1")
+    _s_auto(s, S_GROUPS[0], S_Y, "friends", "introduced", via="join", request_id="j2")
+    _s_approval(s, "j2", S_Y, "approving")
+    _s_auto(s, S_GROUPS[1], S_Y, "door", "open", request_id="k2", ending="revoked")
+    # Another identity's: the pin doesn't cover it.
+    _s_auto(s, S_GROUPS[0], S_W, "friends", "introduced", request_id="k8")
+    _s_knock(s, "k3", "door", "auto", S_Z)
+    _s_auto(s, S_GROUPS[1], S_Z, "door", "open", request_id="k3")
+    body = {"action": "create", "name": "pinned", "kind": "pinned", "fields": _pins(S_X, S_Y, S_Z)}
+    digest = s.preview(body)
+    _s_group(s, S_GROUPS[2])
+    _s_auto(s, S_GROUPS[2], S_X, "friends", "introduced", request_id="k9")
+    s.commit({**body, "hash": digest})
+    s.commit({**body, "hash": s.preview(body)})
+
+
+def _svc_disable_and_remove(s: ServiceScenario) -> None:
+    """Disabling with the kill switch ends the rule's live connections;
+    withdrawing ends its approvals in flight (a knock not built fails, a
+    built one is marked withdrawn, a join is withdrawn); removing does the
+    same with rule_removed; an open rule's listing can be withdrawn."""
+    s.create("friends", "introductions", fields={"from": [S_INTRO]})
+    _s_group(s, S_GROUPS[0])
+    _s_auto(s, S_GROUPS[0], S_X, "friends", "pinned", request_id="k1")
+    _s_knock(s, "k1", "friends", "approved", S_X)
+    _s_knock(s, "k2", "friends", "auto", S_Y)
+    _s_knock(s, "k3", "friends", "approving", S_Z)
+    _s_built(s, "k3")
+    _s_auto(s, S_GROUPS[0], S_Z, "friends", "pinned", via="join", request_id="j1")
+    _s_approval(s, "j1", S_Z, "approving")
+    # Another rule's connection, and a join already carried out: neither ends.
+    _s_auto(s, S_GROUPS[0], S_W, "other", "pinned", request_id="k6")
+    _s_auto(s, S_GROUPS[0], S_INTRO, "friends", "pinned", via="join", request_id="j2")
+    _s_approval(s, "j2", S_INTRO, "approved")
+    s.disable("friends", end_connections=True)
+    s.disable("friends", withdraw=True)
+    s.disable("nope")
+    s.disable("friends", withdraw_listing=True)
+    s.create("door", "open", fields={"directory": S_DIRECTORY, "name": S_LISTING})
+    s.world["listing"] = {"directory": S_DIRECTORY, "name": S_LISTING}
+    s.disable("door", withdraw_listing=True)
+    s.world["listing"] = {"directory": S_DIRECTORY, "name": "other"}
+    s.disable("door", withdraw_listing=True)
+    s.create("mates", "introductions", fields={"from": [S_INTRO]})
+    _s_knock(s, "k4", "mates", "auto", S_Z)
+    _s_knock(s, "k5", "mates", "approving", S_Z)
+    _s_built(s, "k5")
+    s.sql("INSERT INTO rule_uses (rule, at) VALUES ('mates', ?)", [S_NOW - 5])
+    s.remove("mates")
+    s.remove("mates")
+
+
+def _svc_restricted_pin(s: ServiceScenario) -> None:
+    """A pin with the restricted profile moves a restricted tier's
+    connection but keeps its group in the tier; a knock still being
+    approved isn't settled, so its connection doesn't move."""
+    _s_group(s, S_GROUPS[0], tier=1)
+    _s_auto(s, S_GROUPS[0], S_X, "door", "open", request_id="k1", expires_at=S_NOW + 900)
+    _s_knock(s, "k2", "door", "approving", S_Y)
+    _s_auto(s, S_GROUPS[0], S_Y, "door", "open", request_id="k2")
+    s.create("pinned", "pinned", fields=_pins(S_X, S_Y), profile="restricted")
+
+
+S_STORIES = (
+    _svc_create_and_checks,
+    _svc_hash_binding,
+    _svc_gate,
+    _svc_one_hop_and_open,
+    _svc_moves,
+    _svc_disable_and_remove,
+    _svc_restricted_pin,
+)
+
+
+def service_vectors() -> dict[str, Any]:
+    """The real RuleService's human routes on copies of the data-directory
+    fixture, for ``testdata/runtime-trust-service.json``: a scripted
+    scenario for each route and refusal."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    scenarios = []
+    for story in S_STORIES:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                s = ServiceScenario(store)
+                tables = s.tables
+                story(s)
+                name = story.__name__.removeprefix("_svc_")
+                scenarios.append({"name": name, "tables": tables, "steps": s.steps})
+            finally:
+                store.close()
+    return {"scenarios": scenarios}
+
+
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
     return {
@@ -1701,6 +2169,7 @@ def outputs() -> dict[Path, str]:
         ANCHORS_OUT: render(anchors_vectors()),
         STORE_OUT: render(store_vectors()),
         EVAL_OUT: render(evaluation_vectors()),
+        SERVICE_OUT: render(service_vectors()),
     }
 
 
