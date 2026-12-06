@@ -26,8 +26,8 @@ CONTRIBUTING = Path(__file__).resolve().parents[2] / "CONTRIBUTING.md"
 # Skipped on macOS: these tests start hundreds of processes each, which took a
 # third of the macOS job's Python time. What macOS adds for the train's scripts
 # is its bash, 3.2, and the `train-tests` job runs these files under that bash on
-# Linux (scripts/train-tests-bash32.sh), where AC_REQUIRE_BASH_3_2 makes sure
-# nothing here is skipped.
+# Linux (scripts/train-tests-bash32.sh), which fails if anything here is
+# skipped.
 pytestmark = [
     pytest.mark.skipif(
         not all(shutil.which(t) for t in ("git", "jq", "bash", "python3")),
@@ -412,28 +412,6 @@ def test_no_repository_of_a_test_runs_gits_background_maintenance(
 def test_the_template_and_its_copies_hold_no_lock_file(train: Train, template: Path) -> None:
     assert not list(template.rglob("*.lock"))
     assert not list(train.repo.parent.rglob("*.lock"))
-
-
-def test_where_bash_3_2_is_required_it_is_what_the_scripts_run_under() -> None:
-    """The `train-tests` job sets AC_REQUIRE_BASH_3_2: there this file, and the two
-    beside it, must run, and under that bash. Anywhere else this says nothing."""
-    if os.environ.get("AC_REQUIRE_BASH_3_2") != "1":
-        return
-    missing = [t for t in ("git", "jq", "bash", "python3", "uv") if shutil.which(t) is None]
-    assert not missing, f"the train tests would be skipped without {missing}"
-    assert sys.platform != "darwin"
-    version = subprocess.run(
-        ["bash", "-c", "echo $BASH_VERSION"], capture_output=True, text=True, check=True
-    ).stdout
-    assert version.startswith("3.2."), version
-    # What the scripts' own first line finds is the same bash.
-    env_bash = subprocess.run(
-        ["/usr/bin/env", "bash", "-c", "echo $BASH_VERSION"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert env_bash == version
 
 
 def test_a_green_run_enqueues_each_pr_in_order_and_waits_for_it_to_land(train: Train) -> None:

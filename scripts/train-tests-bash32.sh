@@ -8,6 +8,11 @@
 # here instead, on Linux with that bash first on PATH. CI runs this as the
 # `train-tests` job, which the required check waits for.
 #
+# A run that skips these tests must not pass: this is the one place they run.
+# So the script fails when a tool the tests need is missing (they skip
+# themselves without it), when the bash is not 3.2, and when the report pytest
+# writes shows no test, or one that was skipped (scripts/junit_all_ran.py).
+#
 # The repository is mounted read-only at /src. Nothing is built or downloaded
 # but the image's own packages: its Python and its pytest with the plugins the
 # suite's configuration names, and the daemon's sources on PYTHONPATH for the
@@ -19,28 +24,49 @@
 #   docker run --rm --volume "$PWD:/src:ro" "$(cat scripts/train-tests-bash32.image)" sh /src/scripts/train-tests-bash32.sh
 set -eu
 
-apk add --no-cache --quiet git jq python3 uv \
-    py3-pytest py3-pytest-xdist py3-pytest-timeout py3-pytest-asyncio py3-hypothesis
-# The checkout belongs to another user than the one in the container.
-git config --global --add safe.directory /src
-cd /src
+root="$(cd "$(dirname "$0")/.." && pwd)"
 
-version="$(bash --version | head -n 1)"
-case "$version" in
-    *"version 3.2."*) echo "$version" ;;
-    *)
-        echo "train-tests: bash is not 3.2 here: $version" >&2
+# In the image; anywhere else the tools have to be there already.
+if command -v apk >/dev/null 2>&1; then
+    apk add --no-cache --quiet git jq python3 uv \
+        py3-pytest py3-pytest-xdist py3-pytest-timeout py3-pytest-asyncio py3-hypothesis
+fi
+
+# What the tests need. Without one of them they skip themselves, all of them.
+for tool in git jq bash python3 uv; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "train-tests: $tool is missing, and without it the tests would be skipped" >&2
         exit 1
-        ;;
-esac
+    fi
+done
+
+# The bash on PATH, and the one a script's first line finds, which is how the
+# train's scripts start.
+for shell in bash "/usr/bin/env bash"; do
+    # shellcheck disable=SC2016  # for that bash to expand, not this shell
+    version="$($shell -c 'echo "$BASH_VERSION"')"
+    case "$version" in
+        3.2.*) echo "train-tests: $shell is bash $version" ;;
+        *)
+            echo "train-tests: $shell is bash $version, not 3.2" >&2
+            exit 1
+            ;;
+    esac
+done
+
+# The checkout belongs to another user than the one in the container. Said in
+# the environment, so that no configuration file is written.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$root"
+cd "$root"
 
 export AC_TESTS_WITHOUT_HARNESS=1 PYTHONPATH=daemon/src
 # uv's cache goes outside the read-only checkout.
-export UV_CACHE_DIR=/tmp/uv-cache
-# The tests check it themselves, so a run that skipped them can't pass for one.
-export AC_REQUIRE_BASH_3_2=1
+export UV_CACHE_DIR="${TMPDIR:-/tmp}/uv-cache"
+report="$(mktemp)"
 # Four workers, as the runner has cores: the tests have a time limit each.
-exec python3 -m pytest -q -n 4 -p no:cacheprovider -rs \
+python3 -m pytest -q -n 4 -p no:cacheprovider -rs --junit-xml="$report" \
     scripts/tests/test_merge_train.py \
     scripts/tests/test_merge_train_direct.py \
     scripts/tests/test_merge_train_batch.py
+python3 scripts/junit_all_ran.py "$report"
+echo "train-tests: every test ran, none was skipped"
