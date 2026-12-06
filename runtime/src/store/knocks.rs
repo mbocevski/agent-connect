@@ -1,3 +1,406 @@
-//! The knock tables the door's owner keeps.
+//! The knock tables, as the Python store (`agentconnect.store`) reads and
+//! writes them.
 //!
-//! Not ported yet (ADR-011).
+//! `knock_requests`: the knocks this runtime's doors received (SPEC 6.6.3),
+//! from their arrival to the decision on them: the human's (`pending`), a
+//! standing rule's (`auto`, then `approving` while its Add is carried out),
+//! or one waiting for its owner-domain check (`checking`). The verified
+//! knock (its welcome secret and KeyPackage) is kept only until a decision
+//! that doesn't need it.
+
+use super::{bad, int, opt_int, opt_text, t, text};
+use crate::platform::{SqlValue, StorageError, Tx};
+
+/// A knock approval's `rule_hash` once its rule withdrew it (removed, or
+/// disabled with `--withdraw`) while its Add was already built: no rule's
+/// hash is ever this, so no rule made again can revive it.
+pub const KNOCK_WITHDRAWN: &str = "withdrawn:";
+
+/// A knock request, every column but the knock itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnockRequestRow {
+    /// Its id (`knock_request_id`).
+    pub request_id: String,
+    /// The knock's id.
+    pub knock_id: String,
+    /// The door it came to.
+    pub door_id: String,
+    /// The listing's directory.
+    pub directory: String,
+    /// The listing's name.
+    pub name: String,
+    /// The knocker's identity.
+    pub identity: String,
+    /// The knocker's mailbox.
+    pub mailbox_id: String,
+    /// The KeyPackage's reference.
+    pub kp_ref: String,
+    /// The knocker's name for itself, while kept.
+    pub display_name: Option<String>,
+    /// The knocker's note, until a decision.
+    pub note: Option<String>,
+    /// The knock's time.
+    pub ts: i64,
+    /// When it lapses.
+    pub lapses_at: i64,
+    /// When it arrived.
+    pub received_at: i64,
+    /// `pending`, `auto`, `approving`, `checking`, or a decision.
+    pub status: String,
+    /// The group made for it.
+    pub group_id: Option<String>,
+    /// The group's purpose.
+    pub purpose: Option<String>,
+    /// When it was decided.
+    pub decided_at: Option<i64>,
+    /// The standing rule that decided it.
+    pub rule: Option<String>,
+    /// What the rule's decision rests on.
+    pub anchor: Option<String>,
+    /// The rule's hash when it decided, or [`KNOCK_WITHDRAWN`] and a reason.
+    pub rule_hash: Option<String>,
+    /// The owner domain it claims.
+    pub owner_domain: Option<String>,
+    /// What the owner-domain check found.
+    pub owner_check: Option<String>,
+    /// The introduction a rule's decision used.
+    pub intro_id: Option<String>,
+}
+
+/// The columns [`KnockRequestRow`] holds, in order.
+pub const COLUMNS: &str = "request_id, knock_id, door_id, directory, name, identity, \
+                           mailbox_id, kp_ref, display_name, note, ts, lapses_at, received_at, \
+                           status, group_id, purpose, decided_at, rule, anchor, rule_hash, \
+                           owner_domain, owner_check, intro_id";
+
+fn opt_t(v: Option<&str>) -> SqlValue {
+    v.map_or(SqlValue::Null, t)
+}
+
+fn opt_i(v: Option<i64>) -> SqlValue {
+    v.map_or(SqlValue::Null, SqlValue::Integer)
+}
+
+fn row_of(r: &[SqlValue]) -> Result<KnockRequestRow, StorageError> {
+    let w = "knock_requests";
+    Ok(KnockRequestRow {
+        request_id: text(&r[0], w)?,
+        knock_id: text(&r[1], w)?,
+        door_id: text(&r[2], w)?,
+        directory: text(&r[3], w)?,
+        name: text(&r[4], w)?,
+        identity: text(&r[5], w)?,
+        mailbox_id: text(&r[6], w)?,
+        kp_ref: text(&r[7], w)?,
+        display_name: opt_text(&r[8], w)?,
+        note: opt_text(&r[9], w)?,
+        ts: int(&r[10], w)?,
+        lapses_at: int(&r[11], w)?,
+        received_at: int(&r[12], w)?,
+        status: text(&r[13], w)?,
+        group_id: opt_text(&r[14], w)?,
+        purpose: opt_text(&r[15], w)?,
+        decided_at: opt_int(&r[16], w)?,
+        rule: opt_text(&r[17], w)?,
+        anchor: opt_text(&r[18], w)?,
+        rule_hash: opt_text(&r[19], w)?,
+        owner_domain: opt_text(&r[20], w)?,
+        owner_check: opt_text(&r[21], w)?,
+        intro_id: opt_text(&r[22], w)?,
+    })
+}
+
+/// A knock waiting for the human, a rule or its check, with its verified
+/// knock (`add_knock_request`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a request id or knock id already
+/// recorded.
+pub fn add(tx: &mut dyn Tx, row: &KnockRequestRow, knock: &[u8]) -> Result<(), StorageError> {
+    tx.execute(
+        &format!(
+            "INSERT INTO knock_requests ({COLUMNS}, knock) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ),
+        &[
+            t(&row.request_id),
+            t(&row.knock_id),
+            t(&row.door_id),
+            t(&row.directory),
+            t(&row.name),
+            t(&row.identity),
+            t(&row.mailbox_id),
+            t(&row.kp_ref),
+            opt_t(row.display_name.as_deref()),
+            opt_t(row.note.as_deref()),
+            SqlValue::Integer(row.ts),
+            SqlValue::Integer(row.lapses_at),
+            SqlValue::Integer(row.received_at),
+            t(&row.status),
+            opt_t(row.group_id.as_deref()),
+            opt_t(row.purpose.as_deref()),
+            opt_i(row.decided_at),
+            opt_t(row.rule.as_deref()),
+            opt_t(row.anchor.as_deref()),
+            opt_t(row.rule_hash.as_deref()),
+            opt_t(row.owner_domain.as_deref()),
+            opt_t(row.owner_check.as_deref()),
+            opt_t(row.intro_id.as_deref()),
+            SqlValue::Blob(knock.to_vec()),
+        ],
+    )
+    .map(drop)
+}
+
+/// The request `request_id`, if it is kept (`knock_request`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a row the Python store wouldn't
+/// write.
+pub fn get(tx: &dyn Tx, request_id: &str) -> Result<Option<KnockRequestRow>, StorageError> {
+    let rows = tx.query(
+        &format!("SELECT {COLUMNS} FROM knock_requests WHERE request_id = ?"),
+        &[t(request_id)],
+    )?;
+    rows.first().map(|r| row_of(r)).transpose()
+}
+
+/// The requests in these states, every one with none given, oldest first
+/// (`knock_requests`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn in_states(tx: &dyn Tx, statuses: &[&str]) -> Result<Vec<KnockRequestRow>, StorageError> {
+    let wanted = serde_json::to_string(statuses).unwrap_or_default();
+    let rows = tx.query(
+        &format!(
+            "SELECT {COLUMNS} FROM knock_requests WHERE ? = '[]' OR status IN \
+             (SELECT value FROM json_each(?)) ORDER BY received_at, request_id"
+        ),
+        &[t(&wanted), t(&wanted)],
+    )?;
+    rows.iter().map(|r| row_of(r)).collect()
+}
+
+/// The verified knock of a request (its welcome secret and KeyPackage),
+/// while kept (`knock_request_secret`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a knock stored as anything but
+/// bytes.
+pub fn secret(tx: &dyn Tx, request_id: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    let rows = tx.query(
+        "SELECT knock FROM knock_requests WHERE request_id = ?",
+        &[t(request_id)],
+    )?;
+    match rows.first().map(|r| &r[0]) {
+        None | Some(SqlValue::Null) => Ok(None),
+        Some(SqlValue::Blob(b)) => Ok(Some(b.clone())),
+        Some(_) => Err(bad("knock_requests.knock")),
+    }
+}
+
+/// The request whose group is `group_id` (`knock_request_for_group`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn for_group(tx: &dyn Tx, group_id: &str) -> Result<Option<KnockRequestRow>, StorageError> {
+    let rows = tx.query(
+        &format!("SELECT {COLUMNS} FROM knock_requests WHERE group_id = ?"),
+        &[t(group_id)],
+    )?;
+    rows.first().map(|r| row_of(r)).transpose()
+}
+
+/// Knocks waiting for a decision on `door_id` (the human's, or a rule's
+/// being carried out), and the open knocks of `identity` on any door of the
+/// listing, including one being approved (`open_knock_counts`): SPEC 6.6.3
+/// allows one per identity, whoever decides it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn open_counts(
+    tx: &dyn Tx,
+    door_id: &str,
+    directory: &str,
+    name: &str,
+    identity: &str,
+) -> Result<(i64, i64), StorageError> {
+    let rows = tx.query(
+        "SELECT COALESCE(SUM(door_id = ? AND status IN ('pending', 'auto', 'checking')), 0), \
+         COALESCE(SUM(identity = ? AND directory = ? AND name = ?), 0) \
+         FROM knock_requests WHERE status IN ('pending', 'auto', 'approving', 'checking')",
+        &[t(door_id), t(identity), t(directory), t(name)],
+    )?;
+    let w = "knock_requests";
+    Ok((int(&rows[0][0], w)?, int(&rows[0][1], w)?))
+}
+
+/// What a decision on a request changes (`decide_knock_request`'s keywords).
+#[derive(Clone, Copy, Debug)]
+pub struct Decision<'a> {
+    /// The states it may move from.
+    pub expect: &'a [&'a str],
+    /// Keep the verified knock.
+    pub keep_secret: bool,
+    /// Keep the knocker's name.
+    pub keep_name: bool,
+    /// The group made for it.
+    pub group_id: Option<&'a str>,
+    /// The group's purpose.
+    pub purpose: Option<&'a str>,
+}
+
+impl Default for Decision<'_> {
+    fn default() -> Self {
+        Self {
+            expect: &["pending"],
+            keep_secret: false,
+            keep_name: false,
+            group_id: None,
+            purpose: None,
+        }
+    }
+}
+
+/// Move a request from one of `decision.expect` to `status`
+/// (`decide_knock_request`). Unless kept, the knock's secret goes, and so
+/// do the knocker's name and note (the note always goes once a decision is
+/// made). `false` if it was in another state: a concurrent decision won.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn decide(
+    tx: &mut dyn Tx,
+    request_id: &str,
+    status: &str,
+    now: i64,
+    decision: &Decision<'_>,
+) -> Result<bool, StorageError> {
+    let expect = serde_json::to_string(decision.expect).unwrap_or_default();
+    let done = tx.execute(
+        "UPDATE knock_requests SET status = ?, decided_at = ?, \
+         knock = CASE WHEN ? THEN knock ELSE NULL END, \
+         display_name = CASE WHEN ? THEN display_name ELSE NULL END, note = NULL, \
+         group_id = COALESCE(?, group_id), purpose = COALESCE(?, purpose) \
+         WHERE request_id = ? AND status IN (SELECT value FROM json_each(?))",
+        &[
+            t(status),
+            SqlValue::Integer(now),
+            SqlValue::Integer(i64::from(decision.keep_secret)),
+            SqlValue::Integer(i64::from(decision.keep_name)),
+            opt_t(decision.group_id),
+            opt_t(decision.purpose),
+            t(request_id),
+            t(&expect),
+        ],
+    )?;
+    Ok(done.changes == 1)
+}
+
+/// A knock that waited for its owner-domain check (`checking`): the
+/// human's (`pending`), or a rule's (`auto`), with what the check found
+/// (`settle_checked_knock`). `false` if it had moved on (lapsed).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn settle_checked(
+    tx: &mut dyn Tx,
+    request_id: &str,
+    status: &str,
+    owner_check: &str,
+    rule: Option<&str>,
+    anchor: Option<&str>,
+    rule_hash: Option<&str>,
+) -> Result<bool, StorageError> {
+    let done = tx.execute(
+        "UPDATE knock_requests SET status = ?, owner_check = ?, rule = ?, anchor = ?, \
+         rule_hash = ? WHERE request_id = ? AND status = 'checking'",
+        &[
+            t(status),
+            t(owner_check),
+            opt_t(rule),
+            opt_t(anchor),
+            opt_t(rule_hash),
+            t(request_id),
+        ],
+    )?;
+    Ok(done.changes == 1)
+}
+
+/// The introduction a rule's decision on this knock used
+/// (`set_knock_intro`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_intro(tx: &mut dyn Tx, request_id: &str, intro_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE knock_requests SET intro_id = ? WHERE request_id = ?",
+        &[t(intro_id), t(request_id)],
+    )
+    .map(drop)
+}
+
+/// A knock a standing rule decided waits for the human instead
+/// (`knock_to_human`). `false` if it wasn't a rule's.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn to_human(tx: &mut dyn Tx, request_id: &str) -> Result<bool, StorageError> {
+    let done = tx.execute(
+        "UPDATE knock_requests SET status = 'pending', rule = NULL, anchor = NULL, \
+         rule_hash = NULL WHERE request_id = ? AND status = 'auto'",
+        &[t(request_id)],
+    )?;
+    Ok(done.changes == 1)
+}
+
+/// Forget requests decided before `before` (`purge_knock_requests`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn purge(tx: &mut dyn Tx, before: i64) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM knock_requests WHERE status NOT IN ('pending', 'auto', 'approving') \
+         AND decided_at < ?",
+        &[SqlValue::Integer(before)],
+    )
+    .map(drop)
+}
+
+/// Mark a knock's approval withdrawn (`reason`), for the check once the
+/// relay takes its Add (`withdraw_knock_approval`). Only a request a rule
+/// is approving (`auto`, `approving`) is marked.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn withdraw_knock_approval(
+    tx: &mut dyn Tx,
+    request_id: &str,
+    reason: &str,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE knock_requests SET rule_hash = ? WHERE request_id = ? \
+         AND status IN ('auto', 'approving')",
+        &[t(&format!("{KNOCK_WITHDRAWN}{reason}")), t(request_id)],
+    )
+    .map(drop)
+}
+
+/// Why a knock's approval was withdrawn, if it was (`knock_withdrawn`).
+#[must_use]
+pub fn knock_withdrawn(row: &KnockRequestRow) -> Option<&str> {
+    row.rule_hash.as_deref()?.strip_prefix(KNOCK_WITHDRAWN)
+}

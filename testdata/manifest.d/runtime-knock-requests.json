@@ -1,0 +1,7 @@
+{
+  "description": "The Python store's knock request calls (agentconnect.store: add_knock_request, knock_request, knock_requests, knock_request_secret, knock_request_for_group, open_knock_counts, decide_knock_request, settle_checked_knock, set_knock_intro, knock_to_human, purge_knock_requests, withdraw_knock_approval, knock_withdrawn), 500 seeded random calls on a copy of the data-directory fixture, each with its answer or the name of the error it raised, and the knock_requests table as stored every 25 calls. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/knock_requests_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
