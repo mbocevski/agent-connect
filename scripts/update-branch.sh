@@ -31,6 +31,11 @@ field() { jq -r "$1" <<<"$pr_json"; }
 [[ "$(field .isCrossRepository)" == "false" ]] || fail "PR #$pr comes from a fork; update it from the fork's checkout"
 branch="$(field .headRefName)"
 base="$(field .baseRefName)"
+# The base's name goes into a shell command the rebase runs (the re-signing
+# step, below): nothing but a plain branch name is put there, and it is
+# refused here, before git is asked anything about it.
+[[ "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$base" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$base" != *..* ]] \
+    || fail "'$remote/$base' is not a name this script puts into a command"
 
 git_dir="$(git rev-parse --git-dir)"
 if [[ -d "$git_dir/rebase-merge" || -d "$git_dir/rebase-apply" ]]; then
@@ -77,10 +82,6 @@ unsigned_commits() {
 # (--empty=drop), as when the PR this branch was stacked on has been
 # squash-merged: kept, it would be an empty commit, which the re-signing step
 # can't amend, and the rebase would stop on it.
-# (The names go into a shell command the rebase runs: nothing but a plain
-# branch name is put there.)
-[[ "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$base" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$base" != *..* ]] \
-    || fail "'$remote/$base' is not a name this script puts into a command"
 resign="git merge-base --is-ancestor HEAD refs/remotes/$remote/$base || git commit --amend --no-edit -S"
 
 if git merge-base --is-ancestor "refs/remotes/$remote/$base" HEAD && [[ -z "$(unsigned_commits)" ]]; then

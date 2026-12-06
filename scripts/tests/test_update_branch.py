@@ -452,28 +452,77 @@ def test_the_resigning_step_never_amends_a_commit_of_the_base() -> None:
     assert "--exec 'git commit --amend" not in text
 
 
-@pytest.mark.parametrize(
-    "base", ["main; touch pwned", "$(touch pwned)", "a..b", "-x", "main main", ""]
-)
-def test_a_base_that_is_no_plain_branch_name_is_refused_before_any_rebase(
-    repo: Env, base: str
-) -> None:
-    env = dict(repo.env)
+def _run_with_base(e: Env, base: str) -> subprocess.CompletedProcess[str]:
+    env = dict(e.env)
     env["FAKE_PR_JSON"] = json.dumps(
         {"state": "OPEN", "headRefName": "feat", "baseRefName": base, "isCrossRepository": False}
     )
-    result = subprocess.run(
-        ["bash", str(SCRIPT), "7"],
-        cwd=repo.work,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    return subprocess.run(
+        ["bash", str(SCRIPT), "7"], cwd=e.work, env=env, capture_output=True, text=True, check=False
     )
-    assert result.returncode != 0
-    assert not (repo.work / "pwned").exists()
-    assert not (repo.work / ".git" / "rebase-merge").exists()
-    assert repo.git("rev-parse", "HEAD") == repo.git("rev-parse", "origin/feat")
+
+
+def _nothing_ran(e: Env) -> None:
+    assert not list(e.work.glob("pwned*"))
+    assert not (e.work / ".git" / "rebase-merge").exists()
+    assert e.git("rev-parse", "HEAD") == e.git("rev-parse", "origin/feat")
+    assert e.git("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "main; touch pwned",
+        "main;touch pwned",
+        "$(touch pwned)",
+        "`touch pwned`",
+        "main||touch${IFS}pwned",
+        "main&&touch${IFS}pwned",
+        "main>pwned",
+        "main\ntouch pwned",
+        "a..b",
+        "main..main",
+        "..",
+        "-x",
+        "main main",
+        "main'",
+        'main"',
+        "",
+    ],
+)
+def test_a_base_that_is_no_plain_branch_name_is_refused_by_name(repo: Env, base: str) -> None:
+    """Refused for what it is, before git is asked anything about it: the name
+    would go into a shell command."""
+    result = _run_with_base(repo, base)
+    assert result.returncode == 1
+    assert f"update-branch: 'origin/{base}' is not a name this script puts into a command" in (
+        result.stderr
+    )
+    _nothing_ran(repo)
+
+
+@pytest.mark.parametrize("base", ["main", "release/0.1.0a8", "feat/a-b_c.d", "v1"])
+def test_a_plain_branch_name_is_not_refused_for_its_name(repo: Env, base: str) -> None:
+    result = _run_with_base(repo, base)
+    assert "is not a name this script puts into a command" not in result.stderr
+
+
+@needs_gpg
+@pytest.mark.parametrize("name", ["b;>pwned", "b||>pwned-too", "b&&>pwned"])
+def test_a_branch_whose_name_is_a_command_never_reaches_the_rebase(repo: Env, name: str) -> None:
+    """Such a branch can exist: git allows these characters in a name. With it
+    as the PR's base and main moved on, the re-signing step would run it."""
+    repo.git("push", "-q", "origin", f"origin/main:refs/heads/{name}")
+    repo.git("switch", "-q", "main")
+    repo.commit("on-the-base.txt")
+    repo.git("push", "-q", "origin", f"main:refs/heads/{name}")
+    repo.git("switch", "-q", "feat")
+    repo.git("fetch", "-q", "origin")
+    assert repo.git("rev-parse", "--verify", f"refs/remotes/origin/{name}")
+    result = _run_with_base(repo, name)
+    assert result.returncode == 1
+    assert "is not a name this script puts into a command" in result.stderr
+    _nothing_ran(repo)
 
 
 @needs_gpg
