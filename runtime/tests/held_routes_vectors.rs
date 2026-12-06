@@ -104,8 +104,8 @@ impl Holding for Engine<'_> {
     // failure to roll back (the rollback test below injects one).
     fn in_transaction(
         &self,
-        body: &mut dyn FnMut() -> Result<Vec<Value>, Failure>,
-    ) -> Result<Vec<Value>, Failure> {
+        body: &mut dyn FnMut() -> Result<Vec<Json>, Failure>,
+    ) -> Result<Vec<Json>, Failure> {
         // A decision another call commits between the route's check and
         // this transaction, as the Python stand-in applies it.
         let decided = std::mem::take(&mut self.world.borrow_mut()["decided_elsewhere"]);
@@ -164,7 +164,7 @@ impl Holding for Engine<'_> {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, Failure> {
+    ) -> Result<Option<Json>, Failure> {
         self.call(json!([
             "record",
             group_id,
@@ -172,14 +172,14 @@ impl Holding for Engine<'_> {
             cause,
             pyjson::dumps(data)
         ]));
-        Ok(Some(json!({ "recorded": cause })))
+        Ok(Some(one("recorded", Json::String(cause.into()))))
     }
 
     fn wake(&self) {
         self.call(json!(["wake"]));
     }
 
-    fn notify<'a>(&'a self, _event: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+    fn notify<'a>(&'a self, _event: &'a Json) -> BoxFuture<'a, Result<(), Failure>> {
         unreachable!("the routes hand their events back")
     }
 }
@@ -258,16 +258,24 @@ impl HeldRoutes for Engine<'_> {
     }
 }
 
-fn answer(r: Result<Value, RouteError>) -> Value {
+fn one(key: &str, value: Json) -> Json {
+    Json::Object(vec![(key.into(), value)])
+}
+
+/// `{"ok": ...}` or `{"error": [code, message]}`, as the Python records it.
+fn answer(r: Result<Json, RouteError>) -> Json {
     match r {
-        Ok(v) => json!({ "ok": v }),
-        Err(RouteError::Refused(e)) => json!({ "error": [e.code, e.message] }),
+        Ok(v) => one("ok", v),
+        Err(RouteError::Refused(e)) => one(
+            "error",
+            Json::Array(vec![Json::String(e.code), Json::String(e.message)]),
+        ),
         Err(RouteError::Failed(f)) => panic!("{f:?}"),
     }
 }
 
 /// Run one step; its answer and the events to notify.
-fn run(h: &Engine<'_>, op: &str, args: &Value, ordered: &Json) -> (Value, Vec<Value>) {
+fn run(h: &Engine<'_>, op: &str, args: &Value, ordered: &Json) -> (Json, Vec<Json>) {
     let digest = HumanDigest::for_tests("human token");
     let human = digest.admit("human token").unwrap();
     let s = |k: &str| args[k].as_str().unwrap().to_owned();
@@ -286,7 +294,7 @@ fn run(h: &Engine<'_>, op: &str, args: &Value, ordered: &Json) -> (Value, Vec<Va
                 inbox_seq: args["inbox_seq"].as_i64(),
                 payload: None,
             };
-            (json!({"ok": null}), held::hold(h, &m).unwrap())
+            (one("ok", Json::Null), held::hold(h, &m).unwrap())
         }
         "hold_out" => {
             let payload = ordered_arg("payload");
@@ -303,11 +311,11 @@ fn run(h: &Engine<'_>, op: &str, args: &Value, ordered: &Json) -> (Value, Vec<Va
                 inbox_seq: None,
                 payload: Some(&payload),
             };
-            (json!({"ok": null}), held::hold(h, &m).unwrap())
+            (one("ok", Json::Null), held::hold(h, &m).unwrap())
         }
         "held_messages" => {
             let direction = args["direction"].as_str();
-            let r = held::held_messages(h, &human, direction).map(Value::from);
+            let r = held::held_messages(h, &human, direction).map(Json::Array);
             (answer(r), Vec::new())
         }
         "held_message" => (
@@ -321,12 +329,12 @@ fn run(h: &Engine<'_>, op: &str, args: &Value, ordered: &Json) -> (Value, Vec<Va
                 held::reject_message(h, &human, &s("hold_id"))
             };
             match r {
-                Ok(done) => (json!({ "ok": done.answer }), done.events),
+                Ok(done) => (one("ok", done.answer), done.events),
                 Err(e) => (answer(Err(e)), Vec::new()),
             }
         }
         "drop_group" => (
-            json!({"ok": null}),
+            one("ok", Json::Null),
             held::drop_group_holds(h, &s("group_id")).unwrap(),
         ),
         other => panic!("unknown op {other}"),
@@ -390,10 +398,12 @@ fn the_held_routes_do_what_the_python_does_step_by_step() {
             let op = step["op"].as_str().unwrap();
             let (result, events) = run(&host, op, &step["args"], &steps_ordered[i]);
             let at = format!("{name} step {i} ({op} {})", step["args"]);
-            assert_eq!(result, step["result"], "{at}: result");
+            // In the Python's key order, as the vectors' text has it.
+            let want = |k: &str| steps_ordered[i].get(k).cloned().unwrap();
+            assert_eq!(result, want("result"), "{at}: result");
             let calls = std::mem::take(&mut *host.calls.borrow_mut());
             assert_eq!(Value::from(calls), step["calls"], "{at}: calls");
-            assert_eq!(Value::from(events), step["events"], "{at}: events");
+            assert_eq!(Json::Array(events), want("events"), "{at}: events");
             assert_eq!(held_rows(&store), rows, "{at}: held rows");
         }
     }

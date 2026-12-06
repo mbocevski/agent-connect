@@ -11,7 +11,7 @@
 //! adapters after the transaction commits.
 
 use agentconnect_core::encoding::b64;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::errors::{ApiError, status_for};
@@ -432,7 +432,7 @@ pub struct ToHold<'a> {
 /// # Errors
 ///
 /// The store's failure, or such a row.
-pub fn hold<H: HeldRoutes + ?Sized>(host: &H, m: &ToHold<'_>) -> Result<Vec<Value>, Failure> {
+pub fn hold<H: HeldRoutes + ?Sized>(host: &H, m: &ToHold<'_>) -> Result<Vec<Json>, Failure> {
     let now = host.now();
     let inner = Value::from(m.inner);
     let item = HeldRow {
@@ -488,23 +488,30 @@ fn python_str(value: &Value) -> String {
     }
 }
 
-/// A held row as the human's listings show it: without its content, where
-/// it waits, or its status.
-fn listed(row: &HeldRow) -> Map<String, Value> {
-    let mut out = Map::new();
-    out.insert("hold_id".into(), json!(row.hold_id));
-    out.insert("group_id".into(), json!(row.group_id));
-    out.insert("direction".into(), json!(row.direction));
-    out.insert("sender".into(), json!(row.sender));
-    out.insert("instance".into(), json!(row.instance));
-    out.insert("msg_id".into(), json!(row.msg_id));
-    out.insert("kind".into(), json!(row.kind));
-    out.insert("size".into(), json!(row.size));
-    out.insert("task_id".into(), json!(row.task_id));
-    out.insert("created_at".into(), json!(row.created_at));
-    out.insert("expires_at".into(), json!(row.expires_at));
-    debug_assert!(HELD_PRIVATE.iter().all(|k| !out.contains_key(*k)));
-    out
+/// A held row as the human's listings show it, in the Python's key order:
+/// without its content, where it waits, or its status.
+fn listed(row: &HeldRow) -> Vec<(String, Json)> {
+    let members: Vec<(&str, Json)> = vec![
+        ("hold_id", row.hold_id.as_str().into()),
+        ("group_id", row.group_id.as_str().into()),
+        ("direction", row.direction.as_str().into()),
+        ("sender", row.sender.as_str().into()),
+        ("instance", row.instance.as_str().into()),
+        ("msg_id", row.msg_id.as_str().into()),
+        ("kind", row.kind.as_str().into()),
+        ("size", row.size.into()),
+        (
+            "task_id",
+            row.task_id.clone().map_or(Json::Null, Json::String),
+        ),
+        ("created_at", row.created_at.into()),
+        ("expires_at", row.expires_at.into()),
+    ];
+    debug_assert!(members.iter().all(|(k, _)| !HELD_PRIVATE.contains(k)));
+    members
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
 }
 
 /// The messages waiting for the human's approval, metadata only; with
@@ -518,13 +525,13 @@ pub fn held_messages<H: HeldRoutes + ?Sized>(
     host: &H,
     _human: &Human<'_>,
     direction: Option<&str>,
-) -> Result<Vec<Value>, RouteError> {
+) -> Result<Vec<Json>, RouteError> {
     let now = host.now();
     Ok(host
         .held_rows()?
         .iter()
         .filter(|r| now < r.expires_at && direction.is_none_or(|d| d == r.direction))
-        .map(|r| Value::Object(listed(r)))
+        .map(|r| Json::Object(listed(r)))
         .collect())
 }
 
@@ -551,29 +558,27 @@ pub fn held_message<H: HeldRoutes + ?Sized>(
     host: &H,
     _human: &Human<'_>,
     hold_id: &str,
-) -> Result<Value, RouteError> {
+) -> Result<Json, RouteError> {
     let item = pending(host, hold_id)?;
     let inner = if item.direction == "out" {
-        item.payload
-            .as_ref()
-            .and_then(|p| p.get("inner"))
-            .map(Value::from)
+        item.payload.as_ref().and_then(|p| p.get("inner")).cloned()
     } else {
         // `int(item["inbox_seq"] or 0)`: row 0, which never exists.
         host.inbox_inner(item.inbox_seq.unwrap_or(0))?
-            .as_ref()
-            .map(Value::from)
     }
-    .filter(Value::is_object)
-    .unwrap_or_else(|| json!({}));
+    .filter(|i| matches!(i, Json::Object(_)))
+    .unwrap_or(Json::Object(Vec::new()));
     let mut out = listed(&item);
-    out.insert("untrusted".into(), json!(item.direction == "in"));
+    out.push(("untrusted".into(), Json::Bool(item.direction == "in")));
     for key in ["to", "addressee", "reply_to"] {
-        out.insert(key.into(), inner.get(key).cloned().unwrap_or(Value::Null));
+        out.push((key.into(), inner.get(key).cloned().unwrap_or(Json::Null)));
     }
-    let body = inner.get("body").filter(|b| b.is_object()).cloned();
-    out.insert("body".into(), body.unwrap_or_else(|| json!({})));
-    Ok(Value::Object(out))
+    let body = inner
+        .get("body")
+        .filter(|b| matches!(b, Json::Object(_)))
+        .cloned();
+    out.push(("body".into(), body.unwrap_or(Json::Object(Vec::new()))));
+    Ok(Json::Object(out))
 }
 
 /// A held message another call decided after this call's check
@@ -594,9 +599,9 @@ fn already_decided<H: HeldRoutes + ?Sized>(host: &H, hold_id: &str) -> Result<Ro
 #[derive(Debug)]
 pub struct Approved {
     /// `{hold_id, group_id, status}`.
-    pub answer: Value,
+    pub answer: Json,
     /// The events, for the adapters.
-    pub events: Vec<Value>,
+    pub events: Vec<Json>,
 }
 
 /// The human releases a held message (`approve_message`): an inbound one
@@ -660,7 +665,11 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
     }
     host.released();
     Ok(Approved {
-        answer: json!({"hold_id": hold_id, "group_id": item.group_id, "status": "approved"}),
+        answer: crate::json_object! {
+            "hold_id": hold_id,
+            "group_id": item.group_id.as_str(),
+            "status": "approved",
+        },
         events,
     })
 }
@@ -688,7 +697,11 @@ pub fn reject_message<H: HeldRoutes + ?Sized>(
         return Err(already_decided(host, hold_id)?);
     }
     Ok(Approved {
-        answer: json!({"hold_id": hold_id, "group_id": item.group_id, "status": "rejected"}),
+        answer: crate::json_object! {
+            "hold_id": hold_id,
+            "group_id": item.group_id.as_str(),
+            "status": "rejected",
+        },
         events,
     })
 }
@@ -703,7 +716,7 @@ pub fn reject_message<H: HeldRoutes + ?Sized>(
 pub fn drop_group_holds<H: HeldRoutes + ?Sized>(
     host: &H,
     group_id: &str,
-) -> Result<Vec<Value>, Failure> {
+) -> Result<Vec<Json>, Failure> {
     let mut events = Vec::new();
     for item in host.held_items()? {
         if item.group_id == group_id {

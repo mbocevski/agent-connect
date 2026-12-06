@@ -3,11 +3,12 @@
 //! overrides, and a change to them. Only the human changes a setting: each
 //! route takes a [`Human`], and nothing a peer sends reaches them.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::errors::{ApiError, status_for};
 use crate::inbound::Failure;
-use crate::policy::{apply_changes, check_changes};
+use crate::policy::{KNOBS, apply_changes, check_changes};
+use crate::pyjson::Json;
 use crate::tokens::Human;
 
 /// What the safety routes need from the runtime.
@@ -70,12 +71,25 @@ fn active<H: SafetyHost + ?Sized>(host: &H, group_id: &str) -> Result<(), Safety
     }
 }
 
-fn shown<H: SafetyHost + ?Sized>(host: &H, group_id: &str) -> Result<Value, SafetyError> {
-    Ok(json!({
+/// The settings in the Python's order (`Settings.as_json`): every knob in
+/// [`KNOBS`]' order, then `senders`.
+fn ordered(settings: &Map<String, Value>) -> Json {
+    let names = KNOBS.iter().map(|k| k.name).chain(["senders"]);
+    Json::Object(
+        names
+            .filter_map(|name| settings.get(name).map(|v| (name.to_owned(), Json::from(v))))
+            .collect(),
+    )
+}
+
+/// What the routes answer, in the Python's key order.
+fn shown<H: SafetyHost + ?Sized>(host: &H, group_id: &str) -> Result<Json, SafetyError> {
+    let overrides = Value::Object(host.overrides(group_id)?);
+    Ok(crate::json_object! {
         "group_id": group_id,
-        "settings": host.settings(group_id)?,
-        "overrides": host.overrides(group_id)?,
-    }))
+        "settings": ordered(&host.settings(group_id)?),
+        "overrides": Json::from(&overrides),
+    })
 }
 
 /// A group's settings in force and its overrides (`safety_settings`).
@@ -87,7 +101,7 @@ pub fn safety_settings<H: SafetyHost + ?Sized>(
     host: &H,
     _human: &Human<'_>,
     group_id: &str,
-) -> Result<Value, SafetyError> {
+) -> Result<Json, SafetyError> {
     active(host, group_id)?;
     shown(host, group_id)
 }
@@ -106,7 +120,7 @@ pub fn update_safety<H: SafetyHost + ?Sized>(
     group_id: &str,
     changes: &Map<String, Value>,
     sender: Option<&str>,
-) -> Result<Value, SafetyError> {
+) -> Result<Json, SafetyError> {
     active(host, group_id)?;
     let checked =
         check_changes(changes, sender.is_some(), true).map_err(|e| refused("bad_request", e.0))?;

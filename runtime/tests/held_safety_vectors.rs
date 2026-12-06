@@ -12,6 +12,7 @@ use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::inbound::{Failure, Kind};
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue};
 use agentconnect_runtime::policy::Settings;
+use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::safety::{self, SafetyError, SafetyHost};
 use agentconnect_runtime::store::{Store, policy};
 use agentconnect_runtime::tokens::HumanDigest;
@@ -101,10 +102,16 @@ fn rows(store: &Store<SqlCipherStorage>) -> Value {
 
 #[test]
 fn the_safety_routes_do_what_the_python_does_call_by_call() {
-    let v: Value = serde_json::from_str(
-        &std::fs::read_to_string(testdata("runtime-held-safety.json")).unwrap(),
-    )
-    .unwrap();
+    let text = std::fs::read_to_string(testdata("runtime-held-safety.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    // The answers in the Python's key order, as the vectors' text has them.
+    let Some(Json::Array(ordered)) = pyjson::loads(text.as_bytes(), 64)
+        .unwrap()
+        .get("steps")
+        .cloned()
+    else {
+        panic!("no steps");
+    };
     let groups = &v["world"][0]["groups"];
     let (_dir, store) = open();
     let host = Host {
@@ -125,11 +132,15 @@ fn the_safety_routes_do_what_the_python_does_call_by_call() {
             safety::update_safety(&host, &human, group, changes, args["sender"].as_str())
         };
         let result = match r {
-            Ok(v) => json!({ "ok": v }),
-            Err(SafetyError::Refused(e)) => json!({ "error": [e.code, e.message] }),
+            Ok(v) => Json::Object(vec![("ok".into(), v)]),
+            Err(SafetyError::Refused(e)) => Json::Object(vec![(
+                "error".into(),
+                Json::Array(vec![Json::String(e.code), Json::String(e.message)]),
+            )]),
             Err(SafetyError::Failed(f)) => panic!("{f:?}"),
         };
-        assert_eq!(result, step["result"], "step {i} ({args}): result");
+        let want = ordered[i].get("result").cloned().unwrap();
+        assert_eq!(result, want, "step {i} ({args}): result");
         assert_eq!(rows(&store), step["rows"], "step {i}: rows");
     }
 }
