@@ -2,9 +2,9 @@
 //! (MAR-389, N3b; `Engine._apply`, `_effects`, ADR-004): the host of
 //! [`effects::effects`] over that transaction.
 //!
-//! The effects are recorded in one transaction of the runtime database,
-//! inside an after-commit scope ([`after_commit::transaction`]): what any
-//! piece defers runs only once it commits, and is dropped if it rolls back.
+//! The effects are recorded in one transaction of the runtime database
+//! ([`Node::transact`]): what any piece defers runs only once it commits,
+//! and is dropped if it rolls back.
 //! The effects must not suspend (they touch the store and the core and emit
 //! events, which are batched), so they are polled once inside the
 //! transaction; one that suspends rolls it back (`_run_to_end`,
@@ -21,7 +21,6 @@
 //! and what a commit, a removal or a leave proposal does to the groups
 //! (porter2).
 
-use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -29,20 +28,17 @@ use std::task::{Context, Poll, Waker};
 use serde_json::Value;
 
 use super::Node;
-use super::events::{flags, hidden, restricted};
-use super::inbound::{not_ported, storage};
-use crate::after_commit;
+use super::inbound::not_ported;
+use super::tx::InTx;
 use crate::commit::own_confirmed_key;
 use crate::effects::{self, Effects};
-use crate::emit::{self, Recording};
 use crate::envelope;
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::make::Made;
-use crate::platform::{Storage, StorageError, Timer, Transport, Tx};
+use crate::platform::{Timer, Transport};
 use crate::policy::Decision;
 use crate::pyjson::Json;
-use crate::settle;
-use crate::store::{events, inbox, kv, membership};
+use crate::store::{inbox, kv, membership};
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -66,80 +62,14 @@ fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
 }
 
 /// One message's effects, over the transaction recording them.
-struct Applying<'a, T: Transport + 'static, M: Timer + 'static> {
-    node: &'a Node<T, M>,
-    tx: RefCell<&'a mut dyn Tx>,
+struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
+    t: &'a InTx<'t, T, M>,
     group_id: &'a str,
     sender: &'a str,
     msg_id: &'a str,
-    now: i64,
-    /// The events raised, for the events worker once the transaction commits.
-    batch: RefCell<Vec<emit::Event>>,
-    /// Whether to wake the delivery workers once it commits.
-    wake: Cell<bool>,
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, T, M> {
-    fn stored<R>(
-        &self,
-        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
-    ) -> Result<R, Failure> {
-        let mut tx = self.tx.borrow_mut();
-        f(&mut **tx).map_err(storage)
-    }
-}
-
-impl<T: Transport + 'static, M: Timer + 'static> Recording for Applying<'_, T, M> {
-    fn now(&self) -> i64 {
-        self.now
-    }
-
-    fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
-        let Some(group_id) = group_id else {
-            return Ok(false);
-        };
-        Ok(hidden(self.stored(|tx| flags(tx, group_id))?))
-    }
-
-    fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
-        Ok(restricted(self.stored(|tx| flags(tx, group_id))?))
-    }
-
-    fn add_event(
-        &self,
-        group_id: Option<&str>,
-        kind: &str,
-        data: &Json,
-        now: i64,
-        event_id: &str,
-        agent: bool,
-        restricted: bool,
-    ) -> Result<bool, Failure> {
-        self.stored(|tx| events::add(tx, group_id, kind, data, now, event_id, agent, restricted))
-    }
-
-    fn event_notified(&self, event_id: &str) -> Result<bool, Failure> {
-        self.stored(|tx| events::notified(tx, event_id))
-    }
-
-    fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
-        self.stored(|tx| events::agent_visible(tx, event_id))
-    }
-
-    fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
-        self.stored(|tx| events::mark_notified(tx, event_id))
-    }
-
-    fn wake_events(&self) {
-        Recording::wake_events(self.node);
-    }
-
-    fn pulse(&self) {
-        Recording::pulse(self.node);
-    }
-}
-
-impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, T, M> {
+impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T, M> {
     fn record(
         &self,
         state: &str,
@@ -147,14 +77,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, T, M> 
         hop: Option<u64>,
     ) -> Result<(), Failure> {
         let hop = hop.and_then(|h| i64::try_from(h).ok());
-        self.stored(|tx| {
+        let now = self.t.now_secs();
+        self.t.stored(|tx| {
             inbox::record(
                 tx,
                 self.sender,
                 self.msg_id,
                 Some(self.group_id),
                 state,
-                self.now,
+                now,
                 delivery,
                 hop,
             )
@@ -162,15 +93,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, T, M> 
     }
 
     fn emit<'a>(&'a self, kind: &'a str, data: Json) -> BoxFuture<'a, Result<(), Failure>> {
-        let mut batch = self.batch.borrow_mut();
-        ready(
-            self.node
-                .emit_batched(self, Some(self.group_id), kind, &data, &mut batch),
-        )
+        ready(self.t.emit(Some(self.group_id), kind, &data))
     }
 
     fn bump_messages(&self) -> Result<(), Failure> {
-        self.stored(|tx| membership::bump_messages(tx, self.group_id))
+        self.t
+            .stored(|tx| membership::bump_messages(tx, self.group_id))
     }
 
     /// The fork watch (`forks.heard`): porter3.
@@ -232,18 +160,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, T, M> 
     }
 
     fn defer_wake(&self) {
-        self.wake.set(true);
+        self.t.wake_delivery();
     }
 
     /// `close_pending/{group}` is the message's id until the human answers.
     fn close_pending(&self) -> Result<(), Failure> {
         let key = format!("close_pending/{}", self.group_id);
-        self.stored(|tx| kv::set(tx, &key, self.msg_id))
+        self.t.stored(|tx| kv::set(tx, &key, self.msg_id))
     }
 
     fn own_confirmed(&self) -> Result<(), Failure> {
         let key = own_confirmed_key(self.group_id);
-        self.stored(|tx| kv::set(tx, &key, self.msg_id))
+        self.t.stored(|tx| kv::set(tx, &key, self.msg_id))
     }
 
     /// What a commit does to the group: porter2.
@@ -262,75 +190,38 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, T, M> 
     }
 }
 
-/// Why a transaction rolled back: the effects' own failure, else the store.
-fn rolled_back(failure: Option<Failure>, error: &StorageError) -> Failure {
-    failure.unwrap_or_else(|| storage(error))
-}
-
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// `_apply` of a message's effects: `body` over the transaction, under
-    /// the message's `/apply` scope; the state it recorded, and what it
-    /// deferred handed on once it committed.
+    /// `_apply` of a message's effects: `body` in one transaction, under
+    /// the message's `/apply` scope; `None` from it (the effects would
+    /// suspend) rolls it back (`BodySuspendedError`).
     fn apply(
         &self,
         path: &str,
         env: &Value,
-        body: impl FnOnce(&Applying<'_, T, M>) -> Option<Result<String, Failure>>,
+        body: impl FnOnce(&Applying<'_, '_, T, M>) -> Option<Result<String, Failure>>,
     ) -> Result<String, Failure> {
-        let databases = self.databases().ok_or_else(|| storage("stopped"))?;
         let (group_id, sender, msg_id) = (
             text(env, "group_id"),
             text(env, "sender"),
             text(env, "msg_id"),
         );
         let scope = format!("{}/apply", envelope::journal_key(sender, msg_id));
-        let failed = Cell::new(None);
-        let (batch, wake) = (RefCell::new(Vec::new()), Cell::new(false));
-        let saved = self.enter_scope(&scope);
-        let done = after_commit::transaction(|| {
-            databases.store().transaction(|tx| {
-                let applying = Applying {
-                    node: self,
-                    tx: RefCell::new(tx),
-                    group_id,
-                    sender,
-                    msg_id,
-                    now: self.now_secs(),
-                    batch: RefCell::new(Vec::new()),
-                    wake: Cell::new(false),
-                };
-                let outcome = body(&applying);
-                batch.replace(applying.batch.take());
-                wake.set(applying.wake.get());
-                match outcome {
-                    Some(Ok(state)) => Ok(state),
-                    Some(Err(failure)) => {
-                        failed.set(Some(failure));
-                        Err(StorageError::Backend("rolled back".into()))
-                    }
-                    None => {
-                        tracing::error!(path, "transaction_body_suspended");
-                        failed.set(Some(Failure {
-                            kind: Kind::Fails,
-                            group_id: Some(group_id.to_owned()),
-                            reason: "BodySuspendedError".into(),
-                        }));
-                        Err(StorageError::Backend("suspended".into()))
-                    }
-                }
+        self.transact(Some(&scope), |t| {
+            let applying = Applying {
+                t,
+                group_id,
+                sender,
+                msg_id,
+            };
+            body(&applying).unwrap_or_else(|| {
+                tracing::error!(path, "transaction_body_suspended");
+                Err(Failure {
+                    kind: Kind::Fails,
+                    group_id: Some(group_id.to_owned()),
+                    reason: "BodySuspendedError".into(),
+                })
             })
-        });
-        self.leave_scope(saved);
-        let state = done.map_err(|e| rolled_back(failed.take(), &e))?;
-        // Committed: the adapters hear about its events, and the delivery
-        // workers wake.
-        for event in batch.take() {
-            emit::queue(self, &event)?;
-        }
-        if wake.get() {
-            settle::Settle::wake_delivery(self);
-        }
-        Ok(state)
+        })
     }
 
     /// A message's effects (`_effects`) in one transaction (`_apply`).
@@ -371,8 +262,10 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+    use crate::emit;
     use crate::identity::Seeded;
     use crate::node::Options;
+    use crate::platform::Storage as _;
     use crate::platform::{
         Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, SqlValue, TokioTimer,
     };
