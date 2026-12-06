@@ -369,3 +369,36 @@ fn a_private_file_cannot_be_made_where_a_directory_is() {
     let dir = tempfile::tempdir().unwrap();
     assert!(private_file(dir.path()).is_err());
 }
+
+fn busy_timeout(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// The checkpoint never waits, and the connection's busy timeout is back
+/// however it ends: left at 0, every write under contention would fail at
+/// once.
+#[test]
+fn without_waiting_restores_the_busy_timeout_however_it_ends() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .unwrap();
+    let seen = without_waiting(&conn, |c| {
+        c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+    })
+    .unwrap();
+    assert_eq!(seen, 0);
+    assert_eq!(busy_timeout(&conn), 5000);
+    // It fails.
+    let failed = without_waiting(&conn, |c| {
+        c.query_row("NOT SQL", [], |r| r.get::<_, i64>(0))
+    });
+    assert!(matches!(failed, Err(StorageError::Backend(_))));
+    assert_eq!(busy_timeout(&conn), 5000);
+    // It panics.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = without_waiting(&conn, |_| -> rusqlite::Result<()> { panic!("injected") });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(busy_timeout(&conn), 5000);
+}

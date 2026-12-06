@@ -9,7 +9,7 @@
 #[cfg(feature = "native")]
 use std::path::Path;
 #[cfg(feature = "sqlite")]
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 #[cfg(feature = "sqlite")]
 use agentconnect_core::DbKey;
@@ -163,6 +163,35 @@ impl Sql {
     }
 }
 
+/// Run `f` on `conn` with its busy timeout at 0, so it never waits for
+/// another connection, and the timeout as it was after: restored however
+/// `f` ends (an error, a panic). Left at 0, every write under contention
+/// would fail at once.
+#[cfg(feature = "sqlite")]
+fn without_waiting<R>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<R>,
+) -> Result<R, StorageError> {
+    /// Puts the busy timeout back when dropped.
+    struct Restore<'c>(&'c Connection, std::time::Duration);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            // Setting a timeout only stores it: it doesn't fail.
+            let _ = self.0.busy_timeout(self.1);
+        }
+    }
+
+    let millis: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .map_err(backend)?;
+    let before = std::time::Duration::from_millis(u64::try_from(millis).unwrap_or_default());
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(backend)?;
+    let _restore = Restore(conn, before);
+    f(conn).map_err(backend)
+}
+
 /// [`Storage`] in memory, for tests: an unencrypted SQLite database that
 /// never touches the disk.
 #[cfg(feature = "sqlite")]
@@ -284,6 +313,33 @@ impl SqlCipherStorage {
         Ok(Self {
             sql: Sql::new(conn),
         })
+    }
+
+    /// Empty the write-ahead log (`wal_checkpoint(TRUNCATE)`, as
+    /// `Store.checkpoint` does), so what the store deleted, overwritten in
+    /// the database (`secure_delete`), doesn't stay in the `-wal` file
+    /// either. Whether it did. It never waits: another connection reading or
+    /// writing makes it give up at once (`false`) rather than hold this one
+    /// for the busy timeout; the next pass tries again. A database without a
+    /// write-ahead log (the browser's) has nothing to empty. Called while
+    /// the connection is in use (inside a transaction of this store, on
+    /// this thread or another) it doesn't wait for it either: `false`, as
+    /// the Python's does inside a transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`] if SQLite fails.
+    pub fn checkpoint(&self) -> Result<bool, StorageError> {
+        let conn = match self.sql.conn.try_lock() {
+            Ok(conn) => conn,
+            // As `lock`: the transaction that panicked rolled back.
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+        };
+        let busy: i64 = without_waiting(&conn, |c| {
+            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        })?;
+        Ok(busy == 0)
     }
 
     /// Opens the database at `path` under `key`, creating it first if it is
