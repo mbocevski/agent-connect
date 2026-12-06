@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlValue, Storage as _, Tx};
-use agentconnect_runtime::store::policy::{self, AuditRow, Keep};
+use agentconnect_runtime::store::policy::{self, AuditKeep, AuditRow};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -120,8 +120,8 @@ fn the_audit_log_is_the_pythons_after_every_row() {
         }
         let store = DataDir::open(dir.path(), &keys).unwrap().daemon;
         let limit = |k: &str| run["limits"][k].as_i64();
-        let keep = Keep {
-            all: limit("keep"),
+        let keep = AuditKeep {
+            total: limit("keep"),
             group: limit("keep_group"),
             sender: limit("keep_sender"),
         };

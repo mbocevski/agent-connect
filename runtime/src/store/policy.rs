@@ -121,9 +121,9 @@ pub struct AuditRow<'a> {
 /// How many audit rows to keep (`audit_add`'s `keep`, `keep_group` and
 /// `keep_sender`); `None` trims nothing that way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Keep {
+pub struct AuditKeep {
     /// Of a class, in all.
-    pub all: Option<i64>,
+    pub total: Option<i64>,
     /// Of a class, in a group.
     pub group: Option<i64>,
     /// From a sender in a group: of a class, or of a security decision.
@@ -219,13 +219,13 @@ pub fn water_level(counts: &[i64], target: i64) -> Vec<i64> {
 /// * `drop` and `routine` rows keep the newest `keep.sender` of their class
 ///   from a sender in a group.
 /// * `drop`, `routine` and `decision` rows each keep `keep.group` in a
-///   group, the senders holding the most giving way first, and `keep.all`
+///   group, the senders holding the most giving way first, and `keep.total`
 ///   in all.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn audit_add(tx: &mut dyn Tx, row: &AuditRow<'_>, keep: Keep) -> Result<(), StorageError> {
+pub fn audit_add(tx: &mut dyn Tx, row: &AuditRow<'_>, keep: AuditKeep) -> Result<(), StorageError> {
     let class = audit_class(row.group_id, row.decision, row.kind, row.reason);
     tx.execute(
         "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, decision, \
@@ -262,7 +262,7 @@ pub fn audit_add(tx: &mut dyn Tx, row: &AuditRow<'_>, keep: Keep) -> Result<(), 
     if let Some(n) = keep.group {
         trim_fairly(tx, row.group_id, class, n)?;
     }
-    if let Some(n) = keep.all {
+    if let Some(n) = keep.total {
         trim_audit(tx, class, n)?;
     }
     Ok(())
