@@ -5,9 +5,11 @@ use serde_json::Value;
 
 use crate::errors::ApiError;
 use crate::introductions::{self, Asker};
+use crate::listing::plan::withdrawable;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::rules::{self, DisableOptions, connections, revoke};
+use crate::store::listings;
 use crate::store::trust::{self as store, RuleRow};
 use crate::tokens::Human;
 
@@ -114,7 +116,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             (answer, host.seam())
         })?;
-        if disabled.withdraw_listing.is_some() {
+        let mut rule = disabled.rule;
+        let Some((directory, name)) = disabled.withdraw_listing else {
+            return Ok(Json::from(&rule));
+        };
+        // `_withdraw`: this daemon's withdrawable listing, if it is the open
+        // rule's, is withdrawn; anything else is no withdrawal (`None`).
+        let listings = self.api_tx(|tx| listings::all(tx))?;
+        let ours = withdrawable(&listings)
+            .is_some_and(|row| row.directory == directory && row.name == name);
+        if ours {
             tracing::warn!(port = LISTING, "api_not_ported");
             return Err(ApiError::new(
                 501,
@@ -123,11 +134,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                  listing isn't ported to this runtime yet",
             ));
         }
-        let mut rule = disabled.rule;
-        if options.withdraw_listing {
-            // Not this daemon's listing to withdraw (`_withdraw`'s `None`).
-            rule["withdrawal"] = Value::Null;
-        }
+        rule["withdrawal"] = Value::Null;
         Ok(Json::from(&rule))
     }
 

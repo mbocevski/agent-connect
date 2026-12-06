@@ -334,3 +334,249 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
     );
     node.stop().await;
 }
+
+fn run_sql(node: &Native, statements: &[(&str, Vec<SqlValue>)]) {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            for (sql, params) in statements {
+                tx.execute(sql, params)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn txt(s: &str) -> SqlValue {
+    SqlValue::Text(s.to_owned())
+}
+
+const START: i64 = 1_735_689_600;
+const PEER: &str = "ac:v0:apybwpSls8gO1BsjpcNkCLoX5Nx98dh75roPuPef7Rg";
+const RULE_CAPS: &str =
+    r#"{"lifetime_secs": null, "new_per_day": 20, "new_per_hour": 10, "open_at_once": 50}"#;
+
+/// A rule as the store keeps it.
+fn rule_row(name: &str, kind: &str, fields: &str) -> (&'static str, Vec<SqlValue>) {
+    (
+        "INSERT INTO trust_rules VALUES (?, ?, 1, ?, ?, ?, 'standard', NULL, ?)",
+        vec![
+            txt(name),
+            txt(kind),
+            SqlValue::Integer(START),
+            SqlValue::Integer(START),
+            txt(RULE_CAPS),
+            txt(fields),
+        ],
+    )
+}
+
+/// A connection the pinned rule made by a knock, into the fixture's group.
+fn connection(group: &str, ending: Option<&str>) -> Vec<(&'static str, Vec<SqlValue>)> {
+    vec![
+        (
+            "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, 'member', ?)",
+            vec![
+                txt(group),
+                txt(PEER),
+                txt(r#"[{"instance_id": "5e1f0c2a9d3b7e64", "mailbox_id": "mb-peer"}]"#),
+            ],
+        ),
+        (
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, mailbox_id, ending, instances) \
+             VALUES (?, ?, 'pinned', 'pin', 'knock', 'req-peer', 'h1', ?, 'mb-peer', ?, ?)",
+            vec![
+                txt(group),
+                txt(PEER),
+                SqlValue::Integer(START),
+                ending.map_or(SqlValue::Null, txt),
+                ending.map_or(SqlValue::Null, |_| txt(r#"["5e1f0c2a9d3b7e64"]"#)),
+            ],
+        ),
+    ]
+}
+
+fn opened_with_rules() -> (tempfile::TempDir, Native, String, String) {
+    let (dir, node, human) = open();
+    node.set_isolation(Isolation {
+        rules_active: true,
+        serves_restricted: false,
+    })
+    .unwrap();
+    let group = json_file("data-dir.json")["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (dir, node, human, group)
+}
+
+/// `route` answers `501 not_ported` naming `port`, and leaves every table
+/// as it was.
+fn rolls_back(node: &Native, port: &str, route: impl FnOnce() -> Result<Json, ApiError>) {
+    let before = store_tables(node);
+    let e = route().expect_err("the seam refuses");
+    assert_eq!((e.status, e.code.as_str()), (501, "not_ported"), "{e:?}");
+    assert_eq!(e.message, port);
+    assert_eq!(store_tables(node), before, "nothing kept");
+}
+
+macro_rules! human {
+    ($node:expr, $token:expr) => {{
+        let presented = Presented::new($token.clone());
+        let access = Access {
+            human: true,
+            restricted: false,
+        };
+        let peer = Peer {
+            restricted_socket: false,
+            human_allowed: true,
+            restricted_allowed: false,
+        };
+        (presented, access, peer)
+    }};
+}
+
+/// Removing a rule fails a knock it decided whose Add isn't built yet: the
+/// knock service's work, so the route waits for it.
+#[tokio::test]
+async fn a_knock_to_fail_rolls_the_rule_route_back() {
+    let (_dir, node, token, _group) = opened_with_rules();
+    run_sql(
+        &node,
+        &[
+            rule_row("pinned", "pinned", r#"{"entries": []}"#),
+            (
+                "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, \
+                 identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, rule) \
+                 VALUES ('req-k', 'knock-k', 'door', 'directory.example.org', 'n', ?, 'mb-k', \
+                 'kp', ?, ?, ?, 'auto', 'pinned')",
+                vec![
+                    txt(PEER),
+                    SqlValue::Integer(START),
+                    SqlValue::Integer(START + 600),
+                    SqlValue::Integer(START),
+                ],
+            ),
+        ],
+    );
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    rolls_back(&node, "knocks: porter", || {
+        node.trust_rule_remove(&human, "pinned")
+    });
+    node.stop().await;
+}
+
+/// Revoking ends a connection whose group has a delivery waiting for an
+/// adapter: dropping the sender's is the delivery path's.
+#[tokio::test]
+async fn a_delivery_waiting_rolls_the_revoke_back() {
+    let (_dir, node, token, group) = opened_with_rules();
+    let mut setup = vec![rule_row("pinned", "pinned", r#"{"entries": []}"#)];
+    setup.extend(connection(&group, None));
+    setup.push((
+        "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
+         VALUES (?, 'm1', ?, '{}', 'pending', ?)",
+        vec![txt(PEER), txt(&group), SqlValue::Integer(START)],
+    ));
+    run_sql(&node, &setup);
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    rolls_back(&node, "deliveries: porter2", || {
+        node.trust_revoke(&human, &group, None, false, false)
+    });
+    node.stop().await;
+}
+
+/// Abandoning the group's last ending connection releases a card a hold
+/// kept back: sending it is the send path's.
+#[tokio::test]
+async fn a_held_card_rolls_the_abandon_back() {
+    let (_dir, node, token, group) = opened_with_rules();
+    let mut setup = vec![rule_row("pinned", "pinned", r#"{"entries": []}"#)];
+    setup.extend(connection(&group, Some("revoked")));
+    setup.push((
+        "INSERT INTO kv (key, value) VALUES (?, '1')",
+        vec![txt(&format!("card_held/{group}"))],
+    ));
+    run_sql(&node, &setup);
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    rolls_back(&node, "agent card: porter2", || {
+        node.trust_revoke(&human, &group, None, false, true)
+    });
+    node.stop().await;
+}
+
+/// Disabling an open rule with its listing withdrawn: the rule stops, and
+/// where the listing is this daemon's the answer says it is still published;
+/// where it isn't, there is no withdrawal.
+#[tokio::test]
+async fn a_listing_to_withdraw_is_refused_once_the_rule_is_off() {
+    let (_dir, node, token, _group) = opened_with_rules();
+    let door = r#"{"directory": "directory.example.org", "name": "door"}"#;
+    run_sql(&node, &[rule_row("door", "open", door)]);
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let withdraw = DisableOptions {
+        end_connections: false,
+        withdraw_listing: true,
+        withdraw: false,
+    };
+    let enabled = |node: &Native| {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query("SELECT enabled FROM trust_rules WHERE name = 'door'", &[]))
+            .unwrap()[0][0]
+            .clone()
+    };
+    // No listing of this daemon's: disabled, and no withdrawal.
+    let answer = Value::from(&node.trust_rule_disable(&human, "door", withdraw).unwrap());
+    assert_eq!(answer["enabled"], json!(false));
+    assert_eq!(answer["withdrawal"], Value::Null);
+    // Its listing published here: still disabled, and said to be published.
+    let listing_token = b64(&Rng::for_test("node-api-trust/listing")
+        .array::<16>()
+        .unwrap());
+    run_sql(
+        &node,
+        &[
+            (
+                "UPDATE trust_rules SET enabled = 1 WHERE name = 'door'",
+                vec![],
+            ),
+            (
+                "INSERT INTO listings (directory, name, state, content, token, \
+                 token_expires_at, created_at, updated_at) \
+                 VALUES ('directory.example.org', 'door', 'published', '{}', ?, ?, ?, ?)",
+                vec![
+                    txt(&listing_token),
+                    SqlValue::Integer(START + 86_400),
+                    SqlValue::Integer(START),
+                    SqlValue::Integer(START),
+                ],
+            ),
+        ],
+    );
+    let e = node
+        .trust_rule_disable(&human, "door", withdraw)
+        .expect_err("the withdrawal isn't ported");
+    assert_eq!((e.status, e.code.as_str()), (501, "not_ported"));
+    assert!(
+        e.message.contains("disabled") && e.message.contains("still published"),
+        "{e:?}"
+    );
+    assert_eq!(enabled(&node), SqlValue::Integer(0), "the rule is off");
+    node.stop().await;
+}
