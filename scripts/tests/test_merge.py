@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -575,3 +576,59 @@ def test_a_pr_into_another_base_never_gets_as_far_as_a_merge_or_a_delete(tmp_pat
     assert result.returncode != 0
     assert "targets release, not main" in result.stderr
     assert _calls(tmp_path) == ""
+
+
+# -- the function that deletes the branch, on its own ---------------------------------
+
+
+def _delete_merged_branch(tmp_path: Path, head: str, base: str, *, fork: bool = False) -> str:
+    """Run `delete_merged_branch` as the script defines it, with the PR's fields
+    given and `gh` standing in: what it asked GitHub to delete, if anything.
+
+    The script refuses a PR whose base isn't main before it gets here, so the
+    checks on the base can only be reached this way."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    match = re.search(r"^delete_merged_branch\(\) \{\n.*?^\}\n", text, flags=re.M | re.S)
+    assert match is not None
+    log = tmp_path / "gh.log"
+    program = (
+        "set -euo pipefail\n"
+        'field() { case "$1" in\n'
+        '  .headRefName) printf "%s\\n" "$HEAD_NAME" ;;\n'
+        '  .baseRefName) printf "%s\\n" "$BASE_NAME" ;;\n'
+        '  .isCrossRepository) printf "%s\\n" "$FORK" ;;\n'
+        "  *) exit 97 ;;\n"
+        "esac; }\n"
+        'gh() { printf "%s\\n" "$*" >>"$GH_LOG"; }\n' + match.group(0) + "delete_merged_branch\n"
+    )
+    env = {
+        **os.environ,
+        "HEAD_NAME": head,
+        "BASE_NAME": base,
+        "FORK": "true" if fork else "false",
+        "GH_LOG": str(log),
+    }
+    done = subprocess.run(
+        ["bash", "-c", program], env=env, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    return log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+def test_on_its_own_the_function_deletes_an_ordinary_branch(tmp_path: Path) -> None:
+    asked = _delete_merged_branch(tmp_path, "feat/x", "release")
+    assert asked == "api -X DELETE repos/{owner}/{repo}/git/refs/heads/feat/x\n"
+
+
+def test_the_base_branch_is_never_deleted_whatever_it_is_called(tmp_path: Path) -> None:
+    """Head and base both `release`: the check on main says nothing here."""
+    assert _delete_merged_branch(tmp_path, "release", "release") == ""
+
+
+def test_main_is_never_deleted_even_when_it_isnt_the_base(tmp_path: Path) -> None:
+    """Head `main` into base `release`: the check on the base says nothing here."""
+    assert _delete_merged_branch(tmp_path, "main", "release") == ""
+
+
+def test_on_its_own_the_function_leaves_a_forks_branch(tmp_path: Path) -> None:
+    assert _delete_merged_branch(tmp_path, "feat/x", "main", fork=True) == ""

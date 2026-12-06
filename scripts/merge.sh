@@ -300,9 +300,11 @@ delete_merged_branch() {
     [[ "$(field .isCrossRepository)" == "false" ]] || return 0
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$name" != *..* && "$name" != refs/* ]] || return 0
     [[ "$name" != */ && "$name" != *//* ]] || return 0
-    # The base is main by here (any other is refused above), so main is the one
-    # branch name to keep out.
+    # Never main, and never the PR's base. The base is main by here (any other is
+    # refused above), so the second is a second lock on the same door: it holds
+    # if that refusal ever changes.
     [[ "$name" != "null" && "$name" != "main" ]] || return 0
+    [[ "$name" != "$(field .baseRefName)" ]] || return 0
     gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$name" >/dev/null 2>&1 \
         || echo "merge: the branch $name was not deleted on GitHub (GitHub may have deleted it already)"
 }
