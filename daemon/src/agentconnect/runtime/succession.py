@@ -164,7 +164,7 @@ class SuccessionService:
             reason=f"for={vote['new_owner']}",
         )
         LOG.info("succession_vote_received")
-        self._on_quorum_change(group_id, own=False)
+        self._on_quorum_change(group_id, own=None)
 
     def _check(self, gid: bytes, data: bytes) -> dict[str, Any]:
         raw, _ = self._policy(gid)
@@ -220,9 +220,12 @@ class SuccessionService:
             out.append(row)
         return out
 
-    def quorum(self, group_id: str) -> list[dict[str, Any]] | None:
+    def quorum(
+        self, group_id: str, pair: tuple[str, str] | None = None
+    ) -> list[dict[str, Any]] | None:
         """The valid votes of the pair that reached the quorum, or ``None``.
-        Votes for different new owners count separately."""
+        Votes for different new owners count separately. With ``pair``
+        (``(old_owner, new_owner)``), only that pair's quorum counts."""
         _, policy = self._policy(unb64(group_id))
         succession = policy.get("succession")
         if not isinstance(succession, dict):
@@ -230,7 +233,9 @@ class SuccessionService:
         by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in self.valid_votes(group_id):
             by_pair.setdefault((row["old_owner"], row["new_owner"]), []).append(row)
-        for votes in by_pair.values():
+        for key, votes in by_pair.items():
+            if pair is not None and key != pair:
+                continue
             if len({v["voter"] for v in votes}) >= int(succession["quorum"]):
                 return votes
         return None
@@ -240,15 +245,18 @@ class SuccessionService:
         admins = policy.get("admins") or []
         return me != policy.get("owner") and me in admins
 
-    def _on_quorum_change(self, group_id: str, *, own: bool) -> None:
+    def _on_quorum_change(self, group_id: str, *, own: tuple[str, str] | None) -> None:
         """After a vote was kept: with a quorum, the daemon whose own vote
         completed it commits now; another admin's waits for its delay (the
-        group timer)."""
+        group timer). ``own`` is the pair this human's vote was for, if it
+        was this human's: only that pair's quorum skips the delay, the old
+        owner's window to show presence, so a vote for one candidate never
+        hurries the succession of another."""
         _, policy = self._policy(unb64(group_id))
         if not self._admin(policy) or self.quorum(group_id) is None:
             return
         round_ = int(policy.get("succession_round", 0))
-        if own:
+        if own is not None and self.quorum(group_id, own) is not None:
             self._queue(group_id, round_)
         else:
             self._engine.groups.wake()
@@ -371,7 +379,9 @@ class SuccessionService:
             engine._enqueue(
                 "app", group.group_id, {"inner": inner, "msg_id": b64(secrets.token_bytes(16))}
             )
-            self._on_quorum_change(group.group_id, own=True)
+            self._on_quorum_change(
+                group.group_id, own=(str(vote["old_owner"]), str(vote["new_owner"]))
+            )
         LOG.info("succession_vote_sent")
         return {
             "group_id": group.group_id,

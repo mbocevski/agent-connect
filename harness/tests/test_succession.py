@@ -214,12 +214,40 @@ async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay
     b.daemon.succession.vote(gid, c.me)
     # b queued its commit: neither its timer nor another look queues another.
     queued = len(b.daemon.store.outbox())
-    b.daemon.succession._on_quorum_change(gid, own=True)
+    b.daemon.succession._on_quorum_change(gid, own=(o.me, c.me))
     assert b.daemon.succession.check(gid) is None
     assert len(b.daemon.store.outbox()) == queued
     await c.wait(lambda: c.daemon.succession.status(gid)["commit_due"] is not None)
     due = c.daemon.succession.status(gid)["commit_due"]
     assert 30 <= due - c.daemon.now() <= 120
+    for _ in range(5):
+        if policy(c, gid)["owner"] == c.me:
+            break
+        await advance(30)
+    await converged([a, b, c], gid)
+    assert policy(a, gid)["owner"] == c.me
+
+
+async def test_a_vote_for_another_candidate_waits_out_the_delay(
+    group: GroupFixture, malicious_relay: Proxy, advance: Advance, partition: Cut
+) -> None:
+    (o, a, b, c), gid = await succession_group(group)
+    await partition(o)
+    # a and b vote o -> c, and b's own commit fails: c sees the quorum and
+    # waits out its delay, the old owner's window to show presence.
+    a.daemon.succession.vote(gid, c.me)
+    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
+    malicious_relay(b).fail_next("send", "not_member", kind="commit")
+    b.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: c.daemon.succession.status(gid)["commit_due"] is not None)
+    due = c.daemon.succession.status(gid)["commit_due"]
+    # c's human votes o -> a: its vote completes no quorum, so it doesn't
+    # cut the delay short for the succession it didn't vote for.
+    c.daemon.succession.vote(gid, a.me)
+    assert c.daemon.store.kv_get(f"succession/queued/{gid}") is None
+    assert c.daemon.succession.status(gid)["commit_due"] == due
+    assert policy(c, gid)["owner"] == o.me
+    # After the delay the quorum others reached commits as before.
     for _ in range(5):
         if policy(c, gid)["owner"] == c.me:
             break

@@ -1956,9 +1956,10 @@ Notes on the table:
   reaches it: expiry decides which votes a daemon keeps and commits, not
   whether others accept the commit. What bounds a vote there is its round,
   which ends at the owner's next commit, and its `seq`, which ends when the
-  voter withdraws. The daemon whose own vote completes the quorum commits at
-  once; another admin's daemon that sees a quorum commits only if no
-  succession commit lands within a random 30 to 120 seconds. Two that race
+  voter withdraws. The daemon whose own vote completes the quorum for the
+  replacement it votes for commits at once; another admin's daemon that sees
+  a quorum, including one for another replacement after its own vote, commits
+  only if no succession commit lands within a random 30 to 120 seconds. Two that race
   are ordered by the relay (§8.3): the second gets `epoch_conflict`.
 - **Add.** Receivers can't tell which instance created an invite (only that
   instance holds its secret, §4.3), so they check the committer's identity
