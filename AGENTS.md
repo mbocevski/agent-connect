@@ -59,7 +59,7 @@ just setup      # toolchains, deps, git hooks (pre-commit, commit-msg, pre-push)
 just fmt        # format everything
 just lint       # every static check: all prek hooks + cargo deny
 just lint-py    # ruff check, ruff format --check, ty check
-just lint-rust  # rustfmt, clippy, rustdoc, cargo shear, taplo, cargo deny
+just lint-rust  # rustfmt, clippy, rustdoc, cargo shear, serde_json feature guard, taplo, cargo deny
 just test       # fast tier, < 60 s: unit, property, contract, in-process multi-node
 just contract   # testdata/MANIFEST.json vs. the Rust and Python suites
 just build-relay-dev  # debug relay and directory binaries for the harness (test-py runs it)

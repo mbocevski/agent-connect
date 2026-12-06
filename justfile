@@ -52,6 +52,7 @@ lint-rust: && deny
     cargo clippy -p agentconnect-core -p agentconnect-runtime --no-default-features --locked -- -D warnings
     RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --locked --quiet
     cargo shear
+    uv run --no-project python scripts/check_serde_json_order.py
     taplo format --check
     taplo lint
 
