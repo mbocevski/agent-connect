@@ -696,18 +696,56 @@ pub fn profile_values(caps: &Value) -> BTreeMap<&'static str, i64> {
     restricted_limits(raw.as_ref()).unwrap_or_else(|_| restricted_limits(None).unwrap_or_default())
 }
 
+/// `int(value)` for a stored lifetime, as Python reads one: an integer, a
+/// float truncated, a bool as 0 or 1, a string of decimal digits (with
+/// Python's sign, whitespace and single underscores). `None` for anything
+/// else, or a value past an `i64`.
+fn python_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Number(n) => n.as_i64().or_else(|| {
+            let f = n.as_f64()?.trunc();
+            // The range an i64 holds exactly: -2^63 to 2^63, exclusive.
+            #[allow(clippy::cast_possible_truncation, reason = "checked to be in range")]
+            (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                .contains(&f)
+                .then_some(f as i64)
+        }),
+        Value::String(s) => {
+            let s = s.trim();
+            let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+            let well_formed = digits
+                .split('_')
+                .all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_digit()));
+            well_formed
+                .then(|| s.replace('_', "").parse().ok())
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
 /// A rule's connection lifetime (`_lifetime`): its caps', and for the
 /// restricted profile no longer than the profile's, which a connection
 /// always has.
-#[must_use]
-pub fn lifetime(rule: Option<&Value>) -> Option<i64> {
-    let rule = rule?;
-    let lifetime = rule["caps"].get("lifetime_secs").and_then(Value::as_i64);
+///
+/// # Errors
+///
+/// A stored lifetime Python's `int()` can't read (or past an `i64`): never
+/// read as no lifetime, which would let a connection live for ever.
+pub fn lifetime(rule: Option<&Value>) -> Result<Option<i64>, String> {
+    let Some(rule) = rule else {
+        return Ok(None);
+    };
+    let lifetime = match rule["caps"].get("lifetime_secs") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(python_int(raw).ok_or("lifetime_secs isn't an integer")?),
+    };
     if rule.get("profile").and_then(Value::as_str) != Some("restricted") {
-        return lifetime;
+        return Ok(lifetime);
     }
     let cap = profile_values(&rule["caps"])["lifetime_secs"];
-    Some(lifetime.map_or(cap, |l| l.min(cap)))
+    Ok(Some(lifetime.map_or(cap, |l| l.min(cap))))
 }
 
 /// ADR-007 Decisions 5 and 6 (`_check_accept_agent`): an introduction an
@@ -718,8 +756,7 @@ pub fn lifetime(rule: Option<&Value>) -> Option<i64> {
 ///
 /// `needs_restricted_profile`.
 pub fn check_accept_agent(rule: &Value) -> Result<(), ApiError> {
-    let accepts = rule["kind"] == INTRODUCTIONS.name && truthy(rule["fields"].get("accept_agent"));
-    if accepts && rule["profile"] != "restricted" {
+    if accepts_agents(rule) && rule["profile"] != "restricted" {
         return Err(ApiError::new(
             409,
             "needs_restricted_profile",
@@ -728,6 +765,13 @@ pub fn check_accept_agent(rule: &Value) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+/// Whether a rule accepts an introduction an agent asked for
+/// (`_accepts_agents`).
+#[must_use]
+pub fn accepts_agents(rule: &Value) -> bool {
+    rule["kind"] == INTRODUCTIONS.name && truthy(rule["fields"].get("accept_agent"))
 }
 
 /// Python's `bool()` of a JSON value.
@@ -806,7 +850,9 @@ pub fn widens(before: &Value, after: &Value, spec: &KindSpec) -> bool {
 
 // -- canonical JSON and the hashes --------------------------------------------------
 
-fn sorted(value: &Json) -> Json {
+/// `value` with every object's members sorted by key, at every depth
+/// (`sort_keys=True`).
+pub(crate) fn sorted(value: &Json) -> Json {
     match value {
         Json::Array(items) => Json::Array(items.iter().map(sorted).collect()),
         Json::Object(members) => {
@@ -1056,20 +1102,16 @@ fn open(fields: &Value, request: &Request) -> Anchor {
 
 /// The anchor check of a rule of `spec` with `fields` for `request`
 /// (`KindSpec.match`), reading nothing but its arguments. It reads the
-/// fields as [`fields`] makes them clean: ones that aren't the kind's shape
-/// cover nothing, and a key left out takes its kind's default.
-#[must_use]
-pub fn anchor(spec: &KindSpec, fields: &Value, request: &Request) -> Anchor {
-    // Fail closed: fields that aren't the kind's shape (a value of the wrong
-    // type, as in a hand-edited or foreign row) cover nothing; the Python
-    // raises on them and never approves. The check reads the clean fields,
-    // so a key the row lacks takes its kind's default (`require_verified`
-    // true), never a reading of its own.
-    let Json::Object(members) = Json::from(fields) else {
-        return Anchor::NotCovered;
-    };
-    match (spec.validate)(&members) {
-        Ok(clean) => (spec.check)(&Value::from(&clean), request),
-        Err(_) => Anchor::NotCovered,
-    }
+/// fields as [`fields`] makes them clean, so a key left out takes its kind's
+/// default (`require_verified` true), never a reading of its own.
+///
+/// # Errors
+///
+/// `bad_request`, as [`fields`] gives it, for fields that aren't the
+/// kind's shape (a value of the wrong type, as in a hand-edited or foreign
+/// row): the Python raises on them, and no anchor is read from them, not
+/// even "not covered", which a caller could take for an answer.
+pub fn anchor(spec: &KindSpec, fields: &Value, request: &Request) -> Result<Anchor, ApiError> {
+    let clean = self::fields(&Json::from(fields), spec)?;
+    Ok((spec.check)(&Value::from(&clean), request))
 }

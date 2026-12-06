@@ -138,6 +138,7 @@ dependencies = [
  "agentconnect-relay",
  "agentconnect-runtime",
  "futures-util",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-rustls",

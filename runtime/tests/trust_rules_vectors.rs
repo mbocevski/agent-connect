@@ -174,7 +174,7 @@ fn a_rules_lifetime_notes_and_profile_are_the_pythons() {
     for case in cases(&v, "rules") {
         let rule = val(case.get("rule"));
         assert_eq!(
-            json!(lifetime(Some(&rule))),
+            json!(lifetime(Some(&rule)).unwrap()),
             val(case.get("lifetime")),
             "{rule}"
         );
@@ -187,7 +187,37 @@ fn a_rules_lifetime_notes_and_profile_are_the_pythons() {
         let accept = check_accept_agent(&rule).err().map(|e| error(&e));
         assert_eq!(json!(accept), val(case.get("accept_agent")), "{rule}");
     }
-    assert_eq!(lifetime(None), None);
+    assert_eq!(lifetime(None), Ok(None));
+}
+
+/// A stored lifetime that isn't an integer reads as Python's `int()` reads
+/// it, or is an error: never no lifetime (a connection that lives for
+/// ever). One past an `i64` is an error too.
+#[test]
+fn a_stored_lifetime_that_isnt_an_integer_is_pythons_int_or_an_error() {
+    let v = vectors();
+    let all = cases(&v, "lifetimes");
+    assert!(all.iter().any(|c| c.get("error").is_some()));
+    for case in all {
+        let rule = val(case.get("rule"));
+        match case.get("error") {
+            Some(_) => assert!(lifetime(Some(&rule)).is_err(), "{rule}"),
+            None => assert_eq!(
+                json!(lifetime(Some(&rule)).unwrap()),
+                val(case.get("lifetime")),
+                "{rule}"
+            ),
+        }
+    }
+    for past in [
+        json!(1e300),
+        json!(-1e300),
+        json!(u64::MAX),
+        json!("99999999999999999999"),
+    ] {
+        let rule = json!({"caps": {"lifetime_secs": past}, "profile": "standard"});
+        assert!(lifetime(Some(&rule)).is_err(), "{rule}");
+    }
 }
 
 #[test]
