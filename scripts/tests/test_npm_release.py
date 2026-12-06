@@ -88,6 +88,17 @@ def test_a_package_naming_this_repository_is_accepted(url: str) -> None:
     npm_dist.check(_manifest(repository={"url": url}), "0.1.0", "octo/repo")
 
 
+# Packing a directory needs nothing from the registry. An npm that looks for one
+# (its update check, a retry) waits out network timeouts a test can't afford:
+# one dry run took more than 10 s on a CI runner.
+NO_NETWORK = {
+    "npm_config_offline": "true",
+    "npm_config_update_notifier": "false",
+    "npm_config_fund": "false",
+    "npm_config_audit": "false",
+}
+
+
 def _dist(
     tmp_path: Path, root: Path, version: str, publish: bool
 ) -> subprocess.CompletedProcess[str]:
@@ -95,6 +106,7 @@ def _dist(
         **os.environ,
         "GITHUB_OUTPUT": str(tmp_path / "outputs"),
         "PUBLISH": str(publish).lower(),
+        **NO_NETWORK,
     }
     env.pop("GITHUB_REPOSITORY", None)
     return subprocess.run(
@@ -171,6 +183,29 @@ def test_a_prepare_script_never_runs_whichever_npm_packs(tmp_path: Path) -> None
     result = _dist(tmp_path, root, "0.1.0", publish=True)
     assert result.returncode == (1 if old else 0), result.stderr
     assert not (web / "RAN").exists()
+
+
+# An npm that says which network settings it was given.
+FAKE_ENV_NPM = """#!/bin/sh
+if [ "$1" = --version ]; then echo 11.5.1; exit 0; fi
+echo "$npm_config_offline $npm_config_update_notifier" >npm-env
+echo '[{"name":"@agentconnect/web","filename":"web.tgz"}]'
+"""
+
+
+def test_npm_is_told_not_to_use_the_network_when_it_packs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, web = _web(tmp_path, {})
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    tool = bin_dir / "npm"
+    tool.write_text(FAKE_ENV_NPM, encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    result = _dist(tmp_path, root, "0.1.0", publish=True)
+    assert result.returncode == 0, result.stderr
+    assert (web / "npm-env").read_text(encoding="utf-8") == "true false\n"
 
 
 # An npm of a given version that would run `prepare` if asked to pack.
