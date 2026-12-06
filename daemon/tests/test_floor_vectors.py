@@ -1,8 +1,9 @@
 """Contract vectors ``testdata/runtime-floor-rules.json``,
-``testdata/runtime-floor-store.json`` and
-``testdata/runtime-floor-register.json``: what the Python runtime's floor
-rules (``agentconnect.runtime.floor``, SPEC 9.3), the store's floor tables
-and the floor register (``FloorService``) answer and do for a set of inputs,
+``testdata/runtime-floor-store.json``, ``testdata/runtime-floor-register.json``
+and ``testdata/runtime-floor-grant.json``: what the Python runtime's floor
+rules (``agentconnect.runtime.floor``, SPEC 9.3), the store's floor tables,
+the floor register (``FloorService``) and its grant answer and do for a set
+of inputs,
 which the Rust runtime must answer and do too
 (``runtime/tests/floor_rules_vectors.rs``,
 ``runtime/tests/floor_store_vectors.rs``,
