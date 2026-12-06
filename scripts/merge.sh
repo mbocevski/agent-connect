@@ -29,9 +29,9 @@
 # A release branch, `release/<version>`, is the other base it merges into, and
 # only the release PR of that version (`chore: release <version>`), directly:
 # never in a batch, and not where main has a merge queue. The checks are the
-# same, made against that branch, but for macOS: the push to the release branch
-# starts a run with every job, and `just release-tag` requires it. A release
-# branch is never deleted here.
+# same, made against that branch, macOS included: no batch takes a release PR,
+# so it carries the `macos` label and its own run has the job. A release branch
+# is never deleted here.
 #
 # The one way a branch behind main merges is as part of a tested batch
 # (`just merge-train --batch`), named by its train branch. A train branch is
@@ -209,15 +209,12 @@ done <"$root/.github/required-checks.txt"
 # from a fork) or when it carries the `macos` label. The one PR that needs no
 # macOS result is one whose change needed no platform job at all, which shows
 # as the `platforms` job skipped. Not with a merge queue, which takes no batch.
+# A release PR is no exception: no batch takes it, so the label is its way.
 macos_check='platforms / test (macos-arm64)'
 platforms_job='platforms'
-if [[ -n "$release" ]]; then
-    # No batch takes a release PR, and its own run leaves macOS out. The push to
-    # the release branch that this merge makes starts a run with every job, and
-    # the tag is refused unless that run, its macOS job included, has passed
-    # (scripts/release-tag.sh).
-    echo "macOS: not asked of a release PR; the ci run on $base after this merge includes it, and 'just release-tag' requires that run"
-elif [[ "$queue" == 0 && -z "$train" ]]; then
+no_macos_hint="Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, and merge it when that has passed"
+[[ -z "$release" ]] || no_macos_hint="No batch takes a release PR: add the 'macos' label to it and push or re-run its CI, and merge it when that has passed"
+if [[ "$queue" == 0 && -z "$train" ]]; then
     macos="$(verdict_of "$macos_check")" || fail "couldn't read the checks of #$pr"
     case "$macos" in
         pass) echo "macOS: '$macos_check' passed on this head" ;;
@@ -226,7 +223,7 @@ elif [[ "$queue" == 0 && -z "$train" ]]; then
             skipped="$(jq -r --arg n "$platforms_job" '[.[] | select(.name == $n) | .bucket] | length > 0 and all(.[]; . == "skipping")' <<<"$checks_json")" \
                 || fail "couldn't read the checks of #$pr"
             [[ "$skipped" == "true" ]] \
-                || fail "#$pr has no macOS result: its run left the macOS job out, as it does for a pull request that a batch can test. Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, and merge it when that has passed"
+                || fail "#$pr has no macOS result: its run left the macOS job out, as it does for a pull request that a batch can test. $no_macos_hint"
             echo "macOS: not needed, the platform jobs were skipped for this change"
             ;;
         *) fail "the macOS job of #$pr ('$macos_check') has not passed (it is: $macos)" ;;

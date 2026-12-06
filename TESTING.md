@@ -91,7 +91,8 @@ its own run passed on macOS, or its change needed no platform job at all (the
 `platforms` job skipped). To get macOS on a pull request that would not have
 it, for instance to work on a failure a batch's run showed, add the `macos`
 label and push or re-run its CI: like the `skip-*` labels it is read when the
-run starts.
+run starts. A release PR, which merges into its release branch and into no
+batch, takes the label for the same reason (`just pr macos`).
 
 **The merge train's tests and bash 3.2.** The train's scripts have to work
 with the bash macOS ships, 3.2. Their three test files

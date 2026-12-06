@@ -16,7 +16,7 @@ on:
   # scan results.
   #
   # A release branch (`release/<version>`) gets the release PR's merge as its
-  # one push. That run has every job, and `just release-tag` requires it.
+  # one push. That run has every job.
   push:
     branches: [main, "train/**", "release/*"]
   # The merge queue builds each pull request on top of main and waits for the

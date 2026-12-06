@@ -855,12 +855,12 @@ def _release_pr(base: str = "release/0.1.0a8", title: str = "chore: release 0.1.
 def _release_merge(
     tmp_path: Path, pr_json: str | None = None, **extra: str
 ) -> subprocess.CompletedProcess[str]:
-    """Without a merge queue, and with no macOS result of the PR's own."""
+    """Without a merge queue, and with a macOS result of the PR's own."""
     return _run(
         tmp_path,
         pr_json or _release_pr(),
         _sigs(("aaa1111", GOOD)),
-        **{"FAKE_CHECKS_JSON": json.dumps([CI_OK]), "FAKE_QUEUE_JSON": NO_QUEUE, **extra},
+        **{"FAKE_CHECKS_JSON": CHECKS, "FAKE_QUEUE_JSON": NO_QUEUE, **extra},
     )
 
 
@@ -916,15 +916,49 @@ def test_unsigned_commits_refuse_a_release_pr(tmp_path: Path) -> None:
     assert _not_merged(tmp_path)
 
 
-def test_a_release_pr_needs_no_macos_result_of_its_own_and_says_why(tmp_path: Path) -> None:
-    """No batch takes it, and its own run leaves macOS out. The run of the push
-    to the release branch has every job, and the tag is refused without it."""
+@pytest.mark.parametrize(
+    "checks",
+    [
+        [CI_OK],
+        [CI_OK, {"name": LINUX_ARM, "bucket": "pass"}],
+        [CI_OK, {"name": "platforms", "bucket": "pass"}],
+    ],
+)
+def test_a_release_pr_needs_a_macos_result_of_its_own_like_any_other(
+    tmp_path: Path, checks: list[dict[str, str]]
+) -> None:
+    """Nothing else tests it there before it merges: no batch takes it."""
+    result = _release_merge(tmp_path, FAKE_CHECKS_JSON=json.dumps(checks))
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    # The label is its one way: the batch is not offered.
+    assert "No batch takes a release PR: add the 'macos' label" in result.stderr
+    assert "merge-train --batch" not in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("bucket", ["pending", "fail", "cancel", "skipping", ""])
+def test_a_release_prs_macos_job_has_to_have_passed(tmp_path: Path, bucket: str) -> None:
+    checks = [CI_OK, {"name": MACOS, "bucket": bucket}]
+    result = _release_merge(tmp_path, FAKE_CHECKS_JSON=json.dumps(checks))
+    assert result.returncode == 1
+    assert f"has not passed (it is: {bucket})" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_release_pr_with_its_macos_result_says_so(tmp_path: Path) -> None:
     result = _release_merge(tmp_path)
     assert result.returncode == 0, result.stderr
-    assert (
-        "macOS: not asked of a release PR; the ci run on release/0.1.0a8 after this merge "
-        "includes it, and 'just release-tag' requires that run"
-    ) in result.stdout
+    assert f"macOS: '{MACOS}' passed on this head" in result.stdout
+    assert "not asked of a release PR" not in result.stdout
+
+
+def test_nothing_in_the_script_excuses_a_release_pr_from_macos() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "not asked of a release PR" not in text
+    assert "release-tag" not in text
+    # One condition decides whether the rule applies, and it doesn't name the base.
+    assert text.count('if [[ "$queue" == 0 && -z "$train" ]]; then\n    macos=') == 1
 
 
 @pytest.mark.parametrize(
