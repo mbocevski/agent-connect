@@ -1,0 +1,4 @@
+{
+  "description": "The Python store's floor calls (agentconnect.store: floor, set_floor, floor_writes, add_floor_write, delete_floor_write, drop_floor_writes) in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3, over three groups, with senders, instances and holders that sort differently by case and by bytes and that json.dumps escapes, and register states with nested values in any key order: each call's arguments and answer, and every 20 calls the rows of floor_state (the state as json.dumps(state, sort_keys=True) wrote it) and floor_writes as stored. Written by scripts/gen_floor_vectors.py and recomputed by daemon/tests/test_floor_vectors.py; the Rust store replays it (runtime/tests/floor_store_vectors.rs).",
+  "suites": ["rust", "python"]
+}

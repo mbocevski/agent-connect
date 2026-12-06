@@ -2,6 +2,11 @@
 (``agentconnect.runtime.floor``, SPEC 9.3) answer for seeded random and edge
 inputs, so the Rust runtime (ADR-011, phase 2e) can be checked against them.
 
+* ``testdata/runtime-floor-store.json``: the store's floor tables
+  (``agentconnect.store``: ``floor``, ``set_floor``, ``floor_writes``,
+  ``add_floor_write``, ``delete_floor_write``, ``drop_floor_writes``), call
+  by call on a copy of the data-directory fixture, with the rows as stored
+  (``runtime/tests/floor_store_vectors.rs``).
 * ``testdata/runtime-floor-rules.json``: the rules every member computes the
   same: ``effective_moderator``, ``facts_of``, ``may_grant``, the register
   write a ``control.floor`` makes (``floor_write`` after the schema's
@@ -21,9 +26,12 @@ usage: gen_floor_vectors.py [--check]
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +50,7 @@ from agentconnect.schemas import MAX_COUNTER, MAX_FLOOR_COUNTER, normalize
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES_OUT = ROOT / "testdata" / "runtime-floor-rules.json"
+STORE_OUT = ROOT / "testdata" / "runtime-floor-store.json"
 SEED = 2026_12_05
 CASES = 240
 
@@ -397,6 +406,140 @@ def rules_vectors() -> dict[str, Any]:
     }
 
 
+# The floor tables, each with the order its rows are listed in.
+FLOOR_TABLES = {
+    "floor_state": "group_id",
+    "floor_writes": "group_id, epoch, counter, sender, instance",
+}
+GROUPS = ("gFLOORAAAAAAAAAAAAAAAA", "gFLOORBBBBBBBBBBBBBBBB", "gFLOORCCCCCCCCCCCCCCCC")
+# Senders and instances that sort differently by bytes and by case, and
+# non-ASCII ones that json.dumps escapes.
+NAMES = ("", "a", "B", "ac:v0:alice", "ac:v0:bob", "\xe9", "z\u00e9", "\u4e2d")
+
+
+def _floor_tables(store: Any) -> dict[str, list[list[Any]]]:
+    db = store._db  # the vectors read the rows as stored
+    return {
+        t: [list(row) for row in db.execute(f"SELECT * FROM {t} ORDER BY {order}")]  # noqa: S608
+        for t, order in FLOOR_TABLES.items()
+    }
+
+
+def _state_value(rng: random.Random, depth: int) -> Any:
+    roll = rng.random()
+    if depth >= 2 or roll < 0.5:
+        return rng.choice([None, True, False, 0, 7, -3, 1 << 40, *NAMES])
+    if roll < 0.75:
+        return [_state_value(rng, depth + 1) for _ in range(rng.randint(0, 3))]
+    return {rng.choice(NAMES): _state_value(rng, depth + 1) for _ in range(rng.randint(0, 3))}
+
+
+def _state(rng: random.Random) -> dict[str, Any]:
+    """A register state: its usual fields, and now and then others."""
+    state: dict[str, Any] = {
+        "counters": {str(rng.randint(0, 9)): rng.randint(0, 5) for _ in range(rng.randint(0, 2))},
+        "pending": {},
+        "joins": {},
+        "base": rng.choice([None, {"holder": rng.choice(NAMES), "source": [1, 0, "", ""]}]),
+        "bound": rng.choice([None, [2, 1, "ac:v0:alice", "a"]]),
+        "source": None,
+        "facts": {},
+        "reported": {"holder": None, "mode": "moderated"},
+    }
+    for _ in range(rng.randint(0, 3)):
+        state[rng.choice(NAMES)] = _state_value(rng, 0)
+    return dict(rng.sample(list(state.items()), len(state)))
+
+
+def _floor_key(rng: random.Random, store: Any, group: str) -> list[Any]:
+    kept = [list(w[:4]) for w in store.floor_writes(group)]
+    if kept and rng.random() < 0.4:
+        return rng.choice(kept)
+    return [rng.randint(0, 4), rng.randint(0, 3), rng.choice(NAMES), rng.choice(NAMES)]
+
+
+def _floor_op(rng: random.Random, store: Any) -> dict[str, Any]:
+    """One store call on the floor tables, with random arguments, and what
+    it answered."""
+    group = rng.choice(GROUPS)
+    op = rng.choice(["add"] * 5 + ["set"] * 2 + ["get", "writes", "delete", "drop"])
+    if op == "get":
+        row = store.floor(group)
+        result = None if row is None else [row[0], row[1]]
+        return {"op": op, "args": {"group_id": group}, "result": result}
+    if op == "set":
+        holder = rng.choice([None, *NAMES])
+        state = _state(rng)
+        store.set_floor(group, holder, state)
+        args = {"group_id": group, "holder": holder, "state": state}
+        return {"op": op, "args": args, "result": None}
+    if op == "writes":
+        result = [list(w) for w in store.floor_writes(group)]
+        return {"op": op, "args": {"group_id": group}, "result": result}
+    key = _floor_key(rng, store, group)
+    if op == "add":
+        kind = rng.choice(["grant", "grant", "reset", "drop"])
+        holder = rng.choice([None, *NAMES])
+        result = store.add_floor_write(group, tuple(key), kind, holder)
+        args = {"group_id": group, "key": key, "kind": kind, "holder": holder}
+        return {"op": op, "args": args, "result": result}
+    if op == "delete":
+        store.delete_floor_write(group, tuple(key))
+        return {"op": op, "args": {"group_id": group, "key": key}, "result": None}
+    before = rng.randint(0, 5)
+    store.drop_floor_writes(group, before)
+    return {"op": op, "args": {"group_id": group, "before_epoch": before}, "result": None}
+
+
+def store_vectors() -> dict[str, Any]:
+    """``agentconnect.store``'s floor calls on a copy of the data-directory
+    fixture, for ``testdata/runtime-floor-store.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    rng = random.Random(SEED + 1)  # noqa: S311 - test vectors, not secrets
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        steps: list[dict[str, Any]] = []
+        try:
+            for i in range(300):
+                step = _floor_op(rng, store)
+                if i % 20 == 19:
+                    step["tables"] = _floor_tables(store)
+                steps.append(step)
+            steps += _store_story(store)
+            steps.append({"op": "end", "args": {}, "result": None, "tables": _floor_tables(store)})
+        finally:
+            store.close()
+    return {"steps": steps}
+
+
+def _store_story(store: Any) -> list[dict[str, Any]]:
+    """Scripted calls the random ones may miss: the same counter, sender and
+    instance written in two epochs, and one deleted; the other stays."""
+    group, steps = GROUPS[0], []
+    for epoch in (7, 8):
+        key = [epoch, 3, NAMES[0], NAMES[1]]
+        result = store.add_floor_write(group, tuple(key), "grant", NAMES[0])
+        args = {"group_id": group, "key": key, "kind": "grant", "holder": NAMES[0]}
+        steps.append({"op": "add", "args": args, "result": result})
+    key = [7, 3, NAMES[0], NAMES[1]]
+    store.delete_floor_write(group, tuple(key))
+    steps.append(
+        {
+            "op": "delete",
+            "args": {"group_id": group, "key": key},
+            "result": None,
+            "tables": _floor_tables(store),
+        }
+    )
+    result = [list(w) for w in store.floor_writes(group)]
+    steps.append({"op": "writes", "args": {"group_id": group}, "result": result})
+    return steps
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -421,7 +564,7 @@ def _compact(value: Any) -> str:
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {RULES_OUT: render(rules_vectors())}
+    return {RULES_OUT: render(rules_vectors()), STORE_OUT: render(store_vectors())}
 
 
 def main(argv: list[str]) -> int:
