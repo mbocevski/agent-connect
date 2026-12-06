@@ -1,5 +1,8 @@
 {
   "description": "Engine._run_commit, building, sending and confirming a commit's outbox row, with the engine's own _build_commit, _discard_refused, _count_missing_winner, _own_commit_landed, _recorded_own, _confirm_own, _own_commit_never_merged, _report_refused_delivery, _fail_intent, _commit_followups, _welcome_deadline and _refused_for_now, over a recording stand-in engine: 210 seeded cases and 4 scripted ones (among them a Welcome due exactly at its deadline, which isn't sent) of commit rows (an Add, an approved knock's Add, an Update, a removal; with and without a stored envelope, a Welcome, a confirmation, a Welcome sent, a queued consumption) and scripted answers (the group's state on each look, the build, the relay's answers with the epoch it is at, whether the core merged these bytes or has a commit pending or its journal confirms it, the recorded inbox row and confirmation, the wait for earlier frames, the confirmation itself, the row's state after an epoch conflict, the no-winner count, the approval and its invite's expiry, a withdrawn join). Each case records every call in order with its arguments, how the run ended and the not-now counts after. Written by scripts/gen_send_vectors.py and recomputed by daemon/tests/test_send_vectors.py; the Rust runtime checks it (runtime/tests/send_commit_vectors.rs).",
+  "generated_by": [
+    "scripts/gen_send_vectors.py"
+  ],
   "suites": [
     "rust",
     "python"

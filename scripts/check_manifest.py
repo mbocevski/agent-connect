@@ -65,7 +65,9 @@ GENERATORS = {
     "scripts/gen_runtime_vectors.py": (
         "scripts/runtime_vector_names.py",
         "scripts/runtime_vector_sections",
-    )
+    ),
+    # No sections: its entries name the script alone.
+    "scripts/gen_send_vectors.py": ("scripts/send_vector_names.py", "scripts/send_vector_sections"),
 }
 
 
