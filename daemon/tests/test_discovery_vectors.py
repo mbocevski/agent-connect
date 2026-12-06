@@ -34,6 +34,7 @@ def test_the_script_writes_every_discovery_vector_file() -> None:
     assert sorted(p.name for p in gen.outputs()) == [
         "runtime-directory.json",
         "runtime-drafts.json",
+        "runtime-knock-lookups.json",
         "runtime-listing-plans.json",
         "runtime-listing-publish.json",
         "runtime-listing-rounds.json",
@@ -43,3 +44,14 @@ def test_the_script_writes_every_discovery_vector_file() -> None:
         "runtime-owner-domains.json",
         "runtime-ownerfile.json",
     ]
+
+
+def test_the_knock_vectors_leave_the_knock_module_as_they_found_it() -> None:
+    """The knock vectors script the directory by replacing the knock
+    module's client; the knock tests that run after them in the same process
+    must get the real one back."""
+    from agentconnect.directory_client import DirectoryClient  # noqa: PLC0415
+    from agentconnect.runtime import knocks  # noqa: PLC0415
+
+    gen.knock_lookup_vectors()
+    assert knocks.DirectoryClient is DirectoryClient

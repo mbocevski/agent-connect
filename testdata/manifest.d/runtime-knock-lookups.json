@@ -1,0 +1,7 @@
+{
+  "description": "The knocker's lookups in the Python runtime (agentconnect.runtime.knocks.KnockService: _ref, inspect, search), case by case on a copy of the data-directory fixture, through the real methods around a stand-in engine whose directory and owner-file fetch answer as each step says: listing references (good and malformed, pinned and not), a listing inspected (each check a served listing can fail: its signature, its name and directory, its token under the pinned keys, its relay, the runtime's own identity, a closed door; a directory serving an older listing than one seen; the owner file vouching, for another listing, forged for another identity, revoking, malformed, unreachable, unchecked, and its verdict over time), and a directory searched (its results cut to a listing's caps, truncated, malformed, refused). Each step's answer or API error, the calls made, and the listing as seen after; and the knock request ids, relay codes and owner-domain claim checks. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/knock_lookups_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

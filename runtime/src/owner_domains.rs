@@ -55,7 +55,7 @@ fn unreadable() -> StorageError {
 
 /// A fetch result by its name, as the Python runtime passes it to the core:
 /// a revocation without its time or reason.
-fn fetch_result(name: &str) -> Result<FetchResult, StorageError> {
+pub(crate) fn fetch_result(name: &str) -> Result<FetchResult, StorageError> {
     Ok(match name {
         "vouches" => FetchResult::Fetched(Vouch::Vouches),
         "does_not_vouch" => FetchResult::Fetched(Vouch::DoesNotVouch),
@@ -68,7 +68,7 @@ fn fetch_result(name: &str) -> Result<FetchResult, StorageError> {
     })
 }
 
-fn result_name(result: FetchResult) -> &'static str {
+pub(crate) fn result_name(result: FetchResult) -> &'static str {
     match result {
         FetchResult::Fetched(v) => v.as_str(),
         FetchResult::Failed => "failed",
