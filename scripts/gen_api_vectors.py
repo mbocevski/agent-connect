@@ -58,7 +58,7 @@ from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import SCOPE, ApiServer, Connection, Route
 from agentconnect.runtime.engine import Options
-from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.errors import ApiError, error_reply
 from agentconnect.runtime.trust import RuleService
 from agentconnect.store import Store
 from agentconnect.tokens import TokenDigest
@@ -218,8 +218,12 @@ class TrustRun:
             if asyncio.iscoroutine(result):
                 result = await result
             step["result"] = result
-        except ApiError as e:
-            step["error"] = {"status": e.status, "code": e.code, "message": str(e)}
+        except Exception as e:
+            reply = error_reply(e)
+            if reply is None:
+                raise
+            status, code, message = reply
+            step["error"] = {"status": status, "code": code, "message": message}
             result = None
         step["tables"] = _digest(_tables(self.engine.store))
         self.steps.append(step)
@@ -285,6 +289,25 @@ class TrustRun:
         await self.call("remove", {"name": "pinned"}, lambda: rules.remove("pinned"))
         await self.call("remove", {"name": "pinned"}, lambda: rules.remove("pinned"))
         await self.call("connections", {}, connections)
+        # Introductions refused before anything is signed: an agent the human
+        # didn't allow, a group that isn't a pair, a group there isn't.
+        introduced = hashlib.sha256(b"agentconnect/test/api/introduced").hexdigest()
+        for gid, origin in (
+            (group, "agent"),
+            (group, "human"),
+            ("AAAAAAAAAAAAAAAAAAAAAA", "human"),
+        ):
+            args = {
+                "group_id": gid,
+                "identity": introduced,
+                "origin": origin,
+                "confirm_stale": False,
+            }
+            await self.call(
+                "introduce",
+                args,
+                lambda g=gid, o=origin: intros.introduce(g, introduced, origin=o),
+            )
         await self.connections(group)
 
     async def connections(self, group: str) -> None:
