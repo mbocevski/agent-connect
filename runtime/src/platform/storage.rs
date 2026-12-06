@@ -302,8 +302,11 @@ impl SqlCipherStorage {
     /// `key`: how the browser opens its files, which live in OPFS's VFS, not
     /// at a path (ADR-011 phase 4a). It never creates one.
     ///
-    /// The connection holds the file alone, with a rollback journal
-    /// (`journal_mode = DELETE`), `synchronous = FULL` and `secure_delete`:
+    /// The connection holds the file alone, with a rollback journal emptied
+    /// at each commit (`journal_mode = TRUNCATE`: a browser VFS's export
+    /// refuses a database whose journal has bytes in it, and a lone
+    /// connection keeps its journal file), `synchronous = FULL` and
+    /// `secure_delete`:
     /// a browser VFS gives each database one connection and no shared
     /// memory, so no WAL. A file made natively in WAL mode is switched.
     ///
@@ -345,7 +348,7 @@ impl SqlCipherStorage {
             other => backend(other),
         })?;
         conn.execute_batch(
-            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
+            "PRAGMA journal_mode = TRUNCATE; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
         )
         .map_err(backend)?;
         Ok(Self {

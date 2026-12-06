@@ -1243,7 +1243,8 @@ impl SqliteStore {
 
     /// Opens or creates the encrypted store `name` in the SQLite VFS `vfs`
     /// under `key`: the browser's [`SqliteStore::open`] (ADR-011 phase 4a).
-    /// It holds the file alone, with a rollback journal, and guards its
+    /// It holds the file alone, with a rollback journal emptied at each
+    /// commit (`journal_mode = TRUNCATE`), and guards its
     /// migrations as `open` does, with the copy made through `files`
     /// (`<name>.premigration`).
     ///
@@ -1271,8 +1272,9 @@ impl SqliteStore {
         }
         let opened =
             open_keyed_in(name, vfs, key, rw | OpenFlags::SQLITE_OPEN_CREATE).and_then(|conn| {
-                // No shared memory for WAL in a browser VFS.
-                conn.execute_batch("PRAGMA journal_mode = DELETE;")
+                // No shared memory for WAL in a browser VFS, and a journal
+                // with bytes in it would stop the VFS copying the file.
+                conn.execute_batch("PRAGMA journal_mode = TRUNCATE;")
                     .map_err(storage)?;
                 Self::from_connection(conn)
             });
@@ -2062,6 +2064,13 @@ mod tests {
         let files = DiskFiles::default();
         let store = SqliteStore::open_in("unix", name(&path), &k, &files).unwrap();
         store.put_record(b"kept", Some(b"1")).unwrap();
+        // A rollback journal emptied at each commit: none with bytes in it is
+        // left beside the store at rest.
+        let mode: String = store
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "truncate");
         drop(store);
         let store = SqliteStore::open_in("unix", name(&path), &k, &files).unwrap();
         assert_eq!(

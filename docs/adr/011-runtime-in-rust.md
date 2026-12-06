@@ -316,7 +316,8 @@ contract.
     worker), with the native schema made or migrated by the same code
     (`store::schema`), a file at a newer version refused untouched, the
     MLS store's migrations guarded by a copy made through the VFS, and a
-    rollback journal, since the VFS has no shared memory for WAL. The
+    rollback journal emptied at each commit, since the VFS has no shared
+    memory for WAL. The
     databases open through the host's gate, after the randomness check
     runs again. The crash test, eviction and one owner per database follow.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,

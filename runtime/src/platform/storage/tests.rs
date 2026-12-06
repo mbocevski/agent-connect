@@ -250,7 +250,9 @@ fn it_runs_as_the_python_store_does_and_writes_no_plaintext() {
 }
 
 /// The browser's open (ADR-011 phase 4a), here through SQLite's own VFS: a
-/// file made natively, in WAL mode, opens alone with a rollback journal,
+/// file made natively, in WAL mode, opens alone with a rollback journal
+/// emptied at each commit (a browser VFS's export refuses a database whose
+/// journal has bytes in it),
 /// since a browser VFS has no shared memory for WAL.
 #[test]
 fn open_in_a_vfs_runs_alone_with_a_rollback_journal_and_writes_no_plaintext() {
@@ -274,7 +276,7 @@ fn open_in_a_vfs_runs_alone_with_a_rollback_journal_and_writes_no_plaintext() {
     assert_eq!(
         pragmas,
         [
-            text("delete"),
+            text("truncate"),
             SqlValue::Integer(2),
             SqlValue::Integer(1),
             text("exclusive")
