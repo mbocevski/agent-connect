@@ -103,6 +103,8 @@ pub mod store;
 pub mod tier;
 pub mod tokens;
 pub mod trust;
+#[cfg(feature = "sqlite")]
+pub mod vfs_data_dir;
 pub mod violations;
 pub mod welcome;
 pub mod worker;

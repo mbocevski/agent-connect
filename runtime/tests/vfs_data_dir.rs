@@ -1,0 +1,158 @@
+//! A data directory in a SQLite VFS (ADR-011 phase 4a), as the browser keeps
+//! one on OPFS, here through SQLite's own VFS (`unix`), whose names are
+//! paths: what is found before an open decides it, lost state is reported
+//! before anything is created, and a wrong key is refused before anything is
+//! written.
+
+use agentconnect_core::{DbKey, Rng, VfsFiles};
+use agentconnect_runtime::identity::DB_KEY;
+use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, StorageError};
+use agentconnect_runtime::vfs_data_dir::{DAEMON_DB, Found, MLS_DB, VfsDataDir, survey};
+
+/// The files of `dir`, by their names in the `unix` VFS.
+struct DiskFiles(std::path::PathBuf);
+
+impl DiskFiles {
+    fn name(&self, file: &str) -> String {
+        self.0.join(file).to_str().unwrap().to_owned()
+    }
+
+    fn bytes(&self) -> Vec<Vec<u8>> {
+        [DAEMON_DB, MLS_DB]
+            .iter()
+            .map(|f| std::fs::read(self.0.join(f)).unwrap_or_default())
+            .collect()
+    }
+}
+
+fn storage(e: impl std::fmt::Display) -> agentconnect_core::Error {
+    agentconnect_core::Error::Storage(e.to_string())
+}
+
+impl VfsFiles for DiskFiles {
+    fn has_content(&self, name: &str) -> agentconnect_core::Result<bool> {
+        Ok(std::fs::metadata(name).is_ok_and(|m| m.len() > 0))
+    }
+
+    fn copy(&self, from: &str, to: &str) -> agentconnect_core::Result<()> {
+        std::fs::copy(from, to).map(drop).map_err(storage)
+    }
+
+    fn remove(&self, name: &str) -> agentconnect_core::Result<()> {
+        match std::fs::remove_file(name) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(storage(e)),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The names the data directory gives its files, made paths in `dir`.
+struct Dir {
+    _tmp: tempfile::TempDir,
+    files: DiskFiles,
+}
+
+impl Dir {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = DiskFiles(tmp.path().to_owned());
+        Self { _tmp: tmp, files }
+    }
+
+    fn survey(&self, keys: &dyn KeyStore) -> Result<Found, StorageError> {
+        survey(&self.files, &|f| self.files.name(f), keys)
+    }
+
+    fn open(&self, keys: &dyn KeyStore, found: Found) -> Result<VfsDataDir, StorageError> {
+        VfsDataDir::open("unix", &self.files, &|f| self.files.name(f), keys, found)
+    }
+}
+
+fn new_key(keys: &MemoryKeyStore) {
+    let key = DbKey::generate(&Rng::os().unwrap()).unwrap();
+    keys.put(DB_KEY, key.as_bytes()).unwrap();
+}
+
+/// A member's data directory, made: its key in `keys`, both files there.
+fn member(dir: &Dir, keys: &MemoryKeyStore) {
+    assert!(matches!(dir.survey(keys), Ok(Found::Nothing)));
+    new_key(keys);
+    drop(dir.open(keys, Found::Nothing).unwrap());
+}
+
+fn lost(r: Result<impl std::fmt::Debug, StorageError>) -> String {
+    match r {
+        Err(StorageError::Lost(why)) => why,
+        other => panic!("not lost state: {other:?}"),
+    }
+}
+
+#[test]
+fn a_new_member_makes_both_databases_and_opens_them_again() {
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    assert!(matches!(dir.survey(&keys), Ok(Found::Both)));
+    let opened = dir.open(&keys, Found::Both).unwrap();
+    assert_eq!(opened.daemon.schema_version().unwrap(), 2);
+}
+
+#[test]
+fn a_key_gone_while_its_files_remain_is_lost_state_and_no_key_is_made() {
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    let without = MemoryKeyStore::new();
+    assert!(lost(dir.survey(&without)).contains("database key is gone"));
+    assert!(without.get(DB_KEY).unwrap().is_none(), "a key was made");
+}
+
+#[test]
+fn databases_gone_while_the_key_remains_are_lost_state() {
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    for f in [DAEMON_DB, MLS_DB] {
+        std::fs::remove_file(dir.files.0.join(f)).unwrap();
+    }
+    assert!(lost(dir.survey(&keys)).contains("databases are gone"));
+}
+
+/// One database without the other is lost state too, and the missing one
+/// isn't made fresh: here the daemon database, with the MLS store kept,
+/// which a fresh daemon file used to be made beside before the MLS store
+/// was opened.
+#[test]
+fn one_database_gone_is_lost_state_and_isnt_made_again() {
+    for gone in [DAEMON_DB, MLS_DB] {
+        let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+        member(&dir, &keys);
+        std::fs::remove_file(dir.files.0.join(gone)).unwrap();
+        assert!(lost(dir.survey(&keys)).contains(&format!("{gone} is gone")));
+        assert!(lost(dir.open(&keys, Found::Both)).contains(&format!("{gone} is gone")));
+        assert!(!dir.files.0.join(gone).exists(), "{gone} was made again");
+    }
+}
+
+/// A wrong key is refused before anything is written: the key is checked
+/// against both files before either is created, prepared or migrated.
+#[test]
+fn a_wrong_key_is_refused_before_any_file_changes() {
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    let before = dir.files.bytes();
+    let other = MemoryKeyStore::new();
+    new_key(&other);
+    assert!(matches!(dir.survey(&other), Ok(Found::Both)));
+    assert_eq!(
+        dir.open(&other, Found::Both).err(),
+        Some(StorageError::WrongKey)
+    );
+    assert_eq!(dir.files.bytes(), before);
+}
+
+/// What was found is what is opened: files that appeared after a survey
+/// found none aren't taken for a new member's.
+#[test]
+fn an_open_for_a_new_member_refuses_files_that_appeared_since() {
+    let (dir, keys) = (Dir::new(), MemoryKeyStore::new());
+    member(&dir, &keys);
+    assert!(lost(dir.open(&keys, Found::Nothing)).contains("appeared"));
+}

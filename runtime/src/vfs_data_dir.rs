@@ -1,0 +1,162 @@
+//! A data directory in a SQLite VFS (ADR-011 phase 4a): both databases,
+//! `daemon.sqlite3` and `mls.sqlite3`, as the browser keeps them on OPFS.
+//!
+//! A browser member can lose part of its state between two starts (site
+//! data cleared, storage evicted, a profile half restored), and runs on only
+//! with all of it (spike B, condition 4). So what is found decides the open
+//! ([`survey`]), before anything is created or written:
+//!
+//! | database key | files | |
+//! |---|---|---|
+//! | none | none | a new member ([`Found::Nothing`]): make the key, then open |
+//! | none | any | lost state: a key is never made over files it would orphan |
+//! | kept | both | an existing member ([`Found::Both`]) |
+//! | kept | one | lost state: the other isn't made fresh beside it |
+//! | kept | none | lost state |
+//!
+//! The last row includes a first start that died between keeping its key and
+//! making its files: nothing was in them yet, and the member rejoins. Storage
+//! evicted all at once, keys and files together, looks like a new member,
+//! and nothing inside the origin can tell the two apart.
+//!
+//! An existing member's key is checked against both files before either is
+//! made, prepared or migrated, so a wrong key changes nothing.
+
+use agentconnect_core::db::DAEMON_DB_INFO;
+use agentconnect_core::{DbKey, SqliteStore, VfsFiles};
+use rusqlite::OpenFlags;
+
+use crate::identity::DB_KEY;
+use crate::platform::{KeyStore, SqlCipherStorage, StorageError};
+use crate::store::schema;
+
+/// The MLS store's file.
+pub const MLS_DB: &str = "mls.sqlite3";
+/// The runtime database's file.
+pub const DAEMON_DB: &str = "daemon.sqlite3";
+
+fn backend(e: impl std::fmt::Display) -> StorageError {
+    StorageError::Backend(e.to_string())
+}
+
+fn key_err(e: agentconnect_core::Error) -> StorageError {
+    match e {
+        agentconnect_core::Error::StorageKey => StorageError::WrongKey,
+        other => backend(other),
+    }
+}
+
+/// What a [`survey`] found that an open may go on from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// No database key and no files: a new member.
+    Nothing,
+    /// The database key and both files: an existing member.
+    Both,
+}
+
+/// What is in the VFS whose files are `files`, with the database key in
+/// `keys`; `name` gives a file's name in that VFS ([`DAEMON_DB`] or
+/// [`MLS_DB`] as it is, in the browser's).
+///
+/// # Errors
+///
+/// [`StorageError::Lost`] (see the module), or [`StorageError::Backend`] if
+/// the keystore or the VFS fails.
+pub fn survey(
+    files: &dyn VfsFiles,
+    name: &dyn Fn(&str) -> String,
+    keys: &dyn KeyStore,
+) -> Result<Found, StorageError> {
+    let key = keys.get(DB_KEY).map_err(backend)?.is_some();
+    let daemon = files.has_content(&name(DAEMON_DB)).map_err(backend)?;
+    let mls = files.has_content(&name(MLS_DB)).map_err(backend)?;
+    match (key, daemon, mls) {
+        (false, false, false) => Ok(Found::Nothing),
+        (false, _, _) => Err(StorageError::Lost(
+            "the database key is gone, but encrypted files remain".into(),
+        )),
+        (true, true, true) => Ok(Found::Both),
+        (true, false, false) => Err(StorageError::Lost("the databases are gone".into())),
+        (true, false, true) => Err(StorageError::Lost(format!("{DAEMON_DB} is gone"))),
+        (true, true, false) => Err(StorageError::Lost(format!("{MLS_DB} is gone"))),
+    }
+}
+
+/// Both databases, open.
+pub struct VfsDataDir {
+    /// The MLS store, for the core's client.
+    pub mls: SqliteStore,
+    /// The runtime's records.
+    pub daemon: SqlCipherStorage,
+}
+
+impl std::fmt::Debug for VfsDataDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VfsDataDir")
+    }
+}
+
+impl VfsDataDir {
+    /// Opens both databases in `vfs`, as [`survey`] `found` them; `files`
+    /// and `name` are that VFS's. For [`Found::Nothing`] the database key
+    /// must have been made since, and kept: both files are made. For
+    /// [`Found::Both`], the key is checked against both before either is
+    /// made, prepared or migrated.
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageError::Lost`] if what is there isn't what was found.
+    /// - [`StorageError::WrongKey`] if the key doesn't open a file.
+    /// - [`StorageError::UnknownSchema`] if `daemon.sqlite3` is newer than
+    ///   this runtime knows; it is left as it was.
+    /// - [`StorageError::Backend`] if the key is missing, or SQLite, the VFS
+    ///   or the keystore fails.
+    pub fn open(
+        vfs: &str,
+        files: &dyn VfsFiles,
+        name: &dyn Fn(&str) -> String,
+        keys: &dyn KeyStore,
+        found: Found,
+    ) -> Result<Self, StorageError> {
+        let raw = keys.get(DB_KEY).map_err(backend)?.ok_or_else(|| {
+            StorageError::Backend("the database key is missing from the keystore".into())
+        })?;
+        let root = DbKey::from_bytes(&raw).map_err(backend)?;
+        let (daemon, mls) = (name(DAEMON_DB), name(MLS_DB));
+        let daemon_key = root.derive(DAEMON_DB_INFO);
+        match found {
+            Found::Nothing => {
+                for file in [&daemon, &mls] {
+                    if files.has_content(file).map_err(backend)? {
+                        return Err(StorageError::Lost(format!(
+                            "{file} appeared since nothing was found"
+                        )));
+                    }
+                }
+            }
+            Found::Both => {
+                for (file, gone) in [(&daemon, DAEMON_DB), (&mls, MLS_DB)] {
+                    if !files.has_content(file).map_err(backend)? {
+                        return Err(StorageError::Lost(format!("{gone} is gone")));
+                    }
+                }
+                // The key against both, before anything is written to either.
+                drop(SqlCipherStorage::open_in(vfs, &daemon, &daemon_key)?);
+                drop(
+                    agentconnect_core::provider::open_keyed_in(
+                        &mls,
+                        vfs,
+                        &root,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map_err(key_err)?,
+                );
+            }
+        }
+        let daemon = SqlCipherStorage::create_in(vfs, &daemon, &daemon_key)?;
+        schema::prepare(&daemon)?;
+        let mls = SqliteStore::open_in(vfs, &mls, &root, files).map_err(key_err)?;
+        Ok(Self { mls, daemon })
+    }
+}
