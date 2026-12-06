@@ -230,9 +230,10 @@ every rule above holds for it, and it can't be deleted: it is the record of
 what shipped. It takes one pull request, the release PR of that version, titled
 `chore: release <version>`, and `just merge <pr-number>` merges it there with
 the checks it makes for `main`, against that branch. It is never part of a
-batch. A release PR needs no macOS result of its own: the merge is a push to
-the release branch, whose `ci` run has every job, macOS included, and the tag
-is refused without that run.
+batch, so it needs a macOS result of its own like any PR merged by itself: give
+it the `macos` label (`just pr macos`), and its own run includes the job. The
+merge is then a push to the release branch, and `ci` runs on that push with
+every job.
 
 The ruleset doesn't require a branch to be up to date with `main`: GitHub would
 then refuse every PR of a batch but the first. So the server no longer refuses a
