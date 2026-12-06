@@ -446,3 +446,73 @@ fn the_succession_is_the_pythons_step_by_step() {
         }
     }
 }
+
+/// A clock before 1970 is an error, as the Python's binding raises on it:
+/// read as 0, every vote would look unexpired. Receiving a vote and checking
+/// the kept ones again both stop, and nothing kept is dropped.
+#[test]
+fn a_clock_before_1970_is_an_error_not_an_unexpired_vote() {
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(testdata("runtime-succession.json")).unwrap(),
+    )
+    .unwrap();
+    let (_dir, store) = open();
+    let host = Replay {
+        store,
+        me: v["me"].as_str().unwrap().to_owned(),
+        instance: v["instance"].as_str().unwrap().to_owned(),
+        now: Mutex::new(v["start"].as_i64().unwrap()),
+        calls: Mutex::new(VecDeque::new()),
+    };
+    let token = b64(&Rng::for_test("succession/human").array::<32>().unwrap());
+    let human = HumanDigest::for_tests(&token).admit(&token).unwrap();
+    let mut s = Succession::new();
+    let kept = |h: &Replay| {
+        h.store
+            .transaction(|tx| {
+                let rows = tx.query("SELECT COUNT(*) FROM succession_votes", &[])?;
+                Ok(matches!(rows[0][0], SqlValue::Integer(n) if n > 0))
+            })
+            .unwrap()
+    };
+    // The run until the first vote is kept.
+    let steps = v["steps"].as_array().unwrap();
+    let accepted = steps
+        .iter()
+        .find(|st| {
+            *host.now.lock().unwrap() = st["now"].as_i64().unwrap();
+            *host.calls.lock().unwrap() = st["calls"].as_array().unwrap().iter().cloned().collect();
+            let _ = step(&host, &mut s, &human, st);
+            st["op"] == "receive" && kept(&host)
+        })
+        .expect("a vote is kept");
+    let group = accepted["args"][0].as_str().unwrap();
+    let policy = accepted["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c[0] == "policy")
+        .unwrap()
+        .clone();
+    *host.now.lock().unwrap() = -1;
+    *host.calls.lock().unwrap() = [policy.clone()].into();
+    let checked = host
+        .store
+        .transaction(|tx| Ok(succession::valid_votes(&host, tx, group).is_err()))
+        .unwrap();
+    assert!(checked, "the kept votes' check refuses the clock");
+    assert!(kept(&host), "nothing kept is dropped");
+    // The same vote arriving again: the rate and voter checks pass, then the
+    // clock stops it.
+    *host.calls.lock().unwrap() = [policy].into();
+    let sender = Sender {
+        identity: accepted["args"][1].as_str().unwrap().to_owned(),
+    };
+    let inner = Json::from(&accepted["args"][2]);
+    let mut fresh = Succession::new();
+    let got = host
+        .store
+        .transaction(|tx| Ok(fresh.on_message(&host, tx, group, &sender, &inner).is_err()))
+        .unwrap();
+    assert!(got, "receiving refuses the clock");
+}

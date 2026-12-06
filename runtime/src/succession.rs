@@ -255,8 +255,11 @@ fn gid(group_id: &str) -> Result<Vec<u8>, StorageError> {
     b64_decode(group_id, "group id").map_err(backend)
 }
 
-fn seconds(now: i64) -> u64 {
-    u64::try_from(now).unwrap_or(0)
+/// The clock in unsigned seconds, as the core checks a vote's time. A clock
+/// before 1970 is an error, as the Python's binding raises on it: read as 0,
+/// every vote would look unexpired.
+fn seconds(now: i64) -> Result<u64, StorageError> {
+    u64::try_from(now).map_err(|_| backend("the clock is before 1970"))
 }
 
 /// An integer field as the Python's `int()` reads one the core wrote.
@@ -319,11 +322,11 @@ fn verify(
     policy: &[u8],
     group: &[u8],
     data: &[u8],
-    now: i64,
+    now: u64,
 ) -> Result<SuccessionVote, agentconnect_core::Error> {
     let policy = GroupPolicy::from_json(policy)?;
     let vote = SuccessionVote::from_json(data)?;
-    vote.check_received(&policy, group, seconds(now))?;
+    vote.check_received(&policy, group, now)?;
     Ok(vote)
 }
 
@@ -423,7 +426,7 @@ impl Succession {
         // drops the vote: the group was just used to open the message, so no
         // peer can cause it.
         let (raw, _) = policy(h, group_id)?;
-        let vote = match verify(&raw, &gid(group_id)?, &data, h.now()) {
+        let vote = match verify(&raw, &gid(group_id)?, &data, seconds(h.now())?) {
             Ok(vote) => vote,
             Err(e) => return drop(tx, e.kind().as_str()),
         };
@@ -491,7 +494,7 @@ pub fn valid_votes(
     let now = h.now();
     let mut out = Vec::new();
     for row in store::votes(tx, group_id)? {
-        if verify(&raw, &group, &row.vote, now).is_err() {
+        if verify(&raw, &group, &row.vote, seconds(now)?).is_err() {
             store::delete(tx, group_id, &row.voter, &row.old_owner)?;
             continue;
         }
@@ -849,15 +852,9 @@ pub fn vote(
     {
         return Err(refuse(409, "that identity is not the owner"));
     }
-    let now = h.now();
+    let now = seconds(h.now())?;
     let data = h
-        .sign_vote(
-            &raw,
-            &group,
-            new_owner,
-            seconds(now),
-            seconds(LIFETIME_SECS),
-        )
+        .sign_vote(&raw, &group, new_owner, now, seconds(LIFETIME_SECS)?)
         .map_err(|e| refuse(409, &format!("vote: {e}")))?;
     let vote = verify(&raw, &group, &data, now).map_err(|e| refuse(409, &format!("vote: {e}")))?;
     let obj = loads(&data, "vote")?;
