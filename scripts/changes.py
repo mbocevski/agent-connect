@@ -7,7 +7,10 @@ with any space it starts or ends with) and prints `name=value` lines for
 
 * the groups that changed: `rust`, `python`, `images`, `docs`, `ci`, `unknown`;
 * one `run_<job>` flag for each job that is skipped when nothing it depends on
-  changed.
+  changed;
+* `platform_macos`: whether a path under `.github/` changed. A pull request
+  that changes one can't be part of a batch (scripts/merge-train.sh), whose run
+  would test it on macOS, so its own run includes the macOS job.
 
 A change to the `ci` group, or to a path no rule places, runs everything, and
 so does `--all` (pushes to main, manual runs). Paths are placed by their top
@@ -143,7 +146,10 @@ def classify(paths: Iterable[str], *, everything: bool = False) -> dict[str, str
     """The `name=value` outputs for a set of changed paths."""
     found: set[str] = set()
     unknown = False
+    workflows = False
     for path in paths:
+        # The train's own rule, on the path as git gives it.
+        workflows = workflows or path.startswith(".github/")
         groups = groups_of(path)
         if groups is None:
             unknown = True
@@ -154,6 +160,7 @@ def classify(paths: Iterable[str], *, everything: bool = False) -> dict[str, str
     out["unknown"] = str(unknown).lower()
     for job, needs in JOB_GROUPS.items():
         out[f"run_{job}"] = str(run_all or bool(needs & found)).lower()
+    out["platform_macos"] = str(everything or workflows).lower()
     return out
 
 

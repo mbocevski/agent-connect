@@ -41,7 +41,13 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    on conflicts and tells you how to continue. Don't use GitHub's "Update
    branch" button or `gh pr update-branch`: they rewrite your commits without
    signatures and the ruleset then blocks the merge.
-6. Once CI is green: `just merge <pr-number>`. It checks the PR and
+6. Once CI is green, merge it in a batch: `just merge-train --batch
+   <pr-number>` (one PR or several, see below). A pull request's own run
+   doesn't include macOS; the batch's run does. `just merge <pr-number>` by
+   itself is for a PR no batch takes (one that changes `.github/`, a bot's,
+   a fork's), whose own run includes macOS, and for a change that needs no
+   platform job, such as documents alone. It refuses any other PR and names
+   the batch command. It checks the PR and
    squash-merges it with the PR title and an empty body, bound to the head it
    checked. It then deletes the PR's branch on GitHub and nothing on your
    machine: your local branch, and a worktree that has it checked out, stay
@@ -62,7 +68,11 @@ run that a newer one replaced doesn't stop it), then `just merge`. The gates are
 the required check (`ci-ok`), code scanning (`CodeQL` has to have reported
 and passed, and no `Analyze (<language>)` check may be pending) and the
 integration jobs (`integration (stores)` and `integration (demos)`, which test
-security behaviour end to end). A check that is none of these, the platform and
+security behaviour end to end), and the macOS job. A pull request's run has
+the macOS job only when no batch takes the PR or it carries the `macos` label
+(`TESTING.md`, "Where macOS runs"); for any other the train stops at once and
+names `just merge-train --batch <pr-number>`, which is how such a PR merges.
+A check that is none of these, the Linux arm64 and
 image jobs, doesn't hold the
 merge while it is still running (the train names the ones it didn't wait for,
 and the push to `main` runs them again); one that has failed or was cancelled
@@ -154,7 +164,8 @@ Not every PR can be part of a batch. A train branch's run is a push run of this
 repository, not a pull request's, so the train refuses the whole list, before
 it builds anything, if one of the PRs comes from a fork, is by a bot (Dependabot
 included) or changes a file under `.github/`. Merge those with the train
-without `--batch`, which tests each as a pull request.
+without `--batch`, which tests each as a pull request: for these three kinds
+the pull request's own run includes the macOS job, and the train waits for it.
 
 With a batch `just merge` prints every check it makes: the train branch's tip
 and its run, the PR's commit and recorded head, where `main` is, GitHub's merge
