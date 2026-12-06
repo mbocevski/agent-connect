@@ -11,7 +11,9 @@
 use std::path::{Path, PathBuf};
 
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
-use agentconnect_runtime::evaluation::{Decision, decide, still_approves};
+use agentconnect_runtime::evaluation::{
+    Decision, RELAY_QUOTA_KEY, decide, evaluate, still_approves,
+};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError, Tx,
 };
@@ -181,14 +183,16 @@ fn step(tx: &mut dyn Tx, s: &Value) -> Result<Value, StorageError> {
             kv::set(tx, &st("key"), &st("value"))?;
             Value::Null
         }
-        "decide" => decision_json(&decide(
-            tx,
-            &request(&a["request"]),
-            b("active"),
-            i("now"),
-            b("restricted"),
-            &mut fresh,
-        )?),
+        "decide" => {
+            let req = request(&a["request"]);
+            let decided = decide(tx, &req, b("active"), i("now"), b("restricted"), &mut fresh)?;
+            if !b("restricted") {
+                // `evaluate` is the decision's approval, without the tier.
+                let approval = evaluate(tx, &req, b("active"), i("now"), &mut fresh)?;
+                assert_eq!(approval, decided.approval);
+            }
+            decision_json(&decided)
+        }
         "still" => still_approves(
             tx,
             &request(&a["request"]),
@@ -231,4 +235,54 @@ fn the_rules_decide_as_the_pythons_do() {
         }
     }
     assert!(decided > 100, "{decided}");
+}
+
+/// A stored rule or quota the Python couldn't read (`int()` of caps that
+/// aren't whole numbers, of a quota that isn't a time) makes it raise, so
+/// nothing is approved: the Rust answers with an error, not a decision.
+#[test]
+fn an_unreadable_rule_or_quota_approves_nothing() {
+    let pinned = r#"{"name": "a-pin", "kind": "pinned", "enabled": true, "created_at": 0,
+        "changed_at": 0, "caps": CAPS, "profile": "standard", "purpose": null,
+        "fields": {"entries": [{"identity": "ac:v0:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}}"#;
+    let knock = Request {
+        via: "knock".into(),
+        identity: "ac:v0:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        ..Request::default()
+    };
+    let good = r#"{"new_per_hour": 2, "new_per_day": 3, "open_at_once": 2, "lifetime_secs": null}"#;
+    let mut fresh = || unreachable!("no open rule here");
+    for (caps, quota) in [
+        (
+            r#"{"new_per_hour": "2", "new_per_day": 3, "open_at_once": 2, "lifetime_secs": null}"#,
+            None,
+        ),
+        (
+            r#"{"new_per_hour": 2, "new_per_day": 3, "open_at_once": 2.5, "lifetime_secs": null}"#,
+            None,
+        ),
+        (good, Some("soon")),
+    ] {
+        let (_dir, store) = open();
+        let got = store.transaction(|tx| {
+            trust::put_rule(tx, &rule_of(&pinned.replace("CAPS", caps)))?;
+            if let Some(q) = quota {
+                kv::set(tx, RELAY_QUOTA_KEY, q)?;
+            }
+            Ok(decide(tx, &knock, true, 0, false, &mut fresh))
+        });
+        assert!(
+            matches!(got, Ok(Err(StorageError::Backend(_)))),
+            "{caps} {quota:?}"
+        );
+    }
+    // The same rule, readable, approves.
+    let (_dir, store) = open();
+    let got = store
+        .transaction(|tx| {
+            trust::put_rule(tx, &rule_of(&pinned.replace("CAPS", good)))?;
+            decide(tx, &knock, true, 0, false, &mut fresh)
+        })
+        .unwrap();
+    assert_eq!(got.approval.unwrap().rule, "a-pin");
 }
