@@ -147,7 +147,10 @@ fn from_data(data: &Json) -> Result<Option<String>, Failure> {
         match data.get(field) {
             None | Some(Json::Null) => {}
             Some(value) => {
-                let value = py_str(value).ok_or_else(|| not_a_cause(field))?;
+                let value = py_str(value).ok_or_else(|| {
+                    debug_assert!(false, "an event's {field} is a list or an object");
+                    not_a_cause(field)
+                })?;
                 return Ok(Some(format!("{field}={value}")));
             }
         }
@@ -163,7 +166,6 @@ fn canonical(group_id: Option<&str>, kind: &str, cause: &str) -> String {
 }
 
 fn not_a_cause(field: &str) -> Failure {
-    debug_assert!(false, "an event's {field} is a list or an object");
     Failure {
         kind: Kind::Fails,
         group_id: None,
@@ -394,6 +396,17 @@ mod tests {
             &mut Causes::default(),
             &rng,
         );
+    }
+
+    #[test]
+    fn what_a_refused_cause_and_a_failed_random_source_answer() {
+        let refused = not_a_cause("msg_id");
+        assert_eq!(refused.kind, Kind::Fails);
+        assert_eq!(refused.group_id, None);
+        assert_eq!(refused.reason, "an event's msg_id is a list or an object");
+        let random = no_randomness();
+        assert_eq!(random.kind, Kind::Transient);
+        assert_eq!(random.reason, "the random source failed");
     }
 
     #[test]

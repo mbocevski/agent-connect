@@ -308,3 +308,74 @@ fn reset_verified_once<S: Storage>(db: &S) -> Result<(), StorageError> {
         kv_set(tx, SAS_RUN_MARKER.0, SAS_RUN_MARKER.1)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{Executed, Rows};
+
+    /// A storage whose every query answers the same rows.
+    struct Canned(Rows);
+
+    struct CannedTx(Rows);
+
+    impl Tx for CannedTx {
+        fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Rows, StorageError> {
+            Ok(self.0.clone())
+        }
+
+        fn execute(&mut self, _sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
+            Ok(Executed {
+                changes: 0,
+                last_insert_rowid: 0,
+            })
+        }
+    }
+
+    impl Storage for Canned {
+        fn transaction<R>(
+            &self,
+            f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+        ) -> Result<R, StorageError> {
+            f(&mut CannedTx(self.0.clone()))
+        }
+    }
+
+    fn one(value: SqlValue) -> Canned {
+        Canned(vec![vec![value]])
+    }
+
+    #[test]
+    fn a_version_is_an_integer_or_an_error() {
+        assert_eq!(version(&one(SqlValue::Integer(7))).unwrap(), 7);
+        assert!(version(&Canned(vec![])).is_err());
+        assert!(version(&one(SqlValue::Text("7".into()))).is_err());
+    }
+
+    #[test]
+    fn only_the_text_names_of_a_table_are_columns() {
+        let rows = vec![
+            vec![SqlValue::Text("id".into())],
+            vec![SqlValue::Integer(3)],
+            vec![],
+            vec![SqlValue::Text("at".into())],
+        ];
+        assert_eq!(columns(&Canned(rows), "t").unwrap(), ["id", "at"]);
+    }
+
+    #[test]
+    fn a_kv_value_is_read_as_the_python_stores_it() {
+        assert_eq!(
+            kv_get(&one(SqlValue::Text("x".into())), "k")
+                .unwrap()
+                .as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            kv_get(&one(SqlValue::Integer(5)), "k").unwrap().as_deref(),
+            Some("5")
+        );
+        assert_eq!(kv_get(&one(SqlValue::Null), "k").unwrap(), None);
+        assert_eq!(kv_get(&Canned(vec![]), "k").unwrap(), None);
+    }
+}
