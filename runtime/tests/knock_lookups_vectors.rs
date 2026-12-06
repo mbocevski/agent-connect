@@ -1,0 +1,289 @@
+//! Contract vector `testdata/runtime-knock-lookups.json`: the knocker's
+//! lookups in the Rust runtime (`knocks::Lookups`) answer what the Python
+//! runtime's `KnockService` answers, case by case on the same copy of the
+//! data-directory fixture, with the directory and the owner-file fetch
+//! scripted: a listing reference, a listing inspected (each check a served
+//! listing can fail, the rollback guard, the owner file's verdicts over
+//! time) and a directory searched. Each step compares the answer or the
+//! error, the calls made, and the listing as seen after. The Python side is
+//! `daemon/tests/test_discovery_vectors.py`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_runtime::config::DirectoryConfig;
+use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
+use agentconnect_runtime::directory::DirectoryError;
+use agentconnect_runtime::knocks::{
+    self, KnockerHost, LookupError, Lookups, check_claim, knock_request_id, relay_code,
+};
+use agentconnect_runtime::ownerfile::OwnerFetch;
+use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage};
+use agentconnect_runtime::store::Store;
+use agentconnect_runtime::store::knocks as table;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(name)
+}
+
+fn vectors() -> Value {
+    let text = std::fs::read_to_string(testdata("runtime-knock-lookups.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn open() -> (tempfile::TempDir, Store<SqlCipherStorage>) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["mls.sqlite3", "daemon.sqlite3"] {
+        std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
+    }
+    let keys = MemoryKeyStore::new();
+    keys.put(
+        DB_KEY,
+        &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+    )
+    .unwrap();
+    let data = DataDir::open(dir.path(), &keys).unwrap();
+    (dir, Store::new(data.daemon))
+}
+
+fn bytes_of(v: &Value) -> Vec<u8> {
+    b64_decode(v.as_str().unwrap(), "bytes").unwrap()
+}
+
+fn directories(context: &Value) -> Vec<DirectoryConfig> {
+    context["directories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| DirectoryConfig {
+            host: d["host"].as_str().unwrap().to_owned(),
+            keys: d["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| bytes_of(k).try_into().unwrap())
+                .collect(),
+            url: String::new(),
+        })
+        .collect()
+}
+
+fn error(answer: &Value) -> Option<DirectoryError> {
+    let a = answer.as_array()?;
+    let status = u16::try_from(a[1].as_u64().unwrap()).unwrap();
+    Some(DirectoryError::new(
+        a[0].as_str().unwrap(),
+        status,
+        a[2].as_str().unwrap(),
+    ))
+}
+
+/// The engine around one case: the store, and the directory and the owner
+/// fetch answering as the current step says.
+struct Host {
+    store: Store<SqlCipherStorage>,
+    context: Value,
+    directories: Vec<DirectoryConfig>,
+    step: Mutex<Value>,
+    calls: Mutex<Vec<Value>>,
+}
+
+impl Host {
+    fn step(&self, key: &str) -> Value {
+        self.step.lock().unwrap()[key].clone()
+    }
+
+    fn call(&self, call: Value) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl KnockerHost for Host {
+    type Storage = SqlCipherStorage;
+
+    fn store(&self) -> &Store<SqlCipherStorage> {
+        &self.store
+    }
+
+    fn now(&self) -> i64 {
+        self.step("at")
+            .as_i64()
+            .unwrap_or_else(|| self.context["now"].as_i64().unwrap())
+    }
+
+    fn me(&self) -> String {
+        self.step("me")
+            .as_str()
+            .unwrap_or_else(|| self.context["knocker"].as_str().unwrap())
+            .to_owned()
+    }
+
+    fn relay_host(&self) -> &str {
+        self.context["relay"].as_str().unwrap()
+    }
+
+    fn directories(&self) -> &[DirectoryConfig] {
+        match self.step("pinned").as_str() {
+            Some("one") => &self.directories[..1],
+            Some("none") => &[],
+            _ => &self.directories,
+        }
+    }
+
+    fn domain_check(&self) -> bool {
+        true
+    }
+
+    async fn fetch_listing(
+        &self,
+        directory: &DirectoryConfig,
+        name: &str,
+    ) -> Result<Vec<u8>, DirectoryError> {
+        self.call(json!(["fetch_listing", directory.host, name]));
+        let served = self.step("served");
+        if let Some(e) = error(&served) {
+            return Err(e);
+        }
+        Ok(bytes_of(
+            &self.context["listings"][served.as_str().unwrap()],
+        ))
+    }
+
+    async fn search(
+        &self,
+        directory: &DirectoryConfig,
+        q: Option<&str>,
+        skill: Option<&str>,
+    ) -> Result<Map<String, Value>, DirectoryError> {
+        self.call(json!(["search", directory.host, q, skill]));
+        let answer = self.step("answer");
+        match error(&answer) {
+            Some(e) => Err(e),
+            None => Ok(answer.as_object().unwrap().clone()),
+        }
+    }
+
+    async fn fetch_owner(&self, domain: &str) -> OwnerFetch {
+        self.call(json!(["fetch_owner", domain]));
+        let owner = self.step("owner");
+        let name = owner.as_str();
+        if let Some(file) = name.and_then(|n| self.context["owner_files"].get(n)) {
+            return OwnerFetch {
+                data: Some(bytes_of(file)),
+                failure: None,
+            };
+        }
+        let failure = match name {
+            Some("timeout") => "timeout",
+            _ => "unreachable",
+        };
+        OwnerFetch {
+            data: None,
+            failure: Some(failure),
+        }
+    }
+}
+
+fn seen_json(row: Option<table::SeenRow>) -> Value {
+    row.map_or(Value::Null, |r| {
+        json!({
+            "directory": r.directory,
+            "name": r.name,
+            "hw_issued_at": r.hw_issued_at,
+            "hw_identity": r.hw_identity,
+            "last": r.last.map(|b| json!({"blob": b64(&b)})),
+            "last_vouched_at": r.last_vouched_at,
+            "last_negative_at": r.last_negative_at,
+            "last_negative": r.last_negative,
+            "latest_at": r.latest_at,
+            "latest": r.latest,
+            "seen_at": r.seen_at,
+        })
+    })
+}
+
+#[tokio::test]
+async fn the_knockers_lookups_answer_as_the_pythons_do() {
+    let v = vectors();
+    let context = &v["context"];
+    for case in v["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let (_dir, store) = open();
+        let lookups = Lookups::new(Host {
+            store,
+            context: context.clone(),
+            directories: directories(context),
+            step: Mutex::new(Value::Null),
+            calls: Mutex::new(Vec::new()),
+        });
+        assert_eq!(format!("{lookups:?}"), "Lookups { .. }");
+        for (i, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+            *lookups.host().step.lock().unwrap() = step.clone();
+            lookups.host().calls.lock().unwrap().clear();
+            let reference = step["ref"].as_str().unwrap_or_default();
+            let got: Result<Value, LookupError> = match step["op"].as_str().unwrap() {
+                "inspect" => {
+                    lookups
+                        .inspect(reference, step["domain_check"].as_bool())
+                        .await
+                }
+                "search" => {
+                    lookups
+                        .search(
+                            step["directory"].as_str(),
+                            step["q"].as_str(),
+                            step["skill"].as_str(),
+                        )
+                        .await
+                }
+                _ => lookups
+                    .reference(reference)
+                    .map(|(entry, name)| json!([entry.host, name])),
+            };
+            match got {
+                Ok(result) => assert_eq!(result, step["result"], "{name} step {i}"),
+                Err(LookupError::Api(e)) => assert_eq!(
+                    json!({"status": e.status, "code": e.code, "message": e.message}),
+                    step["error"],
+                    "{name} step {i}"
+                ),
+                Err(e) => panic!("{name} step {i}: {e}"),
+            }
+            let calls = lookups.host().calls.lock().unwrap().clone();
+            assert_eq!(Value::Array(calls), step["calls"], "{name} step {i}: calls");
+            let seen = lookups
+                .host()
+                .store
+                .transaction(|tx| table::seen(tx, "directory.example.org", "planner"))
+                .unwrap();
+            assert_eq!(seen_json(seen), step["seen"], "{name} step {i}: seen");
+        }
+    }
+}
+
+#[test]
+fn the_helpers_answer_as_the_pythons_do() {
+    let v = vectors();
+    let context = &v["context"];
+    for pair in context["request_ids"].as_array().unwrap() {
+        assert_eq!(json!(knock_request_id(&bytes_of(&pair[0]))), pair[1]);
+    }
+    for (code, want) in context["relay_codes"].as_object().unwrap() {
+        assert_eq!(json!(relay_code(code)), *want, "{code}");
+    }
+    for (domain, want) in context["claims"].as_object().unwrap() {
+        let got = check_claim(domain).err().map(|e| e.message);
+        assert_eq!(json!(got), *want, "{domain}");
+    }
+    assert_eq!(knocks::claim(None, &Value::Null), Map::new());
+    let claimed = knocks::claim(Some("example.com"), &json!("verified"));
+    assert_eq!(
+        Value::Object(claimed),
+        json!({"owner_domain": "example.com", "owner_domain_check": "verified"})
+    );
+}

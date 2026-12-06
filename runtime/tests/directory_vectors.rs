@@ -122,6 +122,11 @@ fn calls_send_and_read_what_the_python_sends_and_reads() {
             "publish" => Ok(directory::publish_request(url, &b64(&case["body"]))),
             "withdraw" => Ok(directory::withdraw_request(url, &b64(&case["body"]))),
             "fetch_listing" => directory::fetch_listing_request(url, str_of(&case["name"])),
+            "search" => Ok(directory::search_request(
+                url,
+                case["q"].as_str(),
+                case["skill"].as_str(),
+            )),
             other => panic!("unknown call {other}"),
         };
         let request = match made {
@@ -134,7 +139,9 @@ fn calls_send_and_read_what_the_python_sends_and_reads() {
         };
         assert_eq!(request_json(&request), case["request"], "{case}");
         let answer = response(&case["answer"]);
-        let outcome = if case["call"] == "fetch_listing" {
+        let outcome = if case["call"] == "search" {
+            directory::search_answer(&answer).map(Value::Object)
+        } else if case["call"] == "fetch_listing" {
             directory::listing_answer(&answer)
                 .map(|body| Value::from(agentconnect_core::encoding::hex(&Sha256::digest(body))))
         } else {
@@ -147,6 +154,9 @@ fn calls_send_and_read_what_the_python_sends_and_reads() {
     }
     // Every way out is in the file: success, a refusal of ours before the
     // request, and an error after it, for each call.
+    let searched =
+        |pred: &dyn Fn(&Value) -> bool| calls.iter().any(|c| c["call"] == "search" && pred(c));
+    assert!(searched(&|c| c.get("ok").is_some()) && searched(&|c| c.get("error").is_some()));
     for call in ["publish", "withdraw", "fetch_listing"] {
         let of = |pred: &dyn Fn(&Value) -> bool| calls.iter().any(|c| c["call"] == call && pred(c));
         assert!(of(&|c| c.get("ok").is_some()), "{call}");
