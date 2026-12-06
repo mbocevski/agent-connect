@@ -134,6 +134,12 @@ def test_a_release_pr_is_opened_against_its_release_branch(tmp_path: Path, versi
     assert f"--base release/{version} --head release-prep/{version}" in _create(tmp_path)
 
 
+def test_a_release_pr_takes_its_labels_with_it(tmp_path: Path) -> None:
+    result = _pr(tmp_path, "skip-docs", BRANCH="release-prep/1.2.3")
+    assert result.returncode == 0, result.stderr
+    assert "--base release/1.2.3 --head release-prep/1.2.3 --label skip-docs" in _create(tmp_path)
+
+
 @pytest.mark.parametrize(
     "branch",
     [

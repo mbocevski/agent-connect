@@ -61,8 +61,9 @@ Next, in a checkout of $prep (git worktree add <dir> $prep):
   1. just set-version $version
   2. just changelog-cut $version      (and docs/releases/$version.md, when the notes need one)
   3. commit it all as 'chore: release $version'
-  4. just pr                          (opens the pull request against $branch)
-  5. just merge <pr-number>           (once its checks are green)
+  4. just pr macos                    (opens the pull request against $branch; the
+                                      label puts the macOS job in its run)
+  5. just merge <pr-number>           (once its checks are green, macOS among them)
   6. when the ci run of that merge has passed on $branch: the dry run
      (gh workflow run release.yml --ref $branch), then, from a checkout of
      origin/main, just release-tag $version

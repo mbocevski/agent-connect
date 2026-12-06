@@ -400,10 +400,12 @@ the next release, and so is a fix found while the release is made: it goes to
    present, replaces the CHANGELOG section and the install command in the
    release notes; write one when the section is over GitHub's 125000
    characters for a Release body.
-4. Commit it as `chore: release X.Y.Z` and run `just pr`, which opens the
-   release PR against `release/X.Y.Z`. When its checks are green,
-   `just merge <pr-number>` merges it there. That merge is a push to the
-   release branch, and the `ci` run it starts has every job, macOS included.
+4. Commit it as `chore: release X.Y.Z` and run `just pr macos`, which opens
+   the release PR against `release/X.Y.Z` with the `macos` label: no batch
+   takes a release PR, so its own run has to include the macOS job. When its
+   checks are green, `just merge <pr-number>` merges it there. That merge is a
+   push to the release branch, and the `ci` run it starts has every job, macOS
+   included.
 5. When that run has passed, run the `release` workflow by hand on the release
    branch (`gh workflow run release.yml --ref release/X.Y.Z`: the dry run,
    everything except publishing). Then, with `origin/main` checked out,

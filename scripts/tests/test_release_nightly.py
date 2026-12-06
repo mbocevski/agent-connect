@@ -1277,6 +1277,8 @@ def test_release_branch_makes_the_branch_on_github_and_one_here_for_the_pr(cut: 
         "just set-version 1.0.0",
         "just changelog-cut 1.0.0",
         "'chore: release 1.0.0'",
+        # With the label: no batch takes a release PR, so its own run has macOS.
+        "just pr macos ",
         "just release-tag 1.0.0",
         "just release-forward 1.0.0",
     ):
