@@ -8,6 +8,7 @@ tree, closed PR) run everywhere.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -343,6 +344,185 @@ def test_conflict_stops_with_instructions_then_resumes(repo: Env) -> None:
     assert done.returncode == 0, done.stderr
     assert repo.git("rev-parse", "origin/feat") == repo.git("rev-parse", "HEAD")
     assert set(_statuses(repo)) <= {"G", "U"}
+
+
+# -- a commit that is not replayed ------------------------------------------------------
+#
+# The re-signing step follows each commit of the branch in the rebase, and
+# amends whatever HEAD is. A commit that the rebase drops, or that is skipped
+# at a conflict, leaves HEAD on the commit before it: for the branch's first
+# commit, that is the tip of main.
+
+
+def _is_on_main(e: Env) -> None:
+    """What was pushed is main's own tip, untouched, with the branch on top."""
+    main = e.git("rev-parse", "origin/main")
+    pushed = e.git("rev-parse", "origin/feat")
+    assert pushed == e.git("rev-parse", "HEAD")
+    assert e.git("merge-base", main, pushed) == main
+    # No copy of a commit of main at the bottom of the branch.
+    subjects = e.git("log", "--format=%s", f"{main}..{pushed}").splitlines()
+    assert not [s for s in subjects if s.startswith("main: ")], subjects
+
+
+def _main_takes(e: Env, files: dict[str, str], subject: str) -> str:
+    e.git("switch", "-q", "main")
+    for name, text in files.items():
+        (e.work / name).write_text(text, encoding="utf-8")
+        e.git("add", name)
+    e.git("commit", "-q", "-m", f"main: {subject}")
+    e.git("push", "-q", "origin", "main")
+    e.git("switch", "-q", "feat")
+    return e.git("rev-parse", "origin/main")
+
+
+@needs_gpg
+def test_a_first_commit_main_already_has_doesnt_get_mains_tip_amended(repo: Env) -> None:
+    """The PR below this one was squash-merged: main has this branch's first
+    commit inside a larger one, so replaying it changes nothing and it is
+    dropped."""
+    main = _main_takes(repo, {"feat1.txt": "x\n", "more.txt": "m\n"}, "the squash of another PR")
+    result = repo.run()
+    assert result.returncode == 0, result.stderr
+    _is_on_main(repo)
+    assert repo.git("rev-parse", "origin/main") == main
+    assert repo.git("log", "--format=%s", "origin/main..origin/feat").splitlines() == [
+        "add feat2.txt"
+    ]
+    assert set(_statuses(repo)) <= {"G", "U"}
+
+
+@needs_gpg
+def test_every_commit_main_already_has_leaves_the_branch_at_main(repo: Env) -> None:
+    main = _main_takes(
+        repo, {"feat1.txt": "x\n", "feat2.txt": "x\n", "more.txt": "m\n"}, "both, squashed"
+    )
+    result = repo.run()
+    assert result.returncode == 0, result.stderr
+    assert repo.git("rev-parse", "HEAD") == main
+    assert repo.git("rev-parse", "origin/feat") == main
+
+
+@needs_gpg
+def test_a_commit_main_has_in_the_middle_leaves_the_one_before_it_signed_once(repo: Env) -> None:
+    main = _main_takes(repo, {"feat2.txt": "x\n", "more.txt": "m\n"}, "the second, squashed")
+    result = repo.run()
+    assert result.returncode == 0, result.stderr
+    _is_on_main(repo)
+    assert repo.git("rev-parse", "origin/main") == main
+    assert repo.git("log", "--format=%s", "origin/main..origin/feat").splitlines() == [
+        "add feat1.txt"
+    ]
+    assert set(_statuses(repo)) <= {"G", "U"}
+
+
+@needs_gpg
+def test_a_first_commit_skipped_at_a_conflict_doesnt_get_mains_tip_amended(repo: Env) -> None:
+    """Main has another version of the first commit's file: the rebase stops, and
+    the commit is skipped as one main has taken in already."""
+    main = _main_takes(repo, {"feat1.txt": "main's version\n"}, "another version of feat1")
+    result = repo.run()
+    assert result.returncode != 0
+    assert "git rebase --continue" in result.stderr
+    subprocess.run(
+        ["git", "rebase", "--skip"],
+        cwd=repo.work,
+        env={**repo.env, "GIT_EDITOR": "true"},
+        check=True,
+        capture_output=True,
+    )
+    assert not (repo.work / ".git" / "rebase-merge").exists()
+    # Before anything is pushed: main's tip is in the branch as it is on main.
+    assert repo.git("merge-base", "origin/main", "HEAD") == main
+    done = repo.run()
+    assert done.returncode == 0, done.stderr
+    _is_on_main(repo)
+    assert repo.git("log", "--format=%s", "origin/main..origin/feat").splitlines() == [
+        "add feat2.txt"
+    ]
+
+
+def test_the_resigning_step_never_amends_a_commit_of_the_base() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert (
+        'resign="git merge-base --is-ancestor HEAD refs/remotes/$remote/$base '
+        '|| git commit --amend --no-edit -S"'
+    ) in text
+    assert '--exec "$resign"' in text
+    assert "--exec 'git commit --amend" not in text
+
+
+def _run_with_base(e: Env, base: str) -> subprocess.CompletedProcess[str]:
+    env = dict(e.env)
+    env["FAKE_PR_JSON"] = json.dumps(
+        {"state": "OPEN", "headRefName": "feat", "baseRefName": base, "isCrossRepository": False}
+    )
+    return subprocess.run(
+        ["bash", str(SCRIPT), "7"], cwd=e.work, env=env, capture_output=True, text=True, check=False
+    )
+
+
+def _nothing_ran(e: Env) -> None:
+    assert not list(e.work.glob("pwned*"))
+    assert not (e.work / ".git" / "rebase-merge").exists()
+    assert e.git("rev-parse", "HEAD") == e.git("rev-parse", "origin/feat")
+    assert e.git("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "main; touch pwned",
+        "main;touch pwned",
+        "$(touch pwned)",
+        "`touch pwned`",
+        "main||touch${IFS}pwned",
+        "main&&touch${IFS}pwned",
+        "main>pwned",
+        "main\ntouch pwned",
+        "a..b",
+        "main..main",
+        "..",
+        "-x",
+        "main main",
+        "main'",
+        'main"',
+        "",
+    ],
+)
+def test_a_base_that_is_no_plain_branch_name_is_refused_by_name(repo: Env, base: str) -> None:
+    """Refused for what it is, before git is asked anything about it: the name
+    would go into a shell command."""
+    result = _run_with_base(repo, base)
+    assert result.returncode == 1
+    assert f"update-branch: 'origin/{base}' is not a name this script puts into a command" in (
+        result.stderr
+    )
+    _nothing_ran(repo)
+
+
+@pytest.mark.parametrize("base", ["main", "release/0.1.0a8", "feat/a-b_c.d", "v1"])
+def test_a_plain_branch_name_is_not_refused_for_its_name(repo: Env, base: str) -> None:
+    result = _run_with_base(repo, base)
+    assert "is not a name this script puts into a command" not in result.stderr
+
+
+@needs_gpg
+@pytest.mark.parametrize("name", ["b;>pwned", "b||>pwned-too", "b&&>pwned"])
+def test_a_branch_whose_name_is_a_command_never_reaches_the_rebase(repo: Env, name: str) -> None:
+    """Such a branch can exist: git allows these characters in a name. With it
+    as the PR's base and main moved on, the re-signing step would run it."""
+    repo.git("push", "-q", "origin", f"origin/main:refs/heads/{name}")
+    repo.git("switch", "-q", "main")
+    repo.commit("on-the-base.txt")
+    repo.git("push", "-q", "origin", f"main:refs/heads/{name}")
+    repo.git("switch", "-q", "feat")
+    repo.git("fetch", "-q", "origin")
+    assert repo.git("rev-parse", "--verify", f"refs/remotes/origin/{name}")
+    result = _run_with_base(repo, name)
+    assert result.returncode == 1
+    assert "is not a name this script puts into a command" in result.stderr
+    _nothing_ran(repo)
 
 
 @needs_gpg
