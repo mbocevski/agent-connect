@@ -54,6 +54,26 @@ impl Json {
     }
 }
 
+impl From<&Value> for Json {
+    /// The value as this module holds it (an object's keys in `serde_json`'s
+    /// order, which is sorted).
+    fn from(value: &Value) -> Self {
+        match value {
+            Value::Null => Json::Null,
+            Value::Bool(b) => Json::Bool(*b),
+            Value::Number(n) => Json::Number(n.clone()),
+            Value::String(s) => Json::String(s.clone()),
+            Value::Array(items) => Json::Array(items.iter().map(Json::from).collect()),
+            Value::Object(members) => Json::Object(
+                members
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Json::from(v)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 impl From<&Json> for Value {
     /// The value as `serde_json` holds it (its keys sorted).
     fn from(json: &Json) -> Self {

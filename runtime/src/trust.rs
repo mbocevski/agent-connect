@@ -7,7 +7,9 @@
 //! rule ([`widens`]), the caps ([`caps`]), the profile and the purpose, a
 //! connection's lifetime, the notes the human reads before committing, and
 //! the hashes a rule and a change preview are known by ([`rule_hash`],
-//! [`plan_hash`]), over the Python's canonical JSON ([`canonical`]).
+//! [`plan_hash`]), over the Python's canonical JSON ([`canonical`]); and
+//! each kind's anchor check for a request ([`anchor`]), which reads
+//! nothing but its arguments.
 //!
 //! A value the store keeps as text is built with its members in the
 //! Python's order ([`Json`]); a value only compared is a [`Value`].
@@ -127,6 +129,7 @@ pub struct KindSpec {
     pub anchor: &'static str,
     validate: Validate,
     narrows: fn(&Value, &Value) -> bool,
+    check: fn(&Value, &Request) -> Anchor,
 }
 
 /// ADR-007 Decision 4: exact identities, one rule named `pinned`.
@@ -137,6 +140,7 @@ pub static PINNED: KindSpec = KindSpec {
     anchor: "pinned",
     validate: pins,
     narrows: fewer_pins,
+    check: pinned,
 };
 
 /// ADR-007 Decision 3: exact owner domains whose file vouches for the
@@ -148,6 +152,7 @@ pub static OWNER_DOMAIN: KindSpec = KindSpec {
     anchor: "owner_domain",
     validate: domains,
     narrows: fewer_domains,
+    check: vouched,
 };
 
 /// ADR-007 Decision 5: identities chosen peers introduce, one hop only.
@@ -158,6 +163,7 @@ pub static INTRODUCTIONS: KindSpec = KindSpec {
     anchor: INTRODUCTION_ANCHOR,
     validate: introducers,
     narrows: fewer_introducers,
+    check: introduced,
 };
 
 /// ADR-007 Decision 6: any knock on one listing, into the restricted tier.
@@ -168,6 +174,7 @@ pub static OPEN: KindSpec = KindSpec {
     anchor: "open",
     validate: listing_fields,
     narrows: same_listing,
+    check: open,
 };
 
 /// Every kind, as the Python registers them.
@@ -892,4 +899,177 @@ pub fn plan_hash(
         ("moves".into(), moves.clone()),
     ]);
     sha256_hex(&canonical(&shown))
+}
+
+// -- anchors ---------------------------------------------------------------------
+
+/// What a kind's anchor check found for one request (ADR-007 Decision 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// The anchor holds: the rule may approve.
+    Holds,
+    /// The rule doesn't cover this request: try the next one.
+    NotCovered,
+    /// The check couldn't prove the anchor (a fetch failed or didn't
+    /// vouch): the request goes to the human and no later rule is tried.
+    Unproven,
+    /// The check isn't done yet (a fetch is due): the request waits for
+    /// it, and no later rule is tried meanwhile.
+    Pending,
+}
+
+impl Anchor {
+    /// The Python's value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Anchor::Holds => "holds",
+            Anchor::NotCovered => "not_covered",
+            Anchor::Unproven => "unproven",
+            Anchor::Pending => "pending",
+        }
+    }
+}
+
+/// An unused, unexpired introduction of a request's identity (ADR-007
+/// Decision 5), with what holds of its introducer now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Introduced {
+    /// The introduction's id.
+    pub intro_id: String,
+    /// Who introduced the identity.
+    pub introducer: String,
+    /// `human` or `agent`: who asked for it on the introducer's side.
+    pub origin: String,
+    /// The introducer is verified in the introduction's group.
+    pub verified: bool,
+    /// Still a member of that group of two, under no revoke of the human's,
+    /// and not itself connected by an introduction or an open door.
+    pub eligible: bool,
+}
+
+/// A connection request, as the anchor checks see it: a knock on a
+/// listing's door, or a JoinRequest on an invite. Only verified facts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    /// `knock` or `join`.
+    pub via: String,
+    /// The identity the request's signature and instance certificate
+    /// authenticated.
+    pub identity: String,
+    /// A knock's listing: its directory.
+    pub directory: Option<String>,
+    /// And its name.
+    pub name: Option<String>,
+    /// A join's invite.
+    pub invite_id: Option<String>,
+    /// A join's group.
+    pub group_id: Option<String>,
+    /// A join on an invite the human made with `--pinned-only`: only then
+    /// may the `pinned` kind approve a join (Decision 4).
+    pub pinned_only: bool,
+    /// A knock's signed `owner_domain` claim (SPEC §6.6.2).
+    pub owner_domain: Option<String>,
+    /// What checking it found: a fetch result, or `None` before a fetch.
+    pub owner_check: Option<String>,
+    /// A join on an invite made with `--pinned-only --or-introduced`: only
+    /// then may the `introductions` kind approve a join (Decision 5).
+    pub or_introduced: bool,
+    /// The unused introductions of this identity.
+    pub introductions: Vec<Introduced>,
+}
+
+/// A knock, or a join on a `--pinned-only` invite, from a pinned identity
+/// (`_pinned`): the identity itself, or its fingerprint.
+fn pinned(fields: &Value, request: &Request) -> Anchor {
+    if request.via == "join" && !request.pinned_only {
+        return Anchor::NotCovered;
+    }
+    let keys = pin_keys(fields);
+    if keys.contains(&("identity".to_owned(), request.identity.clone())) {
+        return Anchor::Holds;
+    }
+    let by_fingerprint = keys.iter().any(|k| k.0 == "fingerprint")
+        && identity_fingerprint(&request.identity)
+            .is_ok_and(|fp| keys.contains(&("fingerprint".to_owned(), fp)));
+    if by_fingerprint {
+        Anchor::Holds
+    } else {
+        Anchor::NotCovered
+    }
+}
+
+/// A knock whose signed claim names an allowed domain (`_vouched`): held
+/// when the domain's file vouches for the knocker (SPEC §13.2.4), pending
+/// before the fetch, unproven when it doesn't vouch or the fetch failed.
+fn vouched(fields: &Value, request: &Request) -> Anchor {
+    let allowed = request
+        .owner_domain
+        .as_ref()
+        .is_some_and(|d| string_set(&fields["domains"]).contains(d));
+    if request.via != "knock" || !allowed {
+        return Anchor::NotCovered;
+    }
+    match request.owner_check.as_deref() {
+        None => Anchor::Pending,
+        Some("vouches") => Anchor::Holds,
+        Some(_) => Anchor::Unproven,
+    }
+}
+
+/// An unused introduction of the requester from a listed introducer that
+/// still holds an eligible connection (`_introduced`). A join only on an
+/// invite made for it.
+fn introduced(fields: &Value, request: &Request) -> Anchor {
+    if request.via == "join" && !request.or_introduced {
+        return Anchor::NotCovered;
+    }
+    let from = string_set(&fields["from"]);
+    let flag = |k: &str| fields[k].as_bool().unwrap_or(false);
+    let holds = request.introductions.iter().any(|intro| {
+        from.contains(&intro.introducer)
+            && intro.eligible
+            && (intro.verified || !flag("require_verified"))
+            && (intro.origin == "human" || flag("accept_agent"))
+    });
+    if holds {
+        Anchor::Holds
+    } else {
+        Anchor::NotCovered
+    }
+}
+
+/// Any knock on the rule's listing (`_open`, ADR-007 Decision 6). A join
+/// never: an invite's group isn't the restricted tier's.
+fn open(fields: &Value, request: &Request) -> Anchor {
+    if request.via != "knock" {
+        return Anchor::NotCovered;
+    }
+    let same = request.directory.as_deref() == fields["directory"].as_str()
+        && request.name.as_deref() == fields["name"].as_str();
+    if same {
+        Anchor::Holds
+    } else {
+        Anchor::NotCovered
+    }
+}
+
+/// The anchor check of a rule of `spec` with `fields` for `request`
+/// (`KindSpec.match`), reading nothing but its arguments. It reads the
+/// fields as [`fields`] makes them clean: ones that aren't the kind's shape
+/// cover nothing, and a key left out takes its kind's default.
+#[must_use]
+pub fn anchor(spec: &KindSpec, fields: &Value, request: &Request) -> Anchor {
+    // Fail closed: fields that aren't the kind's shape (a value of the wrong
+    // type, as in a hand-edited or foreign row) cover nothing; the Python
+    // raises on them and never approves. The check reads the clean fields,
+    // so a key the row lacks takes its kind's default (`require_verified`
+    // true), never a reading of its own.
+    let Json::Object(members) = Json::from(fields) else {
+        return Anchor::NotCovered;
+    };
+    match (spec.validate)(&members) {
+        Ok(clean) => (spec.check)(&Value::from(&clean), request),
+        Err(_) => Anchor::NotCovered,
+    }
 }
