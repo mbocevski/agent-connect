@@ -25,6 +25,18 @@ if [[ ${#labels[@]} -gt 0 ]]; then
     done
 fi
 
+# A skip label given here goes on the pull request below, and waives its check
+# for this push too: the pre-push hook reads the labels from the pull request
+# (scripts/hooks/with-pr-labels.sh), and on the first push there is none yet.
+# A variable that is set already is left as it is.
+for label in ${labels[@]+"${labels[@]}"}; do
+    case "$label" in
+        skip-changelog) [[ -n "${SKIP_CHANGELOG+set}" ]] || export SKIP_CHANGELOG=true ;;
+        skip-docs) [[ -n "${SKIP_DOCS+set}" ]] || export SKIP_DOCS=true ;;
+        skip-readme) [[ -n "${SKIP_README+set}" ]] || export SKIP_README=true ;;
+    esac
+done
+
 # shellcheck source=scripts/ssh-keepalive.sh
 source "$(dirname "$0")/ssh-keepalive.sh"
 git push -u origin "$branch"

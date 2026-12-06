@@ -33,7 +33,8 @@ case "$1 $2" in
     --format=%s) echo "subject of $4" ;;
     --format=%b) echo "body of $4" ;;
     esac ;;
-"push -u") echo "ssh=${GIT_SSH_COMMAND:-}" >>"$LOG" ;;
+"push -u") echo "ssh=${GIT_SSH_COMMAND:-}" >>"$LOG"
+    echo "skips=${SKIP_CHANGELOG-unset},${SKIP_DOCS-unset},${SKIP_README-unset}" >>"$LOG" ;;
 "config --get") if [ -n "${SSH_CONFIGURED:-}" ]; then echo "$SSH_CONFIGURED"; fi ;;
 esac
 """
@@ -123,6 +124,34 @@ def test_a_pull_request_without_labels_is_opened_as_before(tmp_path: Path) -> No
     assert "gh pr create --title subject of c1 --body body of c1 --base main --head feat/x" in calls
     assert not any(c.startswith("gh label list") for c in calls)
     assert result.stdout.strip() == "https://example.com/pull/9"
+
+
+@pytest.mark.parametrize(
+    ("labels", "skips"),
+    [
+        ((), "skips=unset,unset,unset"),
+        (("skip-changelog",), "skips=true,unset,unset"),
+        (("skip-docs",), "skips=unset,true,unset"),
+        (("skip-readme",), "skips=unset,unset,true"),
+        (("skip-changelog", "skip-docs", "skip-readme"), "skips=true,true,true"),
+        (("do-not-merge",), "skips=unset,unset,unset"),
+    ],
+)
+def test_a_skip_label_given_to_just_pr_waives_its_check_for_that_push(
+    tmp_path: Path, labels: tuple[str, ...], skips: str
+) -> None:
+    """The pre-push hook reads the labels from the pull request, and on the first
+    push there is none yet: the label is on the command line."""
+    result = _pr(tmp_path, *labels)
+    assert result.returncode == 0, result.stderr
+    assert skips in _calls(tmp_path)
+
+
+@pytest.mark.parametrize("value", ["false", "true", ""])
+def test_a_variable_set_by_hand_is_not_changed_by_a_label(tmp_path: Path, value: str) -> None:
+    result = _pr(tmp_path, "skip-changelog", "skip-docs", SKIP_CHANGELOG=value)
+    assert result.returncode == 0, result.stderr
+    assert f"skips={value},true,unset" in _calls(tmp_path)
 
 
 def test_every_label_goes_on_the_create_call(tmp_path: Path) -> None:
