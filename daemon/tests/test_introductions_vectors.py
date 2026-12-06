@@ -1,5 +1,5 @@
-"""Contract vectors ``testdata/runtime-introductions-store.json`` (and the
-other ``testdata/runtime-introductions*.json`` as they come): what the
+"""Contract vectors ``testdata/runtime-introductions-store.json`` and
+``testdata/runtime-introductions.json``: what the
 Python runtime's introductions (``agentconnect.runtime.introductions`` and
 the store's ``introductions`` table, ADR-007 Decision 5) answer and store,
 which the Rust runtime must do too (``runtime/tests/introductions_*.rs``,

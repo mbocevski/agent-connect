@@ -1,6 +1,7 @@
 {
 "description": "agentconnect.store's calls on the introductions table, call by call on a copy of testdata/data-dir/daemon.sqlite3, with what each answered (or that it raised) and the table as stored now and then. Written by scripts/gen_introductions_vectors.py.",
 "steps": [
+{"op":"next_purge","args":{},"result":null},
 {"op":"count_kept","args":{"now":1735689600},"result":0},
 {"op":"set_status","args":{"intro_id":"ckgq7JM61WhwAd9T5aZMTA","status":"used","request_id":"req-2","expect":"unused"},"result":false},
 {"op":"add","args":{"row":{"intro_id":"PqwpNOiiNRNXDrvWDL-TuA","group_id":"2awjiSZ7QtbNmd6sK1pgXQ","introducer":"ac:v0:U36knnx1sEMmBheSA2Bs4dikBXC9uoboL9H2l9JHle8","instance_id":"33bac8562dcd6c37","introduced":"ac:v0:E27_IEMPWbeIVHJUPXJ-FyPsc9lvwN6xfA_6EVCeSXI","issued_at":1735689460,"expires_at":1735689520,"origin":"human","object":{"hex":"1f3e537bc2703f585166895ce3fd72251be304699ca63775ac75d0b16c3aa796545fa380bc"},"sig_key":{"hex":"687ec17495ff47be0661add9280d8a7e5d3b8196f88f6b92dbde184a4522a0c5"},"received_at":1735689600,"status":"unused","request_id":null}},"result":null},
