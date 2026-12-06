@@ -13,6 +13,11 @@ checked against them.
   call by call on a copy of the data-directory fixture, with the rows as
   stored (``runtime/tests/invites_vectors.rs``).
 
+* ``testdata/runtime-group-policy.json``: the policy's arithmetic
+  (``agentconnect.runtime.groups``): ``policy_changes``, ``planned_policy``,
+  ``may_invite``, ``may_remove``, ``role_of`` and ``_role_holders`` over
+  random policies, requests and intents (``runtime/tests/group_policy_vectors.rs``).
+
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
 
@@ -38,6 +43,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS_OUT = ROOT / "testdata" / "runtime-groups.json"
 INVITES_OUT = ROOT / "testdata" / "runtime-invites.json"
+POLICY_OUT = ROOT / "testdata" / "runtime-group-policy.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -753,6 +759,147 @@ def invites_vectors() -> dict[str, Any]:
 # -- writing the files ----------------------------------------------------------
 
 
+# -- the policy's arithmetic ------------------------------------------------------
+
+POLICY_KEYS = (
+    "owner",
+    "admins",
+    "invite",
+    "remove",
+    "max_members",
+    "floor",
+    "floor_pinned",
+    "floor_moderator",
+    "freshness",
+    "succession",
+    "require_verified",
+    "loop_guard",
+)
+MEMBERS = (*IDENTITIES, "ac:v0:dave")
+
+
+def _value(rng: random.Random, key: str) -> Any:  # noqa: PLR0911 - one per key
+    if key == "owner":
+        return rng.choice([*MEMBERS, None, 5])
+    if key == "admins":
+        return rng.choice(
+            [
+                [],
+                rng.sample(MEMBERS, rng.randint(1, 3)),
+                [*rng.sample(MEMBERS, 2), 7],
+                None,
+                "ab",
+                {"ac:v0:bob": 1},
+            ]
+        )
+    if key in ("invite", "remove"):
+        return rng.choice(["members", "admins", "owner", None])
+    if key == "floor_moderator":
+        return rng.choice([*MEMBERS, None])
+    if key == "freshness":
+        return rng.choice([None, 60, {"max_age": 5}])
+    if key == "succession":
+        return rng.choice([None, {"after": 3600}, False])
+    if key == "loop_guard":
+        return {"max_agent_turns": rng.randint(1, 9)}
+    return rng.choice([True, False, 0, 1, 1.0, 12, "x", None])
+
+
+def _a_policy(rng: random.Random) -> dict[str, Any]:
+    keys = rng.sample(POLICY_KEYS, rng.randint(0, len(POLICY_KEYS)))
+    return {k: _value(rng, k) for k in keys}
+
+
+def _fields(rng: random.Random) -> dict[str, Any]:
+    from agentconnect.runtime.groups import POLICY_FIELDS  # noqa: PLC0415
+
+    pool = [*sorted(POLICY_FIELDS), "nope", "owner"]
+    keys = rng.sample(pool, rng.randint(0, 3))
+    return {k: (rng.randint(1, 9) if k == "max_agent_turns" else _value(rng, k)) for k in keys}
+
+
+def _intent(rng: random.Random) -> dict[str, Any]:  # noqa: PLR0911 - one per intent type
+    kind = rng.choice(["policy", "policy", "owner", "role", "role", "drop_roles", "nope"])
+    if kind == "policy":
+        roll = rng.random()
+        if roll < 0.15:
+            return {"type": "policy", "policy": rng.choice([_a_policy(rng), {"x": 1}, "p"])}
+        if roll < 0.2:
+            return {"type": "policy", "changes": rng.choice([None, "c", []])}
+        return {"type": "policy", "changes": _a_policy(rng)}
+    if kind == "owner":
+        intent: dict[str, Any] = {"type": "owner", "identity": rng.choice(MEMBERS)}
+        if rng.random() < 0.6:
+            intent["keep_admin"] = rng.choice([True, False, 0, None, "y"])
+        return intent
+    if kind == "role":
+        return {
+            "type": "role",
+            "identity": rng.choice(MEMBERS),
+            "role": rng.choice(["admin", "member", "other"]),
+        }
+    if kind == "drop_roles":
+        return {
+            "type": "drop_roles",
+            "identities": rng.choice([None, [], rng.sample(MEMBERS, rng.randint(1, 3))]),
+        }
+    return {"type": kind}
+
+
+def _answer(f: Any) -> dict[str, Any]:
+    from agentconnect.runtime.engine import DaemonError  # noqa: PLC0415
+
+    try:
+        return {"ok": json.dumps(f())}
+    except DaemonError as exc:
+        return {"error": exc.code, "message": str(exc)}
+
+
+def policy_vectors() -> dict[str, Any]:
+    """The policy's arithmetic over random policies, requests and intents,
+    for ``testdata/runtime-group-policy.json``. Values travel as JSON text,
+    so their keys' order is pinned."""
+    from agentconnect.runtime import groups  # noqa: PLC0415
+
+    rng = random.Random(SEED + 3)  # noqa: S311 - test vectors, not secrets
+    changes = []
+    for _ in range(150):
+        fields = _fields(rng)
+        changes.append(
+            {"fields": json.dumps(fields), **_answer(lambda f=fields: groups.policy_changes(f))}
+        )
+    planned = []
+    for _ in range(500):
+        current = _a_policy(rng)
+        intent = _intent(rng)
+        present = sorted(rng.sample(MEMBERS, rng.randint(0, 4)))
+        planned.append(
+            {
+                "current": json.dumps(current),
+                "intent": json.dumps(intent),
+                "present": present,
+                **_answer(
+                    lambda c=current, i=intent, p=present: groups.planned_policy(c, i, set(p))
+                ),
+            }
+        )
+    roles = []
+    for _ in range(200):
+        policy = _a_policy(rng)
+        who = rng.choice(MEMBERS)
+        roles.append(
+            {
+                "policy": json.dumps(policy),
+                "identity": who,
+                "may_invite": groups.may_invite(policy, who),
+                "may_remove": groups.may_remove(policy, who),
+                "role": groups.role_of(policy, who),
+                "holders": sorted(groups._role_holders(policy)),
+            }
+        )
+    return {"policy_changes": changes, "planned_policy": planned, "roles": roles}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -780,6 +927,7 @@ def outputs() -> dict[Path, str]:
     return {
         GROUPS_OUT: render(groups_vectors()),
         INVITES_OUT: render(invites_vectors()),
+        POLICY_OUT: render(policy_vectors()),
     }
 
 
