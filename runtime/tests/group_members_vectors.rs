@@ -6,6 +6,7 @@
 //! runtime's own `GroupService` methods do over the same scripted core,
 //! store and services. The Python side is `daemon/tests/test_group_vectors.py`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -291,11 +292,12 @@ impl MemberHost for Host<'_> {
         group_id: &str,
         identity: &str,
         why: &str,
-    ) -> Result<Vec<Value>, GroupError> {
+    ) -> Result<Vec<Json>, GroupError> {
         self.call(format!("connection_ended:{group_id}:{identity}:{why}"));
-        Ok(vec![
-            json!({"type": "connection_ended", "identity": identity}),
-        ])
+        Ok(vec![Json::Object(vec![
+            ("type".into(), Json::String("connection_ended".into())),
+            ("identity".into(), Json::String(identity.into())),
+        ])])
     }
 
     fn void_introductions(&self, group_id: &str, identity: &str) -> Result<(), GroupError> {
@@ -303,18 +305,12 @@ impl MemberHost for Host<'_> {
         Ok(())
     }
 
-    fn notify_soon(&self, events: Vec<Value>) {
-        // As the Python writes them: `type` first.
-        let shown: Vec<String> = events
-            .iter()
-            .map(|e| {
-                format!(
-                    r#"{{"type": "connection_ended", "identity": "{}"}}"#,
-                    e["identity"].as_str().unwrap()
-                )
-            })
-            .collect();
-        self.call(format!("notify_soon:[{}]", shown.join(", ")));
+    fn notify_soon(&self, events: Vec<Json>) {
+        // The events as the Python's json.dumps writes them, keys in order.
+        self.call(format!(
+            "notify_soon:{}",
+            pyjson::dumps(&Json::Array(events))
+        ));
     }
 
     fn auto_connections(&self, group_id: &str) -> Result<Vec<(String, Json)>, GroupError> {
@@ -383,23 +379,23 @@ impl FollowupHost for Host<'_> {
         Box::pin(async { Ok(()) })
     }
 
-    fn forks_others(&self, group_id: &str) -> Result<Json, GroupError> {
+    fn forks_others(&self, group_id: &str) -> Result<BTreeSet<String>, GroupError> {
         self.call(format!("forks_others:{group_id}"));
-        Ok(Json::Null)
+        Ok(BTreeSet::from(["x".to_owned()]))
     }
 
     fn forks_after_commit(
         &self,
         group_id: &str,
-        epoch: i64,
+        epoch: u64,
         own: bool,
-        _: &Json,
+        _: &BTreeSet<String>,
     ) -> Result<(), GroupError> {
         self.call(format!("forks_after_commit:{group_id}:{epoch}:{}", py(own)));
         Ok(())
     }
 
-    fn instances_gone(&self, group_id: &str, removed: &[Json]) -> Result<Vec<Value>, GroupError> {
+    fn instances_gone(&self, group_id: &str, removed: &[Json]) -> Result<Vec<Json>, GroupError> {
         self.call(format!(
             "instances_gone:{group_id}:{}",
             pyjson::dumps(&Json::Array(removed.to_vec()))

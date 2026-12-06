@@ -7,6 +7,8 @@
 //! The core checks each change again when it builds the commit, and every
 //! member's core checks it when the commit arrives (SPEC 9.2).
 
+use std::collections::BTreeSet;
+
 use crate::errors::{ApiError, status_for};
 use crate::pyjson::Json;
 
@@ -1261,7 +1263,7 @@ pub trait MemberHost: PolicyHost + InviteHost {
         group_id: &str,
         identity: &str,
         why: &str,
-    ) -> Result<Vec<serde_json::Value>, GroupError>;
+    ) -> Result<Vec<Json>, GroupError>;
 
     /// `identity`'s pending introductions in the group are void
     /// (`Introductions.void_from`).
@@ -1272,7 +1274,7 @@ pub trait MemberHost: PolicyHost + InviteHost {
     fn void_introductions(&self, group_id: &str, identity: &str) -> Result<(), GroupError>;
 
     /// Tell `events` once the caller's transaction commits.
-    fn notify_soon(&self, events: Vec<serde_json::Value>);
+    fn notify_soon(&self, events: Vec<Json>);
 
     /// The group's rule connections, by identity (`Store.auto_connections`):
     /// rows with `ended_at`, `anchor` and `ending`.
@@ -1642,7 +1644,7 @@ pub trait FollowupHost: MemberHost {
     /// # Errors
     ///
     /// The store's.
-    fn forks_others(&self, group_id: &str) -> Result<Json, GroupError>;
+    fn forks_others(&self, group_id: &str) -> Result<BTreeSet<String>, GroupError>;
 
     /// The fork watch after the commit (`Forks.after_commit`).
     ///
@@ -1652,9 +1654,9 @@ pub trait FollowupHost: MemberHost {
     fn forks_after_commit(
         &self,
         group_id: &str,
-        epoch: i64,
+        epoch: u64,
         own: bool,
-        before: &Json,
+        before: &BTreeSet<String>,
     ) -> Result<(), GroupError>;
 
     /// A rule's connections whose instances the commit removed end
@@ -1663,11 +1665,7 @@ pub trait FollowupHost: MemberHost {
     /// # Errors
     ///
     /// The store's.
-    fn instances_gone(
-        &self,
-        group_id: &str,
-        removed: &[Json],
-    ) -> Result<Vec<serde_json::Value>, GroupError>;
+    fn instances_gone(&self, group_id: &str, removed: &[Json]) -> Result<Vec<Json>, GroupError>;
 
     /// Send this instance's Agent Card to `to` (`_send_card`).
     fn send_card<'a>(&'a self, group_id: &'a str, to: Vec<String>) -> Followup<'a>;
@@ -2021,7 +2019,10 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
     let before = host.forks_others(group_id)?;
     refresh(host, group_id)?;
     let epoch = summary.get("epoch").and_then(py_int).unwrap_or_default();
-    host.forks_after_commit(group_id, epoch, own, &before)?;
+    // A summary's epoch is never negative; a corrupt one fails.
+    let epoch_u64 = u64::try_from(epoch)
+        .map_err(|_| GroupError::Failed("a commit's epoch is negative".into()))?;
+    host.forks_after_commit(group_id, epoch_u64, own, &before)?;
     if let Some(env) = env {
         let hinted = env
             .get("routing")
