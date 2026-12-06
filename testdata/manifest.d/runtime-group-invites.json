@@ -1,0 +1,7 @@
+{
+  "description": "Closing and revoking a group's invites in agentconnect.runtime.groups (GroupService.close_invites and revoke_closed_invites, with _group_gone), the real methods bound to a recording stand-in engine: 300 random cases of up to six invites (open, revoking or revoked; of the group or another; replica or not; expiring before, at, just after or long after now), the groups active, left, removed or unknown, the relay link up or down, and scripted relay answers (taken, each retry code, invite_not_open, a dropped connection) and backoff delays. Each case records every call in order (the invites read, the statuses set, the secrets and join requests forgotten, the invites of gone groups deleted once revoked or expired, the relay revocations, the backoff and the timer's wake) and the answer: nothing, when to try again, or the failure. Written by scripts/gen_group_vectors.py and recomputed by daemon/tests/test_group_vectors.py; the Rust runtime checks it (runtime/tests/group_invites_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

@@ -24,6 +24,11 @@ checked against them.
   recording stand-in core client and store, call by call
   (``runtime/tests/group_policy_vectors.rs``).
 
+* ``testdata/runtime-group-invites.json``: closing and revoking a group's
+  invites (``GroupService.close_invites``, ``revoke_closed_invites``) over a
+  recording stand-in engine, with scripted relay answers and backoff
+  (``runtime/tests/group_invites_vectors.rs``).
+
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
 
@@ -52,6 +57,7 @@ GROUPS_OUT = ROOT / "testdata" / "runtime-groups.json"
 INVITES_OUT = ROOT / "testdata" / "runtime-invites.json"
 POLICY_OUT = ROOT / "testdata" / "runtime-group-policy.json"
 POLICY_OPS_OUT = ROOT / "testdata" / "runtime-group-policy-ops.json"
+INVITE_OPS_OUT = ROOT / "testdata" / "runtime-group-invites.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -1204,6 +1210,137 @@ def service_vectors() -> dict[str, Any]:
     return {"cases": [{"case": case, **_service_run(case)} for case in cases]}
 
 
+# -- closing and revoking invites (GroupService) ----------------------------------
+
+RELAY_ANSWERS = (
+    None,
+    None,
+    "relay_unreachable",
+    "rate_limited",
+    "internal",
+    "invite_not_open",
+    "oserror",
+)
+
+
+def _invite_rows(rng: random.Random) -> list[dict[str, Any]]:
+    rows = []
+    for i in range(rng.randint(0, 6)):
+        rows.append(
+            {
+                "invite_id": f"inv{i}",
+                "group_id": rng.choice([GROUP, OTHER_GROUP]),
+                "expires_at": START + rng.choice([-10, 0, 1, 600]),
+                "max_uses": 5,
+                "status": rng.choice(["open", "open", "revoking", "revoking", "revoked"]),
+                "replica": rng.random() < 0.3,
+                "instance": None,
+                "pinned_only": False,
+                "no_fallback": False,
+                "or_introduced": False,
+            }
+        )
+    return rows
+
+
+def _invites_run(case: dict[str, Any]) -> dict[str, Any]:
+    import asyncio  # noqa: PLC0415
+
+    from agentconnect.relay import RelayError  # noqa: PLC0415
+    from agentconnect.runtime.groups import GroupService  # noqa: PLC0415
+    from agentconnect.store import GroupRow  # noqa: PLC0415
+
+    rec = _Calls()
+    rows = [dict(r) for r in case["invites"]]
+    answers = list(case["answers"])
+    delays = iter([1.5, 3.25, 7.0])
+
+    def invites(status: str) -> list[dict[str, Any]]:
+        rec.call(f"invites:{status}")
+        return [dict(r) for r in rows if r["status"] == status]
+
+    def set_invite_status(invite_id: str, status: str) -> None:
+        rec.call(f"set_invite_status:{invite_id}:{status}")
+        for r in rows:
+            if r["invite_id"] == invite_id:
+                r["status"] = status
+
+    def group(group_id: str) -> Any:
+        rec.call(f"group:{group_id}")
+        status = case["groups"].get(group_id)
+        if status is None:
+            return None
+        return GroupRow(group_id, "n", "", {}, "", status, False, None, 1, 0, 0, 0)
+
+    async def revoke_invite(invite_id: str) -> None:
+        answer = answers.pop(0) if answers else None
+        rec.call(f"revoke_invite:{invite_id}:{answer}")
+        if answer == "oserror":
+            raise OSError("connection reset")
+        if answer is not None:
+            raise RelayError(answer, "no")
+
+    class Backoff:
+        def next(self) -> float:
+            d = next(delays)
+            rec.call(f"backoff_next:{d}")
+            return d
+
+        def reset(self) -> None:
+            rec.call("backoff_reset")
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            invites=invites,
+            set_invite_status=set_invite_status,
+            group=group,
+            forget_ended_invite=lambda i: rec.call(f"forget_ended_invite:{i}"),
+        ),
+        now=lambda: START,
+        link=types.SimpleNamespace(connected=case["connected"]),
+        rest=types.SimpleNamespace(revoke_invite=revoke_invite),
+        _forget_secret=lambda name: rec.call(f"forget_secret:{name}"),
+        _forget_invite_requests=lambda *ids: rec.call(f"forget_invite_requests:{','.join(ids)}"),
+        _defer=lambda f: rec.call(f"defer:{f.__name__}"),
+    )
+    service = types.SimpleNamespace(_engine=engine, _revoke_backoff=Backoff(), wake=lambda: None)
+    service.wake.__name__ = "wake"
+    service._now = lambda: START
+    for name in ("close_invites", "_group_gone", "revoke_closed_invites"):
+        setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+    try:
+        if case["op"] == "close":
+            service.close_invites(case["group_id"], keep_replica=case["keep_replica"])
+            ended: dict[str, Any] = {"ok": None}
+        else:
+            ended = {"ok": asyncio.run(service.revoke_closed_invites())}
+    except OSError as exc:
+        ended = {"failed": str(exc)}
+    return {"calls": rec.calls, "ended": ended}
+
+
+def invite_ops_vectors() -> dict[str, Any]:
+    """Closing and revoking invites over a recording stand-in, for
+    ``testdata/runtime-group-invites.json``."""
+    rng = random.Random(SEED + 5)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for _ in range(300):
+        case = {
+            "op": rng.choice(["close", "revoke", "revoke"]),
+            "group_id": rng.choice([GROUP, OTHER_GROUP]),
+            "keep_replica": rng.random() < 0.4,
+            "invites": _invite_rows(rng),
+            "groups": {
+                g: rng.choice(["active", "active", "left", "removed", None])
+                for g in (GROUP, OTHER_GROUP)
+            },
+            "connected": rng.random() < 0.75,
+            "answers": [rng.choice(RELAY_ANSWERS) for _ in range(6)],
+        }
+        cases.append({"case": case, **_invites_run(case)})
+    return {"cases": cases}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -1233,6 +1370,7 @@ def outputs() -> dict[Path, str]:
         INVITES_OUT: render(invites_vectors()),
         POLICY_OUT: render(policy_vectors()),
         POLICY_OPS_OUT: render(service_vectors()),
+        INVITE_OPS_OUT: render(invite_ops_vectors()),
     }
 
 

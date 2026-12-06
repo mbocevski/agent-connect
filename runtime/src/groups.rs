@@ -790,6 +790,184 @@ pub fn transfer_to<H: PolicyHost + ?Sized>(
     change_policy(host, group_id, &intent)
 }
 
+// -- closing and revoking invites (GroupService) ----------------------------------
+
+/// The relay's answers to an invite revocation that are worth trying again
+/// later (`RELAY_RETRY`).
+pub const RELAY_RETRY: [&str; 3] = ["relay_unreachable", "rate_limited", "internal"];
+
+/// Why the relay didn't revoke an invite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevokeFailure {
+    /// The relay answered with this error code (`RelayError.code`).
+    Relay(String),
+    /// Anything else, such as a dropped connection: the pass stops there,
+    /// as the Python's exception does.
+    Other(String),
+}
+
+/// The relay's answer to a revocation.
+pub type Revoked<'a> = crate::send::BoxFuture<'a, Result<(), RevokeFailure>>;
+
+/// When to try a refused revocation again (`Backoff`).
+pub trait Delay {
+    /// The next delay, in seconds.
+    fn next(&mut self) -> f64;
+    /// Start again from the shortest delay.
+    fn reset(&mut self);
+}
+
+impl Delay for crate::backoff::Backoff {
+    fn next(&mut self) -> f64 {
+        self.next_delay()
+    }
+
+    fn reset(&mut self) {
+        crate::backoff::Backoff::reset(self);
+    }
+}
+
+/// What closing and revoking invites ask of the rest of the runtime.
+pub trait InviteHost {
+    /// The clock, in unix seconds.
+    fn now(&self) -> i64;
+
+    /// This runtime's invites in `status`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn invites(&self, status: &str) -> Result<Vec<crate::store::invites::InviteRow>, GroupError>;
+
+    /// Set an invite's status.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn set_invite_status(&self, invite_id: &str, status: &str) -> Result<(), GroupError>;
+
+    /// The group, as stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn group(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, GroupError>;
+
+    /// Delete a secret whose invite ended, or keep its name to delete
+    /// later (`_forget_secret`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forget_secret(&self, name: &str) -> Result<(), GroupError>;
+
+    /// Forget an ended invite's join requests (`_forget_invite_requests`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forget_invite_requests(&self, invite_id: &str) -> Result<(), GroupError>;
+
+    /// Forget an invite of a group that is gone, with its join requests
+    /// ([`crate::store::membership::forget_ended_invite`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forget_ended_invite(&self, invite_id: &str) -> Result<(), GroupError>;
+
+    /// Whether the relay link is up.
+    fn connected(&self) -> bool;
+
+    /// Revoke an invite at the relay.
+    fn revoke_invite<'a>(&'a self, invite_id: &'a str) -> Revoked<'a>;
+
+    /// Wake the invite timer once the caller's transaction commits.
+    fn wake(&self);
+}
+
+/// Close this instance's open invites for the group, because it may no
+/// longer invite or is no longer in the group (`close_invites`). They are
+/// `revoking` at once, so a join request for one is ignored, and the timer
+/// revokes them at the relay ([`revoke_closed_invites`]). `keep_replica`
+/// keeps the replica invites open: adding an instance of one's own identity
+/// needs no `invite` permission (SPEC 9.2).
+///
+/// # Errors
+///
+/// The store's.
+pub fn close_invites<H: InviteHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    keep_replica: bool,
+) -> Result<(), GroupError> {
+    let ids: Vec<String> = host
+        .invites("open")?
+        .into_iter()
+        .filter(|i| i.group_id == group_id && !(keep_replica && i.replica))
+        .map(|i| i.invite_id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for invite_id in &ids {
+        host.set_invite_status(invite_id, "revoking")?;
+    }
+    host.wake();
+    Ok(())
+}
+
+/// Drop the secrets of the invites [`close_invites`] closed and revoke them
+/// at the relay (`revoke_closed_invites`). One the relay refused for now
+/// (while connected) stays `revoking`: the answer is when to try again,
+/// after `delay`. Offline, the reconnect wakes the timer. An invite of a
+/// group this instance is no longer in goes once the relay revoked it, or
+/// once it expired (the relay refuses it then anyway).
+///
+/// # Errors
+///
+/// The store's, or a revocation that failed other than with a relay code.
+pub async fn revoke_closed_invites<H: InviteHost + ?Sized>(
+    host: &H,
+    delay: &mut dyn Delay,
+) -> Result<Option<f64>, GroupError> {
+    let mut retry = false;
+    for invite in host.invites("revoking")? {
+        let invite_id = invite.invite_id.as_str();
+        host.forget_secret(&format!("invite/{invite_id}"))?;
+        host.forget_invite_requests(invite_id)?;
+        let gone = host
+            .group(&invite.group_id)?
+            .is_none_or(|g| g.status != "active");
+        if gone && host.now() >= invite.expires_at {
+            host.forget_ended_invite(invite_id)?;
+            continue;
+        }
+        if !host.connected() {
+            continue;
+        }
+        match host.revoke_invite(invite_id).await {
+            Err(RevokeFailure::Relay(code)) if RELAY_RETRY.contains(&code.as_str()) => {
+                retry = true;
+                continue;
+            }
+            Err(RevokeFailure::Other(why)) => return Err(GroupError::Failed(why)),
+            Ok(()) | Err(RevokeFailure::Relay(_)) => {}
+        }
+        host.set_invite_status(invite_id, "revoked")?;
+        if gone {
+            host.forget_ended_invite(invite_id)?;
+        }
+    }
+    if !retry {
+        delay.reset();
+        return Ok(None);
+    }
+    // `float(now + delay)`: the timer's due time.
+    #[allow(clippy::cast_precision_loss)] // unix seconds, well within f64
+    Ok(Some(host.now() as f64 + delay.next()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
