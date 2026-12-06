@@ -733,13 +733,22 @@ impl<H: ListingHost> ListingManager<H> {
         Ok(previous.renew(identity, seq, issued_at, Some(listed))?)
     }
 
-    /// Drive one publish or renewal as far as it goes now (`_round`).
+    /// Drive one publish or renewal as far as it goes now (`_round`),
+    /// under the manager's lock: one publish, withdrawal or worker pass at a
+    /// time, so a round can never follow a withdrawal that started after it
+    /// was asked for.
     ///
     /// # Errors
     ///
     /// For the human's publish (`interactive`), an [`ApiError`] for a
     /// refusal; the store's, the relay's and the failpoints' failures.
     pub async fn round(&self, row: &ListingRow, interactive: bool) -> Result<Outcome> {
+        let _pass = self.lock.lock().await;
+        self.round_locked(row, interactive).await
+    }
+
+    /// [`Self::round`], for a caller that holds the lock already.
+    async fn round_locked(&self, row: &ListingRow, interactive: bool) -> Result<Outcome> {
         let mut row = row.clone();
         let Some(mut door) = self.door_for(&mut row).await? else {
             return Ok(Outcome::Waiting);
@@ -1188,7 +1197,7 @@ impl<H: ListingHost> ListingManager<H> {
         }
         let renewal_due = row.next_renewal_at.is_some_and(|at| now >= at);
         if row.state == "publishing" || renewal_due {
-            self.round(&row, false).await?;
+            self.round_locked(&row, false).await?;
         }
         Ok(())
     }

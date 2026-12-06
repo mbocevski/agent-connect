@@ -905,3 +905,32 @@ async fn a_withdrawal_that_cannot_be_signed_fails_and_stays_withdrawing() {
     assert_eq!(listing_row(&manager, "Not A Name").state, "withdrawing");
     assert_eq!(withdrawn_events(&manager), 0);
 }
+
+/// The public `round` takes the manager's lock: one asked for while a pass
+/// waits for the directory waits for that pass.
+#[tokio::test]
+async fn a_round_waits_for_a_pass_in_flight() {
+    let (_dir, manager) = worker_case("step_renews");
+    let manager = std::sync::Arc::new(manager);
+    let held = manager.host().hold.lock().await;
+    let pass = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.step().await.map(drop) }
+    });
+    while manager.host().calls.lock().unwrap().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    let row = listing_row(&manager, "planner");
+    let round = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.round(&row, false).await.map(drop) }
+    });
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!round.is_finished());
+    assert_eq!(manager.host().calls.lock().unwrap().len(), 2);
+    drop(held);
+    pass.await.unwrap().unwrap();
+    round.await.unwrap().unwrap();
+}

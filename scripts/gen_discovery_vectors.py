@@ -2156,14 +2156,16 @@ async def _passes(m: Any, clock: list[int], times: list[int]) -> list[int | None
     return dues
 
 
-def _listed(w: _PlanWorld, *, seq: int, identity: Any = None) -> dict[str, str]:
+def _listed(
+    w: _PlanWorld, *, seq: int, identity: Any = None, directory: str = PLAN_DIRECTORY
+) -> dict[str, str]:
     """A listing the directory lists, as the script hands it back."""
     who = identity or w.identity
-    token = w.drafts.token(identity=who.id)
+    token = w.drafts.token(identity=who.id, directory=directory)
     listing = ac.sign_listing_content(
         ac.canonical_listing_content(canonical(CARD)),
         who,
-        directory=PLAN_DIRECTORY,
+        directory=directory,
         relay=DRAFT_RELAY,
         seq=seq,
         issued_at=PLAN_NOW - 60,
@@ -2183,6 +2185,7 @@ def _withdraw_specs(
     signed = renewal | {"max_signed_seq": now - 50}
     ours, theirs = _listed(w, seq=now + 100), _listed(w, seq=now + 100, identity=w.drafts.other)
     lower, same = _listed(w, seq=now - 60), _listed(w, seq=now - 50)
+    elsewhere = _listed(w, seq=now + 100, directory=OTHER_DIRECTORY)
 
     def withdraw(name: str, **over: Any) -> dict[str, Any]:
         return {"name": name, "op": "withdraw", "row": signed, "doors": [retiring, current]} | over
@@ -2216,6 +2219,11 @@ def _withdraw_specs(
         withdraw(
             "withdraw_stale_seq_theirs",
             script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": [theirs]},
+        ),
+        # This identity's listing, but for another directory.
+        withdraw(
+            "withdraw_stale_seq_elsewhere",
+            script={"withdraw": [refused("stale_seq", 409)], "fetch_listing": [elsewhere]},
         ),
         withdraw(
             "withdraw_stale_seq_lower",
