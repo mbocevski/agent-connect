@@ -26,12 +26,11 @@ use agentconnect_core::clock::Clock as _;
 use agentconnect_runtime::platform::Timer as _;
 
 use agentconnect_core::VfsFiles;
-use agentconnect_runtime::identity::load_db_key;
 use agentconnect_runtime::platform::StorageError;
-use agentconnect_runtime::vfs_data_dir::survey;
 pub use agentconnect_runtime::vfs_data_dir::{
     DAEMON_DB, Found, MLS_DB, VfsDataDir as BrowserDataDir,
 };
+use agentconnect_runtime::vfs_data_dir::{begin_first_start, finish_first_start, survey};
 use sqlite_wasm_rs::vfs::VfsFilesManager;
 use sqlite_wasm_rs::vfs::transfer::DbTransfer;
 
@@ -91,6 +90,16 @@ where
 extern "C" {
     #[wasm_bindgen(js_name = storageLock, catch)]
     async fn storage_lock(name: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    #[wasm_bindgen(js_name = storagePersisted)]
+    async fn storage_persisted() -> wasm_bindgen::JsValue;
+}
+
+/// Whether the browser has made this origin's storage persistent, so it
+/// isn't evicted under pressure. A worker can only ask: requesting it
+/// (`navigator.storage.persist()`) is the page's, since browsers offer it to
+/// a window only; `sdk/web` requests it for an app.
+pub async fn persisted() -> bool {
+    storage_persisted().await.is_truthy()
 }
 
 /// The Web Lock that says which worker or tab owns the storage.
@@ -144,7 +153,15 @@ impl OpfsStorage {
                 Err(sqlite_wasm_vfs::sahpool::OpfsSAHError::Opfs {
                     operation: "acquire sync access handle",
                     ..
-                }) if DateClock.now() < deadline => {
+                }) => {
+                    if DateClock.now() >= deadline {
+                        let _ = release.call0(&wasm_bindgen::JsValue::NULL);
+                        return Err(StorageError::Backend(format!(
+                            "the storage's files are still held after {} s, by a worker or \
+                             tab that went away: try again",
+                            HANDLE_WAIT.as_secs()
+                        )));
+                    }
                     BrowserTimer
                         .sleep_until(DateClock.now() + HANDLE_RETRY)
                         .await;
@@ -216,9 +233,14 @@ pub(crate) async fn open_member(
     check_randomness().map_err(backend)?;
     let found = survey(files, &as_is, keys)?;
     if found == Found::Nothing {
-        // No files to orphan: survey found none.
-        load_db_key(keys, &[]).map_err(backend)?;
+        // A first start: its key, marked as one, durable before any file.
+        begin_first_start(keys)?;
         keys.flush().await.map_err(backend)?;
     }
-    BrowserDataDir::open(vfs, files, &as_is, keys, found)
+    let dir = BrowserDataDir::open(vfs, files, &as_is, keys, found)?;
+    if found == Found::Nothing {
+        finish_first_start(keys)?;
+        keys.flush().await.map_err(backend)?;
+    }
+    Ok(dir)
 }

@@ -20,3 +20,10 @@ export async function storageLock(name) {
   });
   return got ? release : null;
 }
+
+// Whether the origin's storage is persistent (not evicted under pressure).
+// Only a page can request it (navigator.storage.persist() is offered to a
+// window only); a worker can ask.
+export async function storagePersisted() {
+  return (await globalThis.navigator?.storage?.persisted?.()) ?? false;
+}

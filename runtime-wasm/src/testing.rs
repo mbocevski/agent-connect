@@ -1061,3 +1061,9 @@ pub async fn opfs_hold(name: String) -> Result<String, JsError> {
     drop((dir, opfs));
     Ok(String::new())
 }
+
+/// Whether the origin's storage is persistent, as a worker asks it.
+#[wasm_bindgen(js_name = storagePersisted)]
+pub async fn storage_persisted() -> bool {
+    crate::storage::persisted().await
+}
