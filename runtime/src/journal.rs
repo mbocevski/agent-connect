@@ -367,7 +367,14 @@ pub async fn fail_entry_bare<B: Bare>(host: &B, entry: &B::Entry) -> bool {
         _ => None,
     };
     let welcome = host.welcome(entry);
-    let writes = match joined(welcome, host.group_id(entry), host.context(entry)) {
+    let joined = joined(welcome, host.group_id(entry), host.context(entry));
+    // The group the log names: the joined one, else the message's.
+    let logged = match (&joined, &named) {
+        (Some((group_id, _)), _) => Some(group_id.clone()),
+        (None, Some(Write::RecordFailed { group_id, .. })) => group_id.clone(),
+        _ => None,
+    };
+    let writes = match joined {
         Some((group_id, invite_id)) => named
             .into_iter()
             .chain([Write::JoinedOutOfSync {
@@ -377,14 +384,23 @@ pub async fn fail_entry_bare<B: Bare>(host: &B, entry: &B::Entry) -> bool {
             .collect(),
         None => named.into_iter().collect::<Vec<_>>(),
     };
+    let unsettled = |error: &str| {
+        let tag = crate::log::hid_str(Some(&host.key(entry)));
+        tracing::error!(error, entry = %tag, "journal_entry_unsettled");
+        false
+    };
     if !writes.is_empty() && host.atomically(writes).await.is_err() {
-        return false;
+        return unsettled("StorageError");
     }
     let group_id = (!welcome).then(|| host.group_id(entry));
     if host.consume(&host.key(entry), group_id).is_err() {
-        return false;
+        return unsettled("CoreError");
     }
-    !welcome || host.forget_join_secrets().is_ok()
+    if welcome && host.forget_join_secrets().is_err() {
+        return unsettled("KeystoreError");
+    }
+    tracing::error!(group = %crate::log::hid_str(logged.as_deref()), "message_failed_unreported");
+    true
 }
 
 #[cfg(test)]

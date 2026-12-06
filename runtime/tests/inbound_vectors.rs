@@ -20,6 +20,9 @@ use agentconnect_runtime::inbound::{
 use agentconnect_runtime::platform::ManualTimer;
 use serde_json::{Value, json};
 
+#[path = "common/log_hygiene.rs"]
+mod log_hygiene;
+
 fn kind(name: &str) -> Kind {
     match name {
         "fails" => Kind::Fails,
@@ -246,6 +249,7 @@ async fn run(case: &Value, failures: &Value) -> (Vec<Value>, Value) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_inbound_worker_makes_the_python_runtimes_calls() {
+    log_hygiene::capture();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-inbound.json");
     let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(vectors["max_entry_attempts"], json!(MAX_ENTRY_ATTEMPTS));
@@ -267,4 +271,5 @@ async fn the_inbound_worker_makes_the_python_runtimes_calls() {
         );
         assert_eq!(after["sleeps"], json!(sleeps), "case {i}: the backoffs");
     }
+    log_hygiene::check(&vectors, &["inbound_transient"]);
 }

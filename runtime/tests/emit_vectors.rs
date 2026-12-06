@@ -12,6 +12,9 @@ use agentconnect_runtime::inbound::Failure;
 use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::Value;
 
+#[path = "common/log_hygiene.rs"]
+mod log_hygiene;
+
 const START: i64 = 1_735_689_600;
 
 fn json(value: &Value) -> Json {
@@ -123,6 +126,7 @@ fn one_offs(lines: &[String], ids: &[String], want: &str) -> Vec<String> {
 
 #[test]
 fn events_are_recorded_as_the_python_records_them() {
+    log_hygiene::capture();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-emit.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(strings(&v["human_events"]), HUMAN_EVENTS);
@@ -182,6 +186,7 @@ fn events_are_recorded_as_the_python_records_them() {
         assert_eq!(batched, want_batch, "{case}");
     }
     assert!(one_off > 20, "one-offs: {one_off}");
+    log_hygiene::check(&v, &["event"]);
 }
 
 #[test]

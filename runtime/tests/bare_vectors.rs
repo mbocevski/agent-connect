@@ -18,6 +18,9 @@ use agentconnect_runtime::inbound::{Attempts, BoxFuture, Cause, Counter, Failure
 use agentconnect_runtime::journal::{self, Bare, Journal, Step, Write};
 use serde_json::{Value, json};
 
+#[path = "common/log_hygiene.rs"]
+mod log_hygiene;
+
 fn vectors() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-bare.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
@@ -159,6 +162,7 @@ impl Attempts for Counts {
 
 #[test]
 fn the_replay_makes_the_python_runtimes_calls() {
+    log_hygiene::capture();
     let vectors = vectors();
     let cases = vectors["replays"].as_array().unwrap();
     assert!(cases.len() > 200);
@@ -197,6 +201,7 @@ fn the_replay_makes_the_python_runtimes_calls() {
             "case {i}: the counts after"
         );
     }
+    log_hygiene::check(&vectors, &[]);
 }
 
 /// The Python generator's stand-in world.
@@ -314,6 +319,7 @@ impl Bare for World {
 
 #[test]
 fn settling_an_entry_bare_leaves_what_the_python_runtime_leaves() {
+    log_hygiene::capture();
     let vectors = vectors();
     let cases = vectors["bare"].as_array().unwrap();
     assert!(cases.len() > 400);
@@ -354,4 +360,8 @@ fn settling_an_entry_bare_leaves_what_the_python_runtime_leaves() {
         assert!(seen.contains_key(&(name.to_owned(), true)), "{name} goes");
         assert!(seen.contains_key(&(name.to_owned(), false)), "{name} stays");
     }
+    log_hygiene::check(
+        &vectors,
+        &["journal_entry_unsettled", "message_failed_unreported"],
+    );
 }

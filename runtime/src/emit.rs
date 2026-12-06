@@ -307,6 +307,13 @@ pub fn record(
         agent,
         restricted,
     )?;
+    // One line each: the coverage counts a macro's lines, and a field on a
+    // line of its own is attributed to the `log` crate's unused expansion.
+    let (group, id) = (
+        crate::log::hid_str(group_id),
+        crate::log::hid_str(Some(&event_id)),
+    );
+    tracing::info!(r#type = kind, group = %group, event_id = %id, "event");
     if !new && host.event_notified(&event_id)? {
         return Ok(None); // raised again after a crash; the adapters have it
     }

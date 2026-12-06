@@ -272,6 +272,8 @@ pub fn make<M: Making + ?Sized>(
     };
     // SPEC §10.2 next, so every message counts against the rates.
     if let Some(refused) = m.ending(identity, instance).or_else(|| m.admit(&message)) {
+        let group = crate::log::hid_str(Some(m.group_id()));
+        tracing::info!(group = %group, reason = %refused.reason, "message_dropped");
         return Ok(Made {
             delivery: None,
             decision: refused,
@@ -300,6 +302,8 @@ pub fn make<M: Making + ?Sized>(
         decision = drop("floor_ignored");
     }
     if decision.verdict == Verdict::Drop {
+        let group = crate::log::hid_str(Some(m.group_id()));
+        tracing::info!(group = %group, reason = %decision.reason, "message_dropped");
         return Ok(Made {
             delivery: None,
             decision,

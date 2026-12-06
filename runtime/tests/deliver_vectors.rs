@@ -18,6 +18,9 @@ use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
 use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::Value;
 
+#[path = "common/log_hygiene.rs"]
+mod log_hygiene;
+
 const START: i64 = 1_735_689_600;
 
 fn json(value: &Value) -> Json {
@@ -432,6 +435,7 @@ impl Workers for Running<'_> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn delivering_asks_what_the_python_asks() {
+    log_hygiene::capture();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../testdata/runtime-deliver.json"
@@ -501,4 +505,13 @@ async fn delivering_asks_what_the_python_asks() {
         failed += usize::from(result.is_err());
     }
     assert!(failed > 40 && workers > 70);
+    log_hygiene::check(
+        &v,
+        &[
+            "adapter_deliver_failed",
+            "delivery_unencodable",
+            "group_delivery_held",
+            "group_delivery_stalled",
+        ],
+    );
 }

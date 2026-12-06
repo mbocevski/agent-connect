@@ -59,3 +59,13 @@ def test_levels_filter(capsys: pytest.CaptureFixture[str]) -> None:
     assert [x["event"] for x in lines] == ["shown", "also"]
     assert "boom" in lines[0]["exception"]
     assert "exception" not in lines[1]
+
+
+@pytest.mark.parametrize("field", ["nonce", "invite_secret", "db_key", "content"])
+def test_secret_and_content_fields_are_redacted(
+    field: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log.get("test").info("redacted", **{field: MARKER})
+    line = json.loads(capsys.readouterr().err)
+    assert line[field] == "[redacted]"
+    assert MARKER not in json.dumps(line)
