@@ -445,6 +445,45 @@ mod tests {
         );
     }
 
+    /// A host that asks for the transaction whole borrows it ([`InTx::lend`])
+    /// and raises events through it ([`InTx::emit_with`]): they commit with
+    /// what it wrote, and roll back with it.
+    #[tokio::test]
+    async fn events_raised_through_a_lent_transaction_follow_it() {
+        let (_dir, node, group) = node();
+        let reason = Json::Object(vec![("reason".into(), Json::String("lent".into()))]);
+        let raise = |t: &InTx<'_, NativeTransport, TokioTimer>, key: &str| {
+            let mut tx = t.lend();
+            kv::set(&mut **tx, key, "v").unwrap();
+            t.emit_with(&mut **tx, Some(&group), "relay_misbehaviour", &reason)
+        };
+        let wakes = node.event_wakes();
+        node.transact(None, |t| raise(t, "lent/kept")).unwrap();
+        let failed = node
+            .transact(None, |t| {
+                raise(t, "lent/rolled-back")?;
+                Err::<(), _>(not_ported("test"))
+            })
+            .unwrap_err();
+        assert_eq!(failed.reason, "not_ported");
+        assert_eq!(
+            query(&node, "SELECT key FROM kv WHERE key LIKE 'lent/%'"),
+            [vec![SqlValue::Text("lent/kept".into())]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                r#"SELECT COUNT(*) FROM events WHERE data = '{"reason": "lent"}'"#
+            ),
+            [vec![SqlValue::Integer(1)]]
+        );
+        assert_eq!(
+            node.event_wakes(),
+            wakes + 3,
+            "recorded twice, handed on once"
+        );
+    }
+
     /// A failure, or a body that would suspend, rolls the whole of it back:
     /// nothing it recorded is kept, and nothing is handed on.
     #[tokio::test]
