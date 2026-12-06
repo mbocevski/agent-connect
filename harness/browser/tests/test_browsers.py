@@ -298,6 +298,13 @@ async def test_the_python_made_data_directory_opens_on_opfs(page: Page) -> None:
     assert opened == {"daemon_version": 2, "group": meta["group_id"], "copy_left": False}
 
 
+async def test_a_journal_left_beside_a_database_doesnt_wedge_the_storage(page: Page) -> None:
+    """A worker that died mid-transaction leaves a journal with bytes in it,
+    and the pool won't copy a database with one beside it: the storage
+    still finds its database, and opens."""
+    assert await in_worker(page, "opfsJournalLeft", "member") == {"reopened": "opened"}
+
+
 async def test_the_storage_checks_the_randomness_source_again(page: Page) -> None:
     said = await in_worker(page, "storageRandomness", "member", False)
     assert "randomness source is broken" in said

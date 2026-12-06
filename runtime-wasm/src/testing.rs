@@ -834,3 +834,35 @@ pub fn mls_store_migrates() -> Result<String, JsError> {
     agentconnect_core::SqliteStore::open_in_memory().map_err(js)?;
     Ok("migrated".to_owned())
 }
+
+/// A journal with bytes in it left beside the MLS store, as a worker that
+/// died mid-transaction leaves one: the pool won't export the store then,
+/// but the store still counts as there, and opens. `{reopened}`.
+#[wasm_bindgen(js_name = opfsJournalLeft)]
+pub async fn opfs_journal_left(name: String) -> Result<String, JsError> {
+    use sqlite_wasm_rs::vfs::transfer::DbTransfer as _;
+
+    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let (keys, _) = member_keys(&name, false).await?;
+    let host = BrowserHost::new(keys);
+    drop(
+        host.data_dir(crate::storage::OPFS_VFS, &files)
+            .map_err(js)?,
+    );
+    let mut junk = [0u8; 4096];
+    Rng::os().map_err(js)?.fill(&mut junk).map_err(js)?;
+    let journal = format!("{}-journal", crate::storage::MLS_DB);
+    // The journal stays, empty, between transactions: put bytes in it.
+    sqlite_wasm_rs::vfs::VfsFilesManager::remove(&files.0, &journal).map_err(js)?;
+    files.0.import_db_unchecked(&journal, &junk).map_err(js)?;
+    step(
+        "opfsJournalLeft",
+        "a journal is beside the MLS store; opening again",
+    );
+    let reopened = host
+        .data_dir(crate::storage::OPFS_VFS, &files)
+        .err()
+        .map(|e| e.to_string());
+    files.0.pause().map_err(js)?;
+    Ok(json!({"reopened": reopened.unwrap_or_else(|| "opened".into())}).to_string())
+}

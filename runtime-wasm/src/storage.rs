@@ -62,7 +62,14 @@ where
         if !self.0.contains(name).map_err(files_err)? {
             return Ok(false);
         }
-        Ok(self.0.begin_export(name).map_err(files_err)?.size() > 0)
+        // An export is refused while a journal with bytes in it lies beside
+        // the database (a worker that died mid-transaction), and only a
+        // database with content has one. A fault of another kind shows when
+        // SQLite opens the file.
+        Ok(self
+            .0
+            .begin_export(name)
+            .map_or(true, |export| export.size() > 0))
     }
 
     fn copy(&self, from: &str, to: &str) -> agentconnect_core::Result<()> {
