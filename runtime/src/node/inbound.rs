@@ -41,6 +41,8 @@ pub(super) struct InboundState {
     delivery_wake: Notify,
     /// The acks sent to the relay, for the node's own checks.
     acks: AtomicU64,
+    /// The frames given up, for the node's own checks.
+    given_up: AtomicU64,
 }
 
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
@@ -102,6 +104,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     #[must_use]
     pub fn drained(&self) -> u64 {
         self.inbound.caught_up.load(Ordering::SeqCst)
+    }
+
+    /// How many frames the node has given up for now.
+    #[must_use]
+    pub fn given_up(&self) -> u64 {
+        self.inbound.given_up.load(Ordering::SeqCst)
     }
 
     /// How many acks the node has sent to the relay.
@@ -197,6 +205,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
                 .store(self.link.connections(), Ordering::SeqCst);
             let group = crate::log::hid_str(group_id);
             tracing::warn!(group = %group, reason, "processing_failed");
+            self.inbound.given_up.fetch_add(1, Ordering::SeqCst);
             self.link.kick();
         })
     }

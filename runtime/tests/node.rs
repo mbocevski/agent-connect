@@ -552,8 +552,10 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
 }
 
 /// A started node whose frames nobody took runs the inbound worker on them:
-/// the journal's replay first (it waits for its port: given up, unacked),
-/// then the relay's frames as they come, the drain's end among them.
+/// the journal's replay first, which waits for its port and is given up,
+/// then the relay's frames as they come. The relay serves only once the
+/// replay is given up, so the link's one connection drains after it, and
+/// its drain's end makes the node caught up as of that connection.
 #[tokio::test]
 async fn a_started_node_runs_its_inbound_worker() {
     let clock = clock();
@@ -566,10 +568,6 @@ async fn a_started_node_runs_its_inbound_worker() {
     .with_quotas(Quotas::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(
-        Server::new(Arc::new(relay), ServerLimits::default())
-            .serve(listener, std::future::pending()),
-    );
     let (dir, keys) = fixture();
     let node = Arc::new(
         open(
@@ -580,19 +578,25 @@ async fn a_started_node_runs_its_inbound_worker() {
         .unwrap(),
     );
     node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
-    tokio::time::timeout(Duration::from_secs(20), node.link().wait_connected())
+    let within = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
         .await
-        .expect("the link authenticates");
-    // The replay is given up (its port isn't in yet), and a drain's end, a
-    // frame like any other, is taken: the first connection's if the replay
-    // was given up before the link was up, else the reconnect's.
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while node.drained() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("a drain caught up");
+        .expect(what);
+    };
+    let n = Arc::clone(&node);
+    within("the replay given up", Box::new(move || n.given_up() >= 1)).await;
+    assert_eq!(node.link().connections(), 0, "the relay isn't serving yet");
+    tokio::spawn(
+        Server::new(Arc::new(relay), ServerLimits::default())
+            .serve(listener, std::future::pending()),
+    );
+    let n = Arc::clone(&node);
+    within("the drain caught up", Box::new(move || n.drained() != 0)).await;
+    assert_eq!(node.drained(), 1, "the one connection's drain");
     node.stop().await;
     assert_eq!(node.acks_sent(), 0, "nothing to ack");
     assert!(!DataDirLock::probe(dir.path()).unwrap().0);
