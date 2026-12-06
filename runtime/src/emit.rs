@@ -371,3 +371,45 @@ pub fn emit(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(text: &str) -> Json {
+        pyjson::loads(text.as_bytes(), 64).unwrap()
+    }
+
+    /// A list or an object where the cause is read from: a debug build stops.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "is a list or an object")]
+    fn a_cause_that_is_a_list_stops_a_debug_build() {
+        let rng = Rng::for_test("emit-unit");
+        let _ = event_id(
+            Some("g"),
+            "member_joined",
+            None,
+            &json(r#"{"msg_id":[1]}"#),
+            &mut Causes::default(),
+            &rng,
+        );
+    }
+
+    #[test]
+    fn a_cause_is_read_from_the_first_field_the_data_has() {
+        let rng = Rng::for_test("emit-unit");
+        let mut causes = Causes::default();
+        let of = |text: &str, causes: &mut Causes| {
+            event_id(Some("g"), "k", None, &json(text), causes, &rng).unwrap()
+        };
+        assert_eq!(
+            of(r#"{"epoch":3}"#, &mut causes),
+            of(r#"{"epoch":3,"x":1}"#, &mut causes)
+        );
+        assert_ne!(
+            of(r#"{"epoch":3}"#, &mut causes),
+            of(r#"{"epoch":4}"#, &mut causes)
+        );
+    }
+}

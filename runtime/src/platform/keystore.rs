@@ -135,6 +135,20 @@ mod tests {
     }
 
     #[test]
+    fn a_poisoned_lock_is_a_backend_error() {
+        let k = std::sync::Arc::new(MemoryKeyStore::new());
+        let held = std::sync::Arc::clone(&k);
+        let died = std::thread::spawn(move || {
+            let _guard = held.secrets.lock().unwrap();
+            panic!("poisons the lock");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(matches!(k.get("x"), Err(KeyStoreError::Backend(_))));
+        assert!(matches!(k.put("x", b"y"), Err(KeyStoreError::Backend(_))));
+    }
+
+    #[test]
     fn put_new_stores_only_where_nothing_is() {
         let k = MemoryKeyStore::new();
         assert!(k.put_new("db_key", b"first").unwrap());

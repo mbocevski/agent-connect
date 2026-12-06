@@ -514,3 +514,52 @@ pub async fn run_app<H: AppHost + ?Sized>(
     }
     Ok(Ran::Failed("attempts_exhausted".into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyjson;
+
+    fn json(text: &str) -> Json {
+        pyjson::loads(text.as_bytes(), 64).unwrap()
+    }
+
+    #[test]
+    fn a_string_is_written_as_json_dumps_writes_it() {
+        let text = Json::String("a\r\t\u{8}\u{c}\n\u{1}\"\\é".into());
+        let out = String::from_utf8(canonical(&text)).unwrap();
+        assert_eq!(out, r#""a\r\t\b\f\n\u0001\"\\é""#);
+    }
+
+    #[test]
+    fn the_truth_of_a_value_is_pythons() {
+        for (text, truth) in [
+            ("null", false),
+            ("false", false),
+            ("true", true),
+            ("0", false),
+            ("0.0", false),
+            ("2", true),
+            (r#""""#, false),
+            (r#""x""#, true),
+            ("[]", false),
+            ("[0]", true),
+            ("{}", false),
+            (r#"{"a":0}"#, true),
+        ] {
+            assert_eq!(truthy(Some(&json(text))), truth, "{text}");
+        }
+        assert!(!truthy(None));
+    }
+
+    #[test]
+    fn a_key_is_set_in_its_place_or_last_and_a_non_object_becomes_one() {
+        let mut payload = json(r#"{"a":1,"b":2}"#);
+        set(&mut payload, "a", json("3"));
+        set(&mut payload, "c", json("4"));
+        assert_eq!(pyjson::dumps(&payload), r#"{"a": 3, "b": 2, "c": 4}"#);
+        let mut other = json("[1]");
+        set(&mut other, "k", json("true"));
+        assert_eq!(pyjson::dumps(&other), r#"{"k": true}"#);
+    }
+}
