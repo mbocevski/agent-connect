@@ -149,8 +149,9 @@ pub fn jcs<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 /// The longest input [`from_jcs`] reads, in bytes. It is the second line behind
 /// each caller's own cap, so a caller that forgets one doesn't parse an
 /// unbounded input. The largest document any caller accepts is a group's policy
-/// at its most (a full group's admins and vote counters, about 7 KB; a test pins
-/// that); an identity export is at most 4 KiB.
+/// at its most (a full group's admins and vote counters, about 7 KB, which a test
+/// pins; `GroupPolicy::validate` refuses one over this limit); an identity export
+/// is at most 4 KiB.
 pub const MAX_JCS_LEN: usize = 16 * 1024;
 
 /// Parses JSON that must already be in JCS form, so that every value has

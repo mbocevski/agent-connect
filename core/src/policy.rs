@@ -323,7 +323,9 @@ impl GroupPolicy {
         if bad_id(&self.owner) {
             return Err(Error::InvalidGroupContext("policy owner"));
         }
-        if self.admins.iter().any(bad_id)
+        // An admin is a member, so a group never has more than it holds.
+        if self.admins.len() > MAX_GROUP_SIZE as usize
+            || self.admins.iter().any(bad_id)
             || self.admins.iter().collect::<BTreeSet<_>>().len() != self.admins.len()
         {
             return Err(Error::InvalidGroupContext("policy admins"));
@@ -352,6 +354,11 @@ impl GroupPolicy {
             .any(|(id, &n)| bad_id(id) || n == 0 || n > MAX_SAFE_INTEGER)
         {
             return Err(Error::InvalidGroupContext("policy vote_seq"));
+        }
+        // What every core reads back (`from_json`) is at most this long, so one
+        // that is longer isn't written: it would be refused by all, its own too.
+        if self.to_json()?.len() > crate::encoding::MAX_JCS_LEN {
+            return Err(Error::InvalidGroupContext("policy too long"));
         }
         Ok(())
     }
@@ -759,6 +766,33 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_with_more_admins_than_a_group_has_members_is_invalid() {
+        let all = ids(u64::from(MAX_GROUP_SIZE) + 2);
+        let mut policy = GroupPolicy::default_for(&all[0]);
+        policy.admins = all[1..=MAX_GROUP_SIZE as usize].to_vec();
+        policy.validate().unwrap();
+        policy.admins.push(all[MAX_GROUP_SIZE as usize + 1].clone());
+        assert_eq!(
+            policy.validate(),
+            Err(Error::InvalidGroupContext("policy admins"))
+        );
+    }
+
+    #[test]
+    fn a_policy_longer_than_from_jcs_reads_is_invalid() {
+        // Voters outside the admins pass every other check; enough of them
+        // make the policy longer than the limit.
+        let all = ids(u64::from(MAX_GROUP_SIZE) * 9);
+        let mut policy = GroupPolicy::default_for(&all[0]);
+        policy.vote_seq = all.iter().map(|id| (id.clone(), 1)).collect();
+        assert!(policy.to_json().unwrap().len() > crate::encoding::MAX_JCS_LEN);
+        assert_eq!(
+            policy.validate(),
+            Err(Error::InvalidGroupContext("policy too long"))
+        );
+    }
+
+    #[test]
     fn the_largest_policy_fits_what_from_jcs_reads() {
         // A full group (MAX_GROUP_SIZE identities) as owner, admins, floor
         // moderator and voters, each counter at its largest.
@@ -771,6 +805,7 @@ mod tests {
             .iter()
             .map(|id| (id.clone(), MAX_SAFE_INTEGER))
             .collect();
+        policy.validate().unwrap();
         let bytes = policy.to_json().unwrap();
         assert!(
             bytes.len() <= crate::encoding::MAX_JCS_LEN / 2,
