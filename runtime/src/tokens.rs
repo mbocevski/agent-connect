@@ -50,6 +50,15 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+/// The agent token's file in the data directory (scope `agent`).
+pub const API_TOKEN_FILE: &str = "api-token";
+/// The human token's file (scope `human`).
+pub const HUMAN_TOKEN_FILE: &str = "human-token";
+/// The restricted tier's token's file (ADR-007 Decision 6): its groups and
+/// nothing else.
+pub const RESTRICTED_TOKEN_FILE: &str = "restricted-token";
 
 /// The SHA-256 of a token.
 type Hash = [u8; 32];
@@ -133,6 +142,163 @@ impl fmt::Debug for AgentDigest {
     }
 }
 
+/// The bearer token a request presented, as a host's API hands it over: held
+/// only for the call that admits it, zeroized when dropped, and never shown
+/// (its `Debug` is redacted, and no error carries it).
+#[cfg_attr(
+    not(feature = "native"),
+    allow(dead_code, reason = "only the native node admits callers yet")
+)]
+pub struct Presented(Zeroizing<String>);
+
+impl Presented {
+    /// The token the request presented, taken over by value so no other
+    /// copy is kept here.
+    #[must_use]
+    pub fn new(token: String) -> Self {
+        Self(Zeroizing::new(token))
+    }
+
+    /// The token, for the digests' comparisons only.
+    #[cfg_attr(
+        not(feature = "native"),
+        allow(dead_code, reason = "only the native node admits callers yet")
+    )]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+// Its one field is a `Zeroizing<String>`, which wipes the token when it drops.
+impl zeroize::ZeroizeOnDrop for Presented {}
+
+impl fmt::Debug for Presented {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Presented(<redacted>)")
+    }
+}
+
+/// The digests of the three tokens a node admits callers with: the human's,
+/// the agent's and the restricted tier's. Only their SHA-256s are kept.
+#[cfg_attr(
+    not(feature = "native"),
+    allow(dead_code, reason = "only the native node admits callers yet")
+)]
+pub struct Tokens {
+    pub(crate) human: HumanDigest,
+    pub(crate) agent: AgentDigest,
+    pub(crate) restricted: AgentDigest,
+}
+
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Tokens(<redacted>)")
+    }
+}
+
+/// Why the tokens couldn't be loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenError {
+    /// A token file another user owns, or that its group or others can read
+    /// or write.
+    #[error("{0} must be owned by this user with mode 0600")]
+    NotPrivate(String),
+    /// The file system's, or the randomness for a new token's.
+    #[error("{0}")]
+    Io(String),
+}
+
+#[cfg(feature = "native")]
+impl Tokens {
+    /// Read the three token files in `dir`, making any that is missing (as
+    /// `agentconnect.tokens.load_token` does), and keep their digests.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::NotPrivate`] for a token file that isn't this user's
+    /// alone, else [`TokenError::Io`].
+    pub(crate) fn load(dir: &std::path::Path) -> Result<Self, TokenError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        // The data directory is this user's: the node's lock made it 0700,
+        // which only its owner could.
+        let me = std::fs::metadata(dir)
+            .map_err(|e| TokenError::Io(e.to_string()))?
+            .uid();
+        let human = load_token(&dir.join(HUMAN_TOKEN_FILE), me)?;
+        let agent = load_token(&dir.join(API_TOKEN_FILE), me)?;
+        let restricted = load_token(&dir.join(RESTRICTED_TOKEN_FILE), me)?;
+        Ok(Self {
+            human: HumanDigest::new(&human),
+            agent: AgentDigest::new(&agent),
+            restricted: AgentDigest::new(&restricted),
+        })
+    }
+}
+
+/// The token at `path`, made (0600, 256 random bits, base64url) if missing.
+/// An existing file must be this user's (`me`), with no group or other
+/// bits.
+#[cfg(feature = "native")]
+fn load_token(path: &std::path::Path, me: u32) -> Result<Zeroizing<String>, TokenError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if meta.mode() & 0o077 != 0 || meta.uid() != me {
+                return Err(TokenError::NotPrivate(name));
+            }
+            let raw =
+                Zeroizing::new(std::fs::read(path).map_err(|e| TokenError::Io(e.to_string()))?);
+            let text = std::str::from_utf8(&raw)
+                .map_err(|_| TokenError::Io(format!("{name} is not text")))?;
+            Ok(Zeroizing::new(text.trim().to_owned()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let rng =
+                agentconnect_core::rng::Rng::os().map_err(|e| TokenError::Io(e.to_string()))?;
+            let bytes = Zeroizing::new(
+                rng.array::<32>()
+                    .map_err(|e| TokenError::Io(e.to_string()))?,
+            );
+            let token = Zeroizing::new(agentconnect_core::encoding::b64(&*bytes));
+            write_private(path, token.as_bytes()).map_err(|e| TokenError::Io(e.to_string()))?;
+            Ok(token)
+        }
+        Err(e) => Err(TokenError::Io(e.to_string())),
+    }
+}
+
+/// Write `data` to `path` atomically, mode 0600: a fresh file beside it,
+/// synced, then renamed into place (`keystore.write_private`).
+#[cfg(feature = "native")]
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use agentconnect_core::encoding::b64;
@@ -143,6 +309,45 @@ mod tests {
     /// A token as `secrets.token_urlsafe(32)` makes one, from the run's seed.
     fn token(label: &str) -> String {
         b64(&Rng::for_test(label).array::<32>().unwrap())
+    }
+
+    /// Both digests compare the whole SHA-256, with no early exit: a token
+    /// one character off at its start or at its end is refused alike
+    /// (`same`, as `hmac.compare_digest`).
+    #[test]
+    fn a_token_off_by_one_character_anywhere_is_refused() {
+        let t = token("tokens/off-by-one");
+        let human = HumanDigest::new(&t);
+        let agent = AgentDigest::new(&t);
+        let flip = |c: char| if c == 'A' { 'B' } else { 'A' };
+        let first: String = std::iter::once(flip(t.chars().next().unwrap()))
+            .chain(t.chars().skip(1))
+            .collect();
+        let mut last: String = t.chars().take(t.len() - 1).collect();
+        last.push(flip(t.chars().last().unwrap()));
+        for other in [&first, &last] {
+            assert!(human.admit(other).is_none());
+            assert!(!agent.matches(other));
+        }
+        assert!(human.admit(&t).is_some());
+        assert!(agent.matches(&t));
+        // And `same` on digests that differ in their first or last byte.
+        let a = hash(&t);
+        let (mut b, mut c) = (a, a);
+        b[0] ^= 1;
+        c[31] ^= 1;
+        assert!(same(&a, &a) && !same(&a, &b) && !same(&a, &c));
+    }
+
+    #[test]
+    fn the_tokens_digests_are_never_shown() {
+        let t = token("tokens/debug");
+        let tokens = Tokens {
+            human: HumanDigest::new(&t),
+            agent: AgentDigest::new(&t),
+            restricted: AgentDigest::new(&t),
+        };
+        assert_eq!(format!("{tokens:?}"), "Tokens(<redacted>)");
     }
 
     #[test]
