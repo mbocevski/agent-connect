@@ -166,7 +166,7 @@ def store_vectors() -> dict[str, Any]:
 
 # -- the service ----------------------------------------------------------------
 
-SERVICE_STEPS = 260
+SERVICE_STEPS = 170
 SERVICE_TABLES = {
     "succession_votes": "ORDER BY group_id, voter, old_owner",
     "kv": "WHERE key LIKE 'succession/%' ORDER BY key",
@@ -646,6 +646,21 @@ class ServiceRun:
             self.run("tick", [at], lambda: None)
             self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
         self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+        # Another pair reaches its quorum with this daemon's own vote while
+        # the first one's commit is queued in this round: a round queues one
+        # commit, so nothing more is queued and the first is still the one
+        # built.
+        data = a2.sign(self.policy(g1), _gid(g1), a3.identity, self.engine.clock, 7 * DAY)
+        inner = {"v": 0, "kind": KIND, "body": {"vote": json.loads(data)}}
+        event = {"sender": {"identity": a2.identity}}
+        g = SimpleNamespace(group_id=g1)
+        self.run(
+            "receive",
+            [g1, a2.identity, inner, "good"],
+            lambda: self.in_tx(lambda: self.svc.on_message(g, event, inner)),  # ty: ignore[invalid-argument-type]
+        )
+        self.me.client._set_time_for_testing(self.engine.clock)
+        self.run("vote", [g1, a3.identity, None], lambda: svc.vote(g1, a3.identity, None))
         queued = json.loads(self.store.kv_get(f"succession/queued/{g1}") or "{}")
         intent = {"type": "succession"} | {
             k: queued[k] for k in ("old_owner", "new_owner") if k in queued
