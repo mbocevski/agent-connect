@@ -361,11 +361,13 @@ fn step(h: &Replay, s: &mut Succession, human: &Human<'_>, st: &Value) -> Result
         "status" => Value::from(&succession::status(human, h, text(0))?),
         // The Python answers these two as floats: `float(due)`.
         "check" => as_float(in_tx(h, |tx| succession::check(h, tx, text(0)))?),
-        "quorum" => in_tx(h, |tx| succession::quorum(h, tx, text(0)))?
+        "quorum" => in_tx(h, |tx| succession::quorum(h, tx, text(0), None))?
             .map_or(Value::Null, |rows| votes_out(&rows)),
         "build_commit" => {
-            let votes = in_tx(h, |tx| succession::commit_votes(h, tx, text(0)))?
-                .ok_or(Failed::Unchanged)?;
+            let votes = in_tx(h, |tx| {
+                succession::commit_votes(h, tx, text(0), &Json::from(&a[1]))
+            })?
+            .ok_or(Failed::Unchanged)?;
             json!({
                 "group_id": text(0),
                 "votes": votes.iter().map(|v| json!({"hex": hex(v)})).collect::<Vec<_>>(),

@@ -512,12 +512,19 @@ class ServiceRun:
                 lambda: self.in_tx(lambda: _votes(svc.quorum(known))),
             )
         elif op == "build_commit":
+            # Queued without a pair (an older daemon's), or for one.
+            who = rng.choice([*(a.identity for a in self.admins), self.me.identity])
+            policy_now = self.world["policies"].get(known, {})
+            intent: dict[str, Any] = rng.choice(
+                [
+                    {"type": "succession"},
+                    {"type": "succession", "old_owner": policy_now.get("owner"), "new_owner": who},
+                ]
+            )
             self.run(
                 op,
-                [known],
-                lambda: self.in_tx(
-                    lambda: svc.build_commit(base64.urlsafe_b64decode(known + "=="))
-                ),
+                [known, intent],
+                lambda: self.in_tx(lambda: svc.build_commit(_gid(known), intent)),
             )
         elif op == "after_commit":
             # A commit lands: nothing about the owner, the owner present, or
@@ -633,13 +640,21 @@ class ServiceRun:
         # succession carries.
         self.me.client._set_time_for_testing(self.engine.clock)
         self.run("vote", [g1, a3.identity, None], lambda: svc.vote(g1, a3.identity, None))
-        due = int(json.loads(self.store.kv_get(f"succession/due/{g1}") or "{}")["due"])
+        due = min(json.loads(self.store.kv_get(f"succession/due/{g1}") or "{}")["due"].values())
         for at in (due - 1, due):
             self.engine.clock = at
             self.run("tick", [at], lambda: None)
             self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
         self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
-        self.run("build_commit", [g1], lambda: self.in_tx(lambda: svc.build_commit(_gid(g1))))
+        queued = json.loads(self.store.kv_get(f"succession/queued/{g1}") or "{}")
+        intent = {"type": "succession"} | {
+            k: queued[k] for k in ("old_owner", "new_owner") if k in queued
+        }
+        self.run(
+            "build_commit",
+            [g1, intent],
+            lambda: self.in_tx(lambda: svc.build_commit(_gid(g1), intent)),
+        )
         previous = dict(policy)
         self.bump(g1, owner=a2.identity)
         self.merged(g1, previous, a3.identity)
@@ -722,6 +737,67 @@ class ServiceRun:
         self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
         self.run("quorum", [g1], lambda: self.in_tx(lambda: _votes(svc.quorum(g1))))
         policy["succession"] = {"quorum": 2}
+        # Two new owners at the quorum at once (four admins): this daemon's
+        # own vote completing the second commits that one, with its votes.
+        m = self.member
+        policy = self.world["policies"][g1]
+        policy["owner"] = self.owner.identity
+        policy["admins"] = sorted(p.identity for p in (self.me, a2, a3, m))
+        policy["succession"] = {"quorum": 2}
+        self.bump(g1)
+        self.changed("four_admins")
+        self.cast(a3, g1, a2.identity)
+        self.cast(m, g1, a2.identity)
+        self.engine.clock += 1
+        self.cast(a2, g1, a3.identity)
+        self.me.client._set_time_for_testing(self.engine.clock)
+        self.run("vote", [g1, a3.identity, None], lambda: svc.vote(g1, a3.identity, None))
+        self.run("quorum", [g1], lambda: self.in_tx(lambda: _votes(svc.quorum(g1))))
+        queued = json.loads(self.store.kv_get(f"succession/queued/{g1}") or "{}")
+        intent = {
+            "type": "succession",
+            "old_owner": queued["old_owner"],
+            "new_owner": queued["new_owner"],
+        }
+        self.run(
+            "build_commit",
+            [g1, intent],
+            lambda: self.in_tx(lambda: svc.build_commit(_gid(g1), intent)),
+        )
+        # A new owner that reaches the quorum late waits its own delay: the
+        # first one's due time passes and nothing is queued.
+        self.bump(g1)
+        self.changed("late")
+        self.cast(a3, g1, a2.identity)
+        self.cast(m, g1, a2.identity)
+        self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+        first_due = min(
+            json.loads(self.store.kv_get(f"succession/due/{g1}") or "{}")["due"].values()
+        )
+        self.engine.clock = first_due - 10
+        self.run("tick", [self.engine.clock], lambda: None)
+        self.cast(m, g1, a3.identity)
+        self.cast(a2, g1, a3.identity)
+        self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+        self.engine.clock = first_due + 1
+        self.run("tick", [self.engine.clock], lambda: None)
+        self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+        self.run("status", [g1], lambda: svc.status(g1))
+        # Two new owners at the quorum with their own due times: status shows
+        # the earliest.
+        x = Person(self.rng)
+        policy["admins"] = sorted(p.identity for p in (self.me, a2, a3, m, x))
+        self.bump(g1)
+        self.changed("five_admins")
+        self.cast(a3, g1, a2.identity)
+        self.cast(m, g1, a2.identity)
+        self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+        self.engine.clock += 7
+        self.run("tick", [self.engine.clock], lambda: None)
+        self.cast(a2, g1, a3.identity)
+        self.cast(x, g1, a3.identity)
+        self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+        self.run("status", [g1], lambda: svc.status(g1))
         # Succession off: every route refuses.
         del self.world["policies"][g1]["succession"]
         self.changed("off")

@@ -21,8 +21,9 @@
 //! distinct voters for the same owner replacement; with no `succession` in
 //! the policy there is none.
 //!
-//! Who commits: the daemon whose own vote completes the quorum for the
-//! replacement it votes for commits at once. Another admin's daemon that sees a quorum commits only if no
+//! Who commits: a succession commit is for one replacement and carries only
+//! its votes. The daemon whose own vote completes the quorum for a
+//! replacement commits that replacement at once. Another admin's daemon that sees a quorum commits only if no
 //! succession lands within a delay of 30 to 120 seconds, drawn per instance
 //! and round ([`commit_delay`]), and two that race are ordered by the relay.
 
@@ -499,35 +500,27 @@ pub fn valid_votes(
     Ok(out)
 }
 
-/// The valid votes of the owner replacement that reached the quorum, or
-/// `None`. Votes for different new owners count separately, each by its
-/// distinct voters (`quorum`).
+/// An owner replacement: `(old_owner, new_owner)`.
+pub type Pair = (String, String);
+
+/// Every owner replacement whose valid votes reach the quorum, with those
+/// votes, in the order each pair's first vote was kept. Votes for different
+/// new owners count separately, each by its distinct voters (`quorums`).
 ///
 /// # Errors
 ///
 /// The store's, or a policy whose quorum isn't an integer.
-pub fn quorum(
+pub fn quorums(
     h: &dyn SuccessionHost,
     tx: &mut dyn Tx,
     group_id: &str,
-) -> Result<Option<Vec<VoteRow>>, StorageError> {
-    quorum_of(h, tx, group_id, None)
-}
-
-/// [`quorum`], counting only `pair`'s (`(old_owner, new_owner)`) when one is
-/// given.
-fn quorum_of(
-    h: &dyn SuccessionHost,
-    tx: &mut dyn Tx,
-    group_id: &str,
-    pair: Option<(&str, &str)>,
-) -> Result<Option<Vec<VoteRow>>, StorageError> {
+) -> Result<Vec<(Pair, Vec<VoteRow>)>, StorageError> {
     let (_, policy) = policy(h, group_id)?;
     let Some(succession @ Json::Object(_)) = policy.get("succession") else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let needed = integer(succession.get("quorum"), "succession.quorum")?;
-    let mut by_pair: Vec<((String, String), Vec<VoteRow>)> = Vec::new();
+    let mut by_pair: Vec<(Pair, Vec<VoteRow>)> = Vec::new();
     for row in valid_votes(h, tx, group_id)? {
         let pair = (row.old_owner.clone(), row.new_owner.clone());
         match by_pair.iter_mut().find(|(p, _)| *p == pair) {
@@ -535,21 +528,41 @@ fn quorum_of(
             None => by_pair.push((pair, vec![row])),
         }
     }
-    for ((old, new), votes) in by_pair {
-        if pair.is_some_and(|(o, n)| (o, n) != (old.as_str(), new.as_str())) {
-            continue;
-        }
+    by_pair.retain(|(_, votes)| {
         let voters: BTreeSet<&str> = votes.iter().map(|v| v.voter.as_str()).collect();
-        if i64::try_from(voters.len()).unwrap_or(i64::MAX) >= needed {
-            return Ok(Some(votes));
-        }
-    }
-    Ok(None)
+        i64::try_from(voters.len()).unwrap_or(i64::MAX) >= needed
+    });
+    Ok(by_pair)
+}
+
+fn is(pair: &Pair, (old, new): (&str, &str)) -> bool {
+    pair.0 == old && pair.1 == new
+}
+
+/// The valid votes of `pair` if they reach the quorum, else `None`; with no
+/// pair, of the first pair that does (`quorum`).
+///
+/// # Errors
+///
+/// As [`quorums`].
+pub fn quorum(
+    h: &dyn SuccessionHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    pair: Option<(&str, &str)>,
+) -> Result<Option<Vec<VoteRow>>, StorageError> {
+    Ok(quorums(h, tx, group_id)?
+        .into_iter()
+        .find(|(p, _)| pair.is_none_or(|want| is(p, want)))
+        .map(|(_, votes)| votes))
 }
 
 /// After a vote was kept: with a quorum, the daemon whose own vote completed
-/// it commits now; another admin's waits for its delay (the group timer)
-/// (`_on_quorum_change`).
+/// it commits that pair now; another admin's waits for that pair's delay
+/// (the group timer). `own` is the pair this human's vote was for, if it
+/// was this human's: only that pair's quorum skips the delay, the old
+/// owner's window to show presence, so a vote for one candidate never
+/// hurries another's succession (`_on_quorum_change`).
 fn on_quorum_change(
     h: &dyn SuccessionHost,
     tx: &mut dyn Tx,
@@ -557,18 +570,22 @@ fn on_quorum_change(
     own: Option<(&str, &str)>,
 ) -> Result<(), StorageError> {
     let (_, policy) = policy(h, group_id)?;
-    if !admin(&policy, &h.me()) || quorum(h, tx, group_id)?.is_none() {
+    if !admin(&policy, &h.me()) {
+        return Ok(());
+    }
+    let reached = quorums(h, tx, group_id)?;
+    if reached.is_empty() {
         return Ok(());
     }
     let round = round_of(&policy)?;
-    // Only the quorum for the replacement this human voted for skips the
-    // delay, the old owner's window to show presence: a vote for one
-    // candidate never hurries another's succession.
-    if own.is_some() && quorum_of(h, tx, group_id, own)?.is_some() {
-        queue(h, tx, group_id, round)
-    } else {
-        h.wake_groups();
-        Ok(())
+    match own {
+        Some(want) if reached.iter().any(|(p, _)| is(p, want)) => {
+            queue(h, tx, group_id, round, want)
+        }
+        _ => {
+            h.wake_groups();
+            Ok(())
+        }
     }
 }
 
@@ -576,27 +593,38 @@ fn same_round(row: Option<&Json>, round: i64) -> bool {
     matches!(row.and_then(|r| r.get("round")), Some(Json::Number(n)) if n.as_i64() == Some(round))
 }
 
-/// Queue the succession commit, once per round (`_queue`).
+/// Queue the succession commit of `pair`, once per round: the commit
+/// carries only that pair's votes ([`commit_votes`], `_queue`).
 fn queue(
     h: &dyn SuccessionHost,
     tx: &mut dyn Tx,
     group_id: &str,
     round: i64,
+    (old, new): (&str, &str),
 ) -> Result<(), StorageError> {
     let key = queued_key(group_id);
     if same_round(kv_json(tx, &key)?.as_ref(), round) {
         return Ok(());
     }
-    kv::set(
-        tx,
-        &key,
-        &pyjson::dumps(&object(vec![("round", int(round))])),
-    )?;
-    h.enqueue_commit(tx, group_id, &object(vec![("type", text("succession"))]))
+    let row = object(vec![
+        ("round", int(round)),
+        ("old_owner", text(old)),
+        ("new_owner", text(new)),
+    ]);
+    kv::set(tx, &key, &pyjson::dumps(&row))?;
+    let intent = object(vec![
+        ("type", text("succession")),
+        ("old_owner", text(old)),
+        ("new_owner", text(new)),
+    ]);
+    h.enqueue_commit(tx, group_id, &intent)
 }
 
-/// The group timer's pass: commit a quorum this admin saw once its delay is
-/// over. When the next check is due, if one is (`check`).
+/// The group timer's pass: commit a pair's quorum this admin saw once that
+/// pair's own delay is over. Each pair's delay starts when this daemon first
+/// sees it at the quorum, and is kept, so a pair that reaches it late never
+/// inherits another's timer. When the next check is due, if one is
+/// (`check`).
 ///
 /// # Errors
 ///
@@ -608,31 +636,60 @@ pub fn check(
 ) -> Result<Option<i64>, StorageError> {
     let (_, policy) = policy(h, group_id)?;
     let round = round_of(&policy)?;
-    if !admin(&policy, &h.me()) || quorum(h, tx, group_id)?.is_none() {
-        kv_delete(tx, &due_key(group_id))?;
+    let key = due_key(group_id);
+    let reached = if admin(&policy, &h.me()) {
+        quorums(h, tx, group_id)?
+    } else {
+        Vec::new()
+    };
+    if reached.is_empty() {
+        kv_delete(tx, &key)?;
         return Ok(None);
     }
     if same_round(kv_json(tx, &queued_key(group_id))?.as_ref(), round) {
         return Ok(None);
     }
-    let key = due_key(group_id);
+    let due_row = kv_json(tx, &key)?;
+    let current = same_round(due_row.as_ref(), round);
+    let mut kept: Vec<(String, i64)> = Vec::new();
+    if current && let Some(Json::Object(members)) = due_row.as_ref().and_then(|r| r.get("due")) {
+        for (name, v) in members {
+            kept.push((name.clone(), integer(Some(v), &key)?));
+        }
+    }
     let now = h.now();
-    let mut due_row = kv_json(tx, &key)?;
-    if due_row.is_none() || !same_round(due_row.as_ref(), round) {
-        let delay = commit_delay(group_id, round, &h.instance_id_hex());
+    let delay = commit_delay(group_id, round, &h.instance_id_hex());
+    // Only the pairs at the quorum now: one that falls below it starts over
+    // if it reaches it again.
+    let dues: Vec<(String, i64)> = reached
+        .iter()
+        .map(|((old, new), _)| {
+            let name = format!("{old} {new}");
+            let due = kept
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map_or(now.saturating_add(delay), |(_, d)| *d);
+            (name, due)
+        })
+        .collect();
+    let same = kept.len() == dues.len() && dues.iter().all(|d| kept.contains(d));
+    if !current || !same {
         let row = object(vec![
             ("round", int(round)),
-            ("due", int(now.saturating_add(delay))),
+            (
+                "due",
+                Json::Object(dues.iter().map(|(k, d)| (k.clone(), int(*d))).collect()),
+            ),
         ]);
         kv::set(tx, &key, &pyjson::dumps(&row))?;
-        due_row = Some(row);
     }
-    let due = integer(due_row.as_ref().and_then(|r| r.get("due")), &key)?;
-    if now < due {
-        return Ok(Some(due));
+    for (((old, new), _), (_, due)) in reached.iter().zip(&dues) {
+        if now >= *due {
+            queue(h, tx, group_id, round, (old, new))?;
+            return Ok(None);
+        }
     }
-    queue(h, tx, group_id, round)?;
-    Ok(None)
+    Ok(dues.iter().map(|(_, d)| *d).min())
 }
 
 /// When the next kept vote expires: the timer purges it then
@@ -654,9 +711,12 @@ pub fn purge(tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
     store::purge(tx, now).map(drop)
 }
 
-/// The votes the succession commit carries: those that reach the quorum now,
-/// or `None` when none do (another admin's succession landed, or the owner
-/// ended the round), which is nothing to commit (`build_commit`).
+/// The votes the succession commit queued with `intent` carries: those of the
+/// pair it was queued for that reach the quorum now, or `None` when that
+/// pair's quorum is gone (another admin's succession landed, the owner ended
+/// the round, or votes were withdrawn), which is nothing to commit. An
+/// intent without a pair commits the first pair at the quorum
+/// (`build_commit`).
 ///
 /// # Errors
 ///
@@ -665,8 +725,13 @@ pub fn commit_votes(
     h: &dyn SuccessionHost,
     tx: &mut dyn Tx,
     group_id: &str,
+    intent: &Json,
 ) -> Result<Option<Vec<Vec<u8>>>, StorageError> {
-    Ok(quorum(h, tx, group_id)?.map(|votes| votes.into_iter().map(|v| v.vote).collect()))
+    let pair = match (intent.get("old_owner"), intent.get("new_owner")) {
+        (Some(Json::String(old)), Some(Json::String(new))) => Some((old.as_str(), new.as_str())),
+        _ => None,
+    };
+    Ok(quorum(h, tx, group_id, pair)?.map(|votes| votes.into_iter().map(|v| v.vote).collect()))
 }
 
 /// After any merged commit: a succession is told to the human with the
@@ -895,9 +960,17 @@ pub fn status(
         Ok(())
     })?;
     let field = |k: &str| policy.get(k).cloned().unwrap_or(Json::Null);
-    let commit_due = match &due {
+    // The earliest of the pairs' due times.
+    let commit_due = match due.as_ref().and_then(|row| row.get("due")) {
         None => Json::Null,
-        Some(row) => int(integer(row.get("due"), "succession/due")?),
+        Some(Json::Object(members)) => {
+            let mut times = Vec::new();
+            for (_, v) in members {
+                times.push(integer(Some(v), "succession/due")?);
+            }
+            times.into_iter().min().map_or(Json::Null, int)
+        }
+        Some(_) => return Err(backend("succession/due: not an object").into()),
     };
     Ok(object(vec![
         ("group_id", text(group_id)),
