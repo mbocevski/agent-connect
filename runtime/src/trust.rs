@@ -756,8 +756,7 @@ pub fn lifetime(rule: Option<&Value>) -> Result<Option<i64>, String> {
 ///
 /// `needs_restricted_profile`.
 pub fn check_accept_agent(rule: &Value) -> Result<(), ApiError> {
-    let accepts = rule["kind"] == INTRODUCTIONS.name && truthy(rule["fields"].get("accept_agent"));
-    if accepts && rule["profile"] != "restricted" {
+    if accepts_agents(rule) && rule["profile"] != "restricted" {
         return Err(ApiError::new(
             409,
             "needs_restricted_profile",
@@ -766,6 +765,13 @@ pub fn check_accept_agent(rule: &Value) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+/// Whether a rule accepts an introduction an agent asked for
+/// (`_accepts_agents`).
+#[must_use]
+pub fn accepts_agents(rule: &Value) -> bool {
+    rule["kind"] == INTRODUCTIONS.name && truthy(rule["fields"].get("accept_agent"))
 }
 
 /// Python's `bool()` of a JSON value.
