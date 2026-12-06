@@ -43,7 +43,11 @@ pub fn take(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<bool, StorageEr
         // A message's items have distinct keys (`budget::items`).
         used.push((&item.key, total));
     }
-    for (key, value) in used {
+    // All or none on any transaction, the caller's included: a store error
+    // between two writes takes back the first, even if the caller then
+    // commits (to keep a refusal's audit row, say).
+    tx.execute("SAVEPOINT tier_budget_take", &[])?;
+    let written = used.into_iter().try_for_each(|(key, value)| {
         tx.execute(
             "INSERT INTO tier_budgets (key, day, used) VALUES (?, ?, ?) \
              ON CONFLICT(key) DO UPDATE SET day = excluded.day, used = excluded.used",
@@ -52,8 +56,17 @@ pub fn take(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<bool, StorageEr
                 SqlValue::Integer(day),
                 SqlValue::Integer(value),
             ],
-        )?;
+        )
+        .map(drop)
+    });
+    if let Err(e) = written {
+        // The savepoint stays open until released: roll back to it, then
+        // release it, and report the write's error.
+        tx.execute("ROLLBACK TO tier_budget_take", &[])?;
+        tx.execute("RELEASE tier_budget_take", &[])?;
+        return Err(e);
     }
+    tx.execute("RELEASE tier_budget_take", &[])?;
     Ok(true)
 }
 
@@ -68,4 +81,78 @@ pub fn purge(tx: &mut dyn Tx, before_day: i64) -> Result<(), StorageError> {
         &[SqlValue::Integer(before_day)],
     )
     .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{Executed, MemoryStorage, Rows, Storage};
+
+    /// The caller's transaction, whose `n`th write of a budget fails.
+    struct FailingWrite<'t> {
+        tx: &'t mut dyn Tx,
+        writes: usize,
+        fail_at: usize,
+    }
+
+    impl Tx for FailingWrite<'_> {
+        fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, StorageError> {
+            self.tx.query(sql, params)
+        }
+
+        fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<Executed, StorageError> {
+            if sql.starts_with("INSERT INTO tier_budgets") {
+                self.writes += 1;
+                if self.writes == self.fail_at {
+                    return Err(StorageError::Backend("injected".into()));
+                }
+            }
+            self.tx.execute(sql, params)
+        }
+    }
+
+    fn item(key: &str) -> Item {
+        Item {
+            key: key.into(),
+            amount: 1,
+            limit: 5,
+        }
+    }
+
+    fn used(db: &MemoryStorage) -> Rows {
+        db.transaction(|tx| tx.query("SELECT key, used FROM tier_budgets ORDER BY key", &[]))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_take_that_fails_midway_takes_nothing_even_if_the_caller_commits() {
+        let db = MemoryStorage::new();
+        crate::store::schema::prepare(&db).unwrap();
+        db.transaction(|tx| {
+            let mut failing = FailingWrite {
+                tx,
+                writes: 0,
+                fail_at: 2,
+            };
+            let taken = take(&mut failing, &[item("tier/a"), item("tier/b")], 7);
+            assert_eq!(taken, Err(StorageError::Backend("injected".into())));
+            // The caller keeps going, and commits.
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(used(&db), Rows::new());
+        // A take that goes through, on the same caller's transaction, after.
+        db.transaction(|tx| {
+            assert_eq!(take(tx, &[item("tier/a"), item("tier/b")], 7), Ok(true));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            used(&db),
+            [
+                [SqlValue::Text("tier/a".into()), SqlValue::Integer(1)],
+                [SqlValue::Text("tier/b".into()), SqlValue::Integer(1)],
+            ]
+        );
+    }
 }

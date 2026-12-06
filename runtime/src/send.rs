@@ -24,6 +24,7 @@
 //! What it asks of the rest of the runtime is [`AppHost`]; this is their
 //! order, pinned by `testdata/runtime-send-app.json`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::pin::Pin;
@@ -35,6 +36,7 @@ use serde_json::Value;
 
 use crate::limits::{MAX_KEYS, RateLimiter};
 use crate::outbox::{MAX_COMMIT_ATTEMPTS, Refused, retryable};
+use crate::platform::Tx;
 use crate::policy::{Budgeted, Decision, Hold, HoldRequest, Inbound, Outbound, Policy, Settings};
 use crate::pyjson::{self, Json};
 use crate::store::GroupRow;
@@ -781,16 +783,22 @@ impl Cleared {
     }
 }
 
+// Each reader runs on the caller's transaction, as the Python's readers
+// run on its one connection: it sees what the caller wrote, opens no
+// transaction of its own inside the caller's, and what it writes (a tier
+// budget taken) commits or rolls back with the caller's.
+
 /// A group's safety overrides, as stored (`Store.safety_overrides`).
 pub(crate) type Overrides =
-    dyn Fn(&str) -> Result<serde_json::Map<String, Value>, Stop> + Send + Sync;
+    dyn Fn(&dyn Tx, &str) -> Result<serde_json::Map<String, Value>, Stop> + Send + Sync;
 /// A restricted tier's group's profile (`Engine.tier_limits`), or `None`.
-pub(crate) type TierLimits = dyn Fn(&str) -> Option<BTreeMap<&'static str, i64>> + Send + Sync;
+pub(crate) type TierLimits =
+    dyn Fn(&dyn Tx, &str) -> Option<BTreeMap<&'static str, i64>> + Send + Sync;
 /// The held queue's answer on a message to hold (`SafetyPolicy._hold`).
-pub(crate) type HeldQueue = dyn Fn(&HoldRequest<'_>) -> Option<Decision> + Send + Sync;
+pub(crate) type HeldQueue = dyn Fn(&dyn Tx, &HoldRequest<'_>) -> Option<Decision> + Send + Sync;
 /// Whether a tier group's daily budgets take a message, taking from them
 /// if so (`Engine._tier_budget`, [`crate::budget::tier_budget`]).
-pub(crate) type Budgets = dyn Fn(Budgeted<'_>) -> Result<bool, Stop> + Send + Sync;
+pub(crate) type Budgets = dyn Fn(&mut dyn Tx, Budgeted<'_>) -> Result<bool, Stop> + Send + Sync;
 #[cfg(any(test, feature = "testing"))]
 type Scripted = dyn Fn(&Outbound) -> Decision + Send + Sync;
 
@@ -865,23 +873,24 @@ impl Safety {
             ..Self::new(
                 Settings::default(),
                 clock,
-                Box::new(|_| Ok(serde_json::Map::new())),
-                Box::new(|_| None),
-                Box::new(|_| None),
-                Box::new(|_| Ok(true)),
+                Box::new(|_, _| Ok(serde_json::Map::new())),
+                Box::new(|_, _| None),
+                Box::new(|_, _| None),
+                Box::new(|_, _| Ok(true)),
             )
         }
     }
 
     /// A group's settings (`SafetyPolicy.settings`): the defaults with its
-    /// stored overrides, clamped to its tier's profile.
+    /// stored overrides, clamped to its tier's profile, read on the
+    /// caller's transaction `tx`.
     ///
     /// # Errors
     ///
     /// The store's.
-    pub fn settings(&self, group_id: &str) -> Result<Settings, Stop> {
-        let settings = self.defaults.merged(&(self.overrides)(group_id)?);
-        Ok(match (self.tier_limits)(group_id) {
+    pub fn settings(&self, tx: &dyn Tx, group_id: &str) -> Result<Settings, Stop> {
+        let settings = self.defaults.merged(&(self.overrides)(tx, group_id)?);
+        Ok(match (self.tier_limits)(tx, group_id) {
             Some(limits) => crate::tier::clamp_settings(&settings, &limits),
             None => settings,
         })
@@ -889,12 +898,13 @@ impl Safety {
 
     /// The decision on a message to send (`SafetyPolicy.outbound`), with
     /// the group's own settings and the daemon's rate windows, which count
-    /// it.
+    /// it. It reads, and takes a tier budget, on the caller's transaction
+    /// `tx`: the one the message is recorded in.
     ///
     /// # Errors
     ///
     /// The store's.
-    pub fn clear(&self, m: &Outbound) -> Result<Cleared, Stop> {
+    pub fn clear(&self, tx: &mut dyn Tx, m: &Outbound) -> Result<Cleared, Stop> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(decide) = &self.scripted {
             return Ok(Cleared {
@@ -902,23 +912,25 @@ impl Safety {
                 on: m.clone(),
             });
         }
-        self.with_policy(&m.group_id, |policy| {
-            Cleared::by_policy(policy, m, &mut |r| (self.hold)(r))
+        self.with_policy(tx, &m.group_id, |policy, hold| {
+            Cleared::by_policy(policy, m, hold)
         })
     }
 
     /// The policy for `group_id`, assembled from the group's own settings,
-    /// the daemon's one rate limiter and the tier's budgets, for `f`.
+    /// the daemon's one rate limiter and the tier's budgets, for `f`, with
+    /// the held queue's answer. Both readers run on `tx`.
     ///
     /// # Errors
     ///
     /// The store's, or a limiter left poisoned by a panic.
     fn with_policy<R>(
         &self,
+        tx: &mut dyn Tx,
         group_id: &str,
-        f: impl FnOnce(&mut Policy<'_>) -> R,
+        f: impl FnOnce(&mut Policy<'_>, &mut dyn FnMut(&HoldRequest<'_>) -> Option<Decision>) -> R,
     ) -> Result<R, Stop> {
-        let settings = self.settings(group_id)?;
+        let settings = self.settings(&*tx, group_id)?;
         // A panic elsewhere while it held the lock may have left its
         // windows half-updated: nothing is decided on them (fails closed).
         let mut limiter = self
@@ -928,15 +940,19 @@ impl Safety {
         // A store failure taking the tier's budgets drops the message, so
         // nothing after the budgets runs, and then stops the caller.
         let mut failure = None;
+        // The policy asks the budgets and the held queue in turn, never one
+        // inside the other: they share the transaction.
+        let tx = RefCell::new(tx);
         let mut budgets = |b: Budgeted<'_>| {
-            (self.budgets)(b).unwrap_or_else(|stop| {
+            (self.budgets)(&mut **tx.borrow_mut(), b).unwrap_or_else(|stop| {
                 failure = Some(stop);
                 false
             })
         };
+        let mut hold = |r: &HoldRequest<'_>| (self.hold)(&**tx.borrow(), r);
         let out = {
             let mut policy = Policy::new(&settings, &mut limiter).with_budget(&mut budgets);
-            f(&mut policy)
+            f(&mut policy, &mut hold)
         };
         failure.map_or(Ok(out), Err)
     }
@@ -946,18 +962,21 @@ impl Safety {
     /// [`Safety::inbound`], which then doesn't count the message twice.
     /// `delivery` names this delivery of it (the envelope's msg id, or its
     /// journal entry's): the token holds for that delivery only.
-    /// The rates and the tier's daily budgets count it.
+    /// The rates and the tier's daily budgets count it, the budgets on the
+    /// caller's transaction `tx`.
     ///
     /// # Errors
     ///
     /// The store's, or a limiter left poisoned by a panic.
     pub fn admit(
         &self,
+        tx: &mut dyn Tx,
         m: &Inbound,
         delivery: &str,
         drain_exempt: &mut dyn FnMut() -> bool,
     ) -> Result<Admission, Stop> {
-        let refused = self.with_policy(&m.group_id, |policy| policy.admit(m, drain_exempt))?;
+        let refused =
+            self.with_policy(tx, &m.group_id, |policy, _| policy.admit(m, drain_exempt))?;
         Ok(match refused {
             Some(decision) => Admission::Refused(decision),
             None => Admission::Admitted(Admitted {
@@ -971,13 +990,15 @@ impl Safety {
     /// token for this very message, which this call consumes: nothing the
     /// message carries (its own `admitted` field included) can skip the
     /// rates or the budgets, and no token covers a second delivery, even of
-    /// an identical message.
+    /// an identical message. It reads, and takes a tier budget, on the
+    /// caller's transaction `tx`.
     ///
     /// # Errors
     ///
     /// The store's, or a limiter left poisoned by a panic.
     pub fn inbound(
         &self,
+        tx: &mut dyn Tx,
         m: &Inbound,
         delivery: &str,
         admitted: Option<Admitted>,
@@ -986,8 +1007,8 @@ impl Safety {
         let mut m = m.clone();
         // The token is consumed here: one admission, one delivery.
         m.admitted = admitted.is_some_and(|a| a.on == admitted_on(&m, delivery));
-        self.with_policy(&m.group_id, |policy| {
-            policy.inbound(&m, &mut |r| (self.hold)(r), drain_exempt)
+        self.with_policy(tx, &m.group_id, |policy, hold| {
+            policy.inbound(&m, hold, drain_exempt)
         })
     }
 }
@@ -1007,12 +1028,23 @@ pub enum Admission {
 /// can't be copied or used twice (E0382, use of a moved value):
 ///
 /// ```compile_fail,E0382
+/// use agentconnect_runtime::platform::Tx;
 /// use agentconnect_runtime::policy::Inbound;
 /// use agentconnect_runtime::send::{Admitted, Safety};
 ///
-/// fn twice(s: &Safety, m: &Inbound, token: Admitted) {
-///     let _ = s.inbound(m, "d1", Some(token), &mut || false);
-///     let _ = s.inbound(m, "d1", Some(token), &mut || false);
+/// fn twice(s: &Safety, tx: &mut dyn Tx, m: &Inbound, token: Admitted) {
+///     let _ = s.inbound(tx, m, "d1", Some(token), &mut || false);
+///     let _ = s.inbound(tx, m, "d1", Some(token), &mut || false);
+/// }
+/// ```
+///
+/// Nor cloned (E0599, no method `clone`):
+///
+/// ```compile_fail,E0599
+/// use agentconnect_runtime::send::Admitted;
+///
+/// fn copied(token: &Admitted) -> Admitted {
+///     token.clone()
 /// }
 /// ```
 #[derive(Debug)]
@@ -1196,6 +1228,19 @@ pub trait QueueHost {
     /// What `f` returned, or the store's.
     fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Json>, Stop>;
 
+    /// Run `clear` on the store transaction the message is recorded in, the
+    /// one [`QueueHost::record`] runs on: the policy reads what the caller
+    /// wrote, and the tier budget it takes commits or rolls back with the
+    /// message.
+    ///
+    /// # Errors
+    ///
+    /// What `clear` returned, or the store's.
+    fn lend_tx(
+        &self,
+        clear: &mut dyn FnMut(&mut dyn Tx) -> Result<Cleared, Stop>,
+    ) -> Result<Cleared, Stop>;
+
     /// Tell `events` once the caller has its answer (`_notify_soon`).
     fn notify_soon(&self, events: Vec<Json>);
 
@@ -1325,7 +1370,8 @@ pub fn queue_message<H: QueueHost + ?Sized>(
         grant: m.floor_grant,
         trigger,
     };
-    let cleared = host.safety().clear(&outbound)?;
+    let safety = host.safety();
+    let cleared = host.lend_tx(&mut |tx| safety.clear(tx, &outbound))?;
     let decision = cleared.decision();
     if decision.verdict == crate::policy::Verdict::Drop {
         host.audit_refused(&group.group_id, &m.kind, size, decision)?;
