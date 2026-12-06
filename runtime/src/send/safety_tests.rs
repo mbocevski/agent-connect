@@ -281,25 +281,45 @@ fn a_message_claiming_it_was_admitted_is_still_budgeted() {
     );
 }
 
+fn token(s: &Safety, m: &Inbound) -> Admitted {
+    let Admission::Admitted(token) = s.admit(m, &mut || false).unwrap() else {
+        panic!("admitted");
+    };
+    token
+}
+
 #[test]
 fn another_messages_admission_admits_nothing() {
     let counted = Arc::new(Mutex::new(0));
     let s = counting(counted.clone());
-    let Admission::Admitted(token) = s.admit(&received("g", "hi"), &mut || false).unwrap() else {
-        panic!("admitted");
-    };
     // Another group's message, spent: refused despite the token.
+    let t = token(&s, &received("g", "hi"));
     let d = s
-        .inbound(&received("g-spent", "hi"), Some(&token), &mut || false)
+        .inbound(&received("g-spent", "hi"), Some(t), &mut || false)
         .unwrap();
     assert_eq!(
         (d.verdict, d.reason.as_str()),
         (Verdict::Drop, "tier_budget")
     );
     // The same group's, other content: budgeted again.
-    s.inbound(&received("g", "another"), Some(&token), &mut || false)
+    let t = token(&s, &received("g", "hi"));
+    s.inbound(&received("g", "another"), Some(t), &mut || false)
         .unwrap();
-    assert_eq!(*counted.lock().unwrap(), 3);
+    assert_eq!(*counted.lock().unwrap(), 4);
+}
+
+#[test]
+fn each_delivery_of_an_identical_message_is_budgeted() {
+    // One admission covers one delivery: a peer resending the same inner
+    // message is admitted, and budgeted, each time.
+    let counted = Arc::new(Mutex::new(0));
+    let s = counting(counted.clone());
+    let m = received("g", "hi");
+    for _ in 0..5 {
+        let t = token(&s, &m);
+        s.inbound(&m, Some(t), &mut || false).unwrap();
+    }
+    assert_eq!(*counted.lock().unwrap(), 5);
 }
 
 #[test]
@@ -307,10 +327,8 @@ fn its_own_admission_counts_a_message_once() {
     let counted = Arc::new(Mutex::new(0));
     let s = counting(counted.clone());
     let m = received("g", "hi");
-    let Admission::Admitted(token) = s.admit(&m, &mut || false).unwrap() else {
-        panic!("admitted");
-    };
-    let d = s.inbound(&m, Some(&token), &mut || false).unwrap();
+    let t = token(&s, &m);
+    let d = s.inbound(&m, Some(t), &mut || false).unwrap();
     assert_eq!(d.verdict, Verdict::Deliver);
     assert_eq!(*counted.lock().unwrap(), 1);
     // A refused one gets no token.

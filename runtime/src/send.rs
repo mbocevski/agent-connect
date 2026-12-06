@@ -963,8 +963,10 @@ impl Safety {
 
     /// The decision for a received message (`SafetyPolicy.inbound`). It is
     /// admitted first unless `admitted` is this daemon's own [`Admitted`]
-    /// token for this very message: nothing the message carries (its own
-    /// `admitted` field included) can skip the rates or the budgets.
+    /// token for this very message, which this call consumes: nothing the
+    /// message carries (its own `admitted` field included) can skip the
+    /// rates or the budgets, and no token covers a second delivery, even of
+    /// an identical message.
     ///
     /// # Errors
     ///
@@ -972,10 +974,11 @@ impl Safety {
     pub fn inbound(
         &self,
         m: &Inbound,
-        admitted: Option<&Admitted>,
+        admitted: Option<Admitted>,
         drain_exempt: &mut dyn FnMut() -> bool,
     ) -> Result<Decision, Stop> {
         let mut m = m.clone();
+        // The token is consumed here: one admission, one delivery.
         m.admitted = admitted.is_some_and(|a| a.on == admitted_on(&m));
         self.with_policy(&m.group_id, |policy| {
             policy.inbound(&m, &mut |r| (self.hold)(r), drain_exempt)
@@ -984,7 +987,7 @@ impl Safety {
 }
 
 /// What [`Safety::admit`] answered.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Admission {
     /// Dropped before anything else reads it.
     Refused(Decision),
@@ -993,8 +996,20 @@ pub enum Admission {
 }
 
 /// This daemon's admission of one received message: only [`Safety::admit`]
-/// makes one, and it holds only for the message it was made for.
-#[derive(Debug, Clone)]
+/// makes one, it holds only for the message it was made for, and
+/// [`Safety::inbound`] consumes it, so one admission covers one delivery. It
+/// can't be copied or used twice (E0382, use of a moved value):
+///
+/// ```compile_fail,E0382
+/// use agentconnect_runtime::policy::Inbound;
+/// use agentconnect_runtime::send::{Admitted, Safety};
+///
+/// fn twice(s: &Safety, m: &Inbound, token: Admitted) {
+///     let _ = s.inbound(m, Some(token), &mut || false);
+///     let _ = s.inbound(m, Some(token), &mut || false);
+/// }
+/// ```
+#[derive(Debug)]
 pub struct Admitted {
     on: (
         String,
