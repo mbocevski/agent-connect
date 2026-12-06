@@ -1115,3 +1115,146 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
     drop(databases);
     node.stop().await;
 }
+
+/// Every path the node doesn't run yet fails closed: the message waits,
+/// unacked, retried without being counted, and the log names the port that
+/// fills it. A malformed commit of a held group is reported, then waits for
+/// marking its group out of sync (the groups' port); a malformed join
+/// request waits for the joins' port; a message whose group is no longer
+/// active, and one failing alone, wait for the effects' port (N3b).
+#[tokio::test]
+async fn each_unported_path_waits_unacked_and_names_its_port() {
+    use agentconnect_runtime::inbound::{Failure, Kind};
+    use agentconnect_runtime::receive::{Dispatching, Finishing, Grouping};
+
+    let _ = records();
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let waits = |result: Result<(), Failure>, owner: &str| {
+        let failure = result.unwrap_err();
+        assert_eq!(failure.kind, Kind::WaitsUnbounded, "{owner}");
+        assert_eq!(failure.reason, "not_ported");
+        let named = records().lock().unwrap().iter().any(|r| {
+            r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == owner)
+        });
+        assert!(named, "the log names {owner}");
+    };
+
+    let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "ac:v0:peer",
+        "group_id": group, "epoch": "not a number", "ct": "Y3Q"});
+    waits(node.handle_env(&commit).await, "2c groups");
+    let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "ac:v0:peer",
+        "ct": "Y3Q", "to": "not a list"});
+    waits(node.handle_env(&join).await, "2c joins");
+    waits(
+        Grouping::out_of_sync(&node, &group, "epoch_ahead", "c").await,
+        "2c groups",
+    );
+    waits(
+        Finishing::apply_dropped(&node, "receive", &commit).map(drop),
+        "MAR-389 N3b",
+    );
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    waits(
+        Finishing::fail_message(&node, &commit, failure)
+            .await
+            .map(drop),
+        "MAR-389 N3b",
+    );
+    assert_eq!(node.acks_sent(), 0, "none acked");
+    node.stop().await;
+}
+
+/// A message recorded already is settled and acked again, unless it is
+/// pending while its group's pending messages may be over their limits:
+/// then its copy stays at the relay, marked unacked. A message for a group
+/// this node holds but no longer takes part in is dropped and acked, with
+/// no inbox row.
+#[tokio::test]
+async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    use agentconnect_runtime::receive::{CoreRefusal, Dispatching, Finishing, Grouping};
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let databases = node.databases().unwrap();
+    let sql = |text: &str, args: &[SqlValue]| {
+        databases
+            .store()
+            .transaction(|tx| tx.query(text, args))
+            .unwrap()
+    };
+    let env = |msg_id: &str, group_id: &str| {
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "ac:v0:peer",
+            "group_id": group_id, "epoch": 0, "ct": "Y3Q"})
+    };
+    for (msg_id, state) in [("m-done", "done"), ("m-pending", "pending")] {
+        sql(
+            "INSERT INTO inbox (sender, msg_id, group_id, state, received_at) \
+             VALUES ('ac:v0:peer', ?, ?, ?, 0)",
+            &[
+                SqlValue::Text(msg_id.into()),
+                SqlValue::Text(group.clone()),
+                SqlValue::Text(state.into()),
+            ],
+        );
+    }
+    node.handle_env(&env("m-done", &group)).await.unwrap();
+    assert_eq!(node.acks_sent(), 1, "recorded done: acked again");
+    node.handle_env(&env("m-pending", &group)).await.unwrap();
+    assert_eq!(node.acks_sent(), 1, "pending: held at the relay");
+    assert_eq!(
+        sql("SELECT unacked FROM inbox WHERE msg_id = 'm-pending'", &[]),
+        [vec![SqlValue::Integer(1)]]
+    );
+
+    let left = agentconnect_core::encoding::b64(b"a group left");
+    sql(
+        "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, \
+         last_own_commit_at) VALUES (?, 'n', 'p', 'a2a', 'left', 0, 0)",
+        &[SqlValue::Text(left.clone())],
+    );
+    node.handle_env(&env("m-left", &left)).await.unwrap();
+    assert_eq!(node.acks_sent(), 2, "dropped: acked");
+    assert_eq!(
+        sql("SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-left'", &[]),
+        [vec![SqlValue::Integer(0)]]
+    );
+
+    // The core's answers for a group it holds, and for one it doesn't.
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+    assert_eq!(
+        Grouping::core_epoch(&node, &gid),
+        expected()["epoch"].as_u64().unwrap()
+    );
+    assert_eq!(Grouping::core_epoch(&node, b"no such group"), 0);
+    let refused =
+        Grouping::process(&node, b"no such group", b"ct", &env("m-x", &left), "s").unwrap_err();
+    assert_eq!(
+        refused,
+        CoreRefusal {
+            kind: Some("malformed".into())
+        }
+    );
+    // Nothing journalled under the key: consuming it is a no-op.
+    Finishing::consume(&node, &env("m-x", &group)).unwrap();
+    Finishing::refresh(&node, &group);
+    drop(databases);
+    node.stop().await;
+    // A stopped node can't reach its core: transient, so retried.
+    assert_eq!(
+        Grouping::process(&node, &gid, b"ct", &env("m-y", &group), "s").unwrap_err(),
+        CoreRefusal {
+            kind: Some("transient".into())
+        }
+    );
+    assert_eq!(Grouping::core_epoch(&node, &gid), 0);
+}
