@@ -55,6 +55,7 @@
 
 pub mod after_commit;
 pub mod backoff;
+pub mod budget;
 pub mod commit;
 pub mod config;
 #[cfg(feature = "native")]
