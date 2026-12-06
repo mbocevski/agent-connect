@@ -149,7 +149,7 @@ async def handed_over(nodes: list[Node]) -> None:
 # How long ``Cluster.close`` may run before it says where it is stuck. A
 # teardown that hangs otherwise ends at pytest's per-test timeout with nothing
 # to show which stage waited.
-CLOSE_STALL_SECS = 10.0
+CLOSE_STALL_SECS = 2.0
 
 
 def _awaiting(coro: Any) -> list[str]:

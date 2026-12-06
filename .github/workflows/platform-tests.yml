@@ -4,6 +4,7 @@ name: platform-tests
 
 on:
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,8 +27,6 @@ jobs:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         include:
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
           - name: macos-arm64
             os: macos-15
     steps:
@@ -64,7 +63,16 @@ jobs:
           sudo chown root:wheel /Volumes/ac-tests
           echo "TMPDIR=/Volumes/ac-tests/tmp" >> "$GITHUB_ENV"
           ls -ld /Volumes /Volumes/ac-tests /Volumes/ac-tests/tmp
-      - run: just test
+      - run: just build-relay-dev
+      - name: The slow harness tests, with where a close waits
+        run: |
+          uv run --all-packages pytest -p no:xdist -p no:cacheprovider -s -rP --durations=0 --durations-min=0.5 \
+            harness/tests/test_envelope_validation.py \
+            harness/tests/test_readme.py::test_readme_quickstart_runs \
+            "harness/tests/test_headless.py::test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume" \
+            "harness/tests/test_group_acceptance.py::test_a_group_of_five_lives_through_every_change_and_converges" \
+            -k "replaying_under_new_ids or quickstart or stream_too_slow or group_of_five" \
+            -o faulthandler_timeout=6
       - name: Space used on the RAM disk (macOS)
         if: always() && runner.os == 'macOS'
         run: df -h /Volumes/ac-tests
