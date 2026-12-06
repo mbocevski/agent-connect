@@ -750,3 +750,103 @@ pub fn transfer_to<H: PolicyHost + ?Sized>(
     ]);
     change_policy(host, group_id, &intent)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(text: &str) -> Json {
+        crate::pyjson::loads(text.as_bytes(), 8).unwrap()
+    }
+
+    #[test]
+    fn a_value_that_isnt_an_object_has_no_members_and_pops_nothing() {
+        assert_eq!(members(&json("[1]")).len(), 0);
+        let mut list = json("[1]");
+        assert_eq!(pop(&mut list, "k"), None);
+        assert_eq!(list, json("[1]"));
+    }
+
+    #[test]
+    fn str_truth_and_int_are_pythons_for_scalars() {
+        assert_eq!(py_str(&json("true")), "True");
+        assert_eq!(py_str(&json("false")), "False");
+        assert_eq!(py_str(&json("null")), "None");
+        assert_eq!(py_str(&json("12")), "12");
+        for (text, truth) in [
+            ("[]", false),
+            ("[0]", true),
+            ("{}", false),
+            (r#"{"a":0}"#, true),
+            ("0", false),
+            ("2.5", true),
+        ] {
+            assert_eq!(truthy(&json(text)), truth, "{text}");
+        }
+        for (text, int) in [
+            ("true", Some(1)),
+            ("3.9", Some(3)),
+            (r#"" 7 ""#, Some(7)),
+            (r#""x""#, None),
+            ("[1]", None),
+        ] {
+            assert_eq!(py_int(&json(text)), int, "{text}");
+        }
+        for (v, int) in [
+            (serde_json::json!(false), Some(0)),
+            (serde_json::json!(-2.5), Some(-2)),
+            (serde_json::json!("4"), Some(4)),
+            (serde_json::json!([4]), None),
+        ] {
+            assert_eq!(py_int_value(&v), int, "{v}");
+        }
+    }
+
+    struct Kv(Option<String>);
+
+    impl PolicyHost for Kv {
+        #[allow(clippy::unnecessary_literal_bound)] // the trait's signature
+        fn me(&self) -> &str {
+            "ac:v0:me"
+        }
+        fn group(&self, _: &str) -> Result<Option<crate::store::GroupRow>, GroupError> {
+            unreachable!()
+        }
+        fn policy(&self, _: &str) -> Result<Json, GroupError> {
+            unreachable!()
+        }
+        fn identities(&self, _: &str) -> Result<Vec<String>, GroupError> {
+            unreachable!()
+        }
+        fn check_policy_change(&self, _: &str, _: &[u8]) -> Result<(), CoreRefusal> {
+            unreachable!()
+        }
+        fn kv(&self, _: &str) -> Result<Option<String>, GroupError> {
+            Ok(self.0.clone())
+        }
+        fn members(&self, _: &str) -> Result<Vec<crate::store::MemberRow>, GroupError> {
+            unreachable!()
+        }
+        fn enqueue_commit(&self, _: &str, _: &Json) -> Result<(), GroupError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_departed_role_record_that_cant_be_read_is_none_or_a_failure() {
+        assert_eq!(departed(&Kv(None), "g").unwrap(), []);
+        assert_eq!(departed(&Kv(Some("[1]".into())), "g").unwrap(), []);
+        assert_eq!(
+            departed(&Kv(Some(r#"{"a": "3", "b": 2.0}"#.into())), "g").unwrap(),
+            [("a".to_owned(), 3), ("b".to_owned(), 2)]
+        );
+        assert!(matches!(
+            departed(&Kv(Some(r#"{"a": "x"}"#.into())), "g"),
+            Err(GroupError::Failed(_))
+        ));
+        assert!(matches!(
+            departed(&Kv(Some("{".into())), "g"),
+            Err(GroupError::Failed(_))
+        ));
+    }
+}

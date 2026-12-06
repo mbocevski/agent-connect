@@ -1163,6 +1163,24 @@ def _scripted_service() -> list[dict[str, Any]]:
                 }
             ],
         },
+        # The stale role is the floor moderator's, with admins of another
+        # shape: the drop keeps what Python's `or []` iterates.
+        {
+            **base,
+            "op": "set_role",
+            "identity": back,
+            "role": "admin",
+            "policy": json.dumps({"owner": ME, "admins": "ab", "floor_moderator": back}),
+        },
+        {
+            **base,
+            "op": "set_role",
+            "identity": back,
+            "role": "admin",
+            "policy": json.dumps(
+                {"owner": ME, "admins": {back: 1, "ac:v0:carol": 2}, "floor_moderator": back}
+            ),
+        },
     ]
 
 
