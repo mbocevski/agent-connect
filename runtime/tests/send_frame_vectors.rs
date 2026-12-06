@@ -257,3 +257,89 @@ fn the_vectors_reach_every_path() {
         );
     }
 }
+
+fn run_plain(
+    payload: &str,
+    answer: &str,
+    refusals: i64,
+    invite: Value,
+) -> (Result<Ran, Stop>, Vec<String>) {
+    let case = json!({
+        "answers": [answer],
+        "knock": "done",
+        "invite": invite,
+        "approved": ["inv1", "inv1"],
+    });
+    let mut scheduler = Scheduler::new(Box::new(|| 0.5));
+    for _ in 0..refusals {
+        scheduler.refused(1, "internal");
+    }
+    let host = Host {
+        case: &case,
+        calls: Mutex::default(),
+        taken: Mutex::default(),
+        scheduler: Mutex::new(scheduler),
+    };
+    let row = OutboxRow {
+        seq: 1,
+        kind: "frame".into(),
+        group_id: None,
+        payload: loads(payload),
+        state: "queued".into(),
+    };
+    let result = block_on(run_frame(&host, &row));
+    let calls = host.calls.lock().unwrap().clone();
+    (result, calls)
+}
+
+#[test]
+fn a_row_that_isnt_one_the_engine_queues_stops_with_an_error() {
+    for payload in [
+        r#"{"msg_id": "f"}"#,
+        r#"{"frame": {"t": "join"}}"#,
+        r#"{"frame": {"t": "invite.consume"}, "msg_id": "f"}"#,
+    ] {
+        let (result, _) = run_plain(payload, "ok", 0, Value::Null);
+        assert!(
+            matches!(result, Err(Stop::Error(_))),
+            "{payload}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn the_last_try_of_a_registration_or_a_release_ends_the_row() {
+    // Seven "not now" answers before: the eighth uses up the row's tries.
+    let (result, calls) = run_plain(
+        r#"{"frame": {"t": "group.create", "group_id": "g"}, "msg_id": "f"}"#,
+        "internal",
+        7,
+        Value::Null,
+    );
+    assert_eq!(result, Ok(Ran::Failed("failed".into())));
+    assert!(calls.contains(&"on_group_create_refused:g:internal".to_owned()));
+    let (result, _) = run_plain(
+        r#"{"frame": {"t": "group.delete", "group_id": "g"}, "msg_id": "f"}"#,
+        "internal",
+        7,
+        Value::Null,
+    );
+    assert_eq!(result, Ok(Ran::Failed("failed".into())));
+}
+
+#[test]
+fn ids_of_other_types_are_printed_as_python_prints_them() {
+    for (id, printed) in [("true", "True"), ("null", "None"), ("[1]", "[1]")] {
+        let payload = format!(r#"{{"frame": {{"t": "join", "invite_id": {id}}}, "msg_id": {id}}}"#);
+        let (result, calls) = run_plain(&payload, "bad_request", 0, Value::Null);
+        assert_eq!(result, Ok(Ran::Failed("failed".into())), "{id}");
+        assert!(
+            calls.contains(&format!("finish_join:{printed}:failed")),
+            "{id}: {calls:?}"
+        );
+        assert!(
+            calls[0].ends_with(&format!(":{printed}:bad_request")),
+            "{id}: {calls:?}"
+        );
+    }
+}
