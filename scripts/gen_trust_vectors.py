@@ -159,6 +159,25 @@ def clamp_vectors(rng: random.Random) -> list[dict[str, Any]]:
                 "clamped": dataclasses.asdict(clamped),
             }
         )
+    # Stored overrides no knob check would accept, as a database written
+    # elsewhere could hold: whole numbers past i64 and floats either side of
+    # a limit, each clamped as min() clamps it. They draw nothing.
+    for odd in (2**63, 2**64 - 1, 1e30, 2.5):
+        values = {
+            "senders": {
+                "ac:v0:odd": dict.fromkeys(
+                    ("max_message_bytes", "sender_per_minute", "task_per_minute"), odd
+                )
+            }
+        }
+        clamped = clamp_settings(Settings().merged(values), restricted_limits())
+        out.append(
+            {
+                "settings": values,
+                "raw_text": "{}",
+                "clamped": dataclasses.asdict(clamped),
+            }
+        )
     return out
 
 

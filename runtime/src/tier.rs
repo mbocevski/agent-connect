@@ -103,11 +103,26 @@ pub fn restricted_limits(raw: Option<&Json>) -> Result<BTreeMap<&'static str, i6
     Ok(out)
 }
 
-/// Python's `min` of a setting's value and its limit; a value that isn't a
-/// whole number is left as it is (a stored value always is one).
+/// Python's `min` of a setting's value and its limit: any number above the
+/// limit becomes the limit, an unsigned one past `i64` too, and a number at
+/// or below it is kept as it is. A value that isn't a number is left alone
+/// (a stored value always is one).
 fn capped(value: Option<&Value>, cap: i64) -> Option<Value> {
-    let v = value?.as_i64()?;
-    Some(Value::from(v.min(cap)))
+    let value = value?;
+    // A whole number past `i64` and a float compare as floats: both are
+    // above any limit the profile has, or not, as `min` finds.
+    let over = if let Some(i) = value.as_i64() {
+        i > cap
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let cap = cap as f64;
+        value.as_f64()? > cap
+    };
+    Some(if over {
+        Value::from(cap)
+    } else {
+        value.clone()
+    })
 }
 
 /// A tier group's safety settings: no limit above its profile's, no `file`
