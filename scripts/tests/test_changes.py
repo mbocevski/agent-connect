@@ -169,6 +169,18 @@ def test_classify_reads_each_line_as_a_path_without_trimming_it(
     assert out["unknown"] == "false"
 
 
+def test_classify_doesnt_drop_a_line_of_spaces_before_placing_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Through `main`, as CI calls it: a line of spaces is a path no rule places,
+    not a blank line to skip, so a document beside it isn't documents only."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO("   \ndocs/a.md\n"))
+    assert ch.main(["classify"]) == 0
+    out = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+    assert out["unknown"] == "true"
+    assert {out[f"run_{job}"] for job in JOBS} == {"true"}
+
+
 def test_an_unknown_path_runs_everything() -> None:
     assert ran("brand-new-dir/file.txt") == set(JOBS)
     assert ran("docs/api.md", "mystery") == set(JOBS)
