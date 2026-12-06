@@ -99,7 +99,8 @@ case "$1 $2" in
             echo "Head branch was modified" >&2
             exit 1
         fi ;;
-    "api repos/{owner}/{repo}/compare/main..."*)
+    "api repos/{owner}/{repo}/compare/"*)
+        echo "$2" >>"$FAKE_LOG.compare"
         if [ -n "${FAKE_COMPARE_FAIL:-}" ]; then
             echo "HTTP 502" >&2
             exit 1
@@ -812,7 +813,7 @@ def test_the_script_touches_no_local_branch_and_no_worktree() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["feat/x", "a/b/c", "fix-1.2", "release/0.1", "mainline", "x/main"]
+    "name", ["feat/x", "a/b/c", "fix-1.2", "releases/0.1", "x/release/0.1", "mainline", "x/main"]
 )
 def test_an_ordinary_branch_name_is_deleted(tmp_path: Path, name: str) -> None:
     """Among them names that only contain `main`: the exclusion is the name itself."""
@@ -831,6 +832,222 @@ def test_a_pr_into_another_base_never_gets_as_far_as_a_merge_or_a_delete(tmp_pat
     assert result.returncode != 0
     assert "targets release, not main" in result.stderr
     assert _calls(tmp_path) == ""
+
+
+# -- a release branch as the base ------------------------------------------------------
+#
+# A release is cut on `release/<version>`: a branch made from a commit of main,
+# which takes one pull request, the release's own (CONTRIBUTING.md, Releases).
+# `just merge` merges it with the checks it makes for main.
+
+
+def _release_pr(base: str = "release/0.1.0a8", title: str = "chore: release 0.1.0a8") -> str:
+    return json.dumps(
+        {
+            **json.loads(_pr_with_ids()),
+            "baseRefName": base,
+            "title": title,
+            "headRefName": "release-prep/0.1.0a8",
+        }
+    )
+
+
+def _release_merge(
+    tmp_path: Path, pr_json: str | None = None, **extra: str
+) -> subprocess.CompletedProcess[str]:
+    """Without a merge queue, and with no macOS result of the PR's own."""
+    return _run(
+        tmp_path,
+        pr_json or _release_pr(),
+        _sigs(("aaa1111", GOOD)),
+        **{"FAKE_CHECKS_JSON": json.dumps([CI_OK]), "FAKE_QUEUE_JSON": NO_QUEUE, **extra},
+    )
+
+
+def test_a_release_pr_merges_into_its_release_branch(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "squash-merging #7" in result.stdout
+    (merge,) = [line for line in _calls(tmp_path).splitlines() if line.startswith("merge ")]
+    assert "--squash" in merge
+    assert "--subject chore: release 0.1.0a8 (#7)" in merge
+    assert "--match-head-commit abc123" in merge
+
+
+def test_it_is_compared_with_its_release_branch_not_with_main(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path)
+    assert result.returncode == 0, result.stderr
+    asked = (tmp_path / "calls.log.compare").read_text(encoding="utf-8").splitlines()
+    assert asked == ["repos/{owner}/{repo}/compare/release/0.1.0a8...abc123"]
+
+
+def test_a_release_pr_behind_its_branch_is_refused(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path, FAKE_BEHIND="1")
+    assert result.returncode == 1
+    assert "branch is behind release/0.1.0a8" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_comparison_that_cant_be_read_refuses_a_release_pr(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path, FAKE_COMPARE_FAIL="1")
+    assert result.returncode == 1
+    assert "couldn't compare the branch with release/0.1.0a8" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_the_required_checks_hold_for_a_release_pr(tmp_path: Path) -> None:
+    pending = json.dumps([{"name": "ci-ok", "bucket": "pending"}])
+    result = _release_merge(tmp_path, FAKE_CHECKS_JSON=pending)
+    assert result.returncode == 1
+    assert "required check 'ci-ok': pending" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_unsigned_commits_refuse_a_release_pr(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _release_pr(),
+        _sigs(("aaa1111", None)),
+        FAKE_CHECKS_JSON=json.dumps([CI_OK]),
+        FAKE_QUEUE_JSON=NO_QUEUE,
+    )
+    assert result.returncode == 1
+    assert "not verified on GitHub" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_release_pr_needs_no_macos_result_of_its_own_and_says_why(tmp_path: Path) -> None:
+    """No batch takes it, and its own run leaves macOS out. The run of the push
+    to the release branch has every job, and the tag is refused without it."""
+    result = _release_merge(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (
+        "macOS: not asked of a release PR; the ci run on release/0.1.0a8 after this merge "
+        "includes it, and 'just release-tag' requires that run"
+    ) in result.stdout
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "chore: release 0.1.0a9",
+        "chore: release 0.1.0a8 and a fix",
+        "fix(core): a title",
+        "chore: release",
+        "chore(deps): release 0.1.0a8",
+        "chore: release 0.1.0a8 ",
+    ],
+)
+def test_only_the_release_pr_of_that_version_merges_into_a_release_branch(
+    tmp_path: Path, title: str
+) -> None:
+    result = _release_merge(tmp_path, _release_pr(title=title))
+    assert result.returncode == 1
+    assert "a release branch takes one pull request, titled 'chore: release 0.1.0a8'" in (
+        result.stderr
+    )
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "release",
+        "release/",
+        "releases/0.1.0a8",
+        "release/0.1.0a8/x",
+        "release/../main",
+        "release/v0.1.0a8",
+        "release/0.1",
+        "release/0.1.0a8 ",
+        "release/0.1.0a8\nmain",
+        "release/0.1.0-rc1",
+        "release/0.1.0a8.dev0",
+        "x/release/0.1.0a8",
+        "train/release/0.1.0a8",
+        "Release/0.1.0a8",
+    ],
+)
+def test_a_base_that_isnt_main_or_a_release_branch_is_refused(tmp_path: Path, base: str) -> None:
+    result = _release_merge(tmp_path, _release_pr(base=base))
+    assert result.returncode == 1
+    assert "not main or a release branch (release/<version>)" in result.stderr
+    assert _calls(tmp_path) == ""
+
+
+@pytest.mark.parametrize(
+    "version", ["0.1.0a8", "0.1.0", "1.2.3", "0.2.0b1", "0.2.0rc2", "10.20.30"]
+)
+def test_the_versions_a_release_branch_can_name(tmp_path: Path, version: str) -> None:
+    pr = _release_pr(base=f"release/{version}", title=f"chore: release {version}")
+    result = _release_merge(tmp_path, pr)
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_release_pr_is_never_merged_as_part_of_a_batch(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(FAKE_GH, encoding="utf-8")
+    gh.chmod(0o755)
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_PR_JSON": _release_pr(),
+        "FAKE_SIG_JSON": _sigs(("aaa1111", GOOD)),
+        "FAKE_LOG": str(tmp_path / "calls.log"),
+        "FAKE_CHECKS_JSON": json.dumps([CI_OK]),
+        "FAKE_QUEUE_JSON": NO_QUEUE,
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "7", "train/t"],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "a batch is for main; #7 targets release/0.1.0a8" in result.stderr
+    assert _calls(tmp_path) == ""
+
+
+def test_a_release_pr_is_refused_where_main_has_a_merge_queue(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _release_pr(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=json.dumps([CI_OK]),
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode == 1
+    assert "main has a merge queue" in result.stderr
+    assert "release/0.1.0a8" in result.stderr
+    assert _calls(tmp_path) == ""
+
+
+def test_the_release_prs_own_branch_is_deleted_and_the_release_branch_is_not(
+    tmp_path: Path,
+) -> None:
+    result = _release_merge(tmp_path)
+    assert result.returncode == 0, result.stderr
+    deletes = [line for line in _calls(tmp_path).splitlines() if "DELETE" in line]
+    assert deletes == ["api -X DELETE repos/{owner}/{repo}/git/refs/heads/release-prep/0.1.0a8"]
+
+
+@pytest.mark.parametrize("head", ["release/0.1.0a8", "release/0.1.0a7", "release/x"])
+def test_a_merged_head_that_is_a_release_branch_is_never_deleted(tmp_path: Path, head: str) -> None:
+    """Whatever it merged into: a release branch is the record of what shipped."""
+    assert _delete_merged_branch(tmp_path, head, "main") == ""
+    again = tmp_path / "again"
+    again.mkdir()
+    assert _delete_merged_branch(again, head, "release/0.1.0a8") == ""
+
+
+def test_a_pr_into_main_still_needs_its_macos_result(tmp_path: Path) -> None:
+    result = _merge_with(tmp_path, [CI_OK])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
 
 
 # -- the function that deletes the branch, on its own ---------------------------------

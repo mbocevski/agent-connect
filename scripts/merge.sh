@@ -2,7 +2,8 @@
 # Gated merge: the sanctioned way to merge into main. It mirrors the GitHub
 # ruleset and adds checks the ruleset can't express (title format, hygiene).
 #
-# Refuses unless: PR is open, not draft, targets main, has no do-not-merge
+# Refuses unless: PR is open, not draft, targets main (or is the release PR of a
+# release branch, `release/<version>`, see below), has no do-not-merge
 # label, has no merge conflicts, has only GitHub-verified (signed) commits, has
 # a Conventional Commit title, and every check listed in
 # .github/required-checks.txt has passed on the PR. Merged by itself (no merge
@@ -24,6 +25,13 @@
 # merge while the ruleset requires an up-to-date branch,
 # and where it doesn't, this script is what refuses a stale one: it asks GitHub
 # how the commits compare and never relies on the merge state alone.
+#
+# A release branch, `release/<version>`, is the other base it merges into, and
+# only the release PR of that version (`chore: release <version>`), directly:
+# never in a batch, and not where main has a merge queue. The checks are the
+# same, made against that branch, but for macOS: the push to the release branch
+# starts a run with every job, and `just release-tag` requires it. A release
+# branch is never deleted here.
 #
 # The one way a branch behind main merges is as part of a tested batch
 # (`just merge-train --batch`), named by its train branch. A train branch is
@@ -73,7 +81,18 @@ field() { jq -r "$1" <<<"$pr_json"; }
 
 [[ "$(field .state)" == "OPEN" ]] || fail "PR #$pr is $(field .state)"
 [[ "$(field .isDraft)" == "false" ]] || fail "PR #$pr is a draft"
-[[ "$(field .baseRefName)" == "main" ]] || fail "PR #$pr targets $(field .baseRefName), not main"
+# The base: main, or a release branch, `release/<version>`, which is cut from a
+# commit of main and takes one pull request, the release's own (CONTRIBUTING.md,
+# Releases). The same checks are made for it, against that branch.
+base="$(field .baseRefName)"
+release_base='^release/([0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?)$'
+release=""
+if [[ "$base" =~ $release_base ]]; then
+    release="${BASH_REMATCH[1]}"
+elif [[ "$base" != "main" ]]; then
+    fail "PR #$pr targets $base, not main or a release branch (release/<version>)"
+fi
+[[ -z "$release" || -z "$train" ]] || fail "a batch is for main; #$pr targets $base"
 if jq -e '.labels[].name | select(. == "do-not-merge")' <<<"$pr_json" >/dev/null; then
     fail "PR #$pr has the do-not-merge label"
 fi
@@ -91,6 +110,9 @@ case "$queue_status" in
 esac
 
 [[ -z "$train" || "$queue" == 0 ]] || fail "main has a merge queue, which tests batches itself; run 'just merge $pr' without a train branch"
+# A queue on main says nothing of how a release branch is kept tested, and this
+# script doesn't guess: settle that before the repository gets one.
+[[ -z "$release" || "$queue" == 0 ]] || fail "main has a merge queue, and merging into $base with one is not supported"
 
 # Conflicts are for a signed local rebase (GitHub's Update branch drops the
 # signatures). Behind main is for the queue to handle; without one, for the same
@@ -98,18 +120,19 @@ esac
 # requires an up-to-date branch, so the commits are compared as well, and a
 # comparison that can't be read is not guessed from.
 head="$(field .headRefOid)"
-behind_hint="run 'just update-branch $pr' (a signed local rebase; GitHub's Update branch drops the signatures and the ruleset then blocks the merge), or merge it in a batch (just merge-train --batch)"
+behind_hint="run 'just update-branch $pr' (a signed local rebase; GitHub's Update branch drops the signatures and the ruleset then blocks the merge)"
+[[ -n "$release" ]] || behind_hint="$behind_hint, or merge it in a batch (just merge-train --batch)"
 case "$(field .mergeStateStatus)" in
     DIRTY) fail "branch has merge conflicts; run 'just update-branch $pr' to resolve them" ;;
     BEHIND)
-        [[ "$queue" == 1 || -n "$train" ]] || fail "branch is behind main; $behind_hint"
+        [[ "$queue" == 1 || -n "$train" ]] || fail "branch is behind $base; $behind_hint"
         ;;
 esac
 if [[ "$queue" == 0 && -z "$train" ]]; then
-    behind="$(gh api "repos/{owner}/{repo}/compare/main...$head" --jq .behind_by 2>/dev/null)" \
-        || fail "couldn't compare the branch with main"
-    [[ "$behind" =~ ^[0-9]+$ ]] || fail "couldn't compare the branch with main"
-    [[ "$behind" == 0 ]] || fail "branch is behind main; $behind_hint"
+    behind="$(gh api "repos/{owner}/{repo}/compare/$base...$head" --jq .behind_by 2>/dev/null)" \
+        || fail "couldn't compare the branch with $base"
+    [[ "$behind" =~ ^[0-9]+$ ]] || fail "couldn't compare the branch with $base"
+    [[ "$behind" == 0 ]] || fail "branch is behind $base; $behind_hint"
 fi
 
 # The ruleset requires verified signatures. GitHub's own rebase/update-branch
@@ -140,6 +163,10 @@ fi
 title="$(field .title)"
 cc='^(feat|fix|docs|test|refactor|perf|build|ci|chore|revert|style)(\([a-z0-9,-]+\))?!?: .+'
 [[ "$title" =~ $cc ]] || fail "PR title is not a Conventional Commit: '$title'"
+# A release branch gets the release commit and nothing else: a fix goes to main
+# and into the next release.
+[[ -z "$release" || "$title" == "chore: release $release" ]] \
+    || fail "a release branch takes one pull request, titled 'chore: release $release'; #$pr is '$title'"
 # A stacked branch opened with its base's title (`just pr` once took it from the
 # oldest commit); the squash commit would then carry the wrong subject. Another
 # open PR of this repository with the same title is refused, naming both.
@@ -184,7 +211,13 @@ done <"$root/.github/required-checks.txt"
 # as the `platforms` job skipped. Not with a merge queue, which takes no batch.
 macos_check='platforms / test (macos-arm64)'
 platforms_job='platforms'
-if [[ "$queue" == 0 && -z "$train" ]]; then
+if [[ -n "$release" ]]; then
+    # No batch takes a release PR, and its own run leaves macOS out. The push to
+    # the release branch that this merge makes starts a run with every job, and
+    # the tag is refused unless that run, its macOS job included, has passed
+    # (scripts/release-tag.sh).
+    echo "macOS: not asked of a release PR; the ci run on $base after this merge includes it, and 'just release-tag' requires that run"
+elif [[ "$queue" == 0 && -z "$train" ]]; then
     macos="$(verdict_of "$macos_check")" || fail "couldn't read the checks of #$pr"
     case "$macos" in
         pass) echo "macOS: '$macos_check' passed on this head" ;;
@@ -342,6 +375,9 @@ delete_merged_branch() {
     # if that refusal ever changes.
     [[ "$name" != "null" && "$name" != "main" ]] || return 0
     [[ "$name" != "$(field .baseRefName)" ]] || return 0
+    # Nor a release branch, whatever it was merged into: it is the record of
+    # what shipped.
+    [[ "$name" != release/* ]] || return 0
     gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$name" >/dev/null 2>&1 \
         || echo "merge: the branch $name was not deleted on GitHub (GitHub may have deleted it already)"
 }
