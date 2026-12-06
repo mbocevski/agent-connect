@@ -45,3 +45,10 @@ paths = ['''^testdata/runtime-trust-(store|evaluation|service)\.json$''']
 [[allowlists]]
 description = "runtime replay ledger vectors"
 paths = ['''^testdata/runtime-ledger\.json$''']
+
+# The invite operations' vectors hold invite ids, invite secrets and the URLs
+# made of them, drawn from the generator's seeded RNG
+# (scripts/gen_group_vectors.py): test inputs, not credentials.
+[[allowlists]]
+description = "runtime invite operation vectors"
+paths = ['''^testdata/runtime-group-invite-api\.json$''']

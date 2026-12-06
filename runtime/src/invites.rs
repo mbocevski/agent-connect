@@ -1,0 +1,844 @@
+//! Creating, revoking, inspecting and accepting invites (SPEC §4, §6.1), as
+//! the Python runtime's engine does (`create_invite`, `revoke_invite`,
+//! `inspect_invite`, `accept_invite`, `_abandon_unregistered_invites`).
+//!
+//! Each step is a call on an [`InviteApiHost`]: the store, the keystore,
+//! the core and the relay's REST calls stay the node's. An invite's secret
+//! goes to the keystore only, never into a log, an error or the relay's
+//! metadata.
+
+use agentconnect_core::InviteLink;
+use agentconnect_core::identity::canonical_relay_host;
+use agentconnect_core::invite::Invite;
+use zeroize::Zeroizing;
+
+use crate::errors::{ApiError, status_for};
+use crate::groups::{GroupError, InviteHost, may_invite, may_remove};
+use crate::ledger::join_quota;
+use crate::pyjson::Json;
+use crate::relay::RelayError;
+use crate::send::BoxFuture;
+use crate::store::GroupRow;
+use crate::store::invites::{InviteRow, NewInvite};
+
+/// What the joiner is told of an invite that is used up or revoked (SPEC
+/// §4.3, `INVITE_WARNING`).
+pub const INVITE_WARNING: &str = "This invite was already used or revoked. If you didn't \
+                                  expect this, the link may have been intercepted. Tell the \
+                                  sender.";
+
+/// The kv key of the group a join rejoins (`REJOIN_KEY`).
+pub const REJOIN_KEY: &str = "join_rejoin";
+
+/// The kv key of a group's recorded creator (`CREATOR_KEY`).
+pub const CREATOR_KEY: &str = "group_creator";
+
+/// The failpoint just after the relay registered an invite.
+pub const AFTER_REGISTER: &str = "invite.after_register";
+
+fn refused(code: &str, message: impl Into<String>) -> GroupError {
+    GroupError::Refused(ApiError::new(status_for(code), code, message))
+}
+
+/// A relay error as the Python's `str(RelayError)`: its code, then its
+/// detail if it has one.
+fn relay_text(code: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        code.to_owned()
+    } else {
+        format!("{code}: {detail}")
+    }
+}
+
+/// A relay error the API answers as the Python's does (`api_error`): `502`
+/// with the relay's code.
+fn relay_refusal(e: &RelayError) -> GroupError {
+    match e {
+        RelayError::Refused { code, detail, .. } => {
+            GroupError::Refused(ApiError::new(502, code, relay_text(code, detail)))
+        }
+        other => GroupError::Failed(other.to_string()),
+    }
+}
+
+/// What creating, revoking and accepting invites ask of the rest of the
+/// runtime, beyond closing them ([`InviteHost`]).
+pub trait InviteApiHost: InviteHost {
+    /// This instance's identity (`me`).
+    fn me(&self) -> String;
+
+    /// This instance's id, as 16 lowercase hex characters.
+    fn instance_id_hex(&self) -> String;
+
+    /// This instance's mailbox id.
+    fn mailbox(&self) -> String;
+
+    /// The configured display name (`config.display_name`).
+    fn display_name(&self) -> String;
+
+    /// The relay this runtime uses (`config.relay_host`).
+    fn relay_host(&self) -> String;
+
+    /// Refused outside the separate-OS-user mode (`rules.require_active`).
+    ///
+    /// # Errors
+    ///
+    /// `needs_isolation`.
+    fn require_rules_active(&self) -> Result<(), ApiError>;
+
+    /// The most one invite may hold in the join ledger
+    /// (`policy.join_ledger_per_invite`).
+    fn join_ledger_per_invite(&self) -> i64;
+
+    /// The join ledger's capacity (`_join_capacity`).
+    fn join_capacity(&self) -> i64;
+
+    /// A new invite on this relay, valid for `ttl_secs` (`client.create_invite`).
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn new_invite(&self, ttl_secs: u64) -> Result<Invite, GroupError>;
+
+    /// How many leaves the group has (`client.members`).
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn member_count(&self, group_id: &str) -> Result<usize, GroupError>;
+
+    /// The identities stored as the group's members (`store.members`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn stored_members(&self, group_id: &str) -> Result<Vec<String>, GroupError>;
+
+    /// Whether a store transaction is open: an invite is never registered
+    /// inside one, as a rollback would leave a working invite at the relay.
+    fn in_transaction(&self) -> bool;
+
+    /// Add an invite created now (`store.add_invite`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn add_invite(&self, invite: &NewInvite<'_>) -> Result<(), GroupError>;
+
+    /// Forget an invite (`store.delete_invite`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn delete_invite(&self, invite_id: &str) -> Result<(), GroupError>;
+
+    /// The invite, as stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn invite(&self, invite_id: &str) -> Result<Option<InviteRow>, GroupError>;
+
+    /// Keep a secret in the keystore (`keystore.put`).
+    ///
+    /// # Errors
+    ///
+    /// The keystore's.
+    fn put_secret(&self, name: &str, secret: &[u8]) -> Result<(), GroupError>;
+
+    /// Mark an invite as being registered in this run, or no longer
+    /// (`_registering`).
+    fn set_registering(&self, invite_id: &str, registering: bool);
+
+    /// Whether an invite is being registered in this run.
+    fn registering(&self, invite_id: &str) -> bool;
+
+    /// Pass a failpoint.
+    ///
+    /// # Errors
+    ///
+    /// The failpoint's.
+    fn hit(&self, name: &str) -> Result<(), GroupError>;
+
+    /// Register an invite's public metadata at the relay
+    /// (`rest.create_invite`).
+    fn register_invite<'a>(&'a self, meta: &'a Json) -> BoxFuture<'a, Result<(), RelayError>>;
+
+    /// Revoke an invite at the relay (`rest.revoke_invite`).
+    fn relay_revoke<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), RelayError>>;
+
+    /// An invite's public metadata (`rest.invite_meta`).
+    fn invite_meta<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<Json, RelayError>>;
+
+    /// A kv value.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn kv_get(&self, key: &str) -> Result<Option<String>, GroupError>;
+
+    /// Set a kv value.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), GroupError>;
+
+    /// A JoinRequest for the invite (`client.create_join_request`).
+    ///
+    /// # Errors
+    ///
+    /// The core's message, refused as `bad_request`.
+    fn create_join_request(&self, link: &InviteLink, display_name: &str)
+    -> Result<Vec<u8>, String>;
+
+    /// Start a join (`store.add_join`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn add_join(&self, invite_id: &str, meta: &Json, display_name: &str) -> Result<(), GroupError>;
+
+    /// A fresh message id.
+    fn new_msg_id(&self) -> String;
+
+    /// Queue a frame row and wake the outbox (`_enqueue("frame", None, …)`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn enqueue_frame(&self, payload: Json) -> Result<(), GroupError>;
+}
+
+/// What a new invite is (`create_invite`'s arguments).
+#[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // the Python's keyword flags
+pub struct CreateInvite {
+    /// The group.
+    pub group_id: String,
+    /// How long it stays open, in seconds.
+    pub ttl_secs: u64,
+    /// How many joins it allows.
+    pub max_uses: i64,
+    /// The inviter's name in its metadata, else the configured one.
+    pub inviter_name: Option<String>,
+    /// For another instance of this identity (**human-only**).
+    pub replica: bool,
+    /// The one instance a replica invite is for.
+    pub instance: Option<String>,
+    /// Only the `pinned` rule approves its joins (**human-only**).
+    pub pinned_only: bool,
+    /// A request the rule doesn't approve is dropped.
+    pub no_fallback: bool,
+    /// The `introductions` rule approves its joins too.
+    pub or_introduced: bool,
+}
+
+/// A registered invite: its link, which holds its secret, and what it is.
+pub struct Created {
+    /// The invite URL, secret included: for the human, never for a log.
+    pub url: Zeroizing<String>,
+    /// The invite's public id.
+    pub invite_id: String,
+    /// When it expires, in unix seconds.
+    pub expires_at: u64,
+}
+
+impl std::fmt::Debug for Created {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Created")
+            .field("invite_id", &self.invite_id)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+fn is_instance_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A replica invite's instance pin (`_check_instance_pin`): only on a
+/// replica invite, an instance id, and not this instance's.
+///
+/// # Errors
+///
+/// `bad_request`.
+pub fn check_instance_pin<H: InviteApiHost + ?Sized>(
+    host: &H,
+    instance: Option<&str>,
+    replica: bool,
+) -> Result<(), GroupError> {
+    let Some(instance) = instance else {
+        return Ok(());
+    };
+    if !replica {
+        return Err(refused(
+            "bad_request",
+            "an instance pin needs a replica invite (--replica)",
+        ));
+    }
+    if !is_instance_id(instance) {
+        return Err(refused(
+            "bad_request",
+            "instance must be 16 lowercase hex characters",
+        ));
+    }
+    if instance == host.instance_id_hex() {
+        return Err(refused(
+            "bad_request",
+            "that is this instance: pin the replica's, which `identity import` printed",
+        ));
+    }
+    Ok(())
+}
+
+/// A `--pinned-only` invite (`_check_pinned_only`, ADR-007 Decision 4):
+/// never a replica's, only in the separate-OS-user mode, and only where
+/// this identity may remove members, since caps and revocation end
+/// connections that way.
+///
+/// # Errors
+///
+/// `bad_request`, `needs_isolation` or `forbidden`.
+pub fn check_pinned_only<H: InviteApiHost + ?Sized>(
+    host: &H,
+    group: &GroupRow,
+    new: &CreateInvite,
+) -> Result<(), GroupError> {
+    if new.no_fallback && !new.pinned_only {
+        return Err(refused(
+            "bad_request",
+            "--no-fallback goes with --pinned-only",
+        ));
+    }
+    if new.or_introduced && !new.pinned_only {
+        return Err(refused(
+            "bad_request",
+            "--or-introduced goes with --pinned-only",
+        ));
+    }
+    if !new.pinned_only {
+        return Ok(());
+    }
+    if new.replica {
+        return Err(refused(
+            "bad_request",
+            "a replica invite can't be --pinned-only",
+        ));
+    }
+    host.require_rules_active().map_err(GroupError::Refused)?;
+    if !may_remove(&Json::from(&group.policy), &host.me()) {
+        return Err(refused(
+            "forbidden",
+            "--pinned-only needs an identity that may remove members, so that a pinned \
+             connection can be ended",
+        ));
+    }
+    Ok(())
+}
+
+fn active_group<H: InviteApiHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<GroupRow, GroupError> {
+    match host.group(group_id)? {
+        Some(g) if g.status == "active" => Ok(g),
+        _ => Err(refused("not_found", "no such active group")),
+    }
+}
+
+/// What one open invite can hold in the join ledger at most
+/// (`_join_reserve`): its share for requests that weren't added, plus one
+/// entry per use.
+fn join_reserve<H: InviteApiHost + ?Sized>(host: &H, max_uses: i64) -> i64 {
+    join_quota(max_uses, host.join_ledger_per_invite()).saturating_add(max_uses)
+}
+
+/// Whether the relay holds no working invite `invite_id` now
+/// (`_revoked_after_failed_registration`): it revoked it, or never had it.
+async fn revoked_after_failed_registration<H: InviteApiHost + ?Sized>(
+    host: &H,
+    invite_id: &str,
+) -> bool {
+    match host.relay_revoke(invite_id).await {
+        Ok(()) => true,
+        // It never took this invite.
+        Err(RelayError::Refused { code, .. }) => code == "invite_not_open",
+        // A dropped link: it may hold it still.
+        Err(_) => false,
+    }
+}
+
+/// Why a registration failed after its row was recorded.
+enum Failure {
+    Relay(RelayError),
+    Group(GroupError),
+}
+
+impl From<GroupError> for Failure {
+    fn from(e: GroupError) -> Self {
+        Self::Group(e)
+    }
+}
+
+/// The relay registers the invite, then it opens, unless its group went
+/// meanwhile (the `try` of `create_invite`).
+async fn register<H: InviteApiHost + ?Sized>(
+    host: &H,
+    meta: &Json,
+    invite_id: &str,
+    group_id: &str,
+) -> Result<(), Failure> {
+    host.register_invite(meta).await.map_err(Failure::Relay)?;
+    host.hit(AFTER_REGISTER)?;
+    if host.group(group_id)?.is_none_or(|g| g.status != "active") {
+        // The group went while the relay registered the invite (the human
+        // left it, say): no working URL for a group left. A refused revoke
+        // is the next connect's to retry; a dropped link fails the call.
+        match host.relay_revoke(invite_id).await {
+            Ok(()) | Err(RelayError::Refused { .. }) => {}
+            Err(e) => return Err(Failure::Relay(e)),
+        }
+        return Err(refused("not_found", "no such active group").into());
+    }
+    host.set_invite_status(invite_id, "open")?;
+    Ok(())
+}
+
+/// The open invites' shares of the join ledger, with this one's, fit it
+/// (SPEC 6.2 "Replays"): the ledger is every invite's.
+fn check_reserve<H: InviteApiHost + ?Sized>(host: &H, max_uses: i64) -> Result<(), GroupError> {
+    let mut reserved: i64 = 0;
+    for status in ["open", "registering"] {
+        for i in host.invites(status)? {
+            reserved = reserved.saturating_add(join_reserve(host, i.max_uses));
+        }
+    }
+    if reserved.saturating_add(join_reserve(host, max_uses)) > host.join_capacity() {
+        // SPEC 6.2 "Replays": the open invites' shares can't fill the join
+        // ledger, which every invite shares.
+        return Err(refused(
+            "too_many_invites",
+            "too many open invites: revoke the ones you no longer need",
+        ));
+    }
+    Ok(())
+}
+
+/// Create and register an invite (`create_invite`). The row is recorded
+/// `registering` before the relay hears of it (ADR-004): after a crash
+/// mid-registration the next connect revokes the invite and drops its
+/// secret ([`abandon_unregistered_invites`]). The secret stays local; only
+/// public metadata goes to the relay.
+///
+/// # Errors
+///
+/// [`GroupError::Refused`] for a request the group, the policy or the
+/// relay refuses; [`GroupError::Failed`] otherwise, also for a call inside
+/// an open transaction.
+pub async fn create_invite<H: InviteApiHost + ?Sized>(
+    host: &H,
+    new: &CreateInvite,
+) -> Result<Created, GroupError> {
+    check_instance_pin(host, new.instance.as_deref(), new.replica)?;
+    let group = active_group(host, &new.group_id)?;
+    check_pinned_only(host, &group, new)?;
+    if group.out_of_sync {
+        // Its commits can't land, so no one could join through it.
+        let reason = group.out_of_sync_reason.as_deref().unwrap_or("None");
+        return Err(refused(
+            "out_of_sync",
+            format!("the group is out of sync ({reason}): start a new group"),
+        ));
+    }
+    let policy = Json::from(&group.policy);
+    if !new.replica && !may_invite(&policy, &host.me()) {
+        return Err(refused(
+            "forbidden",
+            "the group policy does not let this identity invite",
+        ));
+    }
+    check_reserve(host, new.max_uses)?;
+    let invite = host.new_invite(new.ttl_secs)?;
+    let members = host.member_count(&new.group_id)?;
+    let invite_id = invite.secret().id_b64();
+    let expires_at = invite.expires_at();
+    let expires = i64::try_from(expires_at)
+        .map_err(|_| GroupError::Failed("an invite's expiry past i64".into()))?;
+    let text = |s: &str| Json::String(s.to_owned());
+    let int = |n: i64| Json::Number(n.into());
+    let meta = Json::Object(vec![
+        ("invite_id".into(), text(&invite_id)),
+        ("group_name".into(), text(&group.name)),
+        (
+            "inviter_name".into(),
+            text(
+                &new.inviter_name
+                    .clone()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| host.display_name()),
+            ),
+        ),
+        ("purpose".into(), text(&group.purpose)),
+        ("expires_at".into(), int(expires)),
+        ("max_uses".into(), int(new.max_uses)),
+        (
+            "member_count".into(),
+            int(i64::try_from(members).unwrap_or(i64::MAX)),
+        ),
+        ("protocol".into(), int(0)),
+    ]);
+    if host.in_transaction() {
+        // Its row would commit only with that transaction: a rollback would
+        // take it and leave a working invite at the relay.
+        return Err(GroupError::Failed(
+            "an invite is registered outside any open transaction".into(),
+        ));
+    }
+    host.add_invite(&NewInvite {
+        invite_id: &invite_id,
+        group_id: &new.group_id,
+        expires_at: expires,
+        max_uses: new.max_uses,
+        status: "registering",
+        replica: new.replica,
+        instance: new.instance.as_deref(),
+        pinned_only: new.pinned_only,
+        no_fallback: new.no_fallback,
+        or_introduced: new.or_introduced,
+    })?;
+    host.put_secret(&format!("invite/{invite_id}"), invite.secret().secret())?;
+    host.set_registering(&invite_id, true);
+    let registered = register(host, &meta, &invite_id, &new.group_id).await;
+    let ended = match registered {
+        Ok(()) => Ok(()),
+        Err(failure) => {
+            // The relay may hold the invite (it took it, or a failure hides
+            // whether it did): revoke it there, so no link works for an
+            // invite we don't track, then drop the row and the secret. If
+            // the revoke fails, the row stays `registering` with its secret,
+            // for the next connect to revoke.
+            let cleaned = async {
+                if revoked_after_failed_registration(host, &invite_id).await {
+                    host.delete_invite(&invite_id)?;
+                    host.forget_secret(&format!("invite/{invite_id}"))?;
+                }
+                Ok::<(), GroupError>(())
+            }
+            .await;
+            match (cleaned, failure) {
+                (Err(e), _) | (Ok(()), Failure::Group(e)) => Err(e),
+                (Ok(()), Failure::Relay(RelayError::Refused { code, .. })) => Err(refused(
+                    "relay",
+                    format!("invite registration failed: {code}"),
+                )),
+                (Ok(()), Failure::Relay(other)) => Err(GroupError::Failed(other.to_string())),
+            }
+        }
+    };
+    host.set_registering(&invite_id, false);
+    ended?;
+    Ok(Created {
+        url: Zeroizing::new(invite.url()),
+        invite_id,
+        expires_at,
+    })
+}
+
+/// Revoke an invite at the relay, then forget its secret and its join
+/// requests (`revoke_invite`).
+///
+/// # Errors
+///
+/// `not_found`; the relay's refusal, as the API answers it.
+pub async fn revoke_invite<H: InviteApiHost + ?Sized>(
+    host: &H,
+    invite_id: &str,
+) -> Result<(), GroupError> {
+    if host.invite(invite_id)?.is_none() {
+        return Err(refused("not_found", "no such invite"));
+    }
+    host.relay_revoke(invite_id)
+        .await
+        .map_err(|e| relay_refusal(&e))?;
+    host.set_invite_status(invite_id, "revoked")?;
+    host.forget_secret(&format!("invite/{invite_id}"))?;
+    host.forget_invite_requests(invite_id)
+}
+
+/// Revoke the invites still `registering` from an earlier run
+/// (`_abandon_unregistered_invites`): nobody holds their links. One the
+/// relay may still hold keeps its row and secret, for the next connect.
+///
+/// # Errors
+///
+/// The store's.
+pub async fn abandon_unregistered_invites<H: InviteApiHost + ?Sized>(
+    host: &H,
+) -> Result<(), GroupError> {
+    for invite in host.invites("registering")? {
+        let invite_id = invite.invite_id.as_str();
+        if host.registering(invite_id) {
+            continue; // a registration in progress in this run
+        }
+        if !revoked_after_failed_registration(host, invite_id).await {
+            continue;
+        }
+        host.set_invite_status(invite_id, "revoked")?;
+        host.forget_secret(&format!("invite/{invite_id}"))?;
+    }
+    Ok(())
+}
+
+/// SPEC 4.4/8.1.1: relay hosts compared in canonical form (`_same_relay`).
+fn same_relay(a: &str, b: &str) -> bool {
+    match (canonical_relay_host(a), canonical_relay_host(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The invite link in `url`, for this runtime's relay (`_link`).
+///
+/// # Errors
+///
+/// `bad_request` or `wrong_relay`.
+pub fn link<H: InviteApiHost + ?Sized>(host: &H, url: &str) -> Result<InviteLink, GroupError> {
+    let link = InviteLink::parse(url).map_err(|e| refused("bad_request", e.to_string()))?;
+    if !same_relay(link.relay_host(), &host.relay_host()) {
+        return Err(refused(
+            "wrong_relay",
+            "the invite is for a different relay",
+        ));
+    }
+    Ok(link)
+}
+
+/// The URL's invite and its public metadata (`inspect_invite`, SPEC §6.1),
+/// untrusted: `{"meta", "warning", "untrusted"}`.
+///
+/// # Errors
+///
+/// As [`link`]; `invite_not_open` for the relay's refusal.
+pub async fn inspect_invite<H: InviteApiHost + ?Sized>(
+    host: &H,
+    url: &str,
+) -> Result<Json, GroupError> {
+    let link = link(host, url)?;
+    let meta = match host.invite_meta(&link.secret().id_b64()).await {
+        Ok(meta) => meta,
+        Err(RelayError::Refused { code, detail, .. }) => {
+            let message = if code == "invite_not_open" {
+                INVITE_WARNING.to_owned()
+            } else {
+                relay_text(&code, &detail)
+            };
+            return Err(refused("invite_not_open", message));
+        }
+        // A dropped link: no answer to show.
+        Err(e) => return Err(GroupError::Failed(e.to_string())),
+    };
+    let closed = matches!(
+        meta.get("status"),
+        Some(Json::String(s)) if s == "exhausted" || s == "revoked"
+    );
+    let warning = if closed {
+        Json::String(INVITE_WARNING.into())
+    } else {
+        Json::Null
+    };
+    Ok(Json::Object(vec![
+        ("meta".into(), meta),
+        ("warning".into(), warning),
+        ("untrusted".into(), Json::Bool(true)),
+    ]))
+}
+
+/// A group this instance may rejoin (`_rejoinable`, SPEC §8, §9.1): one it
+/// was removed from or left, or one it fell out of sync with.
+#[must_use]
+pub fn rejoinable(group: &GroupRow) -> bool {
+    matches!(group.status.as_str(), "removed" | "left")
+        || (group.status == "active" && group.out_of_sync)
+}
+
+/// What a rejoin must find in its Welcome: the group, its creator and its
+/// members as last known.
+fn rejoin_target<H: InviteApiHost + ?Sized>(host: &H, group_id: &str) -> Result<Json, GroupError> {
+    if !host.group(group_id)?.is_some_and(|g| rejoinable(&g)) {
+        return Err(refused(
+            "not_rejoinable",
+            "only a group this instance was removed from, left, or is out of sync with",
+        ));
+    }
+    let creator = host.kv_get(&format!("{CREATOR_KEY}/{group_id}"))?;
+    let mut roster = host.stored_members(group_id)?;
+    roster.sort();
+    if roster.is_empty() {
+        let stored = host.kv_get(&format!("group_roster/{group_id}"))?;
+        roster = roster_of(stored.as_deref())?;
+    }
+    let Some(creator) = creator.filter(|c| !c.is_empty()) else {
+        return Err(unverifiable());
+    };
+    if roster.is_empty() {
+        return Err(unverifiable());
+    }
+    // `json.dumps(target, sort_keys=True)`.
+    Ok(Json::Object(vec![
+        ("created_by".into(), Json::String(creator)),
+        ("group_id".into(), Json::String(group_id.to_owned())),
+        (
+            "roster".into(),
+            Json::Array(roster.into_iter().map(Json::String).collect()),
+        ),
+    ]))
+}
+
+fn unverifiable() -> GroupError {
+    refused(
+        "rejoin_unverifiable",
+        "this daemon has no record of the group's creator and members to check the rejoin \
+         against",
+    )
+}
+
+/// The roster a group's departure recorded: a JSON list of identities. One
+/// that isn't (a store no daemon wrote) fails, as the Python's would.
+fn roster_of(stored: Option<&str>) -> Result<Vec<String>, GroupError> {
+    let Some(text) = stored else {
+        return Ok(Vec::new());
+    };
+    let bad = || GroupError::Failed("a stored group roster that isn't a list of identities".into());
+    match crate::pyjson::loads(text.as_bytes(), usize::MAX).map_err(|_| bad())? {
+        Json::Array(items) => items
+            .into_iter()
+            .map(|i| match i {
+                Json::String(s) => Ok(s),
+                _ => Err(bad()),
+            })
+            .collect(),
+        _ => Err(bad()),
+    }
+}
+
+/// Send the JoinRequest; the Welcome is processed when it arrives
+/// (`accept_invite`). With `rejoin` (a group id), this join rejoins that
+/// group, and its Welcome must be that group, by the creator recorded for
+/// it.
+///
+/// # Errors
+///
+/// As [`inspect_invite`]; `invite_not_open`, `not_rejoinable`,
+/// `rejoin_unverifiable` or `bad_request`; the store's.
+pub async fn accept_invite<H: InviteApiHost + ?Sized>(
+    host: &H,
+    url: &str,
+    display_name: Option<&str>,
+    rejoin: Option<&str>,
+) -> Result<Json, GroupError> {
+    let target = rejoin.map(|g| rejoin_target(host, g)).transpose()?;
+    let link = link(host, url)?;
+    let info = inspect_invite(host, url).await?;
+    let meta = info.get("meta").cloned().unwrap_or(Json::Null);
+    if !matches!(meta.get("status"), Some(Json::String(s)) if s == "open") {
+        let message = match info.get("warning") {
+            Some(Json::String(w)) if !w.is_empty() => w.clone(),
+            _ => "invite is not open".to_owned(),
+        };
+        return Err(refused("invite_not_open", message));
+    }
+    let name = display_name
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| host.display_name(), str::to_owned);
+    let request = host
+        .create_join_request(&link, &name)
+        .map_err(|e| refused("bad_request", e))?;
+    let invite_id = link.secret().id_b64();
+    host.put_secret(&format!("join/{invite_id}"), url.as_bytes())?;
+    host.add_join(&invite_id, &meta, &name)?;
+    if let Some(target) = &target {
+        host.kv_set(
+            &format!("{REJOIN_KEY}/{invite_id}"),
+            &crate::pyjson::dumps(target),
+        )?;
+    }
+    let msg_id = host.new_msg_id();
+    let text = |s: &str| Json::String(s.to_owned());
+    let env = Json::Object(vec![
+        ("v".into(), Json::Number(0.into())),
+        ("kind".into(), text("join_request")),
+        ("msg_id".into(), text(&msg_id)),
+        ("sender".into(), text(&host.mailbox())),
+        (
+            "ct".into(),
+            text(&agentconnect_core::encoding::b64(&request)),
+        ),
+    ]);
+    let frame = Json::Object(vec![
+        ("t".into(), text("join")),
+        ("invite_id".into(), text(&invite_id)),
+        ("env".into(), env),
+    ]);
+    host.enqueue_frame(Json::Object(vec![
+        ("frame".into(), frame),
+        ("msg_id".into(), text(&msg_id)),
+    ]))?;
+    Ok(Json::Object(vec![
+        ("invite_id".into(), text(&invite_id)),
+        ("status".into(), text("pending")),
+        ("meta".into(), meta),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relay_error_reads_as_the_pythons() {
+        assert_eq!(relay_text("internal", ""), "internal");
+        assert_eq!(relay_text("internal", "down"), "internal: down");
+    }
+
+    #[test]
+    fn a_created_invite_never_shows_its_link() {
+        let created = Created {
+            url: Zeroizing::new("https://relay.example.org/i/abc#v=0&s=the-secret".into()),
+            invite_id: "abc".into(),
+            expires_at: 7,
+        };
+        let shown = format!("{created:?}");
+        assert!(shown.contains("abc") && shown.contains('7'), "{shown}");
+        assert!(
+            !shown.contains("the-secret") && !shown.contains("url"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_relay_host_that_isnt_one_is_no_relay() {
+        assert!(same_relay("Relay.Example.org", "relay.example.org"));
+        assert!(!same_relay("relay.example.org", "relay.example.net"));
+        assert!(!same_relay("relay.example.org", ""));
+        assert!(!same_relay("", "relay.example.org"));
+    }
+
+    #[test]
+    fn an_instance_id_is_sixteen_lowercase_hex_characters() {
+        assert!(is_instance_id("0123456789abcdef"));
+        assert!(!is_instance_id("0123456789ABCDEF"));
+        assert!(!is_instance_id("0123456789abcde"));
+        assert!(!is_instance_id("0123456789abcdefa"));
+        assert!(!is_instance_id("0123456789abcdeg"));
+    }
+
+    #[test]
+    fn a_stored_roster_is_a_list_of_identities_or_fails() {
+        assert_eq!(roster_of(None).unwrap(), Vec::<String>::new());
+        assert_eq!(roster_of(Some(r#"["a","b"]"#)).unwrap(), ["a", "b"]);
+        assert!(roster_of(Some("{}")).is_err());
+        assert!(roster_of(Some("[1]")).is_err());
+        assert!(roster_of(Some("not json")).is_err());
+    }
+}

@@ -64,7 +64,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS_OUT = ROOT / "testdata" / "runtime-groups.json"
@@ -75,6 +75,7 @@ INVITE_OPS_OUT = ROOT / "testdata" / "runtime-group-invites.json"
 EVENTS_OUT = ROOT / "testdata" / "runtime-group-events.json"
 MEMBERS_OUT = ROOT / "testdata" / "runtime-group-members.json"
 FOLLOWUP_OUT = ROOT / "testdata" / "runtime-group-followup.json"
+INVITE_API_OUT = ROOT / "testdata" / "runtime-group-invite-api.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -1358,6 +1359,427 @@ def invite_ops_vectors() -> dict[str, Any]:
     return {"cases": cases}
 
 
+# -- creating, revoking, inspecting and accepting invites -----------------------
+
+RELAY_HOST = "relay.example.org"
+OWN_INSTANCE = "00112233445566aa"
+#: The relay's answers to a REST call: taken, a refusal (with and without
+#: a detail), or a dropped link.
+REST_ANSWERS = (
+    "ok",
+    "ok",
+    "ok",
+    "internal",
+    "relay_unreachable:ConnectError",
+    "invite_not_open",
+    "oserror",
+)
+
+
+def _invite_api_group(rng: random.Random) -> dict[str, Any] | None:
+    if rng.random() < 0.08:
+        return None
+    owner = rng.choice([ME, ME, "ac:v0:bob"])
+    return {
+        "status": rng.choice(["active"] * 6 + ["left", "removed"]),
+        "out_of_sync": rng.random() < 0.12,
+        "reason": rng.choice([None, "fork"]),
+        "policy": {
+            "owner": owner,
+            "admins": rng.choice([[], [ME], ["ac:v0:carol"]]),
+            "invite": rng.choice(["owner", "admins", "members"]),
+            "remove": rng.choice(["owner", "admins"]),
+        },
+    }
+
+
+def _invite_url(rng: random.Random, kind: str) -> str:
+    invite_id, secret = _b64(rng.randbytes(16)), _b64(rng.randbytes(32))
+    if kind == "bad":
+        return rng.choice(
+            ["not a url", f"https://{RELAY_HOST}/i/{invite_id}", "ftp://x/i/y#v=0&s=z"]
+        )
+    host = RELAY_HOST if kind == "ok" else "relay.elsewhere.example.org"
+    version = "1" if kind == "v1" else "0"
+    return f"https://{host}/i/{invite_id}#v={version}&s={secret}"
+
+
+def _new_invite(rng: random.Random) -> dict[str, Any]:
+    """``create_invite``'s arguments: mostly a plain invite, its flags rare."""
+    replica = rng.random() < 0.12
+    pinned = rng.random() < 0.1
+    pins = [OWN_INSTANCE, "0011223344556677", "BAD"]
+    return {
+        "ttl_secs": rng.choice([600, 86_400]),
+        "max_uses": rng.choice([1, 1, 3, 100]),
+        "inviter_name": rng.choice([None, None, "", "Ann"]),
+        "replica": replica,
+        "instance": rng.choice([None, *pins] if replica else [None] * 12 + pins),
+        "pinned_only": pinned,
+        "no_fallback": rng.random() < (0.5 if pinned else 0.03),
+        "or_introduced": rng.random() < (0.5 if pinned else 0.03),
+    }
+
+
+def _invite_api_case(rng: random.Random) -> dict[str, Any]:
+    """One call and what it may read: only its own operation's inputs."""
+    op = rng.choice(["create"] * 5 + ["revoke", "abandon", "inspect", "accept", "accept", "accept"])
+    case: dict[str, Any] = {
+        "op": op,
+        "answers": [rng.choice(REST_ANSWERS) for _ in range(3)],
+    }
+    if op in ("create", "accept"):
+        case["group"] = _invite_api_group(rng)
+    if op in ("create", "abandon"):
+        invites = [
+            {
+                "invite_id": f"inv{i}",
+                "status": rng.choice(["open", "registering", "registering", "revoked"]),
+                "max_uses": rng.choice([1, 5, 40]),
+            }
+            for i in range(rng.randint(0, 3))
+        ]
+        case["invites"] = invites
+        case["registering"] = [i["invite_id"] for i in invites if rng.random() < 0.3]
+    if op == "create":
+        case |= {
+            "new": _new_invite(rng),
+            "rules_active": rng.random() < 0.7,
+            "capacity": rng.choice([65_536, 65_536, 65_536, 200]),
+            "per_invite": rng.choice([64, 256]),
+            "secret": {"id": _b64(rng.randbytes(16)), "secret": _b64(rng.randbytes(32))},
+            "members": rng.randint(1, 4),
+            "in_transaction": rng.random() < 0.04,
+            "failpoint": rng.choice(["ok"] * 10 + ["error"]),
+            "group_after": rng.choice(["active"] * 8 + ["left", None]),
+        }
+    if op == "revoke":
+        case["exists"] = rng.random() < 0.85
+    if op in ("inspect", "accept"):
+        case["url"] = _invite_url(rng, rng.choice(["ok"] * 8 + ["wrong", "bad", "v1"]))
+        case["meta_status"] = rng.choice(["open"] * 6 + ["exhausted", "revoked"])
+    if op == "accept":
+        case |= {
+            "join_request": rng.choice(["ok"] * 8 + ["display name too long"]),
+            "display_name": rng.choice([None, None, "", "Bo"]),
+            "rejoin": rng.choice([None] * 4 + [GROUP]),
+            "creator": rng.choice([None, "", "ac:v0:alice", "ac:v0:alice"]),
+            "stored_members": rng.choice([[], ["ac:v0:carol", "ac:v0:alice"]]),
+            "roster": rng.choice([None, '["ac:v0:bob"]', "[]"]),
+        }
+        if case["rejoin"] and case["group"]:
+            # A group to rejoin is mostly one this instance left or lost.
+            case["group"]["status"] = rng.choice(["left", "removed", "active"])
+    return case
+
+
+def _relay_answer(answer: str) -> Exception | None:
+    from agentconnect.relay import RelayError  # noqa: PLC0415
+
+    if answer == "ok":
+        return None
+    if answer == "oserror":
+        return OSError("connection reset")
+    code, _, detail = answer.partition(":")
+    return RelayError(code, detail)
+
+
+def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - one stand-in per piece
+    import asyncio  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    import agentconnect_core as ac  # noqa: PLC0415
+    from agentconnect.runtime import engine as engine_module  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+    from agentconnect.runtime.errors import ApiError, error_reply  # noqa: PLC0415
+    from agentconnect.store import GroupRow  # noqa: PLC0415
+
+    rec = _Calls()
+    answers = list(case["answers"])
+    rows = [{**i, "group_id": GROUP, "expires_at": START + 600} for i in case.get("invites", [])]
+    g = case.get("group")
+    state = {"group_reads": 0}
+
+    def rest_answer() -> str:
+        return str(answers.pop(0)) if answers else "ok"
+
+    def group(group_id: str) -> Any:
+        state["group_reads"] += 1
+        rec.call(f"group:{group_id}")
+        status = g and g["status"]
+        if state["group_reads"] > 1 and case["op"] == "create":
+            status = case["group_after"] if g else None
+        if g is None or status is None:
+            return None
+        return GroupRow(
+            group_id,
+            "Ops",
+            "plan",
+            g["policy"],
+            "",
+            status,
+            g["out_of_sync"],
+            g["reason"],
+            1,
+            0,
+            0,
+            0,
+        )
+
+    def invites(status: str) -> list[dict[str, Any]]:
+        rec.call(f"invites:{status}")
+        return [dict(r) for r in rows if r["status"] == status]
+
+    def require_active() -> None:
+        rec.call("require_rules_active")
+        if not case["rules_active"]:
+            raise ApiError(409, "needs_isolation", "standing rules need the separate-OS-user mode")
+
+    def create_invite(host: str, ttl: int) -> Any:
+        rec.call(f"new_invite:{host}:{ttl}")
+        s = case["secret"]
+        raw = base64.urlsafe_b64decode(s["secret"] + "==")
+        return types.SimpleNamespace(
+            invite_id_b64=s["id"],
+            url=f"https://{RELAY_HOST}/i/{s['id']}#v=0&s={s['secret']}",
+            expires_at=START + ttl,
+            secret_bytes=lambda: raw,
+        )
+
+    def members(gid: bytes) -> Any:
+        rec.call(f"member_count:{_b64(gid)}")
+        return [None] * case["members"]
+
+    def add_invite(
+        invite_id: str, group_id: str, expires_at: int, max_uses: int, now: int, **kw: Any
+    ) -> None:
+        flags = ":".join(f"{k}={kw[k]}" for k in sorted(kw))
+        rec.call(f"add_invite:{invite_id}:{group_id}:{expires_at}:{max_uses}:{now}:{flags}")
+
+    def put(name: str, secret: bytes) -> None:
+        rec.call(f"put_secret:{name}:{len(secret)}")
+
+    def hit(name: str) -> None:
+        rec.call(f"hit:{name}:{case['failpoint']}")
+        if case["failpoint"] != "ok":
+            raise RuntimeError(f"failpoint {name}")
+
+    async def rest_call(name: str, arg: str) -> Any:
+        answer = rest_answer()
+        rec.call(f"{name}:{arg}:{answer}")
+        error = _relay_answer(answer)
+        if error is not None:
+            raise error
+        return {"status": case["meta_status"], "group_name": "Ops"} if name == "invite_meta" else {}
+
+    async def register(meta: dict[str, Any]) -> Any:
+        return await rest_call("register_invite", json.dumps(meta))
+
+    def create_join_request(link: Any, name: str) -> bytes:
+        rec.call(f"create_join_request:{link.invite_id_b64}:{name}:{case['join_request']}")
+        if case["join_request"] != "ok":
+            raise ac.AgentConnectError(case["join_request"])
+        return b"join request"
+
+    def kv_get(key: str) -> Any:
+        rec.call(f"kv_get:{key}")
+        if key.startswith("group_creator/"):
+            return case["creator"]
+        return case["roster"]
+
+    def stored_members(group_id: str) -> list[Any]:
+        rec.call(f"stored_members:{group_id}")
+        return [types.SimpleNamespace(identity=i) for i in case["stored_members"]]
+
+    registering = set(case.get("registering", []))
+
+    class Registering(set[str]):
+        @override
+        def add(self, x: str, /) -> None:
+            rec.call(f"set_registering:{x}:True")
+            super().add(x)
+
+        @override
+        def discard(self, x: object, /) -> None:
+            rec.call(f"set_registering:{x}:False")
+            super().discard(x)
+
+    store = types.SimpleNamespace(
+        group=group,
+        invites=invites,
+        invite=lambda i: (
+            rec.call(f"invite:{i}") or ({"invite_id": i} if case.get("exists") else None)
+        ),
+        add_invite=add_invite,
+        set_invite_status=lambda i, s: rec.call(f"set_invite_status:{i}:{s}"),
+        delete_invite=lambda i: rec.call(f"delete_invite:{i}"),
+        kv_get=kv_get,
+        kv_set=lambda k, v: rec.call(f"kv_set:{k}:{v}"),
+        members=stored_members,
+        add_join=lambda i, meta, name, now: rec.call(
+            f"add_join:{i}:{json.dumps(meta)}:{name}:{now}"
+        ),
+        in_transaction=case.get("in_transaction", False),
+    )
+    engine = types.SimpleNamespace(
+        store=store,
+        keystore=types.SimpleNamespace(put=put),
+        client=types.SimpleNamespace(
+            create_invite=create_invite, members=members, create_join_request=create_join_request
+        ),
+        rest=types.SimpleNamespace(
+            create_invite=register,
+            revoke_invite=lambda i: rest_call("relay_revoke", i),
+            invite_meta=lambda i: rest_call("invite_meta", i),
+        ),
+        failpoints=types.SimpleNamespace(hit=hit),
+        rules=types.SimpleNamespace(require_active=require_active),
+        config=types.SimpleNamespace(
+            relay_host=RELAY_HOST,
+            display_name="Me",
+            policy_join_ledger_per_invite=case.get("per_invite", 64),
+        ),
+        instance=types.SimpleNamespace(instance_id_hex=OWN_INSTANCE),
+        me=ME,
+        mailbox="mb-me",
+        now=lambda: START,
+        _join_capacity=case.get("capacity", 65_536),
+        _registering=Registering(registering),
+        _forget_secret=lambda name: rec.call(f"forget_secret:{name}"),
+        _forget_invite_requests=lambda *ids: rec.call(f"forget_invite_requests:{','.join(ids)}"),
+        _enqueue=lambda kind, gid, payload: rec.call(f"enqueue_frame:{json.dumps(payload)}"),
+        _rejoinable=Engine._rejoinable,
+    )
+    for name in (
+        "create_invite",
+        "_check_instance_pin",
+        "_check_pinned_only",
+        "_group_or_raise",
+        "_join_reserve",
+        "_revoked_after_failed_registration",
+        "revoke_invite",
+        "_abandon_unregistered_invites",
+        "_link",
+        "inspect_invite",
+        "accept_invite",
+    ):
+        setattr(engine, name, types.MethodType(getattr(Engine, name), engine))
+    n = case.get("new", {})
+    ops = {
+        "create": lambda: engine.create_invite(
+            GROUP,
+            n["ttl_secs"],
+            n["max_uses"],
+            n["inviter_name"],
+            replica=n["replica"],
+            instance=n["instance"],
+            pinned_only=n["pinned_only"],
+            no_fallback=n["no_fallback"],
+            or_introduced=n["or_introduced"],
+        ),
+        "revoke": lambda: engine.revoke_invite("inv0"),
+        "abandon": engine._abandon_unregistered_invites,
+        "inspect": lambda: engine.inspect_invite(case["url"]),
+        "accept": lambda: engine.accept_invite(case["url"], case["display_name"], case["rejoin"]),
+    }
+    ids = iter(f"m{i}" for i in range(9))
+    try:
+        with mock.patch.object(engine_module, "new_msg_id", side_effect=ids):
+            ended: dict[str, Any] = {"ok": asyncio.run(ops[case["op"]]())}
+    except Exception as exc:
+        # Every way a call ends is recorded.
+        reply = error_reply(exc)
+        ended = {"refused": list(reply)} if reply is not None else {"failed": type(exc).__name__}
+    return {"calls": rec.calls, "ended": ended}
+
+
+def _scripted_invite_api() -> list[dict[str, Any]]:
+    """Calls the random cases may miss: a join ledger filled exactly, and
+    one entry short; the group gone while the relay registered the invite,
+    with the link dropped on the revoke; a replica invite where the policy
+    lets only another identity invite; each check of a --pinned-only
+    invite; and accepting an invite the relay says isn't open."""
+    from agentconnect.runtime import ledger as replay  # noqa: PLC0415
+
+    rng = random.Random(SEED + 10)  # noqa: S311 - test vectors, not secrets
+
+    plain = {
+        "ttl_secs": 600,
+        "max_uses": 1,
+        "inviter_name": None,
+        "replica": False,
+        "instance": None,
+        "pinned_only": False,
+        "no_fallback": False,
+        "or_introduced": False,
+    }
+    base: dict[str, Any] = {
+        "op": "create",
+        "answers": ["ok", "ok", "ok"],
+        "group": {
+            "status": "active",
+            "out_of_sync": False,
+            "reason": None,
+            "policy": {"owner": ME, "admins": [], "invite": "owner", "remove": "owner"},
+        },
+        "invites": [{"invite_id": "inv0", "status": "open", "max_uses": 5}],
+        "registering": [],
+        "new": plain,
+        "rules_active": True,
+        "capacity": 65_536,
+        "per_invite": 64,
+        "secret": {"id": _b64(rng.randbytes(16)), "secret": _b64(rng.randbytes(32))},
+        "members": 2,
+        "in_transaction": False,
+        "failpoint": "ok",
+        "group_after": "active",
+    }
+    full = sum(replay.join_quota(m, 64) + m for m in (5, 1))
+    accept = {
+        "op": "accept",
+        "answers": ["ok"],
+        "group": base["group"],
+        "url": _invite_url(rng, "ok"),
+        "join_request": "ok",
+        "display_name": None,
+        "rejoin": None,
+        "creator": None,
+        "stored_members": [],
+        "roster": None,
+    }
+    other = {**base["group"], "policy": {**base["group"]["policy"], "owner": "ac:v0:bob"}}
+    return [
+        {**base, "capacity": full},
+        {**base, "capacity": full - 1},
+        {**base, "answers": ["ok", "oserror", "ok"], "group_after": "left"},
+        {**base, "group": other, "new": {**plain, "replica": True}},
+        {**base, "group": other},
+        # A --pinned-only invite's checks, one each, and one that passes.
+        {**base, "new": {**plain, "no_fallback": True}},
+        {**base, "new": {**plain, "or_introduced": True}},
+        {**base, "new": {**plain, "replica": True, "pinned_only": True}},
+        {**base, "rules_active": False, "new": {**plain, "pinned_only": True}},
+        {**base, "group": other, "new": {**plain, "pinned_only": True}},
+        {**base, "new": {**plain, "pinned_only": True, "no_fallback": True, "or_introduced": True}},
+        # An invite the relay says is used up, or in a state it has no
+        # warning for.
+        *({**accept, "meta_status": status} for status in ("exhausted", "expired")),
+    ]
+
+
+def invite_api_vectors() -> dict[str, Any]:
+    """Creating, revoking, inspecting and accepting invites over a recording
+    stand-in, for ``testdata/runtime-group-invite-api.json``."""
+    rng = random.Random(SEED + 9)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for _ in range(400):
+        case = _invite_api_case(rng)
+        cases.append({"case": case, **_invite_api_run(case)})
+    for case in _scripted_invite_api():
+        cases.append({"case": case, **_invite_api_run(case)})
+    return {"cases": cases}
+
+
 # -- the events of a merged commit -----------------------------------------------
 
 
@@ -2033,6 +2455,7 @@ def outputs() -> dict[Path, str]:
         EVENTS_OUT: render(events_vectors()),
         MEMBERS_OUT: render(members_vectors()),
         FOLLOWUP_OUT: render(followup_vectors()),
+        INVITE_API_OUT: render(invite_api_vectors()),
     }
 
 
