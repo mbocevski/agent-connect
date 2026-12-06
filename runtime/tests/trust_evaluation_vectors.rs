@@ -130,6 +130,25 @@ fn auto_of(v: &Value) -> AutoConnection {
     }
 }
 
+/// A rule as the Python store hands it out, for its hash.
+fn row_json(r: &RuleRow) -> Json {
+    let text = |s: &str| Json::String(s.to_owned());
+    Json::Object(vec![
+        ("name".into(), text(&r.name)),
+        ("kind".into(), text(&r.kind)),
+        ("enabled".into(), Json::Bool(r.enabled)),
+        ("created_at".into(), Json::Number(r.created_at.into())),
+        ("changed_at".into(), Json::Number(r.changed_at.into())),
+        ("caps".into(), r.caps.clone()),
+        ("profile".into(), text(&r.profile)),
+        (
+            "purpose".into(),
+            r.purpose.as_deref().map_or(Json::Null, text),
+        ),
+        ("fields".into(), r.fields.clone()),
+    ])
+}
+
 fn decision_json(d: &Decision) -> Value {
     json!({
         "approval": d.approval.as_ref().map(|a| json!({
@@ -276,6 +295,61 @@ fn an_unreadable_rule_or_quota_approves_nothing() {
             "{caps} {quota:?}"
         );
     }
+    // A rule whose fields aren't its kind's shape ends the walk with an
+    // error, though a later rule would approve: here an owner-domain rule
+    // whose domains are a string, ahead of an open rule for the listing.
+    let corrupt = r#"{"name": "c-domain", "kind": "owner_domain", "enabled": true,
+        "created_at": 0, "changed_at": 0, "caps": CAPS, "profile": "standard",
+        "purpose": null, "fields": {"domains": "example.com", "on_revoke": "remove"}}"#;
+    let open_rule = r#"{"name": "the-door", "kind": "open", "enabled": true,
+        "created_at": 0, "changed_at": 0, "caps": CAPS, "profile": "standard",
+        "purpose": null, "fields": {"directory": "directory.example.org", "name": "door"}}"#;
+    let at_the_door = Request {
+        via: "knock".into(),
+        identity: knock.identity.clone(),
+        directory: Some("directory.example.org".into()),
+        name: Some("door".into()),
+        owner_domain: Some("example.com".into()),
+        owner_check: Some("failed".into()),
+        ..Request::default()
+    };
+    let mut drawn = || "00".repeat(32);
+    let (_dir, store) = open();
+    let decided = store
+        .transaction(|tx| {
+            trust::put_rule(tx, &rule_of(&corrupt.replace("CAPS", good)))?;
+            trust::put_rule(tx, &rule_of(&open_rule.replace("CAPS", good)))?;
+            Ok(decide(tx, &at_the_door, true, 0, false, &mut drawn))
+        })
+        .unwrap();
+    assert!(
+        matches!(decided, Err(StorageError::Backend(_))),
+        "{decided:?}"
+    );
+    // still_approves reads the rule's fields the same way, once the rule's
+    // own hash has matched.
+    let (_dir, store) = open();
+    let row = rule_of(&corrupt.replace("CAPS", good));
+    let stored = store
+        .transaction(|tx| {
+            trust::put_rule(tx, &row)?;
+            Ok(trust::rule(tx, "c-domain")?.unwrap())
+        })
+        .unwrap();
+    let hash = agentconnect_runtime::trust::rule_hash(Some(&row_json(&stored))).unwrap();
+    let still = store
+        .transaction(|tx| {
+            Ok(still_approves(
+                tx,
+                &at_the_door,
+                "c-domain",
+                &hash,
+                true,
+                false,
+            ))
+        })
+        .unwrap();
+    assert!(matches!(still, Err(StorageError::Backend(_))), "{still:?}");
     // The same rule, readable, approves.
     let (_dir, store) = open();
     let got = store
