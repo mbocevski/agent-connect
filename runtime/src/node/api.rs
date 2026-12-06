@@ -105,6 +105,17 @@ impl From<crate::rules::revoke::RevokeError> for Stop {
     }
 }
 
+impl From<crate::floor::register::GrantError> for Stop {
+    fn from(e: crate::floor::register::GrantError) -> Self {
+        use crate::floor::register::{Error, GrantError};
+        match e {
+            GrantError::Refused(e) => Self::Refused(e),
+            GrantError::Failed(Error::Storage(e)) => Self::Storage(e),
+            GrantError::Failed(e) => Self::Storage(StorageError::Backend(e.to_string())),
+        }
+    }
+}
+
 impl From<crate::introductions::IntroductionError> for Stop {
     fn from(e: crate::introductions::IntroductionError) -> Self {
         match e {

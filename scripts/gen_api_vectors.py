@@ -228,10 +228,8 @@ class TrustRun:
                 result = await result
             step["result"] = result
         except Exception as e:
-            reply = error_reply(e)
-            if reply is None:
-                raise
-            status, code, message = reply
+            # As `ApiServer._run` answers: an unexpected failure is a 500.
+            status, code, message = error_reply(e) or (500, "internal", "internal error")
             step["error"] = {"status": status, "code": code, "message": message}
             result = None
         step["tables"] = _digest(_tables(self.engine.store))
@@ -319,6 +317,28 @@ class TrustRun:
             )
         await self.connections(group)
         await _more_connections(self, group)
+        # The floor: a group whose floor isn't moderated, one the store has
+        # and the core doesn't, and one there isn't, granted by the human and
+        # by the agent.
+        engine = self.engine
+        BBB_TIER = "BBBBBBBBBBBBBBBBBBBBBA"  # noqa: N806 - the restricted tier's group
+        for gid, holder, origin in (
+            (group, None, "human"),
+            (group, _who("peer"), "agent"),
+            (BBB_TIER, None, "agent"),
+            ("AAAAAAAAAAAAAAAAAAAAAA", None, "human"),
+            ("CCCCCCCCCCCCCCCCCCCCCA", None, "human"),
+        ):
+            args = {"group_id": gid, "holder": holder, "origin": origin}
+            await self.call(
+                "floor",
+                args,
+                lambda g=gid, h=holder, o=origin: (
+                    engine.grant_floor(g, h, origin="human")
+                    if o == "human"
+                    else self.rt.agent.grant_floor(g, h)
+                ),
+            )
 
     async def connections(self, group: str) -> None:
         """A peer a rule let into the fixture's group by a knock, and another

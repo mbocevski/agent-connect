@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::super::tx::InTx;
+use crate::floor::register as floor;
 use crate::introductions::{self, Leaf as IntroLeaf};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
@@ -430,6 +431,162 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
     /// yet, and the one the knocks port brings scans when it starts
     /// ("knocks: porter").
     fn wake_knocks(&mut self) {}
+}
+
+/// The send path's (`Engine.queue_message`, `Engine.inner`).
+pub(super) const SEND: &str = "send: porter2";
+
+/// The floor register's host for the grant route: the route's transaction
+/// lent whole, the core read through the node's client.
+pub(super) struct FloorNode<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    host: &'c ApiHost<'b, 'a, T, M>,
+    tx: RefMut<'b, &'a mut dyn Tx>,
+    me: String,
+    instance: String,
+    mailbox: String,
+}
+
+impl<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorNode<'c, 'b, 'a, T, M> {
+    pub(super) fn new(host: &'c ApiHost<'b, 'a, T, M>) -> Self {
+        let node = host.t.node;
+        Self {
+            host,
+            tx: host.t.lend(),
+            me: node.me(),
+            instance: format!("{:016x}", node.instance().instance_id()),
+            mailbox: node.mailbox(),
+        }
+    }
+
+    /// `f` over the group as the core holds it.
+    fn group<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&agentconnect_core::Group) -> agentconnect_core::Result<R>,
+    ) -> Result<R, floor::Error> {
+        let core = |e: agentconnect_core::Error| floor::Error::Host(e.to_string());
+        let raw = agentconnect_core::encoding::b64_decode(group_id, "group_id")
+            .map_err(|_| floor::Error::Host("malformed group id".into()))?;
+        let databases = self
+            .host
+            .t
+            .node
+            .databases()
+            .ok_or_else(|| floor::Error::Host("stopped".into()))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = client
+            .load_group(&raw)
+            .map_err(core)?
+            .ok_or_else(|| core(agentconnect_core::Error::Malformed("unknown group id")))?;
+        f(&group).map_err(core)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> floor::Host for FloorNode<'_, '_, '_, T, M> {
+    fn tx(&mut self) -> &mut dyn Tx {
+        &mut **self.tx
+    }
+
+    fn me(&self) -> &str {
+        &self.me
+    }
+
+    fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    fn mailbox(&self) -> &str {
+        &self.mailbox
+    }
+
+    fn policy(&mut self, group_id: &str) -> Result<Json, floor::Error> {
+        let raw = self.group(group_id, |g| g.policy()?.to_json())?;
+        crate::pyjson::loads(&raw, 64).map_err(|e| floor::Error::Host(e.to_string()))
+    }
+
+    fn client_members(&mut self, group_id: &str) -> Result<Vec<floor::ClientMember>, floor::Error> {
+        Ok(self
+            .group(group_id, agentconnect_core::Group::members)?
+            .into_iter()
+            .map(|m| floor::ClientMember {
+                identity: m.identity,
+                mailbox_id: m.mailbox_id,
+                leaf_index: u64::from(m.leaf_index),
+            })
+            .collect())
+    }
+
+    fn epoch(&mut self, group_id: &str) -> Result<u64, floor::Error> {
+        self.group(group_id, |g| Ok(g.epoch()))
+    }
+
+    fn members(&mut self, group_id: &str) -> Result<Vec<crate::store::MemberRow>, floor::Error> {
+        Ok(members::of(&**self.tx, group_id)?)
+    }
+
+    fn group_status(&mut self, group_id: &str) -> Result<Option<String>, floor::Error> {
+        Ok(crate::store::groups::get(&**self.tx, group_id)?.map(|g| g.status))
+    }
+
+    fn groups(&mut self) -> Result<Vec<(String, String)>, floor::Error> {
+        Ok(crate::store::groups::all(&**self.tx)?
+            .into_iter()
+            .map(|g| (g.group_id, g.status))
+            .collect())
+    }
+
+    fn outbox_state(&mut self, msg_id: &str) -> Result<Option<String>, floor::Error> {
+        Ok(outbox::state_of(&**self.tx, msg_id)?)
+    }
+
+    fn emit(&mut self, group_id: &str, kind: &str, data: Json) -> Result<(), floor::Error> {
+        self.host
+            .t
+            .emit_with(&mut **self.tx, Some(group_id), kind, None, &data)
+            .map_err(|e| floor::Error::Host(e.reason))
+    }
+
+    /// Recorded in the route's transaction and handed on once it commits:
+    /// the batch carries it, so there is nothing to hand back.
+    fn record(
+        &mut self,
+        group_id: &str,
+        kind: &str,
+        cause: &str,
+        data: Json,
+    ) -> Result<Value, floor::Error> {
+        self.host
+            .t
+            .emit_with(&mut **self.tx, Some(group_id), kind, Some(cause), &data)
+            .map_err(|e| floor::Error::Host(e.reason))?;
+        Ok(Value::Null)
+    }
+
+    /// A seam ([`SEND`]): the send path builds and queues the copy.
+    fn queue_copy(
+        &mut self,
+        _group_id: &str,
+        _body: Json,
+        _to: Vec<String>,
+    ) -> Result<String, floor::Error> {
+        Err(floor::Error::Storage(self.host.hit(SEND)))
+    }
+
+    /// A seam ([`SEND`]): the send path builds and queues the grant, and
+    /// may refuse it as it refuses a message.
+    fn queue_grant(
+        &mut self,
+        _group_id: &str,
+        _body: Json,
+        _origin: &str,
+    ) -> Result<String, floor::GrantError> {
+        Err(floor::GrantError::Failed(floor::Error::Storage(
+            self.host.hit(SEND),
+        )))
+    }
 }
 
 #[cfg(test)]

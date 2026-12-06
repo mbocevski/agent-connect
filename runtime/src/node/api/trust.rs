@@ -15,8 +15,12 @@ use crate::tokens::Human;
 
 use super::super::Node;
 use super::super::introductions::IntroHost;
+use super::Caller;
 use super::Stop;
-use super::hosts::{ApiHost, RulesNode};
+use super::hosts::{ApiHost, FloorNode, RulesNode};
+use crate::emit::Recording as _;
+use crate::floor::register as floor;
+use crate::platform::StorageError;
 
 /// A rule as the routes show it (`Store._rule`): its columns, its caps and
 /// fields as JSON.
@@ -302,6 +306,50 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let answer = {
                 let mut r = RulesNode::new(&host);
                 f(&mut r).map(|v| Json::from(&v)).map_err(Stop::from)
+            };
+            (answer, host.seam())
+        })
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `POST /v0/groups/{gid}/floor` (`Engine.grant_floor`, and the agent's
+    /// `grant_floor`): grant the floor of a moderated group to `holder`, or
+    /// release it. Either token; the agent's, only in a group it sees.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `not_moderated` or `not_permitted`, `501 not_ported`
+    /// once the grant passes them (the send path), or `500 internal`.
+    pub fn grant_floor(
+        &self,
+        caller: &Caller<'_>,
+        group_id: &str,
+        holder: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let shown = match caller {
+                Caller::Human(_) => Ok(true),
+                Caller::Agent => t.hidden_from_agent(Some(group_id)).map(|h| !h),
+                Caller::Restricted => t.visible_to_restricted(group_id),
+            };
+            let answer = match shown {
+                Err(e) => Err(Stop::Storage(StorageError::Backend(e.reason))),
+                Ok(false) => Err(Stop::Refused(ApiError::new(
+                    404,
+                    "not_found",
+                    "no such active group",
+                ))),
+                Ok(true) => {
+                    let origin = if matches!(caller, Caller::Human(_)) {
+                        "human"
+                    } else {
+                        "agent"
+                    };
+                    let mut f = FloorNode::new(&host);
+                    floor::grant(&mut f, group_id, holder, origin).map_err(Stop::from)
+                }
             };
             (answer, host.seam())
         })

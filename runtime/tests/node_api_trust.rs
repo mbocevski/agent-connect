@@ -120,17 +120,18 @@ fn digest(tables: &Value) -> String {
     ))
 }
 
+fn token(kind: &str) -> String {
+    b64(&Rng::for_test(&format!("node-api-trust/{kind}"))
+        .array::<32>()
+        .unwrap())
+}
+
 /// A copy of the fixture, its tokens made from the run's seed.
 fn open() -> (tempfile::TempDir, Native, String) {
     let dir = tempfile::tempdir().unwrap();
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
     }
-    let token = |kind: &str| {
-        b64(&Rng::for_test(&format!("node-api-trust/{kind}"))
-            .array::<32>()
-            .unwrap())
-    };
     let human = token("human");
     for (file, text) in [
         (HUMAN_TOKEN_FILE, human.clone()),
@@ -286,6 +287,16 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                     .map(|g| g.as_str().unwrap().to_owned())
                     .collect();
                 node.trust_revoke_introduced(&human, s("introducer"), &expect)
+            }
+            "floor" => {
+                let human_token = matches!(s("origin"), "human");
+                let presented = Presented::new(token(if human_token { "human" } else { "agent" }));
+                let access = Access {
+                    human: false,
+                    restricted: false,
+                };
+                let caller = node.admit(Some(&presented), access, peer).unwrap();
+                node.grant_floor(&caller, s("group_id"), a["holder"].as_str())
             }
             "introduce" => {
                 let asker = if s("origin") == "human" {
@@ -820,5 +831,38 @@ async fn a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off() {
         .transaction(|tx| tx.query("SELECT enabled FROM trust_rules WHERE name = 'door'", &[]))
         .unwrap();
     assert_eq!(enabled[0][0], SqlValue::Integer(0), "the rule is off");
+    node.stop().await;
+}
+
+/// A grant that passes every check is queued by the send path: it waits
+/// for that port, and nothing is kept. The fixture's group, which this
+/// daemon alone is in, moderated by a commit of its own first.
+#[tokio::test]
+async fn a_floor_grant_rolls_back_at_the_send_path() {
+    let (_dir, node, token, group) = opened_with_rules();
+    {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let raw = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        let mut g = client.load_group(&raw).unwrap().unwrap();
+        let mut policy = g.policy().unwrap();
+        policy.floor = agentconnect_core::policy::Floor::Moderated;
+        let out = g.set_policy(&client, &policy).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+    }
+    let (presented, _, peer) = human!(node, token);
+    let access = Access {
+        human: false,
+        restricted: false,
+    };
+    let caller = node.admit(Some(&presented), access, peer).unwrap();
+    rolls_back(&node, "send: porter2", || {
+        node.grant_floor(&caller, &group, None)
+    });
+    // And to a member that isn't one: refused before the send path.
+    let e = node
+        .grant_floor(&caller, &group, Some("ac:v0:nobody"))
+        .unwrap_err();
+    assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
     node.stop().await;
 }
