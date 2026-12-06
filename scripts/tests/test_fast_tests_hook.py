@@ -536,11 +536,38 @@ def test_a_failing_run_fails_the_push_and_shows_the_tests_output(
     assert f"fast-tests: failed (exit {status})" in result.stdout
 
 
+def test_without_flock_the_tests_run_all_the_same_and_the_hook_says_so(pushed: Pushed) -> None:
+    """As on macOS, here with a PATH that has everything the hook uses but flock."""
+    tools = pushed.tmp / "tools"
+    tools.mkdir()
+    for tool in ("bash", "sh", "git", "mktemp", "grep", "cat", "rm", "cut", "wc", "tr", "dirname"):
+        found = shutil.which(tool)
+        assert found is not None, tool
+        (tools / tool).symlink_to(found)
+    (tools / "just").symlink_to(pushed.tmp / "bin" / "just")
+    assert shutil.which("flock", path=str(tools)) is None
+    pushed.commit("c.txt", "c\n", "feat: c")
+    result = pushed.hook(PATH=str(tools))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pushed.tested()
+    assert "suite-lock: no flock on this machine; running without the lock" in result.stdout
+    assert "fast-tests: passed in " in result.stdout
+    assert not (pushed.tmp / "suite.lock.log").exists()
+
+
 def test_the_tests_run_under_the_suite_lock(pushed: Pushed) -> None:
     pushed.commit("c.txt", "c\n", "feat: c")
-    assert pushed.hook().returncode == 0
-    noted = (pushed.tmp / "suite.lock.log").read_text(encoding="utf-8")
-    assert "command=just test" in noted
+    result = pushed.hook()
+    assert result.returncode == 0
+    if shutil.which("flock") is not None:
+        noted = (pushed.tmp / "suite.lock.log").read_text(encoding="utf-8")
+        assert "command=just test" in noted
+    else:
+        # macOS: the wrapper runs the tests without the lock, notes nothing,
+        # and its line saying so is one the hook passes on.
+        assert "suite-lock: no flock on this machine; running without the lock" in result.stdout
+        assert not (pushed.tmp / "suite.lock.log").exists()
+    assert pushed.tested()
     text = HOOK.read_text(encoding="utf-8")
     assert '"$root/scripts/suite-lock.sh" just test' in text
     assert text.count("just test") == 2  # once in the header, once run
