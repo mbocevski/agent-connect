@@ -24,11 +24,10 @@ use agentconnect_core::{DbKey, SqliteStore};
 use crate::platform::{KeyStore, SqlCipherStorage, StorageError, private_file};
 use crate::store::schema;
 
-/// The MLS store's file in a data directory.
-pub const MLS_DB: &str = "mls.sqlite3";
-/// The runtime database's file in a data directory.
-pub const DAEMON_DB: &str = "daemon.sqlite3";
 pub use crate::identity::DB_KEY;
+/// The two databases' files in a data directory, as the browser names them
+/// in its VFS too.
+pub use crate::vfs_data_dir::{DAEMON_DB, MLS_DB};
 /// The daemon database's schema version this runtime reads and writes:
 /// `agentconnect.store.SCHEMA_VERSION` (`testdata/store-schema.json`).
 pub const DAEMON_SCHEMA_VERSION: i64 = schema::SCHEMA_VERSION;

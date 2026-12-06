@@ -1,7 +1,8 @@
 //! The browser's storage (ADR-011 phase 4a): both databases of a data
 //! directory, `daemon.sqlite3` and `mls.sqlite3`, as SQLCipher files in a
 //! SQLite VFS. In a browser that VFS is OPFS's SAH pool, which runs in a
-//! dedicated worker only ([`install_opfs`]). Node's tests use SQLite's
+//! dedicated worker only ([`OpfsStorage::install`]), which one worker or
+//! tab owns at a time. Node's tests use SQLite's
 //! memory VFS, whose file manager can only be reached unsafely, so there
 //! they cover the daemon database and the refusals, and the browser tests
 //! the rest.
@@ -11,7 +12,7 @@
 //! daemon schema made or migrated by `store::schema::prepare`, a file at a
 //! newer version refused untouched, and OpenMLS's migrations guarded by a
 //! copy. What differs is the VFS's: each database has one connection, held
-//! alone, with a rollback journal instead of WAL.
+//! alone, with a rollback journal instead of WAL, emptied at each commit.
 //!
 //! The databases open through the browser host
 //! ([`crate::host::BrowserHost::data_dir`]), once the keystore's writes are
@@ -19,21 +20,23 @@
 //! again: SQLCipher seeds its salts and IVs from it.
 
 use std::fmt::Display;
+use std::time::Duration;
 
-use agentconnect_core::db::DAEMON_DB_INFO;
-use agentconnect_core::{DbKey, SqliteStore, VfsFiles};
-use agentconnect_runtime::identity::DB_KEY;
-use agentconnect_runtime::platform::{KeyStore, SqlCipherStorage, StorageError};
-use agentconnect_runtime::store::schema;
+use agentconnect_core::clock::Clock as _;
+use agentconnect_runtime::platform::Timer as _;
+
+use agentconnect_core::VfsFiles;
+use agentconnect_runtime::platform::StorageError;
+pub use agentconnect_runtime::vfs_data_dir::{
+    DAEMON_DB, Found, MLS_DB, VfsDataDir as BrowserDataDir,
+};
+use agentconnect_runtime::vfs_data_dir::{begin_first_start, finish_first_start, survey};
 use sqlite_wasm_rs::vfs::VfsFilesManager;
 use sqlite_wasm_rs::vfs::transfer::DbTransfer;
 
-use crate::keystore::check_randomness;
-
-/// The MLS store's file, as natively.
-pub const MLS_DB: &str = "mls.sqlite3";
-/// The runtime database's file, as natively.
-pub const DAEMON_DB: &str = "daemon.sqlite3";
+use crate::browser::DateClock;
+use crate::keystore::{BrowserKeyStore, check_randomness};
+use crate::transport::BrowserTimer;
 /// The SQLite VFS of OPFS's SAH pool.
 pub const OPFS_VFS: &str = "opfs-sahpool";
 /// SQLite's memory VFS: nothing is kept (Node's tests).
@@ -83,67 +86,164 @@ where
     }
 }
 
-/// Installs OPFS's SAH pool VFS ([`OPFS_VFS`]) and returns its files. Only a
-/// dedicated worker has the synchronous access handles it needs; the pool
-/// holds them alone, so one worker owns the databases.
-///
-/// # Errors
-///
-/// [`StorageError::Backend`] outside a dedicated worker, or if OPFS refuses.
-pub async fn install_opfs()
--> Result<PoolFiles<sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil>, StorageError> {
-    let config = sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfgBuilder::new()
-        .vfs_name(OPFS_VFS)
-        .build();
-    let util = sqlite_wasm_vfs::sahpool::install::<sqlite_wasm_rs::WasmOsCallback>(&config, false)
-        .await
-        .map_err(backend)?;
-    Ok(PoolFiles(util))
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/js/storage.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = storageLock, catch)]
+    async fn storage_lock(
+        name: &str,
+        wait_ms: f64,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    #[wasm_bindgen(js_name = storagePersisted)]
+    async fn storage_persisted() -> wasm_bindgen::JsValue;
 }
 
-/// Both databases, open.
-pub struct BrowserDataDir {
-    /// The MLS store, for the core's client.
-    pub mls: SqliteStore,
-    /// The runtime's records.
-    pub daemon: SqlCipherStorage,
+/// Whether the browser has made this origin's storage persistent, so it
+/// isn't evicted under pressure. A worker can only ask: requesting it
+/// (`navigator.storage.persist()`) is the page's, since browsers offer it to
+/// a window only; `sdk/web` requests it for an app.
+pub async fn persisted() -> bool {
+    storage_persisted().await.is_truthy()
 }
 
-impl std::fmt::Debug for BrowserDataDir {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BrowserDataDir")
-    }
+/// The Web Lock that says which worker or tab owns the storage.
+pub const OWNER_LOCK: &str = "agentconnect-storage";
+
+/// How long a new owner waits for the owner lock, and then for the SAH
+/// pool's files, while a worker that held them is going away: Chromium lets
+/// them go about 2 s after the page ends a busy worker (spike B).
+const HANDLE_WAIT: Duration = Duration::from_secs(3);
+const HANDLE_RETRY: Duration = Duration::from_millis(50);
+
+/// The storage on OPFS, owned by this worker: the SAH pool's files, and the
+/// lock that keeps every other worker and tab out while they are open.
+pub struct OpfsStorage {
+    /// The pool's files.
+    pub files: PoolFiles<sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil>,
+    release: Option<js_sys::Function>,
 }
 
-impl BrowserDataDir {
-    /// Opens both databases in `vfs`, making whichever is missing, with the
-    /// database key in `keys`; `files` are that VFS's. The daemon database's
-    /// version is checked before anything is written to it. Use
-    /// [`crate::host::BrowserHost::data_dir`], which waits for the keystore.
+impl OpfsStorage {
+    /// Takes the owner lock and installs OPFS's SAH pool VFS
+    /// ([`OPFS_VFS`]). Only a dedicated worker has the synchronous access
+    /// handles the pool needs. A worker that held them and is still going
+    /// away is waited for, briefly, rather than its files taken for lost.
     ///
     /// # Errors
     ///
-    /// - [`StorageError::Backend`] if the randomness source is broken, the
-    ///   database key is missing, or SQLite or the VFS fails.
-    /// - [`StorageError::WrongKey`] if the key doesn't open a file.
-    /// - [`StorageError::UnknownSchema`] if `daemon.sqlite3` is newer than
-    ///   this runtime knows; it is left as it was.
-    pub(crate) fn open(
-        vfs: &str,
-        files: &dyn VfsFiles,
-        keys: &dyn KeyStore,
-    ) -> Result<Self, StorageError> {
-        check_randomness().map_err(backend)?;
-        let raw = keys.get(DB_KEY).map_err(backend)?.ok_or_else(|| {
-            StorageError::Backend("the database key is missing from the keystore".into())
-        })?;
-        let root = DbKey::from_bytes(&raw).map_err(backend)?;
-        let daemon = SqlCipherStorage::create_in(vfs, DAEMON_DB, &root.derive(DAEMON_DB_INFO))?;
-        schema::prepare(&daemon)?;
-        let mls = SqliteStore::open_in(vfs, MLS_DB, &root, files).map_err(|e| match e {
-            agentconnect_core::Error::StorageKey => StorageError::WrongKey,
-            other => backend(other),
-        })?;
-        Ok(Self { mls, daemon })
+    /// [`StorageError::Backend`] if another worker or tab owns the storage,
+    /// outside a dedicated worker, or if OPFS refuses.
+    pub async fn install() -> Result<Self, StorageError> {
+        let release = storage_lock(OWNER_LOCK, HANDLE_WAIT.as_secs_f64() * 1000.0)
+            .await
+            .map_err(|e| backend(js_text(&e)))?;
+        if release.is_null() {
+            return Err(StorageError::Backend(
+                "another worker or tab owns this member's storage".into(),
+            ));
+        }
+        let release: js_sys::Function = release.into();
+        let config = sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfgBuilder::new()
+            .vfs_name(OPFS_VFS)
+            .build();
+        let deadline = DateClock.now() + HANDLE_WAIT;
+        let util = loop {
+            match sqlite_wasm_vfs::sahpool::install::<sqlite_wasm_rs::WasmOsCallback>(
+                &config, false,
+            )
+            .await
+            {
+                Ok(util) => break util,
+                Err(sqlite_wasm_vfs::sahpool::OpfsSAHError::Opfs {
+                    operation: "acquire sync access handle",
+                    ..
+                }) => {
+                    if DateClock.now() >= deadline {
+                        let _ = release.call0(&wasm_bindgen::JsValue::NULL);
+                        return Err(StorageError::Backend(format!(
+                            "the storage's files are still held after {} s, by a worker or \
+                             tab that went away: try again",
+                            HANDLE_WAIT.as_secs()
+                        )));
+                    }
+                    BrowserTimer
+                        .sleep_until(DateClock.now() + HANDLE_RETRY)
+                        .await;
+                }
+                Err(e) => {
+                    let _ = release.call0(&wasm_bindgen::JsValue::NULL);
+                    return Err(backend(e));
+                }
+            }
+        };
+        Ok(Self {
+            files: PoolFiles(util),
+            release: Some(release),
+        })
     }
+
+    /// Lets the pool's files go, then the owner lock.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`] if the pool can't pause (a database is
+    /// still open); the lock is let go all the same.
+    pub fn release(mut self) -> Result<(), StorageError> {
+        let paused = self.files.0.pause().map_err(backend);
+        if let Some(release) = self.release.take() {
+            let _ = release.call0(&wasm_bindgen::JsValue::NULL);
+        }
+        paused
+    }
+}
+
+impl Drop for OpfsStorage {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = self.files.0.pause();
+            let _ = release.call0(&wasm_bindgen::JsValue::NULL);
+        }
+    }
+}
+
+fn js_text(e: &wasm_bindgen::JsValue) -> String {
+    e.as_string().unwrap_or_else(|| format!("{e:?}"))
+}
+
+/// A file's name in the browser's VFS: as it is.
+fn as_is(file: &str) -> String {
+    file.to_owned()
+}
+
+/// Opens a member's two databases in `vfs`, whose files are `files`, with
+/// the database key in `keys`, after checking the randomness source again
+/// (SQLCipher seeds its salts and IVs from it). What is found decides the
+/// open (`vfs_data_dir`): a new member's database key is made and flushed
+/// before its files are; lost state is refused before anything is made.
+/// Use [`crate::host::BrowserHost::data_dir`], which waits for the
+/// keystore first.
+///
+/// # Errors
+///
+/// - [`StorageError::Lost`] if part of the member's state is gone.
+/// - [`StorageError::WrongKey`], [`StorageError::UnknownSchema`]: as natively.
+/// - [`StorageError::Backend`] if the randomness source is broken, or the
+///   keystore, SQLite or the VFS fails.
+pub(crate) async fn open_member(
+    vfs: &str,
+    files: &dyn VfsFiles,
+    keys: &BrowserKeyStore,
+) -> Result<BrowserDataDir, StorageError> {
+    check_randomness().map_err(backend)?;
+    let found = survey(files, &as_is, keys)?;
+    if found == Found::Nothing {
+        // A first start: its key, marked as one, durable before any file.
+        begin_first_start(keys)?;
+        keys.flush().await.map_err(backend)?;
+    }
+    let dir = BrowserDataDir::open(vfs, files, &as_is, keys, found)?;
+    if matches!(found, Found::Nothing | Found::Unfinished) {
+        finish_first_start(keys)?;
+        keys.flush().await.map_err(backend)?;
+    }
+    Ok(dir)
 }

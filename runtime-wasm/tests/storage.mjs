@@ -39,4 +39,7 @@ assert.match(await wasm.storageRandomness(fresh(), true), /randomness source is 
 // WebAssembly that needs the browser's clock (time's wasm-bindgen feature).
 assert.equal(wasm.mlsStoreMigrates(), "migrated");
 
+// Node has no storage manager: nothing is persistent there.
+assert.equal(await wasm.storagePersisted(), false);
+
 console.log("storage: the daemon database is made, kept and refused as it should be");

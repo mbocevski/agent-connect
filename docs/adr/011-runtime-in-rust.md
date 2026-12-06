@@ -319,7 +319,11 @@ contract.
     rollback journal emptied at each commit, since the VFS has no shared
     memory for WAL. The
     databases open through the host's gate, after the randomness check
-    runs again. The crash test, eviction and one owner per database follow.
+    runs again. Part of a member's state gone (a database, or the database
+    key while its files remain) is lost state, refused before anything is
+    made in its place; storage evicted all at once looks like a new member,
+    which nothing inside the origin can tell apart. The crash test and one
+    owner per database follow.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.

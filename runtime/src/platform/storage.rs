@@ -40,6 +40,10 @@ pub enum StorageError {
         /// The version this runtime reads and writes.
         known: i64,
     },
+    /// Part of a data directory is gone, or its database key is: the member
+    /// can't go on, and rejoins (`vfs_data_dir`). Nothing was created.
+    #[error("lost state: {0}")]
+    Lost(String),
 }
 
 #[cfg(feature = "sqlite")]
