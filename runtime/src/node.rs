@@ -232,8 +232,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let instance = load_instance(keys, &identity, options.testing, clock.as_ref())?;
         let dir: &Path = &config.data_dir;
         load_db_key(keys, &[&dir.join(MLS_DB), &dir.join(DAEMON_DB)])?;
-        let DataDir { mls, daemon } = DataDir::open(dir, keys)?;
+        // Before the databases: a refused token file releases the lock as a
+        // failed database does.
         let tokens = Tokens::load(dir)?;
+        let DataDir { mls, daemon } = DataDir::open(dir, keys)?;
         // The client gets its own copy of the instance, from its secret, as
         // the Python's `open_core_client` makes it.
         let own = Instance::from_secret_bytes(&instance.to_secret_bytes()?)?;

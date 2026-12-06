@@ -32,7 +32,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// `500 internal`.
     pub fn trust_rules(&self, _human: &Human<'_>) -> Result<Json, ApiError> {
-        let rules = self.read(|tx| store::rules(tx))?;
+        let rules = self.api_tx(|tx| store::rules(tx))?;
         Ok(Json::Object(vec![(
             "rules".into(),
             Json::Array(rules.into_iter().map(rule_json).collect()),
@@ -45,7 +45,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// `404 not_found` for no such rule, or `500 internal`.
     pub fn trust_rule(&self, _human: &Human<'_>, name: &str) -> Result<Json, ApiError> {
-        self.read(|tx| store::rule(tx, name))?
+        self.api_tx(|tx| store::rule(tx, name))?
             .map(rule_json)
             .ok_or_else(|| ApiError::new(404, "not_found", "no such rule"))
     }

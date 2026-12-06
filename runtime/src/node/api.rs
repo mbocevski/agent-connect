@@ -13,7 +13,7 @@
 pub mod trust;
 
 use crate::errors::ApiError;
-use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::tokens::{Human, Presented};
 
 use super::Node;
@@ -56,10 +56,10 @@ fn refuse(status: u16, code: &str, message: &str) -> ApiError {
     ApiError::new(status, code, message)
 }
 
-/// An unexpected failure, as the Python's catch-all answers it: the reason
-/// stays in the daemon.
-pub(crate) fn internal(e: &StorageError) -> ApiError {
-    tracing::warn!(reason = %e, "api_internal");
+/// An unexpected failure, as the Python's catch-all answers it: its reason
+/// (a code, never an error's text) stays in the daemon's log.
+fn internal(reason: &str) -> ApiError {
+    tracing::warn!(reason, "api_internal");
     refuse(500, "internal", "internal error")
 }
 
@@ -128,14 +128,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// Run `f` on the daemon store, in one transaction: a route's read.
-    pub(crate) fn read<R>(
+    /// Run `f` in one transaction of the daemon store ([`Node::tx`], the
+    /// node's one transaction helper), a failure answered `500 internal`.
+    pub(crate) fn api_tx<R>(
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, ApiError> {
-        let databases = self
-            .databases()
-            .ok_or_else(|| internal(&StorageError::Backend("the node is stopped".into())))?;
-        databases.store().transaction(f).map_err(|e| internal(&e))
+        self.tx(f).map_err(|failure| internal(&failure.reason))
     }
 }

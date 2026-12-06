@@ -17,7 +17,7 @@ use std::time::Duration;
 use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::config::Config;
-use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, DataDirLock, MLS_DB};
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::Seeded;
 use agentconnect_runtime::node::api::{Access, Caller, Peer};
@@ -256,6 +256,12 @@ async fn the_trust_rules_routes_answer_as_the_python_does() {
     );
     drop(databases);
     node.stop().await;
+    // A route the store can't serve: 500, with nothing of the reason.
+    let stopped = node.trust_rules(&human).unwrap_err();
+    assert_eq!(
+        refusal(&stopped),
+        json!({"status": 500, "code": "internal", "message": "internal error"})
+    );
 }
 
 #[tokio::test]
@@ -298,6 +304,17 @@ async fn missing_token_files_are_made_private_and_a_readable_one_is_refused() {
         Err(NodeError::Tokens(e)) => assert!(e.to_string().contains(API_TOKEN_FILE), "{e}"),
         other => panic!("{other:?}"),
     }
+    // Refused, and the data directory released, as a failed database is.
+    assert!(!DataDirLock::probe(dir.path()).unwrap().0);
+    // And refused before the databases opened: with a wrong database key,
+    // the token file is what is refused.
+    let wrong = MemoryKeyStore::new();
+    wrong.put(DB_KEY, &Sha256::digest(b"another key")).unwrap();
+    assert!(matches!(
+        open(dir.path(), &wrong),
+        Err(NodeError::Tokens(_))
+    ));
+    assert!(!DataDirLock::probe(dir.path()).unwrap().0);
 }
 
 #[test]
