@@ -1212,12 +1212,10 @@ def _commit_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per 
         script.call(f"settle_recorded:{json.dumps(env)}")
 
     async def finish(env: Any, event: Any, *, from_relay: bool, path: str) -> None:
-        script.call(
-            f"finish:{json.dumps(env)}:{json.dumps(event, sort_keys=True)}:{from_relay}:{path}"
-        )
+        script.call(f"finish:{json.dumps(env)}:{json.dumps(event)}:{from_relay}:{path}")
 
     async def emit(group_id: str, etype: str, **data: Any) -> None:
-        script.call(f"emit:{group_id}:{etype}:{json.dumps(data, sort_keys=True)}")
+        script.call(f"emit:{group_id}:{etype}:{json.dumps(data)}")
 
     async def mark_out_of_sync(group_id: str, reason: str, *, cause: str) -> None:
         script.call(f"mark_out_of_sync:{group_id}:{reason}:{cause}")
@@ -1537,7 +1535,7 @@ def _frame_engine(script: _Script) -> Any:
         script.call(f"forget_secret:{name}")
 
     async def emit(group_id: Any, etype: str, **data: Any) -> None:
-        script.call(f"emit:{group_id}:{etype}:{json.dumps(data, sort_keys=True)}")
+        script.call(f"emit:{group_id}:{etype}:{json.dumps(data)}")
 
     def invite(invite_id: str) -> Any:
         script.call(f"invite:{invite_id}")
@@ -1717,7 +1715,7 @@ def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one s
         return case["floor_event"]
 
     async def notify(event: Any) -> None:
-        script.call(f"notify:{json.dumps(event, sort_keys=True)}")
+        script.call(f"notify:{json.dumps(event)}")
 
     def on_send_failed(meta: Any, code: str) -> None:
         script.call(f"sas_send_failed:{json.dumps(meta)}:{code}")
@@ -1726,7 +1724,7 @@ def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one s
         script.call(f"removal_failed:{group_id}:{identity}:{code}")
 
     async def emit(group_id: str, etype: str, **data: Any) -> None:
-        script.call(f"emit:{group_id}:{etype}:{json.dumps(data, sort_keys=True)}")
+        script.call(f"emit:{group_id}:{etype}:{json.dumps(data)}")
 
     e = types.SimpleNamespace(
         link=types.SimpleNamespace(wait_connected=wait_connected),

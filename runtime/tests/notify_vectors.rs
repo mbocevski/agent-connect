@@ -16,6 +16,7 @@ use agentconnect_runtime::delivery::{
 };
 use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::json_object;
 use agentconnect_runtime::notify::{Marks, Notifying, Row, Settled, Workers, notify_group, start};
 use agentconnect_runtime::platform::ManualTimer;
 use agentconnect_runtime::pyjson::{self, Json};
@@ -23,14 +24,11 @@ use serde_json::Value;
 
 #[path = "common/log_hygiene.rs"]
 mod log_hygiene;
+#[path = "common/ordered.rs"]
+mod ordered;
 
 fn json(value: &Value) -> Json {
     pyjson::loads(value.to_string().as_bytes(), 64).unwrap()
-}
-
-/// `json.dumps(value, sort_keys=True)`.
-fn sorted(value: &Value) -> String {
-    pyjson::dumps_sorted(&json(value))
 }
 
 fn py(group: Option<&str>) -> &str {
@@ -49,7 +47,7 @@ fn strings(v: &Value) -> Vec<String> {
 struct Fake<'a> {
     case: &'a Value,
     calls: Arc<Mutex<Vec<String>>>,
-    answers: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    answers: Arc<Mutex<HashMap<String, Vec<Json>>>>,
     handlers: Arc<Handlers<Arc<FakeClock>, Arc<ManualTimer>>>,
 }
 
@@ -57,7 +55,7 @@ struct Fake<'a> {
 /// and answering from its `on_event` answers ("raise": it raised).
 struct Recorder {
     calls: Arc<Mutex<Vec<String>>>,
-    answers: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    answers: Arc<Mutex<HashMap<String, Vec<Json>>>>,
 }
 
 impl Adapter for Recorder {
@@ -70,8 +68,8 @@ impl Adapter for Recorder {
     }
 
     fn on_event(&self, view: Option<&View>, event: &Event) -> Handover {
-        let shown = view.map_or_else(|| "None".to_owned(), sorted);
-        let data = pyjson::dumps_sorted(&event.data);
+        let shown = view.map_or_else(|| "None".to_owned(), pyjson::dumps);
+        let data = pyjson::dumps(&event.data);
         let line = format!(
             "on_event:a:{shown}:{}:{}:{data}:{}",
             event.kind,
@@ -82,7 +80,7 @@ impl Adapter for Recorder {
         let raised = {
             let mut answers = self.answers.lock().unwrap();
             match answers.get_mut("on_event") {
-                Some(queue) if !queue.is_empty() => queue.remove(0) == "raise",
+                Some(queue) if !queue.is_empty() => queue.remove(0) == Json::from("raise"),
                 _ => false,
             }
         };
@@ -99,13 +97,8 @@ impl Adapter for Recorder {
 }
 
 impl<'a> Fake<'a> {
-    fn new(case: &'a Value) -> Self {
-        let answers = case["answers"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_array().unwrap().clone()))
-            .collect();
+    fn new(case: &'a Value, ordered: &Json) -> Self {
+        let answers = ordered::answers(ordered);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let answers = Arc::new(Mutex::new(answers));
         let recorder: Arc<dyn Adapter> = Arc::new(Recorder {
@@ -136,23 +129,27 @@ impl<'a> Fake<'a> {
         Ok(())
     }
 
-    fn answer(&self, method: &str) -> Value {
+    fn answer(&self, method: &str) -> Json {
         let mut answers = self.answers.lock().unwrap();
         match answers.get_mut(method) {
             Some(queue) if !queue.is_empty() => queue.remove(0),
             _ => match method {
-                "names" => self.case["names"].clone(),
-                "view" => serde_json::json!({"group_id": "g"}),
-                "on_event" => "ok".into(),
-                "event_marked" => true.into(),
-                "settle" => 0.into(),
-                "unavailable" => Value::Null,
-                _ => serde_json::json!([]),
+                "names" => json(&self.case["names"]),
+                "view" => json_object! {"group_id": "g"},
+                "on_event" => Json::from("ok"),
+                "event_marked" => Json::Bool(true),
+                "settle" => Json::from(0_i64),
+                "unavailable" => Json::Null,
+                _ => Json::Array(Vec::new()),
             },
         }
     }
 
     fn ask(&self, line: String, method: &str) -> Result<Value, Failure> {
+        self.ask_json(line, method).map(|got| Value::from(&got))
+    }
+
+    fn ask_json(&self, line: String, method: &str) -> Result<Json, Failure> {
         self.call(line)?;
         Ok(self.answer(method))
     }
@@ -208,23 +205,24 @@ impl Notifying for Fake<'_> {
 
     fn unnotified_for(&self, group_id: Option<&str>, adapter: &str) -> Result<Vec<Row>, Failure> {
         let line = format!("unnotified_for:{}:{adapter}", py(group_id));
-        let rows = self.ask(line, "unnotified_for")?;
-        Ok(rows
-            .as_array()
-            .unwrap()
+        let rows = self.ask_json(line, "unnotified_for")?;
+        Ok(ordered::items(&rows)
             .iter()
-            .map(|r| Row {
-                event_id: r["event_id"].as_str().unwrap().into(),
-                kind: r["type"].as_str().unwrap().into(),
-                group_id: r["group_id"].as_str().map(Into::into),
-                data: json(&r["data"]),
+            .map(|r| {
+                let scalars = Value::from(r);
+                Row {
+                    event_id: scalars["event_id"].as_str().unwrap().into(),
+                    kind: scalars["type"].as_str().unwrap().into(),
+                    group_id: scalars["group_id"].as_str().map(Into::into),
+                    data: ordered::at(r, "data").clone(),
+                }
             })
             .collect())
     }
 
-    fn view(&self, group_id: &str) -> Result<Option<Value>, Failure> {
-        let got = self.ask(format!("view:{group_id}"), "view")?;
-        Ok(Some(got).filter(|g| !g.is_null()))
+    fn view(&self, group_id: &str) -> Result<Option<Json>, Failure> {
+        let got = self.ask_json(format!("view:{group_id}"), "view")?;
+        Ok(Some(got).filter(|g| *g != Json::Null))
     }
 
     fn handlers(&self, adapter: &str) -> Option<&Handlers<Arc<FakeClock>, Arc<ManualTimer>>> {
@@ -288,12 +286,15 @@ async fn events_are_handed_over_as_the_python_hands_them_over() {
         env!("CARGO_MANIFEST_DIR"),
         "/../testdata/runtime-notify.json"
     );
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (v, ordered) = ordered::load(path);
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() > 200);
     let (mut failed, mut workers) = (0, 0);
-    for case in cases {
-        let fake = Fake::new(case);
+    for (case, ordered) in cases
+        .iter()
+        .zip(ordered::items(ordered::at(&ordered, "cases")))
+    {
+        let fake = Fake::new(case, ordered);
         let want = &case["want"];
         let result = if case["run"] == "start" {
             let mut settled = settled_of(&case["settled"]);

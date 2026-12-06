@@ -118,8 +118,8 @@ impl FrameHost for Host<'_> {
         Ok(())
     }
 
-    fn emit<'a>(&'a self, kind: &'a str, data: Value) -> BoxFuture<'a, Result<(), Stop>> {
-        let data = pyjson::dumps_sorted(&loads(&data.to_string()));
+    fn emit<'a>(&'a self, kind: &'a str, data: Json) -> BoxFuture<'a, Result<(), Stop>> {
+        let data = pyjson::dumps(&data);
         self.done(format!("emit:None:{kind}:{data}"))
     }
 

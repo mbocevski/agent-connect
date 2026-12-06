@@ -10,6 +10,7 @@ use std::path::Path;
 
 use agentconnect_runtime::held::{self, Held, Holding};
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::json_object;
 use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::{Value, json};
 
@@ -66,8 +67,8 @@ impl Holding for Engine<'_> {
 
     fn in_transaction(
         &self,
-        body: &mut dyn FnMut() -> Result<Vec<Value>, Failure>,
-    ) -> Result<Vec<Value>, Failure> {
+        body: &mut dyn FnMut() -> Result<Vec<Json>, Failure>,
+    ) -> Result<Vec<Json>, Failure> {
         self.calls.borrow_mut().push("tx".into());
         let saved = (self.status.borrow().clone(), self.inbox.borrow().clone());
         match body() {
@@ -136,7 +137,7 @@ impl Holding for Engine<'_> {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, Failure> {
+    ) -> Result<Option<Json>, Failure> {
         // Unsorted: the event's text keeps the Python's key order.
         self.call(format!(
             "record:{group_id}:{kind}:{cause}:{}",
@@ -145,19 +146,19 @@ impl Holding for Engine<'_> {
         if self.listed("known_events", cause) {
             return Ok(None);
         }
-        Ok(Some(json!({"kind": kind, "cause": cause})))
+        Ok(Some(json_object! {"kind": kind, "cause": cause}))
     }
 
     fn wake(&self) {
         self.calls.borrow_mut().push("wake".into());
     }
 
-    fn notify<'a>(&'a self, event: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        let result = self.call(format!(
-            "notify:{}:{}",
-            event["kind"].as_str().unwrap(),
-            event["cause"].as_str().unwrap()
-        ));
+    fn notify<'a>(&'a self, event: &'a Json) -> BoxFuture<'a, Result<(), Failure>> {
+        let text = |key: &str| match event.get(key) {
+            Some(Json::String(s)) => s.clone(),
+            other => panic!("{key}: {other:?}"),
+        };
+        let result = self.call(format!("notify:{}:{}", text("kind"), text("cause")));
         Box::pin(async move { result })
     }
 }

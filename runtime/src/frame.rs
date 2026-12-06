@@ -15,9 +15,8 @@
 //! What it asks of the rest of the runtime is [`FrameHost`]; this is their
 //! order, pinned by `testdata/runtime-send-frame.json`.
 
-use serde_json::{Value, json};
-
 use crate::commit::Refusal;
+use crate::json_object;
 use crate::outbox::{PAUSE_RELAY_ERRORS, Refused, WAIT_RELAY_ERRORS, retryable};
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
@@ -69,7 +68,7 @@ pub trait FrameHost: Sync {
     fn forget_secret(&self, name: &str) -> Result<(), Stop>;
 
     /// Emit an event about no group.
-    fn emit<'a>(&'a self, kind: &'a str, data: Value) -> BoxFuture<'a, Result<(), Stop>>;
+    fn emit<'a>(&'a self, kind: &'a str, data: Json) -> BoxFuture<'a, Result<(), Stop>>;
 
     /// The invite `invite_id`.
     ///
@@ -195,7 +194,7 @@ pub async fn run_frame<H: FrameHost + ?Sized>(host: &H, row: &OutboxRow) -> Resu
             host.forget_secret(&format!("join/{invite_id}"))?;
             host.emit(
                 "join_failed",
-                json!({"invite_id": invite_id, "reason": code}),
+                json_object! {"invite_id": invite_id, "reason": code},
             )
             .await?;
         }

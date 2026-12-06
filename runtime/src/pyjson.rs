@@ -54,6 +54,46 @@ impl Json {
     }
 }
 
+impl From<&str> for Json {
+    fn from(s: &str) -> Self {
+        Json::String(s.to_owned())
+    }
+}
+
+impl From<String> for Json {
+    fn from(s: String) -> Self {
+        Json::String(s)
+    }
+}
+
+impl From<bool> for Json {
+    fn from(b: bool) -> Self {
+        Json::Bool(b)
+    }
+}
+
+impl From<i64> for Json {
+    fn from(n: i64) -> Self {
+        Json::Number(n.into())
+    }
+}
+
+impl From<u64> for Json {
+    fn from(n: u64) -> Self {
+        Json::Number(n.into())
+    }
+}
+
+/// An object with its members in the order written, as a Python dict literal
+/// or `dict(a=.., b=..)` holds them: `json_object! { "kind": "x", "n": 1 }`. A value
+/// is anything that is `Into<Json>`.
+#[macro_export]
+macro_rules! json_object {
+    ($($key:literal : $value:expr),* $(,)?) => {
+        $crate::pyjson::Json::Object(vec![$(($key.to_owned(), $crate::pyjson::Json::from($value))),*])
+    };
+}
+
 impl From<&Value> for Json {
     /// The value as this module holds it (an object's keys in `serde_json`'s
     /// order, which is sorted).

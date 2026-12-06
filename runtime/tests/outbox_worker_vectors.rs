@@ -42,6 +42,8 @@ fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
 
 struct Host<'a> {
     case: &'a Value,
+    /// The event a floor grant's taking back answers, in the order the vector has it.
+    floor_event: Json,
     calls: Mutex<Vec<String>>,
     outcomes: Mutex<std::vec::IntoIter<Value>>,
 }
@@ -66,11 +68,6 @@ impl Host<'_> {
             _ => Ok(Ran::Failed(code.into())),
         })
     }
-}
-
-/// `json.dumps(value, sort_keys=True)`.
-fn dumps_sorted(v: &Value) -> String {
-    pyjson::dumps_sorted(&pyjson::loads(v.to_string().as_bytes(), 64).unwrap())
 }
 
 impl WorkerHost for Host<'_> {
@@ -135,13 +132,13 @@ impl WorkerHost for Host<'_> {
         seq: i64,
         state: &str,
         unsent: Option<(&str, &str)>,
-    ) -> Result<Option<Value>, Stop> {
+    ) -> Result<Option<Json>, Stop> {
         self.call("tx".into());
         self.call(format!("update_outbox:{seq}:None:{state}"));
         let mut event = None;
         if let Some((group_id, msg_id)) = unsent {
             self.call(format!("floor_unsent:{group_id}:{msg_id}"));
-            event = Some(self.case["floor_event"].clone()).filter(|e| !e.is_null());
+            event = Some(self.floor_event.clone()).filter(|e| *e != Json::Null);
         }
         self.call("tx_end".into());
         Ok(event)
@@ -151,8 +148,8 @@ impl WorkerHost for Host<'_> {
         panic!("the vectors' rows are all readable");
     }
 
-    fn notify(&self, event: Value) -> BoxFuture<'_, Result<(), Stop>> {
-        self.call(format!("notify:{}", dumps_sorted(&event)));
+    fn notify(&self, event: Json) -> BoxFuture<'_, Result<(), Stop>> {
+        self.call(format!("notify:{}", pyjson::dumps(&event)));
         ready(Ok(()))
     }
 
@@ -169,9 +166,9 @@ impl WorkerHost for Host<'_> {
         &'a self,
         group_id: &'a str,
         kind: &'a str,
-        data: Value,
+        data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        self.call(format!("emit:{group_id}:{kind}:{}", dumps_sorted(&data)));
+        self.call(format!("emit:{group_id}:{kind}:{}", pyjson::dumps(&data)));
         ready(Ok(()))
     }
 
@@ -230,12 +227,22 @@ impl Sched for Scripted<'_> {
 fn the_workers_turns_are_the_pythons() {
     let text = std::fs::read_to_string(testdata("runtime-outbox-worker.json")).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
+    let ordered = pyjson::loads(text.as_bytes(), 64).unwrap();
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 300);
     for (i, c) in cases.iter().enumerate() {
         let case = &c["case"];
+        let Some(Json::Array(ordered_cases)) = ordered.get("cases") else {
+            panic!("cases")
+        };
+        let floor_event = ordered_cases[i]
+            .get("case")
+            .and_then(|c| c.get("floor_event"))
+            .cloned()
+            .unwrap_or(Json::Null);
         let host = Host {
             case,
+            floor_event,
             calls: Mutex::default(),
             outcomes: Mutex::new(case["outcomes"].as_array().unwrap().clone().into_iter()),
         };
@@ -358,20 +365,20 @@ fn a_turn_fails_an_unreadable_row_or_reports_the_failure() {
             _: i64,
             _: &str,
             _: Option<(&str, &str)>,
-        ) -> Result<Option<Value>, Stop> {
+        ) -> Result<Option<Json>, Stop> {
             unreachable!()
         }
         fn fail_unreadable(&self) -> Result<Option<i64>, StorageError> {
             Ok(self.unreadable.lock().unwrap().take())
         }
-        fn notify(&self, _: Value) -> BoxFuture<'_, Result<(), Stop>> {
+        fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
             unreachable!()
         }
         fn sas_send_failed(&self, _: &Json, _: &str) {}
         fn removal_failed(&self, _: &str, _: &str, _: &str) -> Result<(), Stop> {
             unreachable!()
         }
-        fn emit<'a>(&'a self, _: &'a str, _: &'a str, _: Value) -> BoxFuture<'a, Result<(), Stop>> {
+        fn emit<'a>(&'a self, _: &'a str, _: &'a str, _: Json) -> BoxFuture<'a, Result<(), Stop>> {
             unreachable!()
         }
         fn pulse(&self) {

@@ -100,7 +100,7 @@ impl Notifying for Fake {
             })
             .collect())
     }
-    fn view(&self, _: &str) -> Result<Option<Value>, Failure> {
+    fn view(&self, _: &str) -> Result<Option<Json>, Failure> {
         ok(None)
     }
     fn handlers(&self, _: &str) -> Option<&Handlers<Arc<FakeClock>, Arc<ManualTimer>>> {

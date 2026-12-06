@@ -19,7 +19,6 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::store::{Store, kv};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const NOW: i64 = 1_800_000_000;
@@ -98,10 +97,10 @@ impl IntroductionsHost for Racing {
         _: &str,
         _: &str,
         _: &Json,
-    ) -> Result<Option<Value>, StorageError> {
+    ) -> Result<Option<Json>, StorageError> {
         unreachable!("introduce records no event")
     }
-    fn notify_soon(&self, _: Vec<Value>) {}
+    fn notify_soon(&self, _: Vec<Json>) {}
     fn refuse_if_ending(&self, _: &str) -> Result<(), ApiError> {
         Ok(())
     }

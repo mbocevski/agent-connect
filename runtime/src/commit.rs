@@ -31,9 +31,8 @@
 //! What it asks of the rest of the runtime is [`CommitHost`]; this is their
 //! order, pinned by `testdata/runtime-send-commit.json`.
 
-use serde_json::{Value, json};
-
 use crate::envelope::journal_key;
+use crate::json_object;
 use crate::outbox::{MAX_COMMIT_ATTEMPTS, PAUSE_RELAY_ERRORS, Refused, retryable};
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
@@ -273,7 +272,7 @@ pub trait CommitHost: Sync {
         msg_id: &str,
         key: &str,
         env: &Json,
-    ) -> Result<Value, CoreError>;
+    ) -> Result<Json, CoreError>;
 
     // -- the rest of the runtime ----------------------------------------------
 
@@ -299,7 +298,7 @@ pub trait CommitHost: Sync {
         &'a self,
         group_id: &'a str,
         kind: &'a str,
-        data: Value,
+        data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>>;
 
     /// Mark the group out of sync (`Engine.mark_out_of_sync`).
@@ -330,7 +329,7 @@ pub trait CommitHost: Sync {
     fn settle_recorded<'a>(&'a self, env: &'a Json) -> BoxFuture<'a, Result<(), Stop>>;
 
     /// Finish a confirmed own commit's group event (`_finish`).
-    fn finish<'a>(&'a self, env: &'a Json, summary: Value) -> BoxFuture<'a, Result<(), Stop>>;
+    fn finish<'a>(&'a self, env: &'a Json, summary: Json) -> BoxFuture<'a, Result<(), Stop>>;
 
     /// An approved knock's Add failed.
     ///
@@ -535,9 +534,7 @@ async fn confirm_own<H: CommitHost + ?Sized>(
     let key = journal_key(host.mailbox(), &msg_id);
     match host.confirm_pending_commit(group_id, &msg_id, &key, env) {
         Ok(mut summary) => {
-            if let Value::Object(m) = &mut summary {
-                m.insert("type".into(), json!("own_commit_confirmed"));
-            }
+            set(&mut summary, "type", Json::from("own_commit_confirmed"));
             host.finish(env, summary).await?;
             Ok(true)
         }
@@ -582,7 +579,7 @@ async fn report_refused_delivery<H: CommitHost + ?Sized>(
     host.emit(
         &group_id,
         "relay_misbehaviour",
-        json!({"cause": cause, "reason": "refused_delivered_commit", "code": code}),
+        json_object! {"cause": cause, "reason": "refused_delivered_commit", "code": code},
     )
     .await
 }

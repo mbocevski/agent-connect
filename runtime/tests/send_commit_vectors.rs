@@ -24,6 +24,9 @@ use agentconnect_runtime::store::invites::Approval;
 use agentconnect_runtime::store::outbox::{OutboxRow, STORED_DEPTH};
 use serde_json::{Value, json};
 
+#[path = "common/ordered.rs"]
+mod ordered;
+
 const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
 const MAILBOX: &str = "mbox-self";
 
@@ -35,11 +38,6 @@ fn testdata(name: &str) -> PathBuf {
 
 fn loads(text: &str) -> Json {
     pyjson::loads(text.as_bytes(), STORED_DEPTH).unwrap()
-}
-
-/// `json.dumps(value)` of a serde value, keys sorted (as `sort_keys=True`).
-fn dumps_sorted(v: &Value) -> String {
-    pyjson::dumps_sorted(&loads(&v.to_string()))
 }
 
 fn py(b: bool) -> &'static str {
@@ -90,6 +88,8 @@ fn core(answer: &Value) -> Result<bool, CoreError> {
 
 struct Host<'a> {
     case: &'a Value,
+    /// The case as the file orders it (`null` for a case made here).
+    ordered: Json,
     calls: Mutex<Vec<String>>,
     taken: Mutex<BTreeMap<&'static str, usize>>,
     kv: Mutex<BTreeMap<String, String>>,
@@ -113,6 +113,19 @@ impl Host<'_> {
         let answer = answers[(*i).min(answers.len() - 1)].clone();
         *i += 1;
         answer
+    }
+
+    /// [`Host::next`] with the answer's keys in the file's order.
+    fn next_json(&self, key: &'static str) -> Json {
+        let i = self.taken.lock().unwrap().get(key).copied().unwrap_or(0);
+        let answer = self.next(key);
+        match &self.ordered {
+            Json::Null => Json::from(&answer),
+            ordered => {
+                let answers = ordered::items(ordered::at(ordered, key));
+                answers[i.min(answers.len() - 1)].clone()
+            }
+        }
     }
 
     fn done<'a>(&'a self, text: String) -> BoxFuture<'a, Result<(), Stop>> {
@@ -324,15 +337,18 @@ impl CommitHost for Host<'_> {
         msg_id: &str,
         key: &str,
         _env: &Json,
-    ) -> Result<Value, CoreError> {
-        let answer = self.next("confirm");
+    ) -> Result<Json, CoreError> {
+        let answer = self.next_json("confirm");
         self.call(format!(
             "confirm_pending_commit:{group_id}:{msg_id}:{key}:{}",
-            py_answer(&answer)
+            py_answer(&Value::from(&answer))
         ));
         match answer {
-            Value::Object(_) => Ok(answer),
-            other => Err(core(&other).map_or_else(|e| e, |_| CoreError::Other(String::new()))),
+            Json::Object(_) => Ok(answer),
+            other => {
+                Err(core(&Value::from(&other))
+                    .map_or_else(|e| e, |_| CoreError::Other(String::new())))
+            }
         }
     }
 
@@ -373,9 +389,9 @@ impl CommitHost for Host<'_> {
         &'a self,
         group_id: &'a str,
         kind: &'a str,
-        data: Value,
+        data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        self.done(format!("emit:{group_id}:{kind}:{}", dumps_sorted(&data)))
+        self.done(format!("emit:{group_id}:{kind}:{}", pyjson::dumps(&data)))
     }
 
     fn mark_out_of_sync<'a>(
@@ -415,11 +431,11 @@ impl CommitHost for Host<'_> {
         self.done(format!("settle_recorded:{}", pyjson::dumps(env)))
     }
 
-    fn finish<'a>(&'a self, env: &'a Json, summary: Value) -> BoxFuture<'a, Result<(), Stop>> {
+    fn finish<'a>(&'a self, env: &'a Json, summary: Json) -> BoxFuture<'a, Result<(), Stop>> {
         self.done(format!(
             "finish:{}:{}:False:confirm",
             pyjson::dumps(env),
-            dumps_sorted(&summary)
+            pyjson::dumps(&summary)
         ))
     }
 
@@ -515,17 +531,23 @@ fn python_ended(v: &Value) -> Value {
 }
 
 fn cases() -> Vec<Value> {
-    let text = std::fs::read_to_string(testdata("runtime-send-commit.json")).unwrap();
-    let v: Value = serde_json::from_str(&text).unwrap();
+    let (v, _) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
     v["cases"].as_array().unwrap().clone()
+}
+
+fn ordered_cases() -> Vec<Json> {
+    let (_, ordered) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
+    ordered::items(ordered::at(&ordered, "cases")).to_vec()
 }
 
 #[test]
 fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
     let cases = cases();
+    let ordered_cases = ordered_cases();
     assert!(cases.len() >= 200);
     for (i, c) in cases.iter().enumerate() {
         let case = &c["case"];
+        let ordered = ordered::at(&ordered_cases[i], "case").clone();
         let mut scheduler = Scheduler::new(Box::new(|| 0.5));
         for r in case["refusals"].as_array().unwrap() {
             for _ in 0..r[1].as_i64().unwrap() {
@@ -540,6 +562,7 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             .collect();
         let host = Host {
             case,
+            ordered,
             calls: Mutex::default(),
             taken: Mutex::default(),
             kv: Mutex::new(kv),
@@ -660,6 +683,7 @@ fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
         .collect();
     let host = Host {
         case,
+        ordered: Json::Null,
         calls: Mutex::default(),
         taken: Mutex::default(),
         kv: Mutex::new(kv),

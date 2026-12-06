@@ -23,8 +23,6 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use serde_json::Value;
-
 use agentconnect_core::clock::Clock;
 
 use crate::backoff::Backoff;
@@ -122,7 +120,7 @@ pub trait Notifying: Marks + Sync {
     /// # Errors
     ///
     /// The store's failure.
-    fn view(&self, group_id: &str) -> Result<Option<Value>, Failure>;
+    fn view(&self, group_id: &str) -> Result<Option<Json>, Failure>;
 
     /// The boundary to `adapter`, if this runtime runs it: an event reaches
     /// an adapter only through it ([`Handlers::hand_over_event`], with the

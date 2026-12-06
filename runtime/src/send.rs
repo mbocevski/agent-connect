@@ -84,7 +84,7 @@ pub trait SealTx {
         group_id: &str,
         payload: &mut Json,
         epoch: u64,
-    ) -> Result<Option<Value>, Stop>;
+    ) -> Result<Option<Json>, Stop>;
 
     /// A beacon's body is filled as it is sealed (`Freshness.seal`).
     fn freshness_seal(&mut self, inner: &mut Json, epoch: u64);
@@ -107,7 +107,7 @@ pub trait SealTx {
 
 /// The body of the transaction [`AppHost::seal_tx`] runs: the event to
 /// tell, if any.
-pub type SealSteps<'a> = dyn FnMut(&mut dyn SealTx) -> Result<Option<Value>, Stop> + Send + 'a;
+pub type SealSteps<'a> = dyn FnMut(&mut dyn SealTx) -> Result<Option<Json>, Stop> + Send + 'a;
 
 /// What [`run_app`] asks of the rest of the runtime.
 pub trait AppHost: Sync {
@@ -160,10 +160,10 @@ pub trait AppHost: Sync {
     /// # Errors
     ///
     /// What `f` returned, or the store's.
-    fn seal_tx(&self, f: &mut SealSteps<'_>) -> Result<Option<Value>, Stop>;
+    fn seal_tx(&self, f: &mut SealSteps<'_>) -> Result<Option<Json>, Stop>;
 
     /// Tell the event the floor gave (`Engine._notify`).
-    fn notify(&self, event: Value) -> BoxFuture<'_, Result<(), Stop>>;
+    fn notify(&self, event: Json) -> BoxFuture<'_, Result<(), Stop>>;
 
     /// Send `frame` to the relay and wait for its answer: `Ok(Err(code))`
     /// is a refusal (`RelayError`).
@@ -954,7 +954,7 @@ pub trait QueueTx {
         payload: &Json,
         size: usize,
         cleared: &Cleared,
-    ) -> Result<Vec<Value>, Stop>;
+    ) -> Result<Vec<Json>, Stop>;
 
     /// Queue an outbox row (`_enqueue`).
     ///
@@ -979,7 +979,7 @@ pub trait QueueTx {
 
 /// The body of the transaction [`QueueHost::record`] runs: the events to
 /// tell.
-pub type RecordSteps<'a> = dyn FnMut(&mut dyn QueueTx) -> Result<Vec<Value>, Stop> + Send + 'a;
+pub type RecordSteps<'a> = dyn FnMut(&mut dyn QueueTx) -> Result<Vec<Json>, Stop> + Send + 'a;
 
 /// What [`queue_message`] asks of the rest of the runtime.
 pub trait QueueHost {
@@ -1055,10 +1055,10 @@ pub trait QueueHost {
     /// # Errors
     ///
     /// What `f` returned, or the store's.
-    fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Value>, Stop>;
+    fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Json>, Stop>;
 
     /// Tell `events` once the caller has its answer (`_notify_soon`).
-    fn notify_soon(&self, events: Vec<Value>);
+    fn notify_soon(&self, events: Vec<Json>);
 
     /// The human resumed the group: the loop guard starts again.
     ///

@@ -27,11 +27,6 @@ fn json(value: &Value) -> Json {
     pyjson::loads(value.to_string().as_bytes(), 64).unwrap()
 }
 
-/// `json.dumps(value, sort_keys=True)`.
-fn sorted(value: &Value) -> String {
-    pyjson::dumps_sorted(&json(value))
-}
-
 /// `json.dumps(names)`.
 fn names(names: &[String]) -> String {
     pyjson::dumps(&Json::Array(
@@ -236,13 +231,13 @@ impl Host for Fake<'_> {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, Failure> {
+    ) -> Result<Option<Json>, Failure> {
         self.calls.lock().unwrap().push("tx".into());
         self.call(format!("kv_set:{key}:{text}"))?;
-        let data = pyjson::dumps_sorted(data);
-        let event = self.ask(format!("record:{group}:{kind}:{cause}:{data}"), "record")?;
+        let data = pyjson::dumps(data);
+        let event = self.ask_json(format!("record:{group}:{kind}:{cause}:{data}"), "record")?;
         self.calls.lock().unwrap().push("commit".into());
-        Ok(Some(event).filter(|e| !e.is_null()))
+        Ok(Some(event).filter(|e| *e != Json::Null))
     }
 
     fn drop_ending(
@@ -293,9 +288,9 @@ impl Host for Fake<'_> {
         Ok(self.ask(line, "ending")?.as_bool().unwrap())
     }
 
-    fn view(&self, group: &str) -> Result<Option<Value>, Failure> {
-        let got = self.ask(format!("view:{group}"), "view")?;
-        Ok(Some(got).filter(|g| !g.is_null()))
+    fn view(&self, group: &str) -> Result<Option<Json>, Failure> {
+        let got = self.ask_json(format!("view:{group}"), "view")?;
+        Ok(Some(got).filter(|g| *g != Json::Null))
     }
 
     fn member(&self, group: &str, identity: &str) -> Result<Option<Member>, Failure> {
@@ -337,20 +332,20 @@ impl Host for Fake<'_> {
     }
 
     fn triggered_adapter(&self, group: &str, delivery: &Json) -> Result<Option<String>, Failure> {
-        let line = format!("triggered:{group}:{}", pyjson::dumps_sorted(delivery));
+        let line = format!("triggered:{group}:{}", pyjson::dumps(delivery));
         Ok(self.ask(line, "triggered")?.as_str().map(Into::into))
     }
 
     fn hand_over<'a>(
         &'a self,
         adapter: &'a str,
-        view: &'a Value,
+        view: &'a Json,
         delivery: &'a Json,
     ) -> BoxFuture<'a, Handed> {
         Box::pin(async move {
             let line = format!(
                 "deliver:{adapter}:{}:{}",
-                sorted(view),
+                pyjson::dumps(view),
                 pyjson::dumps(delivery)
             );
             self.calls.lock().unwrap().push(line);
@@ -387,18 +382,23 @@ impl Host for Fake<'_> {
         group: &'a str,
         kind: &'a str,
         cause: &'a str,
-        mut data: Value,
+        data: Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        data["cause"] = cause.into();
-        Box::pin(async move { self.call(format!("emit:{group}:{kind}:{}", sorted(&data))) })
+        // The Python's call passes the cause first.
+        let mut members = vec![("cause".to_owned(), Json::from(cause))];
+        if let Json::Object(rest) = data {
+            members.extend(rest);
+        }
+        let data = pyjson::dumps(&Json::Object(members));
+        Box::pin(async move { self.call(format!("emit:{group}:{kind}:{data}")) })
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move { self.call(format!("ack:{msg_id}")) })
     }
 
-    fn notify(&self, events: Vec<Value>) {
-        let line = format!("notify:{}", sorted(&Value::Array(events)));
+    fn notify(&self, events: Vec<Json>) {
+        let line = format!("notify:{}", pyjson::dumps(&Json::Array(events)));
         self.calls.lock().unwrap().push(line);
     }
 

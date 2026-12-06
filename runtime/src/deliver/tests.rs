@@ -115,7 +115,7 @@ impl Host for Fake {
         _: &str,
         _: &str,
         _: &Json,
-    ) -> Result<Option<Value>, Failure> {
+    ) -> Result<Option<Json>, Failure> {
         ok(None)
     }
     fn drop_ending(
@@ -147,8 +147,8 @@ impl Host for Fake {
     fn ending(&self, _: &str, _: &str, _: &str) -> Result<bool, Failure> {
         ok(false)
     }
-    fn view(&self, _: &str) -> Result<Option<Value>, Failure> {
-        ok(Some(Value::Null))
+    fn view(&self, _: &str) -> Result<Option<Json>, Failure> {
+        ok(Some(Json::Null))
     }
     fn member(&self, _: &str, _: &str) -> Result<Option<Member>, Failure> {
         ok(None)
@@ -165,7 +165,7 @@ impl Host for Fake {
     fn triggered_adapter(&self, _: &str, _: &Json) -> Result<Option<String>, Failure> {
         ok(None)
     }
-    fn hand_over<'a>(&'a self, _: &'a str, _: &'a Value, _: &'a Json) -> BoxFuture<'a, Handed> {
+    fn hand_over<'a>(&'a self, _: &'a str, _: &'a Json, _: &'a Json) -> BoxFuture<'a, Handed> {
         let handed = self
             .handed
             .lock()
@@ -183,14 +183,14 @@ impl Host for Fake {
         _: &'a str,
         _: &'a str,
         _: &'a str,
-        _: Value,
+        _: Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async { ok(()) })
     }
     fn ack<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async { ok(()) })
     }
-    fn notify(&self, _: Vec<Value>) {}
+    fn notify(&self, _: Vec<Json>) {}
     fn pulse(&self) {}
     fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()> {
         self.sleeps.lock().unwrap().push(delay);
