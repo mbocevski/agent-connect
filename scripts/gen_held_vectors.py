@@ -513,6 +513,14 @@ def _story_tasks(s: RoutesScenario) -> None:
     s.hold_in(G1, "ac:v0:bob", "t-5", _task("T1", "completed"), 14)
     s.reject(s.hold_id(G1, "in", "t-3"))
     s.listing()
+    # Two tasks of one sender: approving the first's first update leaves
+    # the second's updates held.
+    s.hold_in(G1, "ac:v0:alice", "u-1", _task("T2", "working"), 16)
+    s.hold_in(G1, "ac:v0:alice", "u-2", _task("T3", "working"), 17)
+    s.hold_in(G1, "ac:v0:alice", "u-3", _task("T3", "completed"), 18)
+    s.hold_in(G1, "ac:v0:alice", "u-4", _task("T2", "completed"), 19)
+    s.approve(s.hold_id(G1, "in", "u-1"))
+    s.listing()
     s.hold_in(G2, "ac:v0:alice", "g2", _msg("x"), 15)
     s.world["groups"][G2] = "closed"
     s.approve(s.hold_id(G2, "in", "g2"))
