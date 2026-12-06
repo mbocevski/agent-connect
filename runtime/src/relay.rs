@@ -4,11 +4,13 @@
 //!
 //! [`RelayLink`] keeps one authenticated WebSocket up until it is stopped,
 //! reconnecting on the [`Backoff`] through the [`Timer`] seam. Frames it
-//! receives go to the engine over a bounded channel, in order. While the
-//! channel is full the link stops reading the socket until the engine takes
-//! a frame, so a slow engine slows the relay's delivery instead of growing
-//! memory (the relay keeps what it hasn't delivered); answers to requests
-//! wait with it. Each frame carries
+//! receives go to the engine over a channel ([`frame_channel`]) bounded by
+//! count ([`FRAME_QUEUE`] frames) and by bytes ([`FRAME_QUEUE_BYTES`] of frame
+//! text), in order. While either bound is reached the link stops reading the
+//! socket until the engine takes a frame, so a slow engine slows the relay's
+//! delivery instead of growing memory (the relay keeps what it hasn't
+//! delivered); answers to requests wait with it. A frame longer than
+//! [`MAX_FRAME`] is dropped unread by the engine. Each frame carries
 //! [`DRAIN_KEY`] (was it queued at the relay before this connection), and
 //! the relay's `drained` becomes a [`CAUGHT_UP`] frame after the drain.
 //! `accepted` and `error` answers go to the [`RelayLink::request`] waiting
@@ -26,21 +28,112 @@ use agentconnect_core::Instance;
 use agentconnect_core::clock::Clock;
 use agentconnect_core::encoding::{b64, b64_decode};
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::backoff::Backoff;
 use crate::limits::{MAX_PAYLOAD_DEPTH, loads};
 use crate::platform::{Connection, HttpRequest, Timer, Transport};
 
-/// The longest frame the relay sends or takes (`relay::store::DEFAULT_FRAME_MAX`).
-pub const MAX_FRAME: usize = 4 << 20;
+/// The longest JSON text a relay takes in one frame (SPEC §8.3, 2 MiB). It fits
+/// the largest padded application message (the 1 MiB bucket, about 1.4 MiB once
+/// base64url-encoded in an envelope) with room to spare.
+pub const SPEC_FRAME_TEXT: usize = 2 << 20;
+/// What the relay puts around an envelope it delivers: `{"t":"deliver","env":}`.
+pub const DELIVER_WRAPPER: usize = r#"{"t":"deliver","env":}"#.len();
+/// The longest frame the link hands to the engine: the longest envelope a relay
+/// takes, in its `deliver` frame. A longer one can't come from a relay that
+/// keeps SPEC §8.3, so it is dropped, and the relay redelivers what it holds
+/// after a reconnect.
+pub const MAX_FRAME: usize = SPEC_FRAME_TEXT + DELIVER_WRAPPER;
 /// How long to wait for the relay to answer a request, or a step of the
 /// handshake.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a connection may take to open.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-/// A good size for the channel of frames to the engine.
+/// A good size for the channel of frames to the engine, in frames.
 pub const FRAME_QUEUE: usize = 256;
+/// The most frame text the channel to the engine holds at once, 16 MiB (eight
+/// of the longest frames). The count bound alone would let a relay that sends
+/// long frames make a slow engine's node hold [`FRAME_QUEUE`] of them.
+pub const FRAME_QUEUE_BYTES: usize = 16 << 20;
+
+/// What goes through the channel: the frame, and the permit for the bytes it
+/// holds, which the receiver gives back when the engine takes the frame.
+type Queued = (Value, OwnedSemaphorePermit);
+
+/// The sending end of the channel of frames to the engine.
+#[derive(Debug, Clone)]
+pub struct FrameSender {
+    frames: mpsc::Sender<Queued>,
+    bytes: Arc<Semaphore>,
+}
+
+/// The engine's end of the channel of frames.
+#[derive(Debug)]
+pub struct FrameReceiver {
+    frames: mpsc::Receiver<Queued>,
+}
+
+impl FrameReceiver {
+    /// The next frame, or `None` once the link is gone and the channel empty.
+    /// Taking it frees its bytes for the link to read more.
+    pub async fn recv(&mut self) -> Option<Value> {
+        self.frames.recv().await.map(|(frame, _bytes)| frame)
+    }
+
+    /// How many frames wait.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Whether none wait.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+}
+
+/// A channel of frames from the link to the engine, holding at most `frames`
+/// frames and `bytes` bytes of frame text (at least [`MAX_FRAME`], so one
+/// frame always fits).
+#[must_use]
+pub fn frame_channel(frames: usize, bytes: usize) -> (FrameSender, FrameReceiver) {
+    let (tx, rx) = mpsc::channel(frames);
+    let sender = FrameSender {
+        frames: tx,
+        bytes: Arc::new(Semaphore::new(bytes.max(MAX_FRAME))),
+    };
+    (sender, FrameReceiver { frames: rx })
+}
+
+impl FrameSender {
+    /// Wait for room for one frame of any length up to [`MAX_FRAME`]: a place
+    /// in the channel and the bytes of the longest frame.
+    async fn reserve(&self) -> Option<Room<'_>> {
+        let place = self.frames.reserve().await.ok()?;
+        let bytes = Arc::clone(&self.bytes)
+            .acquire_many_owned(u32::try_from(MAX_FRAME).expect("a frame length fits a u32"))
+            .await
+            .ok()?;
+        Some(Room { place, bytes })
+    }
+}
+
+/// Room reserved in the channel for one frame.
+struct Room<'a> {
+    place: mpsc::Permit<'a, Queued>,
+    bytes: OwnedSemaphorePermit,
+}
+
+impl Room<'_> {
+    /// Queue `frame`, which is `len` bytes of text: the bytes reserved beyond
+    /// that go back at once.
+    fn send(mut self, frame: Value, len: usize) {
+        drop(self.bytes.split(MAX_FRAME.saturating_sub(len)));
+        self.place.send((frame, self.bytes));
+    }
+}
 /// The challenge nonce's length (SPEC §8.2).
 pub const NONCE_LEN: usize = 32;
 /// How far ahead of the clock a REST `ts` may run before it is reset.
@@ -247,7 +340,7 @@ pub struct RelayLink<T: Transport, M: Timer> {
     clock: Arc<dyn Clock>,
     timer: Arc<M>,
     transport: Arc<T>,
-    frames: mpsc::Sender<Value>,
+    frames: FrameSender,
     backoff: Mutex<Backoff>,
     link: Mutex<Link>,
     connected: watch::Sender<bool>,
@@ -266,7 +359,7 @@ impl<T: Transport, M: Timer> std::fmt::Debug for RelayLink<T, M> {
 impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     /// A link to the relay at `url` (`wss://host/v0/ws`) for `instance`,
     /// whose relay host (SPEC §8.1.1) is `host`. Frames go to `frames`, a
-    /// bounded channel (see the module docs; [`FRAME_QUEUE`] is a good size).
+    /// bounded channel (see the module docs; [`frame_channel`] makes one).
     ///
     /// # Errors
     ///
@@ -280,7 +373,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         timer: Arc<M>,
         transport: Arc<T>,
         backoff: Backoff,
-        frames: mpsc::Sender<Value>,
+        frames: FrameSender,
     ) -> Result<Self, RelayError> {
         let url = url.into();
         check_relay_url(&url, "wss", "ws")?;
@@ -383,7 +476,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         self.connected.send_replace(true);
         // A slot in the engine's channel, reserved before the socket is read:
         // while the engine is full only the read waits, and writes go on.
-        let mut slot: Option<mpsc::Permit<'_, Value>> = None;
+        let mut slot: Option<Room<'_>> = None;
         // The engine dropped its end: its frames are dropped from then on.
         let mut engine_gone = false;
         loop {
@@ -405,14 +498,14 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     }
                 }
                 reserved = self.frames.reserve(), if !can_read => match reserved {
-                    Ok(permit) => slot = Some(permit),
-                    Err(_) => engine_gone = true,
+                    Some(room) => slot = Some(room),
+                    None => engine_gone = true,
                 },
                 got = conn.recv(), if can_read => match got {
                     Ok(Some(raw)) => match self.route(&raw) {
                         Route::Engine(frame) => {
-                            if let Some(permit) = slot.take() {
-                                permit.send(frame);
+                            if let Some(room) = slot.take() {
+                                room.send(frame, raw.len());
                             }
                         }
                         Route::Answer(waiter, frame) => {
@@ -485,7 +578,11 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     /// Where a frame goes: decided under the link's lock, which is released
     /// before anything waits.
     fn route(&self, raw: &str) -> Route {
-        // Not UTF-8 JSON, nested too deep, or not an object: dropped.
+        // Longer than a relay sends, not UTF-8 JSON, nested too deep, or not an
+        // object: dropped.
+        if raw.len() > MAX_FRAME {
+            return Route::Dropped;
+        }
         let Ok(Value::Object(mut frame)) = loads(raw.as_bytes(), MAX_PAYLOAD_DEPTH) else {
             return Route::Dropped;
         };

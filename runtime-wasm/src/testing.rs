@@ -11,7 +11,9 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::{Identity, Rng};
 use agentconnect_runtime::backoff::Backoff;
 use agentconnect_runtime::platform::{Connection, HttpRequest, Spawn, Timer, Transport};
-use agentconnect_runtime::relay::{FRAME_QUEUE, RelayLink, RelayRest};
+use agentconnect_runtime::relay::{
+    FRAME_QUEUE, FRAME_QUEUE_BYTES, RelayLink, RelayRest, frame_channel,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
@@ -62,7 +64,7 @@ pub async fn relay_round_trip(
     );
     let transport = Arc::new(BrowserTransport);
     let timer = Arc::new(BrowserTimer);
-    let (frames_tx, mut frames) = mpsc::channel(FRAME_QUEUE);
+    let (frames_tx, mut frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
     let link = Arc::new(
         RelayLink::new(
             ws_url,
@@ -381,7 +383,7 @@ pub async fn keystore_gate(name: String, in_memory: bool) -> Result<String, JsEr
     let instance = Arc::new(load_instance(keys.as_ref(), &identity, None, &DateClock).map_err(js)?);
     let host = BrowserHost::new(Arc::clone(&keys));
     let link = |host: &BrowserHost| -> Result<(), String> {
-        let (frames, _) = mpsc::channel(FRAME_QUEUE);
+        let (frames, _) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
         let backoff = Backoff::new(0.1, 1.0, 2.0, Rng::os().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         host.relay_link(
