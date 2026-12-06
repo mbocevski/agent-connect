@@ -86,12 +86,20 @@ def test_unmapped_code_passes() -> None:
 
 def test_parse_log() -> None:
     rs = check_docs.RECORD
-    text = f"{rs}feat: a\n\nx.py\ny.py\n{rs}docs: b\n\nREADME.md\n{rs}chore: empty\n"
+    # As `git log -z --format=<RS>%s --name-only` prints it.
+    text = f"{rs}feat: a\0\nx.py\0y.py\0{rs}docs: b\0\nREADME.md\0{rs}chore: empty\0"
     assert check_docs.parse_log(text) == [
         Commit("feat: a", ("x.py", "y.py")),
         Commit("docs: b", ("README.md",)),
         Commit("chore: empty", ()),
     ]
+
+
+def test_parse_log_keeps_a_path_as_it_is() -> None:
+    rs = check_docs.RECORD
+    odd = ("src/r\u00e9.py", 'src/a"b.py', "src/tab\tx.py", "src/back\\slash.py", " src/x.py")
+    text = f"{rs}feat: a\0\n" + "".join(name + "\0" for name in odd)
+    assert check_docs.parse_log(text) == [Commit("feat: a", odd)]
 
 
 @pytest.mark.parametrize(
@@ -244,6 +252,32 @@ def test_main_fails_and_passes_on_a_real_branch(
     assert "docs/cli.md" in capsys.readouterr().err
     assert check_docs.main(["base"], {"SKIP_DOCS": "true"}, repo) == 0
     commit(repo, "docs: describe the flag", {"docs/cli.md": "flag\n"})
+    assert check_docs.main(["base"], {}, repo) == 0
+
+
+ODD_MAP = MAP.replace('code = ["cli.py"]', 'code = ["cli.py", "tool/*.py"]')
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["tool/r\u00e9.py", 'tool/a"b.py', "tool/tab\tx.py", "tool/back\\slash.py"],
+    ids=["non-ascii", "quote", "tab", "backslash"],
+)
+def test_a_mapped_file_with_an_unusual_name_still_needs_its_doc(
+    repo: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    """git lists such a path in quotes unless it is asked for NUL-separated names,
+    and the quoted form matches no rule."""
+    commit(repo, "chore: map the tools", {"docs/MAP.toml": ODD_MAP})
+    git(repo, "branch", "-f", "base", "HEAD")
+    commit(repo, "feat: a tool", {name: "v1\n"})
+    commits = check_docs.branch_commits("base", repo)
+    assert commits is not None
+    assert commits[0].files == (name,)
+    assert name in check_docs.tracked_files(repo)
+    assert check_docs.main(["base"], {}, repo) == 1
+    assert "docs/cli.md" in capsys.readouterr().err
+    commit(repo, "docs: describe the tool", {"docs/cli.md": "tool\n"})
     assert check_docs.main(["base"], {}, repo) == 0
 
 

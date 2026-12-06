@@ -141,6 +141,34 @@ def test_a_path_git_lists_in_quotes_runs_everything(tmp_path: Path, name: str) -
     assert ran(*listed) == set(JOBS)
 
 
+@pytest.mark.parametrize(
+    "path",
+    [" docs/x.py", " docs/notes.md", "docs /notes.md", " pyproject.toml", "\tdocs/notes.md"],
+    ids=["code-in-a-spaced-dir", "doc-in-a-spaced-dir", "dir-ends-in-space", "root", "tab"],
+)
+def test_a_path_is_placed_as_it_is_spaces_and_all(path: str) -> None:
+    """` docs/x.py` is in a directory called ` docs`, which no rule places: it is
+    not `docs/x.py`, and a change to it is not documents only."""
+    assert ch.groups_of(path) is None
+    assert ran(path) == set(JOBS)
+    assert ch.classify([path])["unknown"] == "true"
+
+
+def test_classify_reads_each_line_as_a_path_without_trimming_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("docs/api.md\n docs/x.py\n"))
+    assert ch.main(["classify"]) == 0
+    out = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+    assert out["unknown"] == "true"
+    assert {out[f"run_{job}"] for job in JOBS} == {"true"}
+    # And without the odd one: documents and the python job, as before.
+    monkeypatch.setattr(sys, "stdin", io.StringIO("docs/api.md\n\n"))
+    assert ch.main(["classify"]) == 0
+    out = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+    assert out["unknown"] == "false"
+
+
 def test_an_unknown_path_runs_everything() -> None:
     assert ran("brand-new-dir/file.txt") == set(JOBS)
     assert ran("docs/api.md", "mystery") == set(JOBS)
@@ -177,7 +205,12 @@ def test_both_paths_of_a_rename_count() -> None:
 
 def test_nothing_changed_runs_nothing() -> None:
     assert ran() == set()
-    assert ran("", "  ") == set()
+    assert ran("", "") == set()
+
+
+def test_a_path_made_of_spaces_is_a_path_no_rule_places() -> None:
+    """Not a blank line: git lists paths, and a file can be called that."""
+    assert ran("  ") == set(JOBS)
 
 
 def test_all_runs_everything_even_with_docs_only_paths() -> None:
