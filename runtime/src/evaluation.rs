@@ -198,11 +198,9 @@ pub fn decide(
             capped.push((rule.name.clone(), name));
             continue;
         }
-        let anchor = if spec.anchor.is_empty() {
-            rule.kind.clone()
-        } else {
-            spec.anchor.to_owned()
-        };
+        // Every kind has an anchor, so the Python's `spec.anchor or kind`
+        // is always the anchor.
+        let anchor = spec.anchor.to_owned();
         let hash = trust::rule_hash(Some(&row_json(rule))).unwrap_or_default();
         return Ok(Decision {
             approval: Some(Approval {
