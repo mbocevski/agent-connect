@@ -481,10 +481,19 @@ fn fail_intent<H: CommitHost + ?Sized>(host: &H, intent: &Json, code: &str) -> R
 ///
 /// [`Stop::Transient`] for a core failure that may go away; the store's.
 pub fn own_commit_landed<H: CommitHost + ?Sized>(host: &H, env: &Json) -> Result<bool, Stop> {
+    own_commit_landed_with(host, env).map(|(landed, _)| landed)
+}
+
+/// [`own_commit_landed`], and the commit's bytes when it had to read them
+/// (always when it didn't land): a discard that follows uses the same.
+fn own_commit_landed_with<H: CommitHost + ?Sized>(
+    host: &H,
+    env: &Json,
+) -> Result<(bool, Option<Vec<u8>>), Stop> {
     let group_id = py_str(env.get("group_id"));
     let msg_id = py_str(env.get("msg_id"));
     if host.kv_get(&own_confirmed_key(&group_id))?.as_deref() == Some(msg_id.as_str()) {
-        return Ok(true);
+        return Ok((true, None));
     }
     let ct = agentconnect_core::encoding::b64_decode(&py_str(env.get("ct")), "ct")
         .map_err(|e| Stop::Error(e.to_string()))?;
@@ -498,9 +507,9 @@ pub fn own_commit_landed<H: CommitHost + ?Sized>(host: &H, env: &Json) -> Result
         host.journal_confirms(&journal_key(host.mailbox(), &msg_id))
     })();
     match answer {
-        Ok(landed) => Ok(landed),
+        Ok(landed) => Ok((landed, Some(ct))),
         Err(CoreError::Transient) => Err(Stop::Transient),
-        Err(CoreError::Other(_)) => Ok(false),
+        Err(CoreError::Other(_)) => Ok((false, Some(ct))),
     }
 }
 
@@ -831,7 +840,7 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                     ("env".into(), env.clone()),
                 ]);
                 if let Err(refusal) = host.request(frame, &py_str(env.get("msg_id"))).await? {
-                    let mut merged = own_commit_landed(host, &env)?;
+                    let (mut merged, ct) = own_commit_landed_with(host, &env)?;
                     if retryable(&refusal.code) && !merged {
                         // SPEC 8.3: the same bytes under the same msg_id,
                         // after a backoff.
@@ -841,13 +850,12 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                             Refused::Fail => break,
                         }
                     }
-                    if !merged {
+                    // Not merged means its bytes were read to tell: the same
+                    // bytes are discarded.
+                    if let (false, Some(ct)) = (merged, ct.as_deref()) {
                         // Checked and discarded in one step: a merge landing
                         // between the two must not look like a refusal.
-                        let ct =
-                            agentconnect_core::encoding::b64_decode(&py_str(env.get("ct")), "ct")
-                                .map_err(|e| Stop::Error(e.to_string()))?;
-                        match host.discard_pending_unless_merged(&group.group_id, &ct) {
+                        match host.discard_pending_unless_merged(&group.group_id, ct) {
                             Discard::Merged => merged = true,
                             Discard::Discarded => {
                                 match discard_refused(host, row, group, &mut payload, &refusal)

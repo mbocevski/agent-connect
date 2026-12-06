@@ -782,3 +782,76 @@ fn a_commit_that_merges_while_its_refusal_is_handled_is_finished_as_accepted() {
     );
     assert!(!calls.iter().any(|c| c.starts_with("on_group_refused:")));
 }
+
+#[test]
+fn a_refused_commit_whose_stored_bytes_cant_be_read_stops() {
+    // A case where the relay refuses the commit and it is discarded, with
+    // its stored envelope's `ct` no longer base64 (a corrupt row): the run
+    // stops with an error, as the Python's b64decode raises, and nothing is
+    // discarded on bytes it couldn't read.
+    let cases = cases();
+    let ordered_cases = ordered_cases();
+    let (i, c) = cases
+        .iter()
+        .enumerate()
+        .find(|(_, c)| {
+            let stored = loads(c["case"]["payload_text"].as_str().unwrap());
+            stored.get("env").and_then(|e| e.get("ct")).is_some()
+                && c["calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|x| x.as_str().unwrap().starts_with("discard_pending_commit:"))
+        })
+        .expect("a case that discards a refused commit");
+    let case = &c["case"];
+    let ordered = ordered::at(&ordered_cases[i], "case").clone();
+    let mut payload = loads(case["payload_text"].as_str().unwrap());
+    let Json::Object(members) = &mut payload else {
+        panic!("an object");
+    };
+    let env = members
+        .iter_mut()
+        .find(|(k, _)| k == "env")
+        .expect("a stored envelope");
+    let Json::Object(env) = &mut env.1 else {
+        panic!("an object");
+    };
+    env.iter_mut().find(|(k, _)| k == "ct").expect("its ct").1 = Json::String("!!".into());
+    let kv = case["kv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p[0].as_str().unwrap().into(), p[1].as_str().unwrap().into()))
+        .collect();
+    let host = Host {
+        case,
+        ordered,
+        calls: Mutex::default(),
+        taken: Mutex::default(),
+        kv: Mutex::new(kv),
+        ids: Mutex::new(0),
+        scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+    };
+    let row = OutboxRow {
+        seq: 1,
+        kind: "commit".into(),
+        group_id: Some(GROUP.into()),
+        payload,
+        state: "queued".into(),
+    };
+    let group = group_row(&json!({}), case["built_epoch"].as_i64().unwrap());
+    let result = block_on(run_commit(&host, &row, &group));
+    assert!(
+        matches!(&result, Err(Stop::Error(e)) if e.contains("ct")),
+        "{result:?}"
+    );
+    assert!(
+        !host
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|x| x.starts_with("discard_pending_commit:"))
+    );
+}

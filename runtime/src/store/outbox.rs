@@ -365,3 +365,23 @@ pub fn fail_unreadable(tx: &mut dyn Tx) -> Result<Option<i64>, StorageError> {
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lane_is_read_as_pythons_str_of_what_sqlite_answers() {
+        assert_eq!(lane(&SqlValue::Null).unwrap(), None);
+        assert_eq!(
+            lane(&SqlValue::Text("g".into())).unwrap().as_deref(),
+            Some("g")
+        );
+        assert_eq!(lane(&SqlValue::Integer(3)).unwrap().as_deref(), Some("3"));
+        assert_eq!(lane(&SqlValue::Real(1.5)).unwrap().as_deref(), Some("1.5"));
+        // A REAL that isn't a number (from a database no daemon wrote), or a
+        // BLOB, names no lane.
+        assert!(lane(&SqlValue::Real(f64::NAN)).is_err());
+        assert!(lane(&SqlValue::Blob(vec![1])).is_err());
+    }
+}

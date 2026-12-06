@@ -1468,6 +1468,13 @@ def _scripted_commit(case: dict[str, Any], n: int) -> dict[str, Any]:
     if n == 3:
         # Exactly at the deadline: too late, not sent.
         return {**add, "invite_expires": START - 540}
+    if n == 4:
+        # The relay refuses the Welcome for now: the send rate pauses the
+        # outbox, and the Welcome goes again until the deadline.
+        return {**add, "answers": ["ok", "rate_limited"]}
+    if n == 5:
+        # A full quota is retried too, after the row's own backoff.
+        return {**add, "answers": ["ok", "quota_exceeded"]}
     out_of_sync = {**active, "out_of_sync": True, "reason": "fork"}
     return {
         **case,
@@ -1480,7 +1487,7 @@ def send_commit_vectors() -> dict[str, Any]:
     """``Engine._run_commit`` over seeded cases, for ``testdata/runtime-send-commit.json``."""
     rng = random.Random(SEED + 4)  # noqa: S311 - test vectors, not secrets
     cases = []
-    for i in range(210 + 4):
+    for i in range(210 + 6):
         case = _commit_case(rng)
         if i >= 210:
             case = _scripted_commit(case, i - 210)
