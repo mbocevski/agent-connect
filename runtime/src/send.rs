@@ -1229,6 +1229,7 @@ const MAX_ID_LEN: usize = 64;
 /// characters.
 fn short_str(s: &str) -> bool {
     (1..=MAX_ID_LEN).contains(&s.chars().count())
+}
 
 #[cfg(test)]
 mod tests {
@@ -1280,4 +1281,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests;
+mod safety_tests;
