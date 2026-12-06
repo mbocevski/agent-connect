@@ -40,7 +40,11 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    commit, checks the signatures and pushes with `--force-with-lease`. It stops
    on conflicts and tells you how to continue. Don't use GitHub's "Update
    branch" button or `gh pr update-branch`: they rewrite your commits without
-   signatures and the ruleset then blocks the merge.
+   signatures and the ruleset then blocks the merge. When the rebase changed
+   nothing of the branch's own (the same commits, each the same change to the
+   byte), that push doesn't run the fast tier again, and says so: it ran when
+   the commits were first pushed, and CI runs it on the rebased head. A rebase
+   that needed a conflict resolved runs it as any push does.
 6. Once CI is green: `just merge <pr-number>`. It checks the PR and
    squash-merges it with the PR title and an empty body, bound to the head it
    checked. It then deletes the PR's branch on GitHub and nothing on your
@@ -222,7 +226,7 @@ a GitHub ruleset on `main`:
 | Formatting, lint, types, typos, secrets | `pre-commit` hook (prek) |
 | Conventional Commit message | `commit-msg` hook |
 | No direct pushes to `main` | `pre-push` hook (`scripts/hooks/no-push-main.sh`) |
-| Fast test tier passes | `pre-push` hook (`just test`, one run at a time on a machine: `scripts/suite-lock.sh`) |
+| Fast test tier passes | `pre-push` hook (`scripts/hooks/fast-tests.sh`: `just test`, one run at a time on a machine; not run again for a branch only rebased onto `main` with every commit unchanged) |
 | Changelog fragment added (`changelog.d/`), every fragment well formed | `pre-push` hook and the CI `quick-checks` job, `changelog` step (`scripts/check-changelog.sh`) |
 | Docs changed with mapped code | `pre-push` hook, `just docs-check` and the CI `quick-checks` job, `docs` step (`scripts/check_docs.py`) |
 | Markdown lint, offline link check, prose rules | `pre-commit` hook and the CI `lint` job (rumdl, lychee, Vale) |

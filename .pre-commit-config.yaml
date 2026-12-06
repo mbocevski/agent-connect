@@ -234,10 +234,14 @@ repos:
         stages: [pre-push]
         always_run: true
         pass_filenames: false
+      # Under the suite lock, and skipped for a branch that was only rebased
+      # onto main (scripts/hooks/fast-tests.sh). verbose: its one line, whether
+      # the tests ran or were skipped and why, is shown when it passes too.
       - id: fast-tests
         name: just test (fast tier)
-        language: system
-        entry: scripts/suite-lock.sh just test
+        language: script
+        entry: scripts/hooks/fast-tests.sh
         stages: [pre-push]
         always_run: true
         pass_filenames: false
+        verbose: true

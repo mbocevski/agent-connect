@@ -1,0 +1,729 @@
+"""Tests for scripts/hooks/fast-tests.sh: the pre-push fast tier, and the one
+push that doesn't run it, a branch only rebased onto main.
+
+A real repository with a bare remote; a fake `just` on PATH says whether the
+tests were run. Whatever isn't established runs them.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+HOOK = REPO / "scripts" / "hooks" / "fast-tests.sh"
+CONFIG = (REPO / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+
+pytestmark = [
+    pytest.mark.skipif(
+        not all(shutil.which(tool) for tool in ("bash", "git")), reason="needs bash and git"
+    ),
+    pytest.mark.timeout(20),
+]
+
+FAKE_JUST = """#!/bin/sh
+echo "just $*" >>"$JUST_LOG"
+echo "the tests' own output"
+exit "${JUST_STATUS:-0}"
+"""
+
+
+@dataclass
+class Pushed:
+    """A branch, `feat`, with two commits of its own, as the remote has it, and
+    main moved on since by one commit that touches another file."""
+
+    tmp: Path
+    work: Path
+    old: str
+
+    def git(self, *args: str, check: bool = True) -> str:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.run(
+            ["git", *args], cwd=self.work, env=env, capture_output=True, text=True, check=check
+        ).stdout.strip()
+
+    def write(self, rel: str, text: str) -> None:
+        path = self.work / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def commit(self, rel: str, text: str, subject: str) -> str:
+        self.write(rel, text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", subject)
+        return self.git("rev-parse", "HEAD")
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD")
+
+    def rebase(self) -> str:
+        """`feat` rebased onto the remote's main: the commits are made again."""
+        self.git("rebase", "-q", "--force-rebase", "origin/main")
+        return self.head()
+
+    def hook(self, *, new: str | None = None, **env: str) -> subprocess.CompletedProcess[str]:
+        """The hook, as the runner starts it for a push of HEAD to `feat`. As the
+        remote's commit the runner names an ancestor the two sides share, which
+        for a rebase is somewhere on main, never the branch's head on the remote."""
+        shared = self.git("merge-base", "origin/feat", "HEAD", check=False)
+        full = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PRE_COMMIT_"))}
+        full |= {
+            "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "JUST_LOG": str(self.tmp / "just.log"),
+            "AC_SUITE_LOCK": str(self.tmp / "suite.lock"),
+            "PRE_COMMIT_FROM_REF": shared or "<unset>",
+            "PRE_COMMIT_TO_REF": self.head() if new is None else new,
+            "PRE_COMMIT_REMOTE_BRANCH": "refs/heads/feat",
+            "PRE_COMMIT_REMOTE_NAME": "origin",
+        }
+        full |= env
+        full = {k: v for k, v in full.items() if v != "<unset>"}
+        return subprocess.run(
+            ["bash", str(HOOK)],
+            cwd=self.work,
+            env=full,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def tested(self) -> bool:
+        log = self.tmp / "just.log"
+        ran = log.exists() and log.read_text(encoding="utf-8") == "just test\n"
+        assert ran or not log.exists()
+        return ran
+
+
+@pytest.fixture
+def pushed(tmp_path: Path) -> Pushed:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    just = bin_dir / "just"
+    just.write_text(FAKE_JUST, encoding="utf-8")
+    just.chmod(0o755)
+    work = tmp_path / "work"
+    repo = Pushed(tmp_path, work, "")
+    work.mkdir()
+    subprocess.run(
+        ["git", "init", "-q", "--bare", "--initial-branch=main", str(tmp_path / "origin.git")],
+        check=True,
+    )
+    repo.git("init", "-q", "--initial-branch=main")
+    for key, value in {
+        "user.name": "Test",
+        "user.email": "test@example.test",
+        "commit.gpgsign": "false",
+        "core.hooksPath": os.devnull,
+    }.items():
+        repo.git("config", key, value)
+    repo.commit("base.txt", "base\n", "chore: base")
+    repo.git("remote", "add", "origin", str(tmp_path / "origin.git"))
+    repo.git("push", "-q", "origin", "main")
+    repo.git("switch", "-qc", "feat")
+    repo.commit("a.txt", "one\ntwo\nthree\n", "feat: a")
+    repo.commit("b.txt", "b\n", "feat: b")
+    repo.git("push", "-q", "origin", "feat")
+    repo.old = repo.head()
+    repo.git("switch", "-q", "main")
+    repo.commit("other.txt", "other\n", "feat: something else on main")
+    repo.git("push", "-q", "origin", "main")
+    repo.git("switch", "-q", "feat")
+    repo.git("fetch", "-q", "origin")
+    return repo
+
+
+# -- the push that skips ---------------------------------------------------------------
+
+
+def test_a_branch_only_rebased_onto_main_skips_the_fast_tier_and_says_so(pushed: Pushed) -> None:
+    new = pushed.rebase()
+    assert new != pushed.old
+    result = pushed.hook()
+    assert result.returncode == 0, result.stderr
+    assert not pushed.tested()
+    assert (
+        f"fast-tests: skipped the fast tier: {new[:12]} is {pushed.old[:12]} rebased onto "
+        "origin/main, 2 commit(s), each the same change to the byte."
+    ) in result.stdout
+    assert f"CI runs it on {new[:12]}" in result.stdout
+
+
+def test_commits_made_again_with_other_messages_and_dates_are_the_same_change(
+    pushed: Pushed,
+) -> None:
+    """Re-signed, reworded: what the tests see is the same."""
+    pushed.rebase()
+    pushed.git(
+        "commit", "-q", "--amend", "-m", "feat: b, reworded", "--date", "2020-01-01T00:00:00"
+    )
+    result = pushed.hook()
+    assert result.returncode == 0, result.stderr
+    assert not pushed.tested()
+
+
+# -- every other push runs it ----------------------------------------------------------
+
+
+def _ran(pushed: Pushed, result: subprocess.CompletedProcess[str], why: str) -> None:
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pushed.tested(), result.stdout
+    assert f"fast-tests: running the fast tier: {why}" in result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_an_ordinary_push_of_new_work_runs_it(pushed: Pushed) -> None:
+    new = pushed.commit("c.txt", "c\n", "feat: c")
+    _ran(pushed, pushed.hook(), "the push adds commits to what the remote has")
+    assert new == pushed.head()
+
+
+def test_new_work_on_a_branch_that_is_on_main_already_runs_it(pushed: Pushed) -> None:
+    """On top of main, with every earlier commit as it was: all that is new is
+    the commit on top, and that is what has never been tested."""
+    pushed.rebase()
+    pushed.git("push", "-qf", "origin", "feat")
+    pushed.old = pushed.head()
+    pushed.commit("c.txt", "c\n", "feat: c")
+    _ran(pushed, pushed.hook(), "the push adds commits to what the remote has")
+
+
+def test_a_rebase_with_one_more_commit_runs_it(pushed: Pushed) -> None:
+    pushed.rebase()
+    pushed.commit("c.txt", "c\n", "feat: c")
+    _ran(pushed, pushed.hook(), "the branch has other commits than it had")
+
+
+def test_a_rebase_that_dropped_a_commit_runs_it(pushed: Pushed) -> None:
+    pushed.git("reset", "-q", "--hard", "HEAD~1")
+    pushed.rebase()
+    _ran(pushed, pushed.hook(), "the branch has other commits than it had")
+
+
+def test_a_rebase_that_squashed_the_commits_runs_it(pushed: Pushed) -> None:
+    pushed.rebase()
+    pushed.git("reset", "-q", "--soft", "origin/main")
+    pushed.git("commit", "-qm", "feat: a and b")
+    _ran(pushed, pushed.hook(), "the branch has other commits than it had")
+
+
+@pytest.mark.parametrize(
+    ("text", "what"),
+    [
+        ("one\ntwo\nthree\nfour\n", "a line more"),
+        ("one\ntwo \nthree\n", "a space at the end of a line"),
+        ("one\n\ttwo\nthree\n", "a tab for nothing"),
+        ("one\r\ntwo\nthree\n", "a line ending"),
+        ("one\ntwo\nthree", "no newline at the end"),
+    ],
+)
+def test_a_rebase_with_any_edit_however_small_runs_it(pushed: Pushed, text: str, what: str) -> None:
+    pushed.rebase()
+    pushed.git("reset", "-q", "--hard", "HEAD~1")
+    pushed.write("a.txt", text)
+    pushed.git("add", "-A")
+    pushed.git("commit", "-q", "--amend", "--no-edit")
+    pushed.commit("b.txt", "b\n", "feat: b")
+    result = pushed.hook()
+    assert pushed.tested(), what
+    assert "is not the change" in result.stdout
+
+
+def test_a_rebase_that_needed_a_conflict_resolved_runs_it(pushed: Pushed) -> None:
+    pushed.git("switch", "-q", "main")
+    pushed.commit("a.txt", "one\nTWO\nthree\n", "feat: main changes a line of a.txt too")
+    pushed.git("push", "-q", "origin", "main")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("fetch", "-q", "origin")
+    pushed.git("rebase", "-q", "origin/main", check=False)
+    pushed.write("a.txt", "one\nTWO and two\nthree\n")
+    pushed.git("add", "-A")
+    pushed.git("-c", "core.editor=true", "rebase", "--continue")
+    result = pushed.hook()
+    assert pushed.tested()
+    assert "is not the change" in result.stdout
+
+
+# Two blocks that look alike: a patch says which lines change and what is around
+# them, not which of the two blocks they are in.
+BLOCK = "def step(self):\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    e = 5\n    return a\n"
+TWINS = f"class First:\n{BLOCK}\n\n# ----\n\n\nclass Second:\n{BLOCK}"
+
+
+def _changed_in(block: int) -> str:
+    """The file with `c = 3` made `c = 30` in the first or the second block."""
+    parts = TWINS.split("    c = 3\n")
+    assert len(parts) == 3
+    marks = ["    c = 3\n", "    c = 3\n"]
+    marks[block] = "    c = 30\n"
+    return parts[0] + marks[0] + parts[1] + marks[1] + parts[2]
+
+
+def _with_twins(pushed: Pushed) -> None:
+    """main has the file with the two blocks, and `feat`, on top of it and
+    pushed, changes a line in the first."""
+    pushed.git("switch", "-q", "main")
+    pushed.commit("twins.py", TWINS, "feat: two blocks that look alike")
+    pushed.git("push", "-q", "origin", "main")
+    pushed.git("switch", "-q", "feat")
+    pushed.rebase()
+    pushed.commit("twins.py", _changed_in(0), "fix: c in the first block")
+    pushed.git("push", "-qf", "origin", "feat")
+    pushed.old = pushed.head()
+    pushed.git("switch", "-q", "main")
+    pushed.commit("later.txt", "later\n", "feat: main moves on")
+    pushed.git("push", "-q", "origin", "main")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("fetch", "-q", "origin")
+
+
+def _patch_id(pushed: Pushed, commit: str) -> str:
+    diff = pushed.git("diff-tree", "--patch", "-U3", "--full-index", commit)
+    done = subprocess.run(
+        ["git", "patch-id", "--verbatim"],
+        input=diff + "\n",
+        cwd=pushed.work,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.split()[0]
+
+
+def test_the_same_lines_landed_in_a_look_alike_block_run_it(pushed: Pushed) -> None:
+    """As a conflict resolved into the wrong one of two identical methods leaves
+    them. The commit is the same patch as it was, and the code is not the same."""
+    _with_twins(pushed)
+    was = pushed.old
+    a, b = pushed.git("rev-list", "--reverse", f"{was}~3..{was}~1").split()
+    pushed.git("reset", "-q", "--hard", "origin/main")
+    pushed.git("cherry-pick", a, b)
+    pushed.commit("twins.py", _changed_in(1), "fix: c in the first block")
+    # The case this is about: nothing tells the two commits apart as patches.
+    assert _patch_id(pushed, pushed.head()) == _patch_id(pushed, was)
+    result = pushed.hook()
+    assert pushed.tested(), result.stdout
+    assert "the files pushed are not what the remote's branch gives on origin/main" in result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_the_same_change_in_the_same_block_is_still_a_rebase(pushed: Pushed) -> None:
+    _with_twins(pushed)
+    new = pushed.rebase()
+    result = pushed.hook()
+    assert result.returncode == 0, result.stderr
+    assert not pushed.tested(), result.stdout
+    assert f"{new[:12]} is {pushed.old[:12]} rebased onto origin/main, 3 commit(s)" in result.stdout
+
+
+@pytest.mark.parametrize("options", ["-u0", "-U0", "--unified=0", "-u1"])
+def test_context_taken_out_of_the_patches_by_the_environment_changes_nothing(
+    pushed: Pushed, options: str
+) -> None:
+    """With no lines around a change, any place it lands in gives the same patch."""
+    _with_twins(pushed)
+    was = pushed.old
+    a, b = pushed.git("rev-list", "--reverse", f"{was}~3..{was}~1").split()
+    pushed.git("reset", "-q", "--hard", "origin/main")
+    pushed.git("cherry-pick", a, b)
+    pushed.commit("twins.py", _changed_in(1), "fix: c in the first block")
+    moved = pushed.hook(GIT_DIFF_OPTS=options)
+    assert pushed.tested(), moved.stdout
+    assert "skipped" not in moved.stdout
+    (pushed.tmp / "just.log").unlink()
+    # And a true rebase skips with it set, as without.
+    pushed.git("reset", "-q", "--hard", was)
+    pushed.rebase()
+    clean = pushed.hook(GIT_DIFF_OPTS=options)
+    assert not pushed.tested(), clean.stdout
+    assert "skipped the fast tier" in clean.stdout
+
+
+def test_a_remote_branch_that_conflicts_with_main_is_never_only_rebased(pushed: Pushed) -> None:
+    """Whatever was pushed in its place: a merge with something to resolve has no
+    one result to compare with."""
+    pushed.git("switch", "-q", "main")
+    pushed.commit("a.txt", "main's own a\n", "feat: main writes a.txt too")
+    pushed.git("push", "-q", "origin", "main")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("fetch", "-q", "origin")
+    pushed.git("rebase", "-q", "origin/main", check=False)
+    pushed.git("checkout", "--theirs", "a.txt")
+    pushed.git("add", "-A")
+    pushed.git("-c", "core.editor=true", "rebase", "--continue")
+    result = pushed.hook()
+    assert pushed.tested(), result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_the_hook_compares_the_merged_tree_and_ignores_diff_settings() -> None:
+    text = HOOK.read_text(encoding="utf-8")
+    assert 'git merge-tree --write-tree "$main" "$old"' in text
+    assert '"$new^{tree}"' in text
+    assert "unset GIT_DIFF_OPTS GIT_EXTERNAL_DIFF" in text
+    assert "git diff-tree --patch -U3 --no-ext-diff --no-textconv" in text
+
+
+def test_commits_in_another_order_run_it(pushed: Pushed) -> None:
+    a, b = pushed.git("rev-list", "--reverse", "main~1..feat").split()[-2:]
+    pushed.git("reset", "-q", "--hard", "origin/main")
+    pushed.git("cherry-pick", b)
+    pushed.git("cherry-pick", a)
+    result = pushed.hook()
+    assert pushed.tested()
+    assert "is not the change" in result.stdout
+
+
+def test_a_branch_with_a_merge_commit_runs_it(pushed: Pushed) -> None:
+    pushed.rebase()
+    pushed.git("switch", "-qc", "side", "HEAD~1")
+    pushed.commit("side.txt", "side\n", "feat: on a side branch")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+    _ran(pushed, pushed.hook(), "the branch has a merge commit")
+
+
+def test_main_merged_into_the_branch_is_not_a_rebase(pushed: Pushed) -> None:
+    pushed.git("merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+    _ran(pushed, pushed.hook(), "the push adds commits to what the remote has")
+
+
+def test_a_commit_whose_change_cant_be_identified_runs_it(pushed: Pushed) -> None:
+    """A commit that changes nothing has no patch to compare: two of them are
+    not "the same change", they are no evidence at all."""
+    pushed.git("commit", "-qm", "chore: nothing", "--allow-empty")
+    pushed.git("push", "-q", "origin", "feat")
+    pushed.old = pushed.head()
+    pushed.rebase()
+    result = pushed.hook()
+    assert pushed.tested(), result.stdout
+    assert "can't be compared" in result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_a_rebase_onto_something_other_than_the_remotes_main_runs_it(pushed: Pushed) -> None:
+    pushed.git("switch", "-qc", "elsewhere", "main~1")
+    pushed.commit("else.txt", "else\n", "feat: not on main")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("rebase", "-q", "--force-rebase", "elsewhere")
+    _ran(pushed, pushed.hook(), "the branch is not on top of origin/main")
+
+
+def test_a_new_branch_runs_it(pushed: Pushed) -> None:
+    """The remote has no such branch, and this repository never fetched one: the
+    same commits a rebase of `feat` would push, under another name."""
+    pushed.rebase()
+    pushed.git("switch", "-qc", "feat-again")
+    result = pushed.hook(PRE_COMMIT_REMOTE_BRANCH="refs/heads/feat-again")
+    _ran(pushed, result, "the branch is new on the remote, or was never fetched from it")
+
+
+@pytest.mark.parametrize(
+    "named",
+    ["<unset>", "0" * 40, "f" * 40, "origin/feat", "HEAD", "the-old-head", "the-new-head", "main"],
+)
+def test_what_the_runner_calls_the_remotes_commit_decides_nothing(
+    pushed: Pushed, named: str
+) -> None:
+    """For a push that is no fast-forward the runner names an ancestor the two
+    sides share, so it can't be the branch's head on the remote. The hook reads
+    that from the remote-tracking branch, and a rebase skips whatever is named."""
+    new = pushed.rebase()
+    value = {"the-old-head": pushed.old, "the-new-head": new}.get(named, named)
+    if value == "main":
+        value = pushed.git("rev-parse", "origin/main")
+    result = pushed.hook(PRE_COMMIT_FROM_REF=value)
+    assert result.returncode == 0, result.stderr
+    assert not pushed.tested(), result.stdout
+    assert f"{new[:12]} is {pushed.old[:12]} rebased onto origin/main" in result.stdout
+
+
+def test_a_branch_someone_else_pushed_to_and_this_repository_fetched_runs_it(
+    pushed: Pushed,
+) -> None:
+    """The remote's branch has a commit more than the rebase that is pushed."""
+    stale = pushed.old
+    pushed.commit("d.txt", "d\n", "feat: pushed from elsewhere")
+    pushed.git("push", "-q", "origin", "feat")
+    pushed.git("reset", "-q", "--hard", stale)
+    pushed.rebase()
+    _ran(pushed, pushed.hook(), "the branch has other commits than it had")
+
+
+def test_the_push_is_judged_against_its_own_branch_on_the_remote(pushed: Pushed) -> None:
+    """Another branch there has the very commits this one had before: no matter."""
+    pushed.git("push", "-q", "origin", f"{pushed.old}:refs/heads/twin")
+    pushed.commit("e.txt", "e\n", "feat: only on feat")
+    pushed.git("push", "-q", "origin", "feat")
+    pushed.git("fetch", "-q", "origin")
+    pushed.git("reset", "-q", "--hard", pushed.old)
+    pushed.rebase()
+    assert pushed.git("rev-parse", "origin/twin") == pushed.old
+    _ran(pushed, pushed.hook(), "the branch has other commits than it had")
+
+
+def test_a_branch_whose_remote_copy_shares_nothing_with_main_runs_it(pushed: Pushed) -> None:
+    pushed.git("checkout", "-q", "--orphan", "lonely")
+    pushed.git("commit", "-qm", "chore: alone")
+    pushed.git("push", "-qf", "origin", "lonely:feat")
+    pushed.git("switch", "-q", "feat")
+    pushed.git("fetch", "-q", "origin")
+    pushed.rebase()
+    result = pushed.hook()
+    assert pushed.tested(), result.stdout
+    assert "skipped" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("env", "why"),
+    [
+        ({"PRE_COMMIT_TO_REF": "<unset>"}, "what is pushed isn't known"),
+        ({"PRE_COMMIT_TO_REF": "HEAD"}, "what is pushed isn't known"),
+        ({"PRE_COMMIT_REMOTE_BRANCH": "refs/heads/main"}, "not a push to a branch"),
+        ({"PRE_COMMIT_REMOTE_BRANCH": "refs/tags/v1"}, "not a push to a branch"),
+        ({"PRE_COMMIT_REMOTE_BRANCH": "<unset>"}, "not a push to a branch"),
+        ({"PRE_COMMIT_REMOTE_NAME": "<unset>"}, "the remote isn't known"),
+        ({"PRE_COMMIT_REMOTE_NAME": "../x"}, "the remote isn't known"),
+        ({"PRE_COMMIT_REMOTE_NAME": "elsewhere"}, "there is no elsewhere/main here"),
+    ],
+)
+def test_anything_that_cant_be_established_runs_it(
+    pushed: Pushed, env: dict[str, str], why: str
+) -> None:
+    pushed.rebase()
+    result = pushed.hook(**env)
+    assert pushed.tested(), result.stdout
+    assert why in result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_a_push_of_something_other_than_what_is_checked_out_runs_it(pushed: Pushed) -> None:
+    new = pushed.rebase()
+    pushed.git("switch", "-q", "main")
+    _ran(pushed, pushed.hook(new=new), "what is pushed is not what is checked out")
+
+
+# -- running it -----------------------------------------------------------------------
+
+
+def test_a_passing_run_says_so_in_a_line_and_keeps_the_tests_output_to_itself(
+    pushed: Pushed,
+) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    result = pushed.hook()
+    assert result.returncode == 0
+    assert "fast-tests: passed in " in result.stdout
+    assert "the tests' own output" not in result.stdout
+
+
+@pytest.mark.parametrize("status", ["1", "2", "101"])
+def test_a_failing_run_fails_the_push_and_shows_the_tests_output(
+    pushed: Pushed, status: str
+) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    result = pushed.hook(JUST_STATUS=status)
+    assert result.returncode == int(status)
+    assert "the tests' own output" in result.stdout
+    assert f"fast-tests: failed (exit {status})" in result.stdout
+
+
+def test_the_tests_run_under_the_suite_lock(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    assert pushed.hook().returncode == 0
+    noted = (pushed.tmp / "suite.lock.log").read_text(encoding="utf-8")
+    assert "command=just test" in noted
+    text = HOOK.read_text(encoding="utf-8")
+    assert '"$root/scripts/suite-lock.sh" just test' in text
+    assert text.count("just test") == 2  # once in the header, once run
+
+
+def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
+    """Only the push itself decides: there is no switch."""
+    code = "\n".join(
+        line
+        for line in HOOK.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    read = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)[:}]", code)))
+    assert read == [
+        "PRE_COMMIT_REMOTE_BRANCH",
+        "PRE_COMMIT_REMOTE_NAME",
+        "PRE_COMMIT_TO_REF",
+    ]
+    assert code.count("exit 0") == 1
+
+
+def test_the_patches_are_compared_to_the_byte() -> None:
+    text = HOOK.read_text(encoding="utf-8")
+    assert "git patch-id --verbatim" in text
+    assert "--stable" not in text
+    assert "--no-ext-diff --no-textconv" in text
+
+
+def test_the_pre_push_hook_is_this_script_and_its_line_is_shown() -> None:
+    hook = CONFIG.split("      - id: fast-tests\n", 1)[1].split("      - id: ", 1)[0]
+    assert "        language: script\n" in hook
+    assert "        entry: scripts/hooks/fast-tests.sh\n" in hook
+    assert "        stages: [pre-push]\n" in hook
+    # A passing hook's output is hidden unless it asks: the line that says
+    # whether the tests ran or were skipped is the point.
+    assert "        verbose: true\n" in hook
+
+
+# -- through the hook runner itself ---------------------------------------------------
+#
+# What the runner tells a pre-push hook is not what one would guess (above), so
+# the skip is shown once on a real push: the real runner, the real hook, and a
+# `just` that records whether the tests were asked for.
+
+RUNNER_CONFIG = """repos:
+  - repo: local
+    hooks:
+      - id: fast-tests
+        name: just test (fast tier)
+        language: script
+        entry: scripts/hooks/fast-tests.sh
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false
+        verbose: true
+"""
+
+
+class RealPushes:
+    """A repository whose pushes go through the real hook runner to the real
+    hook; `just` records whether the tests were asked for."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        just = bin_dir / "just"
+        just.write_text(FAKE_JUST, encoding="utf-8")
+        just.chmod(0o755)
+        self.log = tmp_path / "just.log"
+        self.work = tmp_path / "work"
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PRE_COMMIT_", "AC_"))
+        }
+        self.env = env | {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "JUST_LOG": str(self.log),
+            "AC_SUITE_LOCK": str(tmp_path / "suite.lock"),
+            "PREK_HOME": str(tmp_path / "prek-home"),
+        }
+        origin = tmp_path / "origin.git"
+        subprocess.run(
+            ["git", "init", "-q", "--bare", "--initial-branch=main", str(origin)],
+            env=self.env,
+            check=True,
+        )
+        self.work.mkdir()
+        self.git("init", "-q", "--initial-branch=main")
+        for key, value in (
+            ("user.name", "Test"),
+            ("user.email", "test@example.test"),
+            ("commit.gpgsign", "false"),
+        ):
+            self.git("config", key, value)
+        (self.work / "scripts" / "hooks").mkdir(parents=True)
+        for rel in ("scripts/hooks/fast-tests.sh", "scripts/suite-lock.sh"):
+            shutil.copy2(REPO / rel, self.work / rel)
+        (self.work / ".pre-commit-config.yaml").write_text(RUNNER_CONFIG, encoding="utf-8")
+        self.commit("base.txt", "chore: base")
+        self.git("remote", "add", "origin", str(origin))
+        subprocess.run(
+            ["prek", "install", "--hook-type", "pre-push"],
+            cwd=self.work,
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+        self.git("push", "-q", "origin", "main")
+
+    def git(self, *args: str) -> str:
+        done = subprocess.run(
+            ["git", *args], cwd=self.work, env=self.env, capture_output=True, text=True, check=True
+        )
+        return done.stdout + done.stderr
+
+    def commit(self, rel: str, subject: str, text: str = "x\n") -> None:
+        (self.work / rel).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-qm", subject)
+
+    def main_moves_on(self, rel: str) -> None:
+        self.git("switch", "-q", "main")
+        self.commit(rel, f"feat: {rel} on main")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "feat")
+        self.git("fetch", "-q", "origin")
+
+    def push(self, *args: str) -> tuple[str, bool]:
+        """What the push said, and whether it asked for the tests."""
+        before = self.asked()
+        said = self.git("push", *args, "origin", "feat")
+        return said, self.asked() == before + 1
+
+    def asked(self) -> int:
+        return len(self.log.read_text(encoding="utf-8").splitlines()) if self.log.exists() else 0
+
+
+@pytest.fixture
+def real(tmp_path: Path) -> RealPushes:
+    return RealPushes(tmp_path)
+
+
+needs_the_runner = pytest.mark.skipif(
+    shutil.which("prek") is None, reason="needs the hook runner (prek)"
+)
+
+
+@needs_the_runner
+@pytest.mark.timeout(60)
+def test_on_a_real_push_a_rebase_is_skipped_and_says_so(real: RealPushes) -> None:
+    real.git("switch", "-qc", "feat")
+    real.commit("a.txt", "feat: a")
+    real.commit("b.txt", "feat: b")
+    said, tested = real.push()
+    assert tested
+    assert "fast-tests: running the fast tier:" in said
+    real.main_moves_on("other.txt")
+    real.git("rebase", "-q", "--force-rebase", "origin/main")
+    said, tested = real.push("--force-with-lease")
+    assert not tested, said
+    assert "fast-tests: skipped the fast tier:" in said
+    assert "2 commit(s), each the same change to the byte" in said
+    assert real.git("rev-parse", "origin/feat") == real.git("rev-parse", "HEAD")
+
+
+@needs_the_runner
+@pytest.mark.timeout(60)
+def test_on_a_real_push_new_work_and_an_edited_rebase_are_tested(real: RealPushes) -> None:
+    real.git("switch", "-qc", "feat")
+    real.commit("a.txt", "feat: a")
+    assert real.push()[1]
+    # One more commit on top.
+    real.commit("c.txt", "feat: c")
+    said, tested = real.push()
+    assert tested
+    assert "the push adds commits to what the remote has" in said
+    # A rebase with an edit in it.
+    real.main_moves_on("other.txt")
+    real.git("rebase", "-q", "--force-rebase", "origin/main")
+    real.commit("c.txt", "feat: c, edited", "edited\n")
+    real.git("reset", "-q", "--soft", "HEAD~2")
+    real.git("commit", "-qm", "feat: c")
+    said, tested = real.push("--force-with-lease")
+    assert tested, said
+    assert "is not the change" in said

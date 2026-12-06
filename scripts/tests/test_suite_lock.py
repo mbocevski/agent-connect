@@ -422,10 +422,13 @@ def test_a_note_that_cant_be_written_doesnt_fail_the_run(tmp_path: Path) -> None
 
 def test_the_pre_push_hook_runs_the_fast_tier_through_it() -> None:
     hook = CONFIG.split("      - id: fast-tests\n", 1)[1].split("      - id: ", 1)[0]
-    assert "        entry: scripts/suite-lock.sh just test\n" in hook
+    assert "        entry: scripts/hooks/fast-tests.sh\n" in hook
     assert "        stages: [pre-push]\n" in hook
+    script = (REPO / "scripts" / "hooks" / "fast-tests.sh").read_text(encoding="utf-8")
+    assert '"$root/scripts/suite-lock.sh" just test' in script
     # Only the test run: the other pre-push hooks, the push and the PR are outside it.
-    assert CONFIG.count("suite-lock.sh") == 1
+    assert "flock" not in script
+    assert "entry: scripts/suite-lock.sh" not in CONFIG
 
 
 def test_no_recipe_or_script_wraps_a_push_in_the_lock() -> None:
