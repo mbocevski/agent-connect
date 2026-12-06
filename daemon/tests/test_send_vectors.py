@@ -1,11 +1,13 @@
-"""Contract vectors ``testdata/runtime-outbox.json`` and
-``testdata/runtime-outbox-schedule.json``: what the Python runtime's send
-path answers for a set of inputs, which the Rust runtime must answer too
+"""Contract vectors ``testdata/runtime-outbox.json``,
+``testdata/runtime-outbox-schedule.json`` and
+``testdata/runtime-send-app.json``: what the Python runtime's send path
+answers for a set of inputs, which the Rust runtime must answer too
 (``runtime/tests/outbox_vectors.rs``,
-``runtime/tests/outbox_schedule_vectors.rs``, ADR-011). This test recomputes
-every answer from the Python modules, so the files can't drift from them:
-after a change to the store's outbox or the engine's outbox scheduling, run
-``scripts/gen_send_vectors.py``."""
+``runtime/tests/outbox_schedule_vectors.rs``,
+``runtime/tests/send_app_vectors.rs``, ADR-011). This test recomputes every
+answer from the Python modules, so the files can't drift from them: after a
+change to the store's outbox, the engine's outbox scheduling or how it seals
+and sends an application message, run ``scripts/gen_send_vectors.py``."""
 
 from __future__ import annotations
 
