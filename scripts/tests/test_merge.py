@@ -531,7 +531,10 @@ def test_nothing_is_deleted_when_the_merge_fails(tmp_path: Path) -> None:
     assert "api -X DELETE" not in _calls(tmp_path)
 
 
-@pytest.mark.parametrize("name", ["main", "", "null", "refs/heads/x", "a b", "a..b", "-x"])
+@pytest.mark.parametrize(
+    "name",
+    ["main", "", "null", "refs/heads/x", "a b", "a..b", "-x", "feat/", "feat//x", "a//", "/x"],
+)
 def test_only_a_plain_branch_name_other_than_main_is_deleted(tmp_path: Path, name: str) -> None:
     odd = json.dumps({**json.loads(_pr_with_ids()), "headRefName": name})
     result = _merged_directly(tmp_path, odd)
@@ -550,3 +553,25 @@ def test_the_script_touches_no_local_branch_and_no_worktree() -> None:
         "worktree prune",
     ):
         assert banned not in code
+
+
+@pytest.mark.parametrize(
+    "name", ["feat/x", "a/b/c", "fix-1.2", "release/0.1", "mainline", "x/main"]
+)
+def test_an_ordinary_branch_name_is_deleted(tmp_path: Path, name: str) -> None:
+    """Among them names that only contain `main`: the exclusion is the name itself."""
+    pr = json.dumps({**json.loads(_pr_with_ids()), "headRefName": name})
+    result = _merged_directly(tmp_path, pr)
+    assert result.returncode == 0, result.stderr
+    assert f"api -X DELETE repos/{{owner}}/{{repo}}/git/refs/heads/{name}" in _calls(tmp_path)
+
+
+def test_a_pr_into_another_base_never_gets_as_far_as_a_merge_or_a_delete(tmp_path: Path) -> None:
+    """Only PRs into main merge here, so main is the one base a head could name."""
+    other = json.dumps(
+        {**json.loads(_pr_with_ids()), "headRefName": "main", "baseRefName": "release"}
+    )
+    result = _merged_directly(tmp_path, other)
+    assert result.returncode != 0
+    assert "targets release, not main" in result.stderr
+    assert _calls(tmp_path) == ""
