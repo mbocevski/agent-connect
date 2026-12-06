@@ -27,6 +27,7 @@ use agentconnect_core::clock::Clock;
 
 use crate::inbound::{Attempts, BoxFuture, Cause, Counter, Failure, Kind, MAX_ENTRY_ATTEMPTS};
 use crate::limits::{self, MAX_PAYLOAD_DEPTH};
+use crate::pyjson::Json;
 
 /// What finishing a journal entry takes.
 #[derive(Clone, Debug, PartialEq)]
@@ -244,6 +245,57 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
         }
     }
     Ok(())
+}
+
+/// The context key that marks an entry written by a core whose commit
+/// summaries report leaves (`SUMMARY_REPORTS_LEAVES`).
+pub const SUMMARY_REPORTS_LEAVES: &str = "left_reported";
+
+/// What finishing a journal entry after a restart needs
+/// (`engine.journal_context`): the envelope without its ciphertext, whether
+/// it came from the relay, the join's invite or knock if any, and the
+/// leaves mark; canonical JSON (`engine.canonical`).
+#[must_use]
+pub fn context(
+    env: &Value,
+    from_relay: bool,
+    invite_id: Option<&str>,
+    knock_id: Option<&str>,
+) -> Vec<u8> {
+    let envelope = match env {
+        Value::Object(map) => Json::Object(
+            map.iter()
+                .filter(|(k, _)| k.as_str() != "ct")
+                .map(|(k, v)| (k.clone(), json_of(v)))
+                .collect(),
+        ),
+        other => json_of(other),
+    };
+    let mut ctx = vec![
+        ("env".to_owned(), envelope),
+        ("from_relay".to_owned(), Json::Bool(from_relay)),
+        (SUMMARY_REPORTS_LEAVES.to_owned(), Json::Bool(true)),
+    ];
+    if let Some(invite_id) = invite_id {
+        ctx.push(("invite_id".to_owned(), Json::String(invite_id.to_owned())));
+    }
+    if let Some(knock_id) = knock_id {
+        ctx.push(("knock_id".to_owned(), Json::String(knock_id.to_owned())));
+    }
+    crate::send::canonical(&Json::Object(ctx))
+}
+
+fn json_of(value: &Value) -> Json {
+    match value {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::Number(n) => Json::Number(n.clone()),
+        Value::String(s) => Json::String(s.clone()),
+        Value::Array(items) => Json::Array(items.iter().map(json_of).collect()),
+        Value::Object(map) => {
+            Json::Object(map.iter().map(|(k, v)| (k.clone(), json_of(v))).collect())
+        }
+    }
 }
 
 /// For a Welcome's entry (the core joined the group): the group, as its

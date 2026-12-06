@@ -473,16 +473,6 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     assert!(not_ported(node.replay_journal().await));
     assert!(not_ported(node.handle_env(&json!({})).await));
     assert!(not_ported(
-        Dispatching::emit(
-            &node,
-            &group,
-            "k",
-            "c",
-            agentconnect_runtime::pyjson::Json::Null
-        )
-        .await
-    ));
-    assert!(not_ported(
         Dispatching::out_of_sync(&node, &group, "r", agentconnect_runtime::pyjson::Json::Null)
             .await
     ));
@@ -549,6 +539,158 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     // A stopped node holds no databases: its hosts fail, closed.
     assert!(node.group_status(&group).is_none());
     assert!(Settle::pending(&node).is_err());
+}
+
+/// The node records an event as the Python's `Engine.emit` does: under its
+/// stable id, once, in the agent's sequence unless the group is hidden from
+/// the agent or the event is the human's alone, which are marked notified
+/// at once.
+#[tokio::test]
+async fn the_node_records_its_events_in_the_store() {
+    use agentconnect_runtime::emit::{Causes, HUMAN_EVENTS, event_id};
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    use agentconnect_runtime::pyjson::{self, Json};
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let store = || node.databases().unwrap();
+    let events = || {
+        store()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT group_id, type, data, at, event_id, agent_seq IS NOT NULL, \
+                     restricted_seq IS NOT NULL, notified FROM events ORDER BY seq",
+                    &[],
+                )
+            })
+            .unwrap()
+    };
+    let before = events().len();
+    let data = pyjson::loads(br#"{"reason":"r","epoch":4}"#, 8).unwrap();
+    let id = |group: Option<&str>, kind: &str, cause: Option<&str>, data: &Json| {
+        let rng = agentconnect_core::rng::Rng::for_test("unused: the id has a cause");
+        event_id(group, kind, cause, data, &mut Causes::default(), &rng).unwrap()
+    };
+    // An event's row; `seen` is whether it is in the agent's sequence, in
+    // the restricted tier's, and notified already.
+    let row = |group: Option<&str>, kind: &str, cause: Option<&str>, seen: [bool; 3]| {
+        let [agent, restricted, notified] = seen.map(|b| SqlValue::Integer(i64::from(b)));
+        vec![
+            group.map_or(SqlValue::Null, |g| SqlValue::Text(g.into())),
+            SqlValue::Text(kind.into()),
+            SqlValue::Text(pyjson::dumps(&data)),
+            SqlValue::Integer(1_735_689_600),
+            SqlValue::Text(id(group, kind, cause, &data)),
+            agent,
+            restricted,
+            notified,
+        ]
+    };
+
+    // The agent's: in its sequence, for the events worker.
+    Dispatching::emit(&node, &group, "relay_misbehaviour", "c-1", data.clone())
+        .await
+        .unwrap();
+    assert_eq!(node.event_wakes(), 2, "recorded, then queued");
+    // Raised again (after a crash, say): the same id, recorded once, and
+    // the events worker told again while no adapter has it.
+    Dispatching::emit(&node, &group, "relay_misbehaviour", "c-1", data.clone())
+        .await
+        .unwrap();
+    assert_eq!(node.event_wakes(), 4);
+    // Once the adapters have it, raising it again tells nobody.
+    let c1 = id(Some(&group), "relay_misbehaviour", Some("c-1"), &data);
+    store()
+        .store()
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE events SET notified = 1 WHERE event_id = ?",
+                &[SqlValue::Text(c1.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    Dispatching::emit(&node, &group, "relay_misbehaviour", "c-1", data.clone())
+        .await
+        .unwrap();
+    assert_eq!(node.event_wakes(), 4);
+    assert_eq!(node.pulses(), 0);
+    // The human's alone: marked notified at once.
+    let human = HUMAN_EVENTS[0];
+    node.emit_event(Some(&group), human, Some("c-2"), &data)
+        .unwrap();
+    assert_eq!(node.pulses(), 1);
+    // No group, no cause: the id comes from the data's epoch.
+    node.emit_event(None, "relay_misbehaviour", None, &data)
+        .unwrap();
+    // A group hidden from the agent: marked notified at once.
+    store()
+        .store()
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE groups SET hidden = 1 WHERE group_id = ?",
+                &[SqlValue::Text(group.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    node.emit_event(Some(&group), "relay_misbehaviour", Some("c-3"), &data)
+        .unwrap();
+    assert_eq!(node.pulses(), 2);
+    // The restricted tier's group: not the agent's, the tier's agent's.
+    store()
+        .store()
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE groups SET hidden = 0, tier = 1 WHERE group_id = ?",
+                &[SqlValue::Text(group.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    node.emit_event(Some(&group), "relay_misbehaviour", Some("c-5"), &data)
+        .unwrap();
+    // A tier group not the tier's yet (hidden): neither agent's.
+    store()
+        .store()
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE groups SET hidden = 1 WHERE group_id = ?",
+                &[SqlValue::Text(group.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    node.emit_event(Some(&group), "relay_misbehaviour", Some("c-6"), &data)
+        .unwrap();
+    // A group whose row is gone: hidden from every agent (fails closed).
+    let gone = Some("Z29uZQ");
+    node.emit_event(gone, "relay_misbehaviour", Some("c-7"), &data)
+        .unwrap();
+
+    let (g, kind) = (Some(group.as_str()), "relay_misbehaviour");
+    assert_eq!(
+        events()[before..],
+        [
+            row(g, kind, Some("c-1"), [true, false, true]),
+            row(g, human, Some("c-2"), [false, false, true]),
+            row(None, kind, None, [true, false, false]),
+            row(g, kind, Some("c-3"), [false, false, true]),
+            row(g, kind, Some("c-5"), [false, true, false]),
+            row(g, kind, Some("c-6"), [false, false, true]),
+            row(gone, kind, Some("c-7"), [false, false, true]),
+        ]
+    );
+    node.stop().await;
+    // A stopped node records nothing, and says so.
+    assert!(
+        node.emit_event(None, "relay_misbehaviour", Some("c-4"), &data)
+            .is_err()
+    );
 }
 
 /// A started node whose frames nobody took runs the inbound worker on them:
