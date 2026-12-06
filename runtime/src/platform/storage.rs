@@ -9,7 +9,7 @@
 #[cfg(feature = "native")]
 use std::path::Path;
 #[cfg(feature = "sqlite")]
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 #[cfg(feature = "sqlite")]
 use agentconnect_core::DbKey;
@@ -321,13 +321,21 @@ impl SqlCipherStorage {
     /// either. Whether it did. It never waits: another connection reading or
     /// writing makes it give up at once (`false`) rather than hold this one
     /// for the busy timeout; the next pass tries again. A database without a
-    /// write-ahead log (the browser's) has nothing to empty.
+    /// write-ahead log (the browser's) has nothing to empty. Called while
+    /// the connection is in use (inside a transaction of this store, on
+    /// this thread or another) it doesn't wait for it either: `false`, as
+    /// the Python's does inside a transaction.
     ///
     /// # Errors
     ///
     /// [`StorageError::Backend`] if SQLite fails.
     pub fn checkpoint(&self) -> Result<bool, StorageError> {
-        let conn = self.sql.lock();
+        let conn = match self.sql.conn.try_lock() {
+            Ok(conn) => conn,
+            // As `lock`: the transaction that panicked rolled back.
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+        };
         let busy: i64 = without_waiting(&conn, |c| {
             c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
         })?;
