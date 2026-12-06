@@ -880,7 +880,10 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "identity's), two comparisons of replicas paired crosswise: `outcome` is "
         "`replicas` and `instance` the member's instance to name with `--instance`. "
         "Otherwise it is treated as codes that differ: the daemon leaves the group "
-        "(`outcome` `mismatch`, SPEC 11.5).",
+        "(`outcome` `mismatch`, SPEC 11.5). So is a report for a comparison the daemon "
+        "has forgotten, for 7 days after: it remembers which member it was with. An id "
+        "it never knew (or a restart since) is `not_found`, and the group stays: report "
+        "the mismatch with `sas/mismatch` instead.",
         request={"self": "str", "peer": "str"},
         response={
             "outcome": "str",

@@ -751,6 +751,42 @@ def test_verify_labels_that_dont_mirror_are_a_mismatch(fake: Fake) -> None:
     assert not fake.posts("/verify")
 
 
+def test_verify_labels_for_a_run_not_known_offer_the_mismatch(fake: Fake) -> None:
+    """A labels report the daemon refuses with not_found (a run it no longer
+    knows) still lands on the mismatch action: verify offers it, and takes it
+    only on a yes."""
+    sas_routes(fake)
+    labels = f"POST /v0/groups/{GID}/sas/runs/{RUN}/labels"
+    msg = f"no such comparison: report the mismatch (POST /v0/groups/{GID}/sas/mismatch)"
+    fake.routes[labels] = ApiClientError(404, "not_found", msg)
+    result = fake.run("verify", GID, input="y\nn\n2222aaaa 3333bbbb\ny\n")
+    assert result.exit_code == 6, result.output
+    assert "Treat this as different codes and leave the group?" in result.output
+    assert fake.posts("/mismatch")[0] == (True, {"run": RUN})
+    assert "You have left" in result.stdout
+    assert not fake.posts("/verify")
+
+
+def test_verify_labels_for_a_run_not_known_leave_only_on_a_yes(fake: Fake) -> None:
+    sas_routes(fake)
+    labels = f"POST /v0/groups/{GID}/sas/runs/{RUN}/labels"
+    fake.routes[labels] = ApiClientError(404, "not_found", "no such comparison")
+    result = fake.run("verify", GID, input="y\nn\n2222aaaa 3333bbbb\nn\n")
+    assert result.exit_code == 3, result.output
+    assert not fake.posts("/mismatch")
+    assert not fake.posts("/verify")
+
+
+def test_verify_labels_for_a_run_not_known_leave_not_on_enter(fake: Fake) -> None:
+    """The offer's default is no: Enter doesn't leave."""
+    sas_routes(fake)
+    labels = f"POST /v0/groups/{GID}/sas/runs/{RUN}/labels"
+    fake.routes[labels] = ApiClientError(404, "not_found", "no such comparison")
+    result = fake.run("verify", GID, input="y\nn\n2222aaaa 3333bbbb\n\n")
+    assert result.exit_code == 3, result.output
+    assert not fake.posts("/mismatch")
+
+
 def test_verify_labels_of_crossed_replicas_count_and_restart(fake: Fake) -> None:
     """Same code, labels that name replicas paired crosswise: no answer is
     recorded, and the humans start again with --instance."""
