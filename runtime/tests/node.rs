@@ -1041,9 +1041,10 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     }
     assert_eq!(node.acks_sent(), 1, "the effects' frame waits unacked");
     assert_eq!(inbox(), SqlValue::Integer(0));
-    // Its effects went past the fork watch and stopped at the messages the
-    // daemon keeps to itself (their ports), and rolled back whole: the
-    // message counted toward the key update was not kept.
+    // Its effects went past the fork watch and the messages the daemon
+    // keeps to itself (an agent message isn't one), stopped at the delivery
+    // decision (its port), and rolled back whole: the message counted
+    // toward the key update was not kept.
     let counted = databases
         .store()
         .transaction(|tx| {
@@ -1058,7 +1059,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         r.event == "not_ported"
             && r.fields
                 .iter()
-                .any(|(k, v)| k == "owner" && v == "daemon_only: introductions, succession, SAS")
+                .any(|(k, v)| k == "owner" && v == "MAR-389 N3b")
     }));
 
     // The checks before the core would mark the group out of sync after
