@@ -37,7 +37,7 @@ pub const REJOIN_KEYS: [&str; 2] = ["group_creator", "group_roster"];
 
 /// The tables whose rows of a group [`delete_data`] deletes, in the order
 /// the Python store deletes them.
-const GROUP_TABLES: [&str; 15] = [
+const GROUP_TABLES: [&str; 16] = [
     "members",
     "agent_cards",
     "group_safety",
@@ -53,6 +53,8 @@ const GROUP_TABLES: [&str; 15] = [
     "sas_answered",
     "sas_sent",
     "sas_warnings",
+    // Signed votes naming the voter and both owners.
+    "succession_votes",
 ];
 
 /// A value bound as Python's `sqlite3` binds the Python value this JSON
@@ -224,9 +226,9 @@ fn delete_keys(tx: &mut dyn Tx, group_id: &str, prefixes: &[&str]) -> Result<(),
     Ok(())
 }
 
-/// Forget a group's members, cards, safety settings, held messages, join
-/// approvals and per-group keys ([`GROUP_KEYS`]); its held inbox rows are
-/// dropped (`delete_group_data`). Audit rows, transcript entries and the
+/// Forget a group's members, cards, safety settings, held messages,
+/// succession votes, join approvals and per-group keys ([`GROUP_KEYS`]);
+/// its held inbox rows are dropped (`delete_group_data`). Audit rows, transcript entries and the
 /// ended connections rules made stay until their retention ends, and so
 /// do the approvals those connections name; a connection still live goes
 /// with the group.
