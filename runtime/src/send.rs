@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use crate::limits::{MAX_KEYS, RateLimiter};
 use crate::outbox::{MAX_COMMIT_ATTEMPTS, Refused, retryable};
-use crate::policy::{Budgeted, Decision, Hold, HoldRequest, Outbound, Policy, Settings};
+use crate::policy::{Budgeted, Decision, Hold, HoldRequest, Inbound, Outbound, Policy, Settings};
 use crate::pyjson::{self, Json};
 use crate::store::GroupRow;
 use crate::store::outbox::OutboxRow;
@@ -902,7 +902,23 @@ impl Safety {
                 on: m.clone(),
             });
         }
-        let settings = self.settings(&m.group_id)?;
+        self.with_policy(&m.group_id, |policy| {
+            Cleared::by_policy(policy, m, &mut |r| (self.hold)(r))
+        })
+    }
+
+    /// The policy for `group_id`, assembled from the group's own settings,
+    /// the daemon's one rate limiter and the tier's budgets, for `f`.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or a limiter left poisoned by a panic.
+    fn with_policy<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&mut Policy<'_>) -> R,
+    ) -> Result<R, Stop> {
+        let settings = self.settings(group_id)?;
         // A panic elsewhere while it held the lock may have left its
         // windows half-updated: nothing is decided on them (fails closed).
         let mut limiter = self
@@ -910,7 +926,7 @@ impl Safety {
             .lock()
             .map_err(|_| Stop::Error("the rate limiter's lock is poisoned".into()))?;
         // A store failure taking the tier's budgets drops the message, so
-        // nothing after the budgets runs, and then stops the queue.
+        // nothing after the budgets runs, and then stops the caller.
         let mut failure = None;
         let mut budgets = |b: Budgeted<'_>| {
             (self.budgets)(b).unwrap_or_else(|stop| {
@@ -918,12 +934,93 @@ impl Safety {
                 false
             })
         };
-        let cleared = {
+        let out = {
             let mut policy = Policy::new(&settings, &mut limiter).with_budget(&mut budgets);
-            Cleared::by_policy(&mut policy, m, &mut |r| (self.hold)(r))
+            f(&mut policy)
         };
-        failure.map_or(Ok(cleared), Err)
+        failure.map_or(Ok(out), Err)
     }
+
+    /// SPEC §10.2 before anything else reads a received message
+    /// (`SafetyPolicy.admit`): a refusal, or an [`Admitted`] token for
+    /// [`Safety::inbound`], which then doesn't count the message twice.
+    /// The rates and the tier's daily budgets count it.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or a limiter left poisoned by a panic.
+    pub fn admit(
+        &self,
+        m: &Inbound,
+        drain_exempt: &mut dyn FnMut() -> bool,
+    ) -> Result<Admission, Stop> {
+        let refused = self.with_policy(&m.group_id, |policy| policy.admit(m, drain_exempt))?;
+        Ok(match refused {
+            Some(decision) => Admission::Refused(decision),
+            None => Admission::Admitted(Admitted { on: admitted_on(m) }),
+        })
+    }
+
+    /// The decision for a received message (`SafetyPolicy.inbound`). It is
+    /// admitted first unless `admitted` is this daemon's own [`Admitted`]
+    /// token for this very message: nothing the message carries (its own
+    /// `admitted` field included) can skip the rates or the budgets.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or a limiter left poisoned by a panic.
+    pub fn inbound(
+        &self,
+        m: &Inbound,
+        admitted: Option<&Admitted>,
+        drain_exempt: &mut dyn FnMut() -> bool,
+    ) -> Result<Decision, Stop> {
+        let mut m = m.clone();
+        m.admitted = admitted.is_some_and(|a| a.on == admitted_on(&m));
+        self.with_policy(&m.group_id, |policy| {
+            policy.inbound(&m, &mut |r| (self.hold)(r), drain_exempt)
+        })
+    }
+}
+
+/// What [`Safety::admit`] answered.
+#[derive(Debug, Clone)]
+pub enum Admission {
+    /// Dropped before anything else reads it.
+    Refused(Decision),
+    /// Admitted: its token, for [`Safety::inbound`].
+    Admitted(Admitted),
+}
+
+/// This daemon's admission of one received message: only [`Safety::admit`]
+/// makes one, and it holds only for the message it was made for.
+#[derive(Debug, Clone)]
+pub struct Admitted {
+    on: (
+        String,
+        String,
+        String,
+        serde_json::Map<String, Value>,
+        usize,
+    ),
+}
+
+fn admitted_on(
+    m: &Inbound,
+) -> (
+    String,
+    String,
+    String,
+    serde_json::Map<String, Value>,
+    usize,
+) {
+    (
+        m.group_id.clone(),
+        m.sender.clone(),
+        m.instance.clone(),
+        m.inner.clone(),
+        m.size,
+    )
 }
 
 /// The steps of the transaction that records a queued message.
