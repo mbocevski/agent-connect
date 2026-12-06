@@ -489,6 +489,8 @@ async def test_a_knock_welcome_joins_once(
     await recover(cluster, k, mode, fired)
     gid = await joined(k, sent["knock_id"])
     await cluster.settle(gid, 1)
+    # The welcome's journal entry is cleared by a retry, which may still run.
+    await cluster.until_passing(lambda: not k.daemon.client.journal_pending())
     assert [g.group_id for g in k.daemon.store.groups() if g.status == "active"] == [gid]
     assert len(events(k, "joined")) == 1
     assert k.daemon.client.journal_pending() == []

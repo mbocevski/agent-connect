@@ -25,7 +25,7 @@ import asyncio
 import io
 import random
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,6 +75,29 @@ HANDOVER_TURNS = 100
 # HTTP when the group is joined: the wait is for the handover, not for a count
 # of loop turns, and ends when the daemon says an event was handed over.
 HANDOVER_GUARD = 5.0
+
+
+async def advance_until(
+    advance: Callable[[float], Awaitable[None]],
+    step: float,
+    predicate: Callable[[], bool],
+    within: float = WAIT,
+) -> None:
+    """Advance the clock by ``step``, again and again, until ``predicate``
+    holds. What the woken timers start may take real time (a thread, a
+    socket), so it gets :data:`QUIET` seconds to make the predicate hold
+    before the next advance: a count of bare advances would run out first on a
+    slow machine."""
+    loop = asyncio.get_running_loop()
+
+    async def run() -> None:
+        while not predicate():
+            await advance(step)
+            settled = loop.time() + QUIET
+            while not predicate() and loop.time() < settled:  # noqa: ASYNC110 - any state
+                await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(run(), within)
 
 
 async def handed_over(nodes: list[Node]) -> None:

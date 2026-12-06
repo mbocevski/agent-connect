@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable
-from typing import Any, override
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, Protocol, override
 
 import pytest
 
@@ -33,13 +33,38 @@ from agentconnect.identity import load_db_key
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime.engine import HUMAN_EVENTS, DaemonError
 from agentconnect.store import Store
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 
 pytestmark = pytest.mark.hosts("daemon")
 
 Advance = Callable[[float], Awaitable[None]]
 Cut = Callable[[Node], Awaitable[None]]
 TEXTS = ["one", "two", "three"]
+
+
+class Releasable(Protocol):
+    release: asyncio.Event
+
+
+class Releasing(Protocol):
+    def __call__[A: Releasable](self, adapter: A) -> A: ...
+
+
+@pytest.fixture
+async def releasing(cluster: Cluster) -> AsyncIterator[Releasing]:
+    """Release an adapter's stalled handlers when the test ends, however it
+    ends. A handler that ignores its cancellation ends no other way, and a
+    failed test would otherwise wait for it for ever, past any timeout. Torn
+    down before the cluster, whose close waits for the handlers."""
+    adapters: list[Releasable] = []
+
+    def keep[A: Releasable](adapter: A) -> A:
+        adapters.append(adapter)
+        return adapter
+
+    yield keep
+    for adapter in adapters:
+        adapter.release.set()
 
 
 class Stuck(RecordingAdapter):
@@ -792,13 +817,13 @@ async def test_no_human_event_reaches_an_adapter_whatever_crashes(
 
 @pytest.mark.parametrize("ignore_cancel", [False, True])
 async def test_an_event_handler_that_hangs_times_out_and_is_retried(
-    cluster: Cluster, advance: Advance, ignore_cancel: bool
+    cluster: Cluster, advance: Advance, releasing: Releasing, ignore_cancel: bool
 ) -> None:
     """An ``on_event`` that doesn't return within the handler timeout is
     cancelled and the event handed over again after the backoff, as a
     delivery is; the other adapter's events don't wait for it. One that
     ignores its cancellation is kept (``handler_ignored_cancel``)."""
-    stalls = StallsOnce(ignore_cancel=ignore_cancel)
+    stalls = releasing(StallsOnce(ignore_cancel=ignore_cancel))
     a = await cluster.node("a", adapters=("stalls", "recording"), make_adapters=extra(stalls))
     a.events_may_fail = True
     b = await cluster.node("b")
@@ -811,17 +836,11 @@ async def test_an_event_handler_that_hangs_times_out_and_is_retried(
     assert stuck in {e.event_id for e in a.adapter.events}
     assert stuck not in {e.event_id for e in stalls.events}
     timeout = a.daemon.config.sdk_handler_timeout
-    for _ in range(20):
-        if stalls.of_type("member_joined"):
-            break
-        await advance(timeout)
+    await advance_until(advance, timeout, lambda: bool(stalls.of_type("member_joined")))
     # Handed over again after the timeout, and the events after it too.
     assert stuck in {e.event_id for e in stalls.events}
-    assert stalls.of_type("member_joined")
     kept = [t for ts in a.daemon._kept_event_handlers.values() for t in ts if not t.done()]
     assert len(kept) == (1 if ignore_cancel else 0)
-    stalls.release.set()
-    await asyncio.sleep(0)
 
 
 class IgnoresCancel(RecordingAdapter):
@@ -844,14 +863,14 @@ class IgnoresCancel(RecordingAdapter):
 
 
 async def test_a_second_handler_that_ignores_its_cancellation_waits_or_is_kept(
-    cluster: Cluster, advance: Advance
+    cluster: Cluster, advance: Advance, releasing: Releasing
 ) -> None:
     """While a group and adapter keep one handler left running, the next one
     that ignores its cancellation is waited for; if the worker ends during
     that wait, it is kept too, never left untracked."""
     a = await cluster.node("a")
     e = a.daemon
-    hole = IgnoresCancel()
+    hole = releasing(IgnoresCancel())
     timeout = e.config.sdk_handler_timeout
 
     async def hand(n: int) -> None:
@@ -906,13 +925,13 @@ class CountsRunning(IgnoresCancel):
 
 
 async def test_a_worker_cancelled_mid_call_keeps_a_handler_that_ignores_it(
-    cluster: Cluster,
+    cluster: Cluster, releasing: Releasing
 ) -> None:
     """The events loop restarting its workers cancels a hand-over before its
     timeout: a handler that ignores that is kept, never left untracked."""
     a = await cluster.node("a")
     e = a.daemon
-    hole = CountsRunning()
+    hole = releasing(CountsRunning())
     for n in range(2):
         w = asyncio.ensure_future(e._hand_event("g", hole, None, Event("x", "g", {}, "e1")))
         await until_started(hole, n + 1)
@@ -928,12 +947,14 @@ async def test_a_worker_cancelled_mid_call_keeps_a_handler_that_ignores_it(
     assert hole.running == 0
 
 
-async def test_no_hand_over_starts_while_two_kept_handlers_run(cluster: Cluster) -> None:
+async def test_no_hand_over_starts_while_two_kept_handlers_run(
+    cluster: Cluster, releasing: Releasing
+) -> None:
     """With two kept handlers of a group and adapter still running, the
     next hand-over waits for one to stop before it starts its handler."""
     a = await cluster.node("a")
     e = a.daemon
-    hole = CountsRunning()
+    hole = releasing(CountsRunning())
     for n in range(2):
         w = asyncio.ensure_future(e._hand_event("g", hole, None, Event("x", "g", {}, f"e{n}")))
         await until_started(hole, n + 1)
