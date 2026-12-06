@@ -914,8 +914,9 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     };
     use agentconnect_runtime::inbound::Kind;
     use agentconnect_runtime::platform::{SqlValue, Storage as _};
-    use agentconnect_runtime::receive::{CoreRefusal, Dispatching, Grouping};
+    use agentconnect_runtime::receive::{CoreRefusal, Dispatching, Finishing, Grouping};
 
+    let _ = records();
     let (dir, keys) = fixture();
     let clock = clock();
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
@@ -1040,6 +1041,24 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     }
     assert_eq!(node.acks_sent(), 1, "the effects' frame waits unacked");
     assert_eq!(inbox(), SqlValue::Integer(0));
+    // Its effects stopped at the fork watch (porter3's port) and rolled
+    // back whole: the message counted toward the key update was not kept.
+    let counted = databases
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT msgs_since_commit FROM groups WHERE group_id = ?",
+                &[SqlValue::Text(group_id.clone())],
+            )
+        })
+        .unwrap();
+    assert_eq!(counted, [vec![SqlValue::Integer(0)]]);
+    assert!(records().lock().unwrap().iter().any(|r| {
+        r.event == "not_ported"
+            && r.fields
+                .iter()
+                .any(|(k, v)| k == "owner" && v == "forks: porter3")
+    }));
 
     // The checks before the core would mark the group out of sync after
     // acking: from an epoch ahead of the one the store holds, and an
@@ -1098,6 +1117,58 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .await
         .unwrap();
     assert_eq!(node.acks_sent(), 3);
+    // The node's own message, echoed back by the relay: the core knows it
+    // as its own, and its effects record it done; its journal entry is
+    // consumed and the relay's copy acked.
+    let echo = {
+        let client = databases.client().lock().unwrap();
+        let mut own_group = client.load_group(&gid).unwrap().unwrap();
+        let mine = serde_json::to_vec(&json!({
+            "v": 0, "seq": 1, "sender": client.instance().identity(),
+            "instance_id": client.instance().cert().instance_id_hex(), "to": ["*"], "hop": 0,
+            "origin": "agent", "kind": "a2a.message", "body": {"text": "mine"},
+        }))
+        .unwrap();
+        own_group.seal(&client, &mine).unwrap()
+    };
+    node.handle_env(&env("m-own", &own, &echo)).await.unwrap();
+    assert_eq!(node.acks_sent(), 4);
+    let own_row = databases
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT state FROM inbox WHERE sender = ? AND msg_id = 'm-own'",
+                &[SqlValue::Text(own.clone())],
+            )
+        })
+        .unwrap();
+    assert_eq!(own_row, [vec![SqlValue::Text("done".into())]]);
+    assert!(
+        !pending()
+            .iter()
+            .any(|e| e.key == agentconnect_runtime::envelope::journal_key(&own, "m-own")),
+        "consumed"
+    );
+
+    // A message whose group is no longer active is recorded dropped.
+    let state = Finishing::apply_dropped(&node, "receive", &env("m-gone", &sender, &ct)).unwrap();
+    assert_eq!(state, "dropped");
+    let dropped = databases
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT group_id, state FROM inbox WHERE msg_id = 'm-gone'",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        dropped,
+        [vec![
+            SqlValue::Text(group_id.clone()),
+            SqlValue::Text("dropped".into())
+        ]]
+    );
     // Settling a group that ended deletes it from the core.
     agentconnect_runtime::settle::Settle::delete_group(&node, &gid).unwrap();
     assert!(
@@ -1111,7 +1182,12 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     );
     let rows = databases
         .store()
-        .transaction(|tx| tx.query("SELECT sender, msg_id, group_id, state FROM inbox", &[]))
+        .transaction(|tx| {
+            tx.query(
+                "SELECT sender, msg_id, group_id, state FROM inbox WHERE msg_id = 'm-1'",
+                &[],
+            )
+        })
         .unwrap();
     assert_eq!(
         rows,
@@ -1122,6 +1198,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
             SqlValue::Text("done".into()),
         ]]
     );
+
     drop(databases);
     node.stop().await;
 }
@@ -1148,7 +1225,7 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
         .store()
         .transaction(|tx| tx.execute("DROP TABLE groups", &[]).map(drop))
         .unwrap();
-    let failed = agentconnect_runtime::receive::finish(&node, &env, true, "receive")
+    let failed = agentconnect_runtime::receive::finish(&node, &env, &json!({}), true, "receive")
         .await
         .unwrap_err();
     assert_eq!(failed.reason, "StorageError");
@@ -1191,8 +1268,8 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
 /// unacked, retried without being counted, and the log names the port that
 /// fills it. A malformed commit of a held group is reported, then waits for
 /// marking its group out of sync (the groups' port); a malformed join
-/// request waits for the joins' port; a message whose group is no longer
-/// active, and one failing alone, wait for the effects' port (N3b).
+/// request waits for the joins' port; one failing alone waits for its port
+/// (N3b).
 #[tokio::test]
 async fn each_unported_path_waits_unacked_and_names_its_port() {
     use agentconnect_runtime::inbound::{Failure, Kind};
@@ -1223,17 +1300,13 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
         Grouping::out_of_sync(&node, &group, "epoch_ahead", "c").await,
         "2c groups",
     );
-    waits(
-        Finishing::apply_dropped(&node, "receive", &commit).map(drop),
-        "MAR-389 N3b",
-    );
     let failure = Failure {
         kind: Kind::Fails,
         group_id: None,
         reason: "ValueError".into(),
     };
     waits(
-        Finishing::fail_message(&node, &commit, failure)
+        Finishing::fail_message(&node, &commit, &json!({}), failure)
             .await
             .map(drop),
         "MAR-389 N3b",

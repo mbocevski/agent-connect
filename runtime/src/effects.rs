@@ -26,8 +26,8 @@ pub trait Effects {
     fn record(&self, state: &str, delivery: Option<&Json>, hop: Option<u64>)
     -> Result<(), Failure>;
 
-    /// Emit an event about the group.
-    fn emit<'a>(&'a self, kind: &'a str, data: Value) -> BoxFuture<'a, Result<(), Failure>>;
+    /// Emit an event about the group, `data` in the Python's key order.
+    fn emit<'a>(&'a self, kind: &'a str, data: Json) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Count a message since this instance's last commit (SPEC §3.1).
     ///
@@ -99,7 +99,7 @@ pub trait Effects {
     /// # Errors
     ///
     /// The store's failure.
-    fn violation(&self, identity: &str, reason: &str) -> Result<Option<Value>, Failure>;
+    fn violation(&self, identity: &str, reason: &str) -> Result<Option<Json>, Failure>;
 
     /// Hold the message for the human's approval.
     fn hold<'a>(&'a self, delivery: &'a Json, size: usize) -> BoxFuture<'a, Result<(), Failure>>;
@@ -208,7 +208,10 @@ async fn application<E: Effects + ?Sized>(
         e.record("dropped", None, None)?;
         e.emit(
             "relay_misbehaviour",
-            serde_json::json!({"reason": "epoch_mismatch"}),
+            Json::Object(vec![(
+                "reason".into(),
+                Json::String("epoch_mismatch".into()),
+            )]),
         )
         .await?;
         return Ok("dropped".into());
@@ -282,7 +285,11 @@ async fn application<E: Effects + ?Sized>(
         };
         e.emit(
             "close_requested",
-            serde_json::json!({"sender": sender, "reason": reason}),
+            // `emit(..., sender=..., reason=...)`: in that order.
+            Json::Object(vec![
+                ("sender".into(), Json::String(sender)),
+                ("reason".into(), Json::String(reason)),
+            ]),
         )
         .await?;
     }
