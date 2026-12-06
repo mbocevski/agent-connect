@@ -965,10 +965,12 @@ pub async fn opfs_lost(name: String, other: String) -> Result<String, JsError> {
 pub async fn opfs_trap(name: String) -> Result<String, JsError> {
     use agentconnect_runtime::platform::Storage as _;
 
-    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let files = &opfs.files;
     let (keys, _) = member_keys(&name, false).await?;
     let dir = BrowserHost::new(keys)
-        .data_dir(crate::storage::OPFS_VFS, &files)
+        .data_dir(crate::storage::OPFS_VFS, files)
+        .await
         .map_err(js)?;
     dir.daemon
         .transaction(|tx| {
@@ -1001,10 +1003,12 @@ pub async fn opfs_trap(name: String) -> Result<String, JsError> {
 pub async fn opfs_check(name: String) -> Result<String, JsError> {
     use agentconnect_runtime::platform::{SqlValue, Storage as _};
 
-    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let files = &opfs.files;
     let (keys, _) = member_keys(&name, false).await?;
     let dir = BrowserHost::new(keys)
-        .data_dir(crate::storage::OPFS_VFS, &files)
+        .data_dir(crate::storage::OPFS_VFS, files)
+        .await
         .map_err(js)?;
     let one = |sql: &str| -> Result<Option<SqlValue>, JsError> {
         Ok(dir
@@ -1018,7 +1022,7 @@ pub async fn opfs_check(name: String) -> Result<String, JsError> {
     let uncommitted = one("SELECT count(*) FROM kv WHERE key LIKE 'uncommitted-%'")?;
     let integrity = one("PRAGMA integrity_check")?;
     drop(dir);
-    files.0.pause().map_err(js)?;
+    opfs.release().map_err(js)?;
     let n = |v: Option<SqlValue>| match v {
         Some(SqlValue::Integer(i)) => i,
         _ => -1,
@@ -1039,13 +1043,25 @@ pub async fn opfs_check(name: String) -> Result<String, JsError> {
 /// since the pool won't export a database with a hot journal beside it.
 #[wasm_bindgen(js_name = opfsOtherKey)]
 pub async fn opfs_other_key(other: String) -> Result<String, JsError> {
-    let files = crate::storage::install_opfs().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let files = &opfs.files;
     let (keys, _) = member_keys(&other, false).await?;
+    // A database key of its own: without one, the files are lost state.
+    let mut key = [0u8; 32];
+    Rng::os().map_err(js)?.fill(&mut key).map_err(js)?;
+    agentconnect_runtime::platform::KeyStore::put(
+        keys.as_ref(),
+        agentconnect_runtime::identity::DB_KEY,
+        &key,
+    )
+    .map_err(js)?;
+    keys.flush().await.map_err(js)?;
     let said = BrowserHost::new(keys)
-        .data_dir(crate::storage::OPFS_VFS, &files)
+        .data_dir(crate::storage::OPFS_VFS, files)
+        .await
         .err()
         .map_or_else(|| "opened".to_owned(), |e| e.to_string());
-    files.0.pause().map_err(js)?;
+    opfs.release().map_err(js)?;
     Ok(said)
 }
 

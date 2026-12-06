@@ -366,6 +366,7 @@ async def test_an_interrupted_transaction_is_rolled_back_whatever_the_key(page: 
         "integrity": "ok",
     }
 
+
 async def hold(page: Page, key: str) -> None:
     """Worker `key` opens the member's storage and holds it."""
     async with page.expect_console_message(lambda m: "opfsHold: holding" in m.text):
