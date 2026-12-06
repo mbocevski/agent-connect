@@ -99,7 +99,8 @@ case "$1 $2" in
             echo "Head branch was modified" >&2
             exit 1
         fi ;;
-    "api repos/{owner}/{repo}/compare/main..."*)
+    "api repos/{owner}/{repo}/compare/"*)
+        echo "$2" >>"$FAKE_LOG.compare"
         if [ -n "${FAKE_COMPARE_FAIL:-}" ]; then
             echo "HTTP 502" >&2
             exit 1
@@ -255,7 +256,10 @@ def test_a_flagged_title_on_a_dependabot_pr_is_refused(tmp_path: Path) -> None:
     assert "AI-tool attribution" in result.stderr
 
 
-CHECKS = json.dumps([{"name": "ci-ok", "bucket": "pass"}])
+MACOS = "platforms / test (macos-arm64)"
+LINUX_ARM = "platforms / test (linux-arm64)"
+CI_OK = {"name": "ci-ok", "bucket": "pass"}
+CHECKS = json.dumps([CI_OK, {"name": MACOS, "bucket": "pass"}])
 QUEUED = json.dumps(
     {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED", "position": 1}}}}
 )
@@ -347,6 +351,195 @@ def test_without_a_queue_a_green_pr_is_squash_merged_bound_to_its_head(tmp_path:
     assert "--body  " in merge or merge.rstrip().endswith("--body")
     # Bound to the head that was checked, so a push in between is refused.
     assert "--match-head-commit abc123" in merge
+
+
+# -- macOS: a pull request merged by itself has passed there ---------------------------
+#
+# CI leaves the macOS job out of a pull request's run when a batch can test it
+# (TESTING.md). Merged without a batch, the pull request's own run is all there
+# is, so it has to include macOS, or to have needed no platform job at all.
+
+
+def _merge_with(tmp_path: Path, checks: list[dict[str, str]]) -> subprocess.CompletedProcess[str]:
+    return _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=json.dumps(checks),
+        FAKE_QUEUE_JSON=NO_QUEUE,
+    )
+
+
+def _not_merged(tmp_path: Path) -> bool:
+    return not [line for line in _calls(tmp_path).splitlines() if line.startswith("merge ")]
+
+
+def test_a_pr_whose_run_left_macos_out_is_not_merged_by_itself(tmp_path: Path) -> None:
+    result = _merge_with(tmp_path, [CI_OK, {"name": LINUX_ARM, "bucket": "pass"}])
+    assert result.returncode == 1
+    assert "merge refused: #7 has no macOS result" in result.stderr
+    # The way out, as it is typed.
+    assert "'just merge-train --batch 7'" in result.stderr
+    assert "the 'macos' label" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_pr_with_no_platform_check_at_all_is_not_merged_by_itself(tmp_path: Path) -> None:
+    result = _merge_with(tmp_path, [CI_OK])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("bucket", ["pending", "fail", "cancel", "skipping", "", "passed"])
+def test_a_macos_job_that_hasnt_passed_refuses_the_merge(tmp_path: Path, bucket: str) -> None:
+    result = _merge_with(
+        tmp_path,
+        [CI_OK, {"name": MACOS, "bucket": bucket}, {"name": "platforms", "bucket": "pass"}],
+    )
+    assert result.returncode == 1
+    assert f"the macOS job of #7 ('{MACOS}') has not passed (it is: {bucket})" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_pr_that_needed_no_platform_job_merges_without_one(tmp_path: Path) -> None:
+    """A change to documents alone: `changes` skipped the platform jobs."""
+    result = _merge_with(tmp_path, [CI_OK, {"name": "platforms", "bucket": "skipping"}])
+    assert result.returncode == 0, result.stderr
+    assert "macOS: not needed, the platform jobs were skipped for this change" in result.stdout
+    assert not _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("bucket", ["pass", "pending", "fail", "cancel", ""])
+def test_only_a_skip_of_the_platform_jobs_stands_in_for_macos(tmp_path: Path, bucket: str) -> None:
+    result = _merge_with(tmp_path, [CI_OK, {"name": "platforms", "bucket": bucket}])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "platforms / test (macos-arm64) ",
+        "platforms / test (macos-arm64)x",
+        "x platforms / test (macos-arm64)",
+        "test (macos-arm64)",
+        "Platforms / test (macos-arm64)",
+        "nightly / platforms / test (macos-arm64)",
+    ],
+)
+def test_no_other_checks_name_counts_as_the_macos_job(tmp_path: Path, name: str) -> None:
+    result = _merge_with(tmp_path, [CI_OK, {"name": name, "bucket": "pass"}])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_skipped_platform_job_doesnt_excuse_a_macos_job_that_failed(tmp_path: Path) -> None:
+    result = _merge_with(
+        tmp_path,
+        [CI_OK, {"name": MACOS, "bucket": "fail"}, {"name": "platforms", "bucket": "skipping"}],
+    )
+    assert result.returncode == 1
+    assert "has not passed (it is: fail)" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+# -- two checks of one name -------------------------------------------------------------
+#
+# A name can be listed twice (a re-run, a second workflow with a job of that
+# name). Every check of the name has to say the same: the first one listed is
+# not the answer.
+
+
+def _both_orders(*checks: dict[str, str]) -> list[list[dict[str, str]]]:
+    return [list(checks), list(reversed(checks))]
+
+
+@pytest.mark.parametrize("other", ["fail", "pending", "skipping", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_a_required_check_listed_twice_has_to_have_passed_both_times(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders(CI_OK, {"name": "ci-ok", "bucket": other})[order]
+    result = _merge_with(tmp_path, [*twice, {"name": MACOS, "bucket": "pass"}])
+    assert result.returncode == 1
+    assert f"required check 'ci-ok': {other}" in result.stderr
+    assert "required checks are not all green" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("other", ["fail", "pending", "skipping", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_a_macos_job_listed_twice_has_to_have_passed_both_times(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders({"name": MACOS, "bucket": "pass"}, {"name": MACOS, "bucket": other})
+    result = _merge_with(tmp_path, [CI_OK, *twice[order]])
+    assert result.returncode == 1
+    assert f"has not passed (it is: {other})" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("other", ["pass", "fail", "pending", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_the_platform_jobs_count_as_skipped_only_when_every_such_check_is(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders(
+        {"name": "platforms", "bucket": "skipping"}, {"name": "platforms", "bucket": other}
+    )
+    result = _merge_with(tmp_path, [CI_OK, *twice[order]])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_checks_listed_twice_that_agree_are_taken(tmp_path: Path) -> None:
+    passed = [CI_OK, CI_OK, {"name": MACOS, "bucket": "pass"}, {"name": MACOS, "bucket": "pass"}]
+    assert _merge_with(tmp_path, passed).returncode == 0
+    again = tmp_path / "again"
+    again.mkdir()
+    skipped = {"name": "platforms", "bucket": "skipping"}
+    result = _merge_with(again, [CI_OK, skipped, skipped])
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_macos_pass_is_said_in_the_output(tmp_path: Path) -> None:
+    result = _merge_with(tmp_path, [CI_OK, {"name": MACOS, "bucket": "pass"}])
+    assert result.returncode == 0, result.stderr
+    assert f"macOS: '{MACOS}' passed on this head" in result.stdout
+
+
+def test_with_a_merge_queue_the_macos_rule_is_not_applied(tmp_path: Path) -> None:
+    """A queue takes no batch, so there would be no way in; the repository has
+    none, and CONTRIBUTING.md says what to settle before it gets one."""
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=json.dumps([CI_OK]),
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_macos_checks_name_is_the_one_ci_gives_it() -> None:
+    workflows = REPO / ".github" / "workflows"
+    ci = (workflows / "ci.yml").read_text(encoding="utf-8")
+    platforms = (workflows / "platform-tests.yml").read_text(encoding="utf-8")
+    assert "\n  platforms:\n" in ci
+    assert "    name: test (${{ matrix.name }})\n" in platforms
+    assert '"name":"macos-arm64"' in platforms
+    assert '"name":"linux-arm64"' in platforms
+    for script in ("merge.sh", "merge-train.sh"):
+        text = (REPO / "scripts" / script).read_text(encoding="utf-8")
+        assert f"macos_check='{MACOS}'" in text, script
+        assert "platforms_job='platforms'" in text, script
+    assert f"linux_arm_check='{LINUX_ARM}'" in (REPO / "scripts" / "merge-train.sh").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_without_a_queue_a_branch_behind_main_is_refused(tmp_path: Path) -> None:
@@ -620,7 +813,7 @@ def test_the_script_touches_no_local_branch_and_no_worktree() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["feat/x", "a/b/c", "fix-1.2", "release/0.1", "mainline", "x/main"]
+    "name", ["feat/x", "a/b/c", "fix-1.2", "releases/0.1", "x/release/0.1", "mainline", "x/main"]
 )
 def test_an_ordinary_branch_name_is_deleted(tmp_path: Path, name: str) -> None:
     """Among them names that only contain `main`: the exclusion is the name itself."""
@@ -639,6 +832,256 @@ def test_a_pr_into_another_base_never_gets_as_far_as_a_merge_or_a_delete(tmp_pat
     assert result.returncode != 0
     assert "targets release, not main" in result.stderr
     assert _calls(tmp_path) == ""
+
+
+# -- a release branch as the base ------------------------------------------------------
+#
+# A release is cut on `release/<version>`: a branch made from a commit of main,
+# which takes one pull request, the release's own (CONTRIBUTING.md, Releases).
+# `just merge` merges it with the checks it makes for main.
+
+
+def _release_pr(base: str = "release/0.1.0a8", title: str = "chore: release 0.1.0a8") -> str:
+    return json.dumps(
+        {
+            **json.loads(_pr_with_ids()),
+            "baseRefName": base,
+            "title": title,
+            "headRefName": "release-prep/0.1.0a8",
+        }
+    )
+
+
+def _release_merge(
+    tmp_path: Path, pr_json: str | None = None, **extra: str
+) -> subprocess.CompletedProcess[str]:
+    """Without a merge queue, and with a macOS result of the PR's own."""
+    return _run(
+        tmp_path,
+        pr_json or _release_pr(),
+        _sigs(("aaa1111", GOOD)),
+        **{"FAKE_CHECKS_JSON": CHECKS, "FAKE_QUEUE_JSON": NO_QUEUE, **extra},
+    )
+
+
+def test_a_release_pr_merges_into_its_release_branch(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "squash-merging #7" in result.stdout
+    (merge,) = [line for line in _calls(tmp_path).splitlines() if line.startswith("merge ")]
+    assert "--squash" in merge
+    assert "--subject chore: release 0.1.0a8 (#7)" in merge
+    assert "--match-head-commit abc123" in merge
+
+
+def test_it_is_compared_with_its_release_branch_not_with_main(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path)
+    assert result.returncode == 0, result.stderr
+    asked = (tmp_path / "calls.log.compare").read_text(encoding="utf-8").splitlines()
+    assert asked == ["repos/{owner}/{repo}/compare/release/0.1.0a8...abc123"]
+
+
+def test_a_release_pr_behind_its_branch_is_refused(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path, FAKE_BEHIND="1")
+    assert result.returncode == 1
+    assert "branch is behind release/0.1.0a8" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_comparison_that_cant_be_read_refuses_a_release_pr(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path, FAKE_COMPARE_FAIL="1")
+    assert result.returncode == 1
+    assert "couldn't compare the branch with release/0.1.0a8" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_the_required_checks_hold_for_a_release_pr(tmp_path: Path) -> None:
+    pending = json.dumps([{"name": "ci-ok", "bucket": "pending"}])
+    result = _release_merge(tmp_path, FAKE_CHECKS_JSON=pending)
+    assert result.returncode == 1
+    assert "required check 'ci-ok': pending" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_unsigned_commits_refuse_a_release_pr(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _release_pr(),
+        _sigs(("aaa1111", None)),
+        FAKE_CHECKS_JSON=json.dumps([CI_OK]),
+        FAKE_QUEUE_JSON=NO_QUEUE,
+    )
+    assert result.returncode == 1
+    assert "not verified on GitHub" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "checks",
+    [
+        [CI_OK],
+        [CI_OK, {"name": LINUX_ARM, "bucket": "pass"}],
+        [CI_OK, {"name": "platforms", "bucket": "pass"}],
+    ],
+)
+def test_a_release_pr_needs_a_macos_result_of_its_own_like_any_other(
+    tmp_path: Path, checks: list[dict[str, str]]
+) -> None:
+    """Nothing else tests it there before it merges: no batch takes it."""
+    result = _release_merge(tmp_path, FAKE_CHECKS_JSON=json.dumps(checks))
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    # The label is its one way: the batch is not offered.
+    assert "No batch takes a release PR: add the 'macos' label" in result.stderr
+    assert "merge-train --batch" not in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("bucket", ["pending", "fail", "cancel", "skipping", ""])
+def test_a_release_prs_macos_job_has_to_have_passed(tmp_path: Path, bucket: str) -> None:
+    checks = [CI_OK, {"name": MACOS, "bucket": bucket}]
+    result = _release_merge(tmp_path, FAKE_CHECKS_JSON=json.dumps(checks))
+    assert result.returncode == 1
+    assert f"has not passed (it is: {bucket})" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_release_pr_with_its_macos_result_says_so(tmp_path: Path) -> None:
+    result = _release_merge(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert f"macOS: '{MACOS}' passed on this head" in result.stdout
+    assert "not asked of a release PR" not in result.stdout
+
+
+def test_nothing_in_the_script_excuses_a_release_pr_from_macos() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "not asked of a release PR" not in text
+    assert "release-tag" not in text
+    # One condition decides whether the rule applies, and it doesn't name the base.
+    assert text.count('if [[ "$queue" == 0 && -z "$train" ]]; then\n    macos=') == 1
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "chore: release 0.1.0a9",
+        "chore: release 0.1.0a8 and a fix",
+        "fix(core): a title",
+        "chore: release",
+        "chore(deps): release 0.1.0a8",
+        "chore: release 0.1.0a8 ",
+    ],
+)
+def test_only_the_release_pr_of_that_version_merges_into_a_release_branch(
+    tmp_path: Path, title: str
+) -> None:
+    result = _release_merge(tmp_path, _release_pr(title=title))
+    assert result.returncode == 1
+    assert "a release branch takes one pull request, titled 'chore: release 0.1.0a8'" in (
+        result.stderr
+    )
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "release",
+        "release/",
+        "releases/0.1.0a8",
+        "release/0.1.0a8/x",
+        "release/../main",
+        "release/v0.1.0a8",
+        "release/0.1",
+        "release/0.1.0a8 ",
+        "release/0.1.0a8\nmain",
+        "release/0.1.0-rc1",
+        "release/0.1.0a8.dev0",
+        "x/release/0.1.0a8",
+        "train/release/0.1.0a8",
+        "Release/0.1.0a8",
+    ],
+)
+def test_a_base_that_isnt_main_or_a_release_branch_is_refused(tmp_path: Path, base: str) -> None:
+    result = _release_merge(tmp_path, _release_pr(base=base))
+    assert result.returncode == 1
+    assert "not main or a release branch (release/<version>)" in result.stderr
+    assert _calls(tmp_path) == ""
+
+
+@pytest.mark.parametrize(
+    "version", ["0.1.0a8", "0.1.0", "1.2.3", "0.2.0b1", "0.2.0rc2", "10.20.30"]
+)
+def test_the_versions_a_release_branch_can_name(tmp_path: Path, version: str) -> None:
+    pr = _release_pr(base=f"release/{version}", title=f"chore: release {version}")
+    result = _release_merge(tmp_path, pr)
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_release_pr_is_never_merged_as_part_of_a_batch(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(FAKE_GH, encoding="utf-8")
+    gh.chmod(0o755)
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_PR_JSON": _release_pr(),
+        "FAKE_SIG_JSON": _sigs(("aaa1111", GOOD)),
+        "FAKE_LOG": str(tmp_path / "calls.log"),
+        "FAKE_CHECKS_JSON": json.dumps([CI_OK]),
+        "FAKE_QUEUE_JSON": NO_QUEUE,
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "7", "train/t"],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "a batch is for main; #7 targets release/0.1.0a8" in result.stderr
+    assert _calls(tmp_path) == ""
+
+
+def test_a_release_pr_is_refused_where_main_has_a_merge_queue(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        _release_pr(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=json.dumps([CI_OK]),
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode == 1
+    assert "main has a merge queue" in result.stderr
+    assert "release/0.1.0a8" in result.stderr
+    assert _calls(tmp_path) == ""
+
+
+def test_the_release_prs_own_branch_is_deleted_and_the_release_branch_is_not(
+    tmp_path: Path,
+) -> None:
+    result = _release_merge(tmp_path)
+    assert result.returncode == 0, result.stderr
+    deletes = [line for line in _calls(tmp_path).splitlines() if "DELETE" in line]
+    assert deletes == ["api -X DELETE repos/{owner}/{repo}/git/refs/heads/release-prep/0.1.0a8"]
+
+
+@pytest.mark.parametrize("head", ["release/0.1.0a8", "release/0.1.0a7", "release/x"])
+def test_a_merged_head_that_is_a_release_branch_is_never_deleted(tmp_path: Path, head: str) -> None:
+    """Whatever it merged into: a release branch is the record of what shipped."""
+    assert _delete_merged_branch(tmp_path, head, "main") == ""
+    again = tmp_path / "again"
+    again.mkdir()
+    assert _delete_merged_branch(again, head, "release/0.1.0a8") == ""
+
+
+def test_a_pr_into_main_still_needs_its_macos_result(tmp_path: Path) -> None:
+    result = _merge_with(tmp_path, [CI_OK])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
 
 
 # -- the function that deletes the branch, on its own ---------------------------------

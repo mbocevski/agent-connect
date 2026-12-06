@@ -44,8 +44,8 @@ def test_the_ruleset_requires_the_check_but_not_an_up_to_date_branch() -> None:
     assert checks["strict_required_status_checks_policy"] is False
     assert checks["required_status_checks"] == [{"context": "ci-ok"}]
     merge = (REPO / "scripts" / "merge.sh").read_text(encoding="utf-8")
-    assert 'compare/main...$head" --jq .behind_by' in merge
-    assert '[[ "$behind" == 0 ]] || fail "branch is behind main' in merge
+    assert 'compare/$base...$head" --jq .behind_by' in merge
+    assert '[[ "$behind" == 0 ]] || fail "branch is behind $base' in merge
     assert "check_train" in merge
 
 
@@ -115,8 +115,54 @@ def test_a_push_to_main_doesnt_cancel_the_run_in_progress_but_other_refs_do() ->
     main without a finished verification. A waiting run is still replaced by a newer."""
     block = CI.split("\nconcurrency:\n", 1)[1].split("\n\n", 1)[0]
     assert "group: ci-${{ github.ref }}" in block
-    # Nor does a batch's train branch, which is pushed once (test_train_ci.py).
+    # Nor does a batch's train branch, which is pushed once, or a release
+    # branch (test_train_ci.py).
     assert (
         "cancel-in-progress: ${{ github.ref != 'refs/heads/main'"
-        " && !startsWith(github.ref, 'refs/heads/train/') }}"
+        " && !startsWith(github.ref, 'refs/heads/train/')"
+        " && !startsWith(github.ref, 'refs/heads/release/') }}"
     ) in block
+
+
+# -- release branches: the same rules as main ------------------------------------------
+
+
+def test_the_ruleset_covers_main_and_the_release_branches_and_nothing_else() -> None:
+    """A release is cut on `release/<version>` (CONTRIBUTING.md, Releases): what
+    ships is a commit of that branch, so it is protected as main is. One level
+    only: `*` doesn't cross a `/`, and `just merge` takes no deeper name."""
+    assert RULESET["target"] == "branch"
+    assert RULESET["enforcement"] == "active"
+    assert RULESET["conditions"] == {
+        "ref_name": {"include": ["~DEFAULT_BRANCH", "refs/heads/release/*"], "exclude": []}
+    }
+    assert RULESET["bypass_actors"] == []
+
+
+def test_every_rule_holds_for_both() -> None:
+    """One ruleset, so no rule can be on main and missing from a release branch:
+    signed commits, linear history, a pull request, the required check, and no
+    force-push or deletion."""
+    assert [r["type"] for r in RULESET["rules"]] == [
+        "deletion",
+        "non_fast_forward",
+        "required_linear_history",
+        "required_signatures",
+        "pull_request",
+        "required_status_checks",
+    ]
+    assert _rule("pull_request")["allowed_merge_methods"] == ["squash"]
+    # The check is asked for when a release branch is created too: it is made
+    # at a commit of main, which has passed it.
+    assert "do_not_enforce_on_create" not in _rule("required_status_checks")
+    # The one ruleset for branches; the other is for release tags.
+    targets = {
+        p.name: json.loads(p.read_text(encoding="utf-8"))["target"]
+        for p in (REPO / ".github" / "rulesets").glob("*.json")
+    }
+    assert targets == {"main.json": "branch", "tags.json": "tag"}
+
+
+def test_the_merge_script_takes_the_branches_the_ruleset_protects() -> None:
+    merge = (REPO / "scripts" / "merge.sh").read_text(encoding="utf-8")
+    assert "release_base='^release/([0-9]+\\.[0-9]+\\.[0-9]+((a|b|rc)[0-9]+)?)$'" in merge

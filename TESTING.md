@@ -59,9 +59,10 @@ A pull request runs only the jobs its changed paths can affect. The first job,
 | ci | `.github/`, `scripts/`, `justfile`, `rust-toolchain.toml`, `coverage-baseline.json`, and the lint and hook configuration in the root |
 
 A change to the ci group, or to a path no rule places, runs everything. So do
-pushes to `main` and to a train branch (`train/**`, a batch of pull requests
-that `just merge-train --batch` tests together), manual runs, the nightly and
-the release workflow. `lint`
+pushes to `main`, to a train branch (`train/**`, a batch of pull requests
+that `just merge-train --batch` tests together) and to a release branch
+(`release/<version>`, where the push is the release PR's merge), manual runs,
+the nightly and the release workflow. `lint`
 and `quick-checks` always run: `quick-checks` is one job of small steps, the
 `licences`, `contract` and `wasm` ones filtered as below and, on a pull request, the
 `changelog`, `docs` and `hygiene` ones. `platforms`, `image` and `integration`
@@ -75,9 +76,38 @@ doesn't start the heavy jobs.
 | `quick-checks`, step `licences` | python |
 | `quick-checks`, step `contract` | rust or python |
 | `quick-checks`, step `wasm` (`just wasm`: the core and the runtime built for `wasm32-unknown-unknown`, the module's brotli size against its budget, a smoke test in Node) | rust |
-| `platforms` (arm64 and macOS) | rust or python |
+| `platforms` (Linux arm64, and macOS where it runs: see below) | rust or python |
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
+
+**Where macOS runs.** The macOS job runs on every push to `main`, to a train
+branch and to a release branch, in the nightly, and in a pull request's own run only when no batch
+will test that pull request: its author is a bot (Dependabot), it comes from a
+fork, or it changes a file under `.github/`. Those are the three kinds
+`just merge-train --batch` refuses. Every other pull request is tested on
+macOS by the run of the batch it merges in, so nothing reaches `main` without
+a macOS result: `just merge` refuses to merge a pull request by itself unless
+its own run passed on macOS, or its change needed no platform job at all (the
+`platforms` job skipped). To get macOS on a pull request that would not have
+it, for instance to work on a failure a batch's run showed, add the `macos`
+label and push or re-run its CI: like the `skip-*` labels it is read when the
+run starts. A release PR, which merges into its release branch and into no
+batch, takes the label for the same reason (`just pr macos`).
+
+**The merge train's tests and bash 3.2.** The train's scripts have to work
+with the bash macOS ships, 3.2. Their three test files
+(`scripts/tests/test_merge_train*.py`) start hundreds of processes each, which
+took a third of the macOS job's Python time, so they are skipped on macOS and
+run under bash 3.2 on Linux: the `train-tests` job, which always runs and
+which `ci-ok` waits for. It runs `scripts/train-tests-bash32.sh` inside the
+official bash 3.2 image, pinned by digest in `scripts/train-tests-bash32.image`,
+with the checkout mounted read-only. To run it yourself:
+
+```sh
+docker run --rm --volume "$PWD:/src:ro" "$(cat scripts/train-tests-bash32.image)" sh /src/scripts/train-tests-bash32.sh
+```
+
+The rest of `scripts/tests` still runs on macOS, where it meets the BSD tools.
 
 **Python versions.** The `python` job runs on 3.12 and 3.14 in a pull
 request, and on 3.12, 3.13, 3.14 and 3.15 on `main` (and any other run that

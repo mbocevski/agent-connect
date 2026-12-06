@@ -30,7 +30,10 @@
 # (.github/required-checks.txt) and the code scanning ones (`CodeQL` and each
 # `Analyze (<language>)`) have to pass, and `CodeQL` has to have reported; the
 # integration jobs (`integration (<half>)`) are waited for as well, since they
-# test security behaviour end to end (the malicious relay among it). A check
+# test security behaviour end to end (the malicious relay among it). So is the
+# macOS job of a PR merged by itself (no queue, no batch): CI leaves it out of a
+# pull request's run when a batch can test the PR, and without it the train
+# stops and names `just merge-train --batch`. A check
 # that is none of these, the platform and image jobs, doesn't hold the merge
 # while it is still running: the push to main runs it again. One that has
 # failed or was cancelled by then still stops the train.
@@ -306,6 +309,43 @@ scans='^(CodeQL|Analyze \([a-z-]+\))$'
 scan_result='CodeQL'
 # Checks the ruleset doesn't require and the train waits for all the same.
 waited='^integration \(.+\)$'
+# macOS, for a PR merged by itself (not in a batch, not through a merge queue).
+# CI leaves the macOS job out of a pull request's run when a batch can test it,
+# so such a PR's own run has to include it and pass: `just merge` refuses
+# otherwise, and the train says so as soon as it can tell. The run includes it
+# when no batch will take the PR or it has the `macos` label. A change that
+# needed no platform job (the `platforms` job skipped) needs no macOS result.
+macos_check='platforms / test (macos-arm64)'
+linux_arm_check='platforms / test (linux-arm64)'
+platforms_job='platforms'
+need_macos=0
+no_macos() {
+    stop "its run has no macOS job, which CI leaves out of a pull request that a batch can test. Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, then run the train again"
+}
+# Prints "pass" when the checks ($2) have at least one of the name ($1) and
+# every one of them passed. A name can be listed twice (a re-run, a job of that
+# name in another workflow), and the first one listed is not the answer.
+all_passed() {
+    jq -r --arg n "$1" '[.[] | select(.name == $n) | .bucket]
+        | if length > 0 and all(.[]; . == "pass") then "pass" else "not" end' <<<"$2" 2>/dev/null || echo not
+}
+# Succeeds when the checks show a run whose platform jobs started without the
+# macOS one: the Linux arm64 job is there and the macOS job is not.
+macos_left_out() {
+    jq -e --arg mac "$macos_check" --arg linux "$linux_arm_check" \
+        'any(.[]; .name == $linux) and (any(.[]; .name == $mac) | not)' <<<"$1" >/dev/null 2>&1
+}
+# Prints "pass" when macOS passed, "skipped" when the platform jobs were skipped
+# for the change, "pending" while the macOS job runs, and "none" otherwise. A
+# name can be listed twice: every check of it has to have passed, or to be
+# skipped.
+macos_state() {
+    jq -r --arg mac "$macos_check" --arg job "$platforms_job" '
+        [.[] | select(.name == $mac)] as $m | [.[] | select(.name == $job)] as $p
+        | if ($m | length) > 0 then (if all($m[]; .bucket == "pass") then "pass" elif any($m[]; .bucket == "pending") then "pending" else "none" end)
+          elif ($p | length) > 0 and all($p[]; .bucket == "skipping") then "skipped"
+          else "none" end' <<<"$1" 2>/dev/null
+}
 
 # Sets unawaited to the pattern of the code scanning checks whose pending state
 # doesn't hold the merge, and says so; sets scan_needed to 0 when the scan
@@ -387,7 +427,7 @@ rerun_unstarted() {
 # enough.
 wait_for_checks() {
     local start="$SECONDS" checks failed pending required missing check bucket
-    local unawaited scan_needed gate running reruns=0 rerun_asked=""
+    local unawaited scan_needed gate running reruns=0 rerun_asked="" left_out_seen=0 on_macos
     gate="$(jq -Rn '[inputs | select(length > 0 and (startswith("#") | not))]' <"$root/.github/required-checks.txt")" \
         || stop "couldn't read .github/required-checks.txt"
     choose_unawaited
@@ -404,12 +444,21 @@ wait_for_checks() {
                 if [[ -n "$failed" ]]; then
                     rerun_unstarted "$checks" || stop "failed checks: $failed"
                 fi
+                # Twice in a row: right after a push one reading may list only
+                # some of a run's jobs.
+                if [[ "$need_macos" == 1 ]] && macos_left_out "$checks"; then
+                    ((left_out_seen == 0)) || no_macos
+                    left_out_seen=1
+                else
+                    left_out_seen=0
+                fi
                 # What holds the merge while pending: a required check, an
                 # integration job, or a code scanning check that scans
                 # something the PR changes.
                 pending="$(jq -r --arg skip "$unawaited" --arg scans "$scans" --arg waited "$waited" --argjson gate "$gate" \
+                    --arg mac "$([[ "$need_macos" == 1 ]] && echo "$macos_check")" \
                     '[.[] | select(.bucket == "pending" and (.name as $n
-                        | ($gate | index($n) != null) or ($n | test($waited))
+                        | ($gate | index($n) != null) or ($n | test($waited)) or ($mac != "" and $n == $mac)
                           or (($n | test($scans)) and ($n | test($skip) | not))))]
                      | length' <<<"$checks")"
                 missing=0
@@ -417,14 +466,22 @@ wait_for_checks() {
                 while IFS= read -r check; do
                     [[ -z "$check" || "$check" == \#* ]] && continue
                     required=1
-                    bucket="$(jq -r --arg n "$check" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
+                    bucket="$(all_passed "$check" "$checks")"
                     [[ "$bucket" == "pass" ]] || missing=1
                 done <"$root/.github/required-checks.txt"
                 if [[ "$scan_needed" == 1 ]]; then
-                    bucket="$(jq -r --arg n "$scan_result" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
+                    bucket="$(all_passed "$scan_result" "$checks")"
                     [[ "$bucket" == "pass" ]] || missing=1
                 fi
                 if [[ -z "$failed" && "$pending" == 0 && "$missing" == 0 && "$required" == 1 ]]; then
+                    if [[ "$need_macos" == 1 ]]; then
+                        on_macos="$(macos_state "$checks")" || on_macos=none
+                        case "$on_macos" in
+                            pass) ;;
+                            skipped) step checks "macOS: not needed, the platform jobs were skipped for this change" ;;
+                            *) no_macos ;;
+                        esac
+                    fi
                     running="$(jq -r --arg scans "$scans" --arg waited "$waited" \
                         '[.[] | select(.bucket == "pending" and (.name | (test($scans) or test($waited)) | not)) | .name] | join(", ")' <<<"$checks")"
                     [[ -z "$running" ]] || step checks "not waiting for what the gates don't need: $running"
@@ -507,6 +564,7 @@ run_pr_direct() {
         behind="$(behind_by)" || stop "couldn't compare the branch with $base"
         expected="$head"
         rebased=0
+        need_macos=1
         if [[ "$behind" == 0 ]]; then
             step update-branch "not behind"
         else

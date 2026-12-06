@@ -73,9 +73,9 @@ just licences   # Python dependency licences vs licences-py.toml (also run by `j
 just ci         # exactly what PR CI runs, including coverage gates
 just pr [label…] # push branch, open/refresh PR, with labels: just pr skip-changelog
 just update-branch <n> # branch behind main or in conflict: signed local rebase + push (never GitHub's Update branch)
-just merge <n>  # the ONLY way to merge: refuses unless every required check is green, then squash-merges (or queues the PR, if main has a merge queue)
-just merge-train <n>... # in order: update-branch if behind, wait for checks, merge (with a queue: no rebase, wait for it to land); stops at the first failure
-just merge-train --batch <n>... # several PRs, one CI run: a train branch tested once, then each PR merged only if what lands is the tested tree
+just merge <n>  # every merge goes through it: refuses unless every required check is green and macOS passed, then squash-merges (or queues the PR, if main has a merge queue)
+just merge-train --batch <n>... # the usual way, for one PR or several: a train branch tested once with every job, macOS included, then each PR merged only if what lands is the tested tree
+just merge-train <n>... # one by one, for what no batch takes (.github/ changes, bots, forks) and documents-only changes: update-branch if behind, wait for checks and macOS, merge; stops at the first failure
 ```
 
 Testing rules, tiers, coverage thresholds and the harness are in `TESTING.md`.
@@ -157,6 +157,12 @@ Python. Don't use `pip install` or global venvs.
   GitHub accepts a PR whose green checks ran on an older `main` once the
   ruleset stops requiring an up-to-date branch, and only `just merge` refuses
   it.
+  A pull request's own run leaves macOS out unless no batch takes the PR (it
+  changes `.github/`, a bot wrote it, it comes from a fork) or it has the
+  `macos` label, so the usual merge is `just merge-train --batch <pr>...`,
+  whose run tests the batch on macOS; `just merge <pr>` and the train without
+  `--batch` refuse a PR that has no macOS result, unless its change needed no
+  platform job.
   Merge only with `just merge <pr>` after CI is green: it squash-merges the PR
   directly, after `just update-branch` if the branch is behind `main`
   (`just merge` refuses a stale branch unless it is part of a batch that

@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,10 +26,21 @@ SCRIPT = Path(__file__).resolve().parents[1] / "merge-train.sh"
 CHANGES = Path(__file__).resolve().parents[1] / "changes.py"
 JUSTFILE = Path(__file__).resolve().parents[2] / "justfile"
 CONTRIBUTING = Path(__file__).resolve().parents[2] / "CONTRIBUTING.md"
-pytestmark = pytest.mark.skipif(
-    not all(shutil.which(t) for t in ("git", "jq", "bash", "python3")),
-    reason="needs git, jq, bash and python3",
-)
+# Skipped on macOS: these tests start hundreds of processes each, which took a
+# third of the macOS job's Python time. What macOS adds for the train's scripts
+# is its bash, 3.2, and the `train-tests` job runs these files under that bash on
+# Linux (scripts/train-tests-bash32.sh), which fails if anything here is
+# skipped.
+pytestmark = [
+    pytest.mark.skipif(
+        not all(shutil.which(t) for t in ("git", "jq", "bash", "python3")),
+        reason="needs git, jq, bash and python3",
+    ),
+    pytest.mark.skipif(
+        sys.platform == "darwin",
+        reason="run under bash 3.2 on Linux instead (the train-tests job)",
+    ),
+]
 
 FAKE = """#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -192,7 +204,12 @@ else:
 """
 
 SCANNED = {"name": "CodeQL", "bucket": "pass"}
-GREEN = [{"name": "ci-ok", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}, SCANNED]
+MAC = "platforms / test (macos-arm64)"
+LINUX_ARM = "platforms / test (linux-arm64)"
+ON_MACOS = {"name": MAC, "bucket": "pass"}
+NO_PLATFORMS = {"name": "platforms", "bucket": "skipping"}
+GATES = [{"name": "ci-ok", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}, SCANNED]
+GREEN = [*GATES, ON_MACOS]
 PENDING = [{"name": "ci-ok", "bucket": "pending"}, {"name": "lint", "bucket": "pass"}]
 FAILED = [{"name": "ci-ok", "bucket": "pending"}, {"name": "lint", "bucket": "fail"}]
 
@@ -404,7 +421,7 @@ def test_a_cancelled_superseded_run_doesnt_stop_the_train(train: Train) -> None:
     train.prs(
         p1={
             "runs": [[run_of(2), run_of(1)]],
-            "checks": [superseded, superseded, [check_of("ci-ok", "pass", 2), SCANNED]],
+            "checks": [superseded, superseded, [check_of("ci-ok", "pass", 2), SCANNED, ON_MACOS]],
         }
     )
     result = train.run("1")
@@ -417,7 +434,9 @@ def test_a_failure_in_a_superseded_run_doesnt_stop_the_train(train: Train) -> No
     train.prs(
         p1={
             "runs": [[run_of(1), run_of(2)]],
-            "checks": [[check_of("lint", "fail", 1), check_of("ci-ok", "pass", 2), SCANNED]],
+            "checks": [
+                [check_of("lint", "fail", 1), check_of("ci-ok", "pass", 2), SCANNED, ON_MACOS]
+            ],
         }
     )
     result = train.run("1")
@@ -508,7 +527,6 @@ def actions(*attempts: list[dict[str, Any]], **overrides: Any) -> dict[str, Any]
     return {"7": run}
 
 
-MAC = "platforms / test (macos-arm64)"
 LOST = [check_of("ci-ok", "pass", 7), check_of(MAC, "cancel", 7), SCANNED]
 FOUND = [check_of("ci-ok", "pass", 7), check_of(MAC, "pass", 7), SCANNED]
 PASSED = [job("ci-ok", "success"), job(MAC, "success")]
@@ -565,7 +583,7 @@ def test_a_required_job_that_never_started_takes_the_gates_failure_with_it(train
     second = [job("ci-ok", "success"), job("python (3.14)", "success")]
     train.prs(
         p1={
-            "checks": [lost, [check_of("ci-ok", "pass", 7), SCANNED]],
+            "checks": [lost, [check_of("ci-ok", "pass", 7), SCANNED, ON_MACOS]],
             "actions": actions(first, second),
         }
     )
@@ -875,15 +893,15 @@ def test_the_prs_own_classifier_is_not_the_one_that_decides(train: Train) -> Non
     assert train.recipes() == []
 
 
-MAC_PENDING = {"name": "platforms / test (macos-arm64)", "bucket": "pending"}
+ARM_PENDING = {"name": LINUX_ARM, "bucket": "pending"}
 
 
 def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> None:
-    """The required check, code scanning and the integration jobs are the gates;
-    the push to main runs the platform and image jobs again."""
+    """The required check, code scanning, the integration jobs and macOS are the
+    gates; the push to main runs the Linux arm64 and image jobs again."""
     running = [
         *GREEN,
-        MAC_PENDING,
+        ARM_PENDING,
         {"name": "image (relay, amd64)", "bucket": "pending"},
         {"name": "integration (demos)", "bucket": "pass"},
     ]
@@ -892,7 +910,7 @@ def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> 
     assert result.returncode == 0, result.stderr
     assert (
         "checks: not waiting for what the gates don't need: "
-        "platforms / test (macos-arm64), image (relay, amd64)"
+        "platforms / test (linux-arm64), image (relay, amd64)"
     ) in result.stdout
     assert train.recipes() == ["merge 1"]
 
@@ -901,7 +919,7 @@ def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> 
 def test_a_running_integration_job_holds_the_merge(train: Train, half: str) -> None:
     """It tests security behaviour end to end, the malicious relay among it."""
     name = f"integration ({half})"
-    running = [*GREEN, MAC_PENDING, {"name": name, "bucket": "pending"}]
+    running = [*GREEN, ARM_PENDING, {"name": name, "bucket": "pending"}]
     train.prs(p1={"checks": [running]})
     result = train.run("1", timeout=0)
     assert result.returncode == 1
@@ -910,13 +928,13 @@ def test_a_running_integration_job_holds_the_merge(train: Train, half: str) -> N
 
 
 def test_it_merges_once_the_integration_jobs_have_passed(train: Train) -> None:
-    waiting = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pending"}]
-    done = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pass"}]
+    waiting = [*GREEN, ARM_PENDING, {"name": "integration (demos)", "bucket": "pending"}]
+    done = [*GREEN, ARM_PENDING, {"name": "integration (demos)", "bucket": "pass"}]
     train.prs(p1={"checks": [waiting, waiting, done]})
     result = train.run("1")
     assert result.returncode == 0, result.stderr
     assert train.calls().count("sleep") == 2
-    assert "not waiting for what the gates don't need: platforms / test (macos-arm64)" in (
+    assert "not waiting for what the gates don't need: platforms / test (linux-arm64)" in (
         result.stdout
     )
     assert train.recipes() == ["merge 1"]
@@ -931,7 +949,7 @@ def test_integration_jobs_the_change_doesnt_need_dont_hold_the_merge(train: Trai
 
 
 def test_a_check_that_is_no_gate_and_has_failed_still_stops_the_train(train: Train) -> None:
-    failed = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "fail"}]
+    failed = [*GREEN, ARM_PENDING, {"name": "integration (demos)", "bucket": "fail"}]
     train.prs(p1={"checks": [failed]}, p2={})
     result = train.run("1", "2")
     assert result.returncode == 1
@@ -964,7 +982,7 @@ def test_code_scanning_has_to_have_reported(train: Train, bucket: str) -> None:
 
 def test_it_merges_once_code_scanning_reports(train: Train) -> None:
     unscanned = [c for c in GREEN if c != SCANNED]
-    train.prs(p1={"checks": [unscanned, [*unscanned, MAC_PENDING], [*GREEN, MAC_PENDING]]})
+    train.prs(p1={"checks": [unscanned, [*unscanned, ARM_PENDING], [*GREEN, ARM_PENDING]]})
     result = train.run("1")
     assert result.returncode == 0, result.stderr
     assert train.calls().count("sleep") == 2
@@ -1000,7 +1018,7 @@ def test_jobs_that_were_skipped_dont_hold_the_merge(train: Train) -> None:
     skipped: that is not a failure, and the required check decides."""
     skipped = [
         *GREEN,
-        {"name": "platforms / test (macos-arm64)", "bucket": "skipping"},
+        {"name": LINUX_ARM, "bucket": "skipping"},
         {"name": "image (relay, amd64)", "bucket": "skipping"},
         {"name": "integration (demos)", "bucket": "skipping"},
         {"name": "quick-checks", "bucket": "pass"},
@@ -1324,3 +1342,181 @@ def test_the_recipe_and_its_docs_exist() -> None:
     assert "merge-train +prs:" in justfile
     assert "scripts/merge-train.sh {{ prs }}" in justfile
     assert "just merge-train" in CONTRIBUTING.read_text(encoding="utf-8")
+
+
+# -- macOS: a PR merged by itself has passed there ------------------------------------
+#
+# CI leaves the macOS job out of a pull request's run when a batch can test it.
+# The train without --batch merges on the pull request's own run, so that run has
+# to include macOS, or to have needed no platform job.
+
+LEFT_OUT = [*GATES, {"name": LINUX_ARM, "bucket": "pass"}]
+BATCH_IT = "'just merge-train --batch 1'"
+
+
+def test_a_pr_whose_run_left_macos_out_stops_the_train_before_anything_is_done(
+    train: Train,
+) -> None:
+    train.prs(p1={"checks": [LEFT_OUT]}, p2={})
+    result = train.run("1", "2")
+    assert result.returncode == 1
+    assert "stopped at #1: its run has no macOS job" in result.stderr
+    assert BATCH_IT in result.stderr
+    assert "the 'macos' label" in result.stderr
+    assert train.recipes() == []
+    assert "not started: #2" in result.stderr
+
+
+def test_a_pr_that_is_behind_is_rebased_and_judged_on_its_new_run(train: Train) -> None:
+    """Nothing is read of the run it had before: the label may have been added
+    since, and the rebase starts a run that says."""
+    train.prs(p1={"behind": [1, 0], "checks": [PENDING, GREEN]})
+    result = train.run("1")
+    calls = train.calls()
+    rebase = next(i for i, call in enumerate(calls) if call.startswith("just update-branch 1"))
+    assert rebase < calls.index("gh pr checks 1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["update-branch 1", "merge 1"]
+
+
+def test_a_new_run_that_leaves_macos_out_stops_the_train_once_it_shows(train: Train) -> None:
+    starting = [{"name": "ci-ok", "bucket": "pending"}, {"name": LINUX_ARM, "bucket": "pending"}]
+    train.prs(p1={"behind": [1, 0], "checks": [PENDING, starting]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "stopped at #1: its run has no macOS job" in result.stderr
+    assert BATCH_IT in result.stderr
+    assert train.recipes() == ["update-branch 1"]
+
+
+def test_one_reading_without_the_macos_job_is_not_taken_for_its_absence(train: Train) -> None:
+    """Right after a push GitHub may list only some of a run's jobs."""
+    partial = [{"name": "ci-ok", "bucket": "pending"}, {"name": LINUX_ARM, "bucket": "pending"}]
+    train.prs(p1={"behind": [1, 0], "checks": [PENDING, partial, GREEN]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["update-branch 1", "merge 1"]
+
+
+def test_a_pending_macos_job_is_waited_for(train: Train) -> None:
+    running = [*GATES, {"name": MAC, "bucket": "pending"}]
+    train.prs(p1={"checks": [running, running, GREEN]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["merge 1"]
+    waiting = train.state()
+    assert waiting["1"]["state"] == "MERGED"
+
+
+def test_a_macos_job_that_stays_pending_times_the_train_out(train: Train) -> None:
+    train.prs(p1={"checks": [[*GATES, {"name": MAC, "bucket": "pending"}]]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+def test_a_failed_macos_job_stops_the_train(train: Train) -> None:
+    train.prs(p1={"checks": [[*GATES, {"name": MAC, "bucket": "fail"}]]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert f"failed checks: {MAC}" in result.stderr
+    assert train.recipes() == []
+
+
+def test_a_pr_that_needed_no_platform_job_merges(train: Train) -> None:
+    train.prs(p1={"checks": [[*GATES, NO_PLATFORMS]]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert "macOS: not needed, the platform jobs were skipped" in result.stdout
+    assert train.recipes() == ["merge 1"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [],
+        [{"name": "platforms", "bucket": "pass"}],
+        [{"name": "platforms", "bucket": "pending"}],
+        [{"name": MAC + " ", "bucket": "pass"}],
+        [{"name": "test (macos-arm64)", "bucket": "pass"}],
+    ],
+)
+def test_green_gates_without_a_macos_result_dont_merge(
+    train: Train, extra: list[dict[str, str]]
+) -> None:
+    train.prs(p1={"checks": [[*GATES, *extra]]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "stopped at #1: its run has no macOS job" in result.stderr
+    assert BATCH_IT in result.stderr
+    assert train.recipes() == []
+
+
+def test_linux_arm64_is_still_not_waited_for(train: Train) -> None:
+    train.prs(p1={"checks": [[*GREEN, {"name": LINUX_ARM, "bucket": "pending"}]]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert f"not waiting for what the gates don't need: {LINUX_ARM}" in result.stdout
+
+
+# -- two checks of one name -------------------------------------------------------------
+#
+# Every check of a name has to say the same: the first one listed is not the answer.
+
+
+def _two(name: str, first: str, second: str) -> list[dict[str, str]]:
+    return [{"name": name, "bucket": first}, {"name": name, "bucket": second}]
+
+
+def _without(name: str) -> list[dict[str, str]]:
+    return [check for check in GREEN if check["name"] != name]
+
+
+@pytest.mark.parametrize("name", ["ci-ok", "CodeQL"])
+@pytest.mark.parametrize(("first", "second"), [("pass", "skipping"), ("skipping", "pass")])
+def test_a_gate_listed_twice_has_to_have_passed_both_times(
+    train: Train, name: str, first: str, second: str
+) -> None:
+    train.prs(p1={"checks": [[*_without(name), *_two(name, first, second)]]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize(("first", "second"), [("pass", "skipping"), ("skipping", "pass")])
+def test_a_macos_job_listed_twice_has_to_have_passed_both_times(
+    train: Train, first: str, second: str
+) -> None:
+    train.prs(p1={"checks": [[*GATES, *_two(MAC, first, second)]]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "stopped at #1: its run has no macOS job" in result.stderr
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize("other", ["pass", "pending", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_the_platform_jobs_count_as_skipped_only_when_every_such_check_is(
+    train: Train, other: str, order: int
+) -> None:
+    twice = _two("platforms", "skipping", other)
+    train.prs(p1={"checks": [[*GATES, *(twice if order == 0 else reversed(twice))]]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "stopped at #1: its run has no macOS job" in result.stderr
+    assert train.recipes() == []
+
+
+def test_checks_listed_twice_that_agree_are_taken(train: Train) -> None:
+    train.prs(
+        p1={"checks": [[*GREEN, *GREEN]]},
+        p2={"checks": [[*GATES, *GATES, NO_PLATFORMS, NO_PLATFORMS]]},
+    )
+    result = train.run("1", "2")
+    assert result.returncode == 0, result.stderr
+    assert [recipe for recipe in train.recipes() if recipe.startswith("merge")] == [
+        "merge 1",
+        "merge 2",
+    ]
