@@ -497,7 +497,7 @@ fn step(h: &Replay, s: &Value) -> Result<Value, Failed> {
             ));
         }
         "introduced_by" => Value::Array(
-            revoke::introduced_by(h, text(0))?
+            revoke::introduced_by(&human(), h, text(0))?
                 .iter()
                 .map(Value::from)
                 .collect(),

@@ -213,7 +213,7 @@ fn names(rules: Vec<String>) -> Json {
 ///
 /// [`RevokeError::Api`] for a request the Python refuses, else the store's.
 pub fn revoke(
-    _human: &Human<'_>,
+    human: &Human<'_>,
     h: &dyn RevokeHost,
     group_id: &str,
     identity: Option<&str>,
@@ -275,7 +275,7 @@ pub fn revoke(
         ("identity", text(&chosen)),
         ("status", text("ending")),
         ("rules_still_matching", names(still)),
-        ("introduced", Json::Array(introduced_by(h, &chosen)?)),
+        ("introduced", Json::Array(introduced_by(human, h, &chosen)?)),
     ]))
 }
 
@@ -336,12 +336,17 @@ pub fn revoke_introduced(
 
 /// The live connections `introducer`'s introductions made: they stay when
 /// it is revoked (ADR-007 Decision 5), and the human may end them with
-/// `trust revoke --introduced-by` (`introduced_by`).
+/// `trust revoke --introduced-by` (`introduced_by`). The human's only: an
+/// agent that could list them would learn the rule set's shape.
 ///
 /// # Errors
 ///
 /// The store's.
-pub fn introduced_by(h: &dyn ConnectionsHost, introducer: &str) -> Result<Vec<Json>, StorageError> {
+pub fn introduced_by(
+    _human: &Human<'_>,
+    h: &dyn ConnectionsHost,
+    introducer: &str,
+) -> Result<Vec<Json>, StorageError> {
     Ok(introduced(h, introducer)?
         .iter()
         .map(|c| {
