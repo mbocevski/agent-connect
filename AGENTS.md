@@ -182,7 +182,19 @@ Python. Don't use `pip install` or global venvs.
   `just update-branch`, not a bare `git push`: the connection to GitHub is
   open while the hook waits for its turn and runs the tests, those two keep it
   alive (`scripts/ssh-keepalive.sh`), and a bare push that waits several
-  minutes is cut off by GitHub after its tests have passed.
+  minutes is cut off by GitHub after its tests have passed. For the one bare
+  push there is, the `--force-with-lease` push of your own branch after you
+  restacked it, set the same keepalive yourself:
+  `GIT_SSH_COMMAND='ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=6'`.
+- One push doesn't run the fast tier: a branch that was only rebased onto
+  `main` (what `just update-branch` pushes when nothing conflicted). The hook
+  (`scripts/hooks/fast-tests.sh`) skips it only when the branch's own commits
+  are the same in number and order and each is the same change to the byte as
+  the one on the remote, and says so in the push's output; the tests ran when
+  those commits were pushed, and CI and the batch run them on the rebased
+  head. Any edit, a resolved conflict, a new or dropped commit, a new branch:
+  the tests run. There is no switch to ask for the skip, and none is needed to
+  get the tests: run `just test`.
 - Docs change with the code they describe. `docs/MAP.toml` maps user-facing
   code to its docs, lists the components behind the README Status section
   (one `<!-- component: name -->` bullet each) and the `internal` source
