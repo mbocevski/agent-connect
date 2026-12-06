@@ -1904,6 +1904,25 @@ def _scripted_followups(base: dict[str, Any]) -> list[dict[str, Any]]:
         leaving | {"policy": owner, "leave_blocked": "", "leaves": own_leaf},
         leaving | {"policy": owner, "leave_blocked": "blocked", "leaves": own_leaf},
         leaving | {"policy": json.dumps({"owner": stranger}), "leave_blocked": "blocked"},
+        # An open invite of the group keeps it.
+        alone
+        | {"invites": [{"invite_id": "i0", "group_id": GROUP, "replica": False, "status": "open"}]},
+        # The envelope's epoch as Python compares it: no overflow at the top
+        # of i64, and a float compared exactly.
+        *(
+            base
+            | {
+                "op": "after_commit",
+                "status": "active",
+                "kv": {f"departed_roles/{GROUP}": "", f"leaving/{GROUP}": ""},
+                "env": {"routing": {"add": ["a", "b"], "remove": ["c"]}, "epoch": sent},
+            }
+            for sent in (
+                2**63 - 1,
+                float(json.loads(base["summary"])["epoch"] - 1),
+                json.loads(base["summary"])["epoch"] - 0.5,
+            )
+        ),
         # Only the ended connection's removal is queued: still alone, and
         # released. Another commit queued keeps the group.
         alone

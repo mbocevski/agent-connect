@@ -1306,10 +1306,13 @@ fn instance_text(v: &serde_json::Value, key: &str) -> String {
     }
 }
 
-fn joined_epoch_of(v: &serde_json::Value) -> i64 {
+/// An instance's stored first epoch (`int(i.get("joined_epoch", 0))`):
+/// 0 when absent, and an error when it isn't a number, as Python's `int()`
+/// raises; never 0, which would make a departed role-holder look new.
+fn joined_epoch_of(v: &serde_json::Value) -> Result<i64, GroupError> {
     v.get("joined_epoch")
         .map_or(Some(0), py_int_value)
-        .unwrap_or(0)
+        .ok_or_else(|| GroupError::Failed("an instance's joined epoch isn't a number".into()))
 }
 
 /// Re-read the group's members, roles, policy and epoch from the core
@@ -1330,8 +1333,8 @@ pub fn refresh<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<(), G
                 instance_text(i, "mailbox_id"),
             );
             match seen.iter_mut().find(|(k, _)| *k == key) {
-                Some(entry) => entry.1 = joined_epoch_of(i),
-                None => seen.push((key, joined_epoch_of(i))),
+                Some(entry) => entry.1 = joined_epoch_of(i)?,
+                None => seen.push((key, joined_epoch_of(i)?)),
             }
         }
     }
@@ -2043,7 +2046,11 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
                 .await?;
         }
         if let Some(sent) = env.get("epoch").filter(|e| **e != Json::Null)
-            && py_int(sent).map(|s| s + 1) != Some(epoch)
+            // Python's `sent + 1 != epoch`, exactly: no overflow, and a float
+            // compared as Python compares it.
+            && epoch
+                .checked_sub(1)
+                .is_none_or(|before| !py_eq(sent, &Json::Number(before.into())))
         {
             let data = object(vec![
                 ("reason", Json::String("epoch_mismatch".into())),
@@ -2343,5 +2350,25 @@ mod tests {
         assert_eq!(instance_text(&v, "instance_id"), "7");
         assert_eq!(instance_text(&v, "mailbox_id"), "m");
         assert_eq!(instance_text(&v, "none"), "");
+    }
+
+    #[test]
+    fn a_stored_first_epoch_that_isnt_a_number_is_an_error() {
+        let v = |x: serde_json::Value| x;
+        assert_eq!(joined_epoch_of(&v(serde_json::json!({}))).unwrap(), 0);
+        assert_eq!(
+            joined_epoch_of(&v(serde_json::json!({"joined_epoch": "4"}))).unwrap(),
+            4
+        );
+        for bad in [
+            serde_json::json!("x"),
+            serde_json::json!([1]),
+            serde_json::json!(null),
+        ] {
+            assert!(matches!(
+                joined_epoch_of(&serde_json::json!({ "joined_epoch": bad })),
+                Err(GroupError::Failed(_))
+            ));
+        }
     }
 }
