@@ -445,6 +445,66 @@ def test_a_skipped_platform_job_doesnt_excuse_a_macos_job_that_failed(tmp_path: 
     assert _not_merged(tmp_path)
 
 
+# -- two checks of one name -------------------------------------------------------------
+#
+# A name can be listed twice (a re-run, a second workflow with a job of that
+# name). Every check of the name has to say the same: the first one listed is
+# not the answer.
+
+
+def _both_orders(*checks: dict[str, str]) -> list[list[dict[str, str]]]:
+    return [list(checks), list(reversed(checks))]
+
+
+@pytest.mark.parametrize("other", ["fail", "pending", "skipping", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_a_required_check_listed_twice_has_to_have_passed_both_times(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders(CI_OK, {"name": "ci-ok", "bucket": other})[order]
+    result = _merge_with(tmp_path, [*twice, {"name": MACOS, "bucket": "pass"}])
+    assert result.returncode == 1
+    assert f"required check 'ci-ok': {other}" in result.stderr
+    assert "required checks are not all green" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("other", ["fail", "pending", "skipping", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_a_macos_job_listed_twice_has_to_have_passed_both_times(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders({"name": MACOS, "bucket": "pass"}, {"name": MACOS, "bucket": other})
+    result = _merge_with(tmp_path, [CI_OK, *twice[order]])
+    assert result.returncode == 1
+    assert f"has not passed (it is: {other})" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("other", ["pass", "fail", "pending", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_the_platform_jobs_count_as_skipped_only_when_every_such_check_is(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders(
+        {"name": "platforms", "bucket": "skipping"}, {"name": "platforms", "bucket": other}
+    )
+    result = _merge_with(tmp_path, [CI_OK, *twice[order]])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_checks_listed_twice_that_agree_are_taken(tmp_path: Path) -> None:
+    passed = [CI_OK, CI_OK, {"name": MACOS, "bucket": "pass"}, {"name": MACOS, "bucket": "pass"}]
+    assert _merge_with(tmp_path, passed).returncode == 0
+    again = tmp_path / "again"
+    again.mkdir()
+    skipped = {"name": "platforms", "bucket": "skipping"}
+    result = _merge_with(again, [CI_OK, skipped, skipped])
+    assert result.returncode == 0, result.stderr
+
+
 def test_a_macos_pass_is_said_in_the_output(tmp_path: Path) -> None:
     result = _merge_with(tmp_path, [CI_OK, {"name": MACOS, "bucket": "pass"}])
     assert result.returncode == 0, result.stderr

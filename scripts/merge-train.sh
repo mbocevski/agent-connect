@@ -322,6 +322,13 @@ need_macos=0
 no_macos() {
     stop "its run has no macOS job, which CI leaves out of a pull request that a batch can test. Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, then run the train again"
 }
+# Prints "pass" when the checks ($2) have at least one of the name ($1) and
+# every one of them passed. A name can be listed twice (a re-run, a job of that
+# name in another workflow), and the first one listed is not the answer.
+all_passed() {
+    jq -r --arg n "$1" '[.[] | select(.name == $n) | .bucket]
+        | if length > 0 and all(.[]; . == "pass") then "pass" else "not" end' <<<"$2" 2>/dev/null || echo not
+}
 # Succeeds when the checks show a run whose platform jobs started without the
 # macOS one: the Linux arm64 job is there and the macOS job is not.
 macos_left_out() {
@@ -329,12 +336,14 @@ macos_left_out() {
         'any(.[]; .name == $linux) and (any(.[]; .name == $mac) | not)' <<<"$1" >/dev/null 2>&1
 }
 # Prints "pass" when macOS passed, "skipped" when the platform jobs were skipped
-# for the change, "pending" while the macOS job runs, and "none" otherwise.
+# for the change, "pending" while the macOS job runs, and "none" otherwise. A
+# name can be listed twice: every check of it has to have passed, or to be
+# skipped.
 macos_state() {
     jq -r --arg mac "$macos_check" --arg job "$platforms_job" '
         [.[] | select(.name == $mac)] as $m | [.[] | select(.name == $job)] as $p
-        | if ($m | length) > 0 then (if $m[0].bucket == "pass" then "pass" elif $m[0].bucket == "pending" then "pending" else "none" end)
-          elif ($p | length) == 1 and $p[0].bucket == "skipping" then "skipped"
+        | if ($m | length) > 0 then (if all($m[]; .bucket == "pass") then "pass" elif any($m[]; .bucket == "pending") then "pending" else "none" end)
+          elif ($p | length) > 0 and all($p[]; .bucket == "skipping") then "skipped"
           else "none" end' <<<"$1" 2>/dev/null
 }
 
@@ -457,11 +466,11 @@ wait_for_checks() {
                 while IFS= read -r check; do
                     [[ -z "$check" || "$check" == \#* ]] && continue
                     required=1
-                    bucket="$(jq -r --arg n "$check" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
+                    bucket="$(all_passed "$check" "$checks")"
                     [[ "$bucket" == "pass" ]] || missing=1
                 done <"$root/.github/required-checks.txt"
                 if [[ "$scan_needed" == 1 ]]; then
-                    bucket="$(jq -r --arg n "$scan_result" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
+                    bucket="$(all_passed "$scan_result" "$checks")"
                     [[ "$bucket" == "pass" ]] || missing=1
                 fi
                 if [[ -z "$failed" && "$pending" == 0 && "$missing" == 0 && "$required" == 1 ]]; then

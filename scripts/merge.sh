@@ -155,10 +155,18 @@ jq -r '.title + "\n" + (.body // "")' <<<"$pr_json" \
     || fail "PR title/body contains AI-tool attribution or tooling references"
 
 checks_json="$(gh pr checks "$pr" --json name,bucket 2>/dev/null || echo '[]')"
+# What the checks of one name say together: "pass" when there is at least one
+# and every one of them passed, "missing" when there is none, and otherwise
+# what the first that didn't pass says. A name can be listed twice (a re-run, a
+# job of the same name in another workflow), and the first one listed is not
+# the answer.
+verdict_of() {
+    jq -r --arg n "$1" '[.[] | select(.name == $n) | (.bucket // "")] | if length == 0 then "missing" elif all(.[]; . == "pass") then "pass" else ([.[] | select(. != "pass")][0]) end' <<<"$checks_json"
+}
 missing=0
 while IFS= read -r check; do
     [[ -z "$check" || "$check" == \#* ]] && continue
-    bucket="$(jq -r --arg n "$check" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks_json")"
+    bucket="$(verdict_of "$check")" || fail "couldn't read the checks of #$pr"
     if [[ "$bucket" != "pass" ]]; then
         echo "  required check '$check': $bucket" >&2
         missing=1
@@ -177,19 +185,18 @@ done <"$root/.github/required-checks.txt"
 macos_check='platforms / test (macos-arm64)'
 platforms_job='platforms'
 if [[ "$queue" == 0 && -z "$train" ]]; then
-    macos="$(jq -r --arg n "$macos_check" '[.[] | select(.name == $n)] | if length == 0 then "missing" else "is:" + (.[0].bucket // "") end' <<<"$checks_json")" \
-        || fail "couldn't read the checks of #$pr"
+    macos="$(verdict_of "$macos_check")" || fail "couldn't read the checks of #$pr"
     case "$macos" in
-        is:pass) echo "macOS: '$macos_check' passed on this head" ;;
-        is:*) fail "the macOS job of #$pr ('$macos_check') has not passed (it is: ${macos#is:})" ;;
+        pass) echo "macOS: '$macos_check' passed on this head" ;;
         missing)
-            skipped="$(jq -r --arg n "$platforms_job" '[.[] | select(.name == $n)] | length == 1 and .[0].bucket == "skipping"' <<<"$checks_json")" \
+            # Skipped: there is such a check, and every one of them says so.
+            skipped="$(jq -r --arg n "$platforms_job" '[.[] | select(.name == $n) | .bucket] | length > 0 and all(.[]; . == "skipping")' <<<"$checks_json")" \
                 || fail "couldn't read the checks of #$pr"
             [[ "$skipped" == "true" ]] \
                 || fail "#$pr has no macOS result: its run left the macOS job out, as it does for a pull request that a batch can test. Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, and merge it when that has passed"
             echo "macOS: not needed, the platform jobs were skipped for this change"
             ;;
-        *) fail "couldn't read the checks of #$pr" ;;
+        *) fail "the macOS job of #$pr ('$macos_check') has not passed (it is: $macos)" ;;
     esac
 fi
 

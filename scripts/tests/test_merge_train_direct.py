@@ -1018,7 +1018,7 @@ def test_jobs_that_were_skipped_dont_hold_the_merge(train: Train) -> None:
     skipped: that is not a failure, and the required check decides."""
     skipped = [
         *GREEN,
-        {"name": "platforms / test (macos-arm64)", "bucket": "skipping"},
+        {"name": LINUX_ARM, "bucket": "skipping"},
         {"name": "image (relay, amd64)", "bucket": "skipping"},
         {"name": "integration (demos)", "bucket": "skipping"},
         {"name": "quick-checks", "bucket": "pass"},
@@ -1458,3 +1458,65 @@ def test_linux_arm64_is_still_not_waited_for(train: Train) -> None:
     result = train.run("1")
     assert result.returncode == 0, result.stderr
     assert f"not waiting for what the gates don't need: {LINUX_ARM}" in result.stdout
+
+
+# -- two checks of one name -------------------------------------------------------------
+#
+# Every check of a name has to say the same: the first one listed is not the answer.
+
+
+def _two(name: str, first: str, second: str) -> list[dict[str, str]]:
+    return [{"name": name, "bucket": first}, {"name": name, "bucket": second}]
+
+
+def _without(name: str) -> list[dict[str, str]]:
+    return [check for check in GREEN if check["name"] != name]
+
+
+@pytest.mark.parametrize("name", ["ci-ok", "CodeQL"])
+@pytest.mark.parametrize(("first", "second"), [("pass", "skipping"), ("skipping", "pass")])
+def test_a_gate_listed_twice_has_to_have_passed_both_times(
+    train: Train, name: str, first: str, second: str
+) -> None:
+    train.prs(p1={"checks": [[*_without(name), *_two(name, first, second)]]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize(("first", "second"), [("pass", "skipping"), ("skipping", "pass")])
+def test_a_macos_job_listed_twice_has_to_have_passed_both_times(
+    train: Train, first: str, second: str
+) -> None:
+    train.prs(p1={"checks": [[*GATES, *_two(MAC, first, second)]]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "stopped at #1: its run has no macOS job" in result.stderr
+    assert train.recipes() == []
+
+
+@pytest.mark.parametrize("other", ["pass", "pending", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_the_platform_jobs_count_as_skipped_only_when_every_such_check_is(
+    train: Train, other: str, order: int
+) -> None:
+    twice = _two("platforms", "skipping", other)
+    train.prs(p1={"checks": [[*GATES, *(twice if order == 0 else reversed(twice))]]})
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "stopped at #1: its run has no macOS job" in result.stderr
+    assert train.recipes() == []
+
+
+def test_checks_listed_twice_that_agree_are_taken(train: Train) -> None:
+    train.prs(
+        p1={"checks": [[*GREEN, *GREEN]]},
+        p2={"checks": [[*GATES, *GATES, NO_PLATFORMS, NO_PLATFORMS]]},
+    )
+    result = train.run("1", "2")
+    assert result.returncode == 0, result.stderr
+    assert [recipe for recipe in train.recipes() if recipe.startswith("merge")] == [
+        "merge 1",
+        "merge 2",
+    ]
