@@ -103,13 +103,23 @@ fn assignments(
 pub mod attempts;
 pub mod doors;
 pub mod events;
+pub mod floor;
 pub mod inbox;
+pub mod introductions;
+pub mod invites;
+pub mod knocks;
+pub mod ledger;
 pub mod listings;
+pub mod membership;
 pub mod outbox;
 pub mod owner_domains;
 pub mod policy;
 pub mod queue;
+pub mod sas;
+#[cfg(feature = "native")]
+pub mod schema;
 pub mod settled;
+pub mod trust;
 
 /// The `kv` table: small values the runtime keeps by name.
 pub mod kv {
