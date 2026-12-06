@@ -99,6 +99,7 @@ pub mod relay;
 pub mod retention;
 pub mod rules;
 pub mod runner;
+pub mod safety;
 pub mod sas;
 pub mod schemas;
 pub mod send;

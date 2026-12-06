@@ -1,0 +1,4 @@
+{
+  "description": "The safety settings' routes, as the Python runtime's Engine serves them (safety_settings and update_safety) over the real SafetyPolicy defaults and a copy of testdata/data-dir/daemon.sqlite3: settings shown, knobs changed for the group and for one sender (one with a non-ASCII identity), cleared with null until the row is deleted, and refused (a value out of range or of the wrong type, an unknown knob, a group knob for one sender, a group no longer active or unknown). Each call has its answer or refusal and the group_safety rows as stored. Written by scripts/gen_held_vectors.py and recomputed by daemon/tests/test_held_vectors.py; the Rust routes replay it (runtime/tests/held_safety_vectors.rs).",
+  "suites": ["rust", "python"]
+}
