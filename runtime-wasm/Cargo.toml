@@ -16,18 +16,24 @@ crate-type = ["cdylib", "rlib"]
 # native crates.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 agentconnect-core.workspace = true
-agentconnect-runtime.workspace = true
+agentconnect-runtime = { workspace = true, features = ["sqlite"] }
 # The browser's randomness (crypto.getRandomValues), and OpenMLS's time.
 getrandom = { workspace = true, features = ["wasm_js"] }
 js-sys.workspace = true
 openmls = { workspace = true, features = ["js"] }
 serde_json.workspace = true
+sqlite-wasm-rs.workspace = true
+sqlite-wasm-vfs.workspace = true
 thiserror.workspace = true
+# The browser's clock for `time` (OffsetDateTime::now_utc), which the MLS
+# store's migrations read through refinery; without it they panic here.
+time = { workspace = true, features = ["wasm-bindgen"] }
 tokio.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = [
     "BinaryType",
+    "console",
     "CloseEvent",
     "Headers",
     "MessageEvent",
@@ -49,11 +55,12 @@ zeroize.workspace = true
 testing = []
 
 [package.metadata.cargo-shear]
-# Here for its feature only, which no code names: OpenMLS's `js` reads the
-# time from the browser (`SystemTime::now()` panics on this target).
+# Here for their features only, which no code names: OpenMLS's `js` reads
+# the time from the browser (`SystemTime::now()` panics on this target), and
+# so does time's `wasm-bindgen`.
 # (getrandom's `wasm_js` selects the browser's randomness for every crate
 # that asks getrandom; the keystore's randomness check uses it too.)
-ignored = ["openmls"]
+ignored = ["openmls", "time"]
 
 [lints]
 workspace = true

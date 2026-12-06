@@ -249,6 +249,84 @@ fn it_runs_as_the_python_store_does_and_writes_no_plaintext() {
     assert!(!bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
 }
 
+/// The browser's open (ADR-011 phase 4a), here through SQLite's own VFS: a
+/// file made natively, in WAL mode, opens alone with a rollback journal
+/// emptied at each commit (a browser VFS's export refuses a database whose
+/// journal has bytes in it),
+/// since a browser VFS has no shared memory for WAL.
+#[test]
+fn open_in_a_vfs_runs_alone_with_a_rollback_journal_and_writes_no_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("vfs");
+    let path = made(&dir, &k);
+    let s = SqlCipherStorage::open_in("unix", path.to_str().unwrap(), &k).unwrap();
+    let pragmas = s
+        .transaction(|tx| {
+            [
+                "journal_mode",
+                "synchronous",
+                "secure_delete",
+                "locking_mode",
+            ]
+            .iter()
+            .map(|p| Ok(tx.query(&format!("PRAGMA {p}"), &[])?[0][0].clone()))
+            .collect::<Result<Vec<_>, StorageError>>()
+        })
+        .unwrap();
+    assert_eq!(
+        pragmas,
+        [
+            text("truncate"),
+            SqlValue::Integer(2),
+            SqlValue::Integer(1),
+            text("exclusive")
+        ],
+        "a rollback journal, synchronous=FULL, secure_delete, one connection"
+    );
+    all_or_nothing(&s);
+    for i in 0..50 {
+        s.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO t VALUES (?, ?)",
+                &[text(&format!("{MARKER}{i}")), text(MARKER)],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    }
+    drop(s);
+    let mut bytes = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        bytes.extend(std::fs::read(entry.unwrap().path()).unwrap());
+    }
+    assert!(!bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
+}
+
+#[test]
+fn open_in_a_vfs_opens_only_an_existing_file_under_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("none.sqlite3");
+    assert!(matches!(
+        SqlCipherStorage::open_in("unix", missing.to_str().unwrap(), &key("k")),
+        Err(StorageError::Backend(m)) if m.starts_with("no database")
+    ));
+    assert!(!missing.exists(), "nothing was created");
+    let path = made(&dir, &key("right"));
+    assert_eq!(
+        SqlCipherStorage::open_in("unix", path.to_str().unwrap(), &key("wrong")).err(),
+        Some(StorageError::WrongKey)
+    );
+    let plain = dir.path().join("plain.sqlite3");
+    rusqlite::Connection::open(&plain)
+        .unwrap()
+        .execute_batch("CREATE TABLE x (y)")
+        .unwrap();
+    assert_eq!(
+        SqlCipherStorage::open_in("unix", plain.to_str().unwrap(), &key("k")).err(),
+        Some(StorageError::WrongKey)
+    );
+}
+
 /// A file this user can't open isn't refused as a wrong key: the key may
 /// be right, and SQLite never read the file.
 #[test]

@@ -11,18 +11,24 @@ and REST over `fetch` is checked in Node (runtime-wasm/tests/transport.mjs).
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import os
 import shutil
 import threading
 from collections.abc import AsyncIterator, Iterator
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
 from playwright.async_api import Page, async_playwright
 
 from agentconnect_harness.relay import RelayProcess
+
+REPO = Path(__file__).resolve().parents[3]
 
 # A browser starts in seconds, not the harness's tens of milliseconds.
 pytestmark = pytest.mark.timeout(120)
@@ -36,8 +42,83 @@ window.call = async (name, ...args) => {
   const out = await wasm[name](...args);
   try { return JSON.parse(out); } catch { return out; }
 };
+// A dedicated worker running the module: OPFS's SAH pool needs one.
+// Dedicated workers running the module, by name ("main" unless a test needs
+// two): OPFS's SAH pool needs one. A worker that fails to load, or a call
+// that never answers, fails the call with what is known instead of hanging
+// until the test's own timeout.
+window.workers = {};
+const workerNamed = (key) => {
+  window.workers[key] ??= new Promise((ready, fail) => {
+    const w = new Worker("./worker.js", { type: "module" });
+    w.addEventListener("message", (e) => e.data === "ready" && ready(w), { once: true });
+    w.addEventListener("error", (e) => fail(new Error(`the worker failed: ${e.message ?? e}`)));
+  });
+  return window.workers[key];
+};
+window.callIn = (key, name, ...args) => workerNamed(key).then((w) => new Promise((done, fail) => {
+  const id = Math.random();
+  const stop = (why) => { clearTimeout(timer); fail(new Error(`${name}: ${why}`)); };
+  const timer = setTimeout(() => stop("no answer within 60 s"), 60000);
+  const reply = ({ data }) => {
+    if (data[0] !== id) return;
+    clearTimeout(timer);
+    w.removeEventListener("message", reply);
+    if (!data[1]) return fail(new Error(data[2]));
+    try { done(JSON.parse(data[2])); } catch { done(data[2]); }
+  };
+  w.addEventListener("message", reply);
+  w.addEventListener("error", (e) => stop(e.message ?? String(e)));
+  w.addEventListener("messageerror", () => stop("a message didn't arrive"));
+  w.postMessage([id, name, args]);
+}));
+window.inWorker = (name, ...args) => window.callIn("main", name, ...args);
+// Starts a call that isn't waited for (one that holds the storage).
+window.startIn = async (key, name, ...args) => {
+  (await workerNamed(key)).postMessage([Math.random(), name, args]);
+};
+// Ends worker `key` at once, whatever it is doing.
+window.endWorker = async (key) => {
+  (await window.workers[key])?.terminate();
+  delete window.workers[key];
+};
+// Ends every worker (their OPFS handles go with them), then reads every
+// OPFS file raw: whether `marker` is in any, and how many bytes there were.
+window.scanOpfs = async (marker) => {
+  for (const key of Object.keys(window.workers)) await window.endWorker(key);
+  const needle = new TextEncoder().encode(marker);
+  let bytes = 0, found = false;
+  const walk = async (dir) => {
+    for await (const [, entry] of dir.entries()) {
+      if (entry.kind === "directory") { await walk(entry); continue; }
+      const data = new Uint8Array(await (await entry.getFile()).arrayBuffer());
+      bytes += data.length;
+      outer: for (let i = 0; i + needle.length <= data.length; i++) {
+        for (let j = 0; j < needle.length; j++) if (data[i + j] !== needle[j]) continue outer;
+        found = true;
+        break;
+      }
+    }
+  };
+  await walk(await navigator.storage.getDirectory());
+  return { bytes, found };
+};
 window.ready = true;
 </script>
+"""
+
+WORKER = """console.log("worker: loading the module");
+const wasm = await import("./agentconnect_runtime_wasm.js");
+await wasm.default();
+console.log("worker: the module is ready");
+self.onmessage = async ({ data: [id, name, args] }) => {
+  try {
+    postMessage([id, true, await wasm[name](...args)]);
+  } catch (e) {
+    postMessage([id, false, String(e?.message ?? e)]);
+  }
+};
+postMessage("ready");
 """
 
 
@@ -60,6 +141,7 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     root = tmp_path_factory.mktemp("site")
     shutil.copytree(bindings, root, dirs_exist_ok=True)
     (root / "index.html").write_text(PAGE)
+    (root / "worker.js").write_text(WORKER)
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -72,22 +154,30 @@ ENGINES = ("chromium", "firefox", "webkit")
 
 
 @pytest.fixture(params=ENGINES)
-async def page(request: pytest.FixtureRequest, site: str) -> AsyncIterator[Page]:
-    """The page in each engine. `AC_BROWSERS` (comma-separated) narrows the
-    set, for a machine with only some of them installed."""
+async def page(request: pytest.FixtureRequest, site: str, tmp_path: Path) -> AsyncIterator[Page]:
+    """The page in each engine, in a fresh profile on disk: WebKit gives OPFS
+    to a persistent context only. `AC_BROWSERS` (comma-separated) narrows the
+    set, for a machine with only some of them installed. What the page and
+    its workers log is printed, so a failing test shows it."""
     engine = str(request.param)
     wanted = os.environ.get("AC_BROWSERS", ",".join(ENGINES)).split(",")
     if engine not in wanted:
         pytest.skip(f"{engine} is not in AC_BROWSERS")
     async with async_playwright() as p:
-        browser = await getattr(p, engine).launch()
+        context = await getattr(p, engine).launch_persistent_context(str(tmp_path / "profile"))
         try:
-            page = await browser.new_page()
+            page = context.pages[0] if context.pages else await context.new_page()
+            page.on("console", lambda m: print(f"[{engine} console] {m.text}"))
+            page.on("pageerror", lambda e: print(f"[{engine} page error] {e}"))
+            page.on(
+                "worker",
+                lambda w: w.on("console", lambda m: print(f"[{engine} worker] {m.text}")),
+            )
             await page.goto(site)
             await page.wait_for_function("window.ready === true")
             yield page
         finally:
-            await browser.close()
+            await context.close()
 
 
 async def reload(page: Page) -> None:
@@ -157,3 +247,114 @@ async def test_two_opens_of_a_new_keystore_share_one_wrapping_key(page: Page) ->
         "kept_first": True,
         "kept_second": True,
     }
+
+
+async def in_worker(page: Page, name: str, *args: object) -> Any:
+    return await page.evaluate(
+        "([name, args]) => window.inWorker(name, ...args)", [name, list(args)]
+    )
+
+
+async def scan_opfs(page: Page, marker: str) -> dict[str, Any]:
+    return await page.evaluate("(marker) => window.scanOpfs(marker)", marker)
+
+
+MARKER = "PLAINTEXT-MARKER-browser-storage"
+
+
+async def test_both_databases_live_on_opfs_encrypted_and_reopen(page: Page) -> None:
+    """A member's databases are made on OPFS with the native schema; after
+    the worker ends, no OPFS byte holds the marker written into both, and a
+    new worker opens them again."""
+    made = await in_worker(page, "opfsMember", "member")
+    assert made["daemon_version"] == 2
+    assert made["group"]
+    scanned = await scan_opfs(page, MARKER)
+    assert scanned["bytes"] > 8192, "both databases are on OPFS"
+    assert not scanned["found"], "plaintext in an OPFS file"
+    assert await in_worker(page, "opfsReopen", "member") == {"marker": MARKER}
+
+
+async def test_a_wrong_key_is_refused_before_any_write(page: Page) -> None:
+    await in_worker(page, "opfsMember", "member")
+    await scan_opfs(page, MARKER)
+    said = await in_worker(page, "opfsWrongKey", "someone-else")
+    assert said == {"refused": "the database key doesn't open this file", "unchanged": True}
+
+
+async def test_a_newer_daemon_database_is_refused_untouched(page: Page) -> None:
+    await in_worker(page, "opfsMember", "member")
+    await scan_opfs(page, MARKER)
+    said = await in_worker(page, "opfsNewer", "member")
+    assert said == {
+        "refused": "database schema version 3; this runtime knows only 2",
+        "unchanged": True,
+    }
+
+
+async def test_the_python_made_data_directory_opens_on_opfs(page: Page) -> None:
+    """testdata/data-dir, imported as it is: the daemon database at the
+    current version with its group, the MLS store migrated through its
+    guarded copy, which is gone after."""
+    fixture = REPO / "testdata" / "data-dir"
+    meta = json.loads((REPO / "testdata" / "data-dir.json").read_text())
+    # As the fixture's README says: SHA-256 of its label; no key is kept.
+    db_key = list(hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest())
+    opened = await page.evaluate(
+        """async ([daemon, mls, key]) => window.inWorker("opfsFixture", "fixture",
+             new Uint8Array(daemon), new Uint8Array(mls), new Uint8Array(key))""",
+        [
+            list((fixture / "daemon.sqlite3").read_bytes()),
+            list((fixture / "mls.sqlite3").read_bytes()),
+            db_key,
+        ],
+    )
+    assert opened == {"daemon_version": 2, "group": meta["group_id"], "copy_left": False}
+
+
+async def test_a_journal_left_beside_a_database_doesnt_wedge_the_storage(page: Page) -> None:
+    """A worker that died mid-transaction leaves a journal with bytes in it,
+    and the pool won't copy a database with one beside it: the storage
+    still finds its database, and opens."""
+    assert await in_worker(page, "opfsJournalLeft", "member") == {"reopened": "opened"}
+
+
+async def open_when_let_go(page: Page, name: str, *args: object) -> Any:
+    """Calls `name` in a new worker, again while the browser still holds the
+    files of a worker that was ended mid-transaction (Chromium lets them go
+    about 2 s later)."""
+    for _ in range(100):
+        try:
+            return await page.evaluate(
+                "([name, args]) => window.callIn('next', name, ...args)", [name, list(args)]
+            )
+        except Exception as e:
+            if "acquire sync access handle" not in str(e):
+                raise
+            await page.evaluate("() => window.endWorker('next')")
+            await asyncio.sleep(0.05)
+    raise AssertionError(f"{name}: the files were never let go")
+
+
+async def test_an_interrupted_transaction_is_rolled_back_whatever_the_key(page: Page) -> None:
+    """A worker ended mid-transaction leaves a hot journal. An open with the
+    wrong key is refused, though SQLite may first finish the rollback, which
+    copies the journal's pages back as they are, whatever the key. The right
+    key then finds the committed row, none of the uncommitted ones, and an
+    intact database."""
+    async with page.expect_console_message(lambda m: "opfsTrap: trapped" in m.text):
+        await page.evaluate("() => window.startIn('main', 'opfsTrap', 'member')")
+    await page.evaluate("() => window.endWorker('main')")
+    said = await open_when_let_go(page, "opfsOtherKey", "someone-else")
+    assert said == "the database key doesn't open this file"
+    await page.evaluate("() => window.endWorker('next')")
+    assert await open_when_let_go(page, "opfsCheck", "member") == {
+        "committed": 1,
+        "uncommitted": 0,
+        "integrity": "ok",
+    }
+
+
+async def test_the_storage_checks_the_randomness_source_again(page: Page) -> None:
+    said = await in_worker(page, "storageRandomness", "member", False)
+    assert "randomness source is broken" in said

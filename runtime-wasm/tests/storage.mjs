@@ -1,0 +1,42 @@
+// The browser storage in Node (ADR-011 phase 4a), over SQLite's memory VFS
+// (the headless-browser set runs it on OPFS): the daemon database is made
+// and prepared as natively, kept across a reopen, a wrong key and a file at
+// a newer version are refused, the host opens no storage while the keystore
+// has unflushed writes, and a randomness source broken after the keystore
+// opened is refused before a file opens, and the MLS store's migrations run.
+//
+// usage: node runtime-wasm/tests/storage.mjs <dir of the testing bindings>
+
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+
+const [given] = process.argv.slice(2);
+assert.ok(given, "usage: storage.mjs <bindings dir>");
+// Against the working directory, as smoke.mjs does.
+const dir = resolve(given);
+const wasm = createRequire(import.meta.url)(join(dir, "agentconnect_runtime_wasm.js"));
+let n = 0;
+const fresh = () => `storage-test-${n++}`;
+
+assert.deepEqual(JSON.parse(await wasm.storageMemory(fresh())), {
+  version: 2,
+  kept: true,
+  wrong_key: "the database key doesn't open this file",
+  newer: "database schema version 3; this runtime knows only 2",
+  left_at: 3,
+  still_kept: true,
+});
+
+const gate = JSON.parse(await wasm.storageGate(fresh()));
+assert.match(gate.before, /unflushed/);
+// Flushed, the host goes on to the files (which this test's VFS refuses).
+assert.match(gate.after, /no file manager here/);
+
+assert.match(await wasm.storageRandomness(fresh(), true), /randomness source is broken/);
+
+// OpenMLS's migrations, which a new MLS store runs, read the time: in
+// WebAssembly that needs the browser's clock (time's wasm-bindgen feature).
+assert.equal(wasm.mlsStoreMigrates(), "migrated");
+
+console.log("storage: the daemon database is made, kept and refused as it should be");

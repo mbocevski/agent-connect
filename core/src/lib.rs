@@ -76,9 +76,9 @@ pub use join::JoinRequest;
 pub use journal::{JournalEntry, Journaled};
 pub use mls::{EXT_GROUP_META, EXT_GROUP_POLICY, EXT_INSTANCE_CERT, HPKE_PUBLIC_KEY_LEN};
 pub use policy::{GroupMeta, GroupPolicy};
-#[cfg(feature = "sqlite")]
-pub use provider::SqliteStore;
 pub use provider::{DbKey, MemoryStore, Store};
+#[cfg(feature = "sqlite")]
+pub use provider::{SqliteStore, VfsFiles};
 pub use rng::Rng;
 pub use sas::{Participant, Sas, SasNonce};
 

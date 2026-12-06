@@ -46,7 +46,11 @@ use crate::provider::{DbKey, open_keyed};
 /// before anything else initialises OpenSSL, which SQLCipher does when it
 /// opens a connection.
 pub fn init_sqlite() {
-    #[cfg(feature = "sqlite")]
+    // In the browser SQLCipher doesn't use OpenSSL (`sqlite-wasm-rs`).
+    #[cfg(all(
+        feature = "sqlite",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ))]
     openssl_sys::init();
 }
 
@@ -59,6 +63,18 @@ pub fn init_sqlite() {
 pub fn open_connection(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     init_sqlite();
     Connection::open_with_flags(path, flags)
+}
+
+/// Opens the SQLite connection `name` in the VFS `vfs`, after
+/// [`init_sqlite`]: how the browser reaches its files (ADR-011 phase 4a).
+///
+/// # Errors
+///
+/// rusqlite's error opening it.
+#[cfg(feature = "sqlite")]
+pub fn open_connection_in(name: &str, flags: OpenFlags, vfs: &str) -> rusqlite::Result<Connection> {
+    init_sqlite();
+    Connection::open_with_flags_and_vfs(name, flags, vfs)
 }
 
 /// Opens a private in-memory SQLite database, after [`init_sqlite`].

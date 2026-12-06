@@ -62,10 +62,18 @@ def test_rusqlite_connections_open_only_through_the_helpers() -> None:
 def test_init_sqlite_sets_openssl_up_without_its_exit_cleanup() -> None:
     """The mutation gate can't hold this (.cargo/mutants.toml excludes the
     function): what it prevents is a crash at exit that happens only now and
-    then. ``openssl_sys::init`` initialises OpenSSL with ``NO_ATEXIT``."""
+    then. ``openssl_sys::init`` initialises OpenSSL with ``NO_ATEXIT``. Every
+    native build with SQLite calls it; the browser's SQLCipher has no
+    OpenSSL (``sqlite-wasm-rs``)."""
     body = _sources()[HELPERS].split("pub fn init_sqlite() {\n", 1)[1].split("\n}\n", 1)[0]
     code = [line.strip() for line in body.splitlines() if not line.strip().startswith("//")]
-    assert code == ['#[cfg(feature = "sqlite")]', "openssl_sys::init();"]
+    assert code == [
+        "#[cfg(all(",
+        'feature = "sqlite",',
+        'not(all(target_family = "wasm", target_os = "unknown"))',
+        "))]",
+        "openssl_sys::init();",
+    ]
 
 
 def _code(text: str) -> str:

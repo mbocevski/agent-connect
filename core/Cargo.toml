@@ -18,7 +18,6 @@ openmls_libcrux_crypto.workspace = true
 openmls_memory_storage.workspace = true
 openmls_sqlite_storage = { workspace = true, optional = true }
 openmls_traits.workspace = true
-openssl-sys = { workspace = true, optional = true }
 rand_chacha.workspace = true
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true
@@ -29,12 +28,21 @@ unicode-normalization.workspace = true
 unicode-properties.workspace = true
 zeroize.workspace = true
 
+# Natively, SQLCipher runs on OpenSSL (vendored through rusqlite's feature).
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+openssl-sys = { workspace = true, optional = true }
+
+# In the browser, rusqlite's SQLite is sqlite-wasm-rs's, and SQLCipher is its
+# `sqlcipher` feature (LibTomCrypt, no OpenSSL).
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+sqlite-wasm-rs = { workspace = true, optional = true }
+
 [features]
 default = ["sqlite"]
 # SqliteStore and EncryptedDb, the SQLCipher storage (ADR-002, ADR-003):
 # native hosts. Off for the browser build (ADR-011), which has no SQLCipher
 # yet.
-sqlite = ["dep:openmls_sqlite_storage", "dep:openssl-sys", "dep:rusqlite"]
+sqlite = ["dep:openmls_sqlite_storage", "dep:openssl-sys", "dep:rusqlite", "dep:sqlite-wasm-rs"]
 # Hooks only tests use (Group::add_knocker_unchecked, Group::commit_unchecked,
 # policy::authorize_facts_for_testing). Off by default: release builds, and
 # the agentconnect-core wheel, never contain them.
@@ -43,6 +51,12 @@ test-hooks = []
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+
+[package.metadata.cargo-shear]
+# Here for its features only, which no code names: in the browser it is
+# rusqlite's SQLite, and `sqlcipher` and `wasm-bindgen` make that SQLCipher
+# with the browser's randomness and clock.
+ignored = ["sqlite-wasm-rs"]
 
 [lints]
 workspace = true
