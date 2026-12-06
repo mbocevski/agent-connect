@@ -112,3 +112,14 @@ def test_the_python_suite_keeps_its_temporary_files_in_ram(recipe: str) -> None:
     assert body, recipe
     (suite,) = [line for line in body[1].splitlines() if " pytest " in line]
     assert "scripts/ram-tmp.sh uv run " in suite
+
+
+@pytest.mark.parametrize("recipe", ["test-rust", "_cov-rust-run"])
+def test_the_rust_suites_keep_their_temporary_files_in_ram(recipe: str) -> None:
+    """The stores commit every write; on a disk the runtime's SQLCipher vector
+    tests took 13 to 20 s against 0.8 s, and timed out under load."""
+    body = re.search(rf"^{recipe}:.*\n((?:    .*\n)+)", JUSTFILE, re.MULTILINE)
+    assert body, recipe
+    runs = [line.strip() for line in body[1].splitlines() if "cargo " in line]
+    assert runs
+    assert all(line.startswith("scripts/ram-tmp.sh cargo ") for line in runs), runs
