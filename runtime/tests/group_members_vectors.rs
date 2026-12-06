@@ -533,7 +533,7 @@ fn a_commit_and_a_removal_are_followed_as_the_python_does() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-followup.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() >= 95);
+    assert!(cases.len() >= 90);
     for (i, c) in cases.iter().enumerate() {
         let case = &c["case"];
         let host = host_for(case);

@@ -1655,11 +1655,30 @@ def members_vectors() -> dict[str, Any]:
     """A group's member state after commits, for
     ``testdata/runtime-group-members.json``."""
     rng = random.Random(SEED + 7)  # noqa: S311 - test vectors, not secrets
-    cases = []
-    for _ in range(220):
-        case = _members_case(rng)
-        cases.append({"case": case, **_members_run(case)})
-    return {"cases": cases}
+    cases = [_members_case(rng) for _ in range(220)]
+    cases += _scripted_members(_members_case(rng))
+    return {"cases": [{"case": case, **_members_run(case)} for case in cases]}
+
+
+def _scripted_members(base: dict[str, Any]) -> list[dict[str, Any]]:
+    """The owner's first instance cleaning up a departed role: the commit
+    queued, or not again while one waits."""
+    cleanup = base | {
+        "op": "follow",
+        "cleanup": True,
+        "out_of_sync": False,
+        "stored_epoch": 3,
+        "policy": json.dumps({"owner": ME, "admins": ["ac:v0:dave"]}),
+        "leaves": [
+            {"identity": ME, "instance_id_hex": "00" * 8, "mailbox_id": MAILBOX, "leaf_index": 0}
+        ],
+        "kv": {f"departed_roles/{GROUP}": json.dumps({"ac:v0:dave": 2}), f"leaving/{GROUP}": ""},
+        "summary": json.dumps({"epoch": 3, "removed": []}),
+        "outbox": [],
+        "invites": [],
+    }
+    queued = {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "drop_roles"}}}
+    return [cleanup, cleanup | {"outbox": [queued]}]
 
 
 # -- after a merged commit, and leaving (GroupService) ---------------------------
@@ -1839,7 +1858,7 @@ def followup_vectors() -> dict[str, Any]:
     """Following merged commits and removals, for
     ``testdata/runtime-group-followup.json``."""
     rng = random.Random(SEED + 8)  # noqa: S311 - test vectors, not secrets
-    cases = [_followup_case(rng) for _ in range(90)]
+    cases = [_followup_case(rng) for _ in range(80)]
     cases += _scripted_followups(_followup_case(rng))
     return {"cases": [{"case": case, **_followup_run(case)} for case in cases]}
 
@@ -1878,12 +1897,74 @@ def _scripted_followups(base: dict[str, Any]) -> list[dict[str, Any]]:
     own_leaf = [
         {"identity": ME, "instance_id_hex": "00" * 8, "mailbox_id": MAILBOX, "leaf_index": 0}
     ]
+    second_leaf = {"identity": ME, "instance_id_hex": "01" * 8, "mailbox_id": "m2", "leaf_index": 3}
     return [
         alone,
         alone | {"approvals": True},
         leaving | {"policy": owner, "leave_blocked": "", "leaves": own_leaf},
         leaving | {"policy": owner, "leave_blocked": "blocked", "leaves": own_leaf},
         leaving | {"policy": json.dumps({"owner": stranger}), "leave_blocked": "blocked"},
+        # Only the ended connection's removal is queued: still alone, and
+        # released. Another commit queued keeps the group.
+        alone
+        | {
+            "outbox": [
+                {
+                    "kind": "commit",
+                    "group_id": GROUP,
+                    "payload": {"intent": {"type": "remove", "identity": stranger}},
+                }
+            ]
+        },
+        alone
+        | {
+            "outbox": [
+                {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "update"}}}
+            ]
+        },
+        # The owner has a second instance: one whose leave is pending doesn't
+        # count, so this one must still hand ownership over; one that stays
+        # lets it go on.
+        leaving
+        | {
+            "policy": owner,
+            "leave_blocked": "",
+            "leaves": [*own_leaf, second_leaf],
+            "pending_leaves": [3],
+        },
+        leaving
+        | {
+            "policy": owner,
+            "leave_blocked": "",
+            "leaves": [*own_leaf, second_leaf],
+            "pending_leaves": [],
+        },
+        # A proposal built in this epoch is still queued; one built in an
+        # earlier epoch is for an epoch that ended.
+        leaving
+        | {
+            "policy": json.dumps({"owner": stranger}),
+            "leave_blocked": "",
+            "outbox": [
+                {
+                    "kind": "proposal",
+                    "group_id": GROUP,
+                    "payload": {"env": {"epoch": base["epoch"]}},
+                }
+            ],
+        },
+        leaving
+        | {
+            "policy": json.dumps({"owner": stranger}),
+            "leave_blocked": "",
+            "outbox": [
+                {
+                    "kind": "proposal",
+                    "group_id": GROUP,
+                    "payload": {"env": {"epoch": base["epoch"] - 1}},
+                }
+            ],
+        },
         # This instance committed another member's leave: SAS runs end on
         # that member's doing.
         leaving

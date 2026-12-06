@@ -2291,4 +2291,57 @@ mod tests {
         // nothing is read.
         assert!(!came_back(&v(r#"[{"joined_epoch": 2}, {"joined_epoch": "x"}]"#), 3).unwrap());
     }
+
+    #[test]
+    fn dropping_a_gone_moderators_role_clears_the_moderator() {
+        let current =
+            json(r#"{"owner": "ac:v0:o", "admins": ["ac:v0:m"], "floor_moderator": "ac:v0:m"}"#);
+        let out = planned_policy(
+            &current,
+            &json(r#"{"type": "drop_roles", "identities": ["ac:v0:m"]}"#),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(out.get("floor_moderator"), Some(&Json::Null));
+        assert_eq!(out.get("admins"), Some(&json("[]")));
+    }
+
+    #[test]
+    fn the_backoff_is_the_revocations_delay() {
+        let mut b = crate::backoff::Backoff::new(
+            1.0,
+            300.0,
+            2.0,
+            agentconnect_core::rng::Rng::for_test("revoke"),
+        )
+        .unwrap();
+        let delay: &mut dyn Delay = &mut b;
+        let first = delay.next();
+        assert!((0.5..=1.0).contains(&first), "{first}");
+        delay.next();
+        delay.reset();
+        let again = delay.next();
+        assert!((0.5..=1.0).contains(&again), "{again}");
+    }
+
+    #[test]
+    fn a_policy_in_a_summary_that_cant_be_read_fails() {
+        for summary in [
+            r#"{"committer": {"identity": "a"}, "previous_policy": {}, "policy": "{}"}"#,
+            r#"{"committer": {"identity": "a"}, "previous_policy": "{", "policy": "{}"}"#,
+        ] {
+            assert!(matches!(
+                policy_events(&json(summary), &json("{}")),
+                Err(GroupError::Failed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn an_instances_ids_are_read_as_python_strs_them() {
+        let v = serde_json::json!({"instance_id": 7, "mailbox_id": "m", "flag": true});
+        assert_eq!(instance_text(&v, "instance_id"), "7");
+        assert_eq!(instance_text(&v, "mailbox_id"), "m");
+        assert_eq!(instance_text(&v, "none"), "");
+    }
 }
