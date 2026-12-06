@@ -59,9 +59,10 @@ A pull request runs only the jobs its changed paths can affect. The first job,
 | ci | `.github/`, `scripts/`, `justfile`, `rust-toolchain.toml`, `coverage-baseline.json`, and the lint and hook configuration in the root |
 
 A change to the ci group, or to a path no rule places, runs everything. So do
-pushes to `main` and to a train branch (`train/**`, a batch of pull requests
-that `just merge-train --batch` tests together), manual runs, the nightly and
-the release workflow. `lint`
+pushes to `main`, to a train branch (`train/**`, a batch of pull requests
+that `just merge-train --batch` tests together) and to a release branch
+(`release/<version>`, where the push is the release PR's merge), manual runs,
+the nightly and the release workflow. `lint`
 and `quick-checks` always run: `quick-checks` is one job of small steps, the
 `licences`, `contract` and `wasm` ones filtered as below and, on a pull request, the
 `changelog`, `docs` and `hygiene` ones. `platforms`, `image` and `integration`
@@ -79,8 +80,8 @@ doesn't start the heavy jobs.
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
 
-**Where macOS runs.** The macOS job runs on every push to `main` and to a train
-branch, in the nightly, and in a pull request's own run only when no batch
+**Where macOS runs.** The macOS job runs on every push to `main`, to a train
+branch and to a release branch, in the nightly, and in a pull request's own run only when no batch
 will test that pull request: its author is a bot (Dependabot), it comes from a
 fork, or it changes a file under `.github/`. Those are the three kinds
 `just merge-train --batch` refuses. Every other pull request is tested on

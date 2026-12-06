@@ -205,7 +205,7 @@ a job, stops the train as before.
 ## Merge gating
 
 Gates are enforced both locally (hooks and `just merge`) and server-side by
-a GitHub ruleset on `main`:
+a GitHub ruleset on `main` and on the release branches (`release/<version>`):
 
 | Gate | Where |
 |---|---|
@@ -224,6 +224,15 @@ a GitHub ruleset on `main`:
 The required checks are listed in `.github/required-checks.txt`, currently
 only `ci-ok`, which aggregates every CI job. After changing that file or the
 ruleset JSON, run `just apply-ruleset` to sync it to GitHub.
+
+A release branch, `release/<version>`, is under the same ruleset as `main`, so
+every rule above holds for it, and it can't be deleted: it is the record of
+what shipped. It takes one pull request, the release PR of that version, titled
+`chore: release <version>`, and `just merge <pr-number>` merges it there with
+the checks it makes for `main`, against that branch. It is never part of a
+batch. A release PR needs no macOS result of its own: the merge is a push to
+the release branch, whose `ci` run has every job, macOS included, and the tag
+is refused without that run.
 
 The ruleset doesn't require a branch to be up to date with `main`: GitHub would
 then refuse every PR of a batch but the first. So the server no longer refuses a

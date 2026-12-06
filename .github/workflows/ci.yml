@@ -14,8 +14,11 @@ on:
   # repository can start such a run: a push to a fork runs in the fork. It has
   # the permissions of a pull request's run, saves no cache and uploads no
   # scan results.
+  #
+  # A release branch (`release/<version>`) gets the release PR's merge as its
+  # one push. That run has every job, and `just release-tag` requires it.
   push:
-    branches: [main, "train/**"]
+    branches: [main, "train/**", "release/*"]
   # The merge queue builds each pull request on top of main and waits for the
   # required check (`ci-ok`) to report on that commit before it merges.
   merge_group:
@@ -30,10 +33,11 @@ permissions:
 # mostly done, so main was never fully verified. A run that is waiting is still
 # replaced by a newer one, so at most one run per merge burst waits behind the
 # one in progress. A train branch is pushed once and has a group of its own (its
-# name), so no train's run cancels or replaces another's.
+# name), so no train's run cancels or replaces another's; nor is a release
+# branch's run cancelled.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/train/') }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/train/') && !startsWith(github.ref, 'refs/heads/release/') }}
 
 env:
   CARGO_TERM_COLOR: always
