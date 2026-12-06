@@ -1232,7 +1232,27 @@ def _story_edges(rng: random.Random, ids: Ids, store: Any) -> dict[str, Any]:
     return rec.scenario()
 
 
-STORIES = (_story_copies, _story_reconcile, _story_reset_copy, _story_edges)
+def _story_counter_cap(rng: random.Random, ids: Ids, store: Any) -> dict[str, Any]:
+    """The moderator's grant at the counter cap (2^32): this instance's next
+    grant in the epoch is sealed at the cap too, never past it, as every
+    receiver counts it."""
+    w = _story_world(rng, ids, 2, 0)
+    p = _member(w)
+    w.policy["owner"] = p
+    e = StandInEngine(w, store)
+    floor = FloorService(cast("Engine", e))
+    floor.ensure(w.group)
+    rec = Recorder(w, e)
+    p_inst = w.instances[p][0][0]
+    inner = {"kind": FLOOR_KIND, "body": {"holder": p, "counter": MAX_FLOOR_COUNTER}}
+    args = {"epoch": w.epoch, "sender": p, "instance": p_inst, "inner": inner}
+    asyncio.run(floor.accept(w.group, w.epoch, p, p_inst, inner))
+    rec.add("accept", json.loads(json.dumps(args)), None)
+    _seal(rec, floor, "m-cap", None)
+    return rec.scenario()
+
+
+STORIES = (_story_copies, _story_reconcile, _story_reset_copy, _story_edges, _story_counter_cap)
 
 
 def register_vectors() -> dict[str, Any]:
