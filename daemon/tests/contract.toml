@@ -120,6 +120,7 @@
 "test_directory_client.py::test_owner_states_are_the_specs_or_unknown" = "uses owner_state from agentconnect.directory_client"
 "test_directory_client.py::test_refusals_carry_the_code_of_the_directory" = "uses DirectoryError from agentconnect.directory_client"
 "test_directory_client.py::test_writes_return_the_answer_of_the_directory" = "uses DirectoryError from agentconnect.directory_client"
+"test_discovery_vectors.py::test_the_knock_vectors_leave_the_knock_module_as_they_found_it" = "uses DirectoryClient from agentconnect.directory_client"
 "test_failure_labels.py::test_placeholders_and_values" = "uses _failure_labels from agentconnect.runtime.engine"
 "test_failure_labels.py::test_the_report_never_raises" = "uses _failure_labels from agentconnect.runtime.engine"
 "test_floor.py::test_a_floor_counter_starts_again_each_epoch_and_stays_below_2_to_the_32" = "uses MAX_COUNTER from agentconnect.schemas"

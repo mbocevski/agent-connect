@@ -1909,6 +1909,19 @@ def _knock_step(
 ) -> dict[str, Any]:
     clock[0] = step.get("at", PLAN_NOW)
     step = {"calls": []} | step
+    # The scripted directory replaces the module's client for this step only:
+    # the knock tests that run after the vectors in the same process get the
+    # real one back.
+    real = knocks_module().DirectoryClient
+    try:
+        return _run_knock_step(world, store, step, clock)
+    finally:
+        setattr(knocks_module(), "DirectoryClient", real)  # noqa: B010 - put back as found
+
+
+def _run_knock_step(
+    world: _KnockWorld, store: Any, step: dict[str, Any], clock: list[int]
+) -> dict[str, Any]:
     service = world.service(store, step, clock)
     out: dict[str, Any] = {k: v for k, v in step.items() if k != "calls"}
     try:
