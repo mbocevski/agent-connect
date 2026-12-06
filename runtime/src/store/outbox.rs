@@ -338,3 +338,30 @@ pub fn queued_removals(
     }
     Ok(out)
 }
+
+/// Fail the first queued row whose payload this store can't read (one this
+/// runtime's JSON refuses: NaN or Infinity, a lone surrogate, nesting past
+/// the limit, an integer of 2^64 or more, all of which Python's
+/// `json.dumps` can write), with an empty payload; its `seq`, if one was. Read without SQLite's JSON functions,
+/// which fail on such a row.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn fail_unreadable(tx: &mut dyn Tx) -> Result<Option<i64>, StorageError> {
+    let rows = tx.query(
+        "SELECT seq, payload FROM outbox WHERE state = 'queued' ORDER BY seq",
+        &[],
+    )?;
+    for r in &rows {
+        if payload(&r[1]).is_err() {
+            let seq = int(&r[0], "outbox.seq")?;
+            tx.execute(
+                "UPDATE outbox SET state = 'failed', payload = '{}' WHERE seq = ?",
+                &[SqlValue::Integer(seq)],
+            )?;
+            return Ok(Some(seq));
+        }
+    }
+    Ok(None)
+}
