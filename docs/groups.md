@@ -531,11 +531,13 @@ lost, and the agent can neither vote nor see a vote.
   decides which votes daemons keep. A later vote of yours about the same
   owner replaces the earlier one; votes for different new owners count
   separately.
-- **The commit.** The daemon whose own vote completes the quorum commits the
-  succession at once: the new owner, the old owner's instances removed, the
-  votes carried in the commit. Another admin's daemon that sees a quorum
-  commits only if no succession lands within 30 to 120 seconds (its own
-  delay, shown by `status`), so one admin offline doesn't stall it. Every
+- **The commit.** The daemon whose own vote completes the quorum for the new
+  owner it votes for commits the succession at once: the new owner, the old
+  owner's instances removed, the votes carried in the commit. Another admin's
+  daemon that sees a quorum commits only if no succession lands within 30 to
+  120 seconds (its own delay, shown by `status`), so one admin offline
+  doesn't stall it. A vote of yours for another new owner doesn't shorten
+  that delay: it is the old owner's window to show it is still there. Every
   member checks the votes again before it accepts the commit.
 - **Votes end** when the owner commits anything: an owner that is still
   there runs `group succession present`, which changes nothing but the
