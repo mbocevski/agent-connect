@@ -519,6 +519,12 @@ cancels): the hold ends, audited as `cancelled`, and the send fails with
 code `cancelled`. A rejected outbound message raises `send_failed` with code
 `rejected`, so the agent knows it was never sent.
 
+If the hold is decided while you decide it (another `approve` or `reject`,
+your agent withdrawing its send, or its window ending), the command says
+what happened to it instead (`409 already_decided`: "the held message was
+already approved"). It never answers `rejected` for a message that was
+delivered or sent.
+
 A decided or expired hold is kept 7 days, then deleted; the audit log
 keeps its record for `policy.audit_retention_days`. So are decided join
 requests once their invite is no longer open, unless a connection a rule
