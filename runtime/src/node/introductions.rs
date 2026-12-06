@@ -6,7 +6,8 @@
 //! from the transaction, the events the introductions tell the human
 //! recorded through it and handed on once it commits. What isn't ported
 //! yet is a seam: the audit row of a dropped introduction (the audit
-//! insert), and the sending side (the local API's introductions route).
+//! insert), the sending side (the local API's introductions route), and
+//! what the sending side asks of the groups and the send path (porter2).
 //! A seam records which port it hit ([`IntroHost::seam`]) and fails, so the
 //! transaction rolls back and the message waits for that port.
 //! Until the standing rules count here (the start-up isolation check, which
@@ -121,12 +122,14 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
 
     fn notify_soon(&self, _: Vec<Json>) {}
 
+    /// `Engine._refuse_if_ending`: the groups' port (porter2).
     fn refuse_if_ending(&self, _: &str) -> Result<(), ApiError> {
-        Err(self.refused(SENDING))
+        Err(self.refused("groups: porter2"))
     }
 
+    /// `Freshness.is_stale`: the groups' port (porter2).
     fn is_stale(&self, _: &str) -> bool {
-        let _ = self.hit(SENDING);
+        let _ = self.hit("freshness: porter2");
         true
     }
 
@@ -147,8 +150,9 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         Err(format!("not_ported: {SENDING}"))
     }
 
+    /// `Engine.inner`: the send port (porter2).
     fn inner(&self, _: &str, _: &Json, _: &[String], _: &str, _: i64) -> Json {
-        let _ = self.hit(SENDING);
+        let _ = self.hit("send: porter2");
         Json::Null
     }
 
