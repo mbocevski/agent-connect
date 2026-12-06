@@ -237,7 +237,7 @@ repos:
       - id: fast-tests
         name: just test (fast tier)
         language: system
-        entry: just test
+        entry: scripts/suite-lock.sh just test
         stages: [pre-push]
         always_run: true
         pass_filenames: false

@@ -222,7 +222,7 @@ a GitHub ruleset on `main`:
 | Formatting, lint, types, typos, secrets | `pre-commit` hook (prek) |
 | Conventional Commit message | `commit-msg` hook |
 | No direct pushes to `main` | `pre-push` hook (`scripts/hooks/no-push-main.sh`) |
-| Fast test tier passes | `pre-push` hook (`just test`) |
+| Fast test tier passes | `pre-push` hook (`just test`, one run at a time on a machine: `scripts/suite-lock.sh`) |
 | Changelog fragment added (`changelog.d/`), every fragment well formed | `pre-push` hook and the CI `quick-checks` job, `changelog` step (`scripts/check-changelog.sh`) |
 | Docs changed with mapped code | `pre-push` hook, `just docs-check` and the CI `quick-checks` job, `docs` step (`scripts/check_docs.py`) |
 | Markdown lint, offline link check, prose rules | `pre-commit` hook and the CI `lint` job (rumdl, lychee, Vale) |
