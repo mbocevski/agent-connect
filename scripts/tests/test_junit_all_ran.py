@@ -73,8 +73,8 @@ def test_failures_and_errors_fail_too(tmp_path: Path, attributes: str, said: str
 def test_several_suites_are_added_up(tmp_path: Path) -> None:
     path = tmp_path / "report.xml"
     path.write_text(
-        '<testsuites><testsuite tests="2" skipped="0"/>'
-        '<testsuite tests="3" skipped="1"/></testsuites>',
+        '<testsuites><testsuite tests="2" skipped="0" failures="0" errors="0"/>'
+        '<testsuite tests="3" skipped="1" failures="0" errors="0"/></testsuites>',
         encoding="utf-8",
     )
     assert jar.problems(path) == ["1 of 5 tests skipped"]
@@ -109,3 +109,99 @@ def test_it_wants_one_argument() -> None:
     )
     assert done.returncode == 2
     assert "usage" in done.stderr
+
+
+GOOD = 'tests="316" skipped="0" failures="0" errors="0"'
+
+
+@pytest.mark.parametrize(
+    ("attributes", "said"),
+    [
+        ('tests="316" failures="0" errors="0"', "has no count of skipped"),
+        ('tests="316" skipped="0" errors="0"', "has no count of failures"),
+        ('tests="316" skipped="0" failures="0"', "has no count of errors"),
+        ('skipped="0" failures="0" errors="0"', "has no count of tests"),
+        (GOOD + ' skipped="1"', "count of skipped more than once"),
+        ('skipped="1" ' + GOOD, "count of skipped more than once"),
+        (GOOD + " skipped='1'", "count of skipped more than once"),
+        (GOOD.replace('skipped="0"', "skipped='1'"), "count of skipped is not a number in double"),
+        (GOOD.replace('"316"', "'316'"), "count of tests is not a number in double"),
+        (
+            GOOD.replace('skipped="0"', 'skipped = "0"'),
+            "count of skipped is not a number in double",
+        ),
+        (GOOD.replace('skipped="0"', 'skipped=""'), "count of skipped is not a number in double"),
+        (
+            GOOD.replace('skipped="0"', 'skipped="0x1"'),
+            "count of skipped is not a number in double",
+        ),
+    ],
+    ids=[
+        "no-skipped",
+        "no-failures",
+        "no-errors",
+        "no-tests",
+        "skipped-twice",
+        "skipped-twice-the-other-way",
+        "skipped-twice-in-other-quotes",
+        "skipped-in-single-quotes",
+        "tests-in-single-quotes",
+        "spaces-round-the-equals",
+        "empty",
+        "not-decimal",
+    ],
+)
+def test_a_count_that_isnt_there_exactly_once_as_pytest_writes_it_fails(
+    tmp_path: Path, attributes: str, said: str
+) -> None:
+    """Fail closed: a report that could hide a skip is not a report of a full run."""
+    report = _report(tmp_path, attributes)
+    found = jar.problems(report)
+    assert len(found) == 1
+    assert said in found[0]
+    assert jar.main([str(report)]) == 1
+
+
+def test_an_attribute_whose_name_only_ends_like_a_count_is_not_one(tmp_path: Path) -> None:
+    report = _report(tmp_path, GOOD + ' xskipped="9" my-tests="9"')
+    assert jar.problems(report) == []
+
+
+def _real_report(tmp_path: Path, source: str) -> Path:
+    """The report pytest writes for a test file with this source."""
+    test = tmp_path / "test_one.py"
+    test.write_text(source, encoding="utf-8")
+    report = tmp_path / "real.xml"
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-c",
+            "/dev/null",
+            f"--junit-xml={report}",
+            "--rootdir",
+            str(tmp_path),
+            str(test),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return report
+
+
+def test_what_pytest_itself_writes_passes(tmp_path: Path) -> None:
+    """A real report, from a run of one passing test."""
+    report = _real_report(tmp_path, "def test_it():\n    assert True\n")
+    assert jar.problems(report) == []
+
+
+def test_what_pytest_writes_for_a_skipped_test_fails(tmp_path: Path) -> None:
+    source = "import pytest\n\n\n@pytest.mark.skip(reason='x')\ndef test_it():\n    pass\n"
+    assert jar.problems(_real_report(tmp_path, source)) == ["1 of 1 tests skipped"]

@@ -3,7 +3,9 @@
 A job whose tests were all skipped exits 0: pytest counts a skip as no failure.
 Where a job exists to run certain tests, that is the one outcome it must not
 pass for. This reads the report pytest wrote (`--junit-xml`) and fails when it
-has no test, or any that was skipped, failed or errored.
+has no test, or any that was skipped, failed or errored. It fails closed: a
+report it can't read exactly, with a count missing, given twice or not written
+as pytest writes it, is a failure too.
 
 usage: junit_all_ran.py <report.xml>
 """
@@ -19,7 +21,21 @@ from pathlib import Path
 # They are read as text: nothing else of the report is needed, and no XML parser
 # is pointed at a file.
 SUITE = re.compile(r"<testsuite\b([^>]*)>")
-COUNT = re.compile(r'\b(tests|skipped|failures|errors)="([^"]*)"')
+COUNTS = ("tests", "skipped", "failures", "errors")
+
+
+def _count(attributes: str, key: str) -> int | str:
+    """The count pytest wrote for `key`, or why there isn't exactly one to read."""
+    # Any spelling of the attribute, to notice one given twice or in other quotes.
+    given = re.findall(rf"(?<![\w-]){key}\s*=", attributes)
+    if not given:
+        return f"a test suite of the report has no count of {key}"
+    if len(given) > 1:
+        return f"a test suite of the report gives its count of {key} more than once"
+    exact = re.search(rf'(?<![\w-]){key}="(\d+)"', attributes)
+    if exact is None:
+        return f"the report's count of {key} is not a number in double quotes"
+    return int(exact.group(1))
 
 
 def problems(report: Path) -> list[str]:
@@ -33,13 +49,11 @@ def problems(report: Path) -> list[str]:
         return ["the report has no test suite"]
     counts: Counter[str] = Counter()
     for attributes in suites:
-        seen = dict(COUNT.findall(attributes))
-        if "tests" not in seen:
-            return ["a test suite of the report doesn't say how many tests it has"]
-        for key, value in seen.items():
-            if not value.isdecimal():
-                return [f"the report's count of {key} is not a number"]
-            counts[key] += int(value)
+        for key in COUNTS:
+            count = _count(attributes, key)
+            if isinstance(count, str):
+                return [count]
+            counts[key] += count
     found: list[str] = []
     if counts["tests"] == 0:
         found.append("no test ran")
