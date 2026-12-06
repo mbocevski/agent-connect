@@ -423,7 +423,12 @@ fn deliver(
     queued.len()
 }
 
-fn start(store: &Store<SqlCipherStorage>, human: &Human, side: &mut Side, peer: &str) -> String {
+fn start(
+    store: &Store<SqlCipherStorage>,
+    human: &Human<'_>,
+    side: &mut Side,
+    peer: &str,
+) -> String {
     let mut runs = std::mem::take(&mut side.runs);
     let view = act(store, side, |h| {
         let group_id = h.side.group_id();
@@ -433,7 +438,12 @@ fn start(store: &Store<SqlCipherStorage>, human: &Human, side: &mut Side, peer: 
     Value::from(&view)["run"].as_str().unwrap().to_owned()
 }
 
-fn view(store: &Store<SqlCipherStorage>, human: &Human, side: &mut Side, run_id: &str) -> Value {
+fn view(
+    store: &Store<SqlCipherStorage>,
+    human: &Human<'_>,
+    side: &mut Side,
+    run_id: &str,
+) -> Value {
     let runs = std::mem::take(&mut side.runs);
     let got = act(store, side, |h| {
         let group_id = h.side.group_id();
@@ -456,9 +466,11 @@ fn revealed(side: &Side) -> Option<[u8; 32]> {
         })
 }
 
-fn human() -> Human {
+/// The human token and its digest: each test admits the human with them
+/// (a `Human` lives no longer than the token presented).
+fn human_token() -> (HumanDigest, String) {
     let token = b64(&Rng::for_test("sas-e2e/human").array::<32>().unwrap());
-    HumanDigest::new(&token).admit(&token).unwrap()
+    (HumanDigest::for_tests(&token), token)
 }
 
 /// A and B in one group, at one epoch, with their stores.
@@ -476,7 +488,8 @@ fn exchange(a_to_b: Tamper, b_to_a: Tamper) -> (Value, Value, Side, Side) {
     let (mut a, mut b, _clock) = pair_of_sides();
     let (sa, sb) = (open(), open());
     let (store_a, store_b) = (&sa.1, &sb.1);
-    let human = human();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
     let (b_id, a_id) = (b.identity(), a.identity());
     let run_a = start(store_a, &human, &mut a, &b_id);
     let run_b = start(store_b, &human, &mut b, &a_id);
@@ -587,7 +600,8 @@ fn a_forked_view_never_pairs_and_its_code_would_differ() {
 
     let (mut a, mut b) = (Side::new(ca, ga, "fa"), Side::new(cb, gb, "fb"));
     let (sa, sb) = (open(), open());
-    let human = human();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
     let (b_id, a_id) = (b.identity(), a.identity());
     let run_a = start(&sa.1, &human, &mut a, &b_id);
     let run_b = start(&sb.1, &human, &mut b, &a_id);

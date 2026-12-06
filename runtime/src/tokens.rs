@@ -12,9 +12,31 @@
 //! runtime's human-only operations (comparing a SAS code, [`crate::sas`])
 //! take `&Human`, so an agent's request can't reach them.
 //!
+//! Only this crate makes a [`HumanDigest`], from the configured human token
+//! (tests have `HumanDigest::for_tests`, behind the `testing` feature), so
+//! code outside it can't pick a token of its own and admit it. A `Human`
+//! borrows the token presented with the request, so it can't outlive the
+//! call that admitted it.
+//!
 //! ```compile_fail
 //! // A `Human` can't be built outside this module.
-//! let human = agentconnect_runtime::tokens::Human { _private: () };
+//! let human = agentconnect_runtime::tokens::Human { _private: std::marker::PhantomData };
+//! ```
+//!
+//! ```compile_fail
+//! // Nor a `HumanDigest` from a token of the caller's choosing.
+//! let digest = agentconnect_runtime::tokens::HumanDigest::new("any token");
+//! ```
+//!
+//! ```compile_fail
+//! // A `Human` can't be kept beyond the request whose token admitted it.
+//! use agentconnect_runtime::tokens::{Human, HumanDigest};
+//! struct Kept {
+//!     human: Human<'static>,
+//! }
+//! fn keep(digest: &HumanDigest, presented: String) -> Kept {
+//!     Kept { human: digest.admit(&presented).unwrap() }
+//! }
 //! ```
 //!
 //! ```compile_fail
@@ -25,6 +47,7 @@
 //! ```
 
 use std::fmt;
+use std::marker::PhantomData;
 
 use sha2::{Digest, Sha256};
 
@@ -44,26 +67,40 @@ fn same(a: &Hash, b: &Hash) -> bool {
 
 /// Proof that the current call comes from the human (the human token, or
 /// a later host's reviewed equivalent). It can't be built outside this
-/// module, cloned or kept beyond the call that admitted it.
+/// module or cloned, and it borrows the token presented (`'req`), so it
+/// can't be kept beyond the call that admitted it.
 #[derive(Debug)]
-pub struct Human {
-    _private: (),
+pub struct Human<'req> {
+    _private: PhantomData<&'req ()>,
 }
 
 /// The human token's digest.
 pub struct HumanDigest(Hash);
 
 impl HumanDigest {
-    /// The digest of the human token `token`.
+    /// The digest of the configured human token `token`: only this crate
+    /// makes one, where the daemon loads its token.
     #[must_use]
-    pub fn new(token: &str) -> Self {
+    #[allow(dead_code, reason = "the node loads the configured human token here")]
+    pub(crate) fn new(token: &str) -> Self {
         Self(hash(token))
     }
 
-    /// The proof that `presented` is the human's token, else `None`.
+    /// A digest of `token`, for tests (the `testing` feature): never in a
+    /// production build.
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub fn admit(&self, presented: &str) -> Option<Human> {
-        same(&hash(presented), &self.0).then_some(Human { _private: () })
+    pub fn for_tests(token: &str) -> Self {
+        Self::new(token)
+    }
+
+    /// The proof that `presented` is the human's token, else `None`; it
+    /// lives no longer than `presented`.
+    #[must_use]
+    pub fn admit<'req>(&self, presented: &'req str) -> Option<Human<'req>> {
+        same(&hash(presented), &self.0).then_some(Human {
+            _private: PhantomData,
+        })
     }
 }
 

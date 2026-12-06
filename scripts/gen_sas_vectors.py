@@ -1089,6 +1089,35 @@ def _story_restarts_refused(st: Story) -> None:
     st.human("view", _runs_of(svc)[-1])
 
 
+def _story_labels_one_side(st: Story) -> None:
+    """Labels that name an instance on one side only are no replicas: theirs
+    one of the peer's but "yours" none of this identity's (the fork
+    detection), and the other way round; both are codes that differ."""
+    sc, w, svc, g = st.sc, st.w, st.svc, st.w.group
+    inst = st.insts[0]
+    peer_label, own_label = label(inst), label(w.my_instance)
+    stranger = next(x for x in ("00000000", "11111111") if x != own_label)
+    for theirs in ((peer_label, stranger), (stranger, own_label)):
+        run = st.start()
+        st.done(run, inst)
+        rid = run.run_id
+        sc.human(
+            "labels",
+            {"run": rid, "theirs": list(theirs)},
+            lambda rid=rid, t=theirs: svc.labels(g, rid, t),
+        )
+
+
+def _story_restart_limit(st: Story) -> None:
+    """A run ended while a proposal is pending starts again at most
+    MAX_RESTARTS times in one command: the last allowed, the next not."""
+    run = st.start()
+    for _ in range(sas.MAX_RESTARTS + 1):
+        st.failed(run, "proposal_pending")
+        st.human("view", run)
+        run = _runs_of(st.svc)[-1]
+
+
 STORIES = (
     _story_same_window,
     _story_revealed_abort,
@@ -1104,6 +1133,8 @@ STORIES = (
     _story_unknowns,
     _story_peer_messages,
     _story_restarts_refused,
+    _story_labels_one_side,
+    _story_restart_limit,
 )
 
 

@@ -923,7 +923,7 @@ fn lookup(runs: &Runs, group_id: &str, run_id: &str, message: &str) -> Result<us
 /// `conflict` (a run with the member under way, or another instance of
 /// this identity comparing with it), `sas_stopped`.
 pub fn start(
-    _human: &Human,
+    _human: &Human<'_>,
     h: &mut dyn Host,
     runs: &mut Runs,
     group_id: &str,
@@ -941,7 +941,7 @@ pub fn start(
 ///
 /// [`RunError::Refused`]: `not_found`.
 pub fn view(
-    _human: &Human,
+    _human: &Human<'_>,
     h: &mut dyn Host,
     runs: &Runs,
     group_id: &str,
@@ -966,7 +966,7 @@ pub fn view(
 /// `not_done` (no code), `stale_epoch` (too old, or a newer run with the
 /// member started).
 pub fn confirm(
-    _human: &Human,
+    _human: &Human<'_>,
     h: &mut dyn Host,
     runs: &mut Runs,
     group_id: &str,
@@ -1018,7 +1018,7 @@ pub fn confirm(
 ///
 /// [`RunError::Refused`]: `not_found`, `not_done`.
 pub fn labels(
-    _human: &Human,
+    _human: &Human<'_>,
     h: &mut dyn Host,
     runs: &mut Runs,
     group_id: &str,
@@ -1077,7 +1077,7 @@ pub fn labels(
 ///
 /// [`RunError::Refused`]: `not_found`.
 pub fn peer_started(
-    human: &Human,
+    human: &Human<'_>,
     h: &mut dyn Host,
     runs: &mut Runs,
     group_id: &str,
@@ -1118,7 +1118,7 @@ fn send_cancel(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<(), Error> {
 ///
 /// [`RunError::Refused`]: `not_found`.
 pub fn cancel(
-    human: &Human,
+    human: &Human<'_>,
     h: &mut dyn Host,
     runs: &mut Runs,
     group_id: &str,
@@ -1139,7 +1139,7 @@ pub fn cancel(
 ///
 /// [`Error`].
 pub fn mismatch(
-    _human: &Human,
+    _human: &Human<'_>,
     h: &mut dyn Host,
     runs: &mut Runs,
     group_id: &str,

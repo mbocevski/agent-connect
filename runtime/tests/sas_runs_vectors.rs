@@ -329,7 +329,7 @@ fn answer<T>(got: Result<T, RunError>, ok: impl FnOnce(T) -> Value) -> Result<Va
 }
 
 fn step(
-    human: &Human,
+    human: &Human<'_>,
     h: &mut StandIn<'_>,
     runs: &mut Runs,
     op: &str,
@@ -410,7 +410,7 @@ fn the_runs_do_what_the_python_does_step_by_step() {
     let scenarios = v["scenarios"].as_array().unwrap();
     assert!(scenarios.len() > 10);
     let token = b64(&Rng::for_test("sas-runs/human").array::<32>().unwrap());
-    let human = HumanDigest::new(&token).admit(&token).unwrap();
+    let human = HumanDigest::for_tests(&token).admit(&token).unwrap();
     for (n, scenario) in scenarios.iter().enumerate() {
         let (_dir, store) = open();
         let start = &scenario["start"];
