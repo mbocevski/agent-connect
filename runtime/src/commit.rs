@@ -1,3 +1,892 @@
-//! Building, sending and confirming a commit's outbox row.
+//! Sending a commit's outbox row and confirming it (`Engine._run_commit`
+//! and the methods around it; SPEC §8.3, ADR-004).
 //!
-//! Not ported yet (ADR-011).
+//! A commit is built from the row's intent and stored, envelope and Welcome
+//! included, before it is sent, so a restart resends the same bytes. Once
+//! the relay accepts it, it is merged under the key its fan-out copy is
+//! processed under, so whichever comes first confirms it and the other finds
+//! it done. Then an Add's Welcome goes out and the invite's use is consumed,
+//! each step recorded in the row so a retry repeats neither.
+//!
+//! **Whether an own commit merged is decided from the MLS state, never from
+//! the envelope's `sender` and `msg_id`** ([`own_commit_landed`]): its
+//! confirmation was recorded (`own-commit-confirmed/{group}` = its msg id,
+//! written only in the transaction that merged it), the epoch the group is
+//! in was started by these exact bytes, or nothing is pending and the
+//! core's journal holds its confirmation. The relay chooses an envelope's
+//! `sender` and `msg_id`, so another member's genuine message delivered
+//! under them would record the same inbox and journal keys. That is why a
+//! refusal is trusted only once it is known the commit did not merge: a
+//! refused commit that already merged (its fan-out copy got there first) is
+//! finished as accepted, an Add's Welcome included, and reported as
+//! `relay_misbehaviour` (`refused_delivered_commit`) unless the answer only
+//! said to try again.
+//!
+//! An epoch conflict discards the commit and builds it again once the
+//! winning commit is processed. If none comes although this member is
+//! connected and drained, the miss is counted across commits and restarts
+//! (`no-winner/{group}`), and at [`NO_WINNER_LIMIT`] the group is out of
+//! sync: the relay's epoch has passed every commit this member can get.
+//!
+//! What it asks of the rest of the runtime is [`CommitHost`]; this is their
+//! order, pinned by `testdata/runtime-send-commit.json`.
+
+use serde_json::{Value, json};
+
+use crate::envelope::journal_key;
+use crate::outbox::{MAX_COMMIT_ATTEMPTS, PAUSE_RELAY_ERRORS, Refused, retryable};
+use crate::pyjson::Json;
+use crate::send::{BoxFuture, Ran, Stop};
+use crate::store::GroupRow;
+use crate::store::invites::Approval;
+use crate::store::outbox::OutboxRow;
+
+/// How many refusals as out of date in a row, with no winning commit
+/// coming, mark a group out of sync (SPEC §8.3).
+pub const NO_WINNER_LIMIT: u32 = 3;
+
+/// The fail code of a row nobody needs to hear about.
+pub const BENIGN: &str = "benign";
+
+/// The fail code of an Add whose Welcome can't reach the joiner.
+pub const WELCOME_NOT_SENT: &str = "welcome_not_sent";
+
+/// Where a group's own commit's confirmation is kept
+/// (`own-commit-confirmed/{group}`).
+#[must_use]
+pub fn own_confirmed_key(group_id: &str) -> String {
+    format!("own-commit-confirmed/{group_id}")
+}
+
+/// Where a group's count of epoch refusals with no winning commit is kept
+/// (`no-winner/{group}`).
+#[must_use]
+pub fn no_winner_key(group_id: &str) -> String {
+    format!("no-winner/{group_id}")
+}
+
+/// A relay's refusal of a send (`RelayError`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// Its code.
+    pub code: String,
+    /// The group's epoch at the relay, when it says.
+    pub current_epoch: Option<u64>,
+}
+
+/// A commit the core built (`_build`'s answer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Built {
+    /// The epoch it was built in.
+    pub epoch: u64,
+    /// Its message id.
+    pub msg_id: String,
+    /// Who the relay delivers it to, as the core gave it.
+    pub routing: Json,
+    /// The commit's bytes.
+    pub commit: Vec<u8>,
+    /// An Add's Welcome, if any.
+    pub welcome: Option<Vec<u8>>,
+}
+
+/// Why a commit wasn't built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotBuilt {
+    /// Nothing left to do: the leaves were committed, or the policy already
+    /// says what the change asked for.
+    Benign,
+    /// This member may not make the change.
+    Refused,
+    /// Anything else.
+    Other,
+}
+
+/// What [`CommitHost::discard_pending_unless_merged`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Discard {
+    /// The core had merged the commit: nothing was discarded.
+    Merged,
+    /// The pending commit was discarded.
+    Discarded,
+}
+
+/// A failure of the core's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreError {
+    /// It may go away on its own (`_core_error(e) == "transient"`).
+    Transient,
+    /// It won't.
+    Other(String),
+}
+
+/// What [`run_commit`] asks of the rest of the runtime.
+#[allow(clippy::too_many_arguments)]
+pub trait CommitHost: Sync {
+    /// This instance's mailbox.
+    fn mailbox(&self) -> &str;
+
+    /// The clock, in unix seconds.
+    fn now(&self) -> i64;
+
+    /// A new random message id.
+    fn new_msg_id(&self) -> String;
+
+    // -- the store ---------------------------------------------------------
+
+    /// The group, as stored now.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, Stop>;
+
+    /// The row `seq`, as stored now.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn outbox_row(&self, seq: i64) -> Result<Option<OutboxRow>, Stop>;
+
+    /// Store row `seq`'s payload.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn store_payload(&self, seq: i64, payload: &Json) -> Result<(), Stop>;
+
+    /// The value kept under `key`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn kv_get(&self, key: &str) -> Result<Option<String>, Stop>;
+
+    /// Keep `value` under `key`, in a transaction of its own.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), Stop>;
+
+    /// The inbox state of `sender`'s message `msg_id`, if recorded.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Stop>;
+
+    /// The join request `request_id`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn approval(&self, request_id: &str) -> Result<Option<Approval>, Stop>;
+
+    /// When the invite `invite_id` expires, if it is kept.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn invite_expires_at(&self, invite_id: &str) -> Result<Option<i64>, Stop>;
+
+    /// Decide a join request.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn set_approval_status(&self, request_id: &str, status: &str) -> Result<(), Stop>;
+
+    /// Set a member's display name.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn set_display_name(&self, group_id: &str, identity: &str, name: &str) -> Result<(), Stop>;
+
+    /// In one transaction: queue the invite's consumption, a frame with
+    /// `consume_id`, and store row `seq`'s payload.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn queue_consume(
+        &self,
+        invite_id: &str,
+        consume_id: &str,
+        seq: i64,
+        payload: &Json,
+    ) -> Result<(), Stop>;
+
+    /// Wake the outbox: a row was queued.
+    fn wake_outbox(&self);
+
+    // -- the core ------------------------------------------------------------
+
+    /// Build the commit `intent` asks for (`Engine._build`).
+    ///
+    /// # Errors
+    ///
+    /// [`NotBuilt`]: why it wasn't built.
+    fn build(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt>;
+
+    /// Discard the group's pending commit; its failures are ignored.
+    fn discard_pending_commit(&self, group_id: &str);
+
+    /// After the relay refused this instance's commit `commit`: discard
+    /// the group's pending commit unless the core merged these exact
+    /// bytes meanwhile, in one step under the core's lock, so an inbound
+    /// merge can't land between the check and the discard. Its failures to
+    /// discard are ignored, as [`CommitHost::discard_pending_commit`]'s.
+    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard;
+
+    /// Whether the epoch the group is in was started by `commit`.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn own_commit_merged(&self, group_id: &str, commit: &[u8]) -> Result<bool, CoreError>;
+
+    /// Whether a commit of this instance's is pending.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn has_pending_commit(&self, group_id: &str) -> Result<bool, CoreError>;
+
+    /// Whether the core's journal holds an `own_commit_confirmed` entry
+    /// under `key`.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn journal_confirms(&self, key: &str) -> Result<bool, CoreError>;
+
+    /// Merge the pending commit the relay accepted, journalled under `key`
+    /// with `env`'s context; the group event's summary.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn confirm_pending_commit(
+        &self,
+        group_id: &str,
+        msg_id: &str,
+        key: &str,
+        env: &Json,
+    ) -> Result<Value, CoreError>;
+
+    // -- the rest of the runtime ----------------------------------------------
+
+    /// Send `frame` and wait for the relay's answer.
+    fn request<'a>(
+        &'a self,
+        frame: Json,
+        msg_id: &'a str,
+    ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>>;
+
+    /// The relay answered row `seq`'s own send "not now".
+    fn refused(&self, seq: i64, code: &str) -> Refused;
+
+    /// The relay refused a send to the group for good.
+    fn on_group_refused<'a>(
+        &'a self,
+        group_id: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>>;
+
+    /// Emit an event about the group.
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        data: Value,
+    ) -> BoxFuture<'a, Result<(), Stop>>;
+
+    /// Mark the group out of sync (`Engine.mark_out_of_sync`).
+    fn mark_out_of_sync<'a>(
+        &'a self,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>>;
+
+    /// Wait until the commit that won `built_epoch` has been processed, or
+    /// a while.
+    fn await_epoch<'a>(
+        &'a self,
+        group_id: &'a str,
+        built_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), Stop>>;
+
+    /// Whether this member is connected and has handled the relay's drain.
+    fn drained(&self) -> bool;
+
+    /// Wait until every frame the relay delivered before this answer has
+    /// been handled (`_await_earlier_frames`).
+    fn await_earlier_frames<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Stop>>;
+
+    /// Settle the recorded fan-out copy of this own commit
+    /// (`_settle_recorded`).
+    fn settle_recorded<'a>(&'a self, env: &'a Json) -> BoxFuture<'a, Result<(), Stop>>;
+
+    /// Finish a confirmed own commit's group event (`_finish`).
+    fn finish<'a>(&'a self, env: &'a Json, summary: Value) -> BoxFuture<'a, Result<(), Stop>>;
+
+    /// An approved knock's Add failed.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn knock_add_failed(&self, request_id: &str, code: &str) -> Result<(), Stop>;
+
+    /// An approved knock's Add is in: its Welcome (`Knocks.after_add`).
+    fn knock_after_add<'a>(
+        &'a self,
+        seq: i64,
+        group: &'a GroupRow,
+        intent: &'a Json,
+        payload: &'a Json,
+    ) -> BoxFuture<'a, Result<(), Stop>>;
+
+    /// Whether a join whose Add the relay accepted may no longer be
+    /// admitted (`_join_withdrawn`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn join_withdrawn(&self, group_id: &str, approval: &Approval) -> Result<bool, Stop>;
+
+    /// Remove again a joiner whose approval was withdrawn after its Add
+    /// (`_undo_join`, which fails the intent).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn undo_join(
+        &self,
+        seq: i64,
+        group: &GroupRow,
+        intent: &Json,
+        approval: &Approval,
+    ) -> Result<(), Stop>;
+
+    /// The Add is in but its Welcome can't reach the joiner
+    /// (`_welcome_failed`, which fails the intent).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn welcome_failed(
+        &self,
+        seq: i64,
+        group: &GroupRow,
+        intent: &Json,
+        approval: &Approval,
+    ) -> Result<(), Stop>;
+}
+
+/// How long after an invite's expiry a joiner still waits for a Welcome
+/// in flight (`JOIN_CLOSED_GRACE_SECS`).
+pub const JOIN_CLOSED_GRACE_SECS: i64 = 600;
+/// How long before that the last Welcome goes (`WELCOME_MARGIN_SECS`).
+pub const WELCOME_MARGIN_SECS: i64 = 60;
+
+/// Retries of a Welcome: a "not now" answer, or the joiner's quota.
+fn retry_welcome(code: &str) -> bool {
+    retryable(code) || code == "quota_exceeded"
+}
+
+fn text<'a>(v: &'a Json, key: &str) -> Option<&'a str> {
+    match v.get(key) {
+        Some(Json::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// Python's `str()` of a JSON value.
+fn py_str(v: Option<&Json>) -> String {
+    match v {
+        None | Some(Json::Null) => "None".into(),
+        Some(Json::Bool(b)) => if *b { "True" } else { "False" }.into(),
+        Some(Json::String(s)) => s.clone(),
+        Some(other) => crate::pyjson::dumps(other),
+    }
+}
+
+fn truthy(v: Option<&Json>) -> bool {
+    match v {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(Json::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Json::String(s)) => !s.is_empty(),
+        Some(Json::Array(items)) => !items.is_empty(),
+        Some(Json::Object(members)) => !members.is_empty(),
+    }
+}
+
+fn set(obj: &mut Json, key: &str, value: Json) {
+    if let Json::Object(m) = obj {
+        match m.iter_mut().find(|(k, _)| k == key) {
+            Some(member) => member.1 = value,
+            None => m.push((key.to_owned(), value)),
+        }
+    }
+}
+
+fn pop(obj: &mut Json, key: &str) {
+    if let Json::Object(m) = obj {
+        m.retain(|(k, _)| k != key);
+    }
+}
+
+fn has(obj: &Json, key: &str) -> bool {
+    obj.get(key).is_some()
+}
+
+fn epoch_of(env: &Json) -> Result<u64, Stop> {
+    match env.get("epoch") {
+        Some(Json::Number(n)) => n.as_u64().ok_or_else(|| Stop::Error("epoch".into())),
+        _ => Err(Stop::Error("epoch".into())),
+    }
+}
+
+/// The intent's type.
+fn kind(intent: &Json) -> &str {
+    text(intent, "type").unwrap_or_default()
+}
+
+/// The row's intent failed: an Add's approval fails (one handed back to the
+/// human stays pending), and an approved knock's Add is reported
+/// (`_fail_intent`).
+fn fail_intent<H: CommitHost + ?Sized>(host: &H, intent: &Json, code: &str) -> Result<(), Stop> {
+    let request_id = py_str(intent.get("request_id"));
+    match kind(intent) {
+        "add" => {
+            if host
+                .approval(&request_id)?
+                .is_some_and(|a| a.status == "approving")
+            {
+                host.set_approval_status(&request_id, "failed")?;
+            }
+        }
+        "knock_add" => host.knock_add_failed(&request_id, code)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether the core merged this own commit (`_own_commit_landed`): from the
+/// MLS state, never from the envelope's keys.
+///
+/// # Errors
+///
+/// [`Stop::Transient`] for a core failure that may go away; the store's.
+pub fn own_commit_landed<H: CommitHost + ?Sized>(host: &H, env: &Json) -> Result<bool, Stop> {
+    let group_id = py_str(env.get("group_id"));
+    let msg_id = py_str(env.get("msg_id"));
+    if host.kv_get(&own_confirmed_key(&group_id))?.as_deref() == Some(msg_id.as_str()) {
+        return Ok(true);
+    }
+    let ct = agentconnect_core::encoding::b64_decode(&py_str(env.get("ct")), "ct")
+        .map_err(|e| Stop::Error(e.to_string()))?;
+    let answer = (|| {
+        if host.own_commit_merged(&group_id, &ct)? {
+            return Ok(true);
+        }
+        if host.has_pending_commit(&group_id)? {
+            return Ok(false);
+        }
+        host.journal_confirms(&journal_key(host.mailbox(), &msg_id))
+    })();
+    match answer {
+        Ok(landed) => Ok(landed),
+        Err(CoreError::Transient) => Err(Stop::Transient),
+        Err(CoreError::Other(_)) => Ok(false),
+    }
+}
+
+/// Whether the inbox row under this own commit's key is its own: a row is
+/// there and the commit merged (`_recorded_own`).
+fn recorded_own<H: CommitHost + ?Sized>(host: &H, env: &Json) -> Result<bool, Stop> {
+    let recorded = host
+        .inbox_state(host.mailbox(), &py_str(env.get("msg_id")))?
+        .is_some();
+    Ok(recorded && own_commit_landed(host, env)?)
+}
+
+/// Merge an own commit the relay accepted (`_confirm_own`); `false`: it
+/// neither merged nor can.
+async fn confirm_own<H: CommitHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    env: &Json,
+) -> Result<bool, Stop> {
+    let msg_id = py_str(env.get("msg_id"));
+    if recorded_own(host, env)? {
+        host.settle_recorded(env).await?;
+        return Ok(true);
+    }
+    host.await_earlier_frames(group_id).await?;
+    if recorded_own(host, env)? {
+        // The fan-out copy was reached while waiting and confirmed it.
+        host.settle_recorded(env).await?;
+        return Ok(true);
+    }
+    let key = journal_key(host.mailbox(), &msg_id);
+    match host.confirm_pending_commit(group_id, &msg_id, &key, env) {
+        Ok(mut summary) => {
+            if let Value::Object(m) = &mut summary {
+                m.insert("type".into(), json!("own_commit_confirmed"));
+            }
+            host.finish(env, summary).await?;
+            Ok(true)
+        }
+        Err(CoreError::Transient) => Err(Stop::Transient),
+        // Merged from the fan-out copy and finished there already, or not.
+        Err(CoreError::Other(_)) => own_commit_landed(host, env),
+    }
+}
+
+/// The relay accepted a commit that neither merged nor can: the group may
+/// have moved to an epoch this instance can't enter (SPEC §8.3, "own commit
+/// lost").
+async fn own_commit_never_merged<H: CommitHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    env: &Json,
+) -> Result<(), Stop> {
+    host.discard_pending_commit(group_id);
+    let cause = format!(
+        "out_of_sync/{group_id}/own_commit_lost/{}",
+        py_str(env.get("epoch"))
+    );
+    host.mark_out_of_sync(group_id, "own_commit_lost", &cause)
+        .await
+}
+
+/// The relay refused a commit it also delivered: reported, unless the
+/// answer only said to try again (SPEC §7.1).
+async fn report_refused_delivery<H: CommitHost + ?Sized>(
+    host: &H,
+    env: &Json,
+    code: &str,
+) -> Result<(), Stop> {
+    if retryable(code) {
+        return Ok(());
+    }
+    let group_id = py_str(env.get("group_id"));
+    let cause = format!(
+        "refused_delivered_commit/{group_id}/{}",
+        py_str(env.get("epoch"))
+    );
+    host.emit(
+        &group_id,
+        "relay_misbehaviour",
+        json!({"cause": cause, "reason": "refused_delivered_commit", "code": code}),
+    )
+    .await
+}
+
+/// After the wait for the commit that won `built_epoch`: if none came
+/// although this member is connected and drained, count it until the
+/// group's epoch moves, and at [`NO_WINNER_LIMIT`] mark the group out of
+/// sync (`_count_missing_winner`).
+async fn count_missing_winner<H: CommitHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    built_epoch: u64,
+) -> Result<(), Stop> {
+    let Some(group) = host.group(group_id)? else {
+        return Ok(());
+    };
+    let moved = u64::try_from(group.epoch).map_or(true, |e| e > built_epoch);
+    if group.status != "active" || group.out_of_sync || moved || !host.drained() {
+        return Ok(());
+    }
+    let before = host.kv_get(&no_winner_key(group_id))?;
+    let missed = match before.as_deref() {
+        None | Some("") => 0,
+        Some(n) => n.parse::<u32>().map_err(|e| Stop::Error(e.to_string()))?,
+    } + 1;
+    host.kv_set(&no_winner_key(group_id), &missed.to_string())?;
+    if missed >= NO_WINNER_LIMIT {
+        let cause = format!("out_of_sync/{group_id}/no_winning_commit/{built_epoch}");
+        host.mark_out_of_sync(group_id, "no_winning_commit", &cause)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The relay refused the row's commit for good, and its pending commit is
+/// discarded already (SPEC §8.3). `None` after an epoch conflict, once it
+/// may be built again; else how the row ended (`_discard_refused`).
+async fn discard_refused<H: CommitHost + ?Sized>(
+    host: &H,
+    row: &OutboxRow,
+    group: &GroupRow,
+    payload: &mut Json,
+    refusal: &Refusal,
+) -> Result<Option<Ran>, Stop> {
+    let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
+    let built_epoch = epoch_of(payload.get("env").unwrap_or(&Json::Null))?;
+    pop(payload, "env");
+    pop(payload, "welcome");
+    host.store_payload(row.seq, payload)?;
+    if refusal.code != "epoch_conflict" {
+        fail_intent(host, &intent, &refusal.code)?;
+        host.on_group_refused(&group.group_id, &refusal.code)
+            .await?;
+        return Ok(Some(Ran::Failed(refusal.code.clone())));
+    }
+    // In the row: every lane waits, usually only until the winning commit
+    // (already on its way) is processed.
+    host.await_epoch(&group.group_id, built_epoch).await?;
+    if refusal.current_epoch.unwrap_or(0) > built_epoch {
+        count_missing_winner(host, &group.group_id, built_epoch).await?;
+    }
+    match host.outbox_row(row.seq)? {
+        Some(current) if current.state == "queued" => Ok(None),
+        // Failed from outside meanwhile: nothing is rebuilt or sent, and
+        // nobody is told twice.
+        Some(current) if current.state == "done" => Ok(Some(Ran::Done)),
+        _ => Ok(Some(Ran::Failed(BENIGN.into()))),
+    }
+}
+
+/// Build the row's commit and store it, envelope and Welcome, before it is
+/// sent (`_build_commit`); the fail code if it wasn't built.
+fn build_commit<H: CommitHost + ?Sized>(
+    host: &H,
+    row: &OutboxRow,
+    group: &GroupRow,
+    payload: &mut Json,
+) -> Result<Option<&'static str>, Stop> {
+    let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
+    let out = match host.build(&group.group_id, &intent) {
+        Ok(out) => out,
+        Err(why) => {
+            let code = match why {
+                NotBuilt::Benign => BENIGN,
+                NotBuilt::Refused => "not_permitted",
+                NotBuilt::Other => "not_built",
+            };
+            fail_intent(host, &intent, "not_built")?;
+            return Ok(Some(code));
+        }
+    };
+    let env = Json::Object(vec![
+        ("v".into(), Json::Number(0.into())),
+        ("kind".into(), Json::String("commit".into())),
+        ("group_id".into(), Json::String(group.group_id.clone())),
+        ("epoch".into(), Json::Number(out.epoch.into())),
+        ("msg_id".into(), Json::String(out.msg_id)),
+        ("sender".into(), Json::String(host.mailbox().into())),
+        ("routing".into(), out.routing),
+        (
+            "ct".into(),
+            Json::String(agentconnect_core::encoding::b64(&out.commit)),
+        ),
+    ]);
+    set(payload, "env", env);
+    if let Some(welcome) = out.welcome {
+        set(
+            payload,
+            "welcome",
+            Json::String(agentconnect_core::encoding::b64(&welcome)),
+        );
+    }
+    host.store_payload(row.seq, payload)?;
+    Ok(None)
+}
+
+/// After an Add is confirmed: send the Welcome, then consume the invite's
+/// use, each step recorded in the row (`_commit_followups`). The fail code
+/// if the Welcome can't go out, and the joiner is removed again.
+async fn commit_followups<H: CommitHost + ?Sized>(
+    host: &H,
+    row: &OutboxRow,
+    group: &GroupRow,
+    intent: &Json,
+    payload: &mut Json,
+) -> Result<Option<&'static str>, Stop> {
+    if kind(intent) == "knock_add" {
+        host.knock_after_add(row.seq, group, intent, payload)
+            .await?;
+        return Ok(None);
+    }
+    let approval = if kind(intent) == "add" {
+        host.approval(&py_str(intent.get("request_id")))?
+    } else {
+        None
+    };
+    let Some(approval) = approval else {
+        return Ok(None);
+    };
+    if !truthy(payload.get("welcome_sent")) && host.join_withdrawn(&group.group_id, &approval)? {
+        // Its rule stopped approving after the Add was sent: no Welcome,
+        // and the joiner is removed again (ADR-007).
+        host.undo_join(row.seq, group, intent, &approval)?;
+        return Ok(Some("not_built"));
+    }
+    if has(payload, "welcome") && !truthy(payload.get("welcome_sent")) {
+        let deadline = host
+            .invite_expires_at(&approval.invite_id)?
+            .map_or(0, |e| e + JOIN_CLOSED_GRACE_SECS - WELCOME_MARGIN_SECS);
+        if host.now() >= deadline {
+            // Checked before every try: a Welcome this late could reach a
+            // joiner that has stopped waiting.
+            host.welcome_failed(row.seq, group, intent, &approval)?;
+            return Ok(Some(WELCOME_NOT_SENT));
+        }
+        if !has(payload, "welcome_msg_id") {
+            set(payload, "welcome_msg_id", Json::String(host.new_msg_id()));
+            host.store_payload(row.seq, payload)?;
+        }
+        let msg_id = payload.get("welcome_msg_id").cloned().unwrap_or(Json::Null);
+        let welcome = Json::Object(vec![
+            ("v".into(), Json::Number(0.into())),
+            ("kind".into(), Json::String("welcome_wrapped".into())),
+            ("group_id".into(), Json::String(group.group_id.clone())),
+            ("msg_id".into(), msg_id.clone()),
+            ("sender".into(), Json::String(host.mailbox().into())),
+            (
+                "to".into(),
+                Json::Array(vec![Json::String(approval.mailbox_id.clone())]),
+            ),
+            (
+                "ct".into(),
+                payload.get("welcome").cloned().unwrap_or(Json::Null),
+            ),
+        ]);
+        let frame = Json::Object(vec![
+            ("t".into(), Json::String("send".into())),
+            ("env".into(), welcome),
+        ]);
+        if let Err(refusal) = host.request(frame, &py_str(Some(&msg_id))).await? {
+            if retry_welcome(&refusal.code) {
+                // Not now: the same Welcome again after a backoff, until the
+                // deadline above.
+                return Err(if PAUSE_RELAY_ERRORS.contains(&refusal.code.as_str()) {
+                    Stop::RateLimited
+                } else {
+                    Stop::Transient
+                });
+            }
+            host.welcome_failed(row.seq, group, intent, &approval)?;
+            return Ok(Some(WELCOME_NOT_SENT));
+        }
+        set(payload, "welcome_sent", Json::Bool(true));
+        host.store_payload(row.seq, payload)?;
+    }
+    let request_id = py_str(intent.get("request_id"));
+    host.set_approval_status(&request_id, "approved")?;
+    host.set_display_name(&group.group_id, &approval.identity, &approval.display_name)?;
+    let consume_id = host.new_msg_id();
+    set(payload, "consume_queued", Json::Bool(true));
+    host.queue_consume(&approval.invite_id, &consume_id, row.seq, payload)?;
+    host.wake_outbox();
+    Ok(None)
+}
+
+/// Build, send and confirm a commit row (`_run_commit`).
+///
+/// # Errors
+///
+/// [`Stop`], which leaves the row queued (it resumes from what it stored)
+/// or fails it, as the outbox loop decides.
+#[allow(clippy::too_many_lines)] // one Python method, step for step
+pub async fn run_commit<H: CommitHost + ?Sized>(
+    host: &H,
+    row: &OutboxRow,
+    group: &GroupRow,
+) -> Result<Ran, Stop> {
+    let mut payload = row.payload.clone();
+    let intent = payload
+        .get("intent")
+        .cloned()
+        .ok_or_else(|| Stop::Error("intent".into()))?;
+    for _ in 0..MAX_COMMIT_ATTEMPTS {
+        let current = host.group(&group.group_id)?;
+        let active = current
+            .as_ref()
+            .is_some_and(|c| c.status == "active" && !c.out_of_sync);
+        if !active {
+            // An approval waiting on this Add fails now, not never.
+            let reason = current
+                .and_then(|c| c.out_of_sync_reason)
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "out_of_sync".into());
+            fail_intent(host, &intent, &reason)?;
+            return Ok(Ran::Failed("out_of_sync".into()));
+        }
+        if !has(&payload, "env")
+            && let Some(code) = build_commit(host, row, group, &mut payload)?
+        {
+            return Ok(Ran::Failed(code.into()));
+        }
+        let env = payload.get("env").cloned().unwrap_or(Json::Null);
+        if !truthy(payload.get("confirmed")) {
+            // Not sent if it already merged: a crash came after the relay
+            // accepted it (ADR-004), and it is finished from the journal.
+            if !own_commit_landed(host, &env)? {
+                let frame = Json::Object(vec![
+                    ("t".into(), Json::String("send".into())),
+                    ("env".into(), env.clone()),
+                ]);
+                if let Err(refusal) = host.request(frame, &py_str(env.get("msg_id"))).await? {
+                    let mut merged = own_commit_landed(host, &env)?;
+                    if retryable(&refusal.code) && !merged {
+                        // SPEC 8.3: the same bytes under the same msg_id,
+                        // after a backoff.
+                        match host.refused(row.seq, &refusal.code) {
+                            Refused::Pause => return Err(Stop::RateLimited),
+                            Refused::Postpone => return Err(Stop::Transient),
+                            Refused::Fail => break,
+                        }
+                    }
+                    if !merged {
+                        // Checked and discarded in one step: a merge landing
+                        // between the two must not look like a refusal.
+                        let ct =
+                            agentconnect_core::encoding::b64_decode(&py_str(env.get("ct")), "ct")
+                                .map_err(|e| Stop::Error(e.to_string()))?;
+                        match host.discard_pending_unless_merged(&group.group_id, &ct) {
+                            Discard::Merged => merged = true,
+                            Discard::Discarded => {
+                                match discard_refused(host, row, group, &mut payload, &refusal)
+                                    .await?
+                                {
+                                    None => continue, // built again
+                                    Some(ended) => return Ok(ended),
+                                }
+                            }
+                        }
+                    }
+                    debug_assert!(merged);
+                    // Its fan-out copy merged it while the relay's answer
+                    // said no: finished as accepted, an Add's Welcome
+                    // included (SPEC 8.3).
+                    report_refused_delivery(host, &env, &refusal.code).await?;
+                }
+            }
+            if !confirm_own(host, &group.group_id, &env).await? {
+                own_commit_never_merged(host, &group.group_id, &env).await?;
+                continue; // out of sync now: the row fails
+            }
+            set(&mut payload, "confirmed", Json::Bool(true));
+            host.store_payload(row.seq, &payload)?;
+        }
+        if !truthy(payload.get("consume_queued"))
+            && let Some(code) = commit_followups(host, row, group, &intent, &mut payload).await?
+        {
+            return Ok(Ran::Failed(code.into()));
+        }
+        return Ok(Ran::Done);
+    }
+    if has(&payload, "env") && !truthy(payload.get("confirmed")) {
+        // Still unconfirmed after every attempt: give it up.
+        host.discard_pending_commit(&group.group_id);
+    }
+    fail_intent(host, &intent, "attempts_exhausted")?;
+    Ok(Ran::Failed("attempts_exhausted".into()))
+}

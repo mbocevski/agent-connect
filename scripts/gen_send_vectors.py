@@ -16,6 +16,12 @@ against them.
   recording stand-in engine: every call it makes, in order, with what it
   passed and was answered, and how the run ended
   (``runtime/tests/send_app_vectors.rs``).
+* ``testdata/runtime-send-commit.json``: building, sending and confirming a
+  commit's row, through the engine's own methods (``Engine._run_commit``,
+  ``_build_commit``, ``_discard_refused``, ``_count_missing_winner``,
+  ``_own_commit_landed``, ``_confirm_own``, ``_commit_followups`` and the
+  rest) over a recording stand-in engine
+  (``runtime/tests/send_commit_vectors.rs``).
 
 ``daemon/tests/test_send_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
@@ -45,6 +51,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTBOX_OUT = ROOT / "testdata" / "runtime-outbox.json"
 SCHEDULE_OUT = ROOT / "testdata" / "runtime-outbox-schedule.json"
 SEND_APP_OUT = ROOT / "testdata" / "runtime-send-app.json"
+SEND_COMMIT_OUT = ROOT / "testdata" / "runtime-send-commit.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
 GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"  # the data-directory fixture's group (testdata/data-dir.json)
@@ -980,6 +987,499 @@ def send_app_vectors() -> dict[str, Any]:
     return {"cases": cases}
 
 
+# -- building, sending and confirming a commit ---------------------------------------
+
+WELCOME_NOT_SENT_CODE = "welcome_not_sent"
+COMMIT_CODES = (
+    "epoch_conflict",
+    "epoch_conflict",
+    "internal",
+    "rate_limited",
+    "over_budget",
+    "unknown_group",
+    "not_member",
+    "bad_request",
+)
+
+
+def _core_exc(kind: str) -> Exception:
+    """A core failure of ``kind``: a panic for ``panic``, else an
+    ``AgentConnectError`` of that kind."""
+    import agentconnect_core as ac  # noqa: PLC0415
+
+    if kind == "panic":
+        return ac.CoreError("panic")
+    e = ac.AgentConnectError(kind)
+    e.kind = kind  # type: ignore[attr-defined]
+    return e
+
+
+def _commit_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per piece
+    """A stand-in engine whose pieces answer from ``script`` and record each
+    call, with the real methods of the commit path bound to it."""
+    from agentconnect.relay import RelayError  # noqa: PLC0415
+    from agentconnect.runtime.engine import DaemonError, Engine, TransientError  # noqa: PLC0415
+    from agentconnect.store import OutboxRow  # noqa: PLC0415
+
+    case = script.case
+    kv: dict[str, str] = dict(case["kv"])
+    ids = iter(range(1, 100))
+
+    class Tx:
+        def __enter__(self) -> None:
+            script.call("tx")
+
+        def __exit__(self, kind: Any, *_: Any) -> None:
+            script.call("tx_end" if kind is None else "tx_rollback")
+
+    def group(group_id: str) -> Any:
+        g = script.next("groups")
+        script.call(f"group:{group_id}")
+        if g is None:
+            return None
+        from agentconnect.store import GroupRow  # noqa: PLC0415
+
+        return GroupRow(
+            APP_GROUP,
+            "n",
+            "",
+            {},
+            "",
+            g["status"],
+            g["out_of_sync"],
+            g["reason"],
+            g["epoch"],
+            0,
+            0,
+            0,
+        )
+
+    def outbox_row(seq: int) -> Any:
+        state = case["row_state"]
+        script.call(f"outbox_row:{seq}")
+        return None if state is None else OutboxRow(seq, "commit", APP_GROUP, {}, state)
+
+    def update_outbox(seq: int, payload: Any = None, state: Any = None) -> None:
+        text = None if payload is None else json.dumps(payload)
+        script.call(f"update_outbox:{seq}:{text}:{state}")
+
+    def kv_get(key: str) -> Any:
+        script.call(f"kv_get:{key}")
+        return kv.get(key)
+
+    def kv_set(key: str, value: str) -> None:
+        script.call(f"kv_set:{key}:{value}")
+        kv[key] = value
+
+    def inbox_state(sender: str, msg_id: str) -> Any:
+        state = script.next("inbox")
+        script.call(f"inbox_state:{sender}:{msg_id}")
+        return state
+
+    def approval(request_id: str) -> Any:
+        a = case["approval"]
+        script.call(f"approval:{request_id}")
+        return None if a is None else dict(a)
+
+    def invite(invite_id: str) -> Any:
+        expires = case["invite_expires"]
+        script.call(f"invite:{invite_id}")
+        return None if expires is None else {"expires_at": expires}
+
+    def set_approval_status(request_id: str, status: str) -> None:
+        script.call(f"set_approval_status:{request_id}:{status}")
+
+    def set_display_name(group_id: str, identity: str, name: str) -> None:
+        script.call(f"set_display_name:{group_id}:{identity}:{name}")
+
+    def enqueue(kind: str, group_id: Any, payload: Any, now: int) -> int:
+        script.call(f"enqueue:{kind}:{group_id}:{json.dumps(payload)}:{now}")
+        return 99
+
+    store = types.SimpleNamespace(
+        tx=Tx,
+        group=group,
+        outbox_row=outbox_row,
+        update_outbox=update_outbox,
+        kv_get=kv_get,
+        kv_set=kv_set,
+        inbox_state=inbox_state,
+        approval=approval,
+        invite=invite,
+        set_approval_status=set_approval_status,
+        set_display_name=set_display_name,
+        enqueue=enqueue,
+    )
+
+    def core(key: str, text: str) -> Any:
+        answer = script.next(key)
+        script.call(f"{text}:{answer}")
+        if isinstance(answer, str):
+            raise _core_exc(answer)
+        return answer
+
+    def discard(gid: bytes) -> None:
+        script.call(f"discard_pending_commit:{_b64(gid)}")
+        if case["discard_raises"]:
+            raise _core_exc("other")
+
+    def merged(gid: bytes, ct: bytes) -> bool:
+        return bool(core("merged", f"own_commit_merged:{_b64(gid)}:{_b64(ct)}"))
+
+    def pending(gid: bytes) -> bool:
+        return bool(core("pending_commit", f"has_pending_commit:{_b64(gid)}"))
+
+    def journal() -> Any:
+        answer = core("journal", "journal_pending")
+        key = f"{MAILBOX}/{case['msg_id']}"
+        other = {"key": f"{MAILBOX}/other", "event": {"type": "own_commit_confirmed"}}
+        mine = {"key": key, "event": {"type": "own_commit_confirmed"}}
+        return [other, {"key": key, "event": None}] + ([mine] if answer else [])
+
+    def confirm(gid: bytes, msg_id: str, *, key: str, context: Any) -> Any:
+        del context
+        answer = script.next("confirm")
+        script.call(f"confirm_pending_commit:{_b64(gid)}:{msg_id}:{key}:{answer}")
+        if isinstance(answer, str):
+            raise _core_exc(answer)
+        return dict(answer)
+
+    client = types.SimpleNamespace(
+        discard_pending_commit=discard,
+        own_commit_merged=merged,
+        has_pending_commit=pending,
+        journal_pending=journal,
+        confirm_pending_commit=confirm,
+    )
+
+    def build(gid: bytes, intent: Any) -> Any:
+        answer = case["build"]
+        script.call(f"build:{_b64(gid)}:{json.dumps(intent)}:{answer}")
+        if answer == "benign":
+            raise _core_exc("nothing_to_commit")
+        if answer == "unchanged":
+            raise DaemonError("unchanged", "x")
+        if answer == "refused":
+            raise _core_exc("unauthorized")
+        if answer == "not_permitted":
+            raise DaemonError("not_permitted", "x")
+        if answer == "other":
+            raise DaemonError("gone", "x")
+        out = {
+            "epoch": case["built_epoch"],
+            "msg_id": case["msg_id"],
+            "routing": {"to": ["mb2", "mb1"], "all": True},
+            "commit": b"commit-" + case["msg_id"].encode(),
+        }
+        if case["built_welcome"]:
+            out["welcome"] = b"welcome"
+        return out
+
+    async def request(frame: Any, msg_id: Any) -> Any:
+        answer = script.next("answers")
+        script.call(f"request:{json.dumps(frame)}:{msg_id}:{answer}")
+        if answer != "ok":
+            code, _, current = answer.partition(":")
+            raise RelayError(code, current_epoch=int(current) if current else None)
+        return {}
+
+    def recorder(name: str) -> Any:
+        async def call(*args: Any, **kwargs: Any) -> None:
+            parts = [str(a) if not isinstance(a, dict) else json.dumps(a) for a in args]
+            parts += [f"{k}={v}" for k, v in sorted(kwargs.items())]
+            script.call(":".join([name, *parts]))
+
+        return call
+
+    async def await_earlier_frames(group_id: str) -> None:
+        answer = script.next("frames")
+        script.call(f"await_earlier_frames:{group_id}:{answer}")
+        if answer != "ok":
+            raise TransientError(group_id, "frames_pending")
+
+    async def settle_recorded(env: Any) -> None:
+        script.call(f"settle_recorded:{json.dumps(env)}")
+
+    async def finish(env: Any, event: Any, *, from_relay: bool, path: str) -> None:
+        script.call(
+            f"finish:{json.dumps(env)}:{json.dumps(event, sort_keys=True)}:{from_relay}:{path}"
+        )
+
+    async def emit(group_id: str, etype: str, **data: Any) -> None:
+        script.call(f"emit:{group_id}:{etype}:{json.dumps(data, sort_keys=True)}")
+
+    async def mark_out_of_sync(group_id: str, reason: str, *, cause: str) -> None:
+        script.call(f"mark_out_of_sync:{group_id}:{reason}:{cause}")
+
+    def drained() -> bool:
+        d = case["drained"]
+        script.call(f"drained:{d}")
+        return bool(d)
+
+    def add_failed(request_id: str, code: str) -> None:
+        script.call(f"knock_add_failed:{request_id}:{code}")
+
+    async def after_add(seq: int, g: Any, intent: Any, payload: Any) -> None:
+        script.call(
+            f"knock_after_add:{seq}:{g.group_id}:{json.dumps(intent)}:{json.dumps(payload)}"
+        )
+
+    def join_withdrawn(group_id: str, a: Any) -> bool:
+        w = case["withdrawn"]
+        script.call(f"join_withdrawn:{group_id}:{a['request_id']}:{w}")
+        return bool(w)
+
+    # The real _undo_join and _welcome_failed set these codes.
+    def undo_join(row: Any, g: Any, intent: Any, a: Any) -> None:
+        script.call(f"undo_join:{row.seq}:{g.group_id}:{json.dumps(intent)}:{a['request_id']}")
+        e._fail_codes[row.seq] = "not_built"
+
+    def welcome_failed(row: Any, g: Any, intent: Any, a: Any) -> None:
+        script.call(f"welcome_failed:{row.seq}:{g.group_id}:{json.dumps(intent)}:{a['request_id']}")
+        e._fail_codes[row.seq] = WELCOME_NOT_SENT_CODE
+
+    e = types.SimpleNamespace(
+        store=store,
+        client=client,
+        mailbox=MAILBOX,
+        now=lambda: case["now"],
+        _build=build,
+        _request=request,
+        on_group_refused=recorder("on_group_refused"),
+        emit=emit,
+        mark_out_of_sync=mark_out_of_sync,
+        _await_epoch=recorder("await_epoch"),
+        drained=drained,
+        _await_earlier_frames=await_earlier_frames,
+        _settle_recorded=settle_recorded,
+        _finish=finish,
+        knocks=types.SimpleNamespace(add_failed=add_failed, after_add=after_add),
+        _join_withdrawn=join_withdrawn,
+        _undo_join=undo_join,
+        _welcome_failed=welcome_failed,
+        failpoints=types.SimpleNamespace(hit=lambda _: None),
+        _outbox_wake=types.SimpleNamespace(set=lambda: script.call("wake_outbox")),
+        _fail_codes={},
+        _refusals=dict(case["refusals"]),
+    )
+    import itertools  # noqa: PLC0415
+
+    counter = itertools.count(1)
+    e.__dict__["_new_msg_id"] = lambda: f"new{next(counter)}"
+    for name in (
+        "_discard_refused",
+        "_count_missing_winner",
+        "_own_commit_landed",
+        "_report_refused_delivery",
+        "_recorded_own",
+        "_own_commit_never_merged",
+        "_confirm_own",
+        "_build_commit",
+        "_fail_intent",
+        "_commit_followups",
+        "_welcome_deadline",
+        "_refused_for_now",
+    ):
+        setattr(e, name, types.MethodType(getattr(Engine, name), e))
+    del ids
+    return e
+
+
+def _commit_case(rng: random.Random) -> dict[str, Any]:
+    """A commit row, the group's states and every answer the run may need."""
+    msg_id = rng.choice(["c1", "c2"])
+    kind = rng.choice(["add", "add", "knock_add", "update", "remove"])
+    intent: dict[str, Any] = {"type": kind}
+    if kind in ("add", "knock_add"):
+        intent["request_id"] = "r1"
+    payload: dict[str, Any] = {"intent": intent}
+    built_epoch = rng.randint(2, 5)
+    if rng.random() < 0.3:
+        payload["env"] = {
+            "v": 0,
+            "kind": "commit",
+            "group_id": APP_GROUP,
+            "epoch": built_epoch,
+            "msg_id": msg_id,
+            "sender": MAILBOX,
+            "routing": {},
+            "ct": _b64(b"commit-" + msg_id.encode()),
+        }
+        if rng.random() < 0.5:
+            payload["welcome"] = _b64(b"welcome")
+    if rng.random() < 0.15:
+        payload["confirmed"] = rng.choice([True, 1])
+    for flag in ("welcome_sent", "consume_queued"):
+        if rng.random() < 0.1:
+            payload[flag] = True
+    if rng.random() < 0.1:
+        payload["welcome_msg_id"] = "w0"
+    group = lambda: rng.choice(  # noqa: E731
+        [{"status": "active", "out_of_sync": False, "reason": None, "epoch": built_epoch}] * 14
+        + [
+            {"status": "active", "out_of_sync": False, "reason": None, "epoch": built_epoch + 1},
+            {
+                "status": "active",
+                "out_of_sync": True,
+                "reason": rng.choice([None, "", "fork"]),
+                "epoch": 1,
+            },
+            {"status": "left", "out_of_sync": False, "reason": None, "epoch": 1},
+            None,
+        ]
+    )
+    answers = [
+        rng.choice(
+            ["ok", "ok", *COMMIT_CODES, f"epoch_conflict:{built_epoch + rng.choice([0, 1])}"]
+        )
+        for _ in range(rng.randint(1, 9))
+    ]
+    if rng.random() < 0.1:
+        answers = [f"epoch_conflict:{built_epoch + 1}"] * 9
+    core_answers = lambda p_true: [  # noqa: E731
+        rng.choice([True] * p_true + [False] * 12 + ["transient", "other", "other", "panic"])
+        for _ in range(rng.randint(1, 4))
+    ]
+    kv: list[list[str]] = []
+    if rng.random() < 0.2:
+        kv.append([f"own-commit-confirmed/{APP_GROUP}", rng.choice([msg_id, "other"])])
+    if rng.random() < 0.4:
+        kv.append([f"no-winner/{APP_GROUP}", rng.choice(["", "1", "2", "5"])])
+    approval = None
+    if kind == "add" and rng.random() < 0.9:
+        approval = {
+            "request_id": "r1",
+            "invite_id": "inv1",
+            "group_id": APP_GROUP,
+            "request": "{}",
+            "identity": "ac:v0:bob",
+            "display_name": "Bob",
+            "mailbox_id": "mb2",
+            "received_at": START,
+            "status": rng.choice(["approving", "approving", "pending"]),
+            "instance_id": rng.choice([None, "i1"]),
+        }
+    return {
+        "msg_id": msg_id,
+        "payload": payload,
+        "groups": [group() for _ in range(rng.randint(1, 4))],
+        "build": rng.choice(
+            ["ok"] * 8 + ["benign", "unchanged", "refused", "not_permitted", "other"]
+        ),
+        "built_epoch": built_epoch,
+        "built_welcome": kind == "add" and rng.random() < 0.8,
+        "answers": answers,
+        "merged": core_answers(1),
+        "pending_commit": core_answers(2),
+        "journal": core_answers(1),
+        "inbox": [rng.choice([None, None, "done"]) for _ in range(rng.randint(1, 3))],
+        "frames": [rng.choice(["ok"] * 12 + ["transient"]) for _ in range(2)],
+        "confirm": [
+            rng.choice([{"epoch": built_epoch + 1}] * 10 + ["transient", "other", "other", "panic"])
+        ],
+        "discard_raises": rng.random() < 0.2,
+        "drained": rng.random() < 0.7,
+        "row_state": rng.choice(["queued"] * 4 + ["done", "failed", None]),
+        "kv": kv,
+        "refusals": [[1, n] for n in [rng.choice([0, 0, 6, 7])] if n],
+        "approval": approval,
+        "invite_expires": rng.choice([None, START, START + 10_000]),
+        "now": START + rng.choice([0, 10_000]),
+        "withdrawn": rng.random() < 0.15,
+    }
+
+
+def _commit_run(case: dict[str, Any]) -> dict[str, Any]:
+    """Run ``Engine._run_commit`` on ``case``: its calls and how it ended."""
+    import agentconnect.runtime.engine as engine_module  # noqa: PLC0415
+    from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+    from agentconnect.store import GroupRow, OutboxRow  # noqa: PLC0415
+
+    script = _Script(case)
+    e = _commit_engine(script)
+    row = OutboxRow(1, "commit", APP_GROUP, case["payload"], "queued")
+    group = GroupRow(
+        APP_GROUP, "n", "", {}, "", "active", False, None, case["built_epoch"], 0, 0, 0
+    )
+    saved = engine_module.new_msg_id
+    engine_module.new_msg_id = e._new_msg_id
+    try:
+        state = asyncio.run(Engine._run_commit(e, row, group))
+        ended = {"state": state, "code": e._fail_codes.get(1)}
+    except Exception as exc:
+        ended = {"raised": type(exc).__name__}
+    finally:
+        engine_module.new_msg_id = saved
+    return {"calls": script.calls, "ended": ended, "refusals": sorted(e._refusals.items())}
+
+
+def _scripted_commit(case: dict[str, Any], n: int) -> dict[str, Any]:
+    """Paths the random cases may miss: an Add whose Welcome goes out and
+    whose invite's use is queued; one whose Welcome is due just inside the
+    margin before the joiner stops waiting, and one exactly at that
+    deadline, so neither is sent; and an approved knock's Add in a group out
+    of sync for a reason of its own."""
+    epoch = case["built_epoch"]
+    active = {"status": "active", "out_of_sync": False, "reason": None, "epoch": epoch}
+    approval = {
+        "request_id": "r1",
+        "invite_id": "inv1",
+        "group_id": APP_GROUP,
+        "request": "{}",
+        "identity": "ac:v0:bob",
+        "display_name": "Bob",
+        "mailbox_id": "mb2",
+        "received_at": START,
+        "status": "approving",
+        "instance_id": "i1",
+    }
+    add = {
+        **case,
+        "payload": {"intent": {"type": "add", "request_id": "r1"}},
+        "groups": [active],
+        "build": "ok",
+        "built_welcome": True,
+        "answers": ["ok"],
+        "merged": [False],
+        "pending_commit": [True],
+        "inbox": [None],
+        "frames": ["ok"],
+        "confirm": [{"epoch": epoch + 1}],
+        "kv": [],
+        "approval": approval,
+        "withdrawn": False,
+        "now": START,
+        "invite_expires": START + 10_000,
+    }
+    if n == 0:
+        return add
+    if n == 1:
+        # The deadline is the expiry plus the grace, less the margin.
+        return {**add, "invite_expires": START - 560}
+    if n == 3:
+        # Exactly at the deadline: too late, not sent.
+        return {**add, "invite_expires": START - 540}
+    out_of_sync = {**active, "out_of_sync": True, "reason": "fork"}
+    return {
+        **case,
+        "payload": {"intent": {"type": "knock_add", "request_id": "r1"}},
+        "groups": [out_of_sync],
+    }
+
+
+def send_commit_vectors() -> dict[str, Any]:
+    """``Engine._run_commit`` over seeded cases, for ``testdata/runtime-send-commit.json``."""
+    rng = random.Random(SEED + 4)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for i in range(210 + 4):
+        case = _commit_case(rng)
+        if i >= 210:
+            case = _scripted_commit(case, i - 210)
+        text = {"payload_text": json.dumps(case["payload"])}
+        cases.append({"case": {**case, **text}, **_commit_run(json.loads(json.dumps(case)))})
+    return {"cases": cases}
+
+
 # -- writing the files ----------------------------------------------------------
 
 
@@ -1011,6 +1511,7 @@ def outputs() -> dict[Path, str]:
         OUTBOX_OUT: render(outbox_vectors()),
         SCHEDULE_OUT: render(schedule_vectors()),
         SEND_APP_OUT: render(send_app_vectors()),
+        SEND_COMMIT_OUT: render(send_commit_vectors()),
     }
 
 
