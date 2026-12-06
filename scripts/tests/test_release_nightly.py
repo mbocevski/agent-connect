@@ -183,7 +183,11 @@ def replies(
     if tagged is not None:
         out["git/ref/tags/v1.0.0"] = {"object": {"type": "tag", "sha": "d" * 40}}
         out[f"git/tags/{'d' * 40}"] = {"tagger": {"date": stamp(tagger or tagged)}}
-        out[f"actions/runs/{RUN}/attempts/1"] = {"created_at": stamp(tagged), "head_sha": head}
+        out[f"actions/runs/{RUN}/attempts/1"] = {
+            "created_at": stamp(tagged),
+            "head_sha": head,
+            "path": ".github/workflows/release.yml",
+        }
     return out
 
 
@@ -374,10 +378,65 @@ def test_the_run_has_to_be_a_run_on_the_tagged_commit(gate: Gate) -> None:
     out = gate.check(found, "--tag", "v1.0.0", "--run", RUN)
     assert out.returncode == 1
     assert f"the workflow run {RUN} is not a run on {gate.repo.head[:8]}" in out.stderr
-    for not_an_id in ("77/attempts/2", "../78", "x", "-1", "\uff17\uff17"):
-        out = gate.check(found, "--tag", "v1.0.0", "--run", not_an_id)
-        assert out.returncode in (1, 2)
-        assert "green nightly" not in out.stdout
+
+
+@needs_tools
+@pytest.mark.parametrize(
+    "not_an_id",
+    [
+        "77x",
+        "x77",
+        "77/attempts/2",
+        "77/../77",
+        "77 ",
+        "7.7",
+        "+77",
+        "0x4d",
+        "\uff17\uff17",
+        "\u0667\u0667",
+    ],
+)
+def test_a_run_id_that_isnt_digits_is_refused_before_github_is_asked(
+    gate: Gate, not_an_id: str
+) -> None:
+    """GitHub would answer for each of these here: the refusal is the script's own."""
+    found = gate.replies(gate.run(1, "base", "success", "02T03:00:00"), tagged="05T12:00:00")
+    found[f"actions/runs/{not_an_id}/attempts/1"] = found[f"actions/runs/{RUN}/attempts/1"]
+    out = gate.check(found, "--tag", "v1.0.0", "--run", not_an_id)
+    assert out.returncode == 1
+    assert f"`{not_an_id}` is not a workflow run's id" in out.stderr
+    assert "green nightly" not in out.stdout
+    # The id as it should be passes, with the same answers.
+    assert gate.check(found, "--tag", "v1.0.0", "--run", RUN).returncode == 0
+
+
+@needs_tools
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/workflows/ci.yml",
+        ".github/workflows/nightly.yml",
+        ".github/workflows/release.yml ",
+        "x/.github/workflows/release.yml",
+        ".github/workflows/release.yml@refs/tags/v1.0.0",
+        "release.yml",
+        "",
+        None,
+    ],
+)
+def test_the_run_has_to_be_the_release_workflows(gate: Gate, path: str | None) -> None:
+    """A run of another workflow on the tagged commit, created earlier, would
+    move the cut-off back."""
+    found = gate.replies(gate.run(1, "base", "success", "02T03:00:00"), tagged="05T12:00:00")
+    answer = found[f"actions/runs/{RUN}/attempts/1"]
+    if path is None:
+        del answer["path"]
+    else:
+        answer["path"] = path
+    out = gate.check(found, "--tag", "v1.0.0", "--run", RUN)
+    assert out.returncode == 1
+    assert f"the workflow run {RUN} is not a run of .github/workflows/release.yml" in out.stderr
+    assert "green nightly" not in out.stdout
 
 
 @needs_tools

@@ -47,6 +47,8 @@ REPO = "repos/{owner}/{repo}"  # gh fills these in
 DISPATCH = "gh workflow run nightly.yml --ref main"
 #: How long before the tag (or now) a release's nightly may have started.
 MAX_AGE = timedelta(days=7)
+#: The workflow whose run checks a tag, as GitHub names it in a run.
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
 #: Replaces the clock in the tests; see :func:`now`.
 NOW_ENV = "AC_NOW"
 NAMED = 5  # how many of a commit's other changes a message names
@@ -148,11 +150,13 @@ def annotated(tag: str) -> None:
 
 
 def run_started(run: str, sha: str) -> datetime:
-    """When GitHub created the workflow run that is checking ``sha``: its first
-    attempt, so that a re-run is judged as the first was."""
+    """When GitHub created the `release` workflow's run that is checking
+    ``sha``: its first attempt, so that a re-run is judged as the first was."""
     if not run.isascii() or not run.isdigit():
         raise GateError(f"`{run}` is not a workflow run's id")
     found = gh(f"actions/runs/{run}/attempts/1")
+    if found.get("path") != RELEASE_WORKFLOW:
+        raise GateError(f"the workflow run {run} is not a run of {RELEASE_WORKFLOW}")
     if found.get("head_sha") != sha:
         raise GateError(f"the workflow run {run} is not a run on {sha[:8]}")
     return when(found["created_at"])
