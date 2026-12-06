@@ -22,6 +22,10 @@
 # and a worktree that has it, are never used or changed: they are someone's work
 # and may be behind the remote. A rebase that stops on a conflict is aborted and
 # the worktree and its branch removed, so nothing is left of it.
+# The rebase is done by the train's own update-branch, but the hooks that run
+# during it are the PR's own: its commit hooks when each commit is re-signed and
+# its pre-push hook when the branch is pushed. They are the PR's code, run as
+# whoever runs the train, so run the train only on PRs that have been reviewed.
 # Before each rebase the workspace's artifacts in a shared cargo target
 # (CARGO_TARGET_DIR) are cleaned, so the push's tests never run a binary another
 # checkout built (scripts/clean-workspace-artifacts.sh).
