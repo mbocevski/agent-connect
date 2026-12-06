@@ -583,8 +583,9 @@ async fn a_started_node_runs_its_inbound_worker() {
     tokio::time::timeout(Duration::from_secs(20), node.link().wait_connected())
         .await
         .expect("the link authenticates");
-    // The replay is given up (its port isn't in yet), the link reconnects,
-    // and the next drain's end, a frame like any other, is taken.
+    // The replay is given up (its port isn't in yet), and a drain's end, a
+    // frame like any other, is taken: the first connection's if the replay
+    // was given up before the link was up, else the reconnect's.
     tokio::time::timeout(Duration::from_secs(20), async {
         while node.drained() == 0 {
             tokio::task::yield_now().await;
@@ -592,7 +593,6 @@ async fn a_started_node_runs_its_inbound_worker() {
     })
     .await
     .expect("a drain caught up");
-    assert!(node.drained() >= 2, "after the reconnect");
     node.stop().await;
     assert_eq!(node.acks_sent(), 0, "nothing to ack");
     assert!(!DataDirLock::probe(dir.path()).unwrap().0);
@@ -672,5 +672,54 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     );
     Dispatching::ack(&node, "m-5").await;
     assert_eq!(node.acks_sent(), 1);
+    node.stop().await;
+}
+
+/// A message recorded under its own key already is never recorded again
+/// under its unchecked one: a bare settle of its frame, with no journal
+/// entry, writes no `unchecked:` row.
+#[tokio::test]
+async fn a_recorded_message_is_never_recorded_again_as_unchecked() {
+    use agentconnect_runtime::inbound::{Cause, Frames};
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-7", "sender": "ac:v0:peer",
+        "group_id": group, "epoch": 0, "ct": "Y3Q"});
+    let sender = agentconnect_runtime::envelope::inbox_sender(&env);
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            agentconnect_runtime::store::inbox::record(
+                tx,
+                &sender,
+                "m-7",
+                Some(&group),
+                "done",
+                5,
+                None,
+                None,
+            )
+        })
+        .unwrap();
+    let frame = json!({"t": "deliver", "env": env});
+    assert!(
+        node.fail_frame(&frame, Cause::Exhausted, true).await,
+        "settled bare"
+    );
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT sender, state FROM inbox ORDER BY seq", &[]))
+        .unwrap();
+    assert_eq!(
+        rows,
+        [vec![SqlValue::Text(sender), SqlValue::Text("done".into())]]
+    );
     node.stop().await;
 }
