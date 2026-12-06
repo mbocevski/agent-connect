@@ -456,7 +456,7 @@ the next release, and so is a fix found while the release is made: it goes to
    - `ci` passed on that commit, on the release branch: the latest run of it
      that the push or a manual dispatch started, with `ci-ok` and the macOS job
      in it (`scripts/check_ci.py`). Wait for the run the merge started. A
-     re-run's result counts (the newest attempt of the newest run), so a job
+     re-run's result counts (the attempt made last, of whichever run), so a job
      that failed on its own can be run again;
    - the latest completed nightly of the commit's files, or of its parent's,
      succeeded (`scripts/check_nightly.py`). A nightly counts for any commit
