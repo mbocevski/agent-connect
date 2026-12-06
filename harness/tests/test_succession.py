@@ -256,6 +256,79 @@ async def test_a_vote_for_another_candidate_waits_out_the_delay(
     assert policy(a, gid)["owner"] == c.me
 
 
+async def five_with_succession(group: GroupFixture) -> tuple[list[Node], str]:
+    """The owner and four admins, with succession on at quorum 2: room for
+    two candidates at the quorum at once."""
+    nodes, gid = await group(5)
+    o = nodes[0]
+    for x in nodes[1:]:
+        assert o.daemon.set_role(gid, x.me, "admin") == "committing"
+        await converged(nodes, gid)
+    assert o.daemon.change_policy(gid, {"succession": {"quorum": 2}}) == "committing"
+    await converged(nodes, gid)
+    return nodes, gid
+
+
+async def test_an_own_vote_commits_the_pair_it_completes_not_the_first(
+    group: GroupFixture, malicious_relay: Proxy, advance: Advance, partition: Cut
+) -> None:
+    (o, a, b, c, d), gid = await five_with_succession(group)
+    await partition(o)
+    # a and b reach the quorum for o -> d; b's own commit fails, so that
+    # pair waits out its delay everywhere.
+    a.daemon.succession.vote(gid, d.me)
+    await b.wait(lambda: kept(b, gid) == [(a.me, d.me)])
+    malicious_relay(b).fail_next("send", "not_member", kind="commit")
+    b.daemon.succession.vote(gid, d.me)
+    await c.wait(lambda: kept(c, gid) == sorted([(a.me, d.me), (b.me, d.me)]))
+    await advance(1)  # o -> d is the first pair at the quorum
+    # d and then c vote o -> a: c's own vote completes that pair, and c
+    # commits it at once, with its votes, not the first pair's.
+    d.daemon.succession.vote(gid, a.me)
+    await c.wait(lambda: (d.me, a.me) in kept(c, gid))
+    c.daemon.succession.vote(gid, a.me)
+    await converged([a, b, c, d], gid)
+    for x in (a, b, c, d):
+        assert policy(x, gid)["owner"] == a.me
+        (succeeded,) = human(x, "owner_succeeded")
+        assert succeeded["voters"] == sorted([c.me, d.me])
+
+
+async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
+    group: GroupFixture, malicious_relay: Proxy, advance: Advance, partition: Cut
+) -> None:
+    (o, a, b, c, d), gid = await five_with_succession(group)
+    await partition(o)
+    # a and b reach the quorum for o -> d, and b's commit fails: c's delay
+    # for that pair starts. The next commit of every other admin fails too,
+    # so only c's timer commits in this round.
+    a.daemon.succession.vote(gid, d.me)
+    await b.wait(lambda: kept(b, gid) == [(a.me, d.me)])
+    for x in (a, b, d):
+        malicious_relay(x).fail_next("send", "not_member", kind="commit")
+    b.daemon.succession.vote(gid, d.me)
+    await c.wait(lambda: c.daemon.succession.status(gid)["commit_due"] is not None)
+    due = c.daemon.succession.status(gid)["commit_due"]
+    await advance(due - c.daemon.now() - 10)
+    # Ten seconds before it, o -> d loses its quorum (a votes again) and
+    # o -> c reaches one (d and a).
+    d.daemon.succession.vote(gid, c.me)
+    await a.wait(lambda: (d.me, c.me) in kept(a, gid))
+    a.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == sorted([(a.me, c.me), (b.me, d.me), (d.me, c.me)]))
+    # The new pair's delay starts now: o -> d's due time passes and
+    # nothing commits, the old owner's whole window kept.
+    await advance(20)
+    assert policy(c, gid)["owner"] == o.me
+    assert c.daemon.succession.status(gid)["commit_due"] > due
+    for _ in range(6):
+        if policy(c, gid)["owner"] == c.me:
+            break
+        await advance(30)
+    await converged([a, b, c, d], gid)
+    assert policy(b, gid)["owner"] == c.me
+
+
 async def test_a_stolen_owner_wins_by_removing_a_voter_first(group: GroupFixture) -> None:
     """The limit ADR-008 accepts: whoever holds the owner's identity can act
     first. Here it removes a voting admin, and its commit ends the round:

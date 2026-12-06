@@ -1,4 +1,6 @@
-- A succession vote for one candidate no longer makes the daemon commit at
-  once a quorum other admins reached for another candidate: it waits out its
-  30 to 120 second delay, the old owner's window to show presence, as for
-  any quorum its own vote didn't complete.
+- A succession commit now carries only the votes for the new owner it was
+  queued for, and each new owner's 30 to 120 second delay, the old owner's
+  window to show presence, starts when that new owner reaches the quorum.
+  Before, a vote for one candidate could make the daemon commit at once
+  another candidate's quorum, and a candidate that reached the quorum late
+  could inherit an earlier candidate's delay.

@@ -138,13 +138,16 @@ What the proposal left open, decided so the SPEC text and the runtime agree:
   (SPEC [§9.4](../../SPEC.md#94-multi-instance-members), "Provisioning a
   replica"), so the vote comes from whichever
   instance the human uses; identities, not instances, count.
-- **Who commits.** The daemon whose own vote completes the quorum for the
-  replacement it votes for commits the succession at once. Other admins'
-  daemons that see a quorum commit it only if no succession commit lands
-  within a random delay of 30 to 120 seconds, so one admin offline at the
-  moment doesn't stall it and several online don't race. The delay is also
-  the old owner's window to show presence, so a vote for another candidate
-  doesn't cut it short: that daemon waits out its delay too. Two that do race are resolved by the relay's commit
+- **Who commits.** A succession commit is for one replacement (old and new
+  owner) and carries only its votes. The daemon whose own vote completes the
+  quorum for a replacement commits that replacement at once. Other admins'
+  daemons that see a replacement reach the quorum commit it only if no
+  succession commit lands within a random delay of 30 to 120 seconds,
+  counted from when each first saw that replacement at the quorum, so one
+  admin offline at the moment doesn't stall it and several online don't
+  race. The delay is also the old owner's window to show presence, so
+  nothing shortens it: a vote for another candidate doesn't, and a
+  replacement that reaches the quorum late doesn't inherit another's delay. Two that do race are resolved by the relay's commit
   ordering (§8.3): the second is for a stale epoch and gets
   `epoch_conflict`.
 - **Recovering from a stolen admin device.** Every instance of an identity
