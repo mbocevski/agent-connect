@@ -201,10 +201,10 @@ pub trait ConnectionsHost: Sync {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, StorageError>;
+    ) -> Result<Option<Json>, StorageError>;
 
     /// Hand recorded events to the events worker (`Engine._notify_soon`).
-    fn notify_soon(&self, events: Vec<Value>);
+    fn notify_soon(&self, events: Vec<Json>);
 
     /// What the removed instances introduced is void
     /// (`Introductions.void_instances`, ADR-007 Decision 5).
@@ -583,7 +583,7 @@ pub fn approved(
     group_id: &str,
     source: &str,
     request_id: &str,
-) -> Result<Vec<Value>, StorageError> {
+) -> Result<Vec<Json>, StorageError> {
     let autos = store::autos(tx, group_id)?;
     let Some(auto) = autos.into_values().find(|c| c.request_id == request_id) else {
         return Ok(Vec::new());
@@ -635,7 +635,7 @@ pub fn connection_ended(
     group_id: &str,
     identity: &str,
     reason: &str,
-) -> Result<Vec<Value>, StorageError> {
+) -> Result<Vec<Json>, StorageError> {
     let Some(auto) = store::autos(tx, group_id)?.remove(identity) else {
         return Ok(Vec::new());
     };
@@ -671,7 +671,7 @@ pub fn instances_gone(
     tx: &mut dyn Tx,
     group_id: &str,
     leaves: &[Leaf],
-) -> Result<Vec<Value>, StorageError> {
+) -> Result<Vec<Json>, StorageError> {
     // What the removed instances introduced is void (ADR-007 Decision 5).
     h.void_instances(tx, group_id, leaves)?;
     let members: BTreeMap<String, Member> = h

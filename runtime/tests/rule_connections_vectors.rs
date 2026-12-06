@@ -252,12 +252,13 @@ impl ConnectionsHost for Replay {
         kind: &str,
         cause: &str,
         data: &Json,
-    ) -> Result<Option<Value>, StorageError> {
+    ) -> Result<Option<Json>, StorageError> {
         let event = self.call("told", json!([kind, cause, Value::from(data)]));
-        Ok((!event.is_null()).then_some(event))
+        Ok((!event.is_null()).then(|| Json::from(&event)))
     }
 
-    fn notify_soon(&self, events: Vec<Value>) {
+    fn notify_soon(&self, events: Vec<Json>) {
+        let events: Vec<Value> = events.iter().map(Value::from).collect();
         self.call("notify_soon", json!([events]));
     }
 
@@ -328,7 +329,7 @@ fn step(h: &Replay, s: &Value) -> Result<Value, StorageError> {
         })?;
         Ok::<_, StorageError>(out)
     };
-    let events = |e: Vec<Value>| Value::Array(e);
+    let events = |e: Vec<Json>| Value::Array(e.iter().map(Value::from).collect());
     match s["op"].as_str().unwrap() {
         "tick" | "end" => Ok(Value::Null),
         "sql" => {
