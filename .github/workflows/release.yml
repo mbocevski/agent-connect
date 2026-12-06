@@ -82,18 +82,19 @@ jobs:
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: python3 scripts/check_release_commit.py "$GITHUB_SHA" "$VERSION"
-      - name: ci passed on the release commit
+      - name: CI passed on the release commit, macOS included
         if: steps.v.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: python3 scripts/check_ci.py "$GITHUB_SHA"
+          VERSION: ${{ steps.v.outputs.version }}
+        run: python3 scripts/check_ci.py "$GITHUB_SHA" "$VERSION"
       - name: A green nightly on the release commit or its base
         if: steps.v.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: python3 scripts/check_nightly.py "$GITHUB_SHA" --tag "$GITHUB_REF_NAME"
+        run: python3 scripts/check_nightly.py "$GITHUB_SHA" --tag "$GITHUB_REF_NAME" --run "$GITHUB_RUN_ID"
 
   # One build per platform. Each signs and attests its own artifacts, so a
   # platform's job can be rerun alone. The pure-Python packages and the sdists

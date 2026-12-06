@@ -125,6 +125,40 @@ def test_a_pull_request_without_labels_is_opened_as_before(tmp_path: Path) -> No
     assert result.stdout.strip() == "https://example.com/pull/9"
 
 
+@pytest.mark.parametrize("version", ["0.1.0a8", "1.2.3", "0.2.0rc1", "0.2.0b2"])
+def test_a_release_pr_is_opened_against_its_release_branch(tmp_path: Path, version: str) -> None:
+    """`just release-branch` makes `release/<version>` on GitHub and
+    `release-prep/<version>` here for the release PR."""
+    result = _pr(tmp_path, BRANCH=f"release-prep/{version}")
+    assert result.returncode == 0, result.stderr
+    assert f"--base release/{version} --head release-prep/{version}" in _create(tmp_path)
+
+
+def test_a_release_pr_takes_its_labels_with_it(tmp_path: Path) -> None:
+    result = _pr(tmp_path, "skip-docs", BRANCH="release-prep/1.2.3")
+    assert result.returncode == 0, result.stderr
+    assert "--base release/1.2.3 --head release-prep/1.2.3 --label skip-docs" in _create(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "release-prep/1.0",
+        "release-prep/1.0.0.dev0",
+        "release-prep/1.0.0/x",
+        "release-prep/v1.0.0",
+        "x/release-prep/1.0.0",
+        "release/1.0.0",
+        "release-prep",
+        "feat/release-prep",
+    ],
+)
+def test_any_other_branch_goes_against_main(tmp_path: Path, branch: str) -> None:
+    result = _pr(tmp_path, BRANCH=branch)
+    assert result.returncode == 0, result.stderr
+    assert f"--base main --head {branch}" in _create(tmp_path)
+
+
 def test_every_label_goes_on_the_create_call(tmp_path: Path) -> None:
     result = _pr(tmp_path, "skip-changelog", "skip-docs")
     assert result.returncode == 0, result.stderr
