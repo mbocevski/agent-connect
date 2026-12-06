@@ -77,6 +77,16 @@ def canonical(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+def _dues(row: dict[str, Any] | None, round_: int | None) -> dict[str, int]:
+    """Each pair's due time in a kept ``succession/due`` row, for ``round_``
+    (any round when ``None``); none for no row, another round's, or a row
+    an older daemon wrote (one due time for the whole group)."""
+    if row is None or (round_ is not None and row.get("round") != round_):
+        return {}
+    dues = row.get("due")
+    return {str(k): int(v) for k, v in dues.items()} if isinstance(dues, dict) else {}
+
+
 def vote_inner(inner: dict[str, Any]) -> dict[str, Any] | None:
     """The ``vote`` object of a ``control.succession_vote`` inner message, or
     ``None`` when its body has none."""
@@ -303,13 +313,18 @@ class SuccessionService:
         if queued is not None and queued.get("round") == round_:
             return None
         due_row = self._kv(key)
-        kept = {} if due_row is None or due_row.get("round") != round_ else due_row["due"]
+        kept = _dues(due_row, round_)
         now = self._engine.now()
         delay = commit_delay(group_id, round_, self._engine.instance.instance_id_hex)
         # Only the pairs at the quorum now: one that falls below it starts
         # over if it reaches it again.
         dues = {f"{old} {new}": int(kept.get(f"{old} {new}", now + delay)) for old, new in reached}
-        if due_row is None or due_row.get("round") != round_ or dues != kept:
+        current = (
+            due_row is not None
+            and due_row.get("round") == round_
+            and isinstance(due_row.get("due"), dict)
+        )
+        if not current or dues != kept:
             self._store.kv_set(key, json.dumps({"round": round_, "due": dues}))
         for old, new in reached:
             if now >= dues[f"{old} {new}"]:
@@ -329,17 +344,24 @@ class SuccessionService:
         """The succession commit of the pair the intent was queued for, from
         its votes that reach the quorum now; that pair's quorum gone
         (another admin's landed, the owner ended the round, or votes were
-        withdrawn) is :data:`UNCHANGED`, nothing to tell. An intent queued
-        without a pair commits the first pair at the quorum."""
+        withdrawn) is :data:`UNCHANGED`, nothing to tell. So is an intent an
+        older daemon queued without a pair: the timer then queues the pair
+        at the quorum, with its pair, after that pair's own delay."""
         from agentconnect.runtime.engine import (  # noqa: PLC0415 - import cycle
             UNCHANGED,
             DaemonError,
         )
 
+        group_id = b64(gid)
         old, new = (intent or {}).get("old_owner"), (intent or {}).get("new_owner")
-        pair = (str(old), str(new)) if old is not None and new is not None else None
-        votes = self.quorum(b64(gid), pair)
+        votes = None if old is None or new is None else self.quorum(group_id, (str(old), str(new)))
         if votes is None:
+            # Nothing to commit for this intent: its pair lost the quorum, or
+            # an older daemon queued it without a pair. The round's marker
+            # goes, so the timer queues the pair that is at the quorum now,
+            # after that pair's own delay.
+            self._store.kv_delete(f"succession/queued/{group_id}")
+            self._engine.groups.wake()
             raise DaemonError(UNCHANGED, "no quorum of votes")
         return self._engine.client.succession_commit(gid, [bytes(v["vote"]) for v in votes])
 
@@ -464,7 +486,7 @@ class SuccessionService:
                 }
                 for v in votes
             ],
-            "commit_due": None if due is None or not due["due"] else min(due["due"].values()),
+            "commit_due": min(_dues(due, None).values(), default=None),
         }
 
 

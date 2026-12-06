@@ -329,6 +329,82 @@ async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
     assert policy(b, gid)["owner"] == c.me
 
 
+async def quorum_waiting_at_c(
+    group: GroupFixture, malicious_relay: Proxy, partition: Cut
+) -> tuple[list[Node], str]:
+    """a and b reach the quorum for o -> c, and b's own commit fails: c waits
+    out its delay for that pair."""
+    (o, a, b, c), gid = await succession_group(group)
+    await partition(o)
+    a.daemon.succession.vote(gid, c.me)
+    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
+    malicious_relay(b).fail_next("send", "not_member", kind="commit")
+    b.daemon.succession.vote(gid, c.me)
+    await c.wait(lambda: c.daemon.succession.status(gid)["commit_due"] is not None)
+    return [o, a, b, c], gid
+
+
+async def commits_after_its_delay(nodes: list[Node], gid: str, advance: Advance) -> None:
+    _, a, b, c = nodes
+    for _ in range(6):
+        if policy(c, gid)["owner"] == c.me:
+            break
+        await advance(30)
+    await converged([a, b, c], gid)
+    assert policy(a, gid)["owner"] == c.me
+
+
+@pytest.mark.parametrize("pair", [False, True], ids=["pairless", "pair_without_quorum"])
+async def test_a_queued_commit_with_nothing_to_commit_frees_the_round(
+    group: GroupFixture, malicious_relay: Proxy, advance: Advance, partition: Cut, pair: bool
+) -> None:
+    nodes, gid = await quorum_waiting_at_c(group, malicious_relay, partition)
+    o, a, _, c = nodes
+    # A commit queued for this round that builds nothing: one an older
+    # daemon queued without a pair, or one for a pair that lost its quorum.
+    round_ = int(policy(c, gid).get("succession_round", 0))
+    intent: dict[str, Any] = {"type": "succession"}
+    if pair:
+        intent |= {"old_owner": o.me, "new_owner": a.me}
+    queued = f"succession/queued/{gid}"
+    c.daemon.store.kv_set(queued, json.dumps({"round": round_}))
+    c.daemon._enqueue("commit", gid, {"intent": intent})
+    # It commits nothing, and its round's marker goes: the pair at the
+    # quorum still commits, after its own delay.
+    await c.wait(lambda: c.daemon.store.kv_get(queued) is None)
+    assert policy(c, gid)["owner"] == o.me
+    await commits_after_its_delay(nodes, gid, advance)
+
+
+async def test_a_due_row_an_older_daemon_kept_reads_as_none(
+    group: GroupFixture, malicious_relay: Proxy, advance: Advance, partition: Cut
+) -> None:
+    nodes, gid = await quorum_waiting_at_c(group, malicious_relay, partition)
+    c = nodes[3]
+    # One due time for the whole group, as an older daemon kept it: read as
+    # no row, so the timer starts the pair's delay again, and it commits.
+    round_ = int(policy(c, gid).get("succession_round", 0))
+    row = {"round": round_, "due": c.daemon.now() + 60}
+    c.daemon.store.kv_set(f"succession/due/{gid}", json.dumps(row))
+    assert c.daemon.succession.status(gid)["commit_due"] is None
+    assert c.daemon.succession.check(gid) is not None
+    assert c.daemon.succession.status(gid)["commit_due"] is not None
+    await commits_after_its_delay(nodes, gid, advance)
+
+
+async def test_one_groups_failing_timer_doesnt_stop_the_pass(
+    group: GroupFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (o, *_), _ = await succession_group(group)
+
+    def broken(group_id: str) -> float | None:
+        raise KeyError(group_id)
+
+    monkeypatch.setattr(o.daemon.succession, "check", broken)
+    # The pass logs the group and goes on: it doesn't raise.
+    await o.daemon.groups.step()
+
+
 async def test_a_stolen_owner_wins_by_removing_a_voter_first(group: GroupFixture) -> None:
     """The limit ADR-008 accepts: whoever holds the owner's identity can act
     first. Here it removes a voting admin, and its commit ends the round:

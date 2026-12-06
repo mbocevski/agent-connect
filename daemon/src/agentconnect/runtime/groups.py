@@ -1264,6 +1264,14 @@ class GroupService:
             except (ac.AgentConnectError, ac.CoreError) as err:
                 LOG.info("group_timer_skipped", reason=type(err).__name__)
                 continue
+            except Exception as err:  # one group's must not stop the others'
+                # A group whose state this daemon can't read keeps its own
+                # timer from running, never another group's leave timeouts or
+                # successions.
+                LOG.warning(
+                    "group_timer_failed", group=log.hid(group.group_id), reason=type(err).__name__
+                )
+                continue
             times.extend(d for d in due if d is not None)
         return min(times) if times else None
 
