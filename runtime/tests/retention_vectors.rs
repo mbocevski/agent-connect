@@ -64,6 +64,10 @@ impl Trimming for Fake<'_> {
         self.call(format!("purge_settled:{before}"))
     }
 
+    fn checkpoint(&self) -> Result<bool, Failure> {
+        self.call("checkpoint".into()).map(|()| true)
+    }
+
     fn purge_settled_inbox(&self, before: i64, keep: &[String]) -> Result<(), Failure> {
         // As Python's json.dumps spells the list.
         let keep: Vec<String> = keep.iter().map(|k| format!("\"{k}\"")).collect();

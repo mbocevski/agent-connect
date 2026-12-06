@@ -1167,6 +1167,24 @@ class Store:
     def close(self) -> None:
         self._db.close()
 
+    def checkpoint(self) -> bool:
+        """Empty the write-ahead log (``wal_checkpoint(TRUNCATE)``), so what
+        the store deleted, overwritten in the database (``secure_delete``),
+        doesn't stay in the ``-wal`` file either. Whether it did. Never inside
+        a transaction (the next pass tries), and never waiting: a reader on
+        another connection makes it give up at once rather than hold the
+        daemon's one connection for the busy timeout."""
+        if self._depth:
+            return False
+        db = self._db._db
+        timeout = int(db.query("PRAGMA busy_timeout", [])[0][0])
+        db.query("PRAGMA busy_timeout = 0", [])
+        try:
+            busy = int(db.query("PRAGMA wal_checkpoint(TRUNCATE)", [])[0][0])
+        finally:
+            db.query(f"PRAGMA busy_timeout = {timeout}", [])
+        return busy == 0
+
     def _reset_verified_once(self) -> None:
         """SPEC 11.8: reset every verified flag once, in one transaction with
         its persisted marker, before anything is delivered."""
