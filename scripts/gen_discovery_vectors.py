@@ -21,6 +21,9 @@ be checked against them.
   fetched, and when (``OwnerDomainChecks.allowed``, ``due``, ``next_due``,
   ``fetch_due``), around a stand-in store
   (``runtime/tests/owner_domain_schedule_vectors.rs``).
+* ``testdata/runtime-knock-lookups.json``: the knocker's lookups
+  (``KnockService``: a listing reference, ``inspect``, ``search``) with the
+  directory and the owner fetch scripted (``runtime/tests/knock_lookups_vectors.rs``).
 * ``testdata/runtime-owner-domains.json``: the door owner's owner-domain
   checks (``agentconnect.runtime.owner_domains``) and the store's
   owner-domain tables, call by call on a copy of the data-directory fixture
@@ -47,6 +50,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import contextlib
 import hashlib
 import json
@@ -65,6 +69,7 @@ from agentconnect.config import Config, ConfigError, DirectoryConfig, _directory
 from agentconnect.directory_client import (
     DIRECTORY_CODES,
     MAX_ANSWER_BYTES,
+    MAX_SEARCH_BYTES,
     OWNER_STATES,
     REQUEST_TIMEOUT_SECS,
     TRANSIENT_CODES,
@@ -115,6 +120,7 @@ LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 SCHEDULE_OUT = ROOT / "testdata" / "runtime-owner-domain-schedule.json"
+KNOCKS_OUT = ROOT / "testdata" / "runtime-knock-lookups.json"
 PLANS_OUT = ROOT / "testdata" / "runtime-listing-plans.json"
 ROUNDS_OUT = ROOT / "testdata" / "runtime-listing-rounds.json"
 WORKER_OUT = ROOT / "testdata" / "runtime-listing-worker.json"
@@ -315,18 +321,22 @@ def _call_case(call: str, url: str, arg: Any, answer: dict[str, Any]) -> dict[st
     )
     case: dict[str, Any] = {"call": call, "url": url}
     try:
-        if call == "fetch_listing":
+        if call == "search":
+            case["q"], case["skill"] = arg
+            outcome: dict[str, Any] = {"ok": asyncio.run(client.search(*arg))}
+        elif call == "fetch_listing":
             case["name"] = arg
             got = asyncio.run(client.fetch_listing(arg))
             # The bytes the call returned, by digest: some are 32 KiB.
-            outcome: dict[str, Any] = {"ok": hashlib.sha256(got).hexdigest()}
+            outcome = {"ok": hashlib.sha256(got).hexdigest()}
         else:
             case["body"] = _b64(arg)
             sent = client.publish(arg) if call == "publish" else client.withdraw(arg)
             outcome = {"ok": asyncio.run(sent)}
     except DirectoryError as e:
         outcome = {"error": _error(e)}
-    if outcome.get("error", {}).get("code") in ("unreachable", "timeout"):
+    failed = outcome.get("error")
+    if isinstance(failed, dict) and failed.get("code") in ("unreachable", "timeout"):
         # No answer means the mock failed, not the client: never recorded.
         msg = f"the mock failed: {case} {outcome}"
         raise RuntimeError(msg)
@@ -413,7 +423,7 @@ def _edge_answers(cap: int, body: bytes) -> list[dict[str, Any]]:
     return answers
 
 
-def call_cases(rng: random.Random) -> list[dict[str, Any]]:
+def call_cases(rng: random.Random) -> list[dict[str, Any]]:  # noqa: PLR0912 - one block per call
     cases = []
     listing = json.dumps({"listing": "signed", "n": 1}).encode()
     answer_body = b'{"seq": 1, "owner_state": "unclaimed"}'
@@ -443,6 +453,23 @@ def call_cases(rng: random.Random) -> list[dict[str, Any]]:
     for _ in range(40):
         a = _random_answer(rng, answers + refusals + [listing])
         cases.append(_call_case("fetch_listing", URLS[0], "alice", a))
+    # A search: its query string as urlencode writes it, and its answer.
+    found = canonical({"results": [{"name": "alice"}], "truncated": False})
+    queries = [
+        (None, None), ("", ""), ("plan", None), (None, "sql"), ("release plans", "ci/cd"),
+        ("a&b=c", "x+y"), ("é ü", "~_.-"), ("%41", "q?#"),
+    ]  # fmt: skip
+    for q in queries:
+        cases.append(_call_case("search", URLS[0], q, _answer(200, found)))
+    cases.append(_call_case("search", URLS[0], ("plan", None), _answer(200, b"[1]")))
+    for i, a in enumerate(_edge_answers(MAX_SEARCH_BYTES, found)):
+        cases.append(_call_case("search", URLS[i % 2], ("plan", None), a))
+    for body in refusals:
+        status = rng.choice((400, 404, 429, 500, 503))
+        cases.append(_call_case("search", URLS[0], ("plan", None), _answer(status, body)))
+    for _ in range(30):
+        a = _random_answer(rng, answers + refusals + [found])
+        cases.append(_call_case("search", URLS[0], ("plan", None), a))
     return cases
 
 
@@ -620,6 +647,8 @@ def _dial_case(call: str, names: dict[str, list[str]], answer: Any) -> dict[str,
     try:
         if call == "fetch_listing":
             case["ok"] = hashlib.sha256(asyncio.run(client.fetch_listing("alice"))).hexdigest()
+        elif call == "search":
+            case["ok"] = asyncio.run(client.search("plan", None))
         else:
             sent = client.publish(listing) if call == "publish" else client.withdraw(listing)
             case["ok"] = asyncio.run(sent)
@@ -641,7 +670,7 @@ def dial_cases() -> list[dict[str, Any]]:
         {},
     ]
     cases = []
-    for call in ("publish", "withdraw", "fetch_listing"):
+    for call in ("publish", "withdraw", "fetch_listing", "search"):
         for names in mixes:
             cases.append(_dial_case(call, names, _answer(200, b'{"seq": 1}')))
         cases.append(_dial_case(call, mixes[0], None))
@@ -1522,6 +1551,447 @@ def schedule_vectors() -> dict[str, Any]:
         },
         "cases": cases,
     }
+
+
+# -- the knocker's lookups: a listing checked, a directory searched -------------
+
+KNOCK_DOMAIN = "example.com"
+
+
+class _KnockWorld:
+    """Signed listings (good, and each way one can be refused), owner files
+    for ``example.com``, and the stand-in ``KnockService`` that looks them
+    up, its directory and owner fetches scripted step by step."""
+
+    def __init__(self) -> None:
+        self.plan = _PlanWorld()
+        drafts = self.plan.drafts
+        self.owner, self.knocker = self.plan.identity, drafts.other
+        now, day = PLAN_NOW, 86_400
+        door = self.plan.door(now + 3 * day)
+
+        def sign(*, seq: int, issued_at: int, owner_domain: str | None = None, **over: Any) -> Any:
+            token = over.pop("token", None) or drafts.token(
+                **({"owner_domain": owner_domain} if owner_domain is not None else {})
+            )
+            return ac.sign_listing_content(
+                ac.canonical_listing_content(canonical(over.pop("card", CARD))),
+                over.pop("identity", self.owner),
+                directory=over.pop("directory", PLAN_DIRECTORY),
+                relay=over.pop("relay", DRAFT_RELAY),
+                seq=seq,
+                issued_at=issued_at,
+                token_json=canonical(token),
+                door=over.pop("door", door),
+                owner_domain=owner_domain,
+            )
+
+        card = CARD | {"provider": {"organization": "Example Org", "url": "https://example.com"}}
+        self.listings: dict[str, bytes] = {
+            "plain": sign(seq=now - 100, issued_at=now - 100).bytes,
+            "owned": sign(
+                seq=now - 90, issued_at=now - 90, owner_domain=KNOCK_DOMAIN, card=card
+            ).bytes,
+            "newer": sign(seq=now + 50, issued_at=now - 50).bytes,
+            "wrong_relay": sign(
+                seq=now - 80, issued_at=now - 80, relay="other-relay.example.org"
+            ).bytes,
+            "stranger_token": sign(
+                seq=now - 70, issued_at=now - 70, token=drafts.token(key=drafts.stranger)
+            ).bytes,
+            "door_expired": sign(
+                seq=now - 60, issued_at=now - 200, door=self.plan.door(now - 10)
+            ).bytes,
+            "no_door": sign(seq=now - 50, issued_at=now - 50, door=None).bytes,
+            # This name, but on the other pinned directory.
+            "elsewhere": sign(
+                seq=now - 40,
+                issued_at=now - 40,
+                directory=OTHER_DIRECTORY,
+                token=drafts.token(directory=OTHER_DIRECTORY, key=drafts.stranger),
+            ).bytes,
+        }
+        plain = self.listings["plain"]
+        if b"Release planner" not in plain:  # the tamper below must change the signed text
+            raise ValueError("the card text moved")
+        self.listings["tampered"] = plain.replace(b"Release planner", b"Release plannex")
+        self.listings["not_json"] = b"not a listing"
+        me, listed = self.owner.id, f"{PLAN_DIRECTORY}/a/{PLAN_NAME}"
+        other = self.knocker.id
+        self.owner_files: dict[str, bytes] = {
+            "vouches": canonical({"v": 0, "identities": [{"identity": me, "listings": [listed]}]}),
+            "other_listing": canonical(
+                {"v": 0, "identities": [{"identity": me, "listings": [f"{PLAN_DIRECTORY}/a/else"]}]}
+            ),
+            "forged": canonical({"v": 0, "identities": [{"identity": other}]}),
+            "revoked": canonical(
+                {
+                    "v": 0,
+                    "identities": [{"identity": me}],
+                    "revoked": [{"identity": me, "revoked_at": now - 5, "reason": "superseded"}],
+                }
+            ),
+            "malformed": b"{not json",
+        }
+
+    def service(self, store: Any, step: dict[str, Any], clock: list[int]) -> Any:
+        """The real lookups around a stand-in engine; the directory and the
+        owner fetch answer as ``step`` says."""
+        from agentconnect.runtime import knocks  # noqa: PLC0415 - patched below
+
+        world = self
+
+        class _Directory:
+            def __init__(self, entry: Any, transport: Any = None) -> None:
+                del transport
+                self.entry = entry
+
+            async def fetch_listing(self, name: str) -> bytes:
+                step["calls"].append(["fetch_listing", self.entry.host, name])
+                served = step["served"]
+                if isinstance(served, list):
+                    raise DirectoryError(served[0], served[1], served[2])
+                return world.listings[served]
+
+            async def search(self, q: str | None, skill: str | None) -> dict[str, Any]:
+                step["calls"].append(["search", self.entry.host, q, skill])
+                answer = step["answer"]
+                if isinstance(answer, list):
+                    raise DirectoryError(answer[0], answer[1], answer[2])
+                return answer
+
+        async def fetch_owner(domain: str) -> OwnerFetch:
+            step["calls"].append(["fetch_owner", domain])
+            owner = step.get("owner")
+            if owner in world.owner_files:
+                return OwnerFetch(world.owner_files[owner], None)
+            return OwnerFetch(None, owner or "unreachable")
+
+        setattr(knocks, "DirectoryClient", _Directory)  # noqa: B010 - the scripted directory
+        pinned = {"all": 2, "one": 1, "none": 0}[step.get("pinned", "all")]
+        config = types.SimpleNamespace(
+            directories=self.plan.drafts.directories[:pinned],
+            relay_host=DRAFT_RELAY,
+            knock_domain_check=True,
+        )
+        config.directory = types.MethodType(Config.directory, config)
+        engine = types.SimpleNamespace(
+            config=config,
+            options=types.SimpleNamespace(directory_transport=None),
+            me=step.get("me", self.knocker.id),
+        )
+        s = types.SimpleNamespace(
+            _engine=engine,
+            _store=store,
+            _fetcher=types.SimpleNamespace(fetch=fetch_owner),
+            _now=lambda: clock[0],
+            _inspected=collections.OrderedDict(),
+        )
+        for name in (
+            "_ref",
+            "_fetch",
+            "_verified",
+            "_rollback_guard",
+            "_owner",
+            "_check",
+            "_view",
+            "_search_entry",
+            "search",
+            "inspect",
+        ):
+            setattr(s, name, types.MethodType(getattr(knocks.KnockService, name), s))
+        return s
+
+
+def _knock_step(
+    world: _KnockWorld, store: Any, step: dict[str, Any], clock: list[int]
+) -> dict[str, Any]:
+    clock[0] = step.get("at", PLAN_NOW)
+    step = {"calls": []} | step
+    service = world.service(store, step, clock)
+    out: dict[str, Any] = {k: v for k, v in step.items() if k != "calls"}
+    try:
+        if step["op"] == "inspect":
+            out["result"] = asyncio.run(service.inspect(step["ref"], step.get("domain_check")))
+        elif step["op"] == "search":
+            out["result"] = asyncio.run(
+                service.search(step.get("directory"), step.get("q"), step.get("skill"))
+            )
+        else:
+            entry, name = service._ref(step["ref"])
+            out["result"] = [entry.host, name]
+    except ApiError as e:
+        out["error"] = {"status": e.status, "code": e.code, "message": str(e)}
+    out["calls"] = step["calls"]
+    seen = store.listing_seen(PLAN_DIRECTORY, PLAN_NAME)
+    out["seen"] = None if seen is None else {k: _cell(v) for k, v in seen.items()}
+    return out
+
+
+def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
+    now, day = PLAN_NOW, 86_400
+    ref = f"{PLAN_DIRECTORY}/a/{PLAN_NAME}"
+
+    def inspect(served: Any, **over: Any) -> dict[str, Any]:
+        return {"op": "inspect", "ref": ref, "served": served} | over
+
+    refs = [
+        ref,
+        f"https://{ref}",
+        f"{ref}.json",
+        f"https://{ref}.json",
+        "DIRECTORY.example.org/a/planner",
+        f"{OTHER_DIRECTORY}/a/{PLAN_NAME}",
+        "gone.example.org/a/planner",
+        "directory.example.org/a/Planner",
+        "directory.example.org/a/plan_ner",
+        "directory.example.org/planner",
+        "http://directory.example.org/a/planner",
+        "dir..example.org/a/planner",
+        "directory.example.org/a/-planner",
+        "directory.example.org/a/",
+        "[::1]/a/planner",
+        "[zz]/a/planner",
+        "a:b:c/a/planner",
+        "directory.example.org:443/a/planner",
+    ]
+    cases: list[dict[str, Any]] = [
+        {"name": f"ref_{i}", "steps": [{"op": "ref", "ref": r}]} for i, r in enumerate(refs)
+    ]
+    cases += [
+        {"name": "inspect_plain", "steps": [inspect("plain")]},
+        {"name": "inspect_twice", "steps": [inspect("plain"), inspect("plain", at=now + 60)]},
+        {"name": "not_found", "steps": [inspect(["not_found", 404, ""])]},
+        {"name": "withdrawn", "steps": [inspect(["listing_withdrawn", 410, ""])]},
+        {"name": "directory_down", "steps": [inspect(["timeout", 0, ""])]},
+        # Refused: each check a served listing can fail.
+        {"name": "bad_signature", "steps": [inspect("tampered")]},
+        {"name": "not_a_listing", "steps": [inspect("not_json")]},
+        {
+            "name": "mismatch",
+            "steps": [{"op": "inspect", "ref": f"{PLAN_DIRECTORY}/a/someone", "served": "plain"}],
+        },
+        {"name": "mismatch_directory", "steps": [inspect("elsewhere")]},
+        {"name": "token_invalid", "steps": [inspect("stranger_token")]},
+        {"name": "wrong_relay", "steps": [inspect("wrong_relay")]},
+        {"name": "self_knock", "steps": [inspect("plain", me=world.owner.id)]},
+        {"name": "door_expired", "steps": [inspect("door_expired")]},
+        {"name": "no_door", "steps": [inspect("no_door")]},
+        # A directory that serves an older listing than one seen.
+        {"name": "rolled_back", "steps": [inspect("newer"), inspect("plain", at=now + 60)]},
+        {"name": "moved_forward", "steps": [inspect("plain"), inspect("newer", at=now + 60)]},
+        # The owner file: vouching, for another listing, forged for another
+        # identity, revoking, malformed, failing; stale, then failed, with time.
+        {"name": "owner_vouches", "steps": [inspect("owned", owner="vouches")]},
+        {"name": "owner_other_listing", "steps": [inspect("owned", owner="other_listing")]},
+        {"name": "owner_forged", "steps": [inspect("owned", owner="forged")]},
+        {"name": "owner_revoked", "steps": [inspect("owned", owner="revoked")]},
+        {"name": "owner_malformed", "steps": [inspect("owned", owner="malformed")]},
+        {"name": "owner_unreachable", "steps": [inspect("owned", owner="timeout")]},
+        {"name": "owner_unchecked", "steps": [inspect("owned", domain_check=False)]},
+        {
+            "name": "owner_goes_stale",
+            "steps": [
+                inspect("owned", owner="vouches"),
+                inspect("owned", owner="timeout", at=now + 2 * day),
+                inspect("owned", owner="vouches", at=now + 2 * day + 60),
+            ],
+        },
+        {
+            "name": "owner_negative_sticks",
+            "steps": [
+                inspect("owned", owner="revoked"),
+                inspect("owned", owner="timeout", at=now + 60),
+                inspect("owned", owner="forged", at=now + 120),
+            ],
+        },
+    ]
+    result = {
+        "name": "planner",
+        "identity": world.owner.id,
+        "card": {
+            "name": "Planner " + "x" * 100,
+            "description": "d" * 600,
+            "skills": ["s" * 90] * 20,
+        },
+        "door": {"state": "open"},
+        "key_changed_at": now - 5,
+    }
+    odd = [
+        "not an object",
+        {"name": "Bad Name"},
+        {"name": "ok-one", "identity": "ac:v0:nope", "door": {"state": "ajar"}},
+        {"name": "ok-two", "card": "text", "key_changed_at": True},
+        {"name": "ok-three", "door": "open"},
+    ]
+    cases += [
+        {
+            "name": "search",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY,
+                    "q": "plan",
+                    "answer": {"results": [result]},
+                }
+            ],
+        },
+        {
+            "name": "search_odd",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY,
+                    "skill": "x y",
+                    "answer": {"results": [result, *odd]},
+                }
+            ],
+        },
+        {
+            "name": "search_truncated",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY,
+                    "answer": {"results": [result] * 25, "truncated": False},
+                }
+            ],
+        },
+        {
+            "name": "search_says_truncated",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY,
+                    "answer": {"results": [], "truncated": True},
+                }
+            ],
+        },
+        {
+            "name": "search_no_results",
+            "steps": [{"op": "search", "directory": PLAN_DIRECTORY, "answer": {"total": 0}}],
+        },
+        {
+            "name": "search_down",
+            "steps": [{"op": "search", "directory": PLAN_DIRECTORY, "answer": ["timeout", 0, ""]}],
+        },
+        {
+            "name": "search_q_long",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY,
+                    "q": "q" * 201,
+                    "answer": {"results": []},
+                }
+            ],
+        },
+        {
+            "name": "search_q_edge",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY,
+                    "q": "é" * 200,
+                    "answer": {"results": []},
+                }
+            ],
+        },
+        {
+            "name": "search_named",
+            "steps": [{"op": "search", "directory": OTHER_DIRECTORY, "answer": {"results": []}}],
+        },
+        {
+            "name": "search_unknown",
+            "steps": [{"op": "search", "directory": "gone.example.org", "answer": {"results": []}}],
+        },
+        {
+            "name": "search_bad_host",
+            "steps": [{"op": "search", "directory": "a..b", "answer": {"results": []}}],
+        },
+        {"name": "search_two_pinned", "steps": [{"op": "search", "answer": {"results": []}}]},
+        {
+            "name": "search_one_pinned",
+            "steps": [{"op": "search", "pinned": "one", "answer": {"results": []}}],
+        },
+        {
+            "name": "search_none_pinned",
+            "steps": [{"op": "search", "pinned": "none", "answer": {"results": []}}],
+        },
+        {
+            "name": "search_not_a_host",
+            "steps": [{"op": "search", "directory": "a b", "answer": {"results": []}}],
+        },
+    ]
+    return cases
+
+
+def knock_lookup_vectors() -> dict[str, Any]:
+    """The knocker's lookups (``KnockService``: ``_ref``, ``inspect`` and
+    ``search``), case by case on a copy of the data-directory fixture."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
+
+    world = _KnockWorld()
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    out = []
+    for case in _knock_cases(world):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                clock = [PLAN_NOW]
+                steps = [_knock_step(world, store, s, clock) for s in case["steps"]]
+            finally:
+                store.close()
+        out.append({"name": case["name"], "steps": steps})
+    return {
+        "context": {
+            "now": PLAN_NOW,
+            "relay": DRAFT_RELAY,
+            "knocker": world.knocker.id,
+            "directories": [
+                {"host": d.host, "keys": [_b64(k) for k in d.keys]}
+                for d in world.plan.drafts.directories
+            ],
+            "listings": {k: _b64(v) for k, v in world.listings.items()},
+            "owner_files": {k: _b64(v) for k, v in world.owner_files.items()},
+            "request_ids": [
+                [_b64(bytes([i]) * 16), knocks_module().knock_request_id(bytes([i]) * 16)]
+                for i in range(4)
+            ],
+            "claims": {
+                d: _claim_ok(d)
+                for d in [
+                    "example.com",
+                    "Example.com",
+                    "example.com.",
+                    "-a.example",
+                    "a",
+                    "xn--bcher-kva.example",
+                ]
+            },
+            "relay_codes": {
+                c: knocks_module().relay_code(c)
+                for c in ["auth_failed", "internal", "bad_request", "made_up", ""]
+            },
+        },
+        "cases": out,
+    }
+
+
+def knocks_module() -> Any:
+    from agentconnect.runtime import knocks  # noqa: PLC0415
+
+    return knocks
+
+
+def _claim_ok(domain: str) -> str | None:
+    try:
+        knocks_module()._check_claim(domain)
+    except ApiError as e:
+        return str(e)
+    return None
 
 
 def owner_domain_vectors() -> dict[str, Any]:
@@ -2829,6 +3299,7 @@ def outputs() -> dict[Path, str]:
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
         SCHEDULE_OUT: render(schedule_vectors()),
+        KNOCKS_OUT: render(knock_lookup_vectors()),
         PLANS_OUT: render(plans_vectors()),
         **_round_outputs(),
     }

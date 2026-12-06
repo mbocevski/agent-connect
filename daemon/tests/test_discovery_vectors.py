@@ -34,6 +34,7 @@ def test_the_script_writes_every_discovery_vector_file() -> None:
     assert sorted(p.name for p in gen.outputs()) == [
         "runtime-directory.json",
         "runtime-drafts.json",
+        "runtime-knock-lookups.json",
         "runtime-listing-plans.json",
         "runtime-listing-publish.json",
         "runtime-listing-rounds.json",

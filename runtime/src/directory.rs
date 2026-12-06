@@ -208,6 +208,72 @@ pub fn fetch_listing_request(url: &str, name: &str) -> Result<HttpRequest, Direc
     Ok(request(url, "GET", &format!("/a/{name}.json"), None))
 }
 
+/// The most of a search's answer that is read.
+pub const MAX_SEARCH_BYTES: usize = 640 << 10;
+
+/// A query string's value as `urllib.parse.urlencode` writes it
+/// (`quote_plus`): letters, digits and `_.-~` as they are, a space as `+`,
+/// every other byte of the UTF-8 as `%XX`.
+#[must_use]
+pub fn form_urlencode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => {
+                out.push(char::from(b));
+            }
+            b' ' => out.push('+'),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 15)]));
+            }
+        }
+    }
+    out
+}
+
+/// `GET /search`, with `q` and `skill` when they are given and not empty.
+#[must_use]
+pub fn search_request(url: &str, q: Option<&str>, skill: Option<&str>) -> HttpRequest {
+    let params: Vec<String> = [("q", q), ("skill", skill)]
+        .into_iter()
+        .filter_map(|(k, v)| {
+            v.filter(|v| !v.is_empty())
+                .map(|v| format!("{k}={}", form_urlencode(v)))
+        })
+        .collect();
+    let path = if params.is_empty() {
+        "/search".to_owned()
+    } else {
+        format!("/search?{}", params.join("&"))
+    };
+    request(url, "GET", &path, None)
+}
+
+/// A search's answer: the directory's JSON object, as it gave it.
+///
+/// # Errors
+///
+/// A refusal for any status but 200, and `unreadable` for a body that
+/// isn't `application/json`, isn't a JSON object, or can't be read.
+pub fn search_answer(response: &HttpResponse) -> Result<Map<String, Value>, DirectoryError> {
+    readable(response, MAX_SEARCH_BYTES)?;
+    if response.status != 200 {
+        return Err(refusal(response.status, &response.body));
+    }
+    if media_type(response) != JSON_TYPE {
+        return Err(DirectoryError::new(
+            "unreadable",
+            response.status,
+            "not application/json",
+        ));
+    }
+    json_object(&response.body)
+        .ok_or_else(|| DirectoryError::new("unreadable", response.status, "not a JSON object"))
+}
+
 /// What a publish or withdraw answer says: the directory's JSON object.
 ///
 /// # Errors
@@ -321,6 +387,24 @@ impl<P: PinnedTransport, M: Timer> DirectoryClient<P, M> {
         let request = fetch_listing_request(&self.url, name)?;
         let answer = self.send(request, MAX_LISTING_BYTES).await?;
         listing_answer(&answer).map(<[u8]>::to_vec)
+    }
+
+    /// Search the directory (`GET /search`; [`search_request`],
+    /// [`search_answer`]).
+    ///
+    /// # Errors
+    ///
+    /// [`DirectoryError`]: as [`search_answer`], and as
+    /// [`DirectoryClient::publish`] with no answer.
+    pub async fn search(
+        &self,
+        q: Option<&str>,
+        skill: Option<&str>,
+    ) -> Result<Map<String, Value>, DirectoryError> {
+        let answer = self
+            .send(search_request(&self.url, q, skill), MAX_SEARCH_BYTES)
+            .await?;
+        search_answer(&answer)
     }
 
     async fn send(&self, request: HttpRequest, cap: usize) -> Result<HttpResponse, DirectoryError> {
