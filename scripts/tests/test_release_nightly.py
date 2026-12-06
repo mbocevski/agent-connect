@@ -1336,6 +1336,31 @@ def test_a_manual_run_on_the_release_branch_counts_as_the_push_does(tmp_path: Pa
     assert out.returncode == 0, out.stderr
 
 
+def test_an_older_run_run_again_after_a_newer_one_is_the_latest(tmp_path: Path) -> None:
+    """A re-run keeps the run's creation time and gets a new start time: the
+    attempt made last decides, whichever run it belongs to."""
+    older = ci_run(1, HEAD, "failure", "02T03:00:00") | {"run_started_at": stamp("04T03:00:00")}
+    newer = ci_run(2, HEAD, "success", "03T03:00:00") | {"run_started_at": stamp("03T03:00:00")}
+    out = _ci_check(tmp_path, ci_replies(HEAD, older, newer))
+    assert out.returncode == 1
+    assert "did not succeed (failure)" in out.stderr
+    assert "https://example.test/ci/1" in out.stderr
+    # And the other way: the older run, run again and green, clears a newer failure.
+    older = ci_run(1, HEAD, "success", "02T03:00:00") | {"run_started_at": stamp("04T03:00:00")}
+    newer = ci_run(2, HEAD, "failure", "03T03:00:00") | {"run_started_at": stamp("03T03:00:00")}
+    out = _ci_check(tmp_path, ci_replies(HEAD, older, newer))
+    assert out.returncode == 0, out.stderr
+    assert "https://example.test/ci/1" in out.stdout
+
+
+def test_a_run_with_no_start_time_is_placed_by_when_it_was_made(tmp_path: Path) -> None:
+    first = ci_run(1, HEAD, "success", "02T03:00:00") | {"run_started_at": None}
+    second = ci_run(2, HEAD, "failure", "03T03:00:00")
+    out = _ci_check(tmp_path, ci_replies(HEAD, first, second))
+    assert out.returncode == 1
+    assert "https://example.test/ci/2" in out.stderr
+
+
 def test_the_latest_run_is_the_one_started_last_whatever_its_number(tmp_path: Path) -> None:
     earlier = ci_run(90, HEAD, "success", "02T03:00:00")
     later = ci_run(10, HEAD, "failure", "03T03:00:00")

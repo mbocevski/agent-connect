@@ -10,15 +10,16 @@ run is of another commit and leaves the macOS job out, so this run is where the
 release commit was tested, there too.
 
 Looks at this repository's `ci` runs of <commit> itself on `release/<version>`
-that a push or a manual dispatch started. The latest, by when it was started,
-must have completed successfully, and in it:
+that a push or a manual dispatch started. The latest, by when its newest attempt
+started, must have completed successfully, and in it:
 
 * the required job `ci-ok` succeeded;
 * there is a macOS job (`platforms / test (macos-arm64)`), and every job of
   that name succeeded.
 
-A re-run's result counts: what is judged is the newest attempt of the newest
-run, so a job that failed on its own can be run again. No run, a run still
+A re-run's result counts: what is judged is the attempt made last, of whichever
+run, so a job that failed on its own can be run again, and an older run that is
+run again and fails is not hidden by a newer green one. No run, a run still
 going, a failed or cancelled one, and a list of jobs that can't all be read
 fail: a release ships only what CI passed on.
 
@@ -64,6 +65,13 @@ def gh(path: str) -> Any:
     return json.loads(out.stdout)
 
 
+def started(run: dict[str, Any]) -> datetime:
+    """When the run's newest attempt started. A re-run keeps the run's
+    `created_at` and gets a new `run_started_at`; a run without one is placed
+    by when it was made."""
+    return datetime.fromisoformat(run.get("run_started_at") or run["created_at"])
+
+
 def latest_run(sha: str, branch: str) -> dict[str, Any]:
     """The latest `ci` run of this repository on ``sha``, on ``branch``, that a
     push or a manual dispatch started."""
@@ -79,9 +87,7 @@ def latest_run(sha: str, branch: str) -> dict[str, Any]:
     ]
     if not runs:
         raise GateError(f"no ci run on {sha[:8]} on {branch}")
-    return dict(
-        max(runs, key=lambda run: (datetime.fromisoformat(run["created_at"]), int(run["id"])))
-    )
+    return dict(max(runs, key=lambda run: (started(run), int(run["id"]))))
 
 
 def check(sha: str, version: str) -> str:
