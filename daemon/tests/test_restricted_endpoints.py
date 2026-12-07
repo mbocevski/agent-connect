@@ -207,6 +207,38 @@ async def test_a_tier_group_revealed_after_a_knock_releases_to_the_restricted_ag
     ]
 
 
+async def test_an_event_for_a_group_with_no_row_is_the_humans_only(
+    runtime: tuple[Runtime, Restricted],
+) -> None:
+    """The check fails closed: a group whose row is gone (deleted, or never
+    made) is hidden from the agent and not the restricted tier's, so an event
+    raised for it is in neither sequence and is marked notified at once; an
+    event with no group at all is still the agent's."""
+    rt, _tier = runtime
+    engine = rt._engine
+    gone = "0" * 32
+    assert engine.store.group(gone) is None
+    assert engine.hidden_from_agent(gone)
+    assert not engine.visible_to_restricted(gone)
+    assert not engine.hidden_from_agent(None)
+    await engine.emit(gone, "member_joined", cause="t/gone", identity="ac:v0:x")
+    await engine.emit(None, "relay_connected", cause="t/none")
+    main = (await rt.agent.events(0, None))["events"]
+    assert [e["type"] for e in main] == ["relay_connected"]
+    assert (await AgentApi(engine, restricted=True).events(0, None))["events"] == []
+    assert engine.store.unnotified_groups() == [None]
+    assert not any(e["group_id"] == gone for e in engine.store.unnotified_events())
+
+
+async def test_a_delivery_for_a_group_with_no_row_is_not_held_for_the_agent(
+    runtime: tuple[Runtime, Restricted],
+) -> None:
+    """Hiding the group's events doesn't change what the delivery gate does
+    with a group it has no row for: it isn't held in the inbox."""
+    rt, _tier = runtime
+    assert not rt._engine._gated("0" * 32)
+
+
 async def test_a_tier_group_without_a_restricted_endpoint_holds_its_events(
     tmp_path: Path, rng: random.Random
 ) -> None:
