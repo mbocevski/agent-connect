@@ -148,20 +148,45 @@ impl State {
 
 /// `(T, k)` of a policy whose `freshness` has an interval, else `None`
 /// (none, or an anchored one).
-#[must_use]
-pub fn settings(policy: &Value) -> Option<(i64, i64)> {
-    let f = policy.get("freshness")?.as_object()?;
-    let interval = f.get("interval")?;
-    Some((interval.as_i64()?, f.get("identities")?.as_i64()?))
+///
+/// # Errors
+///
+/// A stored policy whose `freshness` has an `interval` but no whole
+/// `interval` and `identities`: an error, never "no freshness", so a
+/// corrupt policy fails closed.
+pub fn settings(policy: &Value) -> Result<Option<(i64, i64)>> {
+    let Some(f) = policy.get("freshness").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if !f.contains_key("interval") {
+        return Ok(None);
+    }
+    Ok(Some((whole(f, "interval")?, whole(f, "identities")?)))
 }
 
 /// `(anchor group id, n)` of an anchored `freshness`, else `None` (ADR-009,
 /// "Anchored freshness").
-#[must_use]
-pub fn anchor_of(policy: &Value) -> Option<(String, i64)> {
-    let f = policy.get("freshness")?.as_object()?;
-    let anchor = f.get("anchor")?;
-    Some((anchor.as_str()?.to_owned(), f.get("identities")?.as_i64()?))
+///
+/// # Errors
+///
+/// A stored policy whose anchored `freshness` has no whole `identities`
+/// (a policy the core wouldn't sign): an error, never "not anchored", so a
+/// corrupt policy fails closed.
+pub fn anchor_of(policy: &Value) -> Result<Option<(String, i64)>> {
+    let Some(f) = policy.get("freshness").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(anchor) = f.get("anchor") else {
+        return Ok(None);
+    };
+    Ok(Some((py_str(anchor), whole(f, "identities")?)))
+}
+
+/// A whole number of a stored `freshness` (Python's `int()` of it).
+fn whole(f: &serde_json::Map<String, Value>, key: &str) -> Result<i64> {
+    f.get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| StorageError::Backend(format!("corrupt policy: freshness.{key}")))
 }
 
 /// What the rules read from the runtime.
@@ -269,10 +294,15 @@ pub fn counted_of(state: &State, members: &BTreeSet<String>, now: f64) -> BTreeS
 /// The store's.
 pub fn is_stale(host: &dyn FreshRead, group: &GroupRow) -> Result<bool> {
     let active = group.status == "active";
-    if active && anchor_of(&group.policy).is_some() {
+    if active && anchor_of(&group.policy)?.is_some() {
         return Ok(anchor_problem(host, group)?.is_some());
     }
-    let Some((_, k)) = settings(&group.policy).filter(|_| active) else {
+    let cfg = if active {
+        settings(&group.policy)?
+    } else {
+        None
+    };
+    let Some((_, k)) = cfg else {
         return Ok(false);
     };
     let Some(state) = load(host, &group.group_id)? else {
@@ -328,7 +358,7 @@ pub fn instances(host: &dyn FreshRead, group_id: &str) -> Result<BTreeSet<(Strin
 ///
 /// The store's.
 pub fn anchor_problem(host: &dyn FreshRead, group: &GroupRow) -> Result<Option<Value>> {
-    let Some((anchor_id, n)) = anchor_of(&group.policy) else {
+    let Some((anchor_id, n)) = anchor_of(&group.policy)? else {
         return Ok(None);
     };
     let anchor = host
@@ -339,7 +369,7 @@ pub fn anchor_problem(host: &dyn FreshRead, group: &GroupRow) -> Result<Option<V
             json!({"reason": "anchor_missing", "anchor": anchor_id}),
         ));
     };
-    let Some((_, k)) = settings(&anchor.policy) else {
+    let Some((_, k)) = settings(&anchor.policy)? else {
         // No freshness there, or an anchored one: no chains (ADR-009).
         return Ok(Some(
             json!({"reason": "anchor_not_interval", "anchor": anchor_id}),
@@ -390,9 +420,8 @@ pub fn anchor_warning(
         return Err(bad("a group's freshness can't anchor to the group"));
     }
     let group = host.group(&anchor_id)?;
-    if group
-        .as_ref()
-        .is_some_and(|a| anchor_of(&a.policy).is_some())
+    if let Some(held) = &group
+        && anchor_of(&held.policy)?.is_some()
     {
         return Err(bad("the anchor group is itself anchored"));
     }
@@ -401,7 +430,7 @@ pub fn anchor_warning(
             "this instance isn't in the anchor group: the group is stale here".into(),
         ));
     };
-    let Some((_, k)) = settings(&anchor.policy) else {
+    let Some((_, k)) = settings(&anchor.policy)? else {
         return Ok(Some(
             "the anchor group has no freshness: the group is stale until it has".into(),
         ));
@@ -609,7 +638,7 @@ pub async fn on_beacon(
     epoch: i64,
     body: &Json,
 ) -> Result<(), Failure> {
-    let Some((interval, k)) = settings(&group.policy) else {
+    let Some((interval, k)) = settings(&group.policy).map_err(stored)? else {
         return Ok(());
     };
     // The checked body's numbers (SPEC 7.3): a body without them earns
@@ -703,7 +732,7 @@ pub async fn settle(
     state: &mut State,
     now: f64,
 ) -> Result<(), Failure> {
-    let Some((_, k)) = settings(&group.policy) else {
+    let Some((_, k)) = settings(&group.policy).map_err(stored)? else {
         return Ok(());
     };
     let gid = group.group_id.as_str();
@@ -740,7 +769,7 @@ pub async fn settle(
 ///
 /// The store's, or the event's.
 pub async fn tell(host: &dyn FreshHost, group: &GroupRow, state: &State) -> Result<(), Failure> {
-    let Some((_, k)) = settings(&group.policy) else {
+    let Some((_, k)) = settings(&group.policy).map_err(stored)? else {
         return Ok(());
     };
     let gid = group.group_id.as_str();
@@ -925,6 +954,36 @@ mod tests {
             anchor_problem(&h, &anchored).unwrap(),
             Some(json!({"reason": "anchor_missing", "anchor": "a"}))
         );
+    }
+
+    /// A stored policy the core wouldn't sign (an anchor or an interval
+    /// without a whole `identities`) is an error, never "not stale": it
+    /// fails closed. A group that isn't active is never stale, as before.
+    #[test]
+    fn a_corrupt_freshness_fails_closed() {
+        let h = host(false);
+        for policy in [
+            json!({"freshness": {"anchor": "a"}}),
+            json!({"freshness": {"anchor": "a", "identities": "two"}}),
+            json!({"freshness": {"interval": 60}}),
+            json!({"freshness": {"interval": "60", "identities": 1}}),
+        ] {
+            let g = group(policy.clone());
+            assert!(is_stale(&h, &g).is_err(), "{policy}");
+            let body = Json::from(&json!({"epoch": 2, "at": 1_000}));
+            let heard = block(on_beacon(&h, &g, "ac:v0:ann", 2, &body));
+            if policy["freshness"].get("interval").is_some() {
+                assert!(heard.is_err(), "{policy}");
+            } else {
+                // Anchored: no beacon of its own counts, as in the Python.
+                assert!(heard.is_ok() && anchor_of(&g.policy).is_err(), "{policy}");
+            }
+            let mut left = g.clone();
+            left.status = "left".into();
+            assert!(!is_stale(&h, &left).unwrap(), "{policy}");
+        }
+        let anchored = group(json!({"freshness": {"anchor": "a"}}));
+        assert!(anchor_problem(&h, &anchored).is_err());
     }
 
     #[test]
