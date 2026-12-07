@@ -66,6 +66,8 @@ fn tables(tx: &dyn Tx) -> Vec<Rows> {
         "SELECT * FROM transcript_bytes ORDER BY group_id",
         "SELECT * FROM asked_requests ORDER BY group_id, msg_id",
         "SELECT * FROM answered_tasks ORDER BY group_id, task_id",
+        "SELECT * FROM audit ORDER BY seq",
+        "SELECT * FROM audit_suppressed ORDER BY 1, 2, 3",
     ]
     .iter()
     .map(|q| tx.query(q, &[]).unwrap())
@@ -992,4 +994,65 @@ fn a_failed_step_answers_its_own_error_when_its_release_fails_too() {
         .transaction(|tx| tx.query("SELECT key FROM kv WHERE key LIKE 'probe/%'", &[]))
         .unwrap();
     assert!(kept.is_empty(), "{kept:?}");
+}
+
+fn audit_row<'a>(sender: &'a str, decision: &'a str, at: i64) -> AuditRow<'a> {
+    AuditRow {
+        group_id: "g",
+        at,
+        direction: "in",
+        sender,
+        msg_id: "",
+        kind: "a2a.message",
+        size: 0,
+        decision,
+        reason: "why",
+    }
+}
+
+/// An audit row and the trims it makes (a sender's, the group's fairly,
+/// the total) are all or nothing.
+#[test]
+fn an_audit_row_and_its_trims_are_all_or_nothing() {
+    let keep = AuditKeep {
+        total: Some(1),
+        group: Some(1),
+        sender: Some(1),
+    };
+    all_or_nothing(
+        "audit_add",
+        |tx| {
+            for (sender, at) in [("ac:v0:a", 1), ("ac:v0:a", 2), ("ac:v0:b", 3)] {
+                let unbounded = AuditKeep {
+                    total: None,
+                    group: None,
+                    sender: None,
+                };
+                policy::audit_add(tx, &audit_row(sender, "drop", at), unbounded)?;
+            }
+            Ok(())
+        },
+        |tx| policy::audit_add(tx, &audit_row("ac:v0:a", "drop", 4), keep),
+    );
+}
+
+/// A security row past its sender's limit, and the count of the rows its
+/// trim suppressed, are all or nothing too.
+#[test]
+fn a_security_rows_trim_and_its_count_are_all_or_nothing() {
+    let keep = AuditKeep {
+        total: None,
+        group: None,
+        sender: Some(2),
+    };
+    all_or_nothing(
+        "audit_add security",
+        |tx| {
+            for at in 1..=3 {
+                policy::audit_add(tx, &audit_row("ac:v0:a", "auto_approved", at), keep)?;
+            }
+            Ok(())
+        },
+        |tx| policy::audit_add(tx, &audit_row("ac:v0:a", "auto_approved", 4), keep),
+    );
 }
