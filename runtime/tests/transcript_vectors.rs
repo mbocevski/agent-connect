@@ -1,0 +1,140 @@
+//! Contract vector `testdata/runtime-transcript.json`: a group's transcript
+//! is written and trimmed as the Python store does it
+//! (`store::policy::transcript_add`): seeded runs on a copy of the
+//! data-directory fixture whose `transcript` and `transcript_bytes` match the
+//! Python's after every entry, and what the reader answers at the end. The
+//! Python side is `daemon/tests/test_runtime_vectors.py`.
+
+use std::path::{Path, PathBuf};
+
+use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
+use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlValue, Storage as _, Tx};
+use agentconnect_runtime::pyjson::Json;
+use agentconnect_runtime::store::policy::{self, TranscriptKeep, TranscriptRow};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const TABLES: [(&str, &str); 2] = [
+    ("transcript", "SELECT * FROM transcript ORDER BY seq"),
+    (
+        "transcript_bytes",
+        "SELECT * FROM transcript_bytes ORDER BY group_id",
+    ),
+];
+
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(name)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn cell(v: &SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(n) => json!(n),
+        SqlValue::Text(s) => json!(s),
+        other => panic!("a column these tables don't hold: {other:?}"),
+    }
+}
+
+fn tables(tx: &dyn Tx) -> Value {
+    let mut out = serde_json::Map::new();
+    for (table, query) in TABLES {
+        let rows = tx.query(query, &[]).unwrap();
+        out.insert(
+            table.into(),
+            Value::Array(
+                rows.iter()
+                    .map(|r| Value::Array(r.iter().map(cell).collect()))
+                    .collect(),
+            ),
+        );
+    }
+    Value::Object(out)
+}
+
+/// The tables' SHA-256 as the Python takes it: over their compact JSON,
+/// keys sorted (the rows are arrays, so only the table names are keys).
+fn digest(tables: &Value) -> String {
+    let mut names: Vec<&String> = tables.as_object().unwrap().keys().collect();
+    names.sort();
+    let body: Vec<String> = names
+        .iter()
+        .map(|n| format!("{}:{}", json!(n), tables[n.as_str()]))
+        .collect();
+    hex(&Sha256::digest(
+        format!("{{{}}}", body.join(",")).as_bytes(),
+    ))
+}
+
+#[test]
+fn the_transcript_is_the_pythons_after_every_entry() {
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(testdata("runtime-transcript.json")).unwrap(),
+    )
+    .unwrap();
+    let keys = MemoryKeyStore::new();
+    keys.put(
+        DB_KEY,
+        &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+    )
+    .unwrap();
+    for story in v["runs"].as_array().unwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["mls.sqlite3", "daemon.sqlite3"] {
+            std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
+        }
+        let store = DataDir::open(dir.path(), &keys).unwrap().daemon;
+        let l = &story["limits"];
+        let keep = TranscriptKeep {
+            rows: l["max_rows"].as_i64().unwrap(),
+            sender_rows: l["max_sender_rows"].as_i64().unwrap(),
+            group_bytes: l["max_group_bytes"].as_i64().unwrap(),
+            total_bytes: l["max_bytes"].as_i64().unwrap(),
+        };
+        for (i, step) in story["steps"].as_array().unwrap().iter().enumerate() {
+            let c = &step["call"];
+            let s = |k: &str| c[k].as_str().unwrap();
+            let inner = Json::from(&c["inner"]);
+            let row = TranscriptRow {
+                group_id: s("group_id"),
+                at: c["at"].as_i64().unwrap(),
+                direction: s("direction"),
+                sender: s("sender"),
+                msg_id: s("msg_id"),
+                kind: s("kind"),
+                inner: &inner,
+            };
+            let now = store
+                .transaction(|tx| {
+                    policy::transcript_add(tx, &row, keep)?;
+                    Ok(tables(&*tx))
+                })
+                .unwrap();
+            assert_eq!(digest(&now), step["digest"].as_str().unwrap(), "step {i}");
+        }
+        let (end, total, read) = store
+            .transaction(|tx| {
+                let mut read = serde_json::Map::new();
+                for g in ["g", "h", "k", "none"] {
+                    let rows: Vec<Value> = policy::transcript(&*tx, g, 0, 3)?
+                        .iter()
+                        .map(Value::from)
+                        .collect();
+                    read.insert(
+                        g.into(),
+                        json!({"bytes": policy::transcript_bytes(&*tx, Some(g))?, "rows": rows}),
+                    );
+                }
+                Ok((tables(&*tx), policy::transcript_bytes(&*tx, None)?, read))
+            })
+            .unwrap();
+        assert_eq!(end, story["tables"]);
+        assert_eq!(json!(total), story["bytes"]);
+        assert_eq!(Value::Object(read), story["read"]);
+    }
+}

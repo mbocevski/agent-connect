@@ -459,3 +459,232 @@ pub fn transcript_purge(tx: &mut dyn Tx, group_id: &str, before: i64) -> Result<
     tx.execute("DELETE FROM transcript_bytes WHERE bytes <= 0", &[])
         .map(drop)
 }
+
+/// A transcript entry: the whole message, kept while the group has its
+/// transcript on (`Safety.transcribe`'s arguments).
+#[derive(Clone, Copy, Debug)]
+pub struct TranscriptRow<'a> {
+    /// The group.
+    pub group_id: &'a str,
+    /// When, unix seconds.
+    pub at: i64,
+    /// `in` or `out`.
+    pub direction: &'a str,
+    /// Who sent it.
+    pub sender: &'a str,
+    /// The message.
+    pub msg_id: &'a str,
+    /// Its kind.
+    pub kind: &'a str,
+    /// The inner message.
+    pub inner: &'a crate::pyjson::Json,
+}
+
+/// How much of a transcript is kept (`transcript_add`'s limits): a sender's
+/// newest rows in a group, a group's newest rows and bytes, and the bytes
+/// of all groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranscriptKeep {
+    /// A group's rows.
+    pub rows: i64,
+    /// A sender's rows in a group.
+    pub sender_rows: i64,
+    /// A group's bytes.
+    pub group_bytes: i64,
+    /// All groups' bytes.
+    pub total_bytes: i64,
+}
+
+/// Add `delta` to the group's byte total; a total that reaches zero goes.
+fn add_transcript_bytes(tx: &mut dyn Tx, group_id: &str, delta: i64) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO transcript_bytes (group_id, bytes) VALUES (?, ?) \
+         ON CONFLICT(group_id) DO UPDATE SET bytes = bytes + excluded.bytes",
+        &[t(group_id), SqlValue::Integer(delta)],
+    )?;
+    tx.execute("DELETE FROM transcript_bytes WHERE bytes <= 0", &[])
+        .map(drop)
+}
+
+/// Delete the entries matching `filter` beyond the newest `keep`, and take
+/// their bytes off the group's total (`_trim_transcript`).
+fn trim_transcript(
+    tx: &mut dyn Tx,
+    filter: &str,
+    args: &[SqlValue],
+    keep: i64,
+    group_id: &str,
+) -> Result<(), StorageError> {
+    let mut params = args.to_vec();
+    params.push(SqlValue::Integer(keep));
+    let edge = tx.query(
+        &format!("SELECT seq FROM transcript WHERE {filter} ORDER BY seq DESC LIMIT 1 OFFSET ?"),
+        &params,
+    )?;
+    let Some(edge) = edge.first() else {
+        return Ok(());
+    };
+    let mut params = args.to_vec();
+    params.push(SqlValue::Integer(int(&edge[0], "transcript.seq")?));
+    let gone = tx.query(
+        &format!("SELECT COALESCE(SUM(size), 0) FROM transcript WHERE {filter} AND seq <= ?"),
+        &params,
+    )?;
+    let gone = match gone.first() {
+        Some(row) => int(&row[0], "transcript.size")?,
+        None => 0,
+    };
+    tx.execute(
+        &format!("DELETE FROM transcript WHERE {filter} AND seq <= ?"),
+        &params,
+    )?;
+    add_transcript_bytes(tx, group_id, -gone)
+}
+
+/// Delete the group's oldest entry (`_drop_oldest_transcript`); a group with
+/// none left loses its total.
+fn drop_oldest_transcript(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    let rows = tx.query(
+        "SELECT seq, size FROM transcript WHERE group_id = ? ORDER BY seq LIMIT 1",
+        &[t(group_id)],
+    )?;
+    let Some(row) = rows.first() else {
+        return tx
+            .execute(
+                "DELETE FROM transcript_bytes WHERE group_id = ?",
+                &[t(group_id)],
+            )
+            .map(drop);
+    };
+    let (seq, size) = (
+        int(&row[0], "transcript.seq")?,
+        int(&row[1], "transcript.size")?,
+    );
+    tx.execute(
+        "DELETE FROM transcript WHERE seq = ?",
+        &[SqlValue::Integer(seq)],
+    )?;
+    add_transcript_bytes(tx, group_id, -size)
+}
+
+/// The bytes kept in one group's transcript, or in all of them
+/// (`transcript_bytes`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn transcript_bytes(tx: &dyn Tx, group_id: Option<&str>) -> Result<i64, StorageError> {
+    let rows = match group_id {
+        None => tx.query("SELECT COALESCE(SUM(bytes), 0) FROM transcript_bytes", &[])?,
+        Some(g) => tx.query(
+            "SELECT bytes FROM transcript_bytes WHERE group_id = ?",
+            &[t(g)],
+        )?,
+    };
+    rows.first()
+        .map_or(Ok(0), |row| int(&row[0], "transcript_bytes.bytes"))
+}
+
+/// Keep one transcript entry, and trim (`transcript_add`): its sender keeps
+/// its newest `keep.sender_rows` in the group, the group its newest
+/// `keep.rows` and `keep.group_bytes`, and over `keep.total_bytes` for all
+/// groups the group holding the most gives way first, oldest entries first:
+/// one sender can't flush the record of the others. The message is kept as
+/// `json.dumps(inner, sort_keys=True)`, and the byte totals as they change,
+/// never summed over the table.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn transcript_add(
+    tx: &mut dyn Tx,
+    row: &TranscriptRow<'_>,
+    keep: TranscriptKeep,
+) -> Result<(), StorageError> {
+    let text = crate::pyjson::dumps_sorted(row.inner);
+    let size = i64::try_from(text.len()).map_err(|_| bad("transcript.size"))?;
+    let group_id = row.group_id;
+    tx.execute(
+        "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, inner, size) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        &[
+            t(group_id),
+            SqlValue::Integer(row.at),
+            t(row.direction),
+            t(row.sender),
+            t(row.msg_id),
+            t(row.kind),
+            t(&text),
+            SqlValue::Integer(size),
+        ],
+    )?;
+    add_transcript_bytes(tx, group_id, size)?;
+    trim_transcript(
+        tx,
+        "group_id = ? AND sender = ?",
+        &[t(group_id), t(row.sender)],
+        keep.sender_rows,
+        group_id,
+    )?;
+    trim_transcript(tx, "group_id = ?", &[t(group_id)], keep.rows, group_id)?;
+    while transcript_bytes(tx, Some(group_id))? > keep.group_bytes {
+        drop_oldest_transcript(tx, group_id)?;
+    }
+    while transcript_bytes(tx, None)? > keep.total_bytes {
+        let biggest = tx.query(
+            "SELECT group_id FROM transcript_bytes ORDER BY bytes DESC, group_id LIMIT 1",
+            &[],
+        )?;
+        let Some(biggest) = biggest.first() else {
+            break;
+        };
+        drop_oldest_transcript(tx, &text_of(&biggest[0])?)?;
+    }
+    Ok(())
+}
+
+fn text_of(v: &SqlValue) -> Result<String, StorageError> {
+    text(v, "transcript_bytes.group_id")
+}
+
+/// The group's transcript after `after`, up to `limit` entries, oldest
+/// first (`transcript`): each entry's columns, and its message.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn transcript(
+    tx: &dyn Tx,
+    group_id: &str,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<crate::pyjson::Json>, StorageError> {
+    use crate::pyjson::Json;
+    let rows = tx.query(
+        "SELECT seq, group_id, at, direction, sender, msg_id, kind, inner FROM transcript \
+         WHERE group_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+        &[
+            t(group_id),
+            SqlValue::Integer(after),
+            SqlValue::Integer(limit),
+        ],
+    )?;
+    rows.iter()
+        .map(|r| {
+            let inner = crate::pyjson::loads(text(&r[7], "transcript.inner")?.as_bytes(), 64)
+                .map_err(|_| bad("transcript.inner"))?;
+            let n = |i: usize, what| int(&r[i], what).map(|n| Json::Number(n.into()));
+            let s = |i: usize, what| text(&r[i], what).map(Json::String);
+            Ok(Json::Object(vec![
+                ("seq".into(), n(0, "transcript.seq")?),
+                ("group_id".into(), s(1, "transcript.group_id")?),
+                ("at".into(), n(2, "transcript.at")?),
+                ("direction".into(), s(3, "transcript.direction")?),
+                ("sender".into(), s(4, "transcript.sender")?),
+                ("msg_id".into(), s(5, "transcript.msg_id")?),
+                ("kind".into(), s(6, "transcript.kind")?),
+                ("inner".into(), inner),
+            ]))
+        })
+        .collect()
+}

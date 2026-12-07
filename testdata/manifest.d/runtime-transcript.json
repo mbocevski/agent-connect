@@ -1,0 +1,5 @@
+{
+  "description": "A group's transcript as the Python store writes and trims it (Store.transcript_add, transcript_bytes and transcript): seeded runs of transcript_add on a copy of testdata/data-dir/daemon.sqlite3 with small limits, so that each trim fires (a sender's rows, a group's rows, a group's bytes, all groups' bytes), each call with a digest of transcript and transcript_bytes after it, the tables in full at the end, and what the reader answers. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/transcript.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/transcript_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
