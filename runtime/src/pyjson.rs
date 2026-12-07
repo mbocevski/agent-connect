@@ -215,6 +215,33 @@ pub fn dumps(value: &Json) -> String {
     out
 }
 
+/// `value` with every object's members sorted by key, at every depth: the
+/// value `json.dumps(value, sort_keys=True)` writes. The sort is explicit, so
+/// it doesn't rest on how a `serde_json` map orders its keys (sorted, unless
+/// the `preserve_order` feature is on). Keys compare by code point, which is
+/// the order of their UTF-8 bytes.
+#[must_use]
+pub fn sorted(value: &Json) -> Json {
+    match value {
+        Json::Array(items) => Json::Array(items.iter().map(sorted).collect()),
+        Json::Object(members) => {
+            let mut members: Vec<(String, Json)> = members
+                .iter()
+                .map(|(k, v)| (k.clone(), sorted(v)))
+                .collect();
+            members.sort_by(|a, b| a.0.cmp(&b.0));
+            Json::Object(members)
+        }
+        other => other.clone(),
+    }
+}
+
+/// [`sorted`] of a `serde_json` value, whatever order its maps hold.
+#[must_use]
+pub fn sorted_value(value: &Value) -> Json {
+    sorted(&Json::from(value))
+}
+
 /// `json.dumps(value, sort_keys=True)`: every object's keys by code point,
 /// which is the order of their UTF-8 bytes.
 #[must_use]
@@ -347,6 +374,35 @@ fn string(s: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    /// The sort is explicit: an unsorted `Json` comes out sorted at every
+    /// depth, whatever order a `serde_json` map would hold its keys in, and a
+    /// `serde_json` value goes through the same sort.
+    #[test]
+    fn sorted_sorts_explicitly_at_every_depth() {
+        let unsorted = loads(
+            br#"{"b": 1, "a": [{"d": 1, "c": {"z": 0, "y": 1}}, 2]}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(
+            dumps(&sorted(&unsorted)),
+            r#"{"a": [{"c": {"y": 1, "z": 0}, "d": 1}, 2], "b": 1}"#
+        );
+        // The same text `dumps_sorted` writes.
+        assert_eq!(dumps(&sorted(&unsorted)), dumps_sorted(&unsorted));
+        // Code points, not locale or case: bytes of the UTF-8.
+        let mixed = loads(br#"{"b": 1, "B": 2, "\u00e9": 3, "a": 4}"#, 64).unwrap();
+        assert_eq!(
+            dumps(&sorted(&mixed)),
+            r#"{"B": 2, "a": 4, "b": 1, "\u00e9": 3}"#
+        );
+        let value = serde_json::json!({"b": 1, "a": {"d": 1, "c": 2}});
+        assert_eq!(
+            dumps(&sorted_value(&value)),
+            r#"{"a": {"c": 2, "d": 1}, "b": 1}"#
+        );
+    }
+
     use super::*;
 
     fn dumped(text: &str) -> String {

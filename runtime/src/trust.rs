@@ -853,18 +853,7 @@ pub fn widens(before: &Value, after: &Value, spec: &KindSpec) -> bool {
 /// `value` with every object's members sorted by key, at every depth
 /// (`sort_keys=True`).
 pub(crate) fn sorted(value: &Json) -> Json {
-    match value {
-        Json::Array(items) => Json::Array(items.iter().map(sorted).collect()),
-        Json::Object(members) => {
-            let mut members: Vec<(String, Json)> = members
-                .iter()
-                .map(|(k, v)| (k.clone(), sorted(v)))
-                .collect();
-            members.sort_by(|a, b| a.0.cmp(&b.0));
-            Json::Object(members)
-        }
-        other => other.clone(),
-    }
+    pyjson::sorted(value)
 }
 
 /// `json.dumps(value, sort_keys=True, separators=(",", ":"))`: the

@@ -31,18 +31,10 @@ fn ordered_cases() -> Vec<Json> {
         .collect()
 }
 
-/// `value` with its objects' keys sorted, as `serde_json` holds them.
+/// `value` with its objects' keys sorted: explicitly, not as a `serde_json`
+/// map holds them.
 fn sorted(value: &Value) -> Json {
-    match value {
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Number(n) => Json::Number(n.clone()),
-        Value::String(s) => Json::String(s.clone()),
-        Value::Array(items) => Json::Array(items.iter().map(sorted).collect()),
-        Value::Object(map) => {
-            Json::Object(map.iter().map(|(k, v)| (k.clone(), sorted(v))).collect())
-        }
-    }
+    pyjson::sorted_value(value)
 }
 
 #[test]

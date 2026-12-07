@@ -12,7 +12,6 @@ use agentconnect_runtime::inbound::{Failure, Kind};
 use agentconnect_runtime::make::{Made, Making, TaskFacts, make};
 use agentconnect_runtime::policy::{Decision, Inbound, Verdict};
 use agentconnect_runtime::pyjson::{self, Json};
-use agentconnect_runtime::schemas;
 use serde_json::{Map, Value};
 
 #[path = "common/log_hygiene.rs"]
@@ -191,24 +190,6 @@ impl Making for Runtime<'_> {
     }
 }
 
-/// Whether a schema reshapes this message's body (its keys then come in
-/// sorted order).
-fn reshaped(plaintext: &str) -> bool {
-    let Ok(Value::Object(inner)) = serde_json::from_str::<Value>(plaintext) else {
-        return false;
-    };
-    let kind = inner
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let empty = Map::new();
-    let body = inner
-        .get("body")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
-    schemas::normalize(kind, body).is_some_and(|shaped| &shaped != body)
-}
-
 #[test]
 fn messages_are_made_into_the_pythons_deliveries() {
     log_hygiene::capture();
@@ -216,7 +197,6 @@ fn messages_are_made_into_the_pythons_deliveries() {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() > 400);
-    let mut reshaped_seen = 0;
     for case in cases {
         let rt = Runtime {
             a: &case["answers"],
@@ -256,17 +236,10 @@ fn messages_are_made_into_the_pythons_deliveries() {
         assert_eq!(decision.reason, want["reason"].as_str().unwrap(), "{case}");
         assert_eq!(kind, want["kind"].as_str().unwrap(), "{case}");
         assert_eq!(hop, want["hop"].as_u64(), "{case}");
+        // The delivery's text, byte for byte: a reshaped body's keys come in
+        // the order the Python schema lays them out, not sorted.
         let text = delivery.as_ref().map(pyjson::dumps);
-        let wanted = want["delivery"].as_str();
-        if text.as_deref() != wanted && reshaped(plaintext) {
-            // Same keys and values; a reshaped body's keys in sorted order.
-            let parse = |t: &str| serde_json::from_str::<Value>(t).unwrap();
-            assert_eq!(text.as_deref().map(parse), wanted.map(parse), "{case}");
-            reshaped_seen += 1;
-        } else {
-            assert_eq!(text.as_deref(), wanted, "{case}");
-        }
+        assert_eq!(text.as_deref(), want["delivery"].as_str(), "{case}");
     }
-    assert!(reshaped_seen > 0, "a reshaped body is among the cases");
     log_hygiene::check(&v, &["message_dropped"]);
 }

@@ -232,12 +232,13 @@ pub fn draft(body: &Map<String, Value>, ctx: DraftContext<'_>) -> Result<Draft, 
              `agentconnect status` shows",
         ));
     }
-    // A map's keys come sorted, as Python's sorted() gives them.
-    let extra: Vec<&str> = card
+    // Sorted by code point, as Python's sorted() gives them.
+    let mut extra: Vec<&str> = card
         .keys()
         .map(String::as_str)
         .filter(|k| !CONTENT_FIELDS.contains(k))
         .collect();
+    extra.sort_unstable();
     if !extra.is_empty() {
         return Err(ApiError::new(
             400,

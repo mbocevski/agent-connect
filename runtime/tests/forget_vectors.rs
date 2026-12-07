@@ -67,7 +67,8 @@ fn cell(v: &SqlValue) -> Value {
 fn the_hop_memory_rows_go_as_the_pythons_do() {
     let v = vectors();
     let tables = v["tables"].as_object().unwrap();
-    let names: Vec<&str> = tables.keys().map(String::as_str).collect();
+    let mut names: Vec<&str> = tables.keys().map(String::as_str).collect();
+    names.sort_unstable();
     let mut ours = HOP_MEMORY_TABLES.to_vec();
     ours.sort_unstable();
     assert_eq!(names, ours, "the same tables");

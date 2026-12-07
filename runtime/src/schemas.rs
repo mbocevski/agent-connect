@@ -652,10 +652,13 @@ fn received_order(received: Option<&Json>, normalized: &Value) -> Json {
                     out.push((key.clone(), received_order(Some(item), value)));
                 }
             }
-            for (key, value) in map {
-                if !out.iter().any(|(k, _)| k == key) {
-                    out.push((key.clone(), sorted(value)));
-                }
+            let mut rest: Vec<(&String, &Value)> = map
+                .iter()
+                .filter(|(key, _)| !out.iter().any(|(k, _)| k == *key))
+                .collect();
+            rest.sort_by(|a, b| a.0.cmp(b.0));
+            for (key, value) in rest {
+                out.push((key.clone(), sorted(value)));
             }
             Json::Object(out)
         }
@@ -670,19 +673,11 @@ fn received_order(received: Option<&Json>, normalized: &Value) -> Json {
     }
 }
 
-/// `value` as a [`Json`], its objects' keys sorted (as `serde_json` holds
-/// them): for values the schema made, not received.
+/// `value` as a [`Json`], its objects' keys sorted (explicitly: not as a
+/// `serde_json` map happens to hold them): for values the schema made, not
+/// received.
 fn sorted(value: &Value) -> Json {
-    match value {
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Number(n) => Json::Number(n.clone()),
-        Value::String(s) => Json::String(s.clone()),
-        Value::Array(items) => Json::Array(items.iter().map(sorted).collect()),
-        Value::Object(map) => {
-            Json::Object(map.iter().map(|(k, v)| (k.clone(), sorted(v))).collect())
-        }
-    }
+    crate::pyjson::sorted_value(value)
 }
 
 /// Whether `kind` has a schema: a control, an Agent Card or a task
