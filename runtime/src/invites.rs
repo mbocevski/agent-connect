@@ -37,11 +37,6 @@ pub const CREATOR_KEY: &str = "group_creator";
 /// The failpoint just after the relay registered an invite.
 pub const AFTER_REGISTER: &str = "invite.after_register";
 
-/// The route's `403 human_only`, for a call only the human may make.
-fn human_only(message: &str) -> GroupError {
-    GroupError::Refused(ApiError::new(403, "human_only", message))
-}
-
 fn refused(code: &str, message: impl Into<String>) -> GroupError {
     GroupError::Refused(ApiError::new(status_for(code), code, message))
 }
@@ -216,9 +211,36 @@ pub trait InviteApiHost: InviteHost {
     fn enqueue_frame(&self, payload: Json) -> Result<(), GroupError>;
 }
 
-/// What a new invite is (`create_invite`'s arguments). `replica`,
-/// `pinned_only`, `no_fallback` and `or_introduced` are the human's to set:
-/// [`create_invite`] refuses them without a [`Human`].
+/// An invite an agent may ask for (`AgentApi.create_invite`): a plain one,
+/// with none of the human's flags. It has no field for them, so no agent
+/// route can ask for a replica or `--pinned-only` invite:
+///
+/// ```compile_fail,E0560
+/// use agentconnect_runtime::invites::AgentInvite;
+///
+/// let _ = AgentInvite {
+///     group_id: String::new(),
+///     ttl_secs: 600,
+///     max_uses: 1,
+///     inviter_name: None,
+///     replica: true,
+/// };
+/// ```
+#[derive(Clone, Debug)]
+pub struct AgentInvite {
+    /// The group.
+    pub group_id: String,
+    /// How long it stays open, in seconds.
+    pub ttl_secs: u64,
+    /// How many joins it allows.
+    pub max_uses: i64,
+    /// The inviter's name in its metadata, else the configured one.
+    pub inviter_name: Option<String>,
+}
+
+/// Any invite (`create_invite`'s arguments): the human's, through
+/// [`create_invite_as_human`], which alone sets `replica`, `pinned_only`,
+/// `no_fallback` and `or_introduced`.
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // the Python's keyword flags
 pub struct CreateInvite {
@@ -433,19 +455,45 @@ fn check_reserve<H: InviteApiHost + ?Sized>(host: &H, max_uses: i64) -> Result<(
     Ok(())
 }
 
-/// The human's flags need the human (the route's checks): a
-/// `--pinned-only` invite's, then a replica's.
-fn check_human(new: &CreateInvite, human: Option<&Human<'_>>) -> Result<(), GroupError> {
-    if human.is_some() {
-        return Ok(());
-    }
-    if new.pinned_only || new.no_fallback || new.or_introduced {
-        return Err(human_only("a --pinned-only invite needs the human token"));
-    }
-    if new.replica {
-        return Err(human_only("a replica invite needs the human token"));
-    }
-    Ok(())
+/// Create and register an agent's invite (`AgentApi.create_invite`): a
+/// plain one, as [`create_invite_as_human`] creates any.
+///
+/// # Errors
+///
+/// As [`create_invite_as_human`].
+pub async fn create_invite<H: InviteApiHost + ?Sized>(
+    host: &H,
+    new: &AgentInvite,
+) -> Result<Created, GroupError> {
+    let plain = CreateInvite {
+        group_id: new.group_id.clone(),
+        ttl_secs: new.ttl_secs,
+        max_uses: new.max_uses,
+        inviter_name: new.inviter_name.clone(),
+        replica: false,
+        instance: None,
+        pinned_only: false,
+        no_fallback: false,
+        or_introduced: false,
+    };
+    create(host, &plain).await
+}
+
+/// Create and register any invite, for the human (`human`, the route's
+/// human token): a replica one for another instance of this identity, or a
+/// `--pinned-only` one a standing rule approves, among them.
+///
+/// # Errors
+///
+/// [`GroupError::Refused`] for a request the group, the policy or the
+/// relay refuses; [`GroupError::Failed`] otherwise, also for a call inside
+/// an open transaction.
+pub async fn create_invite_as_human<H: InviteApiHost + ?Sized>(
+    host: &H,
+    new: &CreateInvite,
+    _human: &Human<'_>,
+) -> Result<Created, GroupError> {
+    create(host, new).await
 }
 
 /// Create and register an invite (`create_invite`). The row is recorded
@@ -454,21 +502,15 @@ fn check_human(new: &CreateInvite, human: Option<&Human<'_>>) -> Result<(), Grou
 /// secret ([`abandon_unregistered_invites`]). The secret stays local; only
 /// public metadata goes to the relay.
 ///
-/// A replica or `--pinned-only` invite is the human's (`human`, the
-/// route's `403 human_only`): an agent can't mint an invite for another
-/// instance of its identity, or one a standing rule approves.
-///
 /// # Errors
 ///
 /// [`GroupError::Refused`] for a request the group, the policy or the
-/// relay refuses, or a human-only one without the human; [`GroupError::Failed`]
-/// otherwise, also for a call inside an open transaction.
-pub async fn create_invite<H: InviteApiHost + ?Sized>(
+/// relay refuses; [`GroupError::Failed`] otherwise, also for a call inside
+/// an open transaction.
+async fn create<H: InviteApiHost + ?Sized>(
     host: &H,
     new: &CreateInvite,
-    human: Option<&Human<'_>>,
 ) -> Result<Created, GroupError> {
-    check_human(new, human)?;
     check_instance_pin(host, new.instance.as_deref(), new.replica)?;
     let group = active_group(host, &new.group_id)?;
     check_pinned_only(host, &group, new)?;
@@ -752,25 +794,45 @@ fn roster_of(stored: Option<&str>) -> Result<Vec<String>, GroupError> {
 }
 
 /// Send the JoinRequest; the Welcome is processed when it arrives
-/// (`accept_invite`). With `rejoin` (a group id), this join rejoins that
-/// group, and its Welcome must be that group, by the creator recorded for
-/// it. A rejoin replaces what the daemon holds of a group (SPEC §9.1): the
-/// human's decision (`human`), never the agent's.
+/// (`accept_invite`). It joins a new group: a Welcome for a group this
+/// daemon knows is refused.
 ///
 /// # Errors
 ///
-/// As [`inspect_invite`]; `human_only`, `invite_not_open`,
-/// `not_rejoinable`, `rejoin_unverifiable` or `bad_request`; the store's.
+/// As [`inspect_invite`]; `invite_not_open` or `bad_request`; the store's.
 pub async fn accept_invite<H: InviteApiHost + ?Sized>(
     host: &H,
     url: &str,
     display_name: Option<&str>,
-    rejoin: Option<&str>,
-    human: Option<&Human<'_>>,
 ) -> Result<Json, GroupError> {
-    if rejoin.is_some() && human.is_none() {
-        return Err(human_only("a rejoin needs the human token"));
-    }
+    accept(host, url, display_name, None).await
+}
+
+/// Send a JoinRequest that rejoins `group_id` (`accept_invite` with
+/// `rejoin`): a group this instance was removed from, left or is out of
+/// sync with (SPEC §8, §9.1). Its Welcome must be that group, by the
+/// creator recorded for it. It replaces what the daemon holds of the
+/// group, so it is the human's decision (`human`), never the agent's.
+///
+/// # Errors
+///
+/// As [`accept_invite`]; `not_rejoinable` or `rejoin_unverifiable`.
+pub async fn rejoin_by_invite<H: InviteApiHost + ?Sized>(
+    host: &H,
+    url: &str,
+    display_name: Option<&str>,
+    group_id: &str,
+    _human: &Human<'_>,
+) -> Result<Json, GroupError> {
+    accept(host, url, display_name, Some(group_id)).await
+}
+
+async fn accept<H: InviteApiHost + ?Sized>(
+    host: &H,
+    url: &str,
+    display_name: Option<&str>,
+    rejoin: Option<&str>,
+) -> Result<Json, GroupError> {
     let target = rejoin.map(|g| rejoin_target(host, g)).transpose()?;
     let link = link(host, url)?;
     let info = inspect_invite(host, url).await?;

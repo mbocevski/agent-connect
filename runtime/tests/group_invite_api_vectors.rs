@@ -14,8 +14,8 @@ use agentconnect_core::invite::{Invite, InviteSecret};
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::groups::{GroupError, InviteHost, Revoked};
 use agentconnect_runtime::invites::{
-    CreateInvite, InviteApiHost, abandon_unregistered_invites, accept_invite, create_invite,
-    inspect_invite, revoke_invite,
+    AgentInvite, CreateInvite, InviteApiHost, abandon_unregistered_invites, accept_invite,
+    create_invite, create_invite_as_human, inspect_invite, rejoin_by_invite, revoke_invite,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::relay::RelayError;
@@ -500,7 +500,7 @@ fn run(host: &Host<'_>) -> Value {
                 or_introduced: n["or_introduced"].as_bool().unwrap(),
             };
             ended(
-                block_on(create_invite(host, &new, Some(&human()))),
+                block_on(create_invite_as_human(host, &new, &human())),
                 |c| json!({"url": c.url.as_str(), "invite_id": c.invite_id, "expires_at": c.expires_at}),
             )
         }
@@ -512,16 +512,16 @@ fn run(host: &Host<'_>) -> Value {
             block_on(inspect_invite(host, case["url"].as_str().unwrap())),
             |j| to_value(&j),
         ),
-        "accept" => ended(
-            block_on(accept_invite(
-                host,
-                case["url"].as_str().unwrap(),
-                case["display_name"].as_str(),
-                case["rejoin"].as_str(),
-                Some(&human()),
-            )),
-            |j| to_value(&j),
-        ),
+        "accept" => {
+            let url = case["url"].as_str().unwrap();
+            let name = case["display_name"].as_str();
+            // A rejoin is the human's; a plain join the agent's.
+            let accepted = match case["rejoin"].as_str() {
+                Some(group) => block_on(rejoin_by_invite(host, url, name, group, &human())),
+                None => block_on(accept_invite(host, url, name)),
+            };
+            ended(accepted, |j| to_value(&j))
+        }
         op => panic!("unknown op {op}"),
     }
 }
@@ -671,83 +671,36 @@ fn an_invite_whose_expiry_the_store_cant_hold_isnt_registered() {
 }
 
 #[test]
-fn an_agent_cant_make_the_humans_invites_or_rejoins() {
-    // Without the human's proof, a replica or --pinned-only invite, and a
-    // rejoin, are refused before anything is read or written.
+fn an_agents_invite_is_a_plain_one() {
+    // The agent's entry has no field for the human's flags (the
+    // compile_fail doctest on `AgentInvite`): what it registers is the
+    // plain invite the human's entry registers without them.
     let cases = cases();
-    let ok = |op: &str, rejoin: bool| {
-        cases
-            .iter()
-            .find(|c| {
-                c["case"]["op"] == op
-                    && c["ended"].get("ok").is_some()
-                    && (op != "accept" || c["case"]["rejoin"].is_null() != rejoin)
-            })
-            .unwrap()
-    };
-    let create = &ok("create", false)["case"];
-    let plain = CreateInvite {
+    let c = cases
+        .iter()
+        .find(|c| {
+            c["case"]["op"] == "create"
+                && c["ended"].get("ok").is_some()
+                && c["case"]["new"]["inviter_name"] == "Ann"
+        })
+        .unwrap();
+    let case = &c["case"];
+    let n = &case["new"];
+    let agent = host(case);
+    let new = AgentInvite {
         group_id: GROUP.into(),
-        ttl_secs: 600,
-        max_uses: 1,
-        inviter_name: None,
-        replica: false,
-        instance: None,
-        pinned_only: false,
-        no_fallback: false,
-        or_introduced: false,
+        ttl_secs: n["ttl_secs"].as_u64().unwrap(),
+        max_uses: n["max_uses"].as_i64().unwrap(),
+        inviter_name: Some("Ann".into()),
     };
-    let pinned = "a --pinned-only invite needs the human token";
-    let flagged = |f: fn(&mut CreateInvite)| {
-        let mut new = plain.clone();
-        f(&mut new);
-        new
-    };
-    for (new, why) in [
-        (
-            flagged(|n| n.replica = true),
-            "a replica invite needs the human token",
+    assert!(block_on(create_invite(&agent, &new)).is_ok());
+    let calls = agent.calls.lock().unwrap();
+    let added = calls.iter().find(|c| c.starts_with("add_invite:")).unwrap();
+    assert!(
+        added.ends_with(
+            ":instance=None:no_fallback=False:or_introduced=False:pinned_only=False:\
+             replica=False:status=registering"
         ),
-        (flagged(|n| n.pinned_only = true), pinned),
-        (flagged(|n| n.no_fallback = true), pinned),
-        (flagged(|n| n.or_introduced = true), pinned),
-        (
-            flagged(|n| {
-                n.replica = true;
-                n.pinned_only = true;
-            }),
-            pinned,
-        ),
-    ] {
-        let host = host(create);
-        let ended = ended(block_on(create_invite(&host, &new, None)), |_| Value::Null);
-        assert_eq!(ended, json!({"refused": [403, "human_only", why]}));
-        assert_eq!(*host.calls.lock().unwrap(), Vec::<String>::new());
-    }
-    // A plain invite is the agent's too.
-    assert!(block_on(create_invite(&host(create), &plain, None)).is_ok());
-
-    let rejoin = &ok("accept", true)["case"];
-    let refused = host(rejoin);
-    let url = rejoin["url"].as_str().unwrap();
-    let ended = ended(
-        block_on(accept_invite(
-            &refused,
-            url,
-            None,
-            rejoin["rejoin"].as_str(),
-            None,
-        )),
-        |_| Value::Null,
+        "{added}"
     );
-    assert_eq!(
-        ended,
-        json!({"refused": [403, "human_only", "a rejoin needs the human token"]})
-    );
-    assert_eq!(*refused.calls.lock().unwrap(), Vec::<String>::new());
-    // A join that rejoins nothing is the agent's.
-    let join = &ok("accept", false)["case"];
-    let name = join["display_name"].as_str();
-    let url = join["url"].as_str().unwrap();
-    assert!(block_on(accept_invite(&host(join), url, name, None, None)).is_ok());
 }
