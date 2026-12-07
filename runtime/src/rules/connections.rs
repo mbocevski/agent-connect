@@ -1,0 +1,851 @@
+//! The connections the standing rules made (ADR-007 Decisions 1, 5, 6 and
+//! 8), as `RuleService` keeps them: recording a rule's approval for the
+//! human, ending a connection (its peer removed, sends held until it is),
+//! when connections end under their lifetime, and the list the human reads.
+//!
+//! What lives in other parts of the runtime (the members, the approvals and
+//! knocks, the outbox, the audit, events, introductions and the tier) is
+//! asked of a [`ConnectionsHost`]; the rules' own tables are
+//! [`crate::store::trust`]'s.
+//!
+//! `testdata/runtime-rule-connections.json` holds the Python service's
+//! answers and calls (`scripts/gen_connections_vectors.py`);
+//! `tests/rule_connections_vectors.rs` checks this module against them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::platform::{StorageError, Tx};
+use crate::pyjson::Json;
+use crate::store::trust::{self as store, AutoConnection};
+use crate::trust::{INTRODUCTION_ANCHOR, OWNER_DOMAIN, PINNED, identity_fingerprint, lifetime};
+
+/// A member of a group, as the runtime's store keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// Its identity.
+    pub identity: String,
+    /// Whether the human verified it (SAS).
+    pub verified: bool,
+    /// Its instances in the group.
+    pub instances: Vec<Instance>,
+}
+
+/// An instance of a member, or one leaving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance {
+    /// Its id (hex).
+    pub instance_id: String,
+    /// Its mailbox, if known.
+    pub mailbox_id: Option<String>,
+}
+
+/// An instance a commit removed, or that left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leaf {
+    /// Its identity.
+    pub identity: String,
+    /// The instance.
+    pub instance: Instance,
+}
+
+/// A join request's approval, as the store keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinApproval {
+    /// `pending`, `approving`, `approved`, `expired` and so on.
+    pub status: String,
+    /// The instance it approved, if known.
+    pub instance_id: Option<String>,
+    /// The invite it was for.
+    pub invite_id: Option<String>,
+}
+
+/// An audit row (`Safety.audit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Audit {
+    /// The group, or `""`.
+    pub group_id: String,
+    /// `in` or `out`.
+    pub direction: String,
+    /// Who it came from.
+    pub sender: String,
+    /// The message or request.
+    pub msg_id: String,
+    /// What it was.
+    pub kind: String,
+    /// Its size in bytes.
+    pub size: i64,
+    /// What was decided.
+    pub decision: String,
+    /// Why.
+    pub reason: String,
+}
+
+/// What the connection paths ask of the rest of the runtime. Each method
+/// that takes a transaction runs in it; the others run on their own.
+pub trait ConnectionsHost: Sync {
+    /// The clock, in unix seconds.
+    fn now(&self) -> i64;
+
+    /// Run `f` as one transaction of the store.
+    ///
+    /// # Errors
+    ///
+    /// What `f` returned, or the store's.
+    fn transaction(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError>;
+
+    /// The group's members (`Store.members`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn members(&self, tx: &dyn Tx, group_id: &str) -> Result<Vec<Member>, StorageError>;
+
+    /// A join request's approval (`Store.approval`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn approval(&self, tx: &dyn Tx, request_id: &str)
+    -> Result<Option<JoinApproval>, StorageError>;
+
+    /// Set a join approval's status (`Store.set_approval_status`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn set_approval_status(
+        &self,
+        tx: &mut dyn Tx,
+        request_id: &str,
+        status: &str,
+    ) -> Result<(), StorageError>;
+
+    /// Fail the Add queued for a join request (`Store.fail_queued_add`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn fail_queued_add(&self, tx: &mut dyn Tx, request_id: &str) -> Result<(), StorageError>;
+
+    /// The mailbox a knock came from, kept with its request
+    /// (`Store.knock_request(...)["mailbox_id"]`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn knock_mailbox(&self, tx: &dyn Tx, request_id: &str) -> Result<Option<String>, StorageError>;
+
+    /// The commits queued in the outbox: each one's group and intent
+    /// (`Store.outbox()`, its `commit` rows).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn queued_commits(&self, tx: &dyn Tx) -> Result<Vec<(String, Json)>, StorageError>;
+
+    /// Queue a commit for `group_id` (`Engine._enqueue("commit", ...)`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn enqueue_commit(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        intent: &Json,
+    ) -> Result<(), StorageError>;
+
+    /// Drop what `identity`'s instances (`held`; `None`: all of them) sent to
+    /// the group that still waits (`Engine.drop_pending_from`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn drop_pending_from(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        identity: &str,
+        held: Option<&BTreeSet<String>>,
+    ) -> Result<(), StorageError>;
+
+    /// A hold on the group ended: what it kept back goes now
+    /// (`Engine.card_after_hold`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn card_after_hold(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError>;
+
+    /// Write an audit row (`Safety.audit`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn audit(&self, tx: &mut dyn Tx, entry: &Audit) -> Result<(), StorageError>;
+
+    /// Record a human event in the transaction (`RuleService._told`): the
+    /// event to notify once it commits, or `None` when a batch carries it.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn told(
+        &self,
+        tx: &mut dyn Tx,
+        kind: &str,
+        cause: &str,
+        data: &Json,
+    ) -> Result<Option<Json>, StorageError>;
+
+    /// Hand recorded events to the events worker (`Engine._notify_soon`).
+    fn notify_soon(&self, events: Vec<Json>);
+
+    /// What the removed instances introduced is void
+    /// (`Introductions.void_instances`, ADR-007 Decision 5).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn void_instances(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        leaves: &[Leaf],
+    ) -> Result<(), StorageError>;
+
+    /// The connection lifetime of the group's restricted tier, if it has one
+    /// (`Engine.tier_limits(...)["lifetime_secs"]`, ADR-007 Decision 6).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn tier_lifetime(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError>;
+
+    /// A knock's approval is withdrawn before its Add: its group goes
+    /// (`Knocks.add_failed`). Runs on its own.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn add_failed(&self, request_id: &str, reason: &str) -> Result<(), StorageError>;
+
+    /// How long the audit is kept, in days (`Safety.audit_retention_days`).
+    fn audit_retention_days(&self) -> i64;
+}
+
+fn backend(e: impl std::fmt::Display) -> StorageError {
+    StorageError::Backend(e.to_string())
+}
+
+/// `f` in a transaction of its own, and what it returned.
+fn in_tx<R>(
+    h: &dyn ConnectionsHost,
+    mut f: impl FnMut(&mut dyn Tx) -> Result<R, StorageError>,
+) -> Result<R, StorageError> {
+    let mut out = None;
+    h.transaction(&mut |tx| {
+        out = Some(f(tx)?);
+        Ok(())
+    })?;
+    out.ok_or_else(|| backend("the transaction ran nothing"))
+}
+
+fn text(s: &str) -> Json {
+    Json::String(s.to_owned())
+}
+
+fn opt_text(s: Option<&str>) -> Json {
+    s.map_or(Json::Null, text)
+}
+
+fn number(n: i64) -> Json {
+    Json::Number(n.into())
+}
+
+fn opt_number(n: Option<i64>) -> Json {
+    n.map_or(Json::Null, number)
+}
+
+fn object(members: Vec<(&str, Json)>) -> Json {
+    Json::Object(
+        members
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
+fn fingerprint(identity: &str) -> Result<String, StorageError> {
+    identity_fingerprint(identity).map_err(|e| backend(format!("{identity}: {e}")))
+}
+
+/// The instances an ending connection holds back (`auto_instances`), or
+/// `None` when they aren't known: then it holds the whole identity. A value
+/// that isn't a list of strings is the store's failure, never "none".
+fn auto_instances(c: &AutoConnection) -> Result<Option<BTreeSet<String>>, StorageError> {
+    let Some(raw) = c.instances.as_deref().filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    let items: Vec<String> = serde_json::from_str(raw)
+        .map_err(|e| backend(format!("auto_connections.instances: {e}")))?;
+    Ok(Some(items.into_iter().collect()))
+}
+
+/// Which instances of the peer a connection brought in (`_owns`).
+enum Owns {
+    /// An ending connection's recorded instances.
+    Recorded(BTreeSet<String>),
+    /// A join's approved instance.
+    Instance(String),
+    /// The instance a knock added: its mailbox.
+    Mailbox(String),
+}
+
+impl Owns {
+    fn holds(&self, i: &Instance) -> bool {
+        match self {
+            Owns::Recorded(ids) => ids.contains(&i.instance_id),
+            Owns::Instance(id) => &i.instance_id == id,
+            Owns::Mailbox(m) => i.mailbox_id.as_deref() == Some(m.as_str()),
+        }
+    }
+}
+
+/// The join approval's instance, if it names one.
+fn approved_instance(
+    h: &dyn ConnectionsHost,
+    tx: &dyn Tx,
+    request_id: &str,
+) -> Result<Option<String>, StorageError> {
+    Ok(h.approval(tx, request_id)?
+        .and_then(|a| a.instance_id)
+        .filter(|i| !i.is_empty()))
+}
+
+/// `_owns`: `None` when the daemon doesn't know which instances the
+/// connection brought in. Never one of the identity's instances a human
+/// approved.
+fn owns(
+    h: &dyn ConnectionsHost,
+    tx: &dyn Tx,
+    c: &AutoConnection,
+) -> Result<Option<Owns>, StorageError> {
+    if c.ending.is_some()
+        && let Some(recorded) = auto_instances(c)?
+    {
+        return Ok(Some(Owns::Recorded(recorded)));
+    }
+    if c.via == "join" {
+        return Ok(approved_instance(h, tx, &c.request_id)?.map(Owns::Instance));
+    }
+    let mailbox = match &c.mailbox_id {
+        Some(m) => Some(m.clone()),
+        // A connection made before the column: its knock row.
+        None => h.knock_mailbox(tx, &c.request_id)?,
+    };
+    Ok(mailbox.filter(|m| !m.is_empty()).map(Owns::Mailbox))
+}
+
+/// `_instances`: the peer's instances the connection brought in.
+fn instances(
+    h: &dyn ConnectionsHost,
+    tx: &dyn Tx,
+    c: &AutoConnection,
+) -> Result<Vec<String>, StorageError> {
+    if c.ending.is_some()
+        && let Some(recorded) = auto_instances(c)?
+    {
+        return Ok(recorded.into_iter().collect());
+    }
+    if c.via == "join" {
+        return Ok(approved_instance(h, tx, &c.request_id)?
+            .into_iter()
+            .collect());
+    }
+    let owns = owns(h, tx, c)?;
+    let members = h.members(tx, &c.group_id)?;
+    let member = members.iter().find(|m| m.identity == c.identity);
+    let (Some(owns), Some(member)) = (owns, member) else {
+        return Ok(Vec::new());
+    };
+    Ok(member
+        .instances
+        .iter()
+        .filter(|i| owns.holds(i))
+        .map(|i| i.instance_id.clone())
+        .collect())
+}
+
+/// Stop a connection's delivery both ways, in the caller's transaction, and
+/// queue the removal of the instances it brought in (`_end_now`, ADR-007
+/// Decision 8). Sends to the group stay refused until that lands; if it
+/// fails for good, the human hears so ([`removal_failed`]) and they stay
+/// refused. `all_instances`: the identity as a whole, instances the human
+/// approved included (the human's choice, after a warning).
+///
+/// # Errors
+///
+/// The store's, or a corrupt connection row's.
+pub fn end_now(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    connection: &AutoConnection,
+    reason: &str,
+    all_instances: bool,
+) -> Result<(), StorageError> {
+    let (group_id, identity) = (connection.group_id.as_str(), connection.identity.as_str());
+    let brought = instances(h, tx, connection)?;
+    let held: Option<BTreeSet<String>> = if all_instances || brought.is_empty() {
+        None
+    } else {
+        Some(brought.iter().cloned().collect())
+    };
+    if connection.ending.is_none() {
+        // The hold is on the instances the connection brought in, not on
+        // the identity's others the human approved.
+        let kept: Vec<String> = held.iter().flatten().cloned().collect();
+        store::set_ending(tx, group_id, identity, reason, Some(&kept))?;
+    } else if all_instances {
+        store::set_instances(tx, group_id, identity, None)?;
+    }
+    // What those instances sent before, still waiting for the agent's
+    // adapter (or held for verification), stops here too.
+    h.drop_pending_from(tx, group_id, identity, held.as_ref())?;
+    let removal = if all_instances {
+        object(vec![("type", text("remove")), ("identity", text(identity))])
+    } else {
+        object(vec![
+            ("type", text("remove_instances")),
+            ("identity", text(identity)),
+            (
+                "instances",
+                Json::Array(brought.iter().map(|i| text(i)).collect()),
+            ),
+        ])
+    };
+    if brought.is_empty() && !all_instances {
+        // Nothing known to remove: the human hears it (and can revoke with
+        // all_instances), and sends stay refused until they act.
+        return removal_failed(h, tx, group_id, identity, "no_instance");
+    }
+    let wanted = Value::from(&removal);
+    let queued = h
+        .queued_commits(tx)?
+        .iter()
+        .any(|(group, intent)| group == group_id && Value::from(intent) == wanted);
+    if !queued {
+        h.enqueue_commit(tx, group_id, &removal)?;
+    }
+    Ok(())
+}
+
+/// A removal that ends a connection failed for good: the member is still
+/// there, so sends to the group stay refused, and the human hears it
+/// (`auto_connection_end_failed`, `removal_failed`). Revoking it again
+/// queues the removal again.
+///
+/// # Errors
+///
+/// The store's.
+pub fn removal_failed(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    code: &str,
+) -> Result<(), StorageError> {
+    let autos = store::autos(tx, group_id)?;
+    let Some(auto) = autos.get(identity) else {
+        return Ok(());
+    };
+    if auto.ended_at.is_some() || auto.ending.is_none() {
+        return Ok(());
+    }
+    let data = object(vec![
+        ("rule", text(&auto.rule)),
+        ("group_id", text(group_id)),
+        ("identity", text(identity)),
+        ("code", text(code)),
+    ]);
+    let cause = format!("auto/{group_id}/{identity}/end_failed/{}", h.now());
+    let events = h.told(tx, "auto_connection_end_failed", &cause, &data)?;
+    h.notify_soon(events.into_iter().collect());
+    Ok(())
+}
+
+/// A join a rule approved whose lifetime passed before its Add: the
+/// approval expires, which gives the invite's use back, and the connection
+/// ends. The queued Add then builds nothing (`withdraw_join`). In the
+/// caller's transaction: a rule's removal withdraws its joins in its own,
+/// so both commit together or not at all.
+///
+/// # Errors
+///
+/// The store's.
+pub fn withdraw_join(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    request_id: &str,
+) -> Result<(), StorageError> {
+    if let Some(approval) = h.approval(tx, request_id)?
+        && matches!(approval.status.as_str(), "pending" | "approving")
+    {
+        h.set_approval_status(tx, request_id, "expired")?;
+    }
+    store::end_auto(tx, group_id, identity, h.now())?;
+    h.fail_queued_add(tx, request_id)
+}
+
+/// What the human wrote about a connection's peer: the label of the pin
+/// that covers it, for the `pinned` rule (`detail`). Shown to the human
+/// only.
+///
+/// # Errors
+///
+/// The store's, or an identity that isn't one.
+pub fn detail(tx: &dyn Tx, rule: &str, identity: &str) -> Result<Option<String>, StorageError> {
+    if rule != PINNED.name {
+        return Ok(None);
+    }
+    let Some(row) = store::rule(tx, rule)? else {
+        return Ok(None);
+    };
+    let fingerprint = fingerprint(identity)?;
+    let Some(Json::Array(entries)) = row.fields.get("entries") else {
+        return Ok(None);
+    };
+    for entry in entries {
+        let is =
+            |key: &str, want: &str| matches!(entry.get(key), Some(Json::String(v)) if v == want);
+        if is("identity", identity) || is("fingerprint", &fingerprint) {
+            return Ok(match entry.get("label") {
+                None | Some(Json::Null) => None,
+                Some(Json::String(label)) => Some(label.clone()),
+                Some(other) => Some(Value::from(other).to_string()),
+            });
+        }
+    }
+    Ok(None)
+}
+
+/// What the human reads next to the anchor (`_detail`, never the agent's to
+/// see: ADR-007 Decision 2): the owner domain whose file vouched, the
+/// introducer, or the label of the pin that covers the peer.
+fn connection_detail(tx: &dyn Tx, c: &AutoConnection) -> Result<Option<String>, StorageError> {
+    if let Some(domain) = &c.owner_domain
+        && c.anchor == OWNER_DOMAIN.anchor
+    {
+        return Ok(Some(format!("owner domain {domain}")));
+    }
+    if let Some(introducer) = &c.introducer
+        && c.anchor == INTRODUCTION_ANCHOR
+    {
+        return Ok(Some(format!("introduced by {}", fingerprint(introducer)?)));
+    }
+    detail(tx, &c.rule, &c.identity)
+}
+
+/// The connection lifetime of rule `rule` (`_lifetime`), if it has one.
+fn rule_lifetime(tx: &dyn Tx, rule: &str) -> Result<Option<i64>, StorageError> {
+    let Some(row) = store::rule(tx, rule)? else {
+        return Ok(None);
+    };
+    let caps = Value::from(&row.caps);
+    // Caps or a lifetime the store wouldn't write are its failure, never
+    // "none": that would keep the rule's connections open for good. A
+    // lifetime is read as Python's `int()` reads it ([`lifetime`]).
+    if !caps.is_object() {
+        return Err(backend(format!("rule {rule}: caps that aren't an object")));
+    }
+    let row = serde_json::json!({"caps": caps, "profile": row.profile});
+    lifetime(Some(&row)).map_err(|e| backend(format!("rule {rule}: {e}")))
+}
+
+/// A rule's approval, for the human: `auto_approved` and an audit row
+/// (`approved`, ADR-007 Decision 8). Neither carries a name or a note. Call
+/// it in the transaction that recorded the connection; it returns the
+/// event to notify once that commits.
+///
+/// # Errors
+///
+/// The store's.
+pub fn approved(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    source: &str,
+    request_id: &str,
+) -> Result<Vec<Json>, StorageError> {
+    let autos = store::autos(tx, group_id)?;
+    let Some(auto) = autos.into_values().find(|c| c.request_id == request_id) else {
+        return Ok(Vec::new());
+    };
+    h.audit(
+        tx,
+        &Audit {
+            group_id: if source == "join" {
+                group_id.to_owned()
+            } else {
+                String::new()
+            },
+            direction: "in".to_owned(),
+            sender: auto.identity.clone(),
+            msg_id: request_id.to_owned(),
+            kind: source.to_owned(),
+            size: 0,
+            decision: "auto_approved".to_owned(),
+            reason: auto.anchor.clone(),
+        },
+    )?;
+    let data = object(vec![
+        ("rule", text(&auto.rule)),
+        ("anchor", text(&auto.anchor)),
+        ("source", text(source)),
+        ("request_id", text(request_id)),
+        ("group_id", text(group_id)),
+        ("identity", text(&auto.identity)),
+        ("fingerprint", text(&fingerprint(&auto.identity)?)),
+        ("detail", opt_text(connection_detail(tx, &auto)?.as_deref())),
+        ("expires_at", opt_number(auto.expires_at)),
+    ]);
+    let cause = format!("auto/{group_id}/{}/{request_id}/approved", auto.identity);
+    Ok(h.told(tx, "auto_approved", &cause, &data)?
+        .into_iter()
+        .collect())
+}
+
+/// End a live connection a rule made, and tell the human why
+/// (`auto_connection_ended`, `connection_ended`). Nothing, if it had ended
+/// already. In the caller's transaction; returns the event to notify.
+///
+/// # Errors
+///
+/// The store's.
+pub fn connection_ended(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    reason: &str,
+) -> Result<Vec<Json>, StorageError> {
+    let Some(auto) = store::autos(tx, group_id)?.remove(identity) else {
+        return Ok(Vec::new());
+    };
+    if !store::end_auto(tx, group_id, identity, h.now())? {
+        return Ok(Vec::new());
+    }
+    // One the human revoked, or ended with its rule, ended for that reason.
+    let why = auto.ending.as_deref().unwrap_or(reason);
+    // Its hold may be the last in the group: what it kept back goes now.
+    h.card_after_hold(tx, group_id)?;
+    let data = object(vec![
+        ("rule", text(&auto.rule)),
+        ("group_id", text(group_id)),
+        ("identity", text(identity)),
+        ("reason", text(why)),
+    ]);
+    let cause = format!("auto/{group_id}/{identity}/{}/ended", auto.approved_at);
+    Ok(h.told(tx, "auto_connection_ended", &cause, &data)?
+        .into_iter()
+        .collect())
+}
+
+/// Instances a commit removed (or that left) while their identity stays a
+/// member: a connection ends once every instance it brought in is gone
+/// (`instances_gone`; the identity leaving altogether is
+/// [`connection_ended`] by `member_gone`). In the caller's transaction.
+///
+/// # Errors
+///
+/// The store's.
+pub fn instances_gone(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    leaves: &[Leaf],
+) -> Result<Vec<Json>, StorageError> {
+    // What the removed instances introduced is void (ADR-007 Decision 5).
+    h.void_instances(tx, group_id, leaves)?;
+    let members: BTreeMap<String, Member> = h
+        .members(tx, group_id)?
+        .into_iter()
+        .map(|m| (m.identity.clone(), m))
+        .collect();
+    let autos = store::autos(tx, group_id)?;
+    let gone: BTreeSet<&str> = leaves.iter().map(|l| l.identity.as_str()).collect();
+    let mut events = Vec::new();
+    for identity in gone {
+        let (Some(connection), Some(member)) = (autos.get(identity), members.get(identity)) else {
+            continue;
+        };
+        if connection.ended_at.is_some() {
+            continue;
+        }
+        let Some(owns) = owns(h, tx, connection)? else {
+            continue;
+        };
+        let mine = leaves
+            .iter()
+            .any(|l| l.identity == identity && owns.holds(&l.instance));
+        if mine && !member.instances.iter().any(|i| owns.holds(i)) {
+            events.extend(connection_ended(h, tx, group_id, identity, "left")?);
+        }
+    }
+    Ok(events)
+}
+
+/// When a connection rule `rule` approves now ends under its lifetime
+/// (`expiry`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn expiry(tx: &dyn Tx, rule: &str, now: i64) -> Result<Option<i64>, StorageError> {
+    // Saturating: an end past `i64::MAX` is never, as the Python's (whose
+    // integers don't overflow) is never due.
+    Ok(rule_lifetime(tx, rule)?.map(|l| now.saturating_add(l)))
+}
+
+/// When a connection ends (`ends_at`): its own lifetime from its approval,
+/// or the rule's lifetime now if that is shorter, and within its restricted
+/// tier's (ADR-007 Decision 6). A lowered lifetime shortens live
+/// connections; a raised one, or a rule removed, doesn't lengthen them
+/// (ADR-007 Decisions 1 and 7).
+///
+/// # Errors
+///
+/// The store's.
+pub fn ends_at(
+    h: &dyn ConnectionsHost,
+    tx: &dyn Tx,
+    c: &AutoConnection,
+) -> Result<Option<i64>, StorageError> {
+    let mut ends: Vec<i64> = c.expires_at.into_iter().collect();
+    if let Some(l) = rule_lifetime(tx, &c.rule)? {
+        ends.push(c.approved_at.saturating_add(l));
+    }
+    if let Some(t) = h.tier_lifetime(tx, &c.group_id)? {
+        ends.push(c.approved_at.saturating_add(t));
+    }
+    Ok(ends.into_iter().min())
+}
+
+/// When the next connection a rule made ends, if one does (`next_end`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn next_end(h: &dyn ConnectionsHost) -> Result<Option<i64>, StorageError> {
+    in_tx(h, |tx| {
+        let mut next = None;
+        for c in store::open_autos(tx)? {
+            if c.ending.is_none()
+                && let Some(e) = ends_at(h, tx, &c)?
+            {
+                next = Some(next.map_or(e, |n: i64| n.min(e)));
+            }
+        }
+        Ok(next)
+    })
+}
+
+/// Remove the peers whose connection's lifetime has passed, verified or not
+/// (`end_due`): the removal tells both sides what any removal tells them. A
+/// member's connection ends as a revoked one does; a knock not added yet has
+/// its approval withdrawn; a join not added yet is withdrawn
+/// ([`withdraw_join`]).
+///
+/// # Errors
+///
+/// The store's.
+pub fn end_due(h: &dyn ConnectionsHost) -> Result<(), StorageError> {
+    let now = h.now();
+    for c in in_tx(h, |tx| store::open_autos(tx))? {
+        let ends = in_tx(h, |tx| ends_at(h, tx, &c))?;
+        if ends.is_none_or(|e| now < e) || c.ending.is_some() {
+            continue; // one ending already has its removal queued
+        }
+        let member = in_tx(h, |tx| {
+            Ok(h.members(tx, &c.group_id)?
+                .iter()
+                .any(|m| m.identity == c.identity))
+        })?;
+        if member {
+            h.transaction(&mut |tx| end_now(h, tx, &c, "lifetime", false))?;
+        } else if c.via == "knock" {
+            // Not added yet: the approval is withdrawn, its group goes.
+            h.add_failed(&c.request_id, "lifetime")?;
+        } else {
+            h.transaction(&mut |tx| withdraw_join(h, tx, &c.group_id, &c.identity, &c.request_id))?;
+        }
+    }
+    Ok(())
+}
+
+/// The connections rules made, live or ended within the audit retention,
+/// for the human's `approvals list` (`automatic`, ADR-007 Decision 8).
+///
+/// # Errors
+///
+/// The store's.
+pub fn automatic(h: &dyn ConnectionsHost) -> Result<Vec<Json>, StorageError> {
+    let retention = h.audit_retention_days() * 86_400;
+    let now = h.now();
+    in_tx(h, |tx| {
+        let mut out = Vec::new();
+        for c in store::automatic(tx, now - retention)? {
+            let member = h
+                .members(tx, &c.group_id)?
+                .into_iter()
+                .find(|m| m.identity == c.identity);
+            let state = if c.ended_at.is_some() {
+                "ended"
+            } else if c.ending.as_deref().is_some_and(|e| !e.is_empty()) {
+                "ending"
+            } else if member.is_some_and(|m| m.verified) {
+                "verified"
+            } else {
+                "auto"
+            };
+            let mut entry = vec![
+                ("request_id", text(&c.request_id)),
+                ("source", text(&c.via)),
+                ("rule", text(&c.rule)),
+                ("anchor", text(&c.anchor)),
+                ("detail", opt_text(connection_detail(tx, &c)?.as_deref())),
+                ("introducer", opt_text(c.introducer.as_deref())),
+                ("group_id", text(&c.group_id)),
+                ("identity", text(&c.identity)),
+                ("fingerprint", text(&fingerprint(&c.identity)?)),
+                (
+                    "display_name",
+                    text(c.display_name.as_deref().unwrap_or("")),
+                ),
+                ("note", opt_text(c.note.as_deref())),
+                ("display_name_verified", Json::Bool(false)),
+                ("approved_at", number(c.approved_at)),
+                ("expires_at", opt_number(ends_at(h, tx, &c)?)),
+                ("state", text(state)),
+            ];
+            if let Some(directory) = &c.directory {
+                entry.push((
+                    "listing",
+                    object(vec![
+                        ("directory", text(directory)),
+                        ("name", opt_text(c.name.as_deref())),
+                    ]),
+                ));
+            }
+            out.push(object(entry));
+        }
+        Ok(out)
+    })
+}
