@@ -222,3 +222,145 @@ fn a_budget_the_store_fails_to_take_holds_nothing_and_stops() {
     );
     assert!(asked.lock().unwrap().is_empty());
 }
+
+fn received(group_id: &str, text: &str) -> Inbound {
+    let Value::Object(inner) = json!({
+        "v": 0,
+        "kind": "a2a.message",
+        "origin": "agent",
+        "body": {"parts": [{"kind": "text", "text": text}]},
+    }) else {
+        unreachable!()
+    };
+    Inbound {
+        group_id: group_id.into(),
+        sender: "ac:v0:peer".into(),
+        instance: "i1".into(),
+        inner,
+        size: 40,
+        owner: None,
+        hop: 0,
+        max_turns: 20,
+        addressed: true,
+        replayed: false,
+        card_changed: false,
+        card_problem: String::new(),
+        requested: false,
+        progress: false,
+        trigger: false,
+        admitted: false,
+    }
+}
+
+/// A safety policy whose tier budgets are spent in `g-spent`, counting
+/// how often they are asked.
+fn counting(asked: Arc<Mutex<usize>>) -> Safety {
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+    Safety::new(
+        Settings::default(),
+        clock,
+        Box::new(|_| Ok(Map::new())),
+        Box::new(|_| None),
+        Box::new(|_| None),
+        Box::new(move |m| {
+            *asked.lock().unwrap() += 1;
+            Ok(m.group_id() != "g-spent")
+        }),
+    )
+}
+
+#[test]
+fn a_message_claiming_it_was_admitted_is_still_budgeted() {
+    let s = counting(Arc::default());
+    let mut m = received("g-spent", "hi");
+    m.admitted = true;
+    let d = s.inbound(&m, "d1", None, &mut || false).unwrap();
+    assert_eq!(
+        (d.verdict, d.reason.as_str()),
+        (Verdict::Drop, "tier_budget")
+    );
+}
+
+fn token(s: &Safety, m: &Inbound) -> Admitted {
+    token_for(s, m, "d1")
+}
+
+fn token_for(s: &Safety, m: &Inbound, delivery: &str) -> Admitted {
+    let Admission::Admitted(token) = s.admit(m, delivery, &mut || false).unwrap() else {
+        panic!("admitted");
+    };
+    token
+}
+
+#[test]
+fn another_messages_admission_admits_nothing() {
+    let counted = Arc::new(Mutex::new(0));
+    let s = counting(counted.clone());
+    // Another group's message, spent: refused despite the token.
+    let t = token(&s, &received("g", "hi"));
+    let d = s
+        .inbound(&received("g-spent", "hi"), "d1", Some(t), &mut || false)
+        .unwrap();
+    assert_eq!(
+        (d.verdict, d.reason.as_str()),
+        (Verdict::Drop, "tier_budget")
+    );
+    // The same group's, other content: budgeted again.
+    let t = token(&s, &received("g", "hi"));
+    s.inbound(&received("g", "another"), "d1", Some(t), &mut || false)
+        .unwrap();
+    assert_eq!(*counted.lock().unwrap(), 4);
+}
+
+#[test]
+fn each_delivery_of_an_identical_message_is_budgeted() {
+    // One admission covers one delivery: of fifty deliveries of the same
+    // inner message, each one delivered was admitted, and budgeted, on its
+    // own, and the sender's rate refuses the rest as it would without
+    // tokens.
+    let counted = Arc::new(Mutex::new(0));
+    let s = counting(counted.clone());
+    let m = received("g", "hi");
+    let mut delivered = 0;
+    for n in 0..50 {
+        let delivery = format!("d{n}");
+        let Admission::Admitted(t) = s.admit(&m, &delivery, &mut || false).unwrap() else {
+            continue;
+        };
+        let d = s.inbound(&m, &delivery, Some(t), &mut || false).unwrap();
+        if d.verdict == Verdict::Deliver {
+            delivered += 1;
+        }
+    }
+    assert!(delivered < 50, "the rate still applies");
+    assert_eq!(*counted.lock().unwrap(), delivered);
+}
+
+#[test]
+fn a_token_holds_for_its_own_delivery_only() {
+    // The same message delivered again (another msg id) is budgeted again,
+    // even if a token made for the first delivery is handed in.
+    let counted = Arc::new(Mutex::new(0));
+    let s = counting(counted.clone());
+    let m = received("g", "hi");
+    let t = token_for(&s, &m, "d1");
+    s.inbound(&m, "d2", Some(t), &mut || false).unwrap();
+    assert_eq!(*counted.lock().unwrap(), 2);
+}
+
+#[test]
+fn its_own_admission_counts_a_message_once() {
+    let counted = Arc::new(Mutex::new(0));
+    let s = counting(counted.clone());
+    let m = received("g", "hi");
+    let t = token(&s, &m);
+    let d = s.inbound(&m, "d1", Some(t), &mut || false).unwrap();
+    assert_eq!(d.verdict, Verdict::Deliver);
+    assert_eq!(*counted.lock().unwrap(), 1);
+    // A refused one gets no token.
+    assert!(matches!(
+        s.admit(&received("g-spent", "hi"), "d1", &mut || false)
+            .unwrap(),
+        Admission::Refused(d) if d.reason == "tier_budget"
+    ));
+}
