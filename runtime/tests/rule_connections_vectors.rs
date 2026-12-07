@@ -784,3 +784,23 @@ fn an_approval_whose_audit_fails_tells_no_one() {
         "the audit was asked for"
     );
 }
+
+/// A rule whose fields aren't its kind's shape (an empty pin list) fails
+/// the list of rules that still match a connection, as the Python's
+/// `match` raises on it: never a rule left out of what the human is told.
+#[test]
+fn a_rule_whose_fields_arent_its_kinds_shape_fails_the_still_matching_list() {
+    let (_dir, h) = lifetime_host("{}");
+    *h.calls.lock().unwrap() = [json!(["introduction_candidates", ["ac:v0:x", 1000], []])].into();
+    let got = h
+        .store
+        .transaction(|tx| {
+            let c = trust::autos(tx, "g")?.remove("ac:v0:x").unwrap();
+            Ok(revoke::still_matching(&h, tx, &c))
+        })
+        .unwrap();
+    assert!(
+        matches!(&got, Err(StorageError::Backend(why)) if why == "unreadable rule fields"),
+        "{got:?}"
+    );
+}
