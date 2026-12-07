@@ -299,7 +299,8 @@ pub fn record_answered(
     .map(drop)
 }
 
-/// This instance sent an update of `task_id` (`touch_task`): while it runs,
+/// This instance sent an update of `task_id` (`touch_task`), both rows or
+/// neither: while it runs,
 /// it and the request it answers outlive [`super::inbox::forget_hops`], so
 /// its requester stays known however long it runs (SPEC 7.2).
 ///
@@ -313,18 +314,20 @@ pub fn touch_task(
     now: i64,
 ) -> Result<(), StorageError> {
     let args = [i(now), t(group_id), t(task_id)];
-    tx.execute(
-        "UPDATE asked_requests SET at = ? WHERE ended = 0 AND (group_id, msg_id) IN \
+    super::savepoint(tx, |tx| {
+        tx.execute(
+            "UPDATE asked_requests SET at = ? WHERE ended = 0 AND (group_id, msg_id) IN \
          (SELECT group_id, msg_id FROM answered_tasks WHERE group_id = ? AND task_id = ?)",
-        &args,
-    )?;
-    tx.execute(
-        "UPDATE answered_tasks SET at = ? WHERE group_id = ? AND task_id = ? AND EXISTS \
+            &args,
+        )?;
+        tx.execute(
+            "UPDATE answered_tasks SET at = ? WHERE group_id = ? AND task_id = ? AND EXISTS \
          (SELECT 1 FROM asked_requests r WHERE r.group_id = answered_tasks.group_id \
          AND r.msg_id = answered_tasks.msg_id AND r.ended = 0)",
-        &args,
-    )
-    .map(drop)
+            &args,
+        )
+        .map(drop)
+    })
 }
 
 /// Remember a request this instance received that asked it, who sent it,
@@ -406,7 +409,7 @@ pub fn answer_triggers(
 }
 
 /// This instance sent an update of `task_id` answering the received request
-/// `msg_id` (`answered_asked`): the first task answering it becomes its
+/// `msg_id` (`answered_asked`), all or nothing: the first task answering it becomes its
 /// task, and a `state` that triggers the requester ([`answer_triggers`]) is
 /// used; a terminal one ends the task.
 ///
@@ -414,6 +417,20 @@ pub fn answer_triggers(
 ///
 /// [`StorageError::Backend`].
 pub fn answered_asked(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    msg_id: &str,
+    task_id: &str,
+    state: Option<&str>,
+    terminal: bool,
+) -> Result<(), StorageError> {
+    super::savepoint(tx, |tx| {
+        answer(tx, group_id, msg_id, task_id, state, terminal)
+    })
+}
+
+/// [`answered_asked`]'s writes, in its savepoint.
+fn answer(
     tx: &mut dyn Tx,
     group_id: &str,
     msg_id: &str,

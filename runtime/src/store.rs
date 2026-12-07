@@ -72,6 +72,33 @@ fn opt_json(v: &SqlValue, what: &str) -> Result<Option<Value>, StorageError> {
     }
 }
 
+/// Run `f`'s writes in the caller's transaction as one step: a savepoint
+/// that is released when `f` succeeds, and rolled back (then released) when
+/// it fails, so a helper that writes more than once is all or nothing even
+/// when the caller goes on and commits.
+///
+/// # Errors
+///
+/// What `f` returned, or [`StorageError::Backend`].
+pub fn savepoint<R>(
+    tx: &mut dyn Tx,
+    f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+) -> Result<R, StorageError> {
+    tx.execute("SAVEPOINT store_step", &[])?;
+    match f(tx) {
+        Ok(r) => {
+            tx.execute("RELEASE store_step", &[])?;
+            Ok(r)
+        }
+        Err(e) => {
+            // Back to where the step began; the caller's own writes stay.
+            tx.execute("ROLLBACK TO store_step", &[])?;
+            tx.execute("RELEASE store_step", &[])?;
+            Err(e)
+        }
+    }
+}
+
 fn t(s: &str) -> SqlValue {
     SqlValue::Text(s.to_owned())
 }
