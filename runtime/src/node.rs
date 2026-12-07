@@ -39,6 +39,7 @@ mod route;
 mod send;
 #[cfg(test)]
 mod test_support;
+mod tier;
 pub use send::Queued;
 mod tx;
 
