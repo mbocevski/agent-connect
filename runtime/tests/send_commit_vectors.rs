@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use agentconnect_core::encoding::b64;
+use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::commit::{
     Built, CommitHost, CoreError, Discard, NotBuilt, Refusal, run_commit,
 };
@@ -95,6 +95,9 @@ struct Host<'a> {
     kv: Mutex<BTreeMap<String, String>>,
     ids: Mutex<u32>,
     scheduler: Mutex<Scheduler>,
+    /// The bytes of the last commit sent to the relay: a discard must be of
+    /// these very bytes.
+    sent: Mutex<Option<Vec<u8>>>,
 }
 
 fn ready<'a, T: Send + 'a>(t: T) -> BoxFuture<'a, T> {
@@ -292,7 +295,14 @@ impl CommitHost for Host<'_> {
         self.call(format!("discard_pending_commit:{group_id}"));
     }
 
-    fn discard_pending_unless_merged(&self, group_id: &str, _commit: &[u8]) -> Discard {
+    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard {
+        // Only the commit the relay refused, checked and discarded as the
+        // same bytes.
+        assert_eq!(
+            self.sent.lock().unwrap().as_deref(),
+            Some(commit),
+            "the discard is of the bytes sent"
+        );
         // A merge landing between the check before and this discard.
         if self.case["merges_before_discard"]
             .as_bool()
@@ -362,6 +372,14 @@ impl CommitHost for Host<'_> {
             "request:{}:{msg_id}:{answer}",
             pyjson::dumps(&frame)
         ));
+        // A Welcome goes out only once its commit was taken, so the last
+        // send before a discard is the commit's.
+        if frame.get("t") == Some(&Json::String("send".into()))
+            && let Some(env) = frame.get("env")
+            && let Some(Json::String(ct)) = env.get("ct")
+        {
+            *self.sent.lock().unwrap() = b64_decode(ct, "ct").ok();
+        }
         ready(Ok(if answer == "ok" {
             Ok(())
         } else {
@@ -568,6 +586,7 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             kv: Mutex::new(kv),
             ids: Mutex::new(0),
             scheduler: Mutex::new(scheduler),
+            sent: Mutex::default(),
         };
         let row = OutboxRow {
             seq: 1,
@@ -689,6 +708,7 @@ fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
         kv: Mutex::new(kv),
         ids: Mutex::new(0),
         scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+        sent: Mutex::default(),
     };
     let row = OutboxRow {
         seq: 1,
@@ -832,6 +852,7 @@ fn a_refused_commit_whose_stored_bytes_cant_be_read_stops() {
         kv: Mutex::new(kv),
         ids: Mutex::new(0),
         scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+        sent: Mutex::default(),
     };
     let row = OutboxRow {
         seq: 1,
