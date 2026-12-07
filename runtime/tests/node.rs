@@ -1386,7 +1386,7 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
     let waits = |result: Result<(), Failure>, owner: &str| {
         let failure = result.unwrap_err();
         assert_eq!(failure.kind, Kind::WaitsUnbounded, "{owner}");
-        assert_eq!(failure.reason, "not_ported");
+        assert_eq!(failure.reason, format!("not_ported:{owner}"));
         let named = records().lock().unwrap().iter().any(|r| {
             r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == owner)
         });

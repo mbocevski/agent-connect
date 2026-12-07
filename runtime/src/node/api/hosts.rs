@@ -450,7 +450,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::node::apply::tests::{Native, node};
+    use crate::node::test_support::{Native, node};
     use crate::platform::{Executed, Rows, SqlValue};
     use crate::rules::connections::Audit;
 
