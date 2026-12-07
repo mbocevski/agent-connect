@@ -23,8 +23,8 @@
 #     <remote>/main gives, with nothing to resolve (`git merge-tree`). That is
 #     what "only rebased" means, and it is where a change that landed in
 #     another place than it had shows.
-# It says what it did either way. The tests' own output is shown when they
-# fail.
+# It says what it did either way, and notes a skip in the suite lock's log.
+# The tests' own output is shown when they fail.
 #
 # What the remote-tracking branch records is what was fetched, not what was
 # tested: commits that reached the remote's branch some other way (an edit on
@@ -122,6 +122,14 @@ merged="${merged%%$'\n'*}"
 [[ "$merged" =~ $sha ]] || run_tests "the merge of the remote's branch into $remote/main can't be read"
 [[ "$merged" == "$(git rev-parse --quiet --verify "$new^{tree}" 2>/dev/null)" ]] \
     || run_tests "the files pushed are not what the remote's branch gives on $remote/main"
+
+# A line in the suite lock's log, beside those of the runs
+# (scripts/suite-lock.sh), so the log shows how often a push skips. It has no
+# `waited` or `ran`: nothing ran. A line that can't be written changes nothing.
+{
+    printf '%s\tskipped=only-rebased\tcwd=%s\tcommand=just test\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PWD" >>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"
+} 2>/dev/null || true
 
 echo "fast-tests: skipped the fast tier: ${new:0:12} is ${old:0:12} rebased onto $remote/main, $count commit(s), each the same change to the byte. The fast tier ran when ${old:0:12} was pushed, and CI runs it on ${new:0:12}."
 exit 0

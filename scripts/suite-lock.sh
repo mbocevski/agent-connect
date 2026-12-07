@@ -18,7 +18,8 @@
 # and says so.
 #
 # Each run adds a line to <lock>.log: when it ended, how long it waited and
-# ran, and its exit status.
+# ran, and its exit status. (The pre-push hook adds one of its own there for a
+# push that skips the fast tier: scripts/hooks/fast-tests.sh.)
 #
 # Written for the bash macOS ships, 3.2, as well: descriptors are plain
 # numbers, never `{name}` (bash 4.1), and are found through /dev/fd.

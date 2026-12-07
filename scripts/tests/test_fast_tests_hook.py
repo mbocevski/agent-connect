@@ -158,6 +158,36 @@ def test_a_branch_only_rebased_onto_main_skips_the_fast_tier_and_says_so(pushed:
     assert f"CI runs it on {new[:12]}" in result.stdout
 
 
+def test_a_skip_is_noted_in_the_locks_log_beside_the_runs(pushed: Pushed) -> None:
+    """So the log shows how often a push skips, and a skip is not counted as a run."""
+    pushed.rebase()
+    assert pushed.hook().returncode == 0
+    (line,) = (pushed.tmp / "suite.lock.log").read_text(encoding="utf-8").splitlines()
+    when, *rest = line.split("\t")
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", when)
+    assert rest == ["skipped=only-rebased", f"cwd={pushed.work}", "command=just test"]
+    assert "waited=" not in line
+    assert "ran=" not in line
+
+
+def test_a_skip_whose_note_cant_be_written_is_still_a_skip(pushed: Pushed) -> None:
+    pushed.rebase()
+    (pushed.tmp / "suite.lock.log").mkdir()
+    result = pushed.hook()
+    assert result.returncode == 0, result.stderr
+    assert not pushed.tested()
+    assert "fast-tests: skipped the fast tier" in result.stdout
+    assert result.stderr == ""
+
+
+def test_a_push_that_runs_the_tests_notes_no_skip(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    assert pushed.hook().returncode == 0
+    assert pushed.tested()
+    log = pushed.tmp / "suite.lock.log"
+    assert not log.exists() or "skipped=" not in log.read_text(encoding="utf-8")
+
+
 def test_commits_made_again_with_other_messages_and_dates_are_the_same_change(
     pushed: Pushed,
 ) -> None:
@@ -570,7 +600,9 @@ def test_the_tests_run_under_the_suite_lock(pushed: Pushed) -> None:
     assert pushed.tested()
     text = HOOK.read_text(encoding="utf-8")
     assert '"$root/scripts/suite-lock.sh" just test' in text
-    assert text.count("just test") == 2  # once in the header, once run
+    # Once in the header, once run, and once as the name a skip is noted under.
+    assert text.count("just test") == 3
+    assert text.count('suite-lock.sh" just test') == 1
 
 
 def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
@@ -581,12 +613,17 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
         if not line.lstrip().startswith("#")
     )
     read = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)[:}]", code)))
+    # AC_SUITE_LOCK names where a skip is noted, after the decision is made.
     assert read == [
+        "AC_SUITE_LOCK",
         "PRE_COMMIT_REMOTE_BRANCH",
         "PRE_COMMIT_REMOTE_NAME",
         "PRE_COMMIT_TO_REF",
     ]
     assert code.count("exit 0") == 1
+    (noting,) = [line for line in code.splitlines() if "AC_SUITE_LOCK" in line]
+    assert noting.rstrip().endswith('>>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"')
+    assert code.index("AC_SUITE_LOCK") > code.rindex("run_tests ")
 
 
 def test_the_patches_are_compared_to_the_byte() -> None:
