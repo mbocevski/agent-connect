@@ -313,3 +313,88 @@ fn an_entry_whose_message_isnt_json_fails_the_read() {
         "{got:?}"
     );
 }
+
+fn add(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    msg_id: &str,
+    keep: TranscriptKeep,
+) -> Result<(), agentconnect_runtime::platform::StorageError> {
+    let inner = Json::Object(vec![("v".into(), Json::Number(0.into()))]);
+    policy::transcript_add(
+        tx,
+        &TranscriptRow {
+            group_id,
+            at: 1,
+            direction: "in",
+            sender: "ac:v0:a",
+            msg_id,
+            kind: "a2a.message",
+            inner: &inner,
+        },
+        keep,
+    )
+}
+
+/// A total for all groups that a corrupt row of another group holds up (a
+/// total with no entries behind it): the trim drops that row, the group
+/// holding the most, and ends; the entry just kept stays.
+#[test]
+fn a_corrupt_total_of_another_group_ends_the_trim() {
+    let (_dir, store) = fixture_store();
+    let keep = TranscriptKeep {
+        rows: 100,
+        sender_rows: 100,
+        group_bytes: 1 << 20,
+        total_bytes: 1_000,
+    };
+    let left = store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO transcript_bytes (group_id, bytes) VALUES ('h', 1000000000000)",
+                &[],
+            )?;
+            add(tx, "g", "m1", keep)?;
+            Ok((
+                one(&*tx, "SELECT msg_id FROM transcript"),
+                one(&*tx, "SELECT group_id FROM transcript_bytes"),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        left,
+        (
+            vec![vec![SqlValue::Text("m1".into())]],
+            vec![vec![SqlValue::Text("g".into())]]
+        )
+    );
+}
+
+/// A limit for all groups below nothing: every entry and total goes, and
+/// then the trim stops instead of looking for more to drop.
+#[test]
+fn a_total_limit_below_nothing_empties_the_transcript_and_stops() {
+    let (_dir, store) = fixture_store();
+    let keep = TranscriptKeep {
+        rows: 100,
+        sender_rows: 100,
+        group_bytes: 1 << 20,
+        total_bytes: -1,
+    };
+    let left = store
+        .transaction(|tx| {
+            add(tx, "g", "m1", keep)?;
+            Ok((
+                one(&*tx, "SELECT count(*) FROM transcript"),
+                one(&*tx, "SELECT count(*) FROM transcript_bytes"),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        left,
+        (
+            vec![vec![SqlValue::Integer(0)]],
+            vec![vec![SqlValue::Integer(0)]]
+        )
+    );
+}
