@@ -734,6 +734,17 @@ fn rule_hash(rule: Option<&Value>) -> Option<String> {
 /// `_record`: the change, its moves and what it ends, the event and the
 /// audit row, in the route's transaction.
 fn record(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error> {
+    // All of the change's writes, or none: the caller's transaction may go
+    // on to commit after a failure here.
+    crate::store::lent_savepoint(h, |h| h.tx(), |h| record_writes(h, change))?;
+    // A lowered lifetime may end a connection sooner than the timer expects.
+    h.wake_knocks();
+    Ok(())
+}
+
+/// [`record`]'s writes: the rule, its moves, what it ends, the event and the
+/// audit row.
+fn record_writes(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error> {
     let now = h.now();
     let name = change.name;
     if let Some(after) = change.after {
@@ -813,8 +824,6 @@ fn record(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error> {
             dash(&after_hash)
         ),
     )?;
-    // A lowered lifetime may end a connection sooner than the timer expects.
-    h.wake_knocks();
     Ok(())
 }
 
