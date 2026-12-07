@@ -70,13 +70,43 @@ fn stopped() -> Failure {
     }
 }
 
-/// A storage failure, by its type only: `Failure.reason` is a code, never
-/// an error's text (it reaches the logs and `processing_failed`).
-pub(super) fn storage(_: impl std::fmt::Display) -> Failure {
-    Failure {
-        kind: Kind::Transient,
-        group_id: None,
-        reason: "StorageError".into(),
+/// A step's failure through the store, by its type only: `Failure.reason`
+/// is a code, never an error's text (it reaches the logs and
+/// `processing_failed`). A row the store can't read fails the message
+/// alone ([`Failure::of_storage`]); the rest is retried.
+pub(super) fn storage(e: impl Stored) -> Failure {
+    e.failure()
+}
+
+/// What a step that went through the store can fail with: the store's own
+/// error, the core's store's, or a reason of the node's (the databases
+/// gone, a row missing), which may pass once tried again.
+pub(super) trait Stored {
+    fn failure(self) -> Failure;
+}
+
+impl Stored for crate::platform::StorageError {
+    fn failure(self) -> Failure {
+        Failure::of_storage(&self)
+    }
+}
+
+impl Stored for &str {
+    fn failure(self) -> Failure {
+        Failure::of_storage(&crate::platform::StorageError::Backend(self.into()))
+    }
+}
+
+/// The core's own store (the MLS database, its journal): retried.
+impl Stored for agentconnect_core::Error {
+    fn failure(self) -> Failure {
+        Failure::of_storage(&crate::platform::StorageError::Backend(String::new()))
+    }
+}
+
+impl Stored for String {
+    fn failure(self) -> Failure {
+        self.as_str().failure()
     }
 }
 

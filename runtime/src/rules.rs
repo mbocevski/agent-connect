@@ -158,7 +158,7 @@ fn conflict(code: &str, message: impl Into<String>) -> Error {
 }
 
 fn unreadable(what: &str) -> Error {
-    Error::Storage(StorageError::Backend(format!("unreadable {what}")))
+    Error::Storage(StorageError::Corrupt(what.to_owned()))
 }
 
 /// A rule as the Python store hands it out (`Store._rule`).

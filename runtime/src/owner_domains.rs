@@ -50,7 +50,7 @@ pub const FAILURE_NOTICE_SECS: i64 = 86_400;
 pub const NEGATIVES: [&str; 2] = ["does_not_vouch", "revoked"];
 
 fn unreadable() -> StorageError {
-    StorageError::Backend("unreadable row: owner_domain_history".into())
+    StorageError::Corrupt("owner_domain_history".into())
 }
 
 /// A fetch result by its name, as the Python runtime passes it to the core:

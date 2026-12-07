@@ -46,6 +46,20 @@ pub enum StorageError {
     /// can't go on, and rejoins (`vfs_data_dir`). Nothing was created.
     #[error("lost state: {0}")]
     Lost(String),
+    /// A stored value its reader can't interpret, as the Python store would
+    /// never write it: the table and column (or `kv` key) it is in, never
+    /// the value. Reading it again finds the same, so whatever reads it
+    /// fails, and isn't retried.
+    #[error("unreadable row: {0}")]
+    Corrupt(String),
+}
+
+impl StorageError {
+    /// A stored value no retry can read ([`StorageError::Corrupt`]).
+    #[must_use]
+    pub fn is_corrupt(&self) -> bool {
+        matches!(self, Self::Corrupt(_))
+    }
 }
 
 #[cfg(feature = "sqlite")]

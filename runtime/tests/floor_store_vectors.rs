@@ -182,3 +182,22 @@ fn a_row_the_python_store_wouldnt_write_is_refused() {
         })
         .unwrap();
 }
+
+/// A register state that isn't a JSON object is a row no retry can read
+/// (`StorageError::Corrupt`, named by its table and column): the message
+/// that reads it fails alone, as the Python's `_load` raises on it.
+#[test]
+fn a_state_that_isnt_an_object_is_corrupt() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO floor_state (group_id, holder, state) VALUES ('g', NULL, '[]')",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let got = store.transaction(|tx| floor::get(tx, "g"));
+    assert_eq!(got, Err(StorageError::Corrupt("floor_state.state".into())));
+}

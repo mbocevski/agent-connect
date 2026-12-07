@@ -440,9 +440,13 @@ impl Recording for InTx<'_> {
     }
 }
 
-/// A store failure, as a transient one.
+/// A store failure, as a transient one; a row no retry can read fails
+/// what reads it alone ([`Failure::of_storage`]).
 #[allow(clippy::needless_pass_by_value)] // a map_err callback
 pub(crate) fn stored(e: StorageError) -> Failure {
+    if e.is_corrupt() {
+        return Failure::of_storage(&e);
+    }
     Failure {
         kind: Kind::Transient,
         group_id: None,

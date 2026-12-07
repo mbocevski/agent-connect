@@ -663,9 +663,7 @@ fn checks_of(seen: &SeenRow) -> Result<OwnerChecks, StorageError> {
         (Some(at), Some(name)) => match fetch_result(name)? {
             agentconnect_core::listing::FetchResult::Fetched(v) => Some((seconds(at), v)),
             agentconnect_core::listing::FetchResult::Failed => {
-                return Err(StorageError::Backend(
-                    "unreadable row: listings_seen".into(),
-                ));
+                return Err(StorageError::Corrupt("listings_seen".into()));
             }
         },
         _ => None,

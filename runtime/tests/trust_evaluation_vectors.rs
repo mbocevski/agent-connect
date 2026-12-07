@@ -291,7 +291,7 @@ fn an_unreadable_rule_or_quota_approves_nothing() {
             Ok(decide(tx, &knock, true, 0, false, &mut fresh))
         });
         assert!(
-            matches!(got, Ok(Err(StorageError::Backend(_)))),
+            matches!(got, Ok(Err(StorageError::Corrupt(_)))),
             "{caps} {quota:?}"
         );
     }
@@ -323,7 +323,7 @@ fn an_unreadable_rule_or_quota_approves_nothing() {
         })
         .unwrap();
     assert!(
-        matches!(decided, Err(StorageError::Backend(_))),
+        matches!(decided, Err(StorageError::Corrupt(_))),
         "{decided:?}"
     );
     // still_approves reads the rule's fields the same way, once the rule's
@@ -349,7 +349,7 @@ fn an_unreadable_rule_or_quota_approves_nothing() {
             ))
         })
         .unwrap();
-    assert!(matches!(still, Err(StorageError::Backend(_))), "{still:?}");
+    assert!(matches!(still, Err(StorageError::Corrupt(_))), "{still:?}");
     // The same rule, readable, approves.
     let (_dir, store) = open();
     let got = store

@@ -337,11 +337,17 @@ fn a_stored_rule_the_python_cant_read_fails_the_route() {
     let body = json!({"action": "create", "name": "pinned", "kind": "pinned", "fields": pin});
     // Caps without a day's cap: the day's total can't be counted.
     let e = with_rule(r#"{"new_per_hour": 1}"#, &body);
-    assert!(matches!(e, Error::Storage(_)), "{e:?}");
-    assert_eq!(e.to_string(), "storage: unreadable rule caps");
+    assert!(
+        matches!(e, Error::Storage(StorageError::Corrupt(_))),
+        "{e:?}"
+    );
+    assert_eq!(e.to_string(), "unreadable row: rule caps");
     // Caps that aren't JSON: the store refuses the row.
     let e = with_rule("not json", &body);
-    assert!(matches!(e, Error::Storage(_)), "{e:?}");
+    assert!(
+        matches!(e, Error::Storage(StorageError::Corrupt(_))),
+        "{e:?}"
+    );
     // A refusal shows its status and code.
     let e = with_rule("{}", &json!({"action": "create", "name": "Bad"}));
     assert_eq!(
