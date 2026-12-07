@@ -1,0 +1,1 @@
+- An event raised for a group that has no row in the store (deleted, or never made) is now the human's only: it is no longer numbered in the agent's sequence or handed to an adapter, as for a hidden group.

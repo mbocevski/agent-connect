@@ -2393,11 +2393,13 @@ class Engine:
 
     def hidden_from_agent(self, group_id: str | None) -> bool:
         """Whether the agent can't see this group: an approved knock's group
-        until its Add and Welcome went out (or for good, if they never did)."""
+        until its Add and Welcome went out (or for good, if they never did),
+        and a group with no row (deleted, or never made): an event about it is
+        the human's only. An event with no group is the agent's."""
         if group_id is None:
             return False
         group = self.store.group(group_id)
-        return group is not None and (group.hidden or group.tier)
+        return group is None or group.hidden or group.tier
 
     def tier_limits(self, group_id: str) -> dict[str, int] | None:
         """A restricted tier's group's profile (ADR-007 Decision 6): the
@@ -5113,11 +5115,11 @@ class Engine:
         the knocker is in), they wait in the inbox too."""
         if group_id is None:
             return False
-        if self.hidden_from_agent(group_id) and not self.visible_to_restricted(group_id):
-            return True
         g = self.store.group(group_id)
         if g is None:
             return False
+        if self.hidden_from_agent(group_id) and not self.visible_to_restricted(group_id):
+            return True
         required = bool(g.policy.get("require_verified"))
         if g.status == "active":
             # The core's policy is the source of truth; if it can't be read,
