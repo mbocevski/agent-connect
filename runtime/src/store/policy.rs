@@ -443,10 +443,8 @@ pub fn transcript_purge(tx: &mut dyn Tx, group_id: &str, before: i64) -> Result<
         "SELECT COALESCE(SUM(size), 0) FROM transcript WHERE group_id = ? AND at < ?",
         &args,
     )?;
-    let gone = match gone.first() {
-        Some(row) => int(&row[0], "transcript.size")?,
-        None => 0,
-    };
+    // An aggregate: one row, always.
+    let gone = int(&gone[0][0], "transcript.size")?;
     tx.execute(
         "DELETE FROM transcript WHERE group_id = ? AND at < ?",
         &args,
@@ -544,10 +542,8 @@ fn trim_transcript(
         &format!("SELECT COALESCE(SUM(size), 0) FROM transcript WHERE {filter} AND seq <= ?"),
         &params,
     )?;
-    let gone = match gone.first() {
-        Some(row) => int(&row[0], "transcript.size")?,
-        None => 0,
-    };
+    // An aggregate: one row, always.
+    let gone = int(&gone[0][0], "transcript.size")?;
     tx.execute(
         &format!("DELETE FROM transcript WHERE {filter} AND seq <= ?"),
         &params,
@@ -659,10 +655,8 @@ fn add_and_trim(
             "SELECT group_id FROM transcript_bytes ORDER BY bytes DESC, group_id LIMIT 1",
             &[],
         )?;
-        let Some(biggest) = biggest.first() else {
-            break;
-        };
-        drop_oldest_transcript(tx, &text_of(&biggest[0])?)?;
+        // Over the total, so some group holds bytes: the total is theirs.
+        drop_oldest_transcript(tx, &text_of(&biggest[0][0])?)?;
     }
     Ok(())
 }
