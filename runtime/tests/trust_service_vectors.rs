@@ -88,23 +88,6 @@ fn tables(tx: &dyn Tx) -> Value {
     Value::Object(out)
 }
 
-/// `json.dumps(data, sort_keys=True)`.
-fn dumps_sorted(data: &Json) -> String {
-    fn sorted(v: &Json) -> Json {
-        match v {
-            Json::Object(m) => {
-                let mut m: Vec<(String, Json)> =
-                    m.iter().map(|(k, v)| (k.clone(), sorted(v))).collect();
-                m.sort_by(|a, b| a.0.cmp(&b.0));
-                Json::Object(m)
-            }
-            Json::Array(a) => Json::Array(a.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
-    }
-    pyjson::dumps(&sorted(data))
-}
-
 /// The stand-in runtime: the gate from the scenario's world, the knock
 /// table read and marked as the Python store does, and every other effect
 /// recorded, as the Python stand-in engine records it.
@@ -200,7 +183,7 @@ impl RulesHost for StandIn<'_> {
 
     fn emit(&mut self, kind: &str, data: Json) -> Result<(), StorageError> {
         self.calls
-            .push(json!(["emit", null, kind, dumps_sorted(&data)]));
+            .push(json!(["emit", null, kind, pyjson::dumps(&data)]));
         Ok(())
     }
 

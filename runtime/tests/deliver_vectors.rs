@@ -259,7 +259,7 @@ impl Host for Fake<'_> {
     }
 
     fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure> {
-        let body = pyjson::dumps_sorted(body);
+        let body = pyjson::dumps(body);
         self.call(format!("put_card:{group}:{identity}:{body}"))
     }
 

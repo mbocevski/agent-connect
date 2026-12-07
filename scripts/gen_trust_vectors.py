@@ -1758,7 +1758,7 @@ class ServiceEngine:
         return int(self.world["now"])
 
     async def emit(self, group_id: str | None, kind: str, **data: Any) -> None:
-        self.calls.append(["emit", group_id, kind, json.dumps(data, sort_keys=True)])
+        self.calls.append(["emit", group_id, kind, json.dumps(data)])
 
     async def _apply(self, _path: str, body: Any) -> str:
         with self.store.tx():

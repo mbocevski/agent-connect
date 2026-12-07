@@ -3013,7 +3013,7 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:  # noq
     def record_inbox(
         _s: str, _m: str, _g: Any, state: str, _now: int, *, delivery: Any = None, hop: Any = None
     ) -> None:
-        calls.append(f"record:{state}:{json.dumps(delivery, sort_keys=True)}:{hop}")
+        calls.append(f"record:{state}:{json.dumps(delivery)}:{hop}")
 
     made = case.get("made")
     delivery = None
@@ -3683,7 +3683,14 @@ def _stored_delivery(rng: random.Random, seq: int) -> dict[str, Any]:
     kind = rng.choice(["a2a.message", "a2a.message", "a2a.agent_card", "control.capabilities"])
     body: dict[str, Any] = {"text": "hé"}
     if kind == "a2a.agent_card":
-        body = {"name": rng.choice(["Pat", "N" * 100, "", 5, "Zoë"]), "skills": []}
+        # In the order a card is laid out (name, version, description, skills),
+        # which isn't sorted: the stored text is compared as it is.
+        body = {
+            "name": rng.choice(["Pat", "N" * 100, "", 5, "Zoë"]),
+            "version": "1",
+            "description": "d",
+            "skills": [],
+        }
         if rng.random() < 0.2:
             del body["name"]
     d: dict[str, Any] = {

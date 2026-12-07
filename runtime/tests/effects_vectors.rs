@@ -13,6 +13,9 @@ use agentconnect_runtime::policy::{Decision, Verdict};
 use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::Value;
 
+#[path = "common/ordered.rs"]
+mod ordered;
+
 fn json(value: &Value) -> Json {
     pyjson::loads(value.to_string().as_bytes(), 64).unwrap()
 }
@@ -29,6 +32,8 @@ fn py_bool(b: bool) -> &'static str {
 
 struct Runtime<'a> {
     case: &'a Value,
+    /// The case's `made` delivery, its keys in the order the file has them.
+    made_delivery: Json,
     calls: Mutex<Vec<String>>,
 }
 
@@ -50,7 +55,7 @@ impl Effects for Runtime<'_> {
         delivery: Option<&Json>,
         hop: Option<u64>,
     ) -> Result<(), Failure> {
-        let delivery = delivery.map_or_else(|| "null".to_owned(), pyjson::dumps_sorted);
+        let delivery = delivery.map_or_else(|| "null".to_owned(), pyjson::dumps);
         let hop = hop.map_or_else(|| "None".to_owned(), |h| h.to_string());
         self.record_call(format!("record:{state}:{delivery}:{hop}"));
         Ok(())
@@ -99,7 +104,7 @@ impl Effects for Runtime<'_> {
             _ => Verdict::Drop,
         };
         Ok(Made {
-            delivery: Some(&made["delivery"]).filter(|d| !d.is_null()).map(json),
+            delivery: Some(self.made_delivery.clone()).filter(|d| *d != Json::Null),
             decision: Decision {
                 verdict,
                 reason: made["reason"].as_str().unwrap().into(),
@@ -193,12 +198,17 @@ async fn a_groups_events_have_the_pythons_effects() {
         env!("CARGO_MANIFEST_DIR"),
         "/../testdata/runtime-effects.json"
     );
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (v, ordered) = ordered::load(path);
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() > 300);
-    for case in cases {
+    for (case, ordered_case) in cases
+        .iter()
+        .zip(ordered::items(ordered::at(&ordered, "cases")))
+    {
+        let made_delivery = ordered::at(ordered::at(ordered_case, "made"), "delivery").clone();
         let rt = Runtime {
             case,
+            made_delivery,
             calls: Mutex::new(Vec::new()),
         };
         let env = serde_json::json!({"sender": "s", "msg_id": "m", "epoch": case["env_epoch"]});
