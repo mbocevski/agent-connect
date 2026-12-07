@@ -28,6 +28,8 @@ use crate::store::events;
 pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     /// The node it is the transaction of.
     pub(super) node: &'a Node<T, M>,
+    /// The node's databases, which the transaction is on.
+    databases: &'a super::Databases,
     tx: RefCell<&'a mut dyn Tx>,
     now: i64,
     /// The events raised, for the events worker once it commits.
@@ -48,6 +50,11 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     ) -> Result<R, Failure> {
         let mut tx = self.tx.borrow_mut();
         f(&mut **tx).map_err(storage)
+    }
+
+    /// The node's databases: a transaction never outlives them.
+    pub(super) fn databases(&self) -> &super::Databases {
+        self.databases
     }
 
     /// The time the transaction runs at, in seconds.
@@ -272,11 +279,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let databases = self.databases().ok_or_else(|| storage("stopped"))?;
         let failed = Cell::new(None);
         let (batch, wake) = (RefCell::new(Vec::new()), Cell::new(false));
+        // The SAS runs go back with a transaction that rolls back or panics.
+        let sas = self.sas_settling();
         let saved = scope.map(|scope| self.enter_scope(scope));
         let done = after_commit::transaction(|| {
             databases.store().transaction(|tx| {
                 let t = InTx {
                     node: self,
+                    databases: &databases,
                     tx: RefCell::new(tx),
                     now: self.now_secs(),
                     batch: RefCell::new(Vec::new()),
@@ -291,6 +301,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 })
             })
         });
+        if done.is_ok() {
+            sas.committed();
+        }
         if let Some(saved) = saved {
             self.leave_scope(saved);
         }

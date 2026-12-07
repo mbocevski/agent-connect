@@ -433,7 +433,8 @@ fn replay<'v>(
     n: usize,
     scenario: &'v Value,
     until: Option<usize>,
-) -> (Runs, &'v Value) {
+    rolled_back_from: Option<usize>,
+) -> (Runs, &'v Value, Option<usize>) {
     let start = &scenario["start"];
     let mut world = &Value::Null;
     let mut expected = scenario["tables"].clone();
@@ -455,6 +456,58 @@ fn replay<'v>(
             .filter(|c| c[0] == "core" || c[0] == "id")
             .cloned()
             .collect();
+        if rolled_back_from.is_some_and(|from| i >= from) {
+            // The step in a transaction that rolls back, and the runs put
+            // back to where it began: the step that follows must be as if
+            // it never ran.
+            let mark = runs.mark();
+            let script = script.clone();
+            let _ = store.transaction(|tx| {
+                let mut host = StandIn {
+                    tx,
+                    start,
+                    world,
+                    script,
+                    calls: Vec::new(),
+                    at: format!("{at} (rolled back)"),
+                    other: None,
+                };
+                let _ = step(human, &mut host, &mut runs, op, &st["args"]);
+                Err::<(), _>(agentconnect_runtime::platform::StorageError::Backend(
+                    "rolled back".into(),
+                ))
+            });
+            let failed = runs.back_to(mark);
+            if !failed.is_empty() {
+                // The step rolled back had spent a run's nonce: the run is
+                // ended, failed, and the Python's story, which goes on with
+                // it, stops here.
+                store
+                    .transaction(|tx| {
+                        let mut host = StandIn {
+                            tx,
+                            start,
+                            world,
+                            script: VecDeque::new(),
+                            calls: Vec::new(),
+                            at: format!("{at} (failed)"),
+                            other: None,
+                        };
+                        let g = start["group_id"].as_str().unwrap();
+                        for id in &failed {
+                            let view = run::view(human, &mut host, &runs, g, id)
+                                .unwrap_or_else(|e| panic!("{at}: {e}"));
+                            let view = Value::from(&view);
+                            assert_eq!(view["state"], "aborted", "{at}: {view}");
+                            assert_eq!(view["reason"], "failed", "{at}: {view}");
+                            assert_eq!(view["warning"], false, "{at}: {view}");
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                return (runs, world, Some(i));
+            }
+        }
         let (result, calls, rows) = store
             .transaction(|tx| {
                 let mut host = StandIn {
@@ -480,7 +533,7 @@ fn replay<'v>(
         assert_eq!(Value::from(calls), st["calls"], "{at}: calls");
         assert_eq!(rows, expected, "{at}: tables");
     }
-    (runs, world)
+    (runs, world, None)
 }
 
 fn runs_vectors() -> Value {
@@ -501,8 +554,53 @@ fn the_runs_do_what_the_python_does_step_by_step() {
     let human = HumanDigest::for_tests(&token).admit(&token).unwrap();
     for (n, scenario) in scenarios.iter().enumerate() {
         let (_dir, store) = open();
-        replay(&human, &store, n, scenario, None);
+        assert_eq!(replay(&human, &store, n, scenario, None, None).2, None);
     }
+}
+
+/// A step whose transaction rolls back, the runs put back to where it began
+/// ([`Runs::back_to`]), leaves nothing behind: each step then does just
+/// what the Python's did.
+#[test]
+fn a_rolled_back_step_leaves_the_runs_as_they_were() {
+    let v = runs_vectors();
+    let scenarios = v["scenarios"].as_array().unwrap();
+    let token = human_token();
+    let human = HumanDigest::for_tests(&token).admit(&token).unwrap();
+    // The stories on four threads (the suite runs other tests alongside):
+    // a step that fails a run means a fresh replay of its story.
+    let indexed: Vec<_> = scenarios.iter().enumerate().collect();
+    let failed: usize = std::thread::scope(|scope| {
+        let human = &human;
+        let threads: Vec<_> = indexed
+            .chunks(indexed.len().div_ceil(4))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut failed = 0;
+                    for &(n, scenario) in chunk {
+                        // From the start, each step rolled back first; a
+                        // step that fails a run stops that replay, and a
+                        // fresh one goes on from the next.
+                        let mut from = 0;
+                        loop {
+                            let (_dir, store) = open();
+                            match replay(human, &store, n, scenario, None, Some(from)).2 {
+                                None => break,
+                                Some(stopped) => {
+                                    failed += 1;
+                                    from = stopped + 1;
+                                }
+                            }
+                        }
+                    }
+                    failed
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    // Some steps do spend a nonce (a reveal, an abort).
+    assert!(failed > 0);
 }
 
 /// A tombstone is found only in its own group: a labels report in another
@@ -536,7 +634,7 @@ fn a_tombstone_is_not_found_from_another_group() {
     );
     let run_id = steps[first]["args"]["run"].as_str().unwrap();
     let (_dir, store) = open();
-    let (mut runs, world) = replay(&human, &store, n, scenario, Some(first));
+    let (mut runs, world, _) = replay(&human, &store, n, scenario, Some(first), None);
     let other = "another-group";
     let probe = |runs: &mut Runs, group: &str| {
         store

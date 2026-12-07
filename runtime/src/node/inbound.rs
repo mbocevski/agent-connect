@@ -489,3 +489,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         Box::pin(self.send_ack(msg_id))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbound::Kind;
+
+    /// A failure of the core's own store, and a reason of the node's, are
+    /// the store's: retried.
+    #[test]
+    fn the_core_store_and_a_reason_are_retried() {
+        for failure in [
+            agentconnect_core::Error::Rng.failure(),
+            String::from("stopped").failure(),
+        ] {
+            assert_eq!(failure.kind, Kind::Transient, "{failure:?}");
+            assert!(failure.retried());
+        }
+    }
+}
