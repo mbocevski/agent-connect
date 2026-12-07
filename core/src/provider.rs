@@ -2093,6 +2093,68 @@ mod tests {
         assert_eq!(files.copies.get(), 0);
     }
 
+    /// A journal entry holding a decrypted event, consumed, then purged.
+    fn consume_and_purge(store: &SqliteStore) {
+        use super::sealed::Backend as _;
+
+        let mut row = JournalRow {
+            scope: b"g".to_vec(),
+            key: "s/m".into(),
+            group_id: b"g".to_vec(),
+            hash: "00".into(),
+            at: 1,
+            result: Some(MESSAGE.repeat(64).into_bytes()),
+            context: Some(b"ctx".to_vec()),
+        };
+        store.journal_put(&row).unwrap();
+        row.result = None;
+        row.context = None;
+        store.journal_put(&row).unwrap();
+        assert_eq!(store.journal_purge(u64::MAX).unwrap(), 1);
+    }
+
+    fn beside(path: &Path, suffix: &str) -> Option<u64> {
+        std::fs::metadata(format!("{}{suffix}", path.display()))
+            .ok()
+            .map(|m| m.len())
+    }
+
+    fn journal_mode(store: &SqliteStore) -> String {
+        store
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// The MLS store keeps no write-ahead log: it runs with a rollback
+    /// journal, removed (natively) or emptied (in the browser) at each
+    /// commit, so what a consumed journal entry held (a decrypted event)
+    /// doesn't linger in a file beside the store once it is purged; the
+    /// database overwrites it (`secure_delete`). A switch to WAL would keep
+    /// such pages in the `-wal` file until it is reset: it needs a
+    /// `wal_checkpoint(TRUNCATE)` at the retention pass, as the daemon's
+    /// store has, before this test may change.
+    #[test]
+    fn the_mls_store_keeps_no_write_ahead_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db(&dir);
+        let store = SqliteStore::open(&path, &key("journal-mode")).unwrap();
+        assert_eq!(journal_mode(&store), "delete");
+        consume_and_purge(&store);
+        assert_eq!(beside(&path, "-wal"), None);
+        assert_eq!(beside(&path, "-journal"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = db(&dir);
+        let files = DiskFiles::default();
+        let store =
+            SqliteStore::open_in("unix", name(&path), &key("journal-mode-vfs"), &files).unwrap();
+        assert_eq!(journal_mode(&store), "truncate");
+        consume_and_purge(&store);
+        assert_eq!(beside(&path, "-wal"), None);
+        assert_eq!(beside(&path, "-journal").unwrap_or(0), 0);
+    }
+
     fn unencrypted(dir: &tempfile::TempDir) -> SqliteStore {
         SqliteStore::from_connection(Connection::open(db(dir)).unwrap()).unwrap()
     }
