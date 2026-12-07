@@ -37,6 +37,7 @@ mod events;
 mod inbound;
 mod introductions;
 mod route;
+mod tier;
 mod tx;
 
 /// The supervisor's backoff after a worker ended, 1 s up to 60 s
