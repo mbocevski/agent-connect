@@ -1,0 +1,5 @@
+{
+  "description": "The task bookkeeping as the Python store keeps it (SPEC 9.3, 7.2): seeded runs of record_request, request_asks, grant_task, granting_request, task_owner, task_triggers, task_entered, record_answered, touch_task, record_asked, task_requester, answer_triggers, answered_asked, answered_request and the decisions (task_decision, task_state, set_task_state, forget_task) on a copy of testdata/data-dir/daemon.sqlite3, each call with its answer and a digest of the task tables after it. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/tasks.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/tasks_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
