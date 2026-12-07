@@ -32,6 +32,7 @@ use crate::relay::{FRAME_QUEUE, RelayError, RelayLink};
 
 mod events;
 mod inbound;
+mod route;
 
 /// The supervisor's backoff after a worker ended, 1 s up to 60 s
 /// (`Engine._supervised`).

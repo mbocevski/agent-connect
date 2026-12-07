@@ -1,0 +1,469 @@
+//! Routing a delivered envelope on the node (MAR-389, N3a-3), and a group
+//! message's way to the core: the hosts of [`receive::handle_env`] and
+//! [`receive::on_group_message`] over the typed store and the core client
+//! (`Engine._handle_env`, `_handle_env_inner`, `_on_group_message`,
+//! `_rejected`).
+//!
+//! A message is processed in the core journalled, under its journal key
+//! and context, with its envelope's sender bound to the MLS sender, all
+//! under the client's lock. A panic in the core is a transient failure, as
+//! `CoreError` is in the Python.
+//!
+//! What the node doesn't run yet fails closed, each naming the port that
+//! fills it ([`not_ported`]): a knock (the knocks' port), a join request,
+//! a Welcome and marking a group out of sync (the joins' and groups' port),
+//! and a message's effects and its failing alone (N3b). Their frames wait
+//! unacked. So does a message whose checks before the core would mark its
+//! group out of sync after acking it (an epoch ahead, a commit labelled as
+//! another kind): it waits for the groups' port, never acked with its mark
+//! lost. Until the knocks' port says whether a knock waits, a Welcome may
+//! always still come, so a message for a group this node doesn't hold is
+//! parked; parking keeps nothing until the joins' port releases it, so the
+//! message is left unacked and the relay delivers it again. Until the
+//! delivery decision (N3b) says whether a group's pending messages are over
+//! their limits, a pending message's copy stays at the relay (unacked), as
+//! it does when they are.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::PoisonError;
+
+use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::group::{MessageHeader, peek_header};
+use serde_json::Value;
+
+use super::Node;
+use super::inbound::{not_ported, storage};
+use crate::envelope;
+use crate::inbound::{BoxFuture, Failure, Kind};
+use crate::journal;
+use crate::platform::{Timer, Transport};
+use crate::pyjson::Json;
+use crate::receive::{
+    self, BeforeCore, CoreRefusal, Finishing, Grouping, Handling, Lookups, Malforming, core_error,
+};
+use crate::settle;
+use crate::store::{groups, inbox};
+
+fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
+    env.get(key).and_then(Value::as_str)
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Act on a delivered envelope (`Engine._handle_env`): a well-formed
+    /// one's events take their ids from its journal key.
+    pub(super) async fn route_env(&self, env: &Value) -> Result<(), Failure> {
+        if envelope::problem(env).is_some() {
+            // No message scope: its sender and msg_id are the relay's,
+            // unchecked (`_malformed`'s events take causes of their own).
+            return receive::handle_env(self, env).await;
+        }
+        let scope = envelope::journal_key(&envelope::inbox_sender(env), &envelope::msg_id(env));
+        let saved = self.enter_scope(&format!("{scope}/env"));
+        let handled = receive::handle_env(self, env).await;
+        self.leave_scope(saved);
+        handled
+    }
+
+    /// Whether the checks before the core would mark the group out of
+    /// sync for `env` (`BeforeCore::EpochAhead`, or a drop with
+    /// `out_of_sync`).
+    fn marks_out_of_sync(&self, group_id: &str, epoch: u64, env: &Value) -> bool {
+        let gid = b64_decode(group_id, "group_id").unwrap_or_default();
+        let checked = receive::before_core(
+            env,
+            &gid,
+            epoch,
+            |ct| Grouping::peek(self, ct).ok_or(()),
+            || Grouping::core_epoch(self, &gid),
+        );
+        matches!(
+            checked,
+            BeforeCore::EpochAhead
+                | BeforeCore::Dropped {
+                    out_of_sync: true,
+                    ..
+                }
+        )
+    }
+
+    fn group_row(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, Failure> {
+        self.tx(|tx| groups::get(tx, group_id))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Lookups for Node<T, M> {
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure> {
+        self.tx(|tx| inbox::state(tx, sender, msg_id))
+    }
+
+    fn group_status(&self, group_id: &str) -> Result<Option<String>, Failure> {
+        Ok(self.group_row(group_id)?.map(|g| g.status))
+    }
+
+    /// A join is pending or a knock waits (`_may_join`): until the knocks'
+    /// port says whether one waits, one may, so a message for a group this
+    /// node doesn't hold is parked, not dropped.
+    fn may_join(&self) -> bool {
+        true
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
+    fn malformed<'a>(
+        &'a self,
+        env: &'a Value,
+        problem: &'static str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(receive::malformed(self, env, problem))
+    }
+
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()> {
+        Box::pin(settle::settle_recorded(self, env))
+    }
+
+    fn ack_recorded<'a>(&'a self, env: &'a Value, state: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let sender = envelope::inbox_sender(env);
+            let msg_id = envelope::msg_id(env);
+            receive::ack_recorded(self, &sender, &msg_id, text(env, "group_id"), Some(state)).await;
+        })
+    }
+
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(self.send_ack(msg_id))
+    }
+
+    /// A knock for one of this node's doors: the knocks' port.
+    fn knock<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("knocks")) })
+    }
+
+    /// A join request for one of this node's invites: the joins' port (2c).
+    fn join_request<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("2c joins")) })
+    }
+
+    /// A Welcome: the joins' port (2c).
+    fn welcome<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("2c joins")) })
+    }
+
+    /// Nothing is kept: a parked message is released when its group's
+    /// join completes, which is the joins' port (2c). Until then it is left
+    /// unacked, and the relay delivers it again (so a relay can't grow the
+    /// node's memory with them).
+    fn park(&self, _: &str, _: &Value) {}
+
+    fn group_message<'a>(
+        &'a self,
+        group_id: &'a str,
+        env: &'a Value,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            // Routed here as active, so the row was there a moment ago; one
+            // gone since waits for the next delivery.
+            let epoch = self
+                .group_row(group_id)?
+                .and_then(|g| u64::try_from(g.epoch).ok())
+                .ok_or_else(|| storage("the group's row is gone"))?;
+            // The checks before the core may mark the group out of sync
+            // after acking the message (an epoch ahead, a commit labelled
+            // as another kind): the groups' port (2c). Until then such a
+            // message waits unacked, its mark never lost.
+            if self.marks_out_of_sync(group_id, epoch, env) {
+                return Err(not_ported("2c groups"));
+            }
+            receive::on_group_message(self, group_id, epoch, env).await
+        })
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Malforming for Node<T, M> {
+    fn group_epoch(&self, group_id: &str) -> Result<Option<u64>, Failure> {
+        Ok(self
+            .group_row(group_id)?
+            .and_then(|g| u64::try_from(g.epoch).ok()))
+    }
+
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        cause: &'a str,
+        data: Json,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let emitted = self.emit_event(Some(group_id), kind, Some(cause), &data);
+        Box::pin(async move { emitted })
+    }
+
+    /// Marking a group out of sync: the groups' port (2c).
+    fn out_of_sync<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("2c groups")) })
+    }
+
+    /// A malformed join request or Welcome: the joins' port (2c).
+    fn malformed_join<'a>(
+        &'a self,
+        _: &'a Value,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("2c joins")) })
+    }
+
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(self.send_ack(msg_id))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
+    fn malformed<'a>(
+        &'a self,
+        env: &'a Value,
+        problem: &'static str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(receive::malformed(self, env, problem))
+    }
+
+    /// `_rejected`: a transient failure is retried; a duplicate's effects
+    /// are recorded (its journal entry was consumed), so it is marked done
+    /// and acked; any other refusal is acked with no inbox row, its sender
+    /// unchecked, and logged by the refusal's kind only.
+    fn rejected<'a>(
+        &'a self,
+        group_id: &'a str,
+        env: &'a Value,
+        refusal: &'a CoreRefusal,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            let meaning = core_error(refusal.kind.as_deref());
+            if meaning == "transient" {
+                return Err(Failure {
+                    kind: Kind::Transient,
+                    group_id: Some(group_id.to_owned()),
+                    reason: "CoreError".into(),
+                });
+            }
+            let sender = text(env, "sender").unwrap_or_default();
+            let msg_id = envelope::msg_id(env);
+            if meaning == "duplicate" {
+                let now = self.now_secs();
+                self.tx(|tx| {
+                    inbox::record(tx, sender, &msg_id, Some(group_id), "done", now, None, None)
+                })?;
+                self.send_ack(&msg_id).await;
+                return Ok(());
+            }
+            self.send_ack(&msg_id).await;
+            let (group, kind) = (
+                crate::log::hid_str(Some(group_id)),
+                text(env, "kind").unwrap_or(""),
+            );
+            let error = refusal.kind.as_deref().unwrap_or("other");
+            tracing::info!(group = %group, kind, reason = meaning, error, "message_rejected");
+            Ok(())
+        })
+    }
+
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(self.send_ack(msg_id))
+    }
+
+    fn misbehaving<'a>(
+        &'a self,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let data = Json::Object(vec![("reason".into(), Json::String(reason.into()))]);
+        let emitted = self.emit_event(Some(group_id), "relay_misbehaviour", Some(cause), &data);
+        Box::pin(async move { emitted })
+    }
+
+    /// Marking a group out of sync: the groups' port (2c).
+    fn out_of_sync<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Err(not_ported("2c groups")) })
+    }
+
+    fn peek(&self, ct: &[u8]) -> Option<MessageHeader> {
+        peek_header(ct).ok()
+    }
+
+    /// The core's epoch for the group; 0 if it can't be read (the checks
+    /// then take the message as from an epoch ahead, and it waits).
+    fn core_epoch(&self, group_id: &[u8]) -> u64 {
+        let Some(databases) = self.databases() else {
+            return 0;
+        };
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        client
+            .load_group(group_id)
+            .ok()
+            .flatten()
+            .map_or(0, |group| group.epoch())
+    }
+
+    fn process(
+        &self,
+        group_id: &[u8],
+        ct: &[u8],
+        env: &Value,
+        sender: &str,
+    ) -> Result<Value, CoreRefusal> {
+        let transient = || CoreRefusal {
+            kind: Some("transient".into()),
+        };
+        let databases = self.databases().ok_or_else(transient)?;
+        let key = envelope::journal_key(sender, &envelope::msg_id(env));
+        let context = journal::context(env, true, None, None);
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guarded(|| {
+            let mut group = client
+                .load_group(group_id)?
+                .ok_or(agentconnect_core::Error::Malformed("unknown group id"))?;
+            group
+                .process_journaled(&client, &key, sender, &context, ct)
+                .map(|journaled| journaled.value)
+        })
+    }
+
+    fn finish<'a>(&'a self, env: &'a Value, _: Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(receive::finish(self, env, true, "receive"))
+    }
+}
+
+/// Run a call into the core: its event as JSON, or its refusal by kind. A
+/// panic in the core is `transient` (`CoreError` in the Python): the
+/// message is retried, unacked, never taken as refused.
+fn guarded(
+    call: impl FnOnce() -> agentconnect_core::Result<agentconnect_core::group::Event>,
+) -> Result<Value, CoreRefusal> {
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(Ok(event)) => Ok(serde_json::to_value(&event).unwrap_or(Value::Null)),
+        Ok(Err(e)) => Err(CoreRefusal {
+            kind: Some(e.kind().as_str().to_owned()),
+        }),
+        Err(_) => Err(CoreRefusal {
+            kind: Some("transient".into()),
+        }),
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure> {
+        Lookups::inbox_state(self, sender, msg_id)
+    }
+
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()> {
+        Box::pin(settle::settle_recorded(self, env))
+    }
+
+    fn group_active(&self, group_id: &str) -> Result<bool, Failure> {
+        Ok(self
+            .group_row(group_id)?
+            .is_some_and(|g| g.status == "active"))
+    }
+
+    /// Recording a message whose group is no longer active: N3b.
+    fn apply_dropped(&self, _: &str, _: &Value) -> Result<String, Failure> {
+        Err(not_ported("MAR-389 N3b"))
+    }
+
+    /// A message's effects: N3b.
+    fn apply_effects(&self, _: &str, _: &Value, _: bool) -> Result<String, Failure> {
+        Err(not_ported("MAR-389 N3b"))
+    }
+
+    /// The node keeps no view of a group apart from the core and the store.
+    fn refresh(&self, _: &str) {}
+
+    /// A message failing alone: N3b.
+    fn fail_message<'a>(
+        &'a self,
+        _: &'a Value,
+        _: Failure,
+    ) -> BoxFuture<'a, Result<String, Failure>> {
+        Box::pin(async { Err(not_ported("MAR-389 N3b")) })
+    }
+
+    fn consume(&self, env: &Value) -> Result<(), Failure> {
+        let databases = self.databases().ok_or_else(|| storage("stopped"))?;
+        let key = envelope::journal_key(
+            text(env, "sender").unwrap_or_default(),
+            &envelope::msg_id(env),
+        );
+        let group_id = text(env, "group_id").and_then(|g| b64_decode(g, "group_id").ok());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        client
+            .journal_consume(group_id.as_deref(), &key)
+            .map(drop)
+            .map_err(storage)
+    }
+
+    fn wake_delivery(&self) {
+        settle::Settle::wake_delivery(self);
+    }
+
+    /// Whether the group's pending messages are over their limits: the
+    /// delivery decision (N3b). Until then they are taken to be, so a
+    /// pending message's copy stays at the relay, unacked.
+    fn pending_over(&self, _: &str) -> bool {
+        true
+    }
+
+    fn mark_unacked(&self, sender: &str, msg_id: &str) {
+        let _ = self.tx(|tx| inbox::mark_unacked(tx, sender, msg_id));
+    }
+
+    fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(self.send_ack(msg_id))
+    }
+
+    fn pulse(&self) {
+        crate::emit::Recording::pulse(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic in the core is a transient failure, retried; a refusal keeps
+    /// its kind.
+    #[test]
+    fn a_panic_in_the_core_is_transient() {
+        let panicked = guarded(|| panic!("in the core"));
+        assert_eq!(
+            panicked,
+            Err(CoreRefusal {
+                kind: Some("transient".into())
+            })
+        );
+        let refused = guarded(|| Err(agentconnect_core::Error::SenderMismatch));
+        assert_eq!(
+            refused,
+            Err(CoreRefusal {
+                kind: Some("sender_mismatch".into())
+            })
+        );
+    }
+}

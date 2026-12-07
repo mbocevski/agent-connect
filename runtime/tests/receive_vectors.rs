@@ -36,13 +36,13 @@ impl Router<'_> {
 }
 
 impl Lookups for Router<'_> {
-    fn inbox_state(&self, sender: &str, _: &str) -> Option<String> {
+    fn inbox_state(&self, sender: &str, _: &str) -> Result<Option<String>, Failure> {
         self.push(format!("inbox_state:{sender}"));
-        self.0["inbox_state"].as_str().map(str::to_owned)
+        Ok(self.0["inbox_state"].as_str().map(str::to_owned))
     }
 
-    fn group_status(&self, _: &str) -> Option<String> {
-        self.0["group_status"].as_str().map(str::to_owned)
+    fn group_status(&self, _: &str) -> Result<Option<String>, Failure> {
+        Ok(self.0["group_status"].as_str().map(str::to_owned))
     }
 
     fn may_join(&self) -> bool {
@@ -169,7 +169,22 @@ impl Grouping for Grouper<'_> {
         self.done(format!("malformed:{problem}"))
     }
 
-    fn rejected<'a>(&'a self, _: &'a str, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+    fn rejected<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Value,
+        refusal: &'a CoreRefusal,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        // The core's refusal reaches `_rejected` as it came; a header that
+        // doesn't parse, before the core, has no kind.
+        let processed = self
+            .1
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("process:"));
+        let expected = self.0["core_error"].as_str().filter(|_| processed);
+        assert_eq!(refusal.kind.as_deref(), expected);
         self.done("rejected".into())
     }
 
@@ -285,8 +300,8 @@ impl Finisher<'_> {
 }
 
 impl Finishing for Finisher<'_> {
-    fn inbox_state(&self, _: &str, _: &str) -> Option<String> {
-        self.case["recorded"].as_str().map(str::to_owned)
+    fn inbox_state(&self, _: &str, _: &str) -> Result<Option<String>, Failure> {
+        Ok(self.case["recorded"].as_str().map(str::to_owned))
     }
 
     fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, ()> {
@@ -294,8 +309,8 @@ impl Finishing for Finisher<'_> {
         Box::pin(async {})
     }
 
-    fn group_active(&self, _: &str) -> bool {
-        self.case["group_status"].as_str() == Some("active")
+    fn group_active(&self, _: &str) -> Result<bool, Failure> {
+        Ok(self.case["group_status"].as_str() == Some("active"))
     }
 
     fn apply_dropped(&self, _: &str, _: &Value) -> Result<String, Failure> {
@@ -481,8 +496,8 @@ impl Dispatching for Frames<'_> {
 }
 
 impl Malforming for Frames<'_> {
-    fn group_epoch(&self, _: &str) -> Option<u64> {
-        self.held()
+    fn group_epoch(&self, _: &str) -> Result<Option<u64>, Failure> {
+        Ok(self.held())
     }
 
     fn emit<'b>(

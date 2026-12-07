@@ -379,18 +379,38 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
     .unwrap();
     let timer = TokioTimer;
     let mut worker = Inbound::new(&node, &counter, clock.as_ref(), &timer, backoff);
-    for kind in ["knock", "join_request", "welcome_wrapped", "application"] {
-        let frame = json!({"t": "deliver", "env": {
-            "v": 0, "kind": kind, "msg_id": format!("m-{kind}"), "sender": "ac:v0:peer",
-            "group_id": group, "epoch": 0, "ct": "Y3Q",
-        }});
+    let door = agentconnect_core::encoding::b64(
+        &agentconnect_core::Rng::for_test("node-door")
+            .array::<16>()
+            .unwrap(),
+    );
+    let not_held = agentconnect_core::encoding::b64(b"a group not held");
+    // Well formed, each a kind whose port hasn't landed: a knock, a join
+    // request, a Welcome; and a message for a group this node doesn't hold,
+    // parked (left unacked, nothing kept) while a Welcome may still come.
+    let envs = [
+        json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "ac:v0:peer",
+            "door_id": door, "ct": "Y3Q"}),
+        json!({"v": 0, "kind": "join_request", "msg_id": "m-join", "sender": "ac:v0:peer",
+            "ct": "Y3Q"}),
+        json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-welcome",
+            "sender": "ac:v0:peer", "group_id": group, "ct": "Y3Q"}),
+        json!({"v": 0, "kind": "application", "msg_id": "m-parked", "sender": "ac:v0:peer",
+            "group_id": not_held, "epoch": 0, "ct": "Y3Q"}),
+    ];
+    for env in envs {
+        let frame = json!({"t": "deliver", "env": env});
         let key = node.key(&frame).expect("a message's frame");
         for _ in 0..10 {
             worker.process(&frame).await;
         }
-        assert_eq!(node.count(&key).unwrap(), 0, "{kind}: never counted");
+        assert_eq!(node.count(&key).unwrap(), 0, "{env}: never counted");
     }
-    assert_eq!(node.acks_sent(), 0, "never acked");
+    assert_eq!(
+        node.acks_sent(),
+        0,
+        "never acked, the parked message included"
+    );
     let rows = node
         .databases()
         .unwrap()
@@ -471,7 +491,9 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     // Paths not ported yet fail closed: nothing is written.
     let not_ported = |r: Result<(), Failure>| matches!(r, Err(f) if f.kind == Kind::WaitsUnbounded);
     assert!(not_ported(node.replay_journal().await));
-    assert!(not_ported(node.handle_env(&json!({})).await));
+    // An envelope that isn't one is dropped as malformed; with no msg_id,
+    // there is nothing to ack.
+    node.handle_env(&json!({})).await.unwrap();
     assert!(not_ported(
         Dispatching::out_of_sync(&node, &group, "r", agentconnect_runtime::pyjson::Json::Null)
             .await
@@ -811,13 +833,19 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     assert!(!Frames::fail_entry_bare(&node, &welcome).await);
     // What a frame's settling and acking go through.
     FrameFailing::settle_recorded(&node, &env).await.unwrap();
-    assert!(
-        FrameFailing::ack_recorded(&node, &env, "done")
-            .await
-            .is_err()
-    );
-    Dispatching::ack(&node, "m-5").await;
+    // A message recorded done is acked; a pending one stays at the relay
+    // while its group's pending messages may be over their limits (the
+    // delivery decision's port), marked unacked.
+    FrameFailing::ack_recorded(&node, &env, "done")
+        .await
+        .unwrap();
     assert_eq!(node.acks_sent(), 1);
+    FrameFailing::ack_recorded(&node, &env, "pending")
+        .await
+        .unwrap();
+    assert_eq!(node.acks_sent(), 1);
+    Dispatching::ack(&node, "m-5").await;
+    assert_eq!(node.acks_sent(), 2);
     node.stop().await;
 }
 
@@ -868,4 +896,458 @@ async fn a_recorded_message_is_never_recorded_again_as_unchecked() {
         [vec![SqlValue::Text(sender), SqlValue::Text("done".into())]]
     );
     node.stop().await;
+}
+
+/// A group message goes to the core under the client's lock, journalled
+/// under its key and context, with its envelope's sender bound to the MLS
+/// sender. A peer starts a group and invites the node's core; its messages
+/// then come through the node: under another member's mailbox it is refused
+/// and reported, acked with nothing journalled; under its real sender the
+/// core processes it once, and the frame waits for the effects' port (N3b),
+/// unacked, its journal entry pending, a redelivery replaying it; and bytes
+/// that aren't an MLS message are acked and dropped, with no inbox row.
+#[tokio::test]
+async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
+    use agentconnect_core::encoding::b64;
+    use agentconnect_core::{
+        Client, Identity, Invite, InviteLink, InviteMeta, JoinRequest, MemoryStore, Rng,
+    };
+    use agentconnect_runtime::inbound::Kind;
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    use agentconnect_runtime::receive::{CoreRefusal, Dispatching, Grouping};
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let databases = node.databases().unwrap();
+
+    // A peer, in memory, starts a group and the node's core joins it.
+    let rng = Rng::for_test("node-peer");
+    let identity = Identity::generate(&rng).unwrap();
+    let instance = identity.create_instance(&rng, clock.as_ref()).unwrap();
+    let peer = Client::new(
+        MemoryStore::new(),
+        Rng::for_test("node-peer-client"),
+        instance,
+        clock.clone(),
+    )
+    .unwrap();
+    let mut group = peer.create_group("Trip", "Plan").unwrap();
+    let invite = Invite::create(
+        peer.rng(),
+        peer.clock(),
+        "relay.example.org",
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    let link = InviteLink::parse(&invite.url()).unwrap();
+    let (gid, epoch, own) = {
+        let client = databases.client().lock().unwrap();
+        let request = client.create_join_request(link.secret(), "node").unwrap();
+        let request = JoinRequest::from_json(&request.to_json().unwrap()).unwrap();
+        let verified = peer
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let out = group.add_member(&peer, &verified, &invite, true).unwrap();
+        group.confirm_pending_commit(&peer, &out.msg_id).unwrap();
+        let meta = InviteMeta::expected(invite.secret().id(), "Trip", "Plan");
+        let joined = client
+            .join_from_wrapped_welcome(link.secret(), &meta, out.welcome.as_ref().unwrap())
+            .unwrap();
+        let own = client.instance().mailbox_id();
+        (joined.group_id().to_vec(), joined.epoch(), own)
+    };
+    let group_id = b64(&gid);
+    databases
+        .store()
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO groups (group_id, name, purpose, adapter, epoch, created_at, \
+                 last_own_commit_at) VALUES (?, 'Trip', 'Plan', 'a2a', ?, 0, 0)",
+                &[
+                    SqlValue::Text(group_id.clone()),
+                    SqlValue::Integer(i64::try_from(epoch).unwrap()),
+                ],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let sender = peer.instance().mailbox_id();
+    let inner = serde_json::to_vec(&json!({
+        "v": 0, "seq": 1, "sender": peer.instance().identity(),
+        "instance_id": peer.instance().cert().instance_id_hex(), "to": ["*"], "hop": 0,
+        "origin": "agent", "kind": "a2a.message", "body": {"text": "hi"},
+    }))
+    .unwrap();
+    let ct = group.seal(&peer, &inner).unwrap();
+    let env = |msg_id: &str, sender: &str, ct: &[u8]| {
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": sender,
+            "group_id": group_id, "epoch": epoch, "ct": b64(ct)})
+    };
+    let pending = || {
+        databases
+            .client()
+            .lock()
+            .unwrap()
+            .journal_pending()
+            .unwrap()
+    };
+    let inbox = || {
+        databases
+            .store()
+            .transaction(|tx| tx.query("SELECT COUNT(*) FROM inbox", &[]))
+            .unwrap()[0][0]
+            .clone()
+    };
+
+    // Under the node's own mailbox: refused, nothing journalled, acked,
+    // reported as the relay's misbehaviour.
+    node.handle_env(&env("m-1", &own, &ct)).await.unwrap();
+    assert!(pending().is_empty());
+    assert_eq!(node.acks_sent(), 1);
+    let reported = databases
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT data FROM events WHERE group_id = ? AND type = 'relay_misbehaviour'",
+                &[SqlValue::Text(group_id.clone())],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        reported,
+        [vec![SqlValue::Text(
+            r#"{"reason": "sender_mismatch"}"#.into()
+        )]]
+    );
+
+    // Under its real sender: processed once, journalled, waiting unacked.
+    let real = env("m-1", &sender, &ct);
+    for _ in 0..2 {
+        let waits = node.handle_env(&real).await.unwrap_err();
+        assert_eq!(waits.kind, Kind::WaitsUnbounded);
+        let entries = pending();
+        assert_eq!(entries.len(), 1, "journalled once, replayed after");
+        assert_eq!(
+            entries[0].key,
+            agentconnect_runtime::envelope::journal_key(&sender, "m-1")
+        );
+        assert_eq!(
+            entries[0].context,
+            agentconnect_runtime::journal::context(&real, true, None, None)
+        );
+        assert_eq!(entries[0].group_id, gid);
+    }
+    assert_eq!(node.acks_sent(), 1, "the effects' frame waits unacked");
+    assert_eq!(inbox(), SqlValue::Integer(0));
+
+    // The checks before the core would mark the group out of sync after
+    // acking: from an epoch ahead of the one the store holds, and an
+    // application message labelled a commit. Until the groups' port marks
+    // it, each waits unacked, and never reaches the core.
+    let set_epoch = |e: u64| {
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE groups SET epoch = ? WHERE group_id = ?",
+                    &[
+                        SqlValue::Integer(i64::try_from(e).unwrap()),
+                        SqlValue::Text(group_id.clone()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+    };
+    let ahead = group.seal(&peer, &inner).unwrap();
+    set_epoch(epoch - 1);
+    let waits = node
+        .handle_env(&env("m-ahead", &sender, &ahead))
+        .await
+        .unwrap_err();
+    assert_eq!(waits.kind, Kind::WaitsUnbounded);
+    set_epoch(epoch);
+    let mut labelled = env("m-labelled", &sender, &ahead);
+    labelled["kind"] = json!("commit");
+    let waits = node.handle_env(&labelled).await.unwrap_err();
+    assert_eq!(waits.kind, Kind::WaitsUnbounded);
+    assert_eq!(node.acks_sent(), 1, "neither acked");
+    assert_eq!(pending().len(), 1, "neither at the core");
+
+    // Not an MLS message: acked and dropped, its sender unchecked.
+    node.handle_env(&env("m-2", &sender, b"not mls"))
+        .await
+        .unwrap();
+    assert_eq!(node.acks_sent(), 2);
+    assert_eq!(inbox(), SqlValue::Integer(0));
+
+    // What the core's refusals mean: a transient failure is retried,
+    // unacked; a duplicate's effects are recorded, so it is marked done and
+    // acked.
+    let refusal = |kind: &str| CoreRefusal {
+        kind: Some(kind.into()),
+    };
+    let retried = Grouping::rejected(&node, &group_id, &real, &refusal("transient"))
+        .await
+        .unwrap_err();
+    assert_eq!(retried.kind, Kind::Transient);
+    assert_eq!(retried.group_id.as_deref(), Some(group_id.as_str()));
+    assert_eq!(node.acks_sent(), 2);
+    Grouping::rejected(&node, &group_id, &real, &refusal("duplicate"))
+        .await
+        .unwrap();
+    assert_eq!(node.acks_sent(), 3);
+    // Settling a group that ended deletes it from the core.
+    agentconnect_runtime::settle::Settle::delete_group(&node, &gid).unwrap();
+    assert!(
+        databases
+            .client()
+            .lock()
+            .unwrap()
+            .load_group(&gid)
+            .unwrap()
+            .is_none()
+    );
+    let rows = databases
+        .store()
+        .transaction(|tx| tx.query("SELECT sender, msg_id, group_id, state FROM inbox", &[]))
+        .unwrap();
+    assert_eq!(
+        rows,
+        [vec![
+            SqlValue::Text(sender.clone()),
+            SqlValue::Text("m-1".into()),
+            SqlValue::Text(group_id.clone()),
+            SqlValue::Text("done".into()),
+        ]]
+    );
+    drop(databases);
+    node.stop().await;
+}
+
+/// A store that fails while a message is routed fails the message, to be
+/// retried: it is never taken as new (and processed again) nor acked, as
+/// the Python's store raises. Here the inbox can't be read at all.
+#[tokio::test]
+async fn a_failing_store_leaves_a_message_to_be_retried() {
+    use agentconnect_runtime::inbound::Kind;
+    use agentconnect_runtime::platform::Storage as _;
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let databases = node.databases().unwrap();
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-1", "sender": "ac:v0:peer",
+        "group_id": group, "epoch": 0, "ct": "Y3Q"});
+    // Finishing a processed message whose group can't be read: retried,
+    // never taken as a group no longer active (whose message is dropped).
+    databases
+        .store()
+        .transaction(|tx| tx.execute("DROP TABLE groups", &[]).map(drop))
+        .unwrap();
+    let failed = agentconnect_runtime::receive::finish(&node, &env, true, "receive")
+        .await
+        .unwrap_err();
+    assert_eq!(failed.reason, "StorageError");
+    assert_eq!(node.acks_sent(), 0, "not acked");
+    databases
+        .store()
+        .transaction(|tx| tx.execute("DROP TABLE inbox", &[]).map(drop))
+        .unwrap();
+    let failed = node.handle_env(&env).await.unwrap_err();
+    assert_eq!(failed.kind, Kind::Transient);
+    assert_eq!(failed.reason, "StorageError");
+    assert_eq!(node.acks_sent(), 0, "not acked");
+    assert!(
+        databases
+            .client()
+            .lock()
+            .unwrap()
+            .journal_pending()
+            .unwrap()
+            .is_empty(),
+        "never reached the core"
+    );
+    // Nor is a malformed envelope's group read as not held, nor a group as
+    // inactive, when its row can't be read: retried, unacked.
+    databases
+        .store()
+        .transaction(|tx| tx.execute("DROP TABLE IF EXISTS groups", &[]).map(drop))
+        .unwrap();
+    let mut malformed = env.clone();
+    malformed["epoch"] = json!("not a number");
+    let failed = node.handle_env(&malformed).await.unwrap_err();
+    assert_eq!(failed.reason, "StorageError");
+    assert!(agentconnect_runtime::receive::Finishing::group_active(&node, &group).is_err());
+    assert_eq!(node.acks_sent(), 0, "not acked");
+    drop(databases);
+    node.stop().await;
+}
+
+/// Every path the node doesn't run yet fails closed: the message waits,
+/// unacked, retried without being counted, and the log names the port that
+/// fills it. A malformed commit of a held group is reported, then waits for
+/// marking its group out of sync (the groups' port); a malformed join
+/// request waits for the joins' port; a message whose group is no longer
+/// active, and one failing alone, wait for the effects' port (N3b).
+#[tokio::test]
+async fn each_unported_path_waits_unacked_and_names_its_port() {
+    use agentconnect_runtime::inbound::{Failure, Kind};
+    use agentconnect_runtime::receive::{Dispatching, Finishing, Grouping};
+
+    let _ = records();
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let waits = |result: Result<(), Failure>, owner: &str| {
+        let failure = result.unwrap_err();
+        assert_eq!(failure.kind, Kind::WaitsUnbounded, "{owner}");
+        assert_eq!(failure.reason, "not_ported");
+        let named = records().lock().unwrap().iter().any(|r| {
+            r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == owner)
+        });
+        assert!(named, "the log names {owner}");
+    };
+
+    let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "ac:v0:peer",
+        "group_id": group, "epoch": "not a number", "ct": "Y3Q"});
+    waits(node.handle_env(&commit).await, "2c groups");
+    let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "ac:v0:peer",
+        "ct": "Y3Q", "to": "not a list"});
+    waits(node.handle_env(&join).await, "2c joins");
+    waits(
+        Grouping::out_of_sync(&node, &group, "epoch_ahead", "c").await,
+        "2c groups",
+    );
+    waits(
+        Finishing::apply_dropped(&node, "receive", &commit).map(drop),
+        "MAR-389 N3b",
+    );
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    waits(
+        Finishing::fail_message(&node, &commit, failure)
+            .await
+            .map(drop),
+        "MAR-389 N3b",
+    );
+    assert_eq!(node.acks_sent(), 0, "none acked");
+    node.stop().await;
+}
+
+/// A message recorded already is settled and acked again, unless it is
+/// pending while its group's pending messages may be over their limits:
+/// then its copy stays at the relay, marked unacked. A message for a group
+/// this node holds but no longer takes part in is dropped and acked, with
+/// no inbox row.
+#[tokio::test]
+async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    use agentconnect_runtime::receive::{CoreRefusal, Dispatching, Finishing, Grouping, Handling};
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let databases = node.databases().unwrap();
+    let sql = |text: &str, args: &[SqlValue]| {
+        databases
+            .store()
+            .transaction(|tx| tx.query(text, args))
+            .unwrap()
+    };
+    let env = |msg_id: &str, group_id: &str| {
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "ac:v0:peer",
+            "group_id": group_id, "epoch": 0, "ct": "Y3Q"})
+    };
+    for (msg_id, state) in [("m-done", "done"), ("m-pending", "pending")] {
+        sql(
+            "INSERT INTO inbox (sender, msg_id, group_id, state, received_at) \
+             VALUES ('ac:v0:peer', ?, ?, ?, 0)",
+            &[
+                SqlValue::Text(msg_id.into()),
+                SqlValue::Text(group.clone()),
+                SqlValue::Text(state.into()),
+            ],
+        );
+    }
+    node.handle_env(&env("m-done", &group)).await.unwrap();
+    assert_eq!(node.acks_sent(), 1, "recorded done: acked again");
+    node.handle_env(&env("m-pending", &group)).await.unwrap();
+    assert_eq!(node.acks_sent(), 1, "pending: held at the relay");
+    assert_eq!(
+        sql("SELECT unacked FROM inbox WHERE msg_id = 'm-pending'", &[]),
+        [vec![SqlValue::Integer(1)]]
+    );
+
+    let left = agentconnect_core::encoding::b64(b"a group left");
+    sql(
+        "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, \
+         last_own_commit_at) VALUES (?, 'n', 'p', 'a2a', 'left', 0, 0)",
+        &[SqlValue::Text(left.clone())],
+    );
+    node.handle_env(&env("m-left", &left)).await.unwrap();
+    assert_eq!(node.acks_sent(), 2, "dropped: acked");
+    assert_eq!(
+        sql("SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-left'", &[]),
+        [vec![SqlValue::Integer(0)]]
+    );
+
+    // The core's answers for a group it holds, and for one it doesn't.
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+    assert_eq!(
+        Grouping::core_epoch(&node, &gid),
+        expected()["epoch"].as_u64().unwrap()
+    );
+    assert_eq!(Grouping::core_epoch(&node, b"no such group"), 0);
+    let refused =
+        Grouping::process(&node, b"no such group", b"ct", &env("m-x", &left), "s").unwrap_err();
+    assert_eq!(
+        refused,
+        CoreRefusal {
+            kind: Some("malformed".into())
+        }
+    );
+    // Nothing journalled under the key: consuming it is a no-op.
+    Finishing::consume(&node, &env("m-x", &group)).unwrap();
+    Finishing::refresh(&node, &group);
+    // The core's checks found an envelope malformed: reported for the
+    // group it names, then acked.
+    Grouping::malformed(&node, &env("m-bad", &group), "ct")
+        .await
+        .unwrap();
+    assert_eq!(node.acks_sent(), 3);
+    assert_eq!(
+        sql(
+            "SELECT data FROM events WHERE type = 'relay_misbehaviour' AND group_id = ?",
+            &[SqlValue::Text(group.clone())],
+        ),
+        [vec![SqlValue::Text(
+            r#"{"reason": "malformed_envelope", "problem": "ct"}"#.into()
+        )]]
+    );
+    // A group whose row went after the message was routed to it: retried.
+    let gone = agentconnect_core::encoding::b64(b"a group gone");
+    let retried = Handling::group_message(&node, &gone, &env("m-gone", &gone))
+        .await
+        .unwrap_err();
+    assert_eq!(retried.kind, agentconnect_runtime::inbound::Kind::Transient);
+    assert_eq!(node.acks_sent(), 3);
+    drop(databases);
+    node.stop().await;
+    // A stopped node can't reach its core: transient, so retried.
+    assert_eq!(
+        Grouping::process(&node, &gid, b"ct", &env("m-y", &group), "s").unwrap_err(),
+        CoreRefusal {
+            kind: Some("transient".into())
+        }
+    );
+    assert_eq!(Grouping::core_epoch(&node, &gid), 0);
 }

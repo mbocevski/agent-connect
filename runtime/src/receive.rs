@@ -44,10 +44,18 @@ pub enum Route {
 /// What [`route`] asks the runtime.
 pub trait Lookups {
     /// The inbox state of `sender`'s message `msg_id`, if recorded.
-    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried, never taken as new.
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure>;
 
     /// The status of the group `group_id`, if this instance holds it.
-    fn group_status(&self, group_id: &str) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried.
+    fn group_status(&self, group_id: &str) -> Result<Option<String>, Failure>;
 
     /// Whether a join this instance started may still complete.
     fn may_join(&self) -> bool;
@@ -58,31 +66,34 @@ fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// Where `env` goes (`_handle_env_inner`).
-#[must_use]
-pub fn route(env: &Value, lookups: &dyn Lookups) -> Route {
+///
+/// # Errors
+///
+/// The store's failure, as the Python's store raises it.
+pub fn route(env: &Value, lookups: &dyn Lookups) -> Result<Route, Failure> {
     if let Some(problem) = envelope::problem(env) {
-        return Route::Malformed(problem);
+        return Ok(Route::Malformed(problem));
     }
     // Well formed: the ids and the kind are strings. A Welcome, a join
     // request and a knock are keyed in their own key spaces.
     let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
-    if let Some(state) = lookups.inbox_state(&sender, &msg_id) {
-        return Route::Recorded(state);
+    if let Some(state) = lookups.inbox_state(&sender, &msg_id)? {
+        return Ok(Route::Recorded(state));
     }
-    match text(env, "kind").unwrap_or_default() {
+    Ok(match text(env, "kind").unwrap_or_default() {
         "knock" => Route::Knock,
         "join_request" => Route::JoinRequest,
         "welcome_wrapped" => Route::Welcome,
         "application" | "commit" | "proposal" => {
             let group_id = text(env, "group_id").unwrap_or_default();
-            match lookups.group_status(group_id) {
+            match lookups.group_status(group_id)? {
                 Some(status) if status == "active" => Route::Group(group_id.to_owned()),
                 None if lookups.may_join() => Route::Park(group_id.to_owned()),
                 _ => Route::Dropped,
             }
         }
         _ => Route::Dropped,
-    }
+    })
 }
 
 /// What the checks before the core make of a group message
@@ -315,7 +326,7 @@ pub trait Handling: Lookups + Sync {
 ///
 /// The failure of what it was handed to.
 pub async fn handle_env<H: Handling>(h: &H, env: &Value) -> Result<(), Failure> {
-    match route(env, h) {
+    match route(env, h)? {
         Route::Malformed(problem) => h.malformed(env, problem).await,
         Route::Recorded(state) => {
             h.settle_recorded(env).await;
@@ -343,6 +354,23 @@ pub async fn handle_env<H: Handling>(h: &H, env: &Value) -> Result<(), Failure> 
     }
 }
 
+/// What a core failure means for the message, by its kind
+/// (`_core_error`): `transient` for one that says nothing about the
+/// message (storage, keys, randomness, an internal failure, a panic: the
+/// node reports a panic as `transient`), `own_commit_lost` and `duplicate`
+/// as they are, `unauthorized_commit` for `unauthorized`, and `rejected`
+/// for any other, a refusal with no kind included.
+#[must_use]
+pub fn core_error(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("transient") => "transient",
+        Some("own_commit_lost") => "own_commit_lost",
+        Some("duplicate") => "duplicate",
+        Some("unauthorized") => "unauthorized_commit",
+        _ => "rejected",
+    }
+}
+
 /// How the core refused a message it was given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreRefusal {
@@ -360,11 +388,13 @@ pub trait Grouping: Sync {
         problem: &'static str,
     ) -> BoxFuture<'a, Result<(), Failure>>;
 
-    /// The core refused the message, or its header (`_rejected`).
+    /// The core refused the message, or its header, for `refusal`
+    /// (`_rejected`; what it means: [`core_error`]).
     fn rejected<'a>(
         &'a self,
         group_id: &'a str,
         env: &'a Value,
+        refusal: &'a CoreRefusal,
     ) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Ack the relay's copy.
@@ -449,7 +479,7 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
         || g.core_epoch(&gid),
     ) {
         BeforeCore::Malformed => g.malformed(env, "ct").await,
-        BeforeCore::Rejected => g.rejected(group_id, env).await,
+        BeforeCore::Rejected => g.rejected(group_id, env, &CoreRefusal { kind: None }).await,
         BeforeCore::Dropped {
             reason,
             out_of_sync,
@@ -483,7 +513,7 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
                         g.ack(msg_id).await;
                         g.misbehaving(group_id, "sender_mismatch", &cause).await
                     }
-                    Refused::Rejected => g.rejected(group_id, env).await,
+                    Refused::Rejected => g.rejected(group_id, env, &refusal).await,
                 },
             }
         }
@@ -632,7 +662,11 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
 /// `Engine._malformed` makes.
 pub trait Malforming: Sync {
     /// The epoch this instance holds for the group, if it holds it.
-    fn group_epoch(&self, group_id: &str) -> Option<u64>;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the envelope is retried, unacked.
+    fn group_epoch(&self, group_id: &str) -> Result<Option<u64>, Failure>;
 
     /// Raise `kind` for the group, with `cause` and `data` (`emit`).
     fn emit<'a>(
@@ -680,7 +714,10 @@ pub async fn malformed<M: Malforming + ?Sized>(
 ) -> Result<(), Failure> {
     tracing::info!(problem, "envelope_malformed");
     let kind = text(env, "kind");
-    let held = text(env, "group_id").and_then(|g| m.group_epoch(g).map(|e| (g, e)));
+    let held = match text(env, "group_id") {
+        Some(g) => m.group_epoch(g)?.map(|e| (g, e)),
+        None => None,
+    };
     if let Some((group_id, epoch)) = held {
         let cause = format!("malformed_envelope/{group_id}/{problem}/{epoch}");
         let data = Json::Object(vec![
@@ -725,7 +762,12 @@ pub fn frame_key(
 /// The runtime's side of finishing a processed group message.
 pub trait Finishing {
     /// The inbox state of `sender`'s message `msg_id`, if recorded.
-    fn inbox_state(&self, sender: &str, msg_id: &str) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried, its effects never
+    /// applied twice.
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure>;
 
     /// Finish what follows a recorded message's effects
     /// (`_settle_recorded`, [`crate::settle::settle_recorded`]);
@@ -733,7 +775,11 @@ pub trait Finishing {
     fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()>;
 
     /// Whether this instance holds the group and it is active.
-    fn group_active(&self, group_id: &str) -> bool;
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried.
+    fn group_active(&self, group_id: &str) -> Result<bool, Failure>;
 
     /// In one transaction (`_apply`): record the message as dropped.
     ///
@@ -825,10 +871,10 @@ pub async fn finish<F: Finishing + ?Sized>(
         text(env, "sender").unwrap_or_default(),
         text(env, "msg_id").unwrap_or_default(),
     );
-    let mut state = f.inbox_state(sender, msg_id);
+    let mut state = f.inbox_state(sender, msg_id)?;
     if state.is_some() {
         f.settle_recorded(env).await;
-    } else if !f.group_active(group_id) {
+    } else if !f.group_active(group_id)? {
         state = Some(f.apply_dropped(path, env)?);
     } else {
         state = Some(match f.apply_effects(path, env, from_relay) {
@@ -863,11 +909,11 @@ mod tests {
     struct None_;
 
     impl Lookups for None_ {
-        fn inbox_state(&self, _: &str, _: &str) -> Option<String> {
-            None
+        fn inbox_state(&self, _: &str, _: &str) -> Result<Option<String>, Failure> {
+            Ok(None)
         }
-        fn group_status(&self, _: &str) -> Option<String> {
-            None
+        fn group_status(&self, _: &str) -> Result<Option<String>, Failure> {
+            Ok(None)
         }
         fn may_join(&self) -> bool {
             false
@@ -878,11 +924,31 @@ mod tests {
     fn a_group_message_for_a_group_not_held_and_no_join_is_dropped() {
         let env = serde_json::json!({"v": 0, "kind": "proposal", "msg_id": "m",
             "sender": "s", "ct": "", "group_id": "g", "epoch": 1});
-        assert_eq!(route(&env, &None_), Route::Dropped);
+        assert_eq!(route(&env, &None_).unwrap(), Route::Dropped);
     }
 
     /// A frame's `msg_id` reads as Python's `str()` of it, whatever the
     /// relay put there.
+    /// A core failure's kind means what `_core_error` makes of it; the
+    /// kinds are the core's own names.
+    #[test]
+    fn a_core_failure_means_what_the_python_makes_of_it() {
+        use agentconnect_core::ErrorKind as K;
+        for (kind, meaning) in [
+            (K::Transient, "transient"),
+            (K::OwnCommitLost, "own_commit_lost"),
+            (K::Duplicate, "duplicate"),
+            (K::Unauthorized, "unauthorized_commit"),
+            (K::SenderMismatch, "rejected"),
+            (K::Malformed, "rejected"),
+            (K::Authentication, "rejected"),
+            (K::Other, "rejected"),
+        ] {
+            assert_eq!(core_error(Some(kind.as_str())), meaning, "{kind:?}");
+        }
+        assert_eq!(core_error(None), "rejected");
+    }
+
     #[test]
     fn a_relay_value_reads_as_pythons_str_of_it() {
         use serde_json::json;

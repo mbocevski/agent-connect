@@ -77,6 +77,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         )
     }
 
+    /// Events raised from now take their ids from `scope`
+    /// (`Engine._causing`); returns what to [`Node::leave_scope`] with.
+    pub(super) fn enter_scope(&self, scope: &str) -> Option<(String, u64)> {
+        self.events
+            .causes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .enter(scope)
+    }
+
+    /// Back to the scope [`Node::enter_scope`] replaced.
+    pub(super) fn leave_scope(&self, saved: Option<(String, u64)>) {
+        self.events
+            .causes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .restore(saved);
+    }
+
     /// How many times the events worker was woken.
     #[must_use]
     pub fn event_wakes(&self) -> u64 {
