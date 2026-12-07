@@ -77,6 +77,7 @@ pub mod held;
 pub mod identity;
 pub mod inbound;
 pub mod introductions;
+pub mod invites;
 pub mod joins;
 pub mod journal;
 pub mod knocks;
