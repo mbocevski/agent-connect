@@ -8,8 +8,10 @@
 
 #[cfg(feature = "native")]
 use std::path::Path;
+#[cfg(feature = "native")]
+use std::sync::TryLockError;
 #[cfg(feature = "sqlite")]
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "sqlite")]
 use agentconnect_core::DbKey;
@@ -166,8 +168,8 @@ impl Sql {
 /// Run `f` on `conn` with its busy timeout at 0, so it never waits for
 /// another connection, and the timeout as it was after: restored however
 /// `f` ends (an error, a panic). Left at 0, every write under contention
-/// would fail at once.
-#[cfg(feature = "sqlite")]
+/// would fail at once. Only the native store's checkpoint uses it.
+#[cfg(feature = "native")]
 fn without_waiting<R>(
     conn: &Connection,
     f: impl FnOnce(&Connection) -> rusqlite::Result<R>,

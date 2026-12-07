@@ -13,6 +13,9 @@ set -eu
 BUDGET=1000000
 
 target=wasm32-unknown-unknown
+# A warning on this target fails the build, as clippy's does for the native one
+# (code only the native build uses has to be gated, or it is dead code here).
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS=-Dwarnings
 out="${CARGO_TARGET_DIR:-target}"
 bindings="$out/runtime-wasm/nodejs"
 
