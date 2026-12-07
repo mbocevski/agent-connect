@@ -53,7 +53,11 @@ pub trait Holding {
     fn now(&self) -> i64;
 
     /// Run `body` in one store transaction: committed if it returns `Ok`,
-    /// rolled back if it returns an error.
+    /// rolled back if it returns an error. A host already inside the
+    /// caller's transaction runs it in a savepoint there, through
+    /// `store::savepoint` or `store::lent_savepoint`, never its own
+    /// `SAVEPOINT` statements: [`hold`]'s writes are then all or nothing in
+    /// that transaction.
     ///
     /// # Errors
     ///
@@ -120,7 +124,8 @@ pub trait Holding {
         data: &Json,
     ) -> Result<Option<Json>, Failure>;
 
-    /// Wake the held-items timer.
+    /// Wake the held-items timer: after the outermost commit, dropped on a
+    /// rollback, so a hold rolled back with its savepoint wakes nothing.
     fn wake(&self);
 
     /// Hand an event to the adapters.
@@ -454,27 +459,35 @@ pub fn hold<H: HeldRoutes + ?Sized>(host: &H, m: &ToHold<'_>) -> Result<Vec<Json
         expires_at: now.saturating_add(host.approval_ttl(m.group_id)?),
         status: "pending".into(),
     };
-    host.add_held(&item)?;
-    let taken = host.held_row(&item.hold_id)?.is_some_and(|stored| {
-        (&stored.group_id, &stored.direction, &stored.msg_id)
-            != (&item.group_id, &item.direction, &item.msg_id)
-    });
-    if taken {
-        return Err(Failure {
-            kind: Kind::Fails,
-            group_id: Some(m.group_id.to_owned()),
-            reason: "hold_id_taken".into(),
+    // The hold and its event, or neither: in the caller's transaction, as
+    // a savepoint (`in_transaction` nests), since the caller may go on to
+    // commit after a failure here.
+    let events = host.in_transaction(&mut || {
+        host.add_held(&item)?;
+        let taken = host.held_row(&item.hold_id)?.is_some_and(|stored| {
+            (&stored.group_id, &stored.direction, &stored.msg_id)
+                != (&item.group_id, &item.direction, &item.msg_id)
         });
-    }
-    host.wake();
-    let cause = format!("hold={}", item.hold_id);
-    let event = host.record(
-        m.group_id,
-        "message_held",
-        &cause,
-        &held_event(&held_of(&item)),
-    )?;
-    Ok(event.into_iter().collect())
+        if taken {
+            return Err(Failure {
+                kind: Kind::Fails,
+                group_id: Some(m.group_id.to_owned()),
+                reason: "hold_id_taken".into(),
+            });
+        }
+        // As the Python wakes it, before the event: a signal, harmless if
+        // the savepoint rolls back.
+        host.wake();
+        let cause = format!("hold={}", item.hold_id);
+        let event = host.record(
+            m.group_id,
+            "message_held",
+            &cause,
+            &held_event(&held_of(&item)),
+        )?;
+        Ok(event.into_iter().collect())
+    })?;
+    Ok(events)
 }
 
 /// `str(value)` of a JSON value, as the Python spells it for a kind: the

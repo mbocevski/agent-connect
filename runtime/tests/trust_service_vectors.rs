@@ -112,6 +112,8 @@ struct StandIn<'a> {
     tx: &'a mut dyn Tx,
     world: &'a Value,
     calls: Vec<Value>,
+    /// Fail the audit row: a write after the rule's.
+    fail_audit: bool,
 }
 
 fn storage(e: impl std::fmt::Display) -> StorageError {
@@ -205,6 +207,9 @@ impl RulesHost for StandIn<'_> {
     }
 
     fn audit(&mut self, decision: &str, reason: &str) -> Result<(), StorageError> {
+        if self.fail_audit {
+            return Err(StorageError::Backend("injected".into()));
+        }
         self.calls.push(json!(["audit", decision, reason]));
         Ok(())
     }
@@ -290,6 +295,7 @@ fn the_rule_routes_do_what_the_python_does_step_by_step() {
                         tx,
                         world,
                         calls: Vec::new(),
+                        fail_audit: false,
                     };
                     let result = match run(&mut host, &human, op, args) {
                         Ok(v) => json!({ "ok": v }),
@@ -333,6 +339,7 @@ fn with_rule(caps: &str, body: &Value) -> Error {
                 tx,
                 world: &world,
                 calls: Vec::new(),
+                fail_audit: false,
             };
             out = rules::preview(&mut host, &human, body).err();
             Ok(())
@@ -358,4 +365,53 @@ fn a_stored_rule_the_python_cant_read_fails_the_route() {
         e.to_string(),
         "400 bad_request: name must be 1 to 32 of a-z, 0-9 and -"
     );
+}
+
+/// A rule change is written all together or not at all: a failure on a
+/// later write (the audit row, after the rule's) leaves no rule behind in
+/// the caller's transaction, which then commits.
+#[test]
+fn a_change_that_fails_part_way_writes_nothing() {
+    let (_dir, store) = open();
+    let digest = HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let world = json!({"now": 100, "active": true, "serves_restricted": true, "listing": null});
+    let pin = json!({"entries": [{"identity": format!("ac:v0:{}", "A".repeat(43))}]});
+    let body = json!({"action": "create", "name": "pinned", "kind": "pinned", "fields": pin});
+    let stand_in = |tx: &mut dyn Tx, fail_audit: bool, body: &Value| {
+        let mut h = StandIn {
+            tx,
+            world: &world,
+            calls: Vec::new(),
+            fail_audit,
+        };
+        let preview = rules::preview(&mut h, &human, body).unwrap();
+        let mut commit = body.clone();
+        commit["hash"] = preview["hash"].clone();
+        rules::commit(&mut h, &human, &commit).map(drop)
+    };
+    let rules_now = |store: &Store<SqlCipherStorage>| {
+        store
+            .storage()
+            .transaction(|tx| tx.query("SELECT name FROM trust_rules", &[]))
+            .unwrap()
+            .len()
+    };
+    store
+        .storage()
+        .transaction(|tx| {
+            assert!(matches!(stand_in(tx, true, &body), Err(Error::Storage(_))));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rules_now(&store), 0);
+    // The control: without the failure, the rule is written.
+    store
+        .storage()
+        .transaction(|tx| {
+            stand_in(tx, false, &body).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rules_now(&store), 1);
 }

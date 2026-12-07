@@ -499,3 +499,138 @@ fn a_hold_id_taken_by_another_message_is_refused() {
     let e = held::hold(&host, &m).unwrap_err();
     assert_eq!(e.reason, "hold_id_taken");
 }
+
+/// A host whose every store call is on one transaction the test owns, as
+/// the node's are on the message's: `in_transaction` is a savepoint on it,
+/// and `record` can be made to fail (a write after the hold's).
+struct Shared<'a> {
+    tx: RefCell<&'a mut dyn Tx>,
+    fail_record: bool,
+}
+
+impl Shared<'_> {
+    fn on<T>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<T, agentconnect_runtime::platform::StorageError>,
+    ) -> Result<T, Failure> {
+        let mut tx = self.tx.borrow_mut();
+        f(&mut **tx).map_err(failed)
+    }
+}
+
+impl Holding for Shared<'_> {
+    fn now(&self) -> i64 {
+        100
+    }
+    fn in_transaction(
+        &self,
+        body: &mut dyn FnMut() -> Result<Vec<Json>, Failure>,
+    ) -> Result<Vec<Json>, Failure> {
+        self.on(|tx| tx.execute("SAVEPOINT t", &[]).map(drop))?;
+        let out = body();
+        if out.is_err() {
+            self.on(|tx| tx.execute("ROLLBACK TO t", &[]).map(drop))?;
+        }
+        self.on(|tx| tx.execute("RELEASE t", &[]).map(drop))?;
+        out
+    }
+    fn held_items(&self) -> Result<Vec<Held>, Failure> {
+        unreachable!()
+    }
+    fn set_held_status(&self, _: &str, _: &str) -> Result<bool, Failure> {
+        unreachable!()
+    }
+    fn inbox_state(&self, _: i64) -> Result<Option<String>, Failure> {
+        unreachable!()
+    }
+    fn set_inbox_state(&self, _: i64, _: &str) -> Result<(), Failure> {
+        unreachable!()
+    }
+    fn reject_task(&self, _: &str, _: &str, _: &str) -> Result<(), Failure> {
+        unreachable!()
+    }
+    fn audit(&self, _: &Held, _: &str) -> Result<(), Failure> {
+        unreachable!()
+    }
+    fn record(&self, _: &str, _: &str, cause: &str, _: &Json) -> Result<Option<Json>, Failure> {
+        if self.fail_record {
+            return Err(failed("injected"));
+        }
+        Ok(Some(one("recorded", Json::String(cause.into()))))
+    }
+    fn wake(&self) {}
+    fn notify<'a>(&'a self, _event: &'a Json) -> BoxFuture<'a, Result<(), Failure>> {
+        unreachable!()
+    }
+}
+
+impl HeldRoutes for Shared<'_> {
+    fn held_row(&self, hold_id: &str) -> Result<Option<HeldRow>, Failure> {
+        self.on(|tx| held_store::held(tx, hold_id))
+    }
+    fn held_rows(&self) -> Result<Vec<HeldRow>, Failure> {
+        unreachable!()
+    }
+    fn add_held(&self, item: &HeldRow) -> Result<(), Failure> {
+        self.on(|tx| held_store::add_held(tx, item))
+    }
+    fn approval_ttl(&self, _: &str) -> Result<i64, Failure> {
+        Ok(60)
+    }
+    fn group_active(&self, _: &str) -> Result<bool, Failure> {
+        unreachable!()
+    }
+    fn inbox_inner(&self, _: i64) -> Result<Option<Json>, Failure> {
+        unreachable!()
+    }
+    fn release_inbound(&self, _: &HeldRow) -> Result<(), Failure> {
+        unreachable!()
+    }
+    fn enqueue_send(&self, _: &str, _: &Json) -> Result<(), Failure> {
+        unreachable!()
+    }
+    fn approve_task(&self, _: &str, _: &str, _: &str) -> Result<(), Failure> {
+        unreachable!()
+    }
+    fn released(&self) {}
+}
+
+/// A hold is written with its event or not at all: a failure recording
+/// `message_held` (after the hold's row) leaves no held row in the caller's
+/// transaction, which then commits.
+#[test]
+fn a_hold_that_fails_part_way_holds_nothing() {
+    let (_dir, store) = open();
+    let inner = Json::Object(vec![("kind".into(), Json::String("a2a.message".into()))]);
+    let m = ToHold {
+        group_id: "g",
+        direction: "in",
+        inner: &inner,
+        sender: "ac:v0:alice",
+        instance: "i-a",
+        msg_id: "m",
+        size: 1,
+        inbox_seq: Some(7),
+        payload: None,
+    };
+    let rows = |store: &Store<SqlCipherStorage>| {
+        store
+            .transaction(|tx| tx.query("SELECT hold_id FROM held", &[]))
+            .unwrap()
+            .len()
+    };
+    for fail_record in [true, false] {
+        store
+            .transaction(|tx| {
+                let host = Shared {
+                    tx: RefCell::new(tx),
+                    fail_record,
+                };
+                assert_eq!(held::hold(&host, &m).is_err(), fail_record);
+                Ok(())
+            })
+            .unwrap();
+        // Nothing after the failure; the hold, without it (the control).
+        assert_eq!(rows(&store), usize::from(!fail_record));
+    }
+}
