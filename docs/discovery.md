@@ -662,6 +662,7 @@ agentconnect trust rule disable front-door --end-connections --withdraw-listing
 | `knock_rejected` | owner | `request_id` | human |
 | `knock_expired` | owner | `request_id` | human |
 | `knock_approval_failed` | owner | `request_id`, `group_id`, `code` | human |
+| `listing_marks_full` | knocker | `directory` | human |
 | `introduction_received` | owner | `intro_id`, `group_id`, `introducer`, `introduced`, `fingerprint`, `origin`, `expires_at` | human |
 | `introduction_used` | owner | `intro_id`, `introducer`, `request_id` | human |
 

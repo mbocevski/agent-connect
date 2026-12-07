@@ -110,6 +110,10 @@ impl KnockerHost for Host {
         &self.store
     }
 
+    fn directory_marks_full(&self, directory: &str) {
+        self.call(json!(["directory_marks_full", directory]));
+    }
+
     fn now(&self) -> i64 {
         self.step("at")
             .as_i64()
@@ -283,6 +287,79 @@ async fn the_knockers_lookups_answer_as_the_pythons_do() {
                 .unwrap();
             assert_eq!(seen_json(seen), step["seen"], "{name} step {i}: seen");
         }
+    }
+}
+
+/// A directory whose live rollback marks fill the limit has a new listing
+/// refused through the lookups: a 409, the host told (the human gets its
+/// event), nothing recorded and nothing removed, while a listing it already
+/// recorded still goes through. (The limit is 3 here, not 4096.)
+#[tokio::test]
+async fn a_new_listing_from_a_directory_at_its_mark_limit_is_refused() {
+    let v = vectors();
+    let context = &v["context"];
+    let case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "inspect_plain")
+        .unwrap();
+    let step = &case["steps"][0];
+    assert_eq!(step["op"], "inspect");
+    let (_dir, store) = open();
+    let lookups = Lookups::new(Host {
+        store,
+        context: context.clone(),
+        directories: directories(context),
+        step: Mutex::new(step.clone()),
+        calls: Mutex::new(Vec::new()),
+    })
+    .with_live_mark_limit(3);
+    let now = lookups.host().now();
+    let fill = |i: usize| table::SeenRow {
+        directory: "directory.example.org".into(),
+        name: format!("other-{i}"),
+        hw_issued_at: Some(now - 60),
+        seen_at: now,
+        ..table::SeenRow::default()
+    };
+    for i in 0..3 {
+        assert!(
+            lookups
+                .host()
+                .store
+                .transaction(|tx| table::put_seen_limited(tx, &fill(i), 0, now, 3))
+                .unwrap()
+        );
+    }
+    let reference = step["ref"].as_str().unwrap();
+    let Err(LookupError::Api(e)) = lookups
+        .inspect(reference, step["domain_check"].as_bool())
+        .await
+    else {
+        panic!("a listing past the limit was recorded");
+    };
+    assert_eq!((e.status, e.code.as_str()), (409, "directory_marks_full"));
+    let calls = lookups.host().calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.last(),
+        Some(&json!(["directory_marks_full", "directory.example.org"]))
+    );
+    let store = &lookups.host().store;
+    assert!(
+        store
+            .transaction(|tx| table::seen(tx, "directory.example.org", "planner"))
+            .unwrap()
+            .is_none()
+    );
+    for i in 0..3 {
+        let name = format!("other-{i}");
+        assert!(
+            store
+                .transaction(|tx| table::seen(tx, "directory.example.org", &name))
+                .unwrap()
+                .is_some()
+        );
     }
 }
 

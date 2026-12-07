@@ -7,7 +7,9 @@
 use agentconnect_core::DbKey;
 use agentconnect_core::listing::MAX_TOKEN_LIFETIME_SECS;
 use agentconnect_runtime::platform::{SqlCipherStorage, Storage};
-use agentconnect_runtime::store::knocks::{MAX_LISTINGS_SEEN, SeenRow, put_seen, seen};
+use agentconnect_runtime::store::knocks::{
+    MAX_LISTINGS_SEEN, SeenRow, put_seen, put_seen_limited, seen,
+};
 use agentconnect_runtime::store::schema;
 use sha2::{Digest, Sha256};
 
@@ -82,4 +84,92 @@ fn a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days() {
     assert!(kept(&db, "d", "old-live"));
     assert!(!kept(&db, "d", "dead"));
     assert!(kept(&db, "d", "filler-0"));
+}
+
+/// `put_seen_limited` for a listing with `mark`, at `limit` live marks per
+/// directory: whether it was recorded.
+fn see_limited(
+    db: &SqlCipherStorage,
+    directory: &str,
+    name: &str,
+    mark: Option<i64>,
+    limit: i64,
+) -> bool {
+    let row = SeenRow {
+        directory: directory.into(),
+        name: name.into(),
+        hw_issued_at: mark,
+        seen_at: NOW,
+        ..SeenRow::default()
+    };
+    db.transaction(|tx| put_seen_limited(tx, &row, KEEP_SINCE, NOW, limit))
+        .unwrap()
+}
+
+/// Live marks are never pruned, so a directory at its limit has a new listing
+/// refused: nothing is written or removed, a listing already recorded is
+/// updated, and another directory is unaffected.
+#[test]
+fn a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted() {
+    let (_dir, db) = db();
+    let live = NOW - 3_600;
+    for i in 0..5 {
+        assert!(see_limited(
+            &db,
+            "evil.example",
+            &format!("live-{i}"),
+            Some(live),
+            5
+        ));
+    }
+    assert!(!see_limited(&db, "evil.example", "one-more", Some(live), 5));
+    assert!(!kept(&db, "evil.example", "one-more"));
+    for i in 0..5 {
+        assert!(kept(&db, "evil.example", &format!("live-{i}")));
+    }
+    // Already recorded: updated at the limit.
+    assert!(see_limited(
+        &db,
+        "evil.example",
+        "live-0",
+        Some(live + 60),
+        5
+    ));
+    let row = db
+        .transaction(|tx| seen(tx, "evil.example", "live-0"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.hw_issued_at, Some(live + 60));
+    // Another directory is unaffected.
+    assert!(see_limited(&db, "other.example", "fine", Some(live), 5));
+}
+
+/// A listing with no mark, or a spent one, takes nothing from the limit; a
+/// listing a knock names is never refused for it.
+#[test]
+fn the_limit_counts_only_live_marks_that_nothing_pins() {
+    let (_dir, db) = db();
+    let live = NOW - 3_600;
+    let lifetime = i64::try_from(MAX_TOKEN_LIFETIME_SECS).unwrap();
+    for i in 0..3 {
+        assert!(see_limited(&db, "d", &format!("live-{i}"), Some(live), 3));
+    }
+    assert!(see_limited(&db, "d", "unmarked", None, 3));
+    assert!(see_limited(&db, "d", "spent", Some(NOW - lifetime), 3));
+    assert!(!see_limited(&db, "d", "live-extra", Some(live), 3));
+    // A knock on a listing pins it: its mark is recorded at the limit.
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+             listing_sha256, owner_domain, owner_state, display_name, msg_id, ts, \
+             gives_up_at, created_at, status, secret) \
+             VALUES ('k1', 'd', 'pinned', 'ac:v0:alice', 'door', x'7b7d', '00', NULL, \
+             'unclaimed', 'me', 'm1', 100, 4000, 100, 'queued', x'73')",
+            &[],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    assert!(see_limited(&db, "d", "pinned", Some(live), 3));
+    assert!(kept(&db, "d", "pinned"));
 }

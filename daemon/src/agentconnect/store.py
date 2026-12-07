@@ -873,6 +873,11 @@ SEEN_COLUMNS = (
     "seen_at",
 )
 MAX_LISTINGS_SEEN = 1024
+# The live rollback marks (a token that could still be checked against them)
+# one directory may make this runtime keep: past it, a new listing from that
+# directory is refused, never evicting a live mark (that would let the directory
+# replay an older version of its own listing).
+MAX_LIVE_MARKS = 4096
 
 
 @dataclass
@@ -2669,8 +2674,23 @@ class Store:
         )
         return None if row is None else dict(zip(SEEN_COLUMNS, row, strict=True))
 
-    def put_listing_seen(self, row: dict[str, Any], *, keep_since: int, now: int) -> None:
-        """Record a listing this runtime saw. The listings it knocked on (a
+    def put_listing_seen(
+        self,
+        row: dict[str, Any],
+        *,
+        keep_since: int,
+        now: int,
+    ) -> bool:
+        """Record a listing this runtime saw; ``False``, and nothing written,
+        when it is a new listing whose live rollback mark would be one more
+        than :data:`MAX_LIVE_MARKS` of its directory's (marks
+        that nothing pins: a
+        listing knocked on or in a group with is never refused). Live marks
+        are never pruned, so a directory that serves thousands of listings
+        would grow the table for up to the token lifetime, and evicting one
+        instead would let it replay an older version of its own listing. A
+        listing already recorded is updated at the limit. The listings it
+        knocked on (a
         knock row is kept a week after it ends) or is in a group with are
         kept, and so is every listing whose rollback mark could still be
         checked against a live token (SPEC 13.2.2: issued less than the
@@ -2687,6 +2707,22 @@ class Store:
         # No mark, or one no token can still be issued after.
         spent = "(hw_issued_at IS NULL OR hw_issued_at <= ?)"
         spent_at = now - ac.MAX_TOKEN_LIFETIME_SECS
+        directory, name = row["directory"], row["name"]
+        mark = row.get("hw_issued_at")
+        live = mark is not None and mark > spent_at
+        if (
+            live
+            and self.listing_seen(directory, name) is None
+            and not self._pinned(directory, name)
+        ):
+            (count,) = self._one(
+                "SELECT COUNT(*) FROM listings_seen WHERE directory = ? AND hw_issued_at > ? "  # noqa: S608
+                f"AND {unpinned}",
+                directory,
+                spent_at,
+            ) or (0,)
+            if count >= MAX_LIVE_MARKS:
+                return False
         with self.tx() as db:
             db.execute(
                 f"INSERT OR REPLACE INTO listings_seen ({', '.join(SEEN_COLUMNS)}) "  # noqa: S608
@@ -2703,6 +2739,21 @@ class Store:
                 f"AS n FROM listings_seen WHERE {unpinned} AND {spent}) WHERE n > ?)",
                 (spent_at, MAX_LISTINGS_SEEN),
             )
+        return True
+
+    def _pinned(self, directory: str, name: str) -> bool:
+        """Whether a knock or a group's peer names this listing."""
+        return (
+            self._one(
+                "SELECT 1 FROM knocks WHERE directory = ? AND name = ? UNION ALL "
+                "SELECT 1 FROM listed_peers WHERE directory = ? AND name = ?",
+                directory,
+                name,
+                directory,
+                name,
+            )
+            is not None
+        )
 
     # -- invites and approvals ---------------------------------------------
 

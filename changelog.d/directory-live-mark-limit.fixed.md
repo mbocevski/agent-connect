@@ -1,0 +1,1 @@
+- A daemon no longer keeps more than 4096 live rollback marks for one directory: a new listing from a directory at the limit is refused (`409 directory_marks_full`) instead of growing the table, and the human gets one `listing_marks_full` event a day, with the directory's name only. A mark is never evicted, so a directory can't replay an older version of its own listing.

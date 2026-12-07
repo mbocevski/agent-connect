@@ -1956,7 +1956,7 @@ Response:
 
 ### `POST /v0/knocks/inspect`
 
-Fetch a listing (`listing` is `<directory host>/a/<name>`, on a pinned `[[directory]]`) and check it as a knock would: signature, token under the pinned keys, directory and name, relay, door, and no rollback. With `domain_check` (default `knock.domain_check`) the daemon fetches the owner domain's file itself; `owner.state` is that check, never the directory's. The text is the listing's own claim: `untrusted`, with a `notice` to show in front of it. A listing that fails a check answers `422` (`listing_invalid`, `listing_mismatch`, `listing_rolled_back`) or `403 token_invalid`.
+Fetch a listing (`listing` is `<directory host>/a/<name>`, on a pinned `[[directory]]`) and check it as a knock would: signature, token under the pinned keys, directory and name, relay, door, and no rollback. With `domain_check` (default `knock.domain_check`) the daemon fetches the owner domain's file itself; `owner.state` is that check, never the directory's. The text is the listing's own claim: `untrusted`, with a `notice` to show in front of it. A listing that fails a check answers `422` (`listing_invalid`, `listing_mismatch`, `listing_rolled_back`) or `403 token_invalid`. A new listing from a directory whose live rollback marks (those a token could still be checked against) already fill the limit, 4096, answers `409 directory_marks_full`, and the human gets one `listing_marks_full` event (`directory`) a day; a listing the daemon already recorded, or one a knock or a group names, is still accepted.
 
 Accepts the api token or the human token.
 

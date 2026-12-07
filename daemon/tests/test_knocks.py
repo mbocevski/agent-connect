@@ -1717,6 +1717,57 @@ async def test_inspects_elsewhere_cant_evict_the_live_rollback_mark_of_one_inspe
     assert e.value.code == "listing_rolled_back"
 
 
+async def test_a_directory_at_its_live_mark_limit_gets_no_new_listing_recorded(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory whose live rollback marks fill the limit has a new listing
+    refused (the inspect fails, nothing is evicted), the human is told once a
+    day with the directory's name only, and a listing already recorded is
+    still checked and updated."""
+    monkeypatch.setattr("agentconnect.store.MAX_LIVE_MARKS", 2)
+    k, _, _, ref = await ready(world)
+    store = k.engine.store
+    # Two other listings of the directory, each with a live mark.
+    for i in range(2):
+        store.put_listing_seen(
+            {
+                "directory": DIR,
+                "name": f"other-{i}",
+                "hw_issued_at": world.now - 60,
+                "seen_at": world.now,
+            },
+            keep_since=0,
+            now=world.now,
+        )
+    with pytest.raises(ApiError) as e:
+        await k.knocks.inspect(ref)
+    assert (e.value.status, e.value.code) == (409, "directory_marks_full")
+    assert store.listing_seen(DIR, NAME) is None
+    for i in range(2):
+        assert store.listing_seen(DIR, f"other-{i}") is not None
+    # Told once for the day, however many are refused, with no listing content.
+    with pytest.raises(ApiError):
+        await k.knocks.inspect(ref)
+    assert k.events("listing_marks_full") == [{"directory": DIR}]
+    # Another directory is unaffected, and a listing already recorded is
+    # updated at the limit.
+    assert store.put_listing_seen(
+        {
+            "directory": "other.example",
+            "name": "x",
+            "hw_issued_at": world.now - 60,
+            "seen_at": world.now,
+        },
+        keep_since=0,
+        now=world.now,
+    )
+    assert store.put_listing_seen(
+        {"directory": DIR, "name": "other-0", "hw_issued_at": world.now - 30, "seen_at": world.now},
+        keep_since=0,
+        now=world.now,
+    )
+
+
 async def test_a_knock_that_never_left_isnt_taken_as_maybe_delivered(world: World) -> None:
     """L7: ``sent_once`` is set once the frame reached the socket."""
     k, _, _, ref = await ready(world)
