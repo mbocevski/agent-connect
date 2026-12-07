@@ -222,10 +222,22 @@ pub fn water_level(counts: &[i64], target: i64) -> Vec<i64> {
 ///   group, the senders holding the most giving way first, and `keep.total`
 ///   in all.
 ///
+/// The row and its trims are written all or nothing, in the caller's
+/// transaction.
+///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
 pub fn audit_add(tx: &mut dyn Tx, row: &AuditRow<'_>, keep: AuditKeep) -> Result<(), StorageError> {
+    super::savepoint(tx, |tx| add_and_trim_audit(tx, row, keep))
+}
+
+/// [`audit_add`]'s writes, in its savepoint.
+fn add_and_trim_audit(
+    tx: &mut dyn Tx,
+    row: &AuditRow<'_>,
+    keep: AuditKeep,
+) -> Result<(), StorageError> {
     let class = audit_class(row.group_id, row.decision, row.kind, row.reason);
     tx.execute(
         "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, decision, \
