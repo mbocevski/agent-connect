@@ -12,8 +12,13 @@ use agentconnect_runtime::platform::{
     Executed, KeyStore, MemoryKeyStore, Rows, SqlValue, Storage as _, StorageError, Tx,
 };
 use agentconnect_runtime::pyjson::Json;
-use agentconnect_runtime::store::policy::{self, TranscriptKeep, TranscriptRow};
-use agentconnect_runtime::store::tasks;
+use agentconnect_runtime::store::held::{self as held_store, HeldRow};
+use agentconnect_runtime::store::membership;
+use agentconnect_runtime::store::policy::{
+    self, AuditKeep, AuditRow, TranscriptKeep, TranscriptRow,
+};
+use agentconnect_runtime::store::queue::{self, Audience};
+use agentconnect_runtime::store::{events, inbox, outbox, settled, tasks};
 use sha2::{Digest, Sha256};
 
 fn testdata(name: &str) -> PathBuf {
@@ -67,6 +72,26 @@ fn tables(tx: &dyn Tx) -> Vec<Rows> {
     .collect()
 }
 
+/// Every table of the store, each in its rows' order.
+fn every_table(tx: &dyn Tx) -> Vec<Rows> {
+    let names = tx
+        .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+            &[],
+        )
+        .unwrap();
+    names
+        .iter()
+        .map(|r| {
+            let SqlValue::Text(name) = &r[0] else {
+                panic!("a table's name")
+            };
+            tx.query(&format!("SELECT * FROM \"{name}\" ORDER BY rowid"), &[])
+                .unwrap_or_else(|_| tx.query(&format!("SELECT * FROM \"{name}\""), &[]).unwrap())
+        })
+        .collect()
+}
+
 /// For each write `helper` makes, a run where that write fails: the helper
 /// answers the failure, the caller commits, and the tables are as before.
 fn all_or_nothing(
@@ -108,7 +133,7 @@ fn all_or_nothing(
         }
         let store = DataDir::open(dir.path(), &keys).unwrap().daemon;
         store.transaction(|tx| setup(tx)).unwrap();
-        let before = store.transaction(|tx| Ok(tables(&*tx))).unwrap();
+        let before = store.transaction(|tx| Ok(every_table(&*tx))).unwrap();
         store
             .transaction(|tx| {
                 let mut failing = Failing {
@@ -124,7 +149,7 @@ fn all_or_nothing(
                 Ok(())
             })
             .unwrap();
-        let after = store.transaction(|tx| Ok(tables(&*tx))).unwrap();
+        let after = store.transaction(|tx| Ok(every_table(&*tx))).unwrap();
         assert_eq!(
             after, before,
             "{name}: write {fail_on} failed, nothing kept"
@@ -553,6 +578,361 @@ fn a_step_that_cant_be_released_keeps_nothing() {
         .transaction(|tx| tx.query("SELECT key FROM kv WHERE key LIKE 'probe/%'", &[]))
         .unwrap();
     assert_eq!(kept, [[SqlValue::Text("probe/caller".into())]]);
+}
+
+fn obj(pairs: &[(&str, Json)]) -> Json {
+    Json::Object(
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+    )
+}
+
+fn text(s: &str) -> Json {
+    Json::String(s.to_owned())
+}
+
+/// Events in group `g`: `e1`..`e3`, at 1, the agent's when `agent`.
+fn three_events(tx: &mut dyn Tx, agent: bool) -> Result<(), StorageError> {
+    for id in ["e1", "e2", "e3"] {
+        events::add(tx, Some("g"), "message", &obj(&[]), 1, id, agent, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_events_helpers_are_all_or_nothing() {
+    all_or_nothing(
+        "number_agent_events",
+        |tx| {
+            three_events(tx, false)?;
+            tx.execute("DELETE FROM kv WHERE key = 'schema/agent_seq'", &[])
+                .map(drop)
+        },
+        |tx| events::number_agent_events(tx, &[]),
+    );
+    all_or_nothing(
+        "release",
+        |tx| three_events(tx, false),
+        |tx| events::release(tx, "g", &[], false).map(drop),
+    );
+    all_or_nothing(
+        "mark_notified",
+        |tx| {
+            three_events(tx, true)?;
+            events::mark(tx, "e1", "a")
+        },
+        |tx| events::mark_notified(tx, "e1"),
+    );
+    all_or_nothing(
+        "purge",
+        |tx| {
+            three_events(tx, true)?;
+            for id in ["e1", "e2", "e3"] {
+                events::mark(tx, id, "a")?;
+                events::mark_notified(tx, id)?;
+            }
+            events::mark(tx, "e1", "b")
+        },
+        |tx| events::purge(tx, 100, 1),
+    );
+    all_or_nothing(
+        "settle",
+        |tx| {
+            three_events(tx, true)?;
+            for id in ["e1", "e2"] {
+                events::mark(tx, id, "a")?;
+            }
+            Ok(())
+        },
+        |tx| events::settle(tx, Some("g"), &["a"]).map(drop),
+    );
+}
+
+/// Messages `m1`, `m2` from `ac:v0:a` in group `g`, at 1, in `state`, with
+/// a delivery.
+fn two_messages(tx: &mut dyn Tx, state: &str) -> Result<Vec<i64>, StorageError> {
+    let delivery = obj(&[("text", text("hello"))]);
+    for msg in ["m1", "m2"] {
+        inbox::record(
+            tx,
+            "ac:v0:a",
+            msg,
+            Some("g"),
+            state,
+            1,
+            Some(&delivery),
+            None,
+        )?;
+    }
+    let rows = tx.query(
+        "SELECT seq FROM inbox WHERE group_id = 'g' ORDER BY seq",
+        &[],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|r| match r[0] {
+            SqlValue::Integer(n) => n,
+            _ => panic!("a seq"),
+        })
+        .collect())
+}
+
+/// The first of group `g`'s messages.
+fn first_seq(tx: &dyn Tx) -> Result<i64, StorageError> {
+    let rows = tx.query("SELECT MIN(seq) FROM inbox WHERE group_id = 'g'", &[])?;
+    match rows[0][0] {
+        SqlValue::Integer(n) => Ok(n),
+        _ => panic!("a seq"),
+    }
+}
+
+#[test]
+fn the_inbox_helpers_are_all_or_nothing() {
+    all_or_nothing(
+        "purge_settled",
+        |tx| {
+            let seqs = two_messages(tx, "pending")?;
+            for seq in seqs {
+                inbox::mark_delivered(tx, seq, "a", &["a", "b"])?;
+                inbox::set_state(tx, seq, "failed")?;
+            }
+            Ok(())
+        },
+        |tx| inbox::purge_settled(tx, 100, &[]).map(drop),
+    );
+    all_or_nothing(
+        "forget_hops",
+        |tx| {
+            for msg in ["m1", "m2"] {
+                inbox::record_hop(tx, "g", msg, 1, 1)?;
+            }
+            Ok(())
+        },
+        |tx| inbox::forget_hops(tx, 100),
+    );
+    all_or_nothing(
+        "take_unacked",
+        |tx| {
+            two_messages(tx, "done")?;
+            for msg in ["m1", "m2"] {
+                inbox::mark_unacked(tx, "ac:v0:a", msg)?;
+            }
+            Ok(())
+        },
+        |tx| inbox::take_unacked(tx, "g", false).map(drop),
+    );
+    all_or_nothing(
+        "mark_delivered",
+        |tx| two_messages(tx, "pending").map(drop),
+        |tx| {
+            let seq = first_seq(tx)?;
+            inbox::mark_delivered(tx, seq, "a", &["a"]).map(drop)
+        },
+    );
+    all_or_nothing(
+        "set_state",
+        |tx| {
+            let seq = two_messages(tx, "pending")?[0];
+            inbox::mark_delivered(tx, seq, "a", &["a", "b"]).map(drop)
+        },
+        |tx| {
+            let seq = first_seq(tx)?;
+            inbox::set_state(tx, seq, "dropped")
+        },
+    );
+}
+
+fn held_row(hold_id: &str) -> HeldRow {
+    HeldRow {
+        hold_id: hold_id.into(),
+        group_id: "g".into(),
+        direction: "in".into(),
+        sender: "ac:v0:a".into(),
+        instance: String::new(),
+        msg_id: hold_id.into(),
+        kind: "a2a.message".into(),
+        size: 1,
+        task_id: None,
+        inbox_seq: None,
+        payload: None,
+        created_at: 1,
+        expires_at: 2,
+        status: "pending".into(),
+    }
+}
+
+#[test]
+fn the_settled_purge_is_all_or_nothing() {
+    all_or_nothing(
+        "settled::purge",
+        |tx| {
+            held_store::add_held(tx, &held_row("h1"))?;
+            held_store::set_held_status(tx, "h1", "rejected")?;
+            let seq = outbox::enqueue(tx, "send", Some("g"), &obj(&[]), 1)?;
+            outbox::update(tx, seq, None, Some("sent"))
+        },
+        |tx| settled::purge(tx, 100),
+    );
+}
+
+#[test]
+fn the_policy_purges_are_all_or_nothing() {
+    let keep = AuditKeep {
+        total: None,
+        group: None,
+        sender: None,
+    };
+    let row = |msg: &'static str, at: i64| AuditRow {
+        group_id: "g",
+        at,
+        direction: "in",
+        sender: "ac:v0:a",
+        msg_id: msg,
+        kind: "a2a.message",
+        size: 1,
+        decision: "allowed",
+        reason: "",
+    };
+    all_or_nothing(
+        "audit_purge",
+        |tx| {
+            policy::audit_add(tx, &row("m1", 1), keep)?;
+            policy::audit_add(tx, &row("m2", 200), keep)?;
+            policy::audit_add(tx, &row("m3", 200), keep)
+        },
+        |tx| policy::audit_purge(tx, 100, 1),
+    );
+    let inner = obj(&[("v", Json::Number(0.into()))]);
+    let entry = |msg: &'static str, at: i64| TranscriptRow {
+        group_id: "g",
+        at,
+        direction: "in",
+        sender: "ac:v0:a",
+        msg_id: msg,
+        kind: "a2a.message",
+        inner: &inner,
+    };
+    let tkeep = TranscriptKeep {
+        rows: 10,
+        sender_rows: 10,
+        group_bytes: 10_000,
+        total_bytes: 10_000,
+    };
+    all_or_nothing(
+        "transcript_purge",
+        |tx| {
+            policy::transcript_add(tx, &entry("m1", 1), tkeep)?;
+            policy::transcript_add(tx, &entry("m2", 200), tkeep)
+        },
+        |tx| policy::transcript_purge(tx, "g", 100),
+    );
+}
+
+#[test]
+fn the_queue_helpers_are_all_or_nothing() {
+    let payload = obj(&[("group_id", text("g"))]);
+    all_or_nothing(
+        "queue::add",
+        |tx| queue::add(tx, "a", "e1", &payload, 1, false).map(drop),
+        |tx| queue::add(tx, "a", "e2", &payload, 1, false).map(drop),
+    );
+    all_or_nothing(
+        "handled_add",
+        |tx| queue::handled_add(tx, "k1", 1),
+        |tx| queue::handled_add(tx, "k2", 1),
+    );
+    all_or_nothing(
+        "feed_add",
+        |tx| queue::feed_add(tx, Audience::Agent, "k1", Some("g"), &payload, 1, 1).map(drop),
+        |tx| queue::feed_add(tx, Audience::Agent, "k2", Some("g"), &payload, 1, 1).map(drop),
+    );
+    all_or_nothing(
+        "feed_purge",
+        |tx| {
+            for key in ["k1", "k2"] {
+                queue::feed_add(tx, Audience::Agent, key, Some("g"), &payload, 1, 10)?;
+            }
+            Ok(())
+        },
+        |tx| queue::feed_purge(tx, Audience::Agent, 100).map(drop),
+    );
+    let from_a = obj(&[("sender", obj(&[("identity", text("ac:v0:a"))]))]);
+    all_or_nothing(
+        "feed_withdraw",
+        |tx| {
+            for key in ["k1", "k2"] {
+                queue::feed_add(tx, Audience::Agent, key, Some("g"), &from_a, 1, 10)?;
+            }
+            Ok(())
+        },
+        |tx| queue::feed_withdraw(tx, Audience::Agent, "g", "ac:v0:a", None).map(drop),
+    );
+}
+
+fn group(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    membership::add(
+        tx,
+        &membership::NewGroup {
+            group_id: "g".into(),
+            name: "g".into(),
+            purpose: String::new(),
+            policy: obj(&[]),
+            adapter: "a".into(),
+            status: "active".into(),
+            out_of_sync: false,
+            out_of_sync_reason: None,
+            epoch: 1,
+            created_at: 1,
+            last_own_commit_at: 1,
+            msgs_since_commit: 0,
+            hidden: false,
+            origin: None,
+            adapters: None,
+            tier: false,
+        },
+    )?;
+    let none = Json::Array(Vec::new());
+    membership::set_members(
+        tx,
+        "g",
+        &[("ac:v0:a", "owner", &none), ("ac:v0:b", "member", &none)],
+    )?;
+    held_store::add_held(tx, &held_row("h1"))?;
+    two_messages(tx, "pending").map(drop)
+}
+
+#[test]
+fn the_membership_helpers_are_all_or_nothing() {
+    all_or_nothing("delete_data", group, |tx| membership::delete_data(tx, "g"));
+    all_or_nothing("delete", group, |tx| membership::delete(tx, "g"));
+    let none = Json::Array(Vec::new());
+    all_or_nothing("set_members", group, |tx| {
+        membership::set_members(
+            tx,
+            "g",
+            &[("ac:v0:b", "owner", &none), ("ac:v0:c", "member", &none)],
+        )
+        .map(drop)
+    });
+}
+
+#[test]
+fn an_outbox_update_is_all_or_nothing() {
+    all_or_nothing(
+        "outbox::update",
+        |tx| outbox::enqueue(tx, "send", Some("g"), &obj(&[]), 1).map(drop),
+        |tx| {
+            let seq = tx.query("SELECT MAX(seq) FROM outbox", &[])?;
+            let SqlValue::Integer(seq) = seq[0][0] else {
+                panic!("a seq")
+            };
+            // Queued: the payload is written as given (any other state
+            // scrubs it first), so the first write shows.
+            outbox::update(tx, seq, Some(&obj(&[("v", text("x"))])), Some("queued"))
+        },
+    );
 }
 
 /// The caller's transaction, failing the first `RELEASE` and every write
