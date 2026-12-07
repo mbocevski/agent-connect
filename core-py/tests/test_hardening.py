@@ -4,6 +4,7 @@ the production constructors, and derived invite keys never leave the core.
 
 from __future__ import annotations
 
+import json
 import random
 
 import pytest
@@ -30,6 +31,27 @@ def test_a_panic_is_a_core_error_and_the_client_recovers(rng: random.Random) -> 
     assert client.epoch(gid) == 0
     assert len(client.members(gid)) == 1
     assert client.create_group("h", "p") != gid
+
+
+def test_a_panic_is_reported_without_its_message(
+    rng: random.Random, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The bindings install a panic hook that reports the fact, its thread and
+    its location on stderr, never the message, which can carry data."""
+    client = make_client(rng)
+    with pytest.raises(ac.CoreError):
+        client._panic_for_testing()
+    err = capfd.readouterr().err
+    assert "panic requested by a test" not in err
+    records = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+    panics = [r for r in records if r.get("event") == "panic"]
+    assert len(panics) == 1
+    (record,) = panics
+    assert set(record) == {"event", "level", "thread", "file", "line"}
+    assert record["level"] == "error"
+    assert record["file"].endswith("lib.rs")
+    assert isinstance(record["line"], int)
+    assert record["line"] > 0
 
 
 def test_out_of_range_test_time_is_an_error_not_a_panic(rng: random.Random) -> None:

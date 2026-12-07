@@ -104,7 +104,9 @@ first 4 bytes of HMAC-SHA256 under a key drawn at random when the process
 starts and never stored. Tags let you follow one group through a run's logs,
 but they differ after a restart and can't be computed from an id. Connection
 lines (`connected`, `disconnected`) carry no tag, and door registration,
-closing and knocks log no identifier at all.
+closing and knocks log no identifier at all. A panic is logged as one
+`panic` error with its thread, file and line, never its message, which can
+quote data.
 
 `RUST_LOG` selects what the relay's own code (`agentconnect_relay`,
 `agentconnect_core`) logs. Every other crate is held at `warn` and above,

@@ -197,6 +197,7 @@ fn healthcheck() -> i32 {
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    logging::install_panic_hook();
     let mut args = std::env::args_os().skip(1);
     match (args.next(), args.next()) {
         (None, _) => {}
