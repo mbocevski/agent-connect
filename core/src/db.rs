@@ -115,6 +115,34 @@ fn initialised() -> rusqlite::Result<()> {
     first_open(&FIRST_OPEN, Connection::open_in_memory)
 }
 
+/// [`init_sqlite`], and an error if the process's first open found SQLite or
+/// SQLCipher unable to initialise: for a caller that opens its connections
+/// itself (the relay's sqlx pools) and must refuse to start on it, as
+/// [`open_connection`] and the other helpers refuse to open. Without the
+/// `sqlite` feature, or in the browser, there is nothing to fail.
+///
+/// # Errors
+///
+/// Why the first open failed.
+#[allow(clippy::missing_const_for_fn)]
+pub fn init_sqlite_checked() -> Result<(), String> {
+    #[cfg(all(
+        feature = "sqlite",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ))]
+    {
+        initialised().map_err(|e| e.to_string())
+    }
+    #[cfg(not(all(
+        feature = "sqlite",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    )))]
+    {
+        init_sqlite();
+        Ok(())
+    }
+}
+
 /// [`init_sqlite`] where there is no first open to record (the browser).
 #[cfg(all(feature = "sqlite", target_family = "wasm", target_os = "unknown"))]
 #[allow(clippy::unnecessary_wraps)]

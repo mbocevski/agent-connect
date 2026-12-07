@@ -276,6 +276,10 @@ it refuses every signed request signed before its start plus 300 seconds,
 so none served before the crash can be replayed. Daemons wait and retry
 once, so a human's request takes longer rather than failing.
 
+The relay refuses to start, with "SQLite could not initialise" and the
+reason, if SQLite's own set-up failed in the process (`backup` refuses the
+same way); it opens no database on a set-up that didn't finish.
+
 Upgrades run database migrations at start. A migration can run in one
 transaction over the whole database: the relay serves nothing until it is
 done and needs free space for a copy of the queued messages. Before an

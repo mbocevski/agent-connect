@@ -35,7 +35,10 @@ ANY_OPEN = re.compile(
 #: What would open a connection out of ``ANY_OPEN``'s sight.
 HIDDEN = re.compile(r"\brusqlite::[^;]*\bConnection as (?!_)|\bsqlite3_open")
 FUNCTION = re.compile(r"\n[ \t]*(?:pub(?:\([^)]*\))? )?(?:const )?(?:async )?(?:unsafe )?fn ")
-CALL = "init_sqlite();"
+#: What must come before a connection opens: the core's helpers call
+#: ``init_sqlite()``; the relay's openers take the answer of
+#: ``init_sqlite_checked()`` as ``ready`` and refuse on an error.
+CALLS = ("init_sqlite();", "ready.map_err(")
 
 
 def _production(path: Path) -> str:
@@ -114,11 +117,20 @@ def test_every_path_that_opens_a_connection_sets_openssl_up_first() -> None:
                 # after OpenSSL's set-up, which the test above pins.
                 continue
             opening.append(name)
-            if CALL not in body[: found.start()]:
+            if not any(call in body[: found.start()] for call in CALLS):
                 missing.append(name)
     # The helpers, the relay's store and its backup.
     assert len(opening) >= 4, opening
     assert missing == [], f"call agentconnect_core::db::init_sqlite() before connecting: {missing}"
+
+
+def test_the_relay_passes_its_openers_the_checked_answer() -> None:
+    """``init_sqlite`` throws the first open's result away, so a relay that
+    called it would open its pools on an SQLite that failed to initialise."""
+    for rel in ("relay/src/sqlite.rs", "relay/src/backup.rs"):
+        code = _code(_production(ROOT / rel))
+        assert "agentconnect_core::db::init_sqlite_checked()" in code, rel
+        assert "agentconnect_core::db::init_sqlite();" not in code, rel
 
 
 def test_test_code_opens_connections_through_the_helpers_too() -> None:
