@@ -174,3 +174,64 @@ fn an_answered_request_is_all_or_nothing() {
         |tx| tasks::answered_asked(tx, "g", "m1", "t1", Some("working"), true),
     );
 }
+
+/// A host that lends the caller's transaction, as a service's host does.
+struct Lending<'a> {
+    tx: &'a mut dyn Tx,
+    told: Vec<String>,
+}
+
+fn lend<'a>(h: &'a mut Lending<'_>) -> &'a mut dyn Tx {
+    &mut *h.tx
+}
+
+/// A step through a lending host is all or nothing too, and its host's
+/// other methods run inside it; a step that succeeds keeps its writes, and
+/// steps nest.
+#[test]
+fn a_step_through_a_lending_host_is_all_or_nothing() {
+    use agentconnect_runtime::store::{lent_savepoint, savepoint};
+    all_or_nothing(
+        "lent_savepoint",
+        |_| Ok(()),
+        |tx| {
+            let mut h = Lending {
+                tx,
+                told: Vec::new(),
+            };
+            lent_savepoint(&mut h, lend, |h| {
+                tasks::record_asked(&mut *h.tx, "g", "m1", None, "ac:v0:a", 1)?;
+                h.told.push("asked".into());
+                // A step inside the step.
+                savepoint(&mut *h.tx, |tx| {
+                    tasks::record_answered(tx, "g", "t1", "m1", 1)
+                })
+            })
+        },
+    );
+    // And kept when it succeeds.
+    let keys = MemoryKeyStore::new();
+    keys.put(
+        DB_KEY,
+        &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for f in ["mls.sqlite3", "daemon.sqlite3"] {
+        std::fs::copy(testdata("data-dir").join(f), dir.path().join(f)).unwrap();
+    }
+    let store = DataDir::open(dir.path(), &keys).unwrap().daemon;
+    let kept = store
+        .transaction(|tx| {
+            let mut h = Lending {
+                tx,
+                told: Vec::new(),
+            };
+            lent_savepoint(&mut h, lend, |h| {
+                tasks::record_asked(&mut *h.tx, "g", "m1", None, "ac:v0:a", 1)
+            })?;
+            Ok(tables(&*h.tx))
+        })
+        .unwrap();
+    assert_eq!(kept[2].len(), 1, "the step's write is kept");
+}

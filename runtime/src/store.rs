@@ -72,31 +72,54 @@ fn opt_json(v: &SqlValue, what: &str) -> Result<Option<Value>, StorageError> {
     }
 }
 
+/// Open a savepoint in `tx`: the start of one step's writes.
+fn open_step(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    tx.execute("SAVEPOINT store_step", &[]).map(drop)
+}
+
+/// Close the step: kept (released), or rolled back to where it began and
+/// released; the caller's own writes stay either way.
+fn close_step(tx: &mut dyn Tx, kept: bool) -> Result<(), StorageError> {
+    if !kept {
+        tx.execute("ROLLBACK TO store_step", &[])?;
+    }
+    tx.execute("RELEASE store_step", &[]).map(drop)
+}
+
 /// Run `f`'s writes in the caller's transaction as one step: a savepoint
 /// that is released when `f` succeeds, and rolled back (then released) when
 /// it fails, so a helper that writes more than once is all or nothing even
-/// when the caller goes on and commits.
+/// when the caller goes on and commits. Steps nest.
 ///
 /// # Errors
 ///
-/// What `f` returned, or [`StorageError::Backend`].
-pub fn savepoint<R>(
+/// What `f` returned, or the savepoint's [`StorageError`].
+pub fn savepoint<R, E: From<StorageError>>(
     tx: &mut dyn Tx,
-    f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
-) -> Result<R, StorageError> {
-    tx.execute("SAVEPOINT store_step", &[])?;
-    match f(tx) {
-        Ok(r) => {
-            tx.execute("RELEASE store_step", &[])?;
-            Ok(r)
-        }
-        Err(e) => {
-            // Back to where the step began; the caller's own writes stay.
-            tx.execute("ROLLBACK TO store_step", &[])?;
-            tx.execute("RELEASE store_step", &[])?;
-            Err(e)
-        }
-    }
+    f: impl FnOnce(&mut dyn Tx) -> Result<R, E>,
+) -> Result<R, E> {
+    open_step(tx)?;
+    let out = f(tx);
+    close_step(tx, out.is_ok())?;
+    out
+}
+
+/// [`savepoint`] for a helper that reaches the transaction through a host
+/// (`tx` lends it from `ctx`), so `f` can use the host's other methods in
+/// the same step.
+///
+/// # Errors
+///
+/// What `f` returned, or the savepoint's [`StorageError`].
+pub fn lent_savepoint<C: ?Sized, R, E: From<StorageError>>(
+    ctx: &mut C,
+    tx: fn(&mut C) -> &mut dyn Tx,
+    f: impl FnOnce(&mut C) -> Result<R, E>,
+) -> Result<R, E> {
+    open_step(tx(ctx))?;
+    let out = f(ctx);
+    close_step(tx(ctx), out.is_ok())?;
+    out
 }
 
 fn t(s: &str) -> SqlValue {
