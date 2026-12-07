@@ -907,6 +907,11 @@ fn the_longest_frame_covers_the_longest_envelope_a_relay_takes() {
     assert!(bucket.div_ceil(3) * 4 + (64 << 10) <= SPEC_FRAME_TEXT);
     // The byte bound holds at least the longest frame.
     const { assert!(FRAME_QUEUE_BYTES >= MAX_FRAME) };
+    // The transport reads a margin above what the spec's relay sends, so a
+    // relay configured above it has its long frames dropped by the link, not
+    // closed on by the WebSocket.
+    const { assert!(crate::platform::MAX_WS_MESSAGE >= 4 * SPEC_FRAME_TEXT) };
+    const { assert!(crate::platform::MAX_WS_MESSAGE > MAX_FRAME) };
 }
 
 /// The longest frame is handed to the engine; one byte more is dropped, and the

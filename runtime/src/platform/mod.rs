@@ -40,6 +40,6 @@ pub use storage::{MemoryStorage, SqlCipherStorage};
 pub use timer::TokioTimer;
 pub use timer::{ManualTimer, Timer};
 pub use transport::{
-    Connection, HttpRequest, HttpResponse, MAX_BODY, MemoryConnection, MemoryTransport, Peer,
-    Transport, TransportError,
+    Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, MemoryConnection,
+    MemoryTransport, Peer, Transport, TransportError,
 };

@@ -279,28 +279,159 @@ async fn the_native_transport_reads_the_response_headers() {
     assert_eq!(response.header("missing"), None);
 }
 
-/// A message past the relay's frame cap is refused, as the Python link
-/// refuses one (websockets `max_size`): an error, not 4 MiB read into a string.
+/// A message past the WebSocket cap is refused (an error, not 8 MiB read into
+/// a string); one between the relay's frame limit and the cap is a frame, and
+/// the one after it arrives on the same connection.
 #[tokio::test]
-async fn the_native_transport_refuses_a_frame_past_the_cap() {
-    use agentconnect_runtime::platform::{Connection, MAX_BODY, Transport, TransportError};
+async fn the_native_transport_reads_up_to_the_cap_and_refuses_a_frame_past_it() {
+    use agentconnect_runtime::platform::{Connection, MAX_WS_MESSAGE, Transport, TransportError};
     use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
+        // One connection: 6 MiB (past the old 4 MiB cap), then a small frame.
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        let big = tokio_tungstenite::tungstenite::Message::text("x".repeat(MAX_BODY + 1));
-        let _ = ws.send(big).await;
+        ws.send(Message::text("x".repeat(6 << 20))).await.unwrap();
+        ws.send(Message::text("next")).await.unwrap();
+        // Another: one byte past the cap.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _ = ws.send(Message::text("x".repeat(MAX_WS_MESSAGE + 1))).await;
         std::future::pending::<()>().await;
     });
     let transport = NativeTransport::new().unwrap();
+    let mut conn = transport.connect(&format!("ws://{addr}/")).await.unwrap();
+    assert_eq!(conn.recv().await.unwrap().unwrap().len(), 6 << 20);
+    assert_eq!(conn.recv().await.unwrap().as_deref(), Some("next"));
     let mut conn = transport.connect(&format!("ws://{addr}/")).await.unwrap();
     assert!(matches!(
         conn.recv().await,
         Err(TransportError::Connection(_))
     ));
+}
+
+/// The link over a real socket: a frame between the relay's limit and the
+/// transport's cap is dropped and the connection stays up, so the frame after
+/// it arrives; a frame past the cap closes the connection, and the link
+/// reconnects (as documented on `MAX_WS_MESSAGE`).
+#[tokio::test]
+async fn a_long_frame_is_dropped_on_a_live_connection_and_one_past_the_cap_closes_it() {
+    use agentconnect_runtime::platform::MAX_WS_MESSAGE;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    // On the real clock, as the real-relay test: the link's timeouts count
+    // from it (`TokioTimer`), so a clock in the past would fire them at once.
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let clock = Arc::new(FakeClock::new(since_epoch));
+    let rng = Rng::for_test("relay-long-frame");
+    let instance = Arc::new(
+        Identity::generate(&rng)
+            .unwrap()
+            .create_instance(&rng, clock.as_ref())
+            .unwrap(),
+    );
+    let mailbox = instance.mailbox_id();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Each connection the fake relay accepts, by its number.
+    let (accepted, mut connections) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    tokio::spawn(async move {
+        let mut n = 0;
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            n += 1;
+            let _ = accepted.send(n);
+            let mailbox = mailbox.clone();
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let nonce = b64(&[7_u8; 32]);
+                ws.send(Message::text(
+                    json!({"t": "challenge", "nonce": nonce}).to_string(),
+                ))
+                .await
+                .unwrap();
+                let _auth = ws.next().await;
+                ws.send(Message::text(
+                    json!({"t": "ready", "mailbox_id": mailbox}).to_string(),
+                ))
+                .await
+                .unwrap();
+                let pad = |len: usize| {
+                    let head = r#"{"t":"deliver","seq":1,"env":""#;
+                    format!("{head}{}\"}}", "a".repeat(len - head.len() - 2))
+                };
+                match n {
+                    // 6 MiB, past the old 4 MiB cap and the link's limit: dropped, then a small one arrives.
+                    1 => {
+                        ws.send(Message::text(pad(6 << 20))).await.unwrap();
+                        ws.send(Message::text(json!({"t": "deliver", "seq": 2}).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    // Past the cap: closes.
+                    2 => {
+                        let _ = ws.send(Message::text(pad(MAX_WS_MESSAGE + 1))).await;
+                    }
+                    _ => {}
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    let (frames_tx, mut frames) = agentconnect_runtime::relay::frame_channel(
+        agentconnect_runtime::relay::FRAME_QUEUE,
+        agentconnect_runtime::relay::FRAME_QUEUE_BYTES,
+    );
+    let link = Arc::new(
+        RelayLink::new(
+            format!("ws://{addr}/v0/ws"),
+            HOST,
+            Arc::clone(&instance),
+            clock.clone() as Arc<dyn Clock>,
+            Arc::new(TokioTimer),
+            Arc::new(NativeTransport::new().unwrap()),
+            Backoff::new(0.05, 0.2, 2.0, Rng::for_test("relay-long-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    let running = tokio::spawn(async move { runner.run().await });
+    let wait = |secs| Duration::from_secs(secs);
+    let first = tokio::time::timeout(wait(20), frames.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first["seq"], 2,
+        "the long frame is dropped, the next arrives"
+    );
+    assert_eq!(connections.recv().await, Some(1));
+    assert!(
+        connections.try_recv().is_err(),
+        "the frame after the long one came on the same connection"
+    );
+    // Then a frame past the cap: the server's second connection.
+    link.kick();
+    // The second connection sends the frame past the cap, which closes it;
+    // the link connects a third time. The timeout only guards a hang.
+    tokio::time::timeout(wait(20), async {
+        while let Some(n) = connections.recv().await {
+            if n >= 3 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a frame past the cap closes the connection and the link reconnects");
+    link.stop();
+    running.await.unwrap();
 }
 
 /// A failure says why, not only that it failed: the transport carries the
