@@ -970,6 +970,53 @@ pub async fn revoke_closed_invites<H: InviteHost + ?Sized>(
     Ok(Some(host.now() as f64 + delay.next()))
 }
 
+// -- sending to a group --------------------------------------------------------
+
+/// The group to send to (`_refuse_if_ending`): an active one, unless, with
+/// `held`, everyone it would reach is a connection that is ending, when
+/// delivery has stopped both ways (ADR-007 Decision 8) and nothing is sent.
+///
+/// # Errors
+///
+/// `not_found`, `not_sent`, or the store's.
+pub fn refuse_if_ending(
+    tx: &dyn crate::platform::Tx,
+    group_id: &str,
+    held: bool,
+) -> Result<crate::store::GroupRow, GroupError> {
+    let failed = |e: crate::platform::StorageError| GroupError::Failed(e.to_string());
+    let group = match crate::store::groups::get(tx, group_id).map_err(failed)? {
+        Some(g) if g.status == "active" => g,
+        _ => return Err(refused("not_found", "no such active group").into()),
+    };
+    if held
+        && !crate::store::trust::ending(tx, group_id)
+            .map_err(failed)?
+            .is_empty()
+    {
+        // A member being removed would read it until its removal lands.
+        return Err(refused("not_sent", "nothing can be sent to this group right now").into());
+    }
+    Ok(group)
+}
+
+/// A human `control.resume`, sent or received, starts the loop guard again
+/// (`_reset_loop_guard`, SPEC 10.3): all three keys or none.
+///
+/// # Errors
+///
+/// The store's.
+pub fn reset_loop_guard(
+    tx: &mut dyn crate::platform::Tx,
+    group_id: &str,
+) -> Result<(), crate::platform::StorageError> {
+    crate::store::savepoint(tx, |tx| {
+        crate::store::kv::set(tx, &format!("trigger_hop/{group_id}"), "0")?;
+        crate::store::kv::set(tx, &format!("trigger_msg/{group_id}"), "")?;
+        crate::store::kv::set(tx, &format!("loop_paused/{group_id}"), "0")
+    })
+}
+
 // -- the events of a merged commit ----------------------------------------------
 
 /// One event to tell: its kind and data, in the order to tell them.

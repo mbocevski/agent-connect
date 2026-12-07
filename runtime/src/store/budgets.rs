@@ -46,27 +46,20 @@ pub fn take(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<bool, StorageEr
     // All or none on any transaction, the caller's included: a store error
     // between two writes takes back the first, even if the caller then
     // commits (to keep a refusal's audit row, say).
-    tx.execute("SAVEPOINT tier_budget_take", &[])?;
-    let written = used.into_iter().try_for_each(|(key, value)| {
-        tx.execute(
-            "INSERT INTO tier_budgets (key, day, used) VALUES (?, ?, ?) \
-             ON CONFLICT(key) DO UPDATE SET day = excluded.day, used = excluded.used",
-            &[
-                SqlValue::Text(key.to_owned()),
-                SqlValue::Integer(day),
-                SqlValue::Integer(value),
-            ],
-        )
-        .map(drop)
-    });
-    if let Err(e) = written {
-        // The savepoint stays open until released: roll back to it, then
-        // release it, and report the write's error.
-        tx.execute("ROLLBACK TO tier_budget_take", &[])?;
-        tx.execute("RELEASE tier_budget_take", &[])?;
-        return Err(e);
-    }
-    tx.execute("RELEASE tier_budget_take", &[])?;
+    crate::store::savepoint(tx, |tx| {
+        for (key, value) in used {
+            tx.execute(
+                "INSERT INTO tier_budgets (key, day, used) VALUES (?, ?, ?) \
+                 ON CONFLICT(key) DO UPDATE SET day = excluded.day, used = excluded.used",
+                &[
+                    SqlValue::Text(key.to_owned()),
+                    SqlValue::Integer(day),
+                    SqlValue::Integer(value),
+                ],
+            )?;
+        }
+        Ok::<(), StorageError>(())
+    })?;
     Ok(true)
 }
 
