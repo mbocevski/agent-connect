@@ -2,6 +2,7 @@
 //! verifying one ([`receive`]). Approving one is `crate::approvals`'.
 
 pub mod receive;
+pub mod record;
 
 /// Join requests claiming one identity that wait per invite
 /// (`MAX_PENDING_PER_IDENTITY`, docs/groups.md).
