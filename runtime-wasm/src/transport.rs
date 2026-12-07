@@ -5,8 +5,9 @@
 //! through `wasm-bindgen-futures`).
 //!
 //! It refuses what the native transport refuses: plain `ws://` and `http://`
-//! anywhere but this machine ([`check_relay_url`]), a frame or a response
-//! body past [`MAX_BODY`], a socket that doesn't open within
+//! anywhere but this machine ([`check_relay_url`]), a frame past
+//! [`MAX_WS_MESSAGE`] or a response body past [`MAX_BODY`], a socket that
+//! doesn't open within
 //! [`CONNECT_TIMEOUT`]. A binary frame is skipped, as natively: the relay
 //! sends text frames only (SPEC §8.2). `fetch` follows no redirect, as the
 //! native client follows none, and sends no cookies or other credentials,
@@ -35,7 +36,8 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentconnect_runtime::platform::{
-    Connection, HttpRequest, HttpResponse, MAX_BODY, Spawn, Task, Timer, Transport, TransportError,
+    Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Spawn, Task, Timer, Transport,
+    TransportError,
 };
 use agentconnect_runtime::relay::check_relay_url;
 use js_sys::{Array, Promise, Reflect, Uint8Array};
@@ -240,12 +242,12 @@ fn open(url: &str) -> Result<Opening, TransportError> {
             // A UTF-16 unit is at least one UTF-8 byte: a string longer than
             // the cap is refused before it is copied into this module's
             // memory, and one that isn't copies at most 3 bytes a unit.
-            let text = (js.length() as usize <= MAX_BODY)
+            let text = (js.length() as usize <= MAX_WS_MESSAGE)
                 .then(|| String::from(js))
-                .filter(|text| text.len() <= MAX_BODY);
+                .filter(|text| text.len() <= MAX_WS_MESSAGE);
             let Some(text) = text else {
                 let _ = events_tx.send(Event::Failed(format!(
-                    "a frame past the {MAX_BODY}-byte cap"
+                    "a frame past the {MAX_WS_MESSAGE}-byte cap"
                 )));
                 forget_later(id);
                 return;

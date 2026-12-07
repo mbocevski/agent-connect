@@ -6,9 +6,25 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
-/// The largest frame or HTTP body a transport reads: the relay's frame cap
-/// (4 MiB). Every host's transport stops there.
+/// The largest HTTP body a transport reads (4 MiB). Every host's transport
+/// stops there.
 pub const MAX_BODY: usize = 4 << 20;
+
+/// The largest WebSocket message a transport reads, 8 MiB: four times the
+/// relay's frame limit (SPEC §8.3, 2 MiB), a margin for a relay configured
+/// above the spec. The relay link drops a frame over its own `MAX_FRAME`
+/// and keeps the connection, so a relay that sends frames between the two
+/// limits costs nothing but the dropped frames. A message over this one
+/// closes the connection (the WebSocket layer can't skip a payload it
+/// refused to read), and the relay then sends it again on the next
+/// connection: only a relay set well past the spec, or a hostile one, sends
+/// one, and either can already stop delivery by closing the connection.
+///
+/// What it allows: a transport buffers one message of up to this size at a
+/// time, per connection (a browser holds it in the page's memory before the
+/// transport sees it), on top of the link's queue to the engine
+/// (`relay::FRAME_QUEUE_BYTES`).
+pub const MAX_WS_MESSAGE: usize = 8 << 20;
 
 /// A transport failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

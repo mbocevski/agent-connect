@@ -21,6 +21,7 @@ assert.ok(given && relayBinary, "usage: transport.mjs <bindings dir> <relay bina
 const dir = resolve(given);
 const wasm = createRequire(import.meta.url)(join(dir, "agentconnect_runtime_wasm.js"));
 const MAX_BODY = 4 << 20;
+const MAX_WS_MESSAGE = 8 << 20;
 
 // -- servers ---------------------------------------------------------------
 
@@ -145,8 +146,20 @@ try {
     send_after_end_fails: true,
   });
 
+  // A frame between the relay's limit and the cap is a frame, and the one
+  // after it arrives (the link drops the long one and keeps the connection).
+  const long = await wsServer((socket) => {
+    socket.write(Buffer.concat([text("x".repeat(6 << 20)), text("next"), close()]));
+    socket.end();
+  });
+  servers.push(long.server);
+  const longRead = JSON.parse(await wasm.transportRead(`ws://127.0.0.1:${long.port}/`));
+  assert.equal(longRead.frames.length, 2, JSON.stringify(longRead).slice(0, 200));
+  assert.equal(longRead.frames[1], "next");
+  assert.equal(longRead.end, "closed");
+
   // A frame past the cap is an error, not a frame.
-  const big = await wsServer((socket) => socket.write(text("x".repeat(MAX_BODY + 1))));
+  const big = await wsServer((socket) => socket.write(text("x".repeat(MAX_WS_MESSAGE + 1))));
   servers.push(big.server);
   const capped = JSON.parse(await wasm.transportRead(`ws://127.0.0.1:${big.port}/`));
   assert.deepEqual(capped.frames, []);
@@ -174,7 +187,7 @@ try {
   });
 
   // Under the cap in UTF-16 units, past it in UTF-8 bytes: still refused.
-  const wide = await wsServer((socket) => socket.write(text("é".repeat(MAX_BODY / 2 + 1))));
+  const wide = await wsServer((socket) => socket.write(text("é".repeat(MAX_WS_MESSAGE / 2 + 1))));
   servers.push(wide.server);
   const widened = JSON.parse(await wasm.transportRead(`ws://127.0.0.1:${wide.port}/`));
   assert.deepEqual(widened.frames, []);

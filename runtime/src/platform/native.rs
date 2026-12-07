@@ -7,7 +7,8 @@
 //! list. Here both use the OS's store, which a host can extend for a relay
 //! behind a private CA; the Rust copy of Mozilla's list (`webpki-roots`) is
 //! under a licence the workspace doesn't take. Frames and bodies stop at
-//! [`MAX_BODY`], as the Python link's `max_size` does. Plain `ws://` and
+//! [`MAX_BODY`] (HTTP) and [`MAX_WS_MESSAGE`] (WebSocket); the Python link's
+//! `max_size` is 4 MiB. Plain `ws://` and
 //! `http://` reach only a relay on this machine
 //! ([`crate::relay::check_relay_url`]).
 //!
@@ -34,7 +35,7 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use super::pinned::PinnedTransport;
 use super::transport::{
-    Connection, HttpRequest, HttpResponse, MAX_BODY, Transport, TransportError,
+    Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Transport, TransportError,
 };
 /// How long a TCP connection may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -142,8 +143,8 @@ impl Transport for NativeTransport {
         let tls = Connector::Rustls(Arc::clone(&self.tls));
         async move {
             let config = WebSocketConfig::default()
-                .max_message_size(Some(MAX_BODY))
-                .max_frame_size(Some(MAX_BODY));
+                .max_message_size(Some(MAX_WS_MESSAGE))
+                .max_frame_size(Some(MAX_WS_MESSAGE));
             let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
                 url,
                 Some(config),
