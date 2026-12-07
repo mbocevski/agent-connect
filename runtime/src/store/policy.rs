@@ -71,6 +71,314 @@ pub fn task_states_purge(tx: &mut dyn Tx, before: i64) -> Result<(), StorageErro
     .map(drop)
 }
 
+/// Decisions that deliver a message to the agent (`DELIVERED`).
+const DELIVERED: [&str; 2] = ["deliver", "deliver_as_context"];
+/// Delivered kinds that change the group's or a task's state
+/// (`STATE_KINDS`).
+const STATE_KINDS: [&str; 5] = [
+    "control.close",
+    "control.pause",
+    "control.resume",
+    "control.floor",
+    "a2a.task_cancel",
+];
+/// What closes a hold (`HOLD_OUTCOMES`).
+const HOLD_OUTCOMES: [&str; 4] = ["approved", "rejected", "cancelled", "expired"];
+/// Refusals that say a sender tried what it may not (`SECURITY_DROPS`).
+const SECURITY_DROPS: [&str; 7] = [
+    "not_human",
+    "not_owner",
+    "not_for_agents",
+    "malformed",
+    "part_kind",
+    "bad_signature",
+    "processing_failed",
+];
+
+/// An audit row: metadata only, never a body (`Safety.audit`'s arguments).
+#[derive(Clone, Copy, Debug)]
+pub struct AuditRow<'a> {
+    /// The group, or `""` (a knock, a rule).
+    pub group_id: &'a str,
+    /// When, unix seconds.
+    pub at: i64,
+    /// `in`, `out` or `local`.
+    pub direction: &'a str,
+    /// Who it came from.
+    pub sender: &'a str,
+    /// The message or request.
+    pub msg_id: &'a str,
+    /// What it was.
+    pub kind: &'a str,
+    /// Its size in bytes.
+    pub size: i64,
+    /// What was decided.
+    pub decision: &'a str,
+    /// Why.
+    pub reason: &'a str,
+}
+
+/// How many audit rows to keep (`audit_add`'s `keep`, `keep_group` and
+/// `keep_sender`); `None` trims nothing that way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuditKeep {
+    /// Of a class, in all.
+    pub total: Option<i64>,
+    /// Of a class, in a group.
+    pub group: Option<i64>,
+    /// From a sender in a group: of a class, or of a security decision.
+    pub sender: Option<i64>,
+}
+
+/// A row's class (`audit_class`): four classes that never evict each other.
+///
+/// * `security`: in a group, content that reached the agent or left it, a
+///   hold and its outcome, and the refusals that say a sender tried what it
+///   may not; a knock's human outcome; a standing rule's change and its
+///   approvals, and a succession vote.
+/// * `decision`: a delivered control that changes state, and a knock's hold
+///   and expiry.
+/// * `routine`: the other deliveries.
+/// * `drop`: every other refusal.
+#[must_use]
+pub fn audit_class(group_id: &str, decision: &str, kind: &str, reason: &str) -> &'static str {
+    let in_group = !group_id.is_empty();
+    if matches!(
+        decision,
+        "rule_changed" | "auto_approved" | "succession_vote"
+    ) || (decision == "hold_for_approval" && in_group)
+    {
+        return "security";
+    }
+    if decision == "drop" {
+        return if in_group && SECURITY_DROPS.contains(&reason) {
+            "security"
+        } else {
+            "drop"
+        };
+    }
+    if HOLD_OUTCOMES.contains(&decision) {
+        return if in_group || decision != "expired" {
+            "security"
+        } else {
+            "decision"
+        };
+    }
+    if DELIVERED.contains(&decision) {
+        if crate::schemas::CONTENT_KINDS.contains(&kind)
+            || (kind == "a2a.agent_card" && reason == "card_changed")
+        {
+            return "security";
+        }
+        return if STATE_KINDS.contains(&kind) {
+            "decision"
+        } else {
+            "routine"
+        };
+    }
+    "decision"
+}
+
+/// How many rows to take from each of `counts` (largest first) so that
+/// `target` go in all, taken from the top: every count above some level
+/// comes down to it, and the remainder comes from the first ones
+/// (`_water_level`).
+#[must_use]
+pub fn water_level(counts: &[i64], target: i64) -> Vec<i64> {
+    let Some(&first) = counts.first() else {
+        return Vec::new();
+    };
+    let (mut level, mut taken) = (first, 0);
+    while taken < target && level > 0 {
+        level -= 1;
+        taken = counts.iter().map(|n| (n - level).max(0)).sum();
+    }
+    let mut cut: Vec<i64> = counts.iter().map(|n| (n - level).max(0)).collect();
+    // The last step took one too many from each of these.
+    let mut extra = taken - target;
+    for i in (0..cut.len()).rev() {
+        if extra <= 0 {
+            break;
+        }
+        if cut[i] > 0 && counts[i] - cut[i] == level {
+            cut[i] -= 1;
+            extra -= 1;
+        }
+    }
+    cut
+}
+
+/// Write one audit row, in its class, and trim (`Store.audit_add`):
+///
+/// * `security` rows are trimmed by age ([`audit_purge`]), and only a
+///   sender's own rows trim its own: of a decision it keeps `keep.sender`
+///   per group, the oldest half and a rolling newest half, and counts the
+///   rows between in `audit_suppressed`. So no flood erases a sender's
+///   earliest record, nobody else's rows push out any of its own, and its
+///   latest rows stay visible.
+/// * `drop` and `routine` rows keep the newest `keep.sender` of their class
+///   from a sender in a group.
+/// * `drop`, `routine` and `decision` rows each keep `keep.group` in a
+///   group, the senders holding the most giving way first, and `keep.total`
+///   in all.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn audit_add(tx: &mut dyn Tx, row: &AuditRow<'_>, keep: AuditKeep) -> Result<(), StorageError> {
+    let class = audit_class(row.group_id, row.decision, row.kind, row.reason);
+    tx.execute(
+        "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, decision, \
+         reason, class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        &[
+            t(row.group_id),
+            SqlValue::Integer(row.at),
+            t(row.direction),
+            t(row.sender),
+            t(row.msg_id),
+            t(row.kind),
+            SqlValue::Integer(row.size),
+            t(row.decision),
+            t(row.reason),
+            t(class),
+        ],
+    )?;
+    if class == "security" {
+        if let Some(n) = keep.sender {
+            trim_security(tx, row.group_id, row.sender, row.decision, n)?;
+        }
+        return Ok(());
+    }
+    if let Some(n) = keep.sender
+        && class != "decision"
+    {
+        trim_where(
+            tx,
+            "group_id = ? AND sender = ? AND class = ?",
+            &[t(row.group_id), t(row.sender), t(class)],
+            n,
+        )?;
+    }
+    if let Some(n) = keep.group {
+        trim_fairly(tx, row.group_id, class, n)?;
+    }
+    if let Some(n) = keep.total {
+        trim_audit(tx, class, n)?;
+    }
+    Ok(())
+}
+
+/// Past `keep` security rows of one decision from a sender in a group,
+/// delete the oldest row after its oldest half (which stays until it ages
+/// out) and count it in `audit_suppressed`, so the newest half rolls
+/// (`_trim_security`).
+fn trim_security(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    sender: &str,
+    decision: &str,
+    keep: i64,
+) -> Result<(), StorageError> {
+    let filter = "group_id = ? AND sender = ? AND decision = ? AND class = 'security'";
+    let of = |n: i64| [t(group_id), t(sender), t(decision), SqlValue::Integer(n)];
+    let over = tx.query(
+        &format!("SELECT 1 FROM audit WHERE {filter} LIMIT 1 OFFSET ?"),
+        &of(keep),
+    )?;
+    if over.is_empty() {
+        return Ok(());
+    }
+    let gap = tx.query(
+        &format!("SELECT seq, at FROM audit WHERE {filter} ORDER BY seq LIMIT 1 OFFSET ?"),
+        &of((keep + 1) / 2),
+    )?;
+    let Some(gap) = gap.first() else {
+        return Ok(());
+    };
+    let (seq, at) = (int(&gap[0], "audit.seq")?, int(&gap[1], "audit.at")?);
+    tx.execute("DELETE FROM audit WHERE seq = ?", &[SqlValue::Integer(seq)])?;
+    tx.execute(
+        "INSERT INTO audit_suppressed (group_id, sender, decision, count, first_at, last_at) \
+         VALUES (?, ?, ?, 1, ?, ?) ON CONFLICT(group_id, sender, decision) \
+         DO UPDATE SET count = count + 1, first_at = MIN(first_at, excluded.first_at), \
+         last_at = MAX(last_at, excluded.last_at)",
+        &[
+            t(group_id),
+            t(sender),
+            t(decision),
+            SqlValue::Integer(at),
+            SqlValue::Integer(at),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Keep at most `keep` of a group's rows of a class: past that, the senders
+/// holding the most give way down to a common level, oldest first, and at a
+/// tie the sender whose oldest row is oldest goes first; 1% below `keep` at
+/// once (`_trim_audit_fairly`).
+fn trim_fairly(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    class: &str,
+    keep: i64,
+) -> Result<(), StorageError> {
+    let total = tx.query(
+        "SELECT COUNT(*) FROM audit WHERE group_id = ? AND class = ?",
+        &[t(group_id), t(class)],
+    )?;
+    let total = total.first().map_or(Ok(0), |r| int(&r[0], "audit count"))?;
+    if total <= keep {
+        return Ok(());
+    }
+    let target = total - keep + keep / 100;
+    let rows = tx.query(
+        "SELECT sender, COUNT(*) AS n FROM audit WHERE group_id = ? AND class = ? \
+         GROUP BY sender ORDER BY n DESC, MIN(seq)",
+        &[t(group_id), t(class)],
+    )?;
+    let mut counts = Vec::with_capacity(rows.len());
+    for r in &rows {
+        counts.push((text(&r[0], "audit.sender")?, int(&r[1], "audit count")?));
+    }
+    let cut = water_level(&counts.iter().map(|(_, n)| *n).collect::<Vec<_>>(), target);
+    for ((sender, _), n) in counts.iter().zip(cut) {
+        if n > 0 {
+            tx.execute(
+                "DELETE FROM audit WHERE seq IN (SELECT seq FROM audit WHERE group_id = ? \
+                 AND sender = ? AND class = ? ORDER BY seq LIMIT ?)",
+                &[t(group_id), t(sender), t(class), SqlValue::Integer(n)],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete the audit rows matching `filter` beyond the newest `keep`
+/// (`_trim_audit`: an indexed walk, not a table scan).
+fn trim_where(
+    tx: &mut dyn Tx,
+    filter: &str,
+    args: &[SqlValue],
+    keep: i64,
+) -> Result<(), StorageError> {
+    let mut params = args.to_vec();
+    params.push(SqlValue::Integer(keep));
+    let edge = tx.query(
+        &format!("SELECT seq FROM audit WHERE {filter} ORDER BY seq DESC LIMIT 1 OFFSET ?"),
+        &params,
+    )?;
+    if let Some(row) = edge.first() {
+        let mut params = args.to_vec();
+        params.push(SqlValue::Integer(int(&row[0], "audit.seq")?));
+        tx.execute(
+            &format!("DELETE FROM audit WHERE {filter} AND seq <= ?"),
+            &params,
+        )?;
+    }
+    Ok(())
+}
+
 /// Delete the audit rows matching `class = ?` beyond the newest `keep`
 /// (`_trim_audit`: an indexed walk, not a table scan).
 fn trim_audit(tx: &mut dyn Tx, class: &str, keep: i64) -> Result<(), StorageError> {
