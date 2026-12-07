@@ -11,7 +11,7 @@
 //! one, a hold when the group requires the human's approval (porter3).
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -205,6 +205,11 @@ pub(super) fn safety(config: &Config, clock: Arc<dyn Clock>) -> Safety {
 /// of the rule that connected its stranger, else the defaults, which are
 /// also what a stored value that isn't valid gives; `None` for any other
 /// group.
+///
+/// A tier group has one stranger, so one rule connection. Should it ever
+/// have several, the Python takes the first in row order; this takes the
+/// most restrictive of their profiles, key by key, so the answer doesn't
+/// depend on an order, and logs the anomaly (with no identity).
 fn tier_limits(
     tx: &dyn Tx,
     group_id: &str,
@@ -215,17 +220,44 @@ fn tier_limits(
     if !group.tier {
         return Ok(None);
     }
-    if let Some(conn) = trust::autos(tx, group_id)?.into_values().next() {
-        let rule = trust::rule(tx, &conn.rule)?;
+    let rules = tier_rules(tx, group_id)?;
+    let hid = crate::log::hid_str(Some(group_id));
+    let mut profile: Option<BTreeMap<&'static str, i64>> = None;
+    for name in &rules {
+        let rule = trust::rule(tx, name)?;
         let raw = rule.as_ref().and_then(|r| r.caps.get("restricted"));
         let raw = raw.filter(|r| matches!(r, Json::Object(_)));
-        if let Ok(limits) = tier::restricted_limits(raw) {
-            return Ok(Some(limits));
-        }
-        let group = crate::log::hid_str(Some(group_id));
-        tracing::warn!(group = %group, "tier_limits_invalid");
+        let limits = tier::restricted_limits(raw).or_else(|_| {
+            tracing::warn!(group = %hid, "tier_limits_invalid");
+            tier::restricted_limits(None)
+        });
+        let Ok(limits) = limits else { continue };
+        profile = Some(match profile {
+            None => limits,
+            Some(mut tighter) => {
+                for (key, value) in limits {
+                    tighter
+                        .entry(key)
+                        .and_modify(|v| *v = (*v).min(value))
+                        .or_insert(value);
+                }
+                tighter
+            }
+        });
     }
-    Ok(tier::restricted_limits(None).ok())
+    if rules.len() > 1 {
+        let rules = rules.len();
+        tracing::warn!(group = %hid, rules, "tier_rules_several");
+    }
+    Ok(profile.or_else(|| tier::restricted_limits(None).ok()))
+}
+
+/// The rules whose connections are in a tier group, by name.
+fn tier_rules(tx: &dyn Tx, group_id: &str) -> Result<BTreeSet<String>, StorageError> {
+    Ok(trust::autos(tx, group_id)?
+        .into_values()
+        .map(|c| c.rule)
+        .collect())
 }
 
 /// A tier's budgets over the caller's transaction.
@@ -262,14 +294,16 @@ impl BudgetHost for TxBudget<'_> {
         self.stored(|tx| tier_limits(tx, group_id))
     }
 
+    /// The rule a tier group's budgets count against (`_tier_rule`): its
+    /// stranger's; with several (see [`tier_limits`]), the first by name.
     fn tier_rule(&self, group_id: &str) -> Result<String, Stop> {
         let first = self
-            .stored(|tx| trust::autos(tx, group_id))?
-            .into_values()
+            .stored(|tx| tier_rules(tx, group_id))?
+            .into_iter()
             .next();
         Ok(first.map_or_else(
             || format!("group/{group_id}"),
-            |c| format!("rule/{}", c.rule),
+            |rule| format!("rule/{rule}"),
         ))
     }
 
@@ -669,5 +703,76 @@ mod tests {
             .transaction(|tx| tx.execute("UPDATE groups SET tier = 1", &[]).map(drop))
             .unwrap();
         assert_eq!(limits(&node), tier::restricted_limits(None).ok());
+    }
+
+    /// A tier group has one rule connection. Should it have several, the
+    /// profile doesn't depend on their order: it is the most restrictive of
+    /// theirs, key by key, and the budgets count against the first rule by
+    /// name.
+    #[tokio::test]
+    async fn several_rule_connections_take_the_most_restrictive_profile() {
+        let (_dir, node, group) = node();
+        let store = node.databases().unwrap();
+        store
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE groups SET tier = 1", &[])?;
+                for (rule, per_connection, per_rule, identity) in [
+                    ("rule-b", 9, 5, "ac:v0:one"),
+                    ("rule-a", 3, 50, "ac:v0:two"),
+                ] {
+                    let caps = format!(
+                        r#"{{"restricted": {{"connection_messages_per_day": {per_connection}, "rule_messages_per_day": {per_rule}}}}}"#
+                    );
+                    trust::put_rule(
+                        tx,
+                        &trust::RuleRow {
+                            name: rule.into(),
+                            kind: "pinned".into(),
+                            enabled: true,
+                            created_at: 0,
+                            changed_at: 0,
+                            caps: pyjson::loads(caps.as_bytes(), 8).unwrap(),
+                            profile: "restricted".into(),
+                            purpose: None,
+                            fields: Json::Object(Vec::new()),
+                        },
+                    )?;
+                    trust::add_auto(
+                        tx,
+                        &trust::AutoConnection {
+                            group_id: group.clone(),
+                            identity: identity.into(),
+                            rule: rule.into(),
+                            anchor: "a".into(),
+                            via: "knock".into(),
+                            request_id: format!("r-{rule}"),
+                            rule_hash: "h".into(),
+                            ..trust::AutoConnection::default()
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut expected = tier::restricted_limits(None).unwrap();
+        expected.insert("connection_messages_per_day", 3);
+        expected.insert("rule_messages_per_day", 5);
+        let limits = store
+            .store()
+            .transaction(|tx| tier_limits(tx, &group))
+            .unwrap();
+        assert_eq!(limits, Some(expected));
+        let rule = store
+            .store()
+            .transaction(|tx| {
+                let budget = TxBudget {
+                    tx: RefCell::new(tx),
+                    now: 0,
+                };
+                Ok(BudgetHost::tier_rule(&budget, &group).unwrap())
+            })
+            .unwrap();
+        assert_eq!(rule, "rule/rule-a");
     }
 }
