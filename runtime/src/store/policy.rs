@@ -552,19 +552,19 @@ fn trim_transcript(
 }
 
 /// Delete the group's oldest entry (`_drop_oldest_transcript`); a group with
-/// none left loses its total.
-fn drop_oldest_transcript(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+/// none left loses its total. Whether it deleted anything: a trim stops
+/// once there is nothing left to drop.
+fn drop_oldest_transcript(tx: &mut dyn Tx, group_id: &str) -> Result<bool, StorageError> {
     let rows = tx.query(
         "SELECT seq, size FROM transcript WHERE group_id = ? ORDER BY seq LIMIT 1",
         &[t(group_id)],
     )?;
     let Some(row) = rows.first() else {
-        return tx
-            .execute(
-                "DELETE FROM transcript_bytes WHERE group_id = ?",
-                &[t(group_id)],
-            )
-            .map(drop);
+        let gone = tx.execute(
+            "DELETE FROM transcript_bytes WHERE group_id = ?",
+            &[t(group_id)],
+        )?;
+        return Ok(gone.changes > 0);
     };
     let (seq, size) = (
         int(&row[0], "transcript.seq")?,
@@ -574,7 +574,8 @@ fn drop_oldest_transcript(tx: &mut dyn Tx, group_id: &str) -> Result<(), Storage
         "DELETE FROM transcript WHERE seq = ?",
         &[SqlValue::Integer(seq)],
     )?;
-    add_transcript_bytes(tx, group_id, -size)
+    add_transcript_bytes(tx, group_id, -size)?;
+    Ok(true)
 }
 
 /// The bytes kept in one group's transcript, or in all of them
@@ -606,12 +607,27 @@ pub fn transcript_bytes(tx: &dyn Tx, group_id: Option<&str>) -> Result<i64, Stor
 ///
 /// # Errors
 ///
-/// [`StorageError::Backend`].
+/// [`StorageError::Backend`], also for a limit below zero.
 pub fn transcript_add(
     tx: &mut dyn Tx,
     row: &TranscriptRow<'_>,
     keep: TranscriptKeep,
 ) -> Result<(), StorageError> {
+    if [
+        keep.rows,
+        keep.sender_rows,
+        keep.group_bytes,
+        keep.total_bytes,
+    ]
+    .iter()
+    .any(|&limit| limit < 0)
+    {
+        // The config's are at least their minimums: a caller's mistake,
+        // which would empty the transcript.
+        return Err(StorageError::Backend(
+            "a transcript limit below zero".into(),
+        ));
+    }
     super::savepoint(tx, |tx| add_and_trim(tx, row, keep))
 }
 
@@ -647,23 +663,32 @@ fn add_and_trim(
         group_id,
     )?;
     trim_transcript(tx, "group_id = ?", &[t(group_id)], keep.rows, group_id)?;
-    while transcript_bytes(tx, Some(group_id))? > keep.group_bytes {
-        drop_oldest_transcript(tx, group_id)?;
-    }
-    while transcript_bytes(tx, None)? > keep.total_bytes {
-        let biggest = tx.query(
-            "SELECT group_id FROM transcript_bytes ORDER BY bytes DESC, group_id LIMIT 1",
-            &[],
-        )?;
-        // None left, yet still over: a limit below nothing. The trim stops,
-        // as the Python's does; each turn before it took an entry or a
-        // total, so it never spins.
-        let Some(biggest) = biggest.first() else {
-            break;
-        };
-        drop_oldest_transcript(tx, &text_of(&biggest[0])?)?;
-    }
+    trim_bytes(tx, group_id, keep)
+}
+
+/// Trim the group to `keep.group_bytes`, then every group to
+/// `keep.total_bytes`, the group holding the most first. Each turn drops an
+/// entry or a total, and the trim stops when there is none left to drop,
+/// even still over a limit (one below nothing, which [`transcript_add`]
+/// refuses): it never spins.
+fn trim_bytes(tx: &mut dyn Tx, group_id: &str, keep: TranscriptKeep) -> Result<(), StorageError> {
+    while transcript_bytes(tx, Some(group_id))? > keep.group_bytes
+        && drop_oldest_transcript(tx, group_id)?
+    {}
+    while transcript_bytes(tx, None)? > keep.total_bytes && drop_from_biggest(tx)? {}
     Ok(())
+}
+
+/// Drop the oldest entry of the group holding the most bytes, or its total;
+/// whether there was one.
+fn drop_from_biggest(tx: &mut dyn Tx) -> Result<bool, StorageError> {
+    let biggest = tx.query(
+        "SELECT group_id FROM transcript_bytes ORDER BY bytes DESC, group_id LIMIT 1",
+        &[],
+    )?;
+    biggest.first().map_or(Ok(false), |row| {
+        drop_oldest_transcript(tx, &text_of(&row[0])?)
+    })
 }
 
 fn text_of(v: &SqlValue) -> Result<String, StorageError> {
@@ -710,4 +735,112 @@ pub fn transcript(
             ]))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::platform::{MemoryStorage, Storage as _};
+
+    /// `trim_bytes` with `keep` on a store holding one entry of group `g`:
+    /// what is left, or `None` if it hadn't returned within the bound (a
+    /// trim that spins fails here, not by hanging the suite).
+    fn trim_within_bound(keep: TranscriptKeep) -> Option<(i64, i64)> {
+        let (done, got) = mpsc::channel();
+        std::thread::spawn(move || {
+            let db = MemoryStorage::new();
+            crate::store::schema::prepare(&db).unwrap();
+            let left = db
+                .transaction(|tx| {
+                    let inner = Json::Object(vec![("v".into(), Json::Number(0.into()))]);
+                    let roomy = TranscriptKeep {
+                        rows: 10,
+                        sender_rows: 10,
+                        group_bytes: 1 << 20,
+                        total_bytes: 1 << 30,
+                    };
+                    let row = TranscriptRow {
+                        group_id: "g",
+                        at: 1,
+                        direction: "in",
+                        sender: "ac:v0:a",
+                        msg_id: "m1",
+                        kind: "a2a.message",
+                        inner: &inner,
+                    };
+                    transcript_add(tx, &row, roomy)?;
+                    trim_bytes(tx, "g", keep)?;
+                    let n = tx.query("SELECT count(*) FROM transcript", &[])?;
+                    Ok((int(&n[0][0], "count")?, transcript_bytes(tx, None)?))
+                })
+                .unwrap();
+            let _ = done.send(left);
+        });
+        got.recv_timeout(Duration::from_secs(20)).ok()
+    }
+
+    /// Limits below nothing, past the refusal in `transcript_add`: each trim
+    /// drops all there is, then stops, the group's and the total's alike.
+    #[test]
+    fn a_trim_below_nothing_stops_once_nothing_is_left() {
+        for (group_bytes, total_bytes) in [(-1, 1 << 30), (1 << 20, -1), (-1, -1)] {
+            let keep = TranscriptKeep {
+                rows: 10,
+                sender_rows: 10,
+                group_bytes,
+                total_bytes,
+            };
+            assert_eq!(
+                trim_within_bound(keep),
+                Some((0, 0)),
+                "group {group_bytes}, total {total_bytes}"
+            );
+        }
+    }
+
+    /// A limit below zero is refused before anything is written.
+    #[test]
+    fn a_limit_below_zero_is_refused() {
+        let db = MemoryStorage::new();
+        crate::store::schema::prepare(&db).unwrap();
+        let inner = Json::Object(vec![]);
+        let row = TranscriptRow {
+            group_id: "g",
+            at: 1,
+            direction: "in",
+            sender: "ac:v0:a",
+            msg_id: "m1",
+            kind: "a2a.message",
+            inner: &inner,
+        };
+        for i in 0..4 {
+            let mut limits = [10, 10, 1 << 20, 1 << 30];
+            limits[i] = -1;
+            let keep = TranscriptKeep {
+                rows: limits[0],
+                sender_rows: limits[1],
+                group_bytes: limits[2],
+                total_bytes: limits[3],
+            };
+            let got = db
+                .transaction(|tx| {
+                    let got = transcript_add(tx, &row, keep);
+                    Ok((got, tx.query("SELECT 1 FROM transcript", &[])?.len()))
+                })
+                .unwrap();
+            assert_eq!(
+                got,
+                (
+                    Err(StorageError::Backend(
+                        "a transcript limit below zero".into()
+                    )),
+                    0
+                ),
+                "limit {i}"
+            );
+        }
+    }
 }
