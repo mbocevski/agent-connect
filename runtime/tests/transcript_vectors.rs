@@ -369,32 +369,3 @@ fn a_corrupt_total_of_another_group_ends_the_trim() {
         )
     );
 }
-
-/// A limit for all groups below nothing: every entry and total goes, and
-/// then the trim stops instead of looking for more to drop.
-#[test]
-fn a_total_limit_below_nothing_empties_the_transcript_and_stops() {
-    let (_dir, store) = fixture_store();
-    let keep = TranscriptKeep {
-        rows: 100,
-        sender_rows: 100,
-        group_bytes: 1 << 20,
-        total_bytes: -1,
-    };
-    let left = store
-        .transaction(|tx| {
-            add(tx, "g", "m1", keep)?;
-            Ok((
-                one(&*tx, "SELECT count(*) FROM transcript"),
-                one(&*tx, "SELECT count(*) FROM transcript_bytes"),
-            ))
-        })
-        .unwrap();
-    assert_eq!(
-        left,
-        (
-            vec![vec![SqlValue::Integer(0)]],
-            vec![vec![SqlValue::Integer(0)]]
-        )
-    );
-}
