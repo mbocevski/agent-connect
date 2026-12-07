@@ -36,6 +36,10 @@ mod events;
 mod inbound;
 mod introductions;
 mod route;
+mod send;
+#[cfg(test)]
+mod test_support;
+pub use send::Queued;
 mod tx;
 
 /// The supervisor's backoff after a worker ended, 1 s up to 60 s
@@ -154,6 +158,9 @@ pub struct Node<T: Transport, M: Timer> {
     running: watch::Sender<usize>,
     inbound: inbound::InboundState,
     events: events::EventsState,
+    send: send::SendState,
+    /// The daemon's safety policy (`SafetyPolicy`).
+    safety: crate::send::Safety,
     /// The received introductions' rates (`Introductions`).
     introductions: Mutex<crate::introductions::Introductions>,
 }
@@ -258,6 +265,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             link_backoff,
             frames_tx,
         )?;
+        let safety = send::safety(config, Arc::clone(&clock));
         Ok(Self {
             identity,
             instance,
@@ -276,6 +284,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             running: watch::Sender::new(0),
             inbound: inbound::InboundState::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
+            send: send::SendState::default(),
+            safety,
             introductions: Mutex::new(crate::introductions::Introductions::new()),
         })
     }
@@ -285,6 +295,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::introductions::Introductions> {
         lock(&self.introductions)
+    }
+
+    /// This instance's id, 16 lowercase hex.
+    #[must_use]
+    pub fn instance_id_hex(&self) -> String {
+        self.instance.cert().instance_id_hex()
     }
 
     /// This instance's mailbox at the relay.

@@ -8,8 +8,9 @@
 //! An event raised in it ([`InTx::emit`]) is written in the transaction,
 //! with who may see it read from the same transaction, and handed to the
 //! events worker only once it commits; so is a wake of the delivery workers
-//! ([`InTx::wake_delivery`]). A body that fails rolls the whole of it back:
-//! nothing it wrote is kept, nothing it deferred runs and nobody is told.
+//! ([`InTx::wake_delivery`]) or of the outbox ([`InTx::wake_outbox`]). A
+//! body that fails rolls the whole of it back: nothing it wrote is kept,
+//! nothing it deferred runs and nobody is told.
 
 use std::cell::{Cell, RefCell, RefMut};
 
@@ -34,6 +35,8 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     batch: RefCell<Vec<emit::Event>>,
     /// Whether to wake the delivery workers once it commits.
     wake: Cell<bool>,
+    /// Whether to wake the outbox once it commits.
+    outbox: Cell<bool>,
 }
 
 impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
@@ -77,6 +80,11 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     /// Wake the delivery workers once it commits.
     pub(super) fn wake_delivery(&self) {
         self.wake.set(true);
+    }
+
+    /// Wake the outbox once it commits: a row was queued.
+    pub(super) fn wake_outbox(&self) {
+        self.outbox.set(true);
     }
 
     /// Lend the transaction to a host whose service asks for it whole
@@ -243,7 +251,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<R, Failure> {
         let databases = self.databases().ok_or_else(|| storage("stopped"))?;
         let failed = Cell::new(None);
-        let (batch, wake) = (RefCell::new(Vec::new()), Cell::new(false));
+        let (batch, wake, outbox) = (RefCell::new(Vec::new()), Cell::new(false), Cell::new(false));
         let saved = scope.map(|scope| self.enter_scope(scope));
         let done = after_commit::transaction(|| {
             databases.store().transaction(|tx| {
@@ -253,10 +261,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     now: self.now_secs(),
                     batch: RefCell::new(Vec::new()),
                     wake: Cell::new(false),
+                    outbox: Cell::new(false),
                 };
                 let outcome = body(&t);
                 batch.replace(t.batch.take());
                 wake.set(t.wake.get());
+                outbox.set(t.outbox.get());
                 outcome.map_err(|failure| {
                     failed.set(Some(failure));
                     StorageError::Backend("rolled back".into())
@@ -274,6 +284,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         if wake.get() {
             settle::Settle::wake_delivery(self);
+        }
+        if outbox.get() {
+            self.wake_outbox();
         }
         Ok(done)
     }

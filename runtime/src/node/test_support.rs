@@ -1,0 +1,71 @@
+//! The node over a copy of the Python runtime's data directory, for the
+//! node's own unit tests.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::config::Config;
+use crate::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+use crate::identity::Seeded;
+use crate::node::{Node, Options};
+use crate::platform::Storage as _;
+use crate::platform::{
+    Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, SqlValue, TokioTimer,
+};
+
+pub(crate) type Native = Node<NativeTransport, TokioTimer>;
+
+/// A node over a copy of the Python runtime's data directory
+/// (`testdata/data-dir/`); its group's id.
+pub(crate) fn node() -> (tempfile::TempDir, Native, String) {
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
+    let expected: Value =
+        serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
+            .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for name in [MLS_DB, DAEMON_DB] {
+        std::fs::copy(testdata.join("data-dir").join(name), dir.path().join(name)).unwrap();
+    }
+    let keys = MemoryKeyStore::new();
+    keys.put(
+        DB_KEY,
+        &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+    )
+    .unwrap();
+    let mut cfg = Config::from_tables(
+        &serde_json::Map::new(),
+        false,
+        Path::new("/c/config.toml"),
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    cfg.data_dir = dir.path().to_owned();
+    cfg.relay_url = "ws://127.0.0.1:9".into();
+    cfg.relay_host = "relay.test".into();
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let node = Node::open(
+        &cfg,
+        &keys,
+        clock,
+        Arc::new(TokioTimer),
+        Arc::new(NativeTransport::new().unwrap()),
+        Options {
+            testing: Some(Seeded::new(expected["seed"].as_u64().unwrap())),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    (dir, node, expected["group_id"].as_str().unwrap().to_owned())
+}
+
+pub(crate) fn query(node: &Native, sql: &str) -> Vec<Vec<SqlValue>> {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query(sql, &[]))
+        .unwrap()
+}

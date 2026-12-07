@@ -111,6 +111,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         )
     }
 
+    /// A new random message id: 16 bytes, base64url (`new_msg_id`).
+    pub(super) fn new_msg_id(&self) -> String {
+        let bytes = self.events.rng.array::<16>().unwrap_or_default();
+        agentconnect_core::encoding::b64(&bytes)
+    }
+
     /// Events raised from now take their ids from `scope`
     /// (`Engine._causing`); returns what to [`Node::leave_scope`] with.
     pub(super) fn enter_scope(&self, scope: &str) -> Option<(String, u64)> {
