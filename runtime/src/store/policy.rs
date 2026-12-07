@@ -405,17 +405,19 @@ fn trim_audit(tx: &mut dyn Tx, class: &str, keep: i64) -> Result<(), StorageErro
 ///
 /// [`StorageError::Backend`].
 pub fn audit_purge(tx: &mut dyn Tx, before: i64, keep: i64) -> Result<(), StorageError> {
-    let before = [SqlValue::Integer(before)];
-    tx.execute("DELETE FROM audit WHERE at < ?", &before)?;
-    tx.execute("DELETE FROM audit_suppressed WHERE last_at < ?", &before)?;
-    let classes = tx.query("SELECT DISTINCT class FROM audit", &[])?;
-    for row in classes {
-        let class = text(&row[0], "audit.class")?;
-        if class != "security" {
-            trim_audit(tx, &class, keep)?;
+    super::savepoint(tx, |tx| {
+        let before = [SqlValue::Integer(before)];
+        tx.execute("DELETE FROM audit WHERE at < ?", &before)?;
+        tx.execute("DELETE FROM audit_suppressed WHERE last_at < ?", &before)?;
+        let classes = tx.query("SELECT DISTINCT class FROM audit", &[])?;
+        for row in classes {
+            let class = text(&row[0], "audit.class")?;
+            if class != "security" {
+                trim_audit(tx, &class, keep)?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The groups with transcript entries (`transcript_groups`).
@@ -438,24 +440,26 @@ pub fn transcript_groups(tx: &dyn Tx) -> Result<Vec<String>, StorageError> {
 ///
 /// [`StorageError::Backend`].
 pub fn transcript_purge(tx: &mut dyn Tx, group_id: &str, before: i64) -> Result<(), StorageError> {
-    let args = [t(group_id), SqlValue::Integer(before)];
-    let gone = tx.query(
-        "SELECT COALESCE(SUM(size), 0) FROM transcript WHERE group_id = ? AND at < ?",
-        &args,
-    )?;
-    // An aggregate: one row, always.
-    let gone = int(&gone[0][0], "transcript.size")?;
-    tx.execute(
-        "DELETE FROM transcript WHERE group_id = ? AND at < ?",
-        &args,
-    )?;
-    tx.execute(
-        "INSERT INTO transcript_bytes (group_id, bytes) VALUES (?, ?) \
+    super::savepoint(tx, |tx| {
+        let args = [t(group_id), SqlValue::Integer(before)];
+        let gone = tx.query(
+            "SELECT COALESCE(SUM(size), 0) FROM transcript WHERE group_id = ? AND at < ?",
+            &args,
+        )?;
+        // An aggregate: one row, always.
+        let gone = int(&gone[0][0], "transcript.size")?;
+        tx.execute(
+            "DELETE FROM transcript WHERE group_id = ? AND at < ?",
+            &args,
+        )?;
+        tx.execute(
+            "INSERT INTO transcript_bytes (group_id, bytes) VALUES (?, ?) \
          ON CONFLICT(group_id) DO UPDATE SET bytes = bytes + excluded.bytes",
-        &[t(group_id), SqlValue::Integer(-gone)],
-    )?;
-    tx.execute("DELETE FROM transcript_bytes WHERE bytes <= 0", &[])
-        .map(drop)
+            &[t(group_id), SqlValue::Integer(-gone)],
+        )?;
+        tx.execute("DELETE FROM transcript_bytes WHERE bytes <= 0", &[])
+            .map(drop)
+    })
 }
 
 /// A transcript entry: the whole message, kept while the group has its

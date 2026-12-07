@@ -21,23 +21,25 @@ use crate::platform::{SqlValue, StorageError, Tx};
 ///
 /// [`StorageError::Backend`].
 pub fn purge(tx: &mut dyn Tx, before: i64) -> Result<(), StorageError> {
-    let before = [SqlValue::Integer(before)];
-    tx.execute(
-        "DELETE FROM held WHERE status != 'pending' AND created_at < ?",
-        &before,
-    )?;
-    tx.execute(
-        "DELETE FROM approvals WHERE status IN ('approved', 'rejected', 'expired', \
+    super::savepoint(tx, |tx| {
+        let before = [SqlValue::Integer(before)];
+        tx.execute(
+            "DELETE FROM held WHERE status != 'pending' AND created_at < ?",
+            &before,
+        )?;
+        tx.execute(
+            "DELETE FROM approvals WHERE status IN ('approved', 'rejected', 'expired', \
          'failed') AND received_at < ? \
          AND invite_id NOT IN (SELECT invite_id FROM invites WHERE status = 'open') \
          AND request_id NOT IN (SELECT request_id FROM auto_connections)",
-        &before,
-    )?;
-    tx.execute(
-        "DELETE FROM outbox WHERE state != 'queued' AND created_at < ? \
+            &before,
+        )?;
+        tx.execute(
+            "DELETE FROM outbox WHERE state != 'queued' AND created_at < ? \
          AND COALESCE(json_extract(payload, '$.msg_id'), '') NOT IN \
          (SELECT j.key FROM floor_state f, json_each(f.state, '$.pending') j)",
-        &before,
-    )?;
-    Ok(())
+            &before,
+        )?;
+        Ok(())
+    })
 }

@@ -228,30 +228,32 @@ pub fn update(
     payload: Option<&Json>,
     state: Option<&str>,
 ) -> Result<(), StorageError> {
-    let mut payload = payload.cloned();
-    if state.is_some_and(|s| s != "queued") {
-        let current = match payload {
-            Some(p) => p,
-            None => get(tx, seq)?.map_or(Json::Object(Vec::new()), |r| r.payload),
-        };
-        payload = Some(scrubbed(&current));
-    }
-    if let Some(payload) = payload {
-        tx.execute(
-            "UPDATE outbox SET payload = ? WHERE seq = ?",
-            &[
-                SqlValue::Text(pyjson::dumps(&payload)),
-                SqlValue::Integer(seq),
-            ],
-        )?;
-    }
-    if let Some(state) = state {
-        tx.execute(
-            "UPDATE outbox SET state = ? WHERE seq = ?",
-            &[t(state), SqlValue::Integer(seq)],
-        )?;
-    }
-    Ok(())
+    super::savepoint(tx, |tx| {
+        let mut payload = payload.cloned();
+        if state.is_some_and(|s| s != "queued") {
+            let current = match payload {
+                Some(p) => p,
+                None => get(tx, seq)?.map_or(Json::Object(Vec::new()), |r| r.payload),
+            };
+            payload = Some(scrubbed(&current));
+        }
+        if let Some(payload) = payload {
+            tx.execute(
+                "UPDATE outbox SET payload = ? WHERE seq = ?",
+                &[
+                    SqlValue::Text(pyjson::dumps(&payload)),
+                    SqlValue::Integer(seq),
+                ],
+            )?;
+        }
+        if let Some(state) = state {
+            tx.execute(
+                "UPDATE outbox SET state = ? WHERE seq = ?",
+                &[t(state), SqlValue::Integer(seq)],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Fail the queued Add of join request `request_id`, if it isn't built

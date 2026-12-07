@@ -96,23 +96,25 @@ pub fn add(
     keep: i64,
     addressed: bool,
 ) -> Result<bool, StorageError> {
-    let done = tx.execute(
-        "INSERT OR IGNORE INTO adapter_events \
+    super::savepoint(tx, |tx| {
+        let done = tx.execute(
+            "INSERT OR IGNORE INTO adapter_events \
          (adapter, event_id, payload, group_id, addressed) VALUES (?, ?, ?, ?, ?)",
-        &[
-            t(adapter),
-            t(event_id),
-            SqlValue::Text(pyjson::dumps_sorted(payload)),
-            payload_group(payload).map_or(SqlValue::Null, SqlValue::Text),
-            n(i64::from(addressed)),
-        ],
-    )?;
-    tx.execute(
-        "DELETE FROM adapter_events WHERE adapter = ? AND seq NOT IN \
+            &[
+                t(adapter),
+                t(event_id),
+                SqlValue::Text(pyjson::dumps_sorted(payload)),
+                payload_group(payload).map_or(SqlValue::Null, SqlValue::Text),
+                n(i64::from(addressed)),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM adapter_events WHERE adapter = ? AND seq NOT IN \
          (SELECT seq FROM adapter_events WHERE adapter = ? ORDER BY seq DESC LIMIT ?)",
-        &[t(adapter), t(adapter), n(keep)],
-    )?;
-    Ok(done.changes == 1)
+            &[t(adapter), t(adapter), n(keep)],
+        )?;
+        Ok(done.changes == 1)
+    })
 }
 
 /// Queued events of `adapter` for `group_id` (`None`: about no group),
@@ -276,14 +278,16 @@ pub fn handled_has(tx: &dyn Tx, key: &str) -> Result<bool, StorageError> {
 ///
 /// [`StorageError::Backend`].
 pub fn handled_add(tx: &mut dyn Tx, key: &str, keep: i64) -> Result<(), StorageError> {
-    let done = tx.execute("INSERT OR IGNORE INTO handled (key) VALUES (?)", &[t(key)])?;
-    if done.changes == 1 {
-        tx.execute(
-            "DELETE FROM handled WHERE seq <= ?",
-            &[n(done.last_insert_rowid - keep)],
-        )?;
-    }
-    Ok(())
+    super::savepoint(tx, |tx| {
+        let done = tx.execute("INSERT OR IGNORE INTO handled (key) VALUES (?)", &[t(key)])?;
+        if done.changes == 1 {
+            tx.execute(
+                "DELETE FROM handled WHERE seq <= ?",
+                &[n(done.last_insert_rowid - keep)],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Append to `audience`'s feed: its `seq` is the SSE event id; `None` if
@@ -301,44 +305,50 @@ pub fn feed_add(
     now: i64,
     keep: i64,
 ) -> Result<Option<i64>, StorageError> {
-    let (table, _) = audience.table();
-    let done = tx.execute(
-        &format!("INSERT OR IGNORE INTO {table} (key, group_id, payload, at) VALUES (?, ?, ?, ?)"),
-        &[
-            t(key),
-            opt(group_id),
-            SqlValue::Text(pyjson::dumps_sorted(payload)),
-            n(now),
-        ],
-    )?;
-    if done.changes != 1 {
-        return Ok(None);
-    }
-    let seq = done.last_insert_rowid;
-    drop_through(tx, audience, seq - keep)?;
-    Ok(Some(seq))
+    super::savepoint(tx, |tx| {
+        let (table, _) = audience.table();
+        let done = tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO {table} (key, group_id, payload, at) VALUES (?, ?, ?, ?)"
+            ),
+            &[
+                t(key),
+                opt(group_id),
+                SqlValue::Text(pyjson::dumps_sorted(payload)),
+                n(now),
+            ],
+        )?;
+        if done.changes != 1 {
+            return Ok(None);
+        }
+        let seq = done.last_insert_rowid;
+        drop_through(tx, audience, seq - keep)?;
+        Ok(Some(seq))
+    })
 }
 
 /// Delete feed items up to `seq` and remember it.
 fn drop_through(tx: &mut dyn Tx, audience: Audience, seq: i64) -> Result<(), StorageError> {
-    let (table, purged_key) = audience.table();
-    let rows = tx.query(
-        &format!("SELECT MAX(seq) FROM {table} WHERE seq <= ?"),
-        &[n(seq)],
-    )?;
-    let Some(gone) = rows
-        .first()
-        .map(|r| super::opt_int(&r[0], "feed.seq"))
-        .transpose()?
-        .flatten()
-    else {
-        return Ok(());
-    };
-    tx.execute(&format!("DELETE FROM {table} WHERE seq <= ?"), &[n(gone)])?;
-    if gone > feed_purged(tx, audience)? {
-        kv::set(tx, purged_key, &gone.to_string())?;
-    }
-    Ok(())
+    super::savepoint(tx, |tx| {
+        let (table, purged_key) = audience.table();
+        let rows = tx.query(
+            &format!("SELECT MAX(seq) FROM {table} WHERE seq <= ?"),
+            &[n(seq)],
+        )?;
+        let Some(gone) = rows
+            .first()
+            .map(|r| super::opt_int(&r[0], "feed.seq"))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(());
+        };
+        tx.execute(&format!("DELETE FROM {table} WHERE seq <= ?"), &[n(gone)])?;
+        if gone > feed_purged(tx, audience)? {
+            kv::set(tx, purged_key, &gone.to_string())?;
+        }
+        Ok(())
+    })
 }
 
 /// Delete every feed item stamped before `before`; how many went.
@@ -389,20 +399,22 @@ pub fn feed_withdraw(
     identity: &str,
     instances: Option<&[&str]>,
 ) -> Result<Vec<(i64, Json)>, StorageError> {
-    let (table, _) = audience.table();
-    let raw = instances_json(instances);
-    let rows = tx.query(
-        &format!(
-            "SELECT seq, payload FROM {table} WHERE group_id = ? \
+    super::savepoint(tx, |tx| {
+        let (table, _) = audience.table();
+        let raw = instances_json(instances);
+        let rows = tx.query(
+            &format!(
+                "SELECT seq, payload FROM {table} WHERE group_id = ? \
              AND json_extract(payload, '$.sender.identity') = ? {FROM_INSTANCES}ORDER BY seq"
-        ),
-        &[t(group_id), t(identity), raw.clone(), raw],
-    )?;
-    let out = items(&rows, table)?;
-    for (seq, _) in &out {
-        tx.execute(&format!("DELETE FROM {table} WHERE seq = ?"), &[n(*seq)])?;
-    }
-    Ok(out)
+            ),
+            &[t(group_id), t(identity), raw.clone(), raw],
+        )?;
+        let out = items(&rows, table)?;
+        for (seq, _) in &out {
+            tx.execute(&format!("DELETE FROM {table} WHERE seq = ?"), &[n(*seq)])?;
+        }
+        Ok(out)
+    })
 }
 
 /// The feed's items after `after` (of `group_id` only, when given), oldest

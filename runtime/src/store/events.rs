@@ -118,28 +118,30 @@ pub fn add(
 ///
 /// [`StorageError::Backend`].
 pub fn number_agent_events(tx: &mut dyn Tx, hidden: &[&str]) -> Result<(), StorageError> {
-    if kv::get(tx, "schema/agent_seq")?.as_deref() == Some("1") {
-        return Ok(());
-    }
-    let rows = tx.query(
-        "SELECT seq FROM events WHERE agent_seq IS NULL \
+    super::savepoint(tx, |tx| {
+        if kv::get(tx, "schema/agent_seq")?.as_deref() == Some("1") {
+            return Ok(());
+        }
+        let rows = tx.query(
+            "SELECT seq FROM events WHERE agent_seq IS NULL \
          AND type NOT IN (SELECT value FROM json_each(?)) ORDER BY seq",
-        &[hidden_json(hidden)],
-    )?;
-    let start = tx.query("SELECT COALESCE(MAX(agent_seq), 0) FROM events", &[])?;
-    let mut n = start
-        .first()
-        .map(|r| int(&r[0], "events.agent_seq"))
-        .transpose()?
-        .unwrap_or(0);
-    for r in &rows {
-        n += 1;
-        tx.execute(
-            "UPDATE events SET agent_seq = ? WHERE seq = ?",
-            &[SqlValue::Integer(n), r[0].clone()],
+            &[hidden_json(hidden)],
         )?;
-    }
-    kv::set(tx, "schema/agent_seq", "1")
+        let start = tx.query("SELECT COALESCE(MAX(agent_seq), 0) FROM events", &[])?;
+        let mut n = start
+            .first()
+            .map(|r| int(&r[0], "events.agent_seq"))
+            .transpose()?
+            .unwrap_or(0);
+        for r in &rows {
+            n += 1;
+            tx.execute(
+                "UPDATE events SET agent_seq = ? WHERE seq = ?",
+                &[SqlValue::Integer(n), r[0].clone()],
+            )?;
+        }
+        kv::set(tx, "schema/agent_seq", "1")
+    })
 }
 
 /// A group became the agent's to see: its events so far the agent may see
@@ -156,43 +158,45 @@ pub fn release(
     hidden: &[&str],
     restricted: bool,
 ) -> Result<Vec<Event>, StorageError> {
-    let column = if restricted {
-        "restricted_seq"
-    } else {
-        "agent_seq"
-    };
-    let rows = tx.query(
-        &format!(
-            "SELECT seq FROM events WHERE group_id = ? AND {column} IS NULL \
-             AND type NOT IN (SELECT value FROM json_each(?)) ORDER BY seq"
-        ),
-        &[t(group_id), hidden_json(hidden)],
-    )?;
-    let mut seqs = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let seq = int(&r[0], "events.seq")?;
-        tx.execute(
+    super::savepoint(tx, |tx| {
+        let column = if restricted {
+            "restricted_seq"
+        } else {
+            "agent_seq"
+        };
+        let rows = tx.query(
             &format!(
-                "UPDATE events SET notified = 0, {column} = \
-                 (SELECT COALESCE(MAX({column}), 0) + 1 FROM events) WHERE seq = ?"
+                "SELECT seq FROM events WHERE group_id = ? AND {column} IS NULL \
+             AND type NOT IN (SELECT value FROM json_each(?)) ORDER BY seq"
             ),
-            &[SqlValue::Integer(seq)],
+            &[t(group_id), hidden_json(hidden)],
         )?;
-        tx.execute(
-            "DELETE FROM event_acks WHERE event_id = (SELECT event_id FROM events \
+        let mut seqs = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let seq = int(&r[0], "events.seq")?;
+            tx.execute(
+                &format!(
+                    "UPDATE events SET notified = 0, {column} = \
+                 (SELECT COALESCE(MAX({column}), 0) + 1 FROM events) WHERE seq = ?"
+                ),
+                &[SqlValue::Integer(seq)],
+            )?;
+            tx.execute(
+                "DELETE FROM event_acks WHERE event_id = (SELECT event_id FROM events \
              WHERE seq = ?)",
-            &[SqlValue::Integer(seq)],
-        )?;
-        seqs.push(seq);
-    }
-    select(
-        tx,
-        &format!(
-            "SELECT seq, {COLUMNS} FROM events \
+                &[SqlValue::Integer(seq)],
+            )?;
+            seqs.push(seq);
+        }
+        select(
+            tx,
+            &format!(
+                "SELECT seq, {COLUMNS} FROM events \
              WHERE seq IN (SELECT value FROM json_each(?)) ORDER BY seq"
-        ),
-        &[SqlValue::Text(serde_json::Value::from(seqs).to_string())],
-    )
+            ),
+            &[SqlValue::Text(serde_json::Value::from(seqs).to_string())],
+        )
+    })
 }
 
 /// Whether an agent, the main one or the restricted tier's, may see this
@@ -251,12 +255,14 @@ pub fn notified(tx: &dyn Tx, event_id: &str) -> Result<bool, StorageError> {
 ///
 /// [`StorageError::Backend`].
 pub fn mark_notified(tx: &mut dyn Tx, event_id: &str) -> Result<(), StorageError> {
-    tx.execute(
-        "UPDATE events SET notified = 1 WHERE event_id = ?",
-        &[t(event_id)],
-    )?;
-    tx.execute("DELETE FROM event_acks WHERE event_id = ?", &[t(event_id)])
-        .map(drop)
+    super::savepoint(tx, |tx| {
+        tx.execute(
+            "UPDATE events SET notified = 1 WHERE event_id = ?",
+            &[t(event_id)],
+        )?;
+        tx.execute("DELETE FROM event_acks WHERE event_id = ?", &[t(event_id)])
+            .map(drop)
+    })
 }
 
 /// Retention: events stamped before `before` that every adapter has (the
@@ -268,46 +274,50 @@ pub fn mark_notified(tx: &mut dyn Tx, event_id: &str) -> Result<(), StorageError
 ///
 /// [`StorageError::Backend`].
 pub fn purge(tx: &mut dyn Tx, before: i64, keep: i64) -> Result<(), StorageError> {
-    const GONE: &str = "((at < ? AND notified = 1 AND (agent_seq IS NOT NULL \
+    super::savepoint(tx, |tx| {
+        const GONE: &str = "((at < ? AND notified = 1 AND (agent_seq IS NOT NULL \
          OR restricted_seq IS NOT NULL OR seq <= ?)) OR seq <= \
          (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?)) \
          AND (agent_seq IS NULL OR agent_seq < (SELECT MAX(agent_seq) FROM events)) \
          AND (restricted_seq IS NULL OR restricted_seq < \
          (SELECT MAX(restricted_seq) FROM events))";
-    let args = [
-        SqlValue::Integer(before),
-        SqlValue::Integer(human_read(tx)?),
-        SqlValue::Integer(keep),
-    ];
-    let rows = tx.query(
-        &format!("SELECT MAX(seq), MAX(agent_seq), MAX(restricted_seq) FROM events WHERE {GONE}"),
-        &args,
-    )?;
-    // An aggregate: always one row.
-    let r = rows.first().ok_or_else(|| bad("events"))?;
-    let Some(seq) = opt_int(&r[0], "events.seq")? else {
-        return Ok(());
-    };
-    let (was_seq, was_agent) = purged(tx)?;
-    kv::set(tx, "events/purged", &was_seq.max(seq).to_string())?;
-    if let Some(agent) = opt_int(&r[1], "events.agent_seq")? {
-        kv::set(tx, "events/purged_agent", &was_agent.max(agent).to_string())?;
-    }
-    if let Some(restricted) = opt_int(&r[2], "events.restricted_seq")? {
-        let was = restricted_purged(tx)?;
-        kv::set(
-            tx,
-            "events/purged_restricted",
-            &was.max(restricted).to_string(),
+        let args = [
+            SqlValue::Integer(before),
+            SqlValue::Integer(human_read(tx)?),
+            SqlValue::Integer(keep),
+        ];
+        let rows = tx.query(
+            &format!(
+                "SELECT MAX(seq), MAX(agent_seq), MAX(restricted_seq) FROM events WHERE {GONE}"
+            ),
+            &args,
         )?;
-    }
-    tx.execute(&format!("DELETE FROM events WHERE {GONE}"), &args)?;
-    tx.execute(
-        "DELETE FROM event_acks WHERE event_id NOT IN \
+        // An aggregate: always one row.
+        let r = rows.first().ok_or_else(|| bad("events"))?;
+        let Some(seq) = opt_int(&r[0], "events.seq")? else {
+            return Ok(());
+        };
+        let (was_seq, was_agent) = purged(tx)?;
+        kv::set(tx, "events/purged", &was_seq.max(seq).to_string())?;
+        if let Some(agent) = opt_int(&r[1], "events.agent_seq")? {
+            kv::set(tx, "events/purged_agent", &was_agent.max(agent).to_string())?;
+        }
+        if let Some(restricted) = opt_int(&r[2], "events.restricted_seq")? {
+            let was = restricted_purged(tx)?;
+            kv::set(
+                tx,
+                "events/purged_restricted",
+                &was.max(restricted).to_string(),
+            )?;
+        }
+        tx.execute(&format!("DELETE FROM events WHERE {GONE}"), &args)?;
+        tx.execute(
+            "DELETE FROM event_acks WHERE event_id NOT IN \
          (SELECT event_id FROM events WHERE event_id IS NOT NULL)",
-        &[],
-    )
-    .map(drop)
+            &[],
+        )
+        .map(drop)
+    })
 }
 
 /// The highest `seq` and the highest agent number retention removed (0:
@@ -417,26 +427,28 @@ pub fn settle(
     group_id: Option<&str>,
     targets: &[&str],
 ) -> Result<i64, StorageError> {
-    let rows = tx.query(
-        "SELECT event_id FROM events WHERE notified = 0 AND group_id IS ?",
-        &[opt(group_id)],
-    )?;
-    let mut n = 0;
-    for r in &rows {
-        let event_id = text(&r[0], "events.event_id")?;
-        let mut all = true;
-        for target in targets {
-            if !marked(tx, &event_id, target)? {
-                all = false;
-                break;
+    super::savepoint(tx, |tx| {
+        let rows = tx.query(
+            "SELECT event_id FROM events WHERE notified = 0 AND group_id IS ?",
+            &[opt(group_id)],
+        )?;
+        let mut n = 0;
+        for r in &rows {
+            let event_id = text(&r[0], "events.event_id")?;
+            let mut all = true;
+            for target in targets {
+                if !marked(tx, &event_id, target)? {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                mark_notified(tx, &event_id)?;
+                n += 1;
             }
         }
-        if all {
-            mark_notified(tx, &event_id)?;
-            n += 1;
-        }
-    }
-    Ok(n)
+        Ok(n)
+    })
 }
 
 /// Whether `adapter` accepted this event already.

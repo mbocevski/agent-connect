@@ -241,52 +241,54 @@ fn delete_keys(tx: &mut dyn Tx, group_id: &str, prefixes: &[&str]) -> Result<(),
 ///
 /// [`StorageError::Backend`].
 pub fn delete_data(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-    tx.execute(
-        "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",
-        &[t(group_id)],
-    )?;
-    for table in GROUP_TABLES {
+    super::savepoint(tx, |tx| {
         tx.execute(
-            &format!("DELETE FROM {table} WHERE group_id = ?"),
+            "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",
             &[t(group_id)],
         )?;
-    }
-    tx.execute(
-        "UPDATE inbox SET state = 'dropped', delivery = NULL \
+        for table in GROUP_TABLES {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE group_id = ?"),
+                &[t(group_id)],
+            )?;
+        }
+        tx.execute(
+            "UPDATE inbox SET state = 'dropped', delivery = NULL \
          WHERE group_id = ? AND state = 'held'",
-        &[t(group_id)],
-    )?;
-    tx.execute("DELETE FROM held WHERE group_id = ?", &[t(group_id)])?;
-    tx.execute(
-        "DELETE FROM approvals WHERE group_id = ? \
+            &[t(group_id)],
+        )?;
+        tx.execute("DELETE FROM held WHERE group_id = ?", &[t(group_id)])?;
+        tx.execute(
+            "DELETE FROM approvals WHERE group_id = ? \
          AND request_id NOT IN (SELECT request_id FROM auto_connections)",
-        &[t(group_id)],
-    )?;
-    // Its ended invites (their secrets went as they ended) and their join
-    // requests; an open or revoking one goes once revoked at the relay.
-    let ended = "SELECT invite_id FROM invites WHERE group_id = ? AND status IN (?, ?, ?)";
-    let args = [
-        t(group_id),
-        t(ENDED_INVITES[0]),
-        t(ENDED_INVITES[1]),
-        t(ENDED_INVITES[2]),
-    ];
-    tx.execute(
-        &format!("DELETE FROM join_ledger WHERE invite_id IN ({ended})"),
-        &args,
-    )?;
-    tx.execute(
-        &format!("DELETE FROM invites WHERE invite_id IN ({ended})"),
-        &args,
-    )?;
-    // This instance's finished joins of it, and their marks.
-    tx.execute(
-        "DELETE FROM kv WHERE key IN \
+            &[t(group_id)],
+        )?;
+        // Its ended invites (their secrets went as they ended) and their join
+        // requests; an open or revoking one goes once revoked at the relay.
+        let ended = "SELECT invite_id FROM invites WHERE group_id = ? AND status IN (?, ?, ?)";
+        let args = [
+            t(group_id),
+            t(ENDED_INVITES[0]),
+            t(ENDED_INVITES[1]),
+            t(ENDED_INVITES[2]),
+        ];
+        tx.execute(
+            &format!("DELETE FROM join_ledger WHERE invite_id IN ({ended})"),
+            &args,
+        )?;
+        tx.execute(
+            &format!("DELETE FROM invites WHERE invite_id IN ({ended})"),
+            &args,
+        )?;
+        // This instance's finished joins of it, and their marks.
+        tx.execute(
+            "DELETE FROM kv WHERE key IN \
          (SELECT 'join_closed/' || invite_id FROM joins WHERE group_id = ?)",
-        &[t(group_id)],
-    )?;
-    tx.execute("DELETE FROM joins WHERE group_id = ?", &[t(group_id)])?;
-    delete_keys(tx, group_id, &GROUP_KEYS)
+            &[t(group_id)],
+        )?;
+        tx.execute("DELETE FROM joins WHERE group_id = ?", &[t(group_id)])?;
+        delete_keys(tx, group_id, &GROUP_KEYS)
+    })
 }
 
 /// An invite's final statuses (`ENDED_INVITES`): its secret went at the
@@ -319,10 +321,12 @@ pub fn forget_ended_invite(tx: &mut dyn Tx, invite_id: &str) -> Result<(), Stora
 ///
 /// [`StorageError::Backend`].
 pub fn delete(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-    delete_data(tx, group_id)?;
-    delete_keys(tx, group_id, &REJOIN_KEYS)?;
-    tx.execute("DELETE FROM groups WHERE group_id = ?", &[t(group_id)])
-        .map(drop)
+    super::savepoint(tx, |tx| {
+        delete_data(tx, group_id)?;
+        delete_keys(tx, group_id, &REJOIN_KEYS)?;
+        tx.execute("DELETE FROM groups WHERE group_id = ?", &[t(group_id)])
+            .map(drop)
+    })
 }
 
 /// Replace the group's member set with `members`, `(identity, role,
@@ -338,41 +342,43 @@ pub fn set_members(
     group_id: &str,
     members: &[(&str, &str, &Json)],
 ) -> Result<(Vec<String>, Vec<String>), StorageError> {
-    let mut before = Vec::new();
-    for r in tx.query(
-        "SELECT identity FROM members WHERE group_id = ?",
-        &[t(group_id)],
-    )? {
-        before.push(super::text(&r[0], "members.identity")?);
-    }
-    let mut gone: Vec<String> = before
-        .iter()
-        .filter(|b| !members.iter().any(|(i, _, _)| i == b))
-        .cloned()
-        .collect();
-    gone.sort();
-    for identity in &gone {
-        tx.execute(
-            "DELETE FROM members WHERE group_id = ? AND identity = ?",
-            &[t(group_id), t(identity)],
-        )?;
-    }
-    for (identity, role, instances) in members {
-        tx.execute(
-            "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, ?, ?) \
+    super::savepoint(tx, |tx| {
+        let mut before = Vec::new();
+        for r in tx.query(
+            "SELECT identity FROM members WHERE group_id = ?",
+            &[t(group_id)],
+        )? {
+            before.push(super::text(&r[0], "members.identity")?);
+        }
+        let mut gone: Vec<String> = before
+            .iter()
+            .filter(|b| !members.iter().any(|(i, _, _)| i == b))
+            .cloned()
+            .collect();
+        gone.sort();
+        for identity in &gone {
+            tx.execute(
+                "DELETE FROM members WHERE group_id = ? AND identity = ?",
+                &[t(group_id), t(identity)],
+            )?;
+        }
+        for (identity, role, instances) in members {
+            tx.execute(
+                "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, ?, ?) \
              ON CONFLICT(group_id, identity) DO UPDATE SET role = excluded.role, \
              instances = excluded.instances",
-            &[t(group_id), t(identity), t(role), dumped(instances)],
-        )?;
-    }
-    let mut joined: Vec<String> = members
-        .iter()
-        .map(|(i, _, _)| (*i).to_owned())
-        .filter(|i| !before.contains(i))
-        .collect();
-    joined.sort();
-    joined.dedup();
-    Ok((joined, gone))
+                &[t(group_id), t(identity), t(role), dumped(instances)],
+            )?;
+        }
+        let mut joined: Vec<String> = members
+            .iter()
+            .map(|(i, _, _)| (*i).to_owned())
+            .filter(|i| !before.contains(i))
+            .collect();
+        joined.sort();
+        joined.dedup();
+        Ok((joined, gone))
+    })
 }
 
 /// Set a member's display name.

@@ -229,20 +229,22 @@ pub fn take_unacked(
     group_id: &str,
     pending_too: bool,
 ) -> Result<Vec<String>, StorageError> {
-    let rows = tx.query(
-        "SELECT seq, msg_id FROM inbox WHERE unacked = 1 AND group_id = ? \
+    super::savepoint(tx, |tx| {
+        let rows = tx.query(
+            "SELECT seq, msg_id FROM inbox WHERE unacked = 1 AND group_id = ? \
          AND (? OR state != 'pending')",
-        &[t(group_id), SqlValue::Integer(i64::from(pending_too))],
-    )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in &rows {
-        tx.execute(
-            "UPDATE inbox SET unacked = 0 WHERE seq = ?",
-            &[SqlValue::Integer(int(&r[0], "inbox.seq")?)],
+            &[t(group_id), SqlValue::Integer(i64::from(pending_too))],
         )?;
-        out.push(text(&r[1], "inbox.msg_id")?);
-    }
-    Ok(out)
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            tx.execute(
+                "UPDATE inbox SET unacked = 0 WHERE seq = ?",
+                &[SqlValue::Integer(int(&r[0], "inbox.seq")?)],
+            )?;
+            out.push(text(&r[1], "inbox.msg_id")?);
+        }
+        Ok(out)
+    })
 }
 
 /// Whether `identity`'s message `msg_id` in `group_id` still waits for an
@@ -345,20 +347,22 @@ pub fn pending_groups(tx: &dyn Tx) -> Result<Vec<String>, StorageError> {
 ///
 /// [`StorageError::Backend`].
 pub fn purge_settled(tx: &mut dyn Tx, before: i64, keep: &[String]) -> Result<i64, StorageError> {
-    const SETTLED: &str = "SELECT seq FROM inbox WHERE state IN ('done', 'dropped', 'failed') \
+    super::savepoint(tx, |tx| {
+        const SETTLED: &str = "SELECT seq FROM inbox WHERE state IN ('done', 'dropped', 'failed') \
          AND received_at < ? AND unacked = 0 \
          AND sender || '/' || msg_id NOT IN (SELECT value FROM json_each(?))";
-    let keys = Value::from(keep.to_vec()).to_string();
-    let params = [SqlValue::Integer(before), t(&keys)];
-    tx.execute(
-        &format!("DELETE FROM inbox_acks WHERE inbox_seq IN ({SETTLED})"),
-        &params,
-    )?;
-    let done = tx.execute(
-        &format!("DELETE FROM inbox WHERE seq IN ({SETTLED})"),
-        &params,
-    )?;
-    Ok(i64::try_from(done.changes).unwrap_or(i64::MAX))
+        let keys = Value::from(keep.to_vec()).to_string();
+        let params = [SqlValue::Integer(before), t(&keys)];
+        tx.execute(
+            &format!("DELETE FROM inbox_acks WHERE inbox_seq IN ({SETTLED})"),
+            &params,
+        )?;
+        let done = tx.execute(
+            &format!("DELETE FROM inbox WHERE seq IN ({SETTLED})"),
+            &params,
+        )?;
+        Ok(i64::try_from(done.changes).unwrap_or(i64::MAX))
+    })
 }
 
 /// `adapter` took row `seq`. Once every adapter of `targets` has, the row
@@ -373,18 +377,20 @@ pub fn mark_delivered(
     adapter: &str,
     targets: &[&str],
 ) -> Result<bool, StorageError> {
-    if row_state(tx, seq)?.as_deref() != Some("pending") {
-        return Ok(false);
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO inbox_acks (inbox_seq, adapter) VALUES (?, ?)",
-        &[SqlValue::Integer(seq), t(adapter)],
-    )?;
-    if missing_acks(tx, seq, targets)? {
-        return Ok(false);
-    }
-    set_state(tx, seq, "done")?;
-    Ok(true)
+    super::savepoint(tx, |tx| {
+        if row_state(tx, seq)?.as_deref() != Some("pending") {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO inbox_acks (inbox_seq, adapter) VALUES (?, ?)",
+            &[SqlValue::Integer(seq), t(adapter)],
+        )?;
+        if missing_acks(tx, seq, targets)? {
+            return Ok(false);
+        }
+        set_state(tx, seq, "done")?;
+        Ok(true)
+    })
 }
 
 /// Whether `adapter` took row `seq`.
@@ -439,34 +445,36 @@ pub fn settle(tx: &mut dyn Tx, group_id: &str, targets: &[&str]) -> Result<i64, 
 ///
 /// [`StorageError::Backend`].
 pub fn set_state(tx: &mut dyn Tx, seq: i64, state: &str) -> Result<(), StorageError> {
-    let old = tx.query(
-        "SELECT state, group_id, LENGTH(CAST(delivery AS BLOB)) FROM inbox WHERE seq = ?",
-        &[SqlValue::Integer(seq)],
-    )?;
-    if let Some(r) = old.first()
-        && let (Some(group_id), Some(bytes)) = (
-            opt_text(&r[1], "inbox.group_id")?,
-            opt_int(&r[2], "inbox.delivery")?,
-        )
-    {
-        let was = text(&r[0], "inbox.state")?;
-        if was == "pending" && state != "pending" {
-            pending_add(tx, &group_id, -bytes)?;
-        } else if was != "pending" && state == "pending" {
-            pending_add(tx, &group_id, bytes)?;
-        }
-    }
-    let seq = SqlValue::Integer(seq);
-    if matches!(state, "done" | "dropped") {
-        tx.execute(
-            "UPDATE inbox SET state = ?, delivery = NULL WHERE seq = ?",
-            &[t(state), seq.clone()],
+    super::savepoint(tx, |tx| {
+        let old = tx.query(
+            "SELECT state, group_id, LENGTH(CAST(delivery AS BLOB)) FROM inbox WHERE seq = ?",
+            &[SqlValue::Integer(seq)],
         )?;
-        tx.execute("DELETE FROM inbox_acks WHERE inbox_seq = ?", &[seq])?;
-    } else {
-        tx.execute("UPDATE inbox SET state = ? WHERE seq = ?", &[t(state), seq])?;
-    }
-    Ok(())
+        if let Some(r) = old.first()
+            && let (Some(group_id), Some(bytes)) = (
+                opt_text(&r[1], "inbox.group_id")?,
+                opt_int(&r[2], "inbox.delivery")?,
+            )
+        {
+            let was = text(&r[0], "inbox.state")?;
+            if was == "pending" && state != "pending" {
+                pending_add(tx, &group_id, -bytes)?;
+            } else if was != "pending" && state == "pending" {
+                pending_add(tx, &group_id, bytes)?;
+            }
+        }
+        let seq = SqlValue::Integer(seq);
+        if matches!(state, "done" | "dropped") {
+            tx.execute(
+                "UPDATE inbox SET state = ?, delivery = NULL WHERE seq = ?",
+                &[t(state), seq.clone()],
+            )?;
+            tx.execute("DELETE FROM inbox_acks WHERE inbox_seq = ?", &[seq])?;
+        } else {
+            tx.execute("UPDATE inbox SET state = ? WHERE seq = ?", &[t(state), seq])?;
+        }
+        Ok(())
+    })
 }
 
 /// Remember the SPEC §10.3 `hop` of a message sent or received.
@@ -533,13 +541,15 @@ pub const HOP_MEMORY_TABLES: [&str; 7] = [
 ///
 /// [`StorageError::Backend`].
 pub fn forget_hops(tx: &mut dyn Tx, before: i64) -> Result<(), StorageError> {
-    for table in HOP_MEMORY_TABLES {
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE at < ?"),
-            &[SqlValue::Integer(before)],
-        )?;
-    }
-    Ok(())
+    super::savepoint(tx, |tx| {
+        for table in HOP_MEMORY_TABLES {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE at < ?"),
+                &[SqlValue::Integer(before)],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
