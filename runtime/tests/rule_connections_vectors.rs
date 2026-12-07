@@ -242,8 +242,12 @@ impl ConnectionsHost for Replay {
                 e.decision,
                 e.reason
             ]),
-        );
-        Ok(())
+        )
+        .get("fail")
+        // A scripted failure; the Python's audit never fails in the vectors.
+        .map_or(Ok(()), |why| {
+            Err(StorageError::Backend(why.as_str().unwrap().to_owned()))
+        })
     }
 
     fn told(
@@ -524,4 +528,29 @@ fn caps_that_arent_an_object_are_refused() {
             .transaction(|tx| connections::expiry(tx, "pinned", 1000));
         assert!(got.is_err(), "{bad}: {got:?}");
     }
+}
+
+/// An approval whose audit row can't be written is the store's failure,
+/// and tells the human nothing: no event comes back to notify.
+#[test]
+fn an_approval_whose_audit_fails_tells_no_one() {
+    let (_dir, h) = lifetime_host("{}");
+    *h.calls.lock().unwrap() = [json!([
+        "audit",
+        ["g", "in", "ac:v0:x", "req", "join", 0, "auto_approved", "pinned"],
+        {"fail": "injected"}
+    ])]
+    .into();
+    let got = h
+        .store
+        .transaction(|tx| Ok(connections::approved(&h, tx, "g", "join", "req")))
+        .unwrap();
+    assert!(
+        matches!(&got, Err(StorageError::Backend(why)) if why == "injected"),
+        "{got:?}"
+    );
+    assert!(
+        h.calls.lock().unwrap().is_empty(),
+        "the audit was asked for"
+    );
 }
