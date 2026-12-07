@@ -9,6 +9,36 @@
 //! Everything runs in the caller's transaction. A refusal keeps the status
 //! it wrote on the way (a request that expired, an invite that closed), as
 //! the Python's does; a failure of the store's leaves nothing of the step.
+//!
+//! **Human-only.** [`approve`], [`reject`] and [`join_approvals`] take a
+//! [`Human`] proof, which only the human's token gives (`crate::tokens`),
+//! so an agent's request, or a peer's message, can't admit anyone:
+//!
+//! ```compile_fail,E0061
+//! # use agentconnect_runtime::{approvals::{self, ApproveHost}, platform::Tx};
+//! fn approve_unproven(h: &dyn ApproveHost, tx: &mut dyn Tx) {
+//!     let _ = approvals::approve(h, tx, "request", None);
+//! }
+//! ```
+//!
+//! The approval a join request's receipt makes on a standing rule's say,
+//! and the rule's re-check before its Add, are this crate's alone: nothing
+//! outside it can admit a request without the human or a rule.
+//!
+//! ```compile_fail,E0603
+//! # use agentconnect_runtime::{approvals::{self, ApproveHost}, platform::Tx};
+//! fn approve_unproven(h: &dyn ApproveHost, tx: &mut dyn Tx) {
+//!     let _ = approvals::approve_join(h, tx, "request");
+//! }
+//! ```
+//!
+//! ```compile_fail,E0603
+//! # use agentconnect_runtime::{approvals::{self, ApproveHost}, platform::Tx};
+//! # use agentconnect_runtime::store::invites::Approval;
+//! fn recheck(h: &dyn ApproveHost, tx: &mut dyn Tx, approval: &Approval) {
+//!     let _ = approvals::rule_still_approves(h, tx, "group", approval);
+//! }
+//! ```
 
 use crate::envelope::inbox_sender;
 use crate::errors::{ApiError, status_for};
@@ -18,6 +48,7 @@ use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
 use crate::store::invites::{self, Approval, InviteRow};
 use crate::store::{self, inbox, outbox, savepoint};
+use crate::tokens::Human;
 use crate::trust::{Introduced, Request, identity_fingerprint};
 
 /// How long a join request waits for the human: past it, the request
@@ -108,20 +139,21 @@ pub fn invite_closed(tx: &dyn Tx, invite: &InviteRow, now: i64) -> Result<bool, 
         || invites::uses_taken(tx, &invite.invite_id)? >= invite.max_uses)
 }
 
-/// The human approves join request `request_id` (`approve`, after its
-/// check for a knock, which is the knock service's): its Add is queued, and
-/// a revoke of the human's no longer holds this identity's next joins here.
-/// `purpose` is for knocks only.
+/// **Human-only.** The human approves join request `request_id`
+/// (`approve`, after its check for a knock, which is the knock service's):
+/// its Add is queued, and a revoke of the human's no longer holds this
+/// identity's next joins here. `purpose` is for knocks only.
 ///
 /// # Errors
 ///
-/// A refusal of [`approve_join`]'s, `bad_request` for a purpose, or a
+/// A refusal of `approve_join`'s, `bad_request` for a purpose, or a
 /// failure.
 pub fn approve(
     h: &dyn ApproveHost,
     tx: &mut dyn Tx,
     request_id: &str,
     purpose: Option<&str>,
+    _human: &Human<'_>,
 ) -> Result<Json, GroupError> {
     if purpose.is_some() {
         return Err(refuse("bad_request", "purpose is for knocks only"));
@@ -142,13 +174,13 @@ pub fn approve(
     })
 }
 
-/// The human rejects join request `request_id` (`reject`, after its check
-/// for a knock). The peer isn't told.
+/// **Human-only.** The human rejects join request `request_id` (`reject`,
+/// after its check for a knock). The peer isn't told.
 ///
 /// # Errors
 ///
 /// `not_found` unless it is pending, or the store's failure.
-pub fn reject(tx: &mut dyn Tx, request_id: &str) -> Result<Json, GroupError> {
+pub fn reject(tx: &mut dyn Tx, request_id: &str, _human: &Human<'_>) -> Result<Json, GroupError> {
     let pending = invites::approval(&*tx, request_id)
         .map_err(|e| failed(&e))?
         .is_some_and(|a| a.status == "pending");
@@ -172,7 +204,11 @@ pub fn reject(tx: &mut dyn Tx, request_id: &str) -> Result<Json, GroupError> {
 ///
 /// `not_found`, `expired`, `invite_not_open`, `removal_pending` or
 /// `group_full`, or a failure.
-pub fn approve_join(
+#[cfg_attr(
+    not(any(test, feature = "testing")),
+    expect(dead_code, reason = "a join request's receipt calls it (joins)")
+)]
+pub(crate) fn approve_join(
     h: &dyn ApproveHost,
     tx: &mut dyn Tx,
     request_id: &str,
@@ -180,7 +216,7 @@ pub fn approve_join(
     approved(h, tx, request_id).map(drop)
 }
 
-/// [`approve_join`], and the approval it approved.
+/// `approve_join`, and the approval it approved.
 fn approved(
     h: &dyn ApproveHost,
     tx: &mut dyn Tx,
@@ -282,7 +318,11 @@ fn removal_pending(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
 /// # Errors
 ///
 /// `lifetime` or `rule_withdrawn`, or a failure.
-pub fn rule_still_approves(
+#[cfg_attr(
+    not(any(test, feature = "testing")),
+    expect(dead_code, reason = "a join request's receipt calls it (joins)")
+)]
+pub(crate) fn rule_still_approves(
     h: &dyn ApproveHost,
     tx: &mut dyn Tx,
     group_id: &str,
@@ -324,6 +364,10 @@ pub fn rule_still_approves(
 /// (`_join_request_of`): its invite's `--pinned-only` included. An invite
 /// gone since reads as an ordinary one, which the `pinned` rule doesn't
 /// cover, so the re-check fails closed.
+#[cfg_attr(
+    not(any(test, feature = "testing")),
+    expect(dead_code, reason = "a join request's receipt calls it (joins)")
+)]
 fn join_request_of(
     h: &dyn ApproveHost,
     tx: &dyn Tx,
@@ -342,7 +386,7 @@ fn join_request_of(
     })
 }
 
-/// The join requests waiting for the human (`join_approvals`), oldest
+/// **Human-only.** The join requests waiting for the human (`join_approvals`), oldest
 /// first; one waiting past the hour expires instead. Each with how many
 /// requests on its invite claim its identity: more than one means someone
 /// else may hold one of its KeyPackages (docs/groups.md).
@@ -350,7 +394,11 @@ fn join_request_of(
 /// # Errors
 ///
 /// A failure, also for an identity that isn't one.
-pub fn join_approvals(h: &dyn ApproveHost, tx: &mut dyn Tx) -> Result<Vec<Json>, GroupError> {
+pub fn join_approvals(
+    h: &dyn ApproveHost,
+    tx: &mut dyn Tx,
+    _human: &Human<'_>,
+) -> Result<Vec<Json>, GroupError> {
     step(tx, |tx| {
         let now = h.now();
         let mut out = Vec::new();
@@ -382,4 +430,38 @@ pub fn join_approvals(h: &dyn ApproveHost, tx: &mut dyn Tx) -> Result<Vec<Json>,
         }
         Ok(Ok(out))
     })
+}
+
+/// The crate's own approval paths, for the tests (the `testing` feature):
+/// never in a production build.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    use super::{Approval, ApproveHost, GroupError, Tx};
+
+    /// `approve_join`.
+    ///
+    /// # Errors
+    ///
+    /// Its.
+    pub fn approve_join(
+        h: &dyn ApproveHost,
+        tx: &mut dyn Tx,
+        request_id: &str,
+    ) -> Result<(), GroupError> {
+        super::approve_join(h, tx, request_id)
+    }
+
+    /// `rule_still_approves`.
+    ///
+    /// # Errors
+    ///
+    /// Its.
+    pub fn rule_still_approves(
+        h: &dyn ApproveHost,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        approval: &Approval,
+    ) -> Result<(), GroupError> {
+        super::rule_still_approves(h, tx, group_id, approval)
+    }
 }

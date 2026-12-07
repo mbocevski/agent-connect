@@ -15,6 +15,7 @@ use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlValue, Storage as _, StorageError, Tx,
 };
 use agentconnect_runtime::store::invites;
+use agentconnect_runtime::tokens::{Human, HumanDigest};
 use agentconnect_runtime::trust::Introduced;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -150,21 +151,27 @@ fn answer(got: Result<Value, GroupError>) -> Value {
     }
 }
 
-fn run(h: &Host, tx: &mut dyn Tx, op: &str, a: &Value) -> Result<Value, GroupError> {
+fn run(
+    h: &Host,
+    human: &Human<'_>,
+    tx: &mut dyn Tx,
+    op: &str,
+    a: &Value,
+) -> Result<Value, GroupError> {
     let rid = || a["request_id"].as_str().unwrap();
     match op {
         "approve" => {
-            approvals::approve(h, tx, rid(), a["purpose"].as_str()).map(|j| Value::from(&j))
+            approvals::approve(h, tx, rid(), a["purpose"].as_str(), human).map(|j| Value::from(&j))
         }
-        "reject" => approvals::reject(tx, rid()).map(|j| Value::from(&j)),
+        "reject" => approvals::reject(tx, rid(), human).map(|j| Value::from(&j)),
         "recheck" => {
             let Some(approval) = invites::approval(&*tx, rid()).unwrap() else {
                 return Ok(Value::Null);
             };
             let group = a["group_id"].as_str().unwrap();
-            approvals::rule_still_approves(h, tx, group, &approval).map(|()| Value::Null)
+            approvals::testing::rule_still_approves(h, tx, group, &approval).map(|()| Value::Null)
         }
-        "list" => approvals::join_approvals(h, tx)
+        "list" => approvals::join_approvals(h, tx, human)
             .map(|all| Value::Array(all.iter().map(Value::from).collect())),
         other => panic!("an op the vectors don't make: {other}"),
     }
@@ -181,6 +188,8 @@ fn the_join_approvals_are_the_pythons_call_by_call() {
         &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
     )
     .unwrap();
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
     let mut steps = 0;
     for (r, story) in vectors["runs"].as_array().unwrap().iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
@@ -219,7 +228,7 @@ fn the_join_approvals_are_the_pythons_call_by_call() {
             // or not: the Python's writes before a refusal are kept.
             let (got, after) = store
                 .transaction(|tx| {
-                    let got = run(&h, tx, op, args);
+                    let got = run(&h, &human, tx, op, args);
                     Ok((answer(got), tables(&*tx)))
                 })
                 .unwrap();

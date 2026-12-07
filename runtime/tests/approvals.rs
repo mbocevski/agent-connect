@@ -15,6 +15,7 @@ use agentconnect_runtime::platform::{
     StorageError, Tx,
 };
 use agentconnect_runtime::store::invites;
+use agentconnect_runtime::tokens::HumanDigest;
 use agentconnect_runtime::trust::Introduced;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -25,6 +26,13 @@ fn testdata(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../testdata")
         .join(name)
+}
+
+/// The human's proof, for the human-only calls.
+fn human() -> agentconnect_runtime::tokens::Human<'static> {
+    HumanDigest::for_tests("human token")
+        .admit("human token")
+        .unwrap()
 }
 
 fn txt(s: &str) -> SqlValue {
@@ -179,8 +187,8 @@ fn an_add_that_cant_be_queued_leaves_the_request_pending() {
                 inner: tx,
                 fails: "INSERT INTO outbox",
             };
-            failed(approvals::approve_join(&h, &mut tx, "r1"));
-            failed(approvals::approve(&h, &mut tx, "r1", None));
+            failed(approvals::testing::approve_join(&h, &mut tx, "r1"));
+            failed(approvals::approve(&h, &mut tx, "r1", None, &human()));
             Ok(())
         })
         .unwrap();
@@ -200,7 +208,7 @@ fn an_approval_whose_revoke_cant_be_forgotten_keeps_nothing() {
                 inner: tx,
                 fails: "DELETE FROM auto_connections",
             };
-            failed(approvals::approve(&h, &mut tx, "r1", None));
+            failed(approvals::approve(&h, &mut tx, "r1", None, &human()));
             Ok(())
         })
         .unwrap();
@@ -223,7 +231,7 @@ fn the_group_services_failure_is_passed_on() {
     ] {
         let h = Host { room: room.clone() };
         let got = store
-            .transaction(|tx| Ok(approvals::approve_join(&h, tx, "r1")))
+            .transaction(|tx| Ok(approvals::testing::approve_join(&h, tx, "r1")))
             .unwrap();
         assert_eq!(got, Err(room.unwrap_err()));
         assert_eq!(status(&store, "r1"), "pending");
@@ -238,7 +246,7 @@ fn a_rejection_the_store_fails_is_a_failure() {
         store
             .transaction(|tx| {
                 let mut tx = Failing { inner: tx, fails };
-                failed(approvals::reject(&mut tx, "r1"));
+                failed(approvals::reject(&mut tx, "r1", &human()));
                 Ok(())
             })
             .unwrap();
@@ -278,7 +286,9 @@ fn a_withdrawal_whose_add_cant_be_failed_keeps_nothing() {
                 inner: tx,
                 fails: "UPDATE outbox",
             };
-            failed(approvals::rule_still_approves(&h, &mut tx, "g", &approval));
+            failed(approvals::testing::rule_still_approves(
+                &h, &mut tx, "g", &approval,
+            ));
             Ok(())
         })
         .unwrap();
@@ -321,7 +331,7 @@ fn a_queued_commits_intent_is_read_as_the_pythons() {
                         SqlValue::Integer(START),
                     ],
                 )?;
-                Ok(approvals::approve_join(&full, tx, "r1"))
+                Ok(approvals::testing::approve_join(&full, tx, "r1"))
             })
             .unwrap();
         match (removal, got) {
@@ -340,7 +350,7 @@ fn a_request_whose_identity_isnt_one_fails_the_list() {
     let (_dir, store) = store_with_request("ac:v0:not-a-key");
     let h = Host { room: Ok(None) };
     let got = store
-        .transaction(|tx| Ok(approvals::join_approvals(&h, tx)))
+        .transaction(|tx| Ok(approvals::join_approvals(&h, tx, &human())))
         .unwrap();
     failed(got);
 }
