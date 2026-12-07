@@ -19,20 +19,7 @@ use crate::pyjson::Json;
 /// what `json.dumps(state, sort_keys=True)` writes. This is right for any
 /// value, not only the shapes the register keeps.
 fn sorted(value: &Value) -> Json {
-    match value {
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Number(n) => Json::Number(n.clone()),
-        Value::String(s) => Json::String(s.clone()),
-        Value::Array(items) => Json::Array(items.iter().map(sorted).collect()),
-        // A serde_json map iterates in key order.
-        Value::Object(members) => Json::Object(
-            members
-                .iter()
-                .map(|(k, v)| (k.clone(), sorted(v)))
-                .collect(),
-        ),
-    }
+    pyjson::sorted_value(value)
 }
 
 fn integer(n: u64, what: &str) -> Result<SqlValue, StorageError> {

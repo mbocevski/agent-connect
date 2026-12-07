@@ -164,10 +164,6 @@ fn opt(v: Option<String>) -> Json {
     v.map_or(Json::Null, Json::String)
 }
 
-fn json_of(v: &Value) -> Json {
-    pyjson::loads(v.to_string().as_bytes(), usize::MAX).unwrap_or(Json::Null)
-}
-
 /// The task an own request names: a follow-up's `taskId`, a cancel's `id`
 /// (`_request_task`).
 fn request_task<'a>(kind: &str, body: &'a Map<String, Value>) -> Option<&'a str> {
@@ -348,9 +344,10 @@ pub fn make<M: Making + ?Sized>(
     // was received (the Python tests `shaped is not body`, and a schema
     // always shapes a new dict): a missing body is added last.
     if schemas::has_schema(raw_kind)
-        && let Some(shaped) = schemas::normalize(raw_kind, body)
+        && let Some(shaped) = schemas::normalize_ordered(raw_kind, &body_json)
     {
-        body_json = json_of(&Value::Object(shaped));
+        // In the order the Python schema lays it out, not a sorted map's.
+        body_json = shaped;
         if let Json::Object(members) = &mut ordered {
             match members.iter_mut().find(|(k, _)| k == "body") {
                 Some(member) => member.1 = body_json.clone(),
