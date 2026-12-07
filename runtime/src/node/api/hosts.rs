@@ -953,4 +953,97 @@ mod tests {
         let after = node.tx(|tx| Ok(count(&*tx, "SELECT 1 FROM kv"))).unwrap();
         assert_eq!(after, before, "nothing kept");
     }
+
+    /// A group id that isn't base64url, and one no group has.
+    const MALFORMED: &str = "not base64!";
+    const UNKNOWN: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+
+    /// The floor register's host over a route's transaction: the core's
+    /// view of the group, the store's, the events through the batch, and
+    /// the send path as a seam.
+    #[tokio::test]
+    async fn the_floor_host_reads_the_core_and_the_store_and_seams_the_send() {
+        use floor::Host as _;
+        let (_dir, node, group) = node();
+        within(&node, |host| {
+            let mut f = FloorNode::new(host);
+            assert_eq!(f.me(), node.me());
+            assert_eq!(f.instance().len(), 16);
+            assert_eq!(f.mailbox(), node.mailbox());
+            assert!(matches!(f.policy(&group).unwrap(), Json::Object(_)));
+            assert_ne!(f.client_members(&group).unwrap().len(), 0);
+            let _ = f.epoch(&group).unwrap();
+            assert_ne!(f.members(&group).unwrap().len(), 0);
+            assert_eq!(f.group_status(&group).unwrap().as_deref(), Some("active"));
+            assert!(f.groups().unwrap().iter().any(|(g, _)| *g == group));
+            assert_eq!(f.outbox_state("no such message").unwrap(), None);
+            let before = count(f.tx(), "SELECT 1 FROM events");
+            f.emit(&group, "floor_changed", Json::Object(vec![]))
+                .unwrap();
+            let recorded = f.record(&group, "floor_changed", "c", Json::Object(vec![]));
+            assert_eq!(recorded.unwrap(), Value::Null);
+            assert_eq!(count(f.tx(), "SELECT 1 FROM events"), before + 2);
+            for bad in [MALFORMED, UNKNOWN] {
+                assert!(matches!(f.epoch(bad), Err(floor::Error::Host(_))), "{bad}");
+            }
+            assert!(f.queue_copy(&group, Json::Null, Vec::new()).is_err());
+            assert!(f.queue_grant(&group, Json::Null, "human").is_err());
+            drop(f);
+            assert_eq!(host.seam(), Some(SEND));
+        });
+    }
+
+    /// The succession's host: the core's policy, an audit row of the route's
+    /// time, events through the batch, a commit queued, and the send path
+    /// and the groups' as seams.
+    #[tokio::test]
+    async fn the_succession_host_reads_writes_and_seams_where_the_pythons_does() {
+        use crate::succession::SuccessionHost;
+        let (_dir, node, group) = node();
+        within(&node, |host| {
+            let h = SuccessionNode::new(host);
+            assert_eq!(h.now(), host.t.now_secs());
+            assert_eq!(h.me(), node.me());
+            assert_eq!(h.instance_id_hex().len(), 16);
+            assert_ne!(h.policy(&group).unwrap(), Vec::<u8>::new());
+            assert!(h.policy(MALFORMED).is_err());
+            assert!(h.policy(UNKNOWN).is_err());
+            {
+                let mut tx = host.t.lend();
+                let audited = count(&**tx, "SELECT 1 FROM audit");
+                h.audit(&mut **tx, &group, "ac:v0:p", "drop", "why")
+                    .unwrap();
+                assert_eq!(count(&**tx, "SELECT 1 FROM audit"), audited + 1);
+                let data = Json::Object(vec![]);
+                assert_eq!(h.told(&mut **tx, &group, "k", "c", &data).unwrap(), None);
+                assert!(
+                    h.told(&mut NoWrites(&mut **tx), &group, "k", "c", &data)
+                        .is_err()
+                );
+                let queued = count(&**tx, "SELECT 1 FROM outbox");
+                h.enqueue_commit(&mut **tx, &group, &Json::Object(vec![]))
+                    .unwrap();
+                assert_eq!(count(&**tx, "SELECT 1 FROM outbox"), queued + 1);
+                assert!(h.enqueue_app(&mut **tx, &group, &Json::Null, "m").is_err());
+            }
+            h.notify_soon(Vec::new());
+            h.wake_groups();
+            h.emit(&group, "succession_vote", &Json::Object(vec![]))
+                .unwrap();
+            assert_eq!(h.msg_id(), "");
+            assert_eq!(h.inner("k", &Json::Null, &[], "agent", 0), Json::Null);
+            assert_eq!(host.seam(), Some(SEND));
+            assert_eq!(h.refuse_if_ending(&group).unwrap_err().status, 501);
+            h.group_or_raise(&group).unwrap();
+            assert_eq!(h.group_or_raise(UNKNOWN).unwrap_err().status, 404);
+            assert!(h.sign_vote(b"p", b"g", "ac:v0:p", 0, 0).is_err());
+            let mut ran = false;
+            h.transaction(&mut |_| {
+                ran = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(ran);
+        });
+    }
 }
