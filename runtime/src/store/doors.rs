@@ -97,8 +97,10 @@ pub fn add(
         &params,
     );
     // The copy of the key made for the statement is wiped, not just freed.
-    if let SqlValue::Blob(copy) = &mut params[3] {
-        copy.zeroize();
+    for param in &mut params {
+        if let SqlValue::Blob(copy) = param {
+            copy.zeroize();
+        }
     }
     added.map(drop)
 }
