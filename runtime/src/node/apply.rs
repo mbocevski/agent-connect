@@ -192,6 +192,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ready(Err(not_ported("loop guard: porter2")))
     }
 
+    /// A beacon: freshness's host, F1's node methods.
+    fn on_beacon<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+        _: &'a Json,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(Err(not_ported("freshness: node host")))
+    }
+
     /// Asked only once a delivery was made, which waits for its port.
     fn floor_grant(&self, _: &Value) -> Option<Value> {
         None

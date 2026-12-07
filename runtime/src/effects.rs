@@ -10,6 +10,7 @@
 
 use serde_json::Value;
 
+use crate::freshness::BEACON;
 use crate::inbound::{BoxFuture, Failure};
 use crate::make::Made;
 use crate::policy::{Decision, Verdict};
@@ -56,6 +57,19 @@ pub trait Effects {
     ///
     /// Its handler's failure.
     fn daemon_only(&self, event: &Value) -> Result<bool, Failure>;
+
+    /// A beacon that passed the safety policy's rates, from `identity`,
+    /// sealed in `epoch` (`freshness.on_beacon`, SPEC 9.5).
+    ///
+    /// # Errors
+    ///
+    /// The store's, or an event's.
+    fn on_beacon<'a>(
+        &'a self,
+        identity: &'a str,
+        epoch: u64,
+        body: &'a Json,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// The delivery and the policy's decision.
     ///
@@ -236,8 +250,11 @@ async fn application<E: Effects + ?Sized>(
         e.record("done", None, None)?;
         return Ok("done".into());
     }
-    let made = e.make_delivery(event, replayed)?;
+    let mut made = e.make_delivery(event, replayed)?;
     let identity = text(event, &["sender", "identity"]);
+    if let Some(state) = beacon(e, &mut made, event, identity).await? {
+        return Ok(state);
+    }
     e.audit(identity, &made.kind, size, &made.decision)?;
     // SPEC §10.3 on the hop alone, before and whatever the policy decided:
     // a pause only for what passed would tell a peer which probes passed.
@@ -279,19 +296,64 @@ async fn application<E: Effects + ?Sized>(
             Some(Json::String(r)) => first_chars(r, 200),
             _ => String::new(),
         };
-        let sender = match delivery.get("sender").and_then(|s| s.get("identity")) {
-            Some(Json::String(s)) => s.clone(),
-            _ => String::new(),
-        };
+        // The identity as the delivery has it (`delivery.sender.identity`).
+        let sender = field(&delivery, "sender")
+            .and_then(|s| field(s, "identity"))
+            .cloned()
+            .unwrap_or(Json::Null);
         e.emit(
             "close_requested",
             // `emit(..., sender=..., reason=...)`: in that order.
             Json::Object(vec![
-                ("sender".into(), Json::String(sender)),
+                ("sender".into(), sender),
                 ("reason".into(), Json::String(reason)),
             ]),
         )
         .await?;
     }
     Ok(state.into())
+}
+
+/// A beacon (SPEC 9.5): one in the epoch it names goes to freshness and is
+/// done, with no delivery, audit row or trigger; one naming another epoch is
+/// dropped as malformed (SPEC 7.3). `None`: not a beacon, or dropped.
+async fn beacon<E: Effects + ?Sized>(
+    e: &E,
+    made: &mut Made,
+    event: &Value,
+    identity: &str,
+) -> Result<Option<String>, Failure> {
+    if let Some(delivery) = &made.delivery
+        && field(delivery, "kind") == Some(&Json::String(BEACON.into()))
+    {
+        let epoch = event.get("epoch").and_then(Value::as_u64);
+        let body = field(delivery, "body");
+        let said = body.and_then(|b| field(b, "epoch")).and_then(|n| match n {
+            Json::Number(n) => n.as_u64(),
+            _ => None,
+        });
+        match (said, epoch, body) {
+            (Some(said), Some(epoch), Some(body)) if said == epoch => {
+                // SPEC 9.5: counted against the rates above, then the
+                // daemon's own: no delivery, no audit row, nobody triggered.
+                e.on_beacon(identity, epoch, body).await?;
+                e.record("done", None, None)?;
+                return Ok(Some("done".into()));
+            }
+            _ => {
+                // SPEC 7.3: a beacon names the epoch it was sealed in.
+                made.delivery = None;
+                made.decision = Decision::drop("malformed");
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The field `key` of a JSON object.
+fn field<'a>(v: &'a Json, key: &str) -> Option<&'a Json> {
+    match v {
+        Json::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
 }

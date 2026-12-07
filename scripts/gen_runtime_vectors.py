@@ -3100,6 +3100,11 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:  # noq
         calls.append(f"heard:{mailbox}:{epoch}:{replayed}")
 
     engine.forks = SimpleNamespace(heard=heard)
+
+    async def on_beacon(_group: Any, identity: str, epoch: int, body: Any) -> None:
+        calls.append(f"on_beacon:{identity}:{epoch}:{json.dumps(body, sort_keys=True)}")
+
+    engine.freshness = SimpleNamespace(on_beacon=on_beacon)
     engine._count_message = MethodType(engine_module.Engine._count_message, engine)
     group = SimpleNamespace(group_id="g", policy={})
     event = case["event"]
@@ -3129,6 +3134,11 @@ def effects_vectors() -> dict[str, Any]:
     }
     close = {**delivery, "kind": "control.close", "body": {"reason": "r" * 250}}
     close_no_reason = {**delivery, "kind": "control.close", "body": {"reason": 5}}
+    # SPEC 9.5: a beacon names the epoch it was sealed in, or it is dropped.
+    beacon = {**delivery, "kind": "control.beacon", "hop": None, "body": {"epoch": 1, "at": START}}
+    beacon_elsewhere = {**beacon, "body": {"epoch": 2, "at": START}}
+    no_hop = {**delivery, "hop": None}
+    close_no_sender = {**close, "sender": {"identity": None, "mailbox_id": "mb"}}
     makes: list[Any] = [None]
     for verdict, d in (
         ("deliver", delivery),
@@ -3137,6 +3147,10 @@ def effects_vectors() -> dict[str, Any]:
         ("deliver", close),
         ("hold_for_approval", close),
         ("deliver", close_no_reason),
+        ("deliver", beacon),
+        ("deliver", beacon_elsewhere),
+        ("deliver", no_hop),
+        ("deliver", close_no_sender),
         ("drop", None),
     ):
         for hop in (None, 3, 30):
@@ -3199,7 +3213,8 @@ def effects_vectors() -> dict[str, Any]:
         "description": (
             "Engine._effects, one processed group event's effects inside its transaction: for "
             "each event type, and for an application message across the delivery made (none, "
-            "each verdict, a close request with a long reason or none), its hop against the "
+            "each verdict, a close request with a long reason or none or no sender, "
+            "a beacon in its epoch or another, a delivery with no hop), its hop against the "
             "loop guard's limit, a daemon-only message, a floor grant, a replay, a violation "
             "alert and an epoch that disagrees: calls is what it asked of the pieces, in order, "
             "and state the inbox state it recorded (null: making the delivery failed). size is "
