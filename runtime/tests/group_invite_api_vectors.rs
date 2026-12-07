@@ -22,6 +22,7 @@ use agentconnect_runtime::relay::RelayError;
 use agentconnect_runtime::send::BoxFuture;
 use agentconnect_runtime::store::GroupRow;
 use agentconnect_runtime::store::invites::{InviteRow, NewInvite};
+use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Value, json};
 
 const START: i64 = 1_735_689_600;
@@ -448,6 +449,11 @@ impl InviteApiHost for Host<'_> {
     }
 }
 
+/// The human's proof: the Python vectors are the human's calls.
+fn human() -> Human<'static> {
+    HumanDigest::for_tests("human").admit("human").unwrap()
+}
+
 fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -494,7 +500,7 @@ fn run(host: &Host<'_>) -> Value {
                 or_introduced: n["or_introduced"].as_bool().unwrap(),
             };
             ended(
-                block_on(create_invite(host, &new)),
+                block_on(create_invite(host, &new, Some(&human()))),
                 |c| json!({"url": c.url.as_str(), "invite_id": c.invite_id, "expires_at": c.expires_at}),
             )
         }
@@ -512,6 +518,7 @@ fn run(host: &Host<'_>) -> Value {
                 case["url"].as_str().unwrap(),
                 case["display_name"].as_str(),
                 case["rejoin"].as_str(),
+                Some(&human()),
             )),
             |j| to_value(&j),
         ),
@@ -661,4 +668,86 @@ fn an_invite_whose_expiry_the_store_cant_hold_isnt_registered() {
             .iter()
             .any(|c| c.starts_with("add_invite:") || c.starts_with("register_invite:"))
     );
+}
+
+#[test]
+fn an_agent_cant_make_the_humans_invites_or_rejoins() {
+    // Without the human's proof, a replica or --pinned-only invite, and a
+    // rejoin, are refused before anything is read or written.
+    let cases = cases();
+    let ok = |op: &str, rejoin: bool| {
+        cases
+            .iter()
+            .find(|c| {
+                c["case"]["op"] == op
+                    && c["ended"].get("ok").is_some()
+                    && (op != "accept" || c["case"]["rejoin"].is_null() != rejoin)
+            })
+            .unwrap()
+    };
+    let create = &ok("create", false)["case"];
+    let plain = CreateInvite {
+        group_id: GROUP.into(),
+        ttl_secs: 600,
+        max_uses: 1,
+        inviter_name: None,
+        replica: false,
+        instance: None,
+        pinned_only: false,
+        no_fallback: false,
+        or_introduced: false,
+    };
+    let pinned = "a --pinned-only invite needs the human token";
+    let flagged = |f: fn(&mut CreateInvite)| {
+        let mut new = plain.clone();
+        f(&mut new);
+        new
+    };
+    for (new, why) in [
+        (
+            flagged(|n| n.replica = true),
+            "a replica invite needs the human token",
+        ),
+        (flagged(|n| n.pinned_only = true), pinned),
+        (flagged(|n| n.no_fallback = true), pinned),
+        (flagged(|n| n.or_introduced = true), pinned),
+        (
+            flagged(|n| {
+                n.replica = true;
+                n.pinned_only = true;
+            }),
+            pinned,
+        ),
+    ] {
+        let host = host(create);
+        let ended = ended(block_on(create_invite(&host, &new, None)), |_| Value::Null);
+        assert_eq!(ended, json!({"refused": [403, "human_only", why]}));
+        assert_eq!(*host.calls.lock().unwrap(), Vec::<String>::new());
+    }
+    // A plain invite is the agent's too.
+    assert!(block_on(create_invite(&host(create), &plain, None)).is_ok());
+
+    let rejoin = &ok("accept", true)["case"];
+    let refused = host(rejoin);
+    let url = rejoin["url"].as_str().unwrap();
+    let ended = ended(
+        block_on(accept_invite(
+            &refused,
+            url,
+            None,
+            rejoin["rejoin"].as_str(),
+            None,
+        )),
+        |_| Value::Null,
+    );
+    assert_eq!(
+        ended,
+        json!({"refused": [403, "human_only", "a rejoin needs the human token"]})
+    );
+    assert_eq!(*refused.calls.lock().unwrap(), Vec::<String>::new());
+    // A join that rejoins nothing is the agent's.
+    let join = &ok("accept", false)["case"];
+    let name = join["display_name"].as_str();
+    let url = join["url"].as_str().unwrap();
+    assert!(block_on(accept_invite(&host(join), url, name, None, None)).is_ok());
 }

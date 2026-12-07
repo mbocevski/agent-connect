@@ -20,6 +20,7 @@ use crate::relay::RelayError;
 use crate::send::BoxFuture;
 use crate::store::GroupRow;
 use crate::store::invites::{InviteRow, NewInvite};
+use crate::tokens::Human;
 
 /// What the joiner is told of an invite that is used up or revoked (SPEC
 /// §4.3, `INVITE_WARNING`).
@@ -35,6 +36,11 @@ pub const CREATOR_KEY: &str = "group_creator";
 
 /// The failpoint just after the relay registered an invite.
 pub const AFTER_REGISTER: &str = "invite.after_register";
+
+/// The route's `403 human_only`, for a call only the human may make.
+fn human_only(message: &str) -> GroupError {
+    GroupError::Refused(ApiError::new(403, "human_only", message))
+}
 
 fn refused(code: &str, message: impl Into<String>) -> GroupError {
     GroupError::Refused(ApiError::new(status_for(code), code, message))
@@ -210,7 +216,9 @@ pub trait InviteApiHost: InviteHost {
     fn enqueue_frame(&self, payload: Json) -> Result<(), GroupError>;
 }
 
-/// What a new invite is (`create_invite`'s arguments).
+/// What a new invite is (`create_invite`'s arguments). `replica`,
+/// `pinned_only`, `no_fallback` and `or_introduced` are the human's to set:
+/// [`create_invite`] refuses them without a [`Human`].
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // the Python's keyword flags
 pub struct CreateInvite {
@@ -425,21 +433,42 @@ fn check_reserve<H: InviteApiHost + ?Sized>(host: &H, max_uses: i64) -> Result<(
     Ok(())
 }
 
+/// The human's flags need the human (the route's checks): a
+/// `--pinned-only` invite's, then a replica's.
+fn check_human(new: &CreateInvite, human: Option<&Human<'_>>) -> Result<(), GroupError> {
+    if human.is_some() {
+        return Ok(());
+    }
+    if new.pinned_only || new.no_fallback || new.or_introduced {
+        return Err(human_only("a --pinned-only invite needs the human token"));
+    }
+    if new.replica {
+        return Err(human_only("a replica invite needs the human token"));
+    }
+    Ok(())
+}
+
 /// Create and register an invite (`create_invite`). The row is recorded
 /// `registering` before the relay hears of it (ADR-004): after a crash
 /// mid-registration the next connect revokes the invite and drops its
 /// secret ([`abandon_unregistered_invites`]). The secret stays local; only
 /// public metadata goes to the relay.
 ///
+/// A replica or `--pinned-only` invite is the human's (`human`, the
+/// route's `403 human_only`): an agent can't mint an invite for another
+/// instance of its identity, or one a standing rule approves.
+///
 /// # Errors
 ///
 /// [`GroupError::Refused`] for a request the group, the policy or the
-/// relay refuses; [`GroupError::Failed`] otherwise, also for a call inside
-/// an open transaction.
+/// relay refuses, or a human-only one without the human; [`GroupError::Failed`]
+/// otherwise, also for a call inside an open transaction.
 pub async fn create_invite<H: InviteApiHost + ?Sized>(
     host: &H,
     new: &CreateInvite,
+    human: Option<&Human<'_>>,
 ) -> Result<Created, GroupError> {
+    check_human(new, human)?;
     check_instance_pin(host, new.instance.as_deref(), new.replica)?;
     let group = active_group(host, &new.group_id)?;
     check_pinned_only(host, &group, new)?;
@@ -725,18 +754,23 @@ fn roster_of(stored: Option<&str>) -> Result<Vec<String>, GroupError> {
 /// Send the JoinRequest; the Welcome is processed when it arrives
 /// (`accept_invite`). With `rejoin` (a group id), this join rejoins that
 /// group, and its Welcome must be that group, by the creator recorded for
-/// it.
+/// it. A rejoin replaces what the daemon holds of a group (SPEC §9.1): the
+/// human's decision (`human`), never the agent's.
 ///
 /// # Errors
 ///
-/// As [`inspect_invite`]; `invite_not_open`, `not_rejoinable`,
-/// `rejoin_unverifiable` or `bad_request`; the store's.
+/// As [`inspect_invite`]; `human_only`, `invite_not_open`,
+/// `not_rejoinable`, `rejoin_unverifiable` or `bad_request`; the store's.
 pub async fn accept_invite<H: InviteApiHost + ?Sized>(
     host: &H,
     url: &str,
     display_name: Option<&str>,
     rejoin: Option<&str>,
+    human: Option<&Human<'_>>,
 ) -> Result<Json, GroupError> {
+    if rejoin.is_some() && human.is_none() {
+        return Err(human_only("a rejoin needs the human token"));
+    }
     let target = rejoin.map(|g| rejoin_target(host, g)).transpose()?;
     let link = link(host, url)?;
     let info = inspect_invite(host, url).await?;
