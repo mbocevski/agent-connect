@@ -11,7 +11,7 @@ use std::time::Duration;
 use super::*;
 use crate::clock::FakeClock;
 use crate::identity::Identity;
-use crate::policy::{InvitePermission, RemovePermission};
+use crate::policy::{InvitePermission, MAX_GROUP_SIZE, RemovePermission};
 use crate::provider::MemoryStore;
 
 type C = Client<MemoryStore>;
@@ -293,6 +293,33 @@ fn a_replica_keeps_a_one_to_one_free_and_a_third_identity_switches_it() {
         })
     );
     assert_eq!(m.policy().floor, Floor::Mention);
+}
+
+/// A policy no core would read back (more admins than a group has members:
+/// 399 of them are about 21 KB) is refused when it is set, and nothing is
+/// committed.
+///
+/// The same policy with 51 admins, which is under the limit, still reads: a
+/// group written before the bound existed stays readable.
+#[test]
+fn a_policy_longer_than_a_core_reads_is_refused_when_set() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = Members::new(client("long-a", &clock), None);
+    let epoch = m.gs[0].epoch();
+    let mut policy = m.policy();
+    policy.admins = (0..399)
+        .map(|i| identity(&format!("long-admin-{i}")).id())
+        .collect();
+    let err = m.gs[0].set_policy(&m.cs[0], &policy).unwrap_err();
+    assert_eq!(err, Error::InvalidGroupContext("policy admins"));
+    assert_eq!(m.gs[0].epoch(), epoch);
+    assert_eq!(m.policy().admins.len(), 0);
+
+    policy.admins.truncate(MAX_GROUP_SIZE as usize + 1);
+    let err = m.gs[0].set_policy(&m.cs[0], &policy).unwrap_err();
+    assert_eq!(err, Error::InvalidGroupContext("policy admins"));
+    let bytes = policy.to_json().unwrap();
+    assert_eq!(GroupPolicy::from_json(&bytes).unwrap(), policy);
 }
 
 /// D3 negative: a member that adds its own replica to a 1:1 and switches

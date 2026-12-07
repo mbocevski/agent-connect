@@ -174,7 +174,9 @@ section doesn't define, or whose `v` they don't support. Integers are
 non-negative and floats are not allowed. Every integer MUST be in the I-JSON
 range (RFC 7493 §2.2), at most 2^53 − 1, where JCS and ECMAScript agree on
 its exact form. Encoders MUST NOT write, and receivers MUST reject, an
-integer outside it.
+integer outside it. A producer MUST NOT write a value longer than 16 KiB
+(a policy with more admins than a group has members, for one), and a receiver
+MAY refuse a longer one without parsing it.
 
 ### 3.3 Instance certificate
 

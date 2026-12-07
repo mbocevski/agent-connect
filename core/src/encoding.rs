@@ -146,14 +146,27 @@ pub fn jcs<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
+/// The longest input [`from_jcs`] reads, in bytes. It is the second line behind
+/// each caller's own cap, so a caller that forgets one doesn't parse an
+/// unbounded input. The largest document any caller accepts is a group's policy:
+/// a full group's admins and vote counters are about 7 KB (a test pins that),
+/// and the counters of departed voters can grow it to this limit, which
+/// `GroupPolicy::validate_to_write` enforces when a policy is built. An identity
+/// export is at most 4 KiB.
+pub const MAX_JCS_LEN: usize = 16 * 1024;
+
 /// Parses JSON that must already be in JCS form, so that every value has
 /// exactly one accepted encoding.
 ///
 /// # Errors
 ///
-/// [`Error::Malformed`] naming `what` if `bytes` isn't valid JSON for `T` or
+/// [`Error::Malformed`] naming `what` if `bytes` is longer than
+/// [`MAX_JCS_LEN`] (refused before it is parsed), isn't valid JSON for `T` or
 /// isn't canonical (e.g. extra whitespace, unsorted or duplicate keys).
 pub fn from_jcs<T: DeserializeOwned>(bytes: &[u8], what: &'static str) -> Result<T> {
+    if bytes.len() > MAX_JCS_LEN {
+        return Err(Error::Malformed(what));
+    }
     let value: Value = serde_json::from_slice(bytes).map_err(|_| Error::Malformed(what))?;
     let mut canonical = String::new();
     write_value(&value, &mut canonical).map_err(|_| Error::Malformed(what))?;
@@ -413,6 +426,26 @@ mod tests {
         }
         // Valid canonical JSON that doesn't fit the target type.
         assert_eq!(from_jcs::<u8>(b"300", "x"), Err(Error::Malformed("x")));
+    }
+
+    #[test]
+    fn from_jcs_refuses_an_input_over_the_limit_before_parsing() {
+        // Canonical, so it parses at the limit: a string of exactly MAX_JCS_LEN bytes.
+        let at = format!("\"{}\"", "a".repeat(MAX_JCS_LEN - 2));
+        assert_eq!(at.len(), MAX_JCS_LEN);
+        let ok: String = from_jcs(at.as_bytes(), "x").unwrap();
+        assert_eq!(ok.len(), MAX_JCS_LEN - 2);
+        let over = format!("\"{}\"", "a".repeat(MAX_JCS_LEN - 1));
+        assert_eq!(
+            from_jcs::<String>(over.as_bytes(), "x"),
+            Err(Error::Malformed("x"))
+        );
+        // Not even JSON: refused the same way, and an input far over the
+        // limit is refused without being read as JSON.
+        assert_eq!(
+            from_jcs::<Value>(&vec![b'['; 1 << 20], "x"),
+            Err(Error::Malformed("x"))
+        );
     }
 
     #[test]

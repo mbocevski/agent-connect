@@ -356,6 +356,29 @@ impl GroupPolicy {
         Ok(())
     }
 
+    /// [`Self::validate`], and the bounds of a policy this core writes: no more
+    /// admins than a group has members, and an encoding no longer than
+    /// `from_json` reads. A policy beyond them would be committed and then
+    /// refused by every core, its own included. Reading doesn't apply them
+    /// (a group written before they existed stays readable); building a
+    /// policy to commit does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::validate`], and [`Error::InvalidGroupContext`] for too
+    /// many admins or an encoding over the limit.
+    pub fn validate_to_write(&self) -> Result<()> {
+        self.validate()?;
+        // An admin is a member, so a group never has more than it holds.
+        if self.admins.len() > MAX_GROUP_SIZE as usize {
+            return Err(Error::InvalidGroupContext("policy admins"));
+        }
+        if self.to_json()?.len() > crate::encoding::MAX_JCS_LEN {
+            return Err(Error::InvalidGroupContext("policy too long"));
+        }
+        Ok(())
+    }
+
     /// JCS encoding.
     ///
     /// # Errors
@@ -756,6 +779,62 @@ mod tests {
                     .id()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_policy_with_more_admins_than_a_group_has_members_is_not_written_but_is_read() {
+        let all = ids(u64::from(MAX_GROUP_SIZE) + 2);
+        let mut policy = GroupPolicy::default_for(&all[0]);
+        policy.admins = all[1..=MAX_GROUP_SIZE as usize].to_vec();
+        policy.validate_to_write().unwrap();
+        policy.admins.push(all[MAX_GROUP_SIZE as usize + 1].clone());
+        assert_eq!(
+            policy.validate_to_write(),
+            Err(Error::InvalidGroupContext("policy admins"))
+        );
+        // One written before the bound existed still reads.
+        policy.validate().unwrap();
+        let bytes = policy.to_json().unwrap();
+        assert!(bytes.len() <= crate::encoding::MAX_JCS_LEN);
+        assert_eq!(GroupPolicy::from_json(&bytes).unwrap(), policy);
+    }
+
+    #[test]
+    fn a_policy_longer_than_from_jcs_reads_is_not_written() {
+        // Voters outside the admins pass every other check; enough of them
+        // make the policy longer than the limit.
+        let all = ids(u64::from(MAX_GROUP_SIZE) * 9);
+        let mut policy = GroupPolicy::default_for(&all[0]);
+        policy.vote_seq = all.iter().map(|id| (id.clone(), 1)).collect();
+        assert!(policy.to_json().unwrap().len() > crate::encoding::MAX_JCS_LEN);
+        assert_eq!(
+            policy.validate_to_write(),
+            Err(Error::InvalidGroupContext("policy too long"))
+        );
+    }
+
+    #[test]
+    fn the_largest_policy_fits_what_from_jcs_reads() {
+        // A full group's worth: the owner, the most admins that are written
+        // (MAX_GROUP_SIZE), the floor moderator and a voter each, every counter
+        // at its largest.
+        let all = ids(u64::from(MAX_GROUP_SIZE) + 1);
+        let mut policy = GroupPolicy::default_for(&all[0]);
+        policy.admins = all[1..].to_vec();
+        policy.floor_moderator = Some(all[1].clone());
+        policy.succession_round = MAX_SAFE_INTEGER;
+        policy.vote_seq = all
+            .iter()
+            .map(|id| (id.clone(), MAX_SAFE_INTEGER))
+            .collect();
+        policy.validate_to_write().unwrap();
+        let bytes = policy.to_json().unwrap();
+        assert!(
+            bytes.len() <= crate::encoding::MAX_JCS_LEN / 2,
+            "{} bytes leaves too little room under the limit",
+            bytes.len()
+        );
+        assert_eq!(GroupPolicy::from_json(&bytes).unwrap(), policy);
     }
 
     fn facts(committer: &str) -> CommitFacts {
