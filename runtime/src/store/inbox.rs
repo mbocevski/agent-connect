@@ -281,24 +281,40 @@ pub fn pending(
     adapter: Option<&str>,
     after: i64,
 ) -> Result<Vec<InboxRow>, StorageError> {
-    tx.query(
-        &format!(
-            "{ROW} WHERE state = 'pending' AND (? IS NULL OR (group_id = ? AND delivery IS NOT \
-             NULL)) AND seq > ? AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM inbox_acks a \
-             WHERE a.inbox_seq = inbox.seq AND a.adapter = ?)) ORDER BY seq LIMIT ?"
-        ),
-        &[
-            opt(group_id),
-            opt(group_id),
-            SqlValue::Integer(after),
-            opt(adapter),
-            opt(adapter),
-            SqlValue::Integer(limit.unwrap_or(-1)),
-        ],
-    )?
-    .iter()
-    .map(|r| row(r))
-    .collect()
+    let mut params = Vec::new();
+    if let Some(group_id) = group_id {
+        params.push(t(group_id));
+    }
+    params.push(SqlValue::Integer(after));
+    if let Some(adapter) = adapter {
+        params.push(t(adapter));
+    }
+    params.push(SqlValue::Integer(limit.unwrap_or(-1)));
+    tx.query(&pending_sql(group_id.is_some(), adapter.is_some()), &params)?
+        .iter()
+        .map(|r| row(r))
+        .collect()
+}
+
+/// [`pending`]'s statement, one per case, so a group's reads its rows as a
+/// range of the `inbox_pending` index (`state, group_id, seq`) in `seq`
+/// order, with nothing to sort: a `? IS NULL OR group_id = ?` would keep
+/// SQLite from using the index, and every wake would read and sort every
+/// pending row.
+fn pending_sql(group: bool, adapter: bool) -> String {
+    let mut sql = format!("{ROW} WHERE state = 'pending'");
+    if group {
+        sql.push_str(" AND group_id = ? AND delivery IS NOT NULL");
+    }
+    sql.push_str(" AND seq > ?");
+    if adapter {
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM inbox_acks a WHERE a.inbox_seq = inbox.seq \
+             AND a.adapter = ?)",
+        );
+    }
+    sql.push_str(" ORDER BY seq LIMIT ?");
+    sql
 }
 
 /// The groups with pending rows that can be handed over, by their oldest.
@@ -524,4 +540,47 @@ pub fn forget_hops(tx: &mut dyn Tx, before: i64) -> Result<(), StorageError> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{MemoryStorage, Storage as _};
+
+    /// A group's pending rows are an index range in `seq` order: SQLite
+    /// searches `inbox_pending` and sorts nothing, with or without an
+    /// adapter's acks to skip.
+    #[test]
+    fn a_groups_pending_rows_are_read_from_the_index_in_order() {
+        let db = MemoryStorage::new();
+        crate::store::schema::prepare(&db).unwrap();
+        for adapter in [false, true] {
+            let sql = pending_sql(true, adapter);
+            let mut params = vec![t("g"), SqlValue::Integer(0)];
+            if adapter {
+                params.push(t("a"));
+            }
+            params.push(SqlValue::Integer(10));
+            let plan = db
+                .transaction(|tx| tx.query(&format!("EXPLAIN QUERY PLAN {sql}"), &params))
+                .unwrap();
+            let detail: Vec<String> = plan
+                .iter()
+                .filter_map(|r| match r.last() {
+                    Some(SqlValue::Text(d)) => Some(d.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                detail
+                    .iter()
+                    .any(|d| d.starts_with("SEARCH inbox USING INDEX inbox_pending")),
+                "{detail:?}"
+            );
+            assert!(
+                !detail.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{detail:?}"
+            );
+        }
+    }
 }
