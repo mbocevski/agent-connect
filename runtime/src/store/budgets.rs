@@ -70,6 +70,39 @@ pub fn take(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<bool, StorageEr
     Ok(true)
 }
 
+/// Give back what a message took (the reverse of [`take`]): each item's
+/// amount off its budget on `day`, never below 0. A budget last used on
+/// another day is left as it is: its day has started again, and the message's
+/// slot went with the day it was taken on. On the caller's transaction, so it
+/// commits or rolls back with the caller's, as the take did.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn give_back(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<(), StorageError> {
+    // All or none, as the take: a store error between two writes takes back
+    // the first, even if the caller then commits.
+    tx.execute("SAVEPOINT tier_budget_give_back", &[])?;
+    let written = items.iter().try_for_each(|item| {
+        tx.execute(
+            "UPDATE tier_budgets SET used = MAX(used - ?, 0) WHERE key = ? AND day = ?",
+            &[
+                SqlValue::Integer(item.amount),
+                SqlValue::Text(item.key.clone()),
+                SqlValue::Integer(day),
+            ],
+        )
+        .map(drop)
+    });
+    if let Err(e) = written {
+        tx.execute("ROLLBACK TO tier_budget_give_back", &[])?;
+        tx.execute("RELEASE tier_budget_give_back", &[])?;
+        return Err(e);
+    }
+    tx.execute("RELEASE tier_budget_give_back", &[])?;
+    Ok(())
+}
+
 /// Forget the budgets last used before `before_day` (`tier_budget_purge`).
 ///
 /// # Errors
@@ -88,9 +121,10 @@ mod tests {
     use super::*;
     use crate::platform::{Executed, MemoryStorage, Rows, Storage};
 
-    /// The caller's transaction, whose `n`th write of a budget fails.
+    /// The caller's transaction, whose `n`th write that starts with `on` fails.
     struct FailingWrite<'t> {
         tx: &'t mut dyn Tx,
+        on: &'static str,
         writes: usize,
         fail_at: usize,
     }
@@ -101,7 +135,7 @@ mod tests {
         }
 
         fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<Executed, StorageError> {
-            if sql.starts_with("INSERT INTO tier_budgets") {
+            if sql.starts_with(self.on) {
                 self.writes += 1;
                 if self.writes == self.fail_at {
                     return Err(StorageError::Backend("injected".into()));
@@ -125,12 +159,72 @@ mod tests {
     }
 
     #[test]
+    fn a_give_back_undoes_a_take_and_never_goes_below_zero_or_across_days() {
+        let db = MemoryStorage::new();
+        crate::store::schema::prepare(&db).unwrap();
+        let items = [item("a"), item("b")];
+        db.transaction(|tx| take(tx, &items, 7)).unwrap();
+        db.transaction(|tx| give_back(tx, &items, 7)).unwrap();
+        assert_eq!(
+            used(&db),
+            [
+                [SqlValue::Text("a".into()), SqlValue::Integer(0)],
+                [SqlValue::Text("b".into()), SqlValue::Integer(0)]
+            ]
+        );
+        // Giving back more than is there stops at 0.
+        db.transaction(|tx| give_back(tx, &items, 7)).unwrap();
+        assert_eq!(used(&db)[0][1], SqlValue::Integer(0));
+        // Another day's budget is left as it is, and a budget with no row
+        // isn't made.
+        db.transaction(|tx| take(tx, &items, 8)).unwrap();
+        db.transaction(|tx| give_back(tx, &items, 7)).unwrap();
+        assert_eq!(used(&db)[0][1], SqlValue::Integer(1));
+        db.transaction(|tx| give_back(tx, &[item("never")], 8))
+            .unwrap();
+        assert_eq!(used(&db).len(), 2);
+    }
+
+    #[test]
+    fn a_give_back_that_fails_midway_gives_back_nothing_even_if_the_caller_commits() {
+        let db = MemoryStorage::new();
+        crate::store::schema::prepare(&db).unwrap();
+        let items = [item("tier/a"), item("tier/b")];
+        db.transaction(|tx| take(tx, &items, 7)).unwrap();
+        db.transaction(|tx| {
+            let mut failing = FailingWrite {
+                tx,
+                on: "UPDATE tier_budgets",
+                writes: 0,
+                fail_at: 2,
+            };
+            let given = give_back(&mut failing, &items, 7);
+            assert_eq!(given, Err(StorageError::Backend("injected".into())));
+            // The caller keeps going, and commits.
+            Ok(())
+        })
+        .unwrap();
+        // The first item's update went with the second's failure.
+        assert_eq!(
+            used(&db),
+            [
+                [SqlValue::Text("tier/a".into()), SqlValue::Integer(1)],
+                [SqlValue::Text("tier/b".into()), SqlValue::Integer(1)]
+            ]
+        );
+        // A give back that goes through after, on the same kind of transaction.
+        db.transaction(|tx| give_back(tx, &items, 7)).unwrap();
+        assert_eq!(used(&db)[0][1], SqlValue::Integer(0));
+    }
+
+    #[test]
     fn a_take_that_fails_midway_takes_nothing_even_if_the_caller_commits() {
         let db = MemoryStorage::new();
         crate::store::schema::prepare(&db).unwrap();
         db.transaction(|tx| {
             let mut failing = FailingWrite {
                 tx,
+                on: "INSERT INTO tier_budgets",
                 writes: 0,
                 fail_at: 2,
             };

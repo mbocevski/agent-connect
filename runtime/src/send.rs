@@ -799,6 +799,10 @@ pub(crate) type HeldQueue = dyn Fn(&dyn Tx, &HoldRequest<'_>) -> Option<Decision
 /// Whether a tier group's daily budgets take a message, taking from them
 /// if so (`Engine._tier_budget`, [`crate::budget::tier_budget`]).
 pub(crate) type Budgets = dyn Fn(&mut dyn Tx, Budgeted<'_>) -> Result<bool, Stop> + Send + Sync;
+/// Gives back the slot a message took from a tier group's daily budgets when
+/// it then wasn't kept (dropped as held-queue full)
+/// ([`crate::budget::tier_refund`]), on the caller's transaction too.
+pub(crate) type Refunds = dyn Fn(&mut dyn Tx, Budgeted<'_>) -> Result<(), Stop> + Send + Sync;
 #[cfg(any(test, feature = "testing"))]
 type Scripted = dyn Fn(&Outbound) -> Decision + Send + Sync;
 
@@ -812,7 +816,7 @@ type Scripted = dyn Fn(&Outbound) -> Decision + Send + Sync;
 /// use agentconnect_runtime::send::Safety;
 ///
 /// fn composed() -> Safety {
-///     Safety::new(Default::default(), todo!(), todo!(), todo!(), todo!())
+///     Safety::new(Default::default(), todo!(), todo!(), todo!(), todo!(), todo!(), todo!())
 /// }
 /// ```
 pub struct Safety {
@@ -822,6 +826,7 @@ pub struct Safety {
     tier_limits: Box<TierLimits>,
     hold: Box<HeldQueue>,
     budgets: Box<Budgets>,
+    refunds: Box<Refunds>,
     #[cfg(any(test, feature = "testing"))]
     scripted: Option<Box<Scripted>>,
 }
@@ -838,7 +843,9 @@ impl Safety {
     /// The daemon's safety policy: `defaults` from its configuration, a
     /// limiter on `clock`, and the store's and the engine's readers: a
     /// group's overrides, its tier's profile, its held queue and the tier's
-    /// daily budgets.
+    /// daily budgets, with `refunds` to give a slot back for a message that
+    /// took one and is then dropped because the group's held queue is full (a
+    /// slot is spent only by a message that is kept).
     #[allow(dead_code)] // the node builds it (ADR-011, phase 3)
     pub(crate) fn new(
         defaults: Settings,
@@ -847,6 +854,7 @@ impl Safety {
         tier_limits: Box<TierLimits>,
         hold: Box<HeldQueue>,
         budgets: Box<Budgets>,
+        refunds: Box<Refunds>,
     ) -> Self {
         Self {
             defaults,
@@ -855,6 +863,7 @@ impl Safety {
             tier_limits,
             hold,
             budgets,
+            refunds,
             #[cfg(any(test, feature = "testing"))]
             scripted: None,
         }
@@ -877,6 +886,7 @@ impl Safety {
                 Box::new(|_, _| None),
                 Box::new(|_, _| None),
                 Box::new(|_, _| Ok(true)),
+                Box::new(|_, _| Ok(())),
             )
         }
     }
@@ -938,23 +948,31 @@ impl Safety {
             .lock()
             .map_err(|_| Stop::Error("the rate limiter's lock is poisoned".into()))?;
         // A store failure taking the tier's budgets drops the message, so
-        // nothing after the budgets runs, and then stops the caller.
-        let mut failure = None;
+        // nothing after the budgets runs, and then stops the caller. One
+        // giving a slot back stops it too.
+        let failure = RefCell::new(None);
         // The policy asks the budgets and the held queue in turn, never one
         // inside the other: they share the transaction.
         let tx = RefCell::new(tx);
         let mut budgets = |b: Budgeted<'_>| {
             (self.budgets)(&mut **tx.borrow_mut(), b).unwrap_or_else(|stop| {
-                failure = Some(stop);
+                *failure.borrow_mut() = Some(stop);
                 false
             })
         };
+        let mut refund = |b: Budgeted<'_>| {
+            if let Err(stop) = (self.refunds)(&mut **tx.borrow_mut(), b) {
+                *failure.borrow_mut() = Some(stop);
+            }
+        };
         let mut hold = |r: &HoldRequest<'_>| (self.hold)(&**tx.borrow(), r);
         let out = {
-            let mut policy = Policy::new(&settings, &mut limiter).with_budget(&mut budgets);
+            let mut policy = Policy::new(&settings, &mut limiter)
+                .with_budget(&mut budgets)
+                .with_refund(&mut refund);
             f(&mut policy, &mut hold)
         };
-        failure.map_or(Ok(out), Err)
+        failure.into_inner().map_or(Ok(out), Err)
     }
 
     /// SPEC §10.2 before anything else reads a received message

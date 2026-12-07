@@ -72,6 +72,17 @@ pub trait BudgetHost {
     fn exhausted(&self, group_id: &str, cause: &str, data: &Value) -> Result<(), Stop>;
 }
 
+/// What a host adds to [`BudgetHost`] to give a slot back
+/// ([`tier_refund`]).
+pub trait RefundHost: BudgetHost {
+    /// Give `items` back on `day` ([`crate::store::budgets::give_back`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn give_back(&self, items: &[Item], day: i64) -> Result<(), Stop>;
+}
+
 fn limit(limits: &BTreeMap<&'static str, i64>, name: &str) -> i64 {
     // Every profile has every limit (`restricted_limits`).
     limits.get(name).copied().unwrap_or_default()
@@ -146,6 +157,24 @@ pub fn tier_budget<H: BudgetHost + ?Sized>(host: &H, m: Budgeted<'_>) -> Result<
         host.exhausted(group_id, &format!("{told}/{day}"), &data)?;
     }
     Ok(false)
+}
+
+/// Give back what [`tier_budget`] took for `m`, for a message that then
+/// wasn't kept (dropped because the group's held queue is full): the slot is
+/// spent only by a message that is delivered or held. Any other group's
+/// message took nothing, so gives nothing back.
+///
+/// # Errors
+///
+/// The store's.
+pub fn tier_refund<H: RefundHost + ?Sized>(host: &H, m: Budgeted<'_>) -> Result<(), Stop> {
+    let group_id = m.group_id();
+    let Some(limits) = host.tier_limits(group_id)? else {
+        return Ok(());
+    };
+    let rule = host.tier_rule(group_id)?;
+    let day = host.now().div_euclid(DAY_SECS);
+    host.give_back(&items(m, &limits, &rule), day)
 }
 
 #[cfg(test)]

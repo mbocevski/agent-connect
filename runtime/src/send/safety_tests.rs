@@ -81,6 +81,7 @@ fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safet
             "g-broken" => Err(Stop::Transient),
             _ => Ok(true),
         }),
+        Box::new(|_, _| Ok(())),
     )
 }
 
@@ -298,6 +299,7 @@ fn counting(asked: Arc<Mutex<usize>>) -> Safety {
             *asked.lock().unwrap() += 1;
             Ok(m.group_id() != "g-spent")
         }),
+        Box::new(|_, _| Ok(())),
     )
 }
 
@@ -452,6 +454,13 @@ impl crate::budget::BudgetHost for TxBudgets<'_> {
     }
 }
 
+impl crate::budget::RefundHost for TxBudgets<'_> {
+    fn give_back(&self, items: &[crate::store::budgets::Item], day: i64) -> Result<(), Stop> {
+        crate::store::budgets::give_back(&mut **self.tx.borrow_mut(), items, day)
+            .map_err(|e| Stop::Error(e.to_string()))
+    }
+}
+
 fn budgets_used(db: &crate::platform::MemoryStorage) -> Vec<Vec<SqlValue>> {
     use crate::platform::Storage as _;
     db.transaction(|tx| tx.query("SELECT key, used FROM tier_budgets ORDER BY key", &[]))
@@ -477,6 +486,15 @@ fn a_rolled_back_message_gives_its_tier_budget_back() {
         Box::new(|_, _| None),
         Box::new(move |tx, b| {
             crate::budget::tier_budget(
+                &TxBudgets {
+                    tx: RefCell::new(tx),
+                    now,
+                },
+                b,
+            )
+        }),
+        Box::new(move |tx, b| {
+            crate::budget::tier_refund(
                 &TxBudgets {
                     tx: RefCell::new(tx),
                     now,
@@ -521,5 +539,271 @@ fn a_rolled_back_message_gives_its_tier_budget_back() {
     assert_eq!(
         budgets_used(&db),
         [[SqlValue::Text("sends/g".into()), SqlValue::Integer(1)]]
+    );
+}
+
+const NOW: i64 = 1_735_689_600;
+
+/// A safety policy over the real store for tier group `g`, approving what
+/// `approval` says, whose held queue answers `queue`: its budgets are taken
+/// from the store and given back to it.
+fn over_the_store(approval: &'static str, queue: Decision) -> Safety {
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(std::time::Duration::from_secs(
+        u64::try_from(NOW).unwrap(),
+    )));
+    Safety::new(
+        Settings::default(),
+        clock,
+        Box::new(move |_, _| Ok(overrides_of(&json!({"require_approval": approval})))),
+        Box::new(|_, group_id| {
+            (group_id == "g").then(|| crate::tier::restricted_limits(None).unwrap())
+        }),
+        Box::new(move |_, _| Some(queue.clone())),
+        Box::new(|tx, b| {
+            crate::budget::tier_budget(
+                &TxBudgets {
+                    tx: RefCell::new(tx),
+                    now: NOW,
+                },
+                b,
+            )
+        }),
+        Box::new(|tx, b| {
+            crate::budget::tier_refund(
+                &TxBudgets {
+                    tx: RefCell::new(tx),
+                    now: NOW,
+                },
+                b,
+            )
+        }),
+    )
+}
+
+fn store() -> crate::platform::MemoryStorage {
+    let db = crate::platform::MemoryStorage::new();
+    crate::store::schema::prepare(&db).unwrap();
+    db
+}
+
+/// What a received message in `g` takes: the connection's message, the group's
+/// messages and its bytes.
+fn all_used(db: &crate::platform::MemoryStorage) -> Vec<(String, i64)> {
+    budgets_used(db)
+        .into_iter()
+        .map(|r| match (&r[0], &r[1]) {
+            (SqlValue::Text(k), SqlValue::Integer(n)) => (k.clone(), *n),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// How much of the tier's budgets is spent, in all.
+fn spent(db: &crate::platform::MemoryStorage) -> i64 {
+    all_used(db).iter().map(|(_, n)| n).sum()
+}
+
+#[test]
+fn a_received_message_dropped_as_held_queue_full_gives_its_tier_budget_back() {
+    use crate::platform::Storage as _;
+    let db = store();
+    for trigger in [false, true] {
+        let s = over_the_store("inbound", Decision::drop("hold_overflow"));
+        let mut m = received("g", "hi");
+        m.trigger = trigger;
+        let decision = db
+            .transaction(|tx| Ok(s.inbound(tx, &m, "d1", None, &mut || false).unwrap()))
+            .unwrap();
+        assert_eq!(decision.verdict, Verdict::Drop);
+        assert!(
+            decision.reason.starts_with("hold_"),
+            "{trigger}: {}",
+            decision.reason
+        );
+        assert_eq!(spent(&db), 0, "a drop that wasn't kept spent no slot");
+    }
+}
+
+#[test]
+fn a_sent_message_dropped_as_held_queue_full_gives_its_tier_budget_back() {
+    use crate::platform::Storage as _;
+    let db = store();
+    let s = over_the_store("outbound", Decision::drop("hold_overflow"));
+    let cleared = db
+        .transaction(|tx| Ok(s.clear(tx, &outbound("g", "a2a.message", 40)).unwrap()))
+        .unwrap();
+    assert_eq!(
+        (
+            cleared.decision().verdict,
+            cleared.decision().reason.as_str()
+        ),
+        (Verdict::Drop, "hold_overflow")
+    );
+    assert_eq!(spent(&db), 0);
+}
+
+#[test]
+fn a_message_that_is_held_or_delivered_keeps_its_tier_budget_slot() {
+    use crate::platform::Storage as _;
+    // Held for the human's approval: kept.
+    let db = store();
+    let held = Decision::hold("require_approval");
+    let s = over_the_store("inbound", held.clone());
+    let decision = db
+        .transaction(|tx| {
+            Ok(
+                s.inbound(tx, &received("g", "hi"), "d1", None, &mut || false)
+                    .unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(decision.verdict, Verdict::HoldForApproval);
+    assert_eq!(
+        all_used(&db),
+        [
+            ("group/g/bytes".to_owned(), 40),
+            ("group/g/messages".to_owned(), 1),
+            ("messages/g/ac:v0:peer".to_owned(), 1),
+        ]
+    );
+    // Delivered (the queue declines: no approval wanted): kept too.
+    let db = store();
+    let s = over_the_store("off", Decision::drop("hold_overflow"));
+    let cleared = db
+        .transaction(|tx| Ok(s.clear(tx, &outbound("g", "a2a.message", 40)).unwrap()))
+        .unwrap();
+    assert_eq!(cleared.decision().verdict, Verdict::Deliver);
+    assert_eq!(all_used(&db), [("sends/g".to_owned(), 1)]);
+}
+
+#[test]
+fn a_dropped_message_gives_back_only_its_own_slot() {
+    use crate::platform::Storage as _;
+    let db = store();
+    // One message kept, then one dropped as held-queue full: the first's
+    // slot stays, the second's goes.
+    let kept = over_the_store("outbound", Decision::hold("require_approval"));
+    db.transaction(|tx| {
+        kept.clear(tx, &outbound("g", "a2a.message", 40)).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let full = over_the_store("outbound", Decision::drop("hold_overflow"));
+    db.transaction(|tx| {
+        full.clear(tx, &outbound("g", "a2a.message", 40)).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(all_used(&db), [("sends/g".to_owned(), 1)]);
+}
+
+#[test]
+fn a_replayed_message_took_no_slot_so_a_drop_gives_none_back() {
+    use crate::platform::Storage as _;
+    let db = store();
+    // Another message holds a slot.
+    let kept = over_the_store("inbound", Decision::hold("require_approval"));
+    db.transaction(|tx| {
+        kept.inbound(tx, &received("g", "first"), "d1", None, &mut || false)
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let before = all_used(&db);
+    assert_eq!(spent(&db), 42);
+    // A replay isn't budgeted, so its drop as held-queue full has nothing to
+    // give back: the other message's slot stays.
+    let full = over_the_store("inbound", Decision::drop("hold_overflow"));
+    let mut replay = received("g", "again");
+    replay.replayed = true;
+    let decision = db
+        .transaction(|tx| {
+            Ok(full
+                .inbound(tx, &replay, "d2", None, &mut || false)
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(decision.verdict, Verdict::Drop);
+    assert_eq!(all_used(&db), before);
+}
+
+/// A received Agent Card whose card changed: its hold is asked in its own
+/// branch of the policy, where the same rule applies.
+fn changed_card(group: &str) -> Inbound {
+    let mut m = received(group, "card");
+    m.inner.insert("kind".into(), json!("a2a.agent_card"));
+    m.inner.insert("body".into(), json!({"name": "Agent"}));
+    m.card_changed = true;
+    m
+}
+
+#[test]
+fn a_changed_agent_card_dropped_as_held_queue_full_gives_back_its_own_slot_only() {
+    use crate::platform::Storage as _;
+    let db = store();
+    // Another message holds a slot.
+    let kept = over_the_store("inbound", Decision::hold("require_approval"));
+    db.transaction(|tx| {
+        kept.inbound(tx, &received("g", "first"), "d1", None, &mut || false)
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let before = all_used(&db);
+    let full = over_the_store("inbound", Decision::drop("hold_overflow"));
+    // A replay took no slot: nothing goes back, the other message's stays.
+    let mut replay = changed_card("g");
+    replay.replayed = true;
+    let decision = db
+        .transaction(|tx| {
+            Ok(full
+                .inbound(tx, &replay, "d2", None, &mut || false)
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(decision.verdict, Verdict::Drop);
+    assert_eq!(all_used(&db), before);
+    // A card that did take a slot gives it back (the totals are the first
+    // message's again).
+    let decision = db
+        .transaction(|tx| {
+            Ok(full
+                .inbound(tx, &changed_card("g"), "d3", None, &mut || false)
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(decision.verdict, Verdict::Drop);
+    assert_eq!(
+        spent(&db),
+        42,
+        "the card's own slot went back: {:?}",
+        all_used(&db)
+    );
+}
+
+#[test]
+fn a_store_error_giving_a_slot_back_stops_the_caller() {
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+    let s = Safety::new(
+        Settings::default(),
+        clock,
+        Box::new(|_, _| Ok(overrides_of(&json!({"require_approval": "both"})))),
+        Box::new(|_, _| None),
+        Box::new(|_, _| Some(Decision::drop("hold_overflow"))),
+        Box::new(|_, _| Ok(true)),
+        Box::new(|_, _| Err(Stop::Transient)),
+    );
+    // Sent and received alike: the failure propagates, so the caller's
+    // transaction rolls back (the take with it) instead of committing a slot
+    // that was meant to go back.
+    assert_eq!(
+        s.clear(&mut NoTx, &outbound("g", "a2a.message", 40))
+            .unwrap_err(),
+        Stop::Transient
+    );
+    assert_eq!(
+        s.inbound(&mut NoTx, &received("g", "hi"), "d1", None, &mut || false)
+            .unwrap_err(),
+        Stop::Transient
     );
 }
