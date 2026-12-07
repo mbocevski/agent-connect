@@ -36,13 +36,11 @@ use crate::config::DirectoryConfig;
 use crate::directory::{DirectoryError, clean_detail};
 use crate::emit::{self, Causes, Recording};
 use crate::errors::ApiError;
-use crate::inbound::{Failure, Kind};
-use crate::platform::{FailpointError, SqlValue, Storage, StorageError, Tx};
-use crate::pyjson::Json;
+use crate::inbound::Failure;
+use crate::platform::{FailpointError, SqlValue, Storage, StorageError};
 use crate::relay::RelayError;
 use crate::store::Store;
 use crate::store::doors::{self, DoorRow};
-use crate::store::events;
 use crate::store::listings::{self, ListingRow};
 
 /// No renewal with less token life left than this.
@@ -261,77 +259,6 @@ fn signed(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-#[allow(clippy::needless_pass_by_value)] // a map_err callback
-fn stored(e: StorageError) -> Failure {
-    Failure {
-        kind: Kind::Transient,
-        group_id: None,
-        reason: e.to_string(),
-    }
-}
-
-/// The engine's events, with the event itself written in the transaction
-/// it belongs to.
-struct InTx<'a> {
-    tx: RefCell<&'a mut dyn Tx>,
-    engine: &'a dyn Recording,
-    now: i64,
-}
-
-impl Recording for InTx<'_> {
-    fn now(&self) -> i64 {
-        self.now
-    }
-
-    fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
-        match group_id {
-            None => Ok(false),
-            Some(_) => self.engine.hidden_from_agent(group_id),
-        }
-    }
-
-    fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
-        self.engine.visible_to_restricted(group_id)
-    }
-
-    fn add_event(
-        &self,
-        group_id: Option<&str>,
-        kind: &str,
-        data: &Json,
-        now: i64,
-        event_id: &str,
-        agent: bool,
-        restricted: bool,
-    ) -> Result<bool, Failure> {
-        let mut tx = self.tx.borrow_mut();
-        events::add(
-            &mut **tx, group_id, kind, data, now, event_id, agent, restricted,
-        )
-        .map_err(stored)
-    }
-
-    fn event_notified(&self, event_id: &str) -> Result<bool, Failure> {
-        events::notified(&**self.tx.borrow(), event_id).map_err(stored)
-    }
-
-    fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
-        events::agent_visible(&**self.tx.borrow(), event_id).map_err(stored)
-    }
-
-    fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
-        events::mark_notified(&mut **self.tx.borrow_mut(), event_id).map_err(stored)
-    }
-
-    fn wake_events(&self) {
-        self.engine.wake_events();
-    }
-
-    fn pulse(&self) {
-        self.engine.pulse();
-    }
-}
-
 /// The runtime's listing and its doors.
 pub struct ListingManager<H> {
     host: H,
@@ -514,7 +441,7 @@ impl<H: ListingHost> ListingManager<H> {
             if !plan.fields.is_empty() {
                 listings::update(tx, &row.directory, &row.name, &plan.fields)?;
             }
-            let recording = InTx {
+            let recording = emit::InTx {
                 tx: RefCell::new(tx),
                 engine: self.host.events(),
                 now,

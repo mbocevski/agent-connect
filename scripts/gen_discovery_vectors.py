@@ -16,6 +16,10 @@ be checked against them.
 * ``testdata/runtime-knock-requests.json``: the store's knock request calls
   (``agentconnect.store``), call by call on a copy of the data-directory
   fixture (``runtime/tests/knock_requests_vectors.rs``).
+* ``testdata/runtime-knock-owner.json``: the door owner's half of
+  ``KnockService`` (a knock received, dropped, held or decided by a rule;
+  the human's rejection and the decisions after), its surroundings scripted
+  (``runtime/tests/knock_owner_vectors.rs``).
 * ``testdata/runtime-drafts.json``: the owner's listing drafts
   (``agentconnect.runtime.listing``): ``_draft`` and ``preview`` through a
   stand-in engine and store, ``trust.says_human_approves``, and the API's
@@ -55,6 +59,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import dataclasses
 import hashlib
 import json
 import random
@@ -121,6 +126,7 @@ DIRECTORY_OUT = ROOT / "testdata" / "runtime-directory.json"
 OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
 LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 KNOCK_REQUESTS_OUT = ROOT / "testdata" / "runtime-knock-requests.json"
+KNOCK_OWNER_OUT = ROOT / "testdata" / "runtime-knock-owner.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 SCHEDULE_OUT = ROOT / "testdata" / "runtime-owner-domain-schedule.json"
@@ -1172,6 +1178,624 @@ def knock_requests_vectors() -> dict[str, Any]:
         finally:
             store.close()
     return {"steps": steps}
+
+
+# -- the door owner: receiving a knock and deciding it --------------------------
+
+OWNER_WHO = ("me", "alice", "bob", "carol", "dave", "erin", "frank", "grace")
+OWNER_SEEDS = {who: SEED + 30 + i for i, who in enumerate(OWNER_WHO)}
+OWNER_NOW = START + 40 * 86_400
+OWNER_DOMAIN = "example.com"
+OWNER_LIMITS = {"failures": 2, "opened": 3, "max_pending": 4, "ledger": 16}
+
+
+def _door_id(n: int) -> str:
+    return _b64(bytes([n]) * 16)
+
+
+OWNER_DOORS = {
+    "a": (_door_id(1), "directory.example.org", "alice"),
+    "b": (_door_id(2), "directory.example.org", "bob"),
+    "c": (_door_id(3), "directory.example.org", "carol"),
+}
+
+
+class _Kinded(Exception):  # noqa: N818 - raised as the core raises a kinded error
+    pass
+
+
+def _core_error(kind: str) -> Exception:
+    """An error the core binding raises: an ``AgentConnectError`` with its
+    ``kind`` set, as ``with_kind`` sets it."""
+    e = ac.AgentConnectError(f"scripted {kind}")
+    e.kind = kind  # the binding sets it too
+    return e
+
+
+class _Verified:
+    """A knock that passed the core's checks, as the owner reads it: its
+    fields from the case, and remembered in the ledger as the core does
+    (``seen``, then ``insert``)."""
+
+    def __init__(self, fields: dict[str, Any]) -> None:
+        self.f = fields
+        self.identity = fields["identity"]
+        self.knock_id = bytes([fields["n"] % 256]) * 15 + bytes([fields["n"] // 256])
+        self.key_package_ref = bytes([100 + fields["kp"] % 100]) * 32
+        self.forget_after = fields["forget_after"]
+        self.mailbox_id = fields["mailbox_id"]
+        self.display_name = fields["display_name"]
+        self.note = fields.get("note")
+        self.ts = fields["ts"]
+        self.lapses_at = fields["lapses_at"]
+        self.owner_domain = fields.get("owner_domain")
+        self.fingerprint = fields["fingerprint"]
+
+    def remember_in(self, ledger: Any) -> None:
+        if ledger.seen(self.knock_id, self.key_package_ref):
+            raise _core_error("replay")
+        ledger.insert(self.knock_id, self.key_package_ref, self.forget_after)
+
+    def to_secret_bytes(self) -> bytes:
+        # One seeded byte, repeated: a random key-like value trips the
+        # secret scan.
+        return bytes([self.f["n"] % 256]) * 40
+
+
+class _OwnerStore:
+    """The real store, but for the two writes the runtime's host makes
+    (``add_rule_use``, ``add_open_identity``): those are recorded."""
+
+    def __init__(self, store: Any, log: list[Any]) -> None:
+        self._real, self._log = store, log
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def add_rule_use(self, rule: str, now: int) -> None:
+        self._log.append(["add_rule_use", rule, now])
+
+    def add_open_identity(self, rule: str, identity: str, now: int) -> None:
+        self._log.append(["add_open_identity", rule, identity, now])
+
+
+def _request_json(r: Any) -> dict[str, Any]:
+    out = dataclasses.asdict(r)
+    out["introductions"] = [dataclasses.asdict(i) for i in r.introductions]
+    return out
+
+
+def _introduced(d: dict[str, Any]) -> Any:
+    from agentconnect.runtime.trust import Introduced  # noqa: PLC0415
+
+    return Introduced(**d)
+
+
+class _OwnerWorld:
+    """One owner runtime over a copy of the data-directory fixture, its
+    surroundings scripted per step and every call to them logged."""
+
+    def __init__(self, store: Any) -> None:  # noqa: PLR0915 - one stand-in per call
+        from agentconnect.runtime.owner_domains import OwnerDomainChecks  # noqa: PLC0415
+
+        knocks = knocks_module()
+        self.ids = {k: ac.Identity._generate_for_testing(v).id for k, v in OWNER_SEEDS.items()}
+        self.real = store
+        self.log: list[Any] = []
+        self.step: dict[str, Any] = {}
+        self.clock = [OWNER_NOW]
+        self.store = _OwnerStore(store, self.log)
+        for door_id, directory, name in OWNER_DOORS.values():
+            store.add_door(
+                door_id=door_id,
+                directory=directory,
+                name=name,
+                secret=bytes([7]) * 8,
+                expires_at=OWNER_NOW + 30 * 86_400,
+                now=OWNER_NOW,
+            )
+        store.put_trust_rule(
+            {
+                "name": "od",
+                "kind": "owner_domain",
+                "enabled": True,
+                "created_at": OWNER_NOW,
+                "changed_at": OWNER_NOW,
+                "caps": {},
+                "profile": "default",
+                "purpose": None,
+                "fields": {"domains": [OWNER_DOMAIN]},
+            }
+        )
+        log, world = self.log, self
+
+        class _Door:
+            def open_knock(self, door_id: bytes, sealed: bytes, now: int) -> Any:
+                log.append(["open_knock", _b64(door_id), len(sealed), now])
+                opened = world.step.get("opened", "ok")
+                if opened != "ok":
+                    raise _core_error(opened)
+                return "opened"
+
+        def verify_knock(opened: Any) -> Any:
+            got = world.step.get("verify", "ok")
+            if got != "ok":
+                raise _core_error(got)
+            return _Verified(world.step["knock"])
+
+        async def ack(msg_id: str) -> None:
+            log.append(["ack", msg_id])
+
+        def audit_knock(**kw: Any) -> None:
+            d = kw["decision"]
+            log.append(["audit", kw["sender"], kw["msg_id"], kw["size"], str(d), kw["reason"]])
+
+        emitted: list[str] = []
+
+        async def emit(group_id: Any, kind: str, *, cause: str, **data: Any) -> None:
+            log.append(["emit", kind, cause, json.loads(json.dumps(data))])
+            emitted.append(kind)
+
+        async def apply(path: str, body: Any) -> Any:
+            emitted.clear()
+            with store.tx():
+                result = await body()
+                if world.step.get("fail_in_tx"):
+                    msg = "failpoint knock.in_tx"
+                    raise RuntimeError(msg)
+            if emitted:
+                log.append(["notify", list(emitted)])
+            return result
+
+        def record(group_id: Any, kind: str, cause: str, data: dict[str, Any]) -> Any:
+            log.append(["emit", kind, cause, json.loads(json.dumps(data))])
+            return kind
+
+        def notify_soon(events: list[Any]) -> None:
+            if events:
+                log.append(["notify", list(events)])
+
+        async def tell_capped(capped: list[Any]) -> None:
+            log.append(["tell_capped", [list(c) for c in capped]])
+
+        def candidates(identity: str, now: int, since: int) -> tuple[Any, ...]:
+            log.append(["candidates", identity, now, since])
+            return tuple(_introduced(i) for i in world.step.get("introductions", []))
+
+        def pick(rule: str, introductions: tuple[Any, ...]) -> Any:
+            log.append(["pick", rule, [i.intro_id for i in introductions]])
+            picked = world.step.get("pick")
+            return next((i for i in introductions if i.intro_id == picked), None)
+
+        def use(intro: Any, request_id: str) -> dict[str, Any]:
+            log.append(["use", intro.intro_id, request_id])
+            return {"intro_id": intro.intro_id}
+
+        def used_by(intro_id: str | None) -> tuple[Any, ...]:
+            log.append(["used_by", intro_id])
+            return tuple(_introduced(i) for i in world.step.get("used_by", []))
+
+        def ends_at(row: dict[str, Any]) -> Any:
+            log.append(["ends_at", row["group_id"], row["identity"]])
+            return world.step.get("ends_at")
+
+        rules = types.SimpleNamespace(
+            active=True,
+            serves_restricted=False,
+            tell_capped=tell_capped,
+            ends_at=ends_at,
+        )
+        config = types.SimpleNamespace(
+            knock_failures_per_sender_per_hour=OWNER_LIMITS["failures"],
+            knock_opened_per_door_per_minute=OWNER_LIMITS["opened"],
+            knock_ledger_capacity=OWNER_LIMITS["ledger"],
+        )
+        self.engine = types.SimpleNamespace(
+            config=config,
+            store=self.store,
+            me=self.ids["me"],
+            now=lambda: self.clock[0],
+            rules=rules,
+            listings=types.SimpleNamespace(
+                door=lambda door_id: _Door() if world.step.get("door", True) else None
+            ),
+            client=types.SimpleNamespace(verify_knock=verify_knock),
+            safety=types.SimpleNamespace(audit_knock=audit_knock),
+            introductions=types.SimpleNamespace(
+                candidates=candidates, pick=pick, use=use, used_by=used_by
+            ),
+            _ack=ack,
+            emit=emit,
+            _apply=apply,
+            _causing=lambda key: contextlib.nullcontext(),
+            _record=record,
+            _notify_soon=notify_soon,
+        )
+        s = types.SimpleNamespace(
+            _engine=self.engine,
+            _store=self.store,
+            _now=lambda: self.clock[0],
+            _opened=knocks._Windows(knocks.MINUTE_SECS),
+            _failures=knocks._Windows(knocks.HOUR_SECS),
+            _max_pending=OWNER_LIMITS["max_pending"],
+            dropped=0,
+            owner_domains=OwnerDomainChecks(cast("Any", self.engine), cast("Any", None)),
+            wake=lambda: log.append(["wake"]),
+            _approve_soon=lambda request_id: log.append(["approve_soon", request_id]),
+        )
+        for name in (
+            "_load_ledger",
+            "on_knock",
+            "_ruled",
+            "_drop",
+            "_record",
+            "_recorded",
+            "reject",
+            "_decide",
+            "_audit",
+            "_to_human",
+            "request_of",
+            "_rule_stands",
+            "_expired",
+        ):
+            setattr(s, name, types.MethodType(getattr(knocks.KnockService, name), s))
+        s._load_ledger()
+        self.service = s
+
+    def knock_fields(self, who: str, n: int, **over: Any) -> dict[str, Any]:
+        from agentconnect.runtime.engine import ac_identity_key  # noqa: PLC0415
+
+        identity = self.ids[who]
+        fields = {
+            "identity": identity,
+            "n": n,
+            "kp": n,
+            "forget_after": self.clock[0] + 3_600,
+            "mailbox_id": f"mb-{who}",
+            "display_name": who.title(),
+            "note": f"note {n}",
+            "ts": self.clock[0] - 5,
+            "lapses_at": self.clock[0] + 3_600,
+            "fingerprint": ac.fingerprint(ac_identity_key(identity)),
+        }
+        return fields | over
+
+
+def _owner_tables(store: Any) -> dict[str, Any]:
+    db = store._db  # the vectors read the rows as stored
+
+    def rows(sql: str) -> list[list[Any]]:
+        return [[_cell(v) for v in row] for row in db.execute(sql)]
+
+    return {
+        "knock_requests": rows("SELECT * FROM knock_requests ORDER BY request_id"),
+        "inbox": rows(
+            "SELECT sender, msg_id, group_id, state, received_at FROM inbox "
+            "WHERE sender LIKE 'knock:%' OR msg_id LIKE 'm-%' ORDER BY sender, msg_id"
+        ),
+        "knock_ledger": rows("SELECT * FROM knock_ledger ORDER BY knock_id"),
+    }
+
+
+def _owner_decision(d: dict[str, Any] | None) -> Any:
+    from agentconnect.runtime.evaluation import Approval, Decision  # noqa: PLC0415
+
+    d = d or {}
+    approval = d.get("approval")
+    return Decision(
+        approval=None if approval is None else Approval(**approval),
+        drop=d.get("drop", False),
+        capped=[(str(c[0]), str(c[1])) for c in d.get("capped", [])],
+        pending=d.get("pending", False),
+    )
+
+
+def _owner_step(world: _OwnerWorld, step: dict[str, Any]) -> dict[str, Any]:
+    """Run one step with the evaluation scripted: ``knocks.decide`` and
+    ``knocks.still_approves`` are put back after it, so the knock tests that
+    run after the vectors in the same process get the real ones."""
+    knocks = knocks_module()
+    real = (knocks.decide, knocks.still_approves)
+
+    def decide(store: Any, request: Any, *, active: bool, now: int, restricted: bool) -> Any:
+        world.log.append(["decide", _request_json(request), now])
+        return _owner_decision(step.get("decision"))
+
+    def still_approves(  # noqa: PLR0913 - its signature
+        store: Any, request: Any, rule: str, digest: str, *, active: bool, restricted: bool
+    ) -> bool:
+        world.log.append(["still_approves", _request_json(request), rule, digest])
+        return bool(step.get("stands"))
+
+    try:
+        setattr(knocks, "decide", decide)  # noqa: B010 - the scripted evaluation
+        setattr(knocks, "still_approves", still_approves)  # noqa: B010
+        return _run_owner_step(world, step)
+    finally:
+        setattr(knocks, "decide", real[0])  # noqa: B010 - put back as found
+        setattr(knocks, "still_approves", real[1])  # noqa: B010
+
+
+def _run_owner_step(  # noqa: PLR0912 - one branch per op
+    world: _OwnerWorld, step: dict[str, Any]
+) -> dict[str, Any]:
+    from agentconnect.runtime.engine import DaemonError, TransientError  # noqa: PLC0415
+
+    s, store = world.service, world.real
+    world.step, world.clock[0] = step, step.get("at", world.clock[0])
+    world.engine.rules.active = step.get("active", True)
+    world.log.clear()
+    out: dict[str, Any] = dict(step)
+    op = step["op"]
+    try:
+        if op == "knock":
+            asyncio.run(s.on_knock(step["env"]))
+            out["result"] = None
+        elif op == "fetch":
+            store.put_owner_domain_fetch(step["domain"], step["fetched_at"], None, step["failure"])
+            out["result"] = None
+        elif op == "seed":
+            store.add_knock_request(step["row"], bytes([9]) * 40)
+            out["result"] = None
+        elif op == "reject":
+            out["result"] = s.reject(step["request_id"])
+        else:
+            row = store.knock_request(step["request_id"])
+            if op == "decide":
+                s._decide(row, step["status"], step["kind"])
+                out["result"] = None
+            elif op == "to_human":
+                s._to_human(row)
+                out["result"] = None
+            elif op == "request_of":
+                out["result"] = _request_json(s.request_of(row))
+            elif op == "rule_stands":
+                out["result"] = s._rule_stands(row)
+            else:
+                if step.get("connection") is not None:
+                    store.add_auto_connection(step["connection"])
+                out["result"] = s._expired(row)
+    except TransientError as e:
+        out["error"] = {"transient": e.reason}
+    except DaemonError as e:
+        out["error"] = {"code": e.code, "message": str(e)}
+    except RuntimeError as e:
+        out["error"] = {"raised": type(e).__name__}
+    out["log"] = list(world.log)
+    out["dropped"] = s.dropped
+    out["tables"] = _owner_tables(store)
+    return out
+
+
+def _owner_env(world: _OwnerWorld, n: int, door: str = "a", **over: Any) -> dict[str, Any]:
+    sender = over.pop("sender", f"mb-sender-{n}")
+    env = {
+        "t": "knock",
+        "sender": sender,
+        "door_id": OWNER_DOORS[door][0],
+        "msg_id": f"m-{n}",
+        "ct": _b64(bytes([n % 256]) * (48 + n)),
+    }
+    return env | over
+
+
+def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - one list of cases
+    now, ids = OWNER_NOW, world.ids
+    held: dict[str, Any] = {"decision": None}
+    cases: list[dict[str, Any]] = []
+
+    def knock(n: int, who: str = "alice", door: str = "a", **over: Any) -> dict[str, Any]:
+        env_over = over.pop("env", {})
+        fields = world.knock_fields(who, n, **over.pop("fields", {}))
+        return {
+            "op": "knock",
+            "env": _owner_env(world, n, door, **env_over),
+            "knock": fields,
+            "door_key": door,
+        } | over
+
+    flood = {"sender": "mb-flood"}
+    # Dropped before the knock is opened.
+    cases.append(knock(1, env={"ct": "!!"}, at=now))
+    cases.append(knock(2, at=now + 1) | {"door": False})
+    # One sender's knocks fail twice this hour: the next go unopened.
+    cases.append(knock(3, env=flood, opened="malformed", at=now + 2))
+    cases.append(knock(4, env=flood, verify="key_package_reused", at=now + 3))
+    cases.append(knock(5, env=flood, at=now + 4))
+    cases.append(knock(6, env=flood, verify="credential_mismatch", at=now + 5))
+    # Not about the knock: retried, nothing recorded.
+    cases.append(knock(8, verify="transient", at=now + 70))
+    cases.append(knock(9, verify="other", at=now + 71))
+    # A door opens 3 knocks a minute (those that failed count too).
+    cases.append(knock(10, verify="malformed", at=now + 72))
+    cases.append(knock(11, verify="malformed", at=now + 73))
+    # Held for the human.
+    cases.append(knock(20, at=now + 200) | held)
+    # The same knock again: a replay, dropped by the ledger before anything.
+    cases.append(knock(20, at=now + 201, env={"msg_id": "m-20b"}) | held)
+    # From this runtime itself.
+    cases.append(knock(21, who="me", at=now + 202) | held)
+    # A request already stored under this knock's id.
+    cases.append(
+        {
+            "op": "seed",
+            "row": {
+                "request_id": knocks_module().knock_request_id(bytes([22]) * 15 + bytes([0])),
+                "knock_id": "seeded",
+                "door_id": OWNER_DOORS["a"][0],
+                "directory": "directory.example.org",
+                "name": "alice",
+                "identity": ids["carol"],
+                "mailbox_id": "mb-carol",
+                "kp_ref": "seeded",
+                "ts": now,
+                "lapses_at": now + 3_600,
+                "received_at": now,
+                "status": "rejected",
+            },
+        }
+    )
+    cases.append(knock(22, who="bob", at=now + 400) | held)
+    # alice has a knock waiting on the listing: the policy drops another.
+    cases.append(knock(23, at=now + 600) | held)
+    # The door's waiting knocks reach the limit (4).
+    cases.append(knock(26, who="carol", at=now + 1_000) | held)
+    cases.append(knock(27, who="bob", at=now + 1_001) | held)
+    cases.append(knock(28, who="dave", at=now + 1_002) | held)
+    cases.append(knock(29, who="erin", at=now + 1_100) | held)
+    # A rule at a cap, the human told; an open door that is full.
+    cases.append(
+        knock(24, who="carol", door="b", at=now + 800)
+        | {"decision": {"capped": [["r-cap", "per_day"]]}}
+    )
+    cases.append(knock(25, who="bob", door="b", at=now + 801) | {"decision": {"drop": True}})
+    # A rule approves: an open door, with an introduction it used.
+    approval = {"rule": "r-open", "anchor": "open", "hash": "h-open"}
+    intro = {
+        "intro_id": "in-1",
+        "introducer": ids["carol"],
+        "origin": "human",
+        "verified": True,
+        "eligible": True,
+    }
+    cases.append(
+        knock(30, who="bob", door="b", at=now + 1_200)
+        | {"decision": {"approval": approval}, "introductions": [intro], "pick": "in-1"}
+    )
+    # A rule waits for its owner domain's fetch; the claim is checked.
+    cases.append(
+        {"op": "fetch", "domain": OWNER_DOMAIN, "fetched_at": now + 1_300, "failure": "unreachable"}
+    )
+    cases.append(
+        knock(31, who="dave", door="b", at=now + 1_400, fields={"owner_domain": OWNER_DOMAIN})
+        | {"decision": {"pending": True}}
+    )
+    # The rules are off: the claim isn't checked.
+    cases.append(
+        knock(32, who="erin", door="c", at=now + 1_500, fields={"owner_domain": OWNER_DOMAIN})
+        | held
+        | {"active": False}
+    )
+    # A rule's approval, with a claim of a domain no rule allows.
+    cases.append(
+        knock(33, who="frank", door="c", at=now + 1_600, fields={"owner_domain": "other.org"})
+        | {"decision": {"approval": {"rule": "r-pin", "anchor": "pinned", "hash": "h-pin"}}}
+    )
+    # Rolled back by a failure in the transaction: the knock is not
+    # remembered, and passes when it comes again.
+    cases.append(knock(34, who="grace", door="c", at=now + 1_700, fail_in_tx=True) | held)
+    cases.append(knock(34, who="grace", door="c", at=now + 1_701) | held)
+    # The ledger fills (16): the next knocks are dropped.
+    cases.extend(knock(40 + i, door="c", at=now + 1_800 + 61 * i) | held for i in range(4))
+    # The human's decisions.
+    pending = knocks_module().knock_request_id(bytes([20]) * 15 + bytes([0]))
+    auto = knocks_module().knock_request_id(bytes([30]) * 15 + bytes([0]))
+    checking = knocks_module().knock_request_id(bytes([31]) * 15 + bytes([0]))
+    cases += [
+        {"op": "reject", "request_id": pending, "at": now + 2_000},
+        {"op": "reject", "request_id": pending, "at": now + 2_001},
+        {"op": "reject", "request_id": "kn-none", "at": now + 2_002},
+        {"op": "request_of", "request_id": auto, "used_by": [intro], "at": now + 2_003},
+        {"op": "request_of", "request_id": checking, "at": now + 2_004},
+        {"op": "rule_stands", "request_id": auto, "stands": True, "at": now + 2_005},
+        {"op": "rule_stands", "request_id": checking, "stands": False, "at": now + 2_006},
+        {"op": "expired", "request_id": auto, "at": now + 2_007},
+        {"op": "expired", "request_id": checking, "at": now + 2_007},
+        {"op": "to_human", "request_id": auto, "at": now + 2_008},
+        {"op": "to_human", "request_id": auto, "at": now + 2_009},
+        {
+            "op": "decide",
+            "request_id": auto,
+            "status": "expired",
+            "kind": "knock_expired",
+            "at": now + 2_010,
+        },
+        {
+            "op": "decide",
+            "request_id": checking,
+            "status": "expired",
+            "kind": "knock_expired",
+            "at": now + 2_011,
+        },
+        {
+            "op": "decide",
+            "request_id": checking,
+            "status": "expired",
+            "kind": "knock_expired",
+            "at": now + 2_012,
+        },
+    ]
+    # Whether the connection a rule made is over: none, one that runs on,
+    # one past its end, one ended, one with no end.
+    ends = [
+        (None, None),
+        (None, now + 9_000),
+        (None, now + 2_100),
+        (now + 2_050, None),
+        (None, None),
+    ]
+    for i, (ended_at, ends_at) in enumerate(ends):
+        request_id, group_id = f"kn-group-{i}", f"g-{i}"
+        cases.append(
+            {
+                "op": "seed",
+                "row": {
+                    "request_id": request_id,
+                    "knock_id": f"k-group-{i}",
+                    "door_id": OWNER_DOORS["c"][0],
+                    "directory": "directory.example.org",
+                    "name": "carol",
+                    "identity": ids["frank"],
+                    "mailbox_id": "mb-frank",
+                    "kp_ref": f"kp-group-{i}",
+                    "ts": now,
+                    "lapses_at": now + 3_600,
+                    "received_at": now,
+                    "status": "approving",
+                    "group_id": group_id,
+                },
+            }
+        )
+        step: dict[str, Any] = {"op": "expired", "request_id": request_id, "at": now + 2_200}
+        if i:
+            step["connection"] = {
+                "group_id": group_id,
+                "identity": ids["frank"],
+                "rule": "r-open",
+                "anchor": "open",
+                "via": "knock",
+                "request_id": request_id,
+                "rule_hash": "h-open",
+                "approved_at": now + 2_000,
+                "ended_at": ended_at,
+            }
+            step["ends_at"] = ends_at
+        cases.append(step)
+    return cases
+
+
+def knock_owner_vectors() -> dict[str, Any]:
+    """The owner's half of ``KnockService`` on a copy of the data-directory
+    fixture, for ``testdata/runtime-knock-owner.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        try:
+            world = _OwnerWorld(store)
+            setup = {
+                "ids": world.ids,
+                "doors": OWNER_DOORS,
+                "limits": OWNER_LIMITS,
+                "now": OWNER_NOW,
+            }
+            steps = [_owner_step(world, step) for step in _owner_cases(world)]
+        finally:
+            store.close()
+    return {"setup": setup, "steps": steps}
 
 
 # -- the owner's listing: drafts and previews -----------------------------------
@@ -3511,6 +4135,7 @@ def outputs() -> dict[Path, str]:
         OWNERFILE_OUT: render(ownerfile_vectors()),
         LISTINGS_OUT: render(listings_vectors()),
         KNOCK_REQUESTS_OUT: render(knock_requests_vectors()),
+        KNOCK_OWNER_OUT: render(knock_owner_vectors()),
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
         SCHEDULE_OUT: render(schedule_vectors()),

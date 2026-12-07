@@ -797,3 +797,6 @@ pub fn search_result(raw: &Value) -> Option<Map<String, Value>> {
     }
     Some(out)
 }
+
+/// The door owner's side.
+pub mod owner;
