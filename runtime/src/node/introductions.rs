@@ -59,7 +59,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> IntroHost<'b, 'a, T, M>
 }
 
 /// `str()` of a stored instance's `instance_id`, as the Python reads it.
-fn instance_id(instance: &Value) -> String {
+pub(super) fn instance_id(instance: &Value) -> String {
     match instance.get("instance_id") {
         None | Some(Value::Null) => "None".into(),
         Some(Value::String(s)) => s.clone(),

@@ -1284,6 +1284,18 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
     let failed = node.handle_env(&malformed).await.unwrap_err();
     assert_eq!(failed.reason, "StorageError");
     assert!(agentconnect_runtime::receive::Finishing::group_active(&node, &group).is_err());
+    // Nor routed to a group whose row can't be read, nor counted on a
+    // store that can't count.
+    let routed = agentconnect_runtime::receive::Handling::group_message(&node, &group, &env)
+        .await
+        .unwrap_err();
+    assert_eq!(routed.reason, "StorageError");
+    databases
+        .store()
+        .transaction(|tx| tx.execute("DROP TABLE attempts", &[]).map(drop))
+        .unwrap();
+    assert!(agentconnect_runtime::inbound::Attempts::count(&node, "k").is_err());
+    assert!(agentconnect_runtime::inbound::Attempts::attempt(&node, "k", 0).is_err());
     assert_eq!(node.acks_sent(), 0, "not acked");
     drop(databases);
     node.stop().await;
@@ -1448,4 +1460,15 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
         }
     );
     assert_eq!(Grouping::core_epoch(&node, &gid), 0);
+}
+
+/// A relay address the link can't use fails the open, and the data
+/// directory is free again.
+#[tokio::test]
+async fn a_node_with_a_relay_it_cant_use_doesnt_open() {
+    let (dir, keys) = fixture();
+    let clock = clock();
+    assert!(open(&config(dir.path(), Some("not a relay url")), &keys, &clock).is_err());
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    node.stop().await;
 }

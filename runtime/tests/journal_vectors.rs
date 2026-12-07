@@ -113,3 +113,20 @@ fn a_context_leaves_the_ciphertext_out() {
         json!({"env": {"v": 0, "type": "application"}, "from_relay": true, SUMMARY_REPORTS_LEAVES: true})
     );
 }
+
+/// Whatever the envelope holds is kept as it is, nested values included;
+/// one that isn't an object (a frame the relay garbled) is kept whole.
+#[test]
+fn a_context_keeps_the_envelopes_values_as_they_are() {
+    let env = json!({"v": 0, "ok": true, "none": null, "nested": {"list": [1, "x"]}, "ct": "Y3Q"});
+    let ctx: Value = serde_json::from_slice(&context(&env, false, None, Some("kn"))).unwrap();
+    assert_eq!(
+        ctx["env"],
+        json!({"v": 0, "ok": true, "none": null, "nested": {"list": [1, "x"]}})
+    );
+    assert_eq!(ctx["knock_id"], "kn");
+    let ctx: Value =
+        serde_json::from_slice(&context(&json!([1]), true, Some("inv"), None)).unwrap();
+    assert_eq!(ctx["env"], json!([1]));
+    assert_eq!(ctx["invite_id"], "inv");
+}

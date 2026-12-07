@@ -289,9 +289,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
             &sender,
             &inner,
         );
+        // A seam the service hit rolls it back whatever it answered: a
+        // value-returning stub lets it carry on, on a placeholder.
         match (handled, host.seam()) {
-            (Ok(()), _) => Ok(()),
-            (Err(_), Some(port)) => Err(not_ported(port)),
+            (_, Some(port)) => Err(not_ported(port)),
+            (Ok(()), None) => Ok(()),
             (Err(e), None) => Err(storage(e)),
         }
     }
@@ -767,6 +769,259 @@ mod tests {
         let spelled = inner_of("Control.Introduction", &json!({}));
         assert!(!daemon_only(spelled, false).unwrap(), "another kind");
         assert!(!daemon_only(json!("not an object"), false).unwrap());
+    }
+
+    /// Every effect not ported yet is a seam: a body that records the
+    /// message and then reaches one rolls back whole, the record with it,
+    /// and the message waits. The effects a seam's port will decide on in
+    /// the meantime answer the least trusting value.
+    #[tokio::test]
+    async fn each_unported_effect_rolls_the_message_back() {
+        use crate::policy::Decision;
+        let (_dir, node, group) = node();
+        let inbox = |node: &Native| query(node, "SELECT COUNT(*) FROM inbox");
+        let before = inbox(&node);
+        macro_rules! seam {
+            ($name:literal, |$a:ident| $call:expr) => {{
+                let failed = node
+                    .apply("receive", &env(&group, $name), |$a| {
+                        $a.record("done", None, None).unwrap();
+                        Some($call.map(|_| "done".to_owned()))
+                    })
+                    .unwrap_err();
+                assert_eq!(failed.kind, Kind::WaitsUnbounded, $name);
+                assert!(failed.reason.starts_with("not_ported"), $name);
+                assert_eq!(inbox(&node), before, $name);
+            }};
+        }
+        seam!("make_delivery", |a| a.make_delivery(&json!({}), false));
+        seam!("audit", |a| a.audit(
+            "ac:v0:p",
+            "k",
+            0,
+            &Decision::drop("r")
+        ));
+        seam!("loop_guard", |a| run_to_end(a.loop_guard("ac:v0:p", 9))
+            .unwrap());
+        seam!("accept_floor", |a| run_to_end(
+            a.accept_floor(&json!({}), json!({}))
+        )
+        .unwrap());
+        seam!("violation", |a| a.violation("ac:v0:p", "r"));
+        seam!("hold", |a| run_to_end(a.hold(&Json::Null, 0)).unwrap());
+        seam!("transcribe", |a| a.transcribe("ac:v0:p", &Json::Null));
+        seam!("after_commit", |a| run_to_end(
+            a.after_commit(&json!({}), false)
+        )
+        .unwrap());
+        seam!("removed", |a| run_to_end(a.removed(&json!({}))).unwrap());
+        seam!("leave_proposed", |a| run_to_end(
+            a.leave_proposed(&json!({}))
+        )
+        .unwrap());
+        node.apply("receive", &env(&group, "values"), |a| {
+            assert_eq!(a.max_turns(), 0, "the loop guard would trip on any hop");
+            assert_eq!(a.floor_grant(&json!({})), None);
+            Some(Err(not_ported("test")))
+        })
+        .unwrap_err();
+    }
+
+    /// The introduction's parser allows deeper nesting than the inner
+    /// message's bound (`MAX_PAYLOAD_DEPTH` over `MAX_DEPTH`), so whatever
+    /// the bound lets through reaches the introductions, never the parse
+    /// error after it: an introduction at the deepest nesting allowed goes
+    /// to the service (its drop waits for the audit's port), and one a level
+    /// deeper isn't the daemon's at all (the delivery drops it).
+    #[tokio::test]
+    async fn the_deepest_introduction_the_bound_allows_reaches_the_service() {
+        const { assert!(MAX_PAYLOAD_DEPTH > limits::MAX_DEPTH) };
+        let (_dir, node, group) = node();
+        // The inner object is one level; its body adds `levels` more.
+        let nested = |levels: usize| {
+            let mut body = json!("x");
+            for _ in 0..levels {
+                body = json!({"n": body});
+            }
+            inner_of("control.introduction", &body)
+        };
+        let deepest = nested(limits::MAX_DEPTH - 1);
+        assert!(limits::parse_inner(&serde_json::to_vec(&deepest).unwrap()).is_some());
+        let event = event_of(&deepest, false);
+        let failed = node
+            .apply("receive", &env(&group, "m-deep"), |a| {
+                Some(a.daemon_only(&event).map(|_| "done".to_owned()))
+            })
+            .unwrap_err();
+        // The service's drop, waiting for the audit's port; not the parse
+        // error (`Fails`, `ValueError`).
+        assert_eq!(failed.kind, Kind::WaitsUnbounded, "{failed:?}");
+        let deeper = nested(limits::MAX_DEPTH);
+        assert!(limits::parse_inner(&serde_json::to_vec(&deeper).unwrap()).is_none());
+        let event = event_of(&deeper, false);
+        node.apply("receive", &env(&group, "m-deeper"), |a| {
+            assert!(!a.daemon_only(&event).unwrap(), "not the daemon's");
+            Some(Err(not_ported("test")))
+        })
+        .unwrap_err();
+    }
+
+    /// A received introduction whose store can't be read fails as the
+    /// store's failure (retried), its transaction rolled back: no seam was
+    /// hit, so it isn't taken as waiting for a port.
+    #[tokio::test]
+    async fn an_introduction_whose_store_fails_is_retried() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE members", &[]).map(drop))
+            .unwrap();
+        let inner = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
+        let event = event_of(&inner, false);
+        let failed = node
+            .apply("receive", &env(&group, "m-intro"), |a| {
+                Some(a.daemon_only(&event).map(|_| "done".to_owned()))
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
+        assert_eq!(failed.reason, "StorageError");
+    }
+
+    /// The introductions' host: the receive side reads the transaction and
+    /// records what it tells the human in it; the audit of a drop and the
+    /// sending side are seams, the first one hit named, each refusing or
+    /// answering a placeholder.
+    #[tokio::test]
+    async fn the_introductions_host_reads_the_transaction_and_names_its_seams() {
+        use crate::introductions::IntroductionsHost;
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let host = IntroHost::new(t);
+            let mut tx = t.lend();
+            assert!(!host.rules_active());
+            assert_eq!(host.me(), node.me());
+            assert_eq!(host.now(), t.now_secs());
+            assert_eq!(
+                host.group_status(&**tx, &group).unwrap().as_deref(),
+                Some("active")
+            );
+            assert_eq!(host.group_status(&**tx, "no such group").unwrap(), None);
+            assert_ne!(host.members(&**tx, &group).unwrap().len(), 0);
+            let data = Json::Object(vec![("k".into(), Json::String("v".into()))]);
+            assert_eq!(
+                host.told(&mut **tx, "introduction_dropped", "c-1", &data)
+                    .unwrap(),
+                None
+            );
+            host.notify_soon(Vec::new());
+            assert_eq!(host.seam(), None);
+            assert!(host.audit_drop(&mut **tx, &group, "ac:v0:p", "r").is_err());
+            assert_eq!(host.seam(), Some("audit: the implementer"));
+            assert_eq!(host.refuse_if_ending(&group).unwrap_err().status, 501);
+            assert!(host.is_stale(&group));
+            assert_eq!(host.require_rules_active().unwrap_err().status, 501);
+            assert!(
+                host.create_introduction(
+                    b"g",
+                    "r",
+                    "i",
+                    0,
+                    0,
+                    agentconnect_core::introduction::Origin::Human
+                )
+                .is_err()
+            );
+            assert_eq!(host.inner("k", &Json::Null, &[], "agent", 0), Json::Null);
+            assert_eq!(host.msg_id(), "");
+            assert!(
+                host.enqueue_app(&mut **tx, &group, &Json::Null, "m")
+                    .is_err()
+            );
+            assert!(host.transaction(&mut |_| Ok(())).is_err());
+            assert_eq!(host.seam(), Some("audit: the implementer"), "the first one");
+            Err::<(), _>(not_ported("test"))
+        })
+        .unwrap_err();
+        assert_eq!(super::super::introductions::instance_id(&json!({})), "None");
+        assert_eq!(
+            super::super::introductions::instance_id(&json!({"instance_id": 5})),
+            "5"
+        );
+    }
+
+    /// The fork watch's host over the lent transaction: its clock, this
+    /// instance's mailbox, whether the drain is done, the members, and its
+    /// report raised through the transaction. A store failure is retried.
+    #[tokio::test]
+    async fn the_fork_watchs_host_works_over_the_lent_transaction() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let mut forks = Forks {
+                t,
+                tx: t.lend(),
+                mailbox: node.mailbox(),
+            };
+            assert_eq!(ForkHost::now(&forks), t.now_secs());
+            assert_eq!(forks.mailbox(), node.mailbox());
+            assert!(!forks.drained(), "not connected");
+            assert_ne!(forks.members(&group).unwrap().len(), 0);
+            let data = Json::Object(vec![("reason".into(), Json::String("r".into()))]);
+            forks
+                .emit(&group, "relay_misbehaviour", "c-fork", data)
+                .unwrap();
+            let _ = forks.tx();
+            Ok(())
+        })
+        .unwrap();
+        let failure = fork_failure(
+            &group,
+            &forkwatch::Error::Storage(StorageError::Backend("x".into())),
+        );
+        assert_eq!(
+            (failure.kind, failure.reason.as_str()),
+            (Kind::Transient, "StorageError")
+        );
+    }
+
+    /// What recording an event reads and writes goes through the
+    /// transaction, lent or not: who may see it, whether it is the agent's
+    /// or notified, marking it notified.
+    #[tokio::test]
+    async fn recording_reads_and_writes_through_the_transaction() {
+        use crate::emit::{HUMAN_EVENTS, Recording};
+        let (_dir, node, group) = node();
+        let data = Json::Object(Vec::new());
+        node.transact(None, |t| {
+            t.emit(None, HUMAN_EVENTS[0], Some("c-human"), &data)?;
+            t.emit(None, HUMAN_EVENTS[0], Some("c-human"), &data)?;
+            let id = "an-event";
+            Recording::add_event(t, Some(&group), "k", &data, 0, id, true, false)?;
+            assert!(Recording::agent_visible(t, id)?);
+            assert!(!Recording::event_notified(t, id)?);
+            Recording::mark_notified(t, id)?;
+            assert!(Recording::event_notified(t, id)?);
+            Recording::pulse(t);
+            assert!(!Recording::hidden_from_agent(t, None)?);
+            assert!(!Recording::hidden_from_agent(t, Some(&group))?);
+            assert!(!Recording::visible_to_restricted(t, &group)?);
+            assert_eq!(Recording::now(t), t.now_secs());
+            Recording::wake_events(t);
+            let mut tx = t.lend();
+            t.emit_with(&mut **tx, None, HUMAN_EVENTS[0], Some("c-lent"), &data)?;
+            Ok(())
+        })
+        .unwrap();
+        // Settling a message the journal has no entry for leaves nothing.
+        let settled = env(&group, "m-settle");
+        crate::receive::Finishing::settle_recorded(&node, &settled).await;
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-settle'"
+            ),
+            [vec![SqlValue::Integer(0)]]
+        );
     }
 
     /// A failure, or a body that would suspend, rolls the whole of it back:

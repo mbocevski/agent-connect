@@ -69,9 +69,13 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         cause: Option<&str>,
         data: &Json,
     ) -> Result<(), Failure> {
+        let recorder = Recorder {
+            t: self,
+            tx: &self.tx,
+        };
         let mut batch = self.batch.borrow_mut();
         self.node
-            .emit_batched(self, group_id, kind, cause, data, &mut batch)
+            .emit_batched(&recorder, group_id, kind, cause, data, &mut batch)
     }
 
     /// Wake the delivery workers once it commits.
@@ -100,24 +104,22 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         cause: Option<&str>,
         data: &Json,
     ) -> Result<(), Failure> {
-        let lent = Lent {
-            t: self,
-            tx: RefCell::new(tx),
-        };
+        let tx = RefCell::new(tx);
+        let recorder = Recorder { t: self, tx: &tx };
         let mut batch = self.batch.borrow_mut();
         self.node
-            .emit_batched(&lent, group_id, kind, cause, data, &mut batch)
+            .emit_batched(&recorder, group_id, kind, cause, data, &mut batch)
     }
 }
 
-/// The transaction while it is lent: what recording an event reads and
-/// writes goes through it.
-struct Lent<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
-    t: &'b InTx<'a, T, M>,
-    tx: RefCell<&'b mut dyn Tx>,
+/// What recording an event reads and writes, through a transaction: the
+/// node's own ([`InTx`]) or the one it lent ([`InTx::emit_with`]).
+struct Recorder<'r, 'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'r InTx<'a, T, M>,
+    tx: &'r RefCell<&'b mut dyn Tx>,
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> Lent<'_, '_, T, M> {
+impl<T: Transport + 'static, M: Timer + 'static> Recorder<'_, '_, '_, T, M> {
     fn stored<R>(
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
@@ -127,7 +129,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Lent<'_, '_, T, M> {
     }
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> Recording for Lent<'_, '_, T, M> {
+impl<T: Transport + 'static, M: Timer + 'static> Recording for Recorder<'_, '_, '_, T, M> {
     fn now(&self) -> i64 {
         self.t.now
     }
@@ -177,20 +179,26 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for Lent<'_, '_, T, M
     }
 }
 
+/// The node's own transaction records through it as a [`Recorder`] does.
 impl<T: Transport + 'static, M: Timer + 'static> Recording for InTx<'_, T, M> {
     fn now(&self) -> i64 {
         self.now
     }
 
     fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
-        let Some(group_id) = group_id else {
-            return Ok(false);
-        };
-        Ok(hidden(self.stored(|tx| flags(tx, group_id))?))
+        Recorder {
+            t: self,
+            tx: &self.tx,
+        }
+        .hidden_from_agent(group_id)
     }
 
     fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
-        Ok(restricted(self.stored(|tx| flags(tx, group_id))?))
+        Recorder {
+            t: self,
+            tx: &self.tx,
+        }
+        .visible_to_restricted(group_id)
     }
 
     fn add_event(
@@ -203,19 +211,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for InTx<'_, T, M> {
         agent: bool,
         restricted: bool,
     ) -> Result<bool, Failure> {
-        self.stored(|tx| events::add(tx, group_id, kind, data, now, event_id, agent, restricted))
+        Recorder {
+            t: self,
+            tx: &self.tx,
+        }
+        .add_event(group_id, kind, data, now, event_id, agent, restricted)
     }
 
     fn event_notified(&self, event_id: &str) -> Result<bool, Failure> {
-        self.stored(|tx| events::notified(tx, event_id))
+        Recorder {
+            t: self,
+            tx: &self.tx,
+        }
+        .event_notified(event_id)
     }
 
     fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
-        self.stored(|tx| events::agent_visible(tx, event_id))
+        Recorder {
+            t: self,
+            tx: &self.tx,
+        }
+        .agent_visible(event_id)
     }
 
     fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
-        self.stored(|tx| events::mark_notified(tx, event_id))
+        Recorder {
+            t: self,
+            tx: &self.tx,
+        }
+        .mark_notified(event_id)
     }
 
     fn wake_events(&self) {
@@ -223,7 +247,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for InTx<'_, T, M> {
     }
 
     fn pulse(&self) {
-        Recording::pulse(self.node);
+        Recorder {
+            t: self,
+            tx: &self.tx,
+        }
+        .pulse();
     }
 }
 

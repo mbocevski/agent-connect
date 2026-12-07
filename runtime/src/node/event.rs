@@ -97,3 +97,91 @@ pub fn plaintext(event: &Value) -> Vec<u8> {
         .and_then(|p| agentconnect_core::encoding::b64_decode(p, "plaintext").ok())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use agentconnect_core::GroupPolicy;
+    use agentconnect_core::rng::Rng;
+
+    use super::*;
+
+    fn member(i: u32) -> MemberInfo {
+        MemberInfo {
+            leaf_index: i,
+            identity: format!("ac:v0:m{i}"),
+            instance_id: u64::from(i),
+            mailbox_id: format!("mb-{i}"),
+            signature_key: Rng::for_test(&format!("event-member-{i}"))
+                .array::<32>()
+                .unwrap()
+                .to_vec(),
+        }
+    }
+
+    fn summary_of(policy: Option<GroupPolicy>) -> CommitSummary {
+        CommitSummary {
+            epoch: 4,
+            committer: member(0),
+            added: vec![member(1)],
+            removed: vec![member(2)],
+            left: Vec::new(),
+            policy_changed: policy.is_some(),
+            previous_policy: None,
+            policy,
+            discarded_own_pending: false,
+        }
+    }
+
+    /// A commit's, a confirmed own commit's and a removal's summary, a leave
+    /// proposal and an own echo, each in core-py's shape: members as dicts
+    /// (the signature key base64url), a policy as its JSON text, the routing
+    /// as the mailboxes added and removed.
+    #[test]
+    fn each_event_has_core_pys_shape() {
+        let policy = GroupPolicy::default_for("ac:v0:m0");
+        let text = String::from_utf8(policy.to_json().unwrap()).unwrap();
+        for (event, kind) in [
+            (Event::Commit(summary_of(Some(policy.clone()))), "commit"),
+            (
+                Event::OwnCommitConfirmed(summary_of(Some(policy.clone()))),
+                "own_commit_confirmed",
+            ),
+            (Event::Removed(summary_of(None)), "removed"),
+        ] {
+            let v = event_value(&event, true);
+            assert_eq!(v["type"], kind);
+            assert_eq!(v["epoch"], 4);
+            assert_eq!(v["replayed"], true);
+            assert_eq!(v["committer"]["mailbox_id"], "mb-0");
+            assert_eq!(
+                v["committer"]["instance_id_hex"],
+                member(0).instance_id_hex()
+            );
+            assert_eq!(
+                v["committer"]["signature_key"],
+                b64(&member(0).signature_key)
+            );
+            assert_eq!(v["added"][0]["identity"], "ac:v0:m1");
+            assert_eq!(v["routing"], json!({"add": ["mb-1"], "remove": ["mb-2"]}));
+            assert_eq!(v["previous_policy"], Value::Null);
+            let want = if kind == "removed" {
+                Value::Null
+            } else {
+                Value::String(text.clone())
+            };
+            assert_eq!(v["policy"], want);
+        }
+        let left = event_value(&Event::LeaveProposed(member(3)), false);
+        assert_eq!(left["type"], "leave_proposed");
+        assert_eq!(left["member"]["identity"], "ac:v0:m3");
+        assert_eq!(left["replayed"], false);
+        assert_eq!(
+            event_value(&Event::OwnEcho, false),
+            json!({"type": "own_echo", "replayed": false})
+        );
+        assert!(
+            plaintext(&left).is_empty(),
+            "no plaintext but an application's"
+        );
+    }
+}
