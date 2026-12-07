@@ -1,0 +1,1 @@
+- A delivery wake no longer reads and sorts every pending row of the inbox for a group: with a group the query uses the (state, group_id, seq) index for the rows after where an adapter got to.

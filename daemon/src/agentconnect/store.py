@@ -4002,19 +4002,34 @@ class Store:
         group's that can be handed over, at most ``limit`` of them (-1: all),
         with ``adapter`` only those that adapter hasn't taken yet, and only
         those after ``after`` (a ``seq``: where that adapter got to)."""
-        rows = self._all(
-            "SELECT seq, sender, msg_id, group_id, delivery, state FROM inbox "
-            "WHERE state = 'pending' AND (? IS NULL OR (group_id = ? AND delivery IS NOT NULL)) "
-            "AND seq > ? AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM inbox_acks a "
-            "WHERE a.inbox_seq = inbox.seq AND a.adapter = ?)) "
-            "ORDER BY seq LIMIT ?",
-            group_id,
-            group_id,
-            after,
-            adapter,
-            adapter,
-            limit,
-        )
+        # With a group the condition is a plain equality, so the (state, group_id,
+        # seq) index serves the range and the order: a wake reads the rows after
+        # where an adapter got to, not every pending row of every group.
+        if group_id is None:
+            rows = self._all(
+                "SELECT seq, sender, msg_id, group_id, delivery, state FROM inbox "
+                "WHERE state = 'pending' AND seq > ? "
+                "AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM inbox_acks a "
+                "WHERE a.inbox_seq = inbox.seq AND a.adapter = ?)) "
+                "ORDER BY seq LIMIT ?",
+                after,
+                adapter,
+                adapter,
+                limit,
+            )
+        else:
+            rows = self._all(
+                "SELECT seq, sender, msg_id, group_id, delivery, state FROM inbox "
+                "WHERE state = 'pending' AND group_id = ? AND delivery IS NOT NULL "
+                "AND seq > ? AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM inbox_acks a "
+                "WHERE a.inbox_seq = inbox.seq AND a.adapter = ?)) "
+                "ORDER BY seq LIMIT ?",
+                group_id,
+                after,
+                adapter,
+                adapter,
+                limit,
+            )
         return [
             InboxRow(r[0], r[1], r[2], r[3], None if r[4] is None else json.loads(r[4]), r[5])
             for r in rows
