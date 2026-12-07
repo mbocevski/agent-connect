@@ -39,6 +39,8 @@ mod events;
 mod inbound;
 mod introductions;
 mod route;
+#[cfg(test)]
+mod test_support;
 mod tier;
 mod tx;
 
@@ -342,6 +344,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.spawn_worker(spawn, "relay_link", move || {
             let link = Arc::clone(&link);
             Box::pin(async move { link.run().await })
+        });
+        // Reconnects asked for after a frame was given up, paced.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "reconnect", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.reconnect_worker().await })
         });
         // The link's frames, unless a caller took them (its own reader).
         if let Some(frames) = self.take_frames() {

@@ -45,6 +45,22 @@ pub(super) struct InboundState {
     acks: AtomicU64,
     /// The frames given up, for the node's own checks.
     given_up: AtomicU64,
+    /// A reconnect asked for after a frame was given up, and when the next
+    /// may be made ([`Node::reconnects`]).
+    reconnect: Mutex<Reconnect>,
+    /// Wakes the reconnect worker: one was asked for.
+    reconnect_wake: Notify,
+    /// The reconnects made, for the node's own checks.
+    reconnects: AtomicU64,
+}
+
+/// The pacing of the reconnects the node asks the link for after a frame is
+/// given up: a frame that keeps failing the same way is redelivered at most
+/// once per backoff, never in a loop.
+#[derive(Default)]
+struct Reconnect {
+    asked: bool,
+    backoff: Option<crate::backoff::Backoff>,
 }
 
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
@@ -58,7 +74,7 @@ pub(super) fn not_ported(owner: &str) -> Failure {
     Failure {
         kind: Kind::WaitsUnbounded,
         group_id: None,
-        reason: "not_ported".into(),
+        reason: format!("not_ported:{owner}"),
     }
 }
 
@@ -156,6 +172,42 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.inbound.delivery_wakes.load(Ordering::SeqCst)
     }
 
+    /// How many reconnects the node has asked the link for.
+    #[must_use]
+    pub fn reconnects(&self) -> u64 {
+        self.inbound.reconnects.load(Ordering::SeqCst)
+    }
+
+    /// The reconnect worker: once a reconnect was asked for (a frame given
+    /// up), it waits out the backoff, then asks the link to reconnect, so
+    /// the relay redelivers what wasn't acked. A frame handled resets the
+    /// backoff.
+    pub(super) async fn reconnect_worker(&self) {
+        loop {
+            self.inbound.reconnect_wake.notified().await;
+            let delay = {
+                let mut reconnect = lock(&self.inbound.reconnect);
+                if !std::mem::take(&mut reconnect.asked) {
+                    continue;
+                }
+                let backoff = reconnect.backoff.get_or_insert_with(|| {
+                    crate::backoff::Backoff::new(
+                        crate::backoff::Backoff::DEFAULT_BASE,
+                        crate::backoff::Backoff::DEFAULT_CAP,
+                        crate::backoff::Backoff::DEFAULT_FACTOR,
+                        super::child(&self.backoff_rng),
+                    )
+                    .expect("constant settings")
+                });
+                backoff.next_duration()
+            };
+            let until = self.clock.now() + delay;
+            self.timer.sleep_until(until).await;
+            self.inbound.reconnects.fetch_add(1, Ordering::SeqCst);
+            self.link.kick();
+        }
+    }
+
     /// How many acks the node has sent to the relay.
     #[must_use]
     pub fn acks_sent(&self) -> u64 {
@@ -202,7 +254,26 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
     fn dispatch<'a>(&'a self, frame: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
             *lock(&self.inbound.stopped) = None;
-            receive::dispatch_frame(self, frame).await
+            let dispatched = receive::dispatch_frame(self, frame).await;
+            match &dispatched {
+                // A frame handled: the next give-up reconnects without waiting.
+                Ok(()) => {
+                    if let Some(backoff) = lock(&self.inbound.reconnect).backoff.as_mut() {
+                        backoff.reset();
+                    }
+                }
+                Err(failure) => {
+                    if let Some(seam) = failure.reason.strip_prefix("not_ported:") {
+                        let kind = frame
+                            .get("env")
+                            .and_then(|e| e.get("kind"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        tracing::warn!(kind, seam, "not_ported_rollback");
+                    }
+                }
+            }
+            dispatched
         })
     }
 
@@ -250,7 +321,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
             let group = crate::log::hid_str(group_id);
             tracing::warn!(group = %group, reason, "processing_failed");
             self.inbound.given_up.fetch_add(1, Ordering::SeqCst);
-            self.link.kick();
+            // A path not ported yet fails the same way on every delivery:
+            // it waits for the next reconnect there is anyway. Any other is
+            // redelivered after a reconnect, paced ([`Node::reconnects`]).
+            if !reason.starts_with("not_ported") {
+                lock(&self.inbound.reconnect).asked = true;
+                self.inbound.reconnect_wake.notify_one();
+            }
         })
     }
 
@@ -487,5 +564,76 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(self.send_ack(msg_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use agentconnect_core::clock::FakeClock;
+
+    use super::*;
+    use crate::node::test_support::node_on;
+    use crate::platform::ManualTimer;
+
+    fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        f.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A frame that keeps failing the same way is given up again on every
+    /// redelivery: the reconnects it asks for are paced by a backoff that
+    /// doubles, so twenty give-ups a second apart make a handful of
+    /// reconnects, never one each. A path not ported yet asks for none: it
+    /// waits for the next reconnect there is anyway. A frame handled resets
+    /// the pacing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_frame_that_keeps_failing_reconnects_at_a_backoff_never_in_a_loop() {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, _) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+        let worker = node.reconnect_worker();
+        tokio::pin!(worker);
+        assert!(poll(worker.as_mut()).is_pending());
+
+        for _ in 0..20 {
+            Frames::gave_up(&node, None, "not_ported:a port").await;
+            assert!(poll(worker.as_mut()).is_pending());
+            timer.advance(Duration::from_secs(1));
+            assert!(poll(worker.as_mut()).is_pending());
+        }
+        assert_eq!(node.reconnects(), 0, "a path not ported waits");
+
+        for _ in 0..20 {
+            Frames::gave_up(&node, None, "StorageError").await;
+            assert!(poll(worker.as_mut()).is_pending());
+            timer.advance(Duration::from_secs(1));
+            assert!(poll(worker.as_mut()).is_pending());
+        }
+        let paced = node.reconnects();
+        // Waits of 0.5-1, 1-2, 2-4, 4-8 and 8-16 s fit in 20 s.
+        assert!(
+            (1..=5).contains(&paced),
+            "{paced} reconnects for 20 give-ups"
+        );
+        assert_eq!(node.given_up(), 40);
+
+        // A frame handled resets the pacing: the next give-up reconnects
+        // within the first wait again (once the asks made while it waited,
+        // coalesced into one, have run out).
+        for _ in 0..3 {
+            timer.advance(Duration::from_secs(60));
+            assert!(poll(worker.as_mut()).is_pending());
+        }
+        let before = node.reconnects();
+        let handled = json!({"t": "caught_up", "connection": 0});
+        Frames::dispatch(&node, &handled).await.unwrap();
+        Frames::gave_up(&node, None, "StorageError").await;
+        assert!(poll(worker.as_mut()).is_pending());
+        timer.advance(Duration::from_secs(1));
+        assert!(poll(worker.as_mut()).is_pending());
+        assert_eq!(node.reconnects(), before + 1);
     }
 }
