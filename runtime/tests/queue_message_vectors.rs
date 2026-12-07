@@ -424,4 +424,6 @@ impl StoreTx for NoStore {
     fn execute(&mut self, _sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
         unreachable!("the scripted policy writes no store")
     }
+
+    fn poison(&mut self) {}
 }
