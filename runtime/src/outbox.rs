@@ -80,7 +80,9 @@ pub trait Queue {
     fn stale(&self) -> Result<BTreeSet<String>, StorageError>;
 
     /// Whether the outbox holds `row` while its group `group_id` is stale
-    /// (`Freshness.holds`).
+    /// (`Freshness.holds`). An implementation maps an `Err` from
+    /// `freshness::holds` (a store failure, a corrupt policy) to `true`,
+    /// never `false`: a row whose group's freshness can't be read is held.
     fn holds(&self, row: &OutboxRow, group_id: &str) -> bool;
 }
 

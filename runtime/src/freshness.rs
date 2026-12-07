@@ -155,7 +155,7 @@ impl State {
 /// `interval` and `identities`: an error, never "no freshness", so a
 /// corrupt policy fails closed.
 pub fn settings(policy: &Value) -> Result<Option<(i64, i64)>> {
-    let Some(f) = policy.get("freshness").and_then(Value::as_object) else {
+    let Some(f) = freshness_of(policy)? else {
         return Ok(None);
     };
     if !f.contains_key("interval") {
@@ -173,13 +173,31 @@ pub fn settings(policy: &Value) -> Result<Option<(i64, i64)>> {
 /// (a policy the core wouldn't sign): an error, never "not anchored", so a
 /// corrupt policy fails closed.
 pub fn anchor_of(policy: &Value) -> Result<Option<(String, i64)>> {
-    let Some(f) = policy.get("freshness").and_then(Value::as_object) else {
+    let Some(f) = freshness_of(policy)? else {
         return Ok(None);
     };
     let Some(anchor) = f.get("anchor") else {
         return Ok(None);
     };
     Ok(Some((py_str(anchor), whole(f, "identities")?)))
+}
+
+/// A stored policy's `freshness`: `None` when it has none (absent or
+/// null), else an object with an `interval` or an `anchor`. Anything else
+/// is a corrupt policy, and an error, so it fails closed rather than read as
+/// no freshness (where the Python would read it so, the stricter answer is
+/// kept: only a corrupt stored policy differs).
+fn freshness_of(policy: &Value) -> Result<Option<&serde_json::Map<String, Value>>> {
+    let f = match policy.get("freshness") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(f)) => f,
+        Some(_) => return Err(StorageError::Backend("corrupt policy: freshness".into())),
+    };
+    if f.contains_key("interval") || f.contains_key("anchor") {
+        Ok(Some(f))
+    } else {
+        Err(StorageError::Backend("corrupt policy: freshness".into()))
+    }
 }
 
 /// A whole number of a stored `freshness` (Python's `int()` of it).
@@ -967,12 +985,16 @@ mod tests {
             json!({"freshness": {"anchor": "a", "identities": "two"}}),
             json!({"freshness": {"interval": 60}}),
             json!({"freshness": {"interval": "60", "identities": 1}}),
+            json!({"freshness": 5}),
+            json!({"freshness": []}),
+            json!({"freshness": {}}),
+            json!({"freshness": {"identities": 2}}),
         ] {
             let g = group(policy.clone());
             assert!(is_stale(&h, &g).is_err(), "{policy}");
             let body = Json::from(&json!({"epoch": 2, "at": 1_000}));
             let heard = block(on_beacon(&h, &g, "ac:v0:ann", 2, &body));
-            if policy["freshness"].get("interval").is_some() {
+            if policy["freshness"].get("anchor").is_none() {
                 assert!(heard.is_err(), "{policy}");
             } else {
                 // Anchored: no beacon of its own counts, as in the Python.

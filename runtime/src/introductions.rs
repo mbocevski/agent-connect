@@ -171,6 +171,9 @@ pub trait IntroductionsHost {
     fn refuse_if_ending(&self, group_id: &str) -> Result<(), ApiError>;
 
     /// Whether `group_id` is stale (SPEC §9.5, `Freshness.is_stale`).
+    /// An implementation maps an `Err` from `freshness::is_stale` (a store
+    /// failure, a corrupt policy) to `true`, never `false`: a group whose
+    /// freshness can't be read is stale.
     fn is_stale(&self, group_id: &str) -> bool;
 
     /// Refuse while the rules count for nothing here
