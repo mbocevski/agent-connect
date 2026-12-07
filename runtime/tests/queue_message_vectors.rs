@@ -5,6 +5,7 @@
 //! `queue_message` does over the same scripted answers. The Python side is
 //! `daemon/tests/test_send_vectors.py`.
 
+use agentconnect_runtime::platform::{Executed, Rows, SqlValue, StorageError, Tx as StoreTx};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -281,6 +282,14 @@ impl QueueHost for Host<'_> {
         "q1".into()
     }
 
+    fn lend_tx(
+        &self,
+        clear: &mut dyn FnMut(&mut dyn StoreTx) -> Result<Cleared, Stop>,
+    ) -> Result<Cleared, Stop> {
+        // The scripted policy reads no store.
+        clear(&mut NoStore)
+    }
+
     fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Json>, Stop> {
         self.call("tx".into());
         let out = f(&mut Tx(self));
@@ -402,4 +411,17 @@ fn a_store_failure_stops_the_queue() {
         Err(QueueError::Stop(Stop::Transient))
     );
     assert!(!host.calls.lock().unwrap().iter().any(|c| c == "tx"));
+}
+
+/// No store: the scripted policy reads none.
+struct NoStore;
+
+impl StoreTx for NoStore {
+    fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Rows, StorageError> {
+        unreachable!("the scripted policy reads no store")
+    }
+
+    fn execute(&mut self, _sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
+        unreachable!("the scripted policy writes no store")
+    }
 }

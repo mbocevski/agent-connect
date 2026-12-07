@@ -7,7 +7,21 @@ use agentconnect_core::clock::FakeClock;
 use serde_json::{Map, Value, json};
 
 use super::*;
+use crate::platform::{Executed, Rows, SqlValue, StorageError};
 use crate::policy::Verdict;
+
+/// No store: these policies' readers never touch one.
+struct NoTx;
+
+impl Tx for NoTx {
+    fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Rows, StorageError> {
+        unreachable!("no reader here queries the store")
+    }
+
+    fn execute(&mut self, _sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
+        unreachable!("no reader here writes the store")
+    }
+}
 
 fn outbound(group_id: &str, kind: &str, size: usize) -> Outbound {
     let Value::Object(inner) = json!({
@@ -41,7 +55,7 @@ fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safet
     Safety::new(
         Settings::default(),
         clock,
-        Box::new(move |group_id| {
+        Box::new(move |_, group_id| {
             if group_id == "broken" {
                 return Err(Stop::Transient);
             }
@@ -51,10 +65,10 @@ fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safet
                 Map::new()
             })
         }),
-        Box::new(move |group_id| {
+        Box::new(move |_, group_id| {
             (tier && group_id == "g").then(|| crate::tier::restricted_limits(None).unwrap())
         }),
-        Box::new(move |r| {
+        Box::new(move |_, r| {
             asked.lock().unwrap().push(r.group_id.to_owned());
             Some(Decision {
                 verdict: Verdict::HoldForApproval,
@@ -62,7 +76,7 @@ fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safet
             })
         }),
         // A spent tier budget in `g-spent`; the store fails in `g-broken`.
-        Box::new(|m| match m.group_id() {
+        Box::new(|_, m| match m.group_id() {
             "g-spent" => Ok(false),
             "g-broken" => Err(Stop::Transient),
             _ => Ok(true),
@@ -73,12 +87,16 @@ fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safet
 #[test]
 fn a_group_is_decided_on_its_own_settings() {
     let s = safety(json!({"max_message_bytes": 2048}), false, Arc::default());
-    let big = s.clear(&outbound("g", "a2a.message", 5000)).unwrap();
+    let big = s
+        .clear(&mut NoTx, &outbound("g", "a2a.message", 5000))
+        .unwrap();
     assert_eq!(
         (big.decision().verdict, big.decision().reason.as_str()),
         (Verdict::Drop, "too_large")
     );
-    let other = s.clear(&outbound("h", "a2a.message", 5000)).unwrap();
+    let other = s
+        .clear(&mut NoTx, &outbound("h", "a2a.message", 5000))
+        .unwrap();
     assert_eq!(other.decision().verdict, Verdict::Deliver);
     assert_eq!(other.on().group_id, "h");
 }
@@ -91,9 +109,13 @@ fn the_held_queue_is_asked_where_the_group_holds() {
         false,
         asked.clone(),
     );
-    let held = s.clear(&outbound("g", "a2a.message", 40)).unwrap();
+    let held = s
+        .clear(&mut NoTx, &outbound("g", "a2a.message", 40))
+        .unwrap();
     assert_eq!(held.decision().verdict, Verdict::HoldForApproval);
-    let free = s.clear(&outbound("h", "a2a.message", 40)).unwrap();
+    let free = s
+        .clear(&mut NoTx, &outbound("h", "a2a.message", 40))
+        .unwrap();
     assert_eq!(free.decision().verdict, Verdict::Deliver);
     assert_eq!(*asked.lock().unwrap(), ["g"]);
 }
@@ -107,7 +129,7 @@ fn every_message_counts_against_the_one_limiter() {
     );
     let verdicts: Vec<Verdict> = (0..10)
         .map(|_| {
-            s.clear(&outbound("g", "a2a.message", 40))
+            s.clear(&mut NoTx, &outbound("g", "a2a.message", 40))
                 .unwrap()
                 .decision()
                 .verdict
@@ -122,11 +144,14 @@ fn a_tier_group_is_clamped_to_its_profile() {
     let s = safety(json!({}), true, Arc::default());
     let limits = crate::tier::restricted_limits(None).unwrap();
     assert_eq!(
-        s.settings("g").unwrap(),
+        s.settings(&NoTx, "g").unwrap(),
         crate::tier::clamp_settings(&Settings::default(), &limits)
     );
-    assert_eq!(s.settings("h").unwrap(), Settings::default());
-    assert_ne!(s.settings("g").unwrap(), s.settings("h").unwrap());
+    assert_eq!(s.settings(&NoTx, "h").unwrap(), Settings::default());
+    assert_ne!(
+        s.settings(&NoTx, "g").unwrap(),
+        s.settings(&NoTx, "h").unwrap()
+    );
 }
 
 #[test]
@@ -146,7 +171,7 @@ fn the_decision_is_the_one_of_the_policy() {
             Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
         let mut limiter = RateLimiter::new(clock, MAX_KEYS);
         let want = Policy::new(&settings, &mut limiter).outbound(&m, &mut |_| None);
-        assert_eq!(s.clear(&m).unwrap().decision(), &want, "{m:?}");
+        assert_eq!(s.clear(&mut NoTx, &m).unwrap().decision(), &want, "{m:?}");
     }
 }
 
@@ -154,7 +179,8 @@ fn the_decision_is_the_one_of_the_policy() {
 fn a_store_failure_decides_nothing() {
     let s = safety(json!({}), false, Arc::default());
     assert_eq!(
-        s.clear(&outbound("broken", "a2a.message", 40)).unwrap_err(),
+        s.clear(&mut NoTx, &outbound("broken", "a2a.message", 40))
+            .unwrap_err(),
         Stop::Transient
     );
     assert!(format!("{s:?}").starts_with("Safety"));
@@ -182,7 +208,9 @@ fn a_limiter_poisoned_by_a_panic_decides_nothing() {
     .join();
     assert!(crashed.is_err());
     assert!(s.limiter.is_poisoned());
-    let refused = s.clear(&outbound("g", "a2a.message", 40)).unwrap_err();
+    let refused = s
+        .clear(&mut NoTx, &outbound("g", "a2a.message", 40))
+        .unwrap_err();
     assert_eq!(
         refused,
         Stop::Error("the rate limiter's lock is poisoned".into())
@@ -197,13 +225,17 @@ fn a_spent_budget_drops_before_the_held_queue_is_asked() {
         false,
         asked.clone(),
     );
-    let spent = s.clear(&outbound("g-spent", "a2a.message", 40)).unwrap();
+    let spent = s
+        .clear(&mut NoTx, &outbound("g-spent", "a2a.message", 40))
+        .unwrap();
     assert_eq!(
         (spent.decision().verdict, spent.decision().reason.as_str()),
         (Verdict::Drop, "tier_budget")
     );
     assert!(asked.lock().unwrap().is_empty());
-    let held = s.clear(&outbound("g", "a2a.message", 40)).unwrap();
+    let held = s
+        .clear(&mut NoTx, &outbound("g", "a2a.message", 40))
+        .unwrap();
     assert_eq!(held.decision().verdict, Verdict::HoldForApproval);
 }
 
@@ -216,7 +248,7 @@ fn a_budget_the_store_fails_to_take_holds_nothing_and_stops() {
         asked.clone(),
     );
     assert_eq!(
-        s.clear(&outbound("g-broken", "a2a.message", 40))
+        s.clear(&mut NoTx, &outbound("g-broken", "a2a.message", 40))
             .unwrap_err(),
         Stop::Transient
     );
@@ -259,10 +291,10 @@ fn counting(asked: Arc<Mutex<usize>>) -> Safety {
     Safety::new(
         Settings::default(),
         clock,
-        Box::new(|_| Ok(Map::new())),
-        Box::new(|_| None),
-        Box::new(|_| None),
-        Box::new(move |m| {
+        Box::new(|_, _| Ok(Map::new())),
+        Box::new(|_, _| None),
+        Box::new(|_, _| None),
+        Box::new(move |_, m| {
             *asked.lock().unwrap() += 1;
             Ok(m.group_id() != "g-spent")
         }),
@@ -274,7 +306,7 @@ fn a_message_claiming_it_was_admitted_is_still_budgeted() {
     let s = counting(Arc::default());
     let mut m = received("g-spent", "hi");
     m.admitted = true;
-    let d = s.inbound(&m, "d1", None, &mut || false).unwrap();
+    let d = s.inbound(&mut NoTx, &m, "d1", None, &mut || false).unwrap();
     assert_eq!(
         (d.verdict, d.reason.as_str()),
         (Verdict::Drop, "tier_budget")
@@ -286,7 +318,7 @@ fn token(s: &Safety, m: &Inbound) -> Admitted {
 }
 
 fn token_for(s: &Safety, m: &Inbound, delivery: &str) -> Admitted {
-    let Admission::Admitted(token) = s.admit(m, delivery, &mut || false).unwrap() else {
+    let Admission::Admitted(token) = s.admit(&mut NoTx, m, delivery, &mut || false).unwrap() else {
         panic!("admitted");
     };
     token
@@ -299,7 +331,13 @@ fn another_messages_admission_admits_nothing() {
     // Another group's message, spent: refused despite the token.
     let t = token(&s, &received("g", "hi"));
     let d = s
-        .inbound(&received("g-spent", "hi"), "d1", Some(t), &mut || false)
+        .inbound(
+            &mut NoTx,
+            &received("g-spent", "hi"),
+            "d1",
+            Some(t),
+            &mut || false,
+        )
         .unwrap();
     assert_eq!(
         (d.verdict, d.reason.as_str()),
@@ -307,8 +345,14 @@ fn another_messages_admission_admits_nothing() {
     );
     // The same group's, other content: budgeted again.
     let t = token(&s, &received("g", "hi"));
-    s.inbound(&received("g", "another"), "d1", Some(t), &mut || false)
-        .unwrap();
+    s.inbound(
+        &mut NoTx,
+        &received("g", "another"),
+        "d1",
+        Some(t),
+        &mut || false,
+    )
+    .unwrap();
     assert_eq!(*counted.lock().unwrap(), 4);
 }
 
@@ -324,10 +368,13 @@ fn each_delivery_of_an_identical_message_is_budgeted() {
     let mut delivered = 0;
     for n in 0..50 {
         let delivery = format!("d{n}");
-        let Admission::Admitted(t) = s.admit(&m, &delivery, &mut || false).unwrap() else {
+        let Admission::Admitted(t) = s.admit(&mut NoTx, &m, &delivery, &mut || false).unwrap()
+        else {
             continue;
         };
-        let d = s.inbound(&m, &delivery, Some(t), &mut || false).unwrap();
+        let d = s
+            .inbound(&mut NoTx, &m, &delivery, Some(t), &mut || false)
+            .unwrap();
         if d.verdict == Verdict::Deliver {
             delivered += 1;
         }
@@ -344,7 +391,8 @@ fn a_token_holds_for_its_own_delivery_only() {
     let s = counting(counted.clone());
     let m = received("g", "hi");
     let t = token_for(&s, &m, "d1");
-    s.inbound(&m, "d2", Some(t), &mut || false).unwrap();
+    s.inbound(&mut NoTx, &m, "d2", Some(t), &mut || false)
+        .unwrap();
     assert_eq!(*counted.lock().unwrap(), 2);
 }
 
@@ -354,13 +402,124 @@ fn its_own_admission_counts_a_message_once() {
     let s = counting(counted.clone());
     let m = received("g", "hi");
     let t = token(&s, &m);
-    let d = s.inbound(&m, "d1", Some(t), &mut || false).unwrap();
+    let d = s
+        .inbound(&mut NoTx, &m, "d1", Some(t), &mut || false)
+        .unwrap();
     assert_eq!(d.verdict, Verdict::Deliver);
     assert_eq!(*counted.lock().unwrap(), 1);
     // A refused one gets no token.
     assert!(matches!(
-        s.admit(&received("g-spent", "hi"), "d1", &mut || false)
+        s.admit(&mut NoTx, &received("g-spent", "hi"), "d1", &mut || false)
             .unwrap(),
         Admission::Refused(d) if d.reason == "tier_budget"
     ));
+}
+
+/// The tier budgets of a node: taken on the caller's transaction.
+struct TxBudgets<'t> {
+    tx: RefCell<&'t mut dyn Tx>,
+    now: i64,
+}
+
+impl crate::budget::BudgetHost for TxBudgets<'_> {
+    fn now(&self) -> i64 {
+        self.now
+    }
+
+    fn tier_limits(&self, group_id: &str) -> Result<Option<BTreeMap<&'static str, i64>>, Stop> {
+        Ok((group_id == "g").then(|| crate::tier::restricted_limits(None).unwrap()))
+    }
+
+    fn tier_rule(&self, group_id: &str) -> Result<String, Stop> {
+        Ok(format!("group/{group_id}"))
+    }
+
+    fn take(&self, items: &[crate::store::budgets::Item], day: i64) -> Result<bool, Stop> {
+        crate::store::budgets::take(&mut **self.tx.borrow_mut(), items, day)
+            .map_err(|e| Stop::Error(e.to_string()))
+    }
+
+    fn kv_get(&self, _key: &str) -> Result<Option<String>, Stop> {
+        unreachable!("no budget runs out here")
+    }
+
+    fn kv_set(&self, _key: &str, _value: &str) -> Result<(), Stop> {
+        unreachable!("no budget runs out here")
+    }
+
+    fn exhausted(&self, _group_id: &str, _cause: &str, _data: &Value) -> Result<(), Stop> {
+        unreachable!("no budget runs out here")
+    }
+}
+
+fn budgets_used(db: &crate::platform::MemoryStorage) -> Vec<Vec<SqlValue>> {
+    use crate::platform::Storage as _;
+    db.transaction(|tx| tx.query("SELECT key, used FROM tier_budgets ORDER BY key", &[]))
+        .unwrap()
+}
+
+#[test]
+fn a_rolled_back_message_gives_its_tier_budget_back() {
+    use crate::platform::Storage as _;
+    let db = crate::platform::MemoryStorage::new();
+    crate::store::schema::prepare(&db).unwrap();
+    let now = 1_735_689_600;
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(std::time::Duration::from_secs(
+        u64::try_from(now).unwrap(),
+    )));
+    let s = Safety::new(
+        Settings::default(),
+        clock,
+        Box::new(|_, _| Ok(Map::new())),
+        Box::new(|_, group_id| {
+            (group_id == "g").then(|| crate::tier::restricted_limits(None).unwrap())
+        }),
+        Box::new(|_, _| None),
+        Box::new(move |tx, b| {
+            crate::budget::tier_budget(
+                &TxBudgets {
+                    tx: RefCell::new(tx),
+                    now,
+                },
+                b,
+            )
+        }),
+    );
+    // Cleared in a transaction that then fails: the slot it took goes with
+    // it.
+    let rolled_back = db.transaction(|tx| {
+        let cleared = s.clear(tx, &outbound("g", "a2a.message", 40)).unwrap();
+        assert_eq!(cleared.decision().verdict, Verdict::Deliver);
+        assert_eq!(
+            tx.query("SELECT used FROM tier_budgets", &[]).unwrap(),
+            [[SqlValue::Integer(1)]],
+            "taken on the caller's transaction, visible in it"
+        );
+        Err::<(), _>(StorageError::Backend("the message's row failed".into()))
+    });
+    assert!(rolled_back.is_err());
+    assert_eq!(budgets_used(&db), Vec::<Vec<SqlValue>>::new());
+    // Committed with its message: the slot stays taken.
+    db.transaction(|tx| {
+        s.clear(tx, &outbound("g", "a2a.message", 40)).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        budgets_used(&db),
+        [[SqlValue::Text("sends/g".into()), SqlValue::Integer(1)]]
+    );
+    // The same for a received message, admitted on the caller's transaction.
+    let rolled_back = db.transaction(|tx| {
+        let admitted = s
+            .admit(tx, &received("g", "hi"), "d1", &mut || false)
+            .unwrap();
+        assert!(matches!(admitted, Admission::Admitted(_)));
+        Err::<(), _>(StorageError::Backend("the delivery failed".into()))
+    });
+    assert!(rolled_back.is_err());
+    assert_eq!(
+        budgets_used(&db),
+        [[SqlValue::Text("sends/g".into()), SqlValue::Integer(1)]]
+    );
 }
