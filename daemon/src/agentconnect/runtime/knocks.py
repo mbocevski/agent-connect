@@ -1166,7 +1166,7 @@ class KnockService:
         )
         negative, latest = history.last_negative, history.latest
         high = record.high_water
-        self._store.put_listing_seen(
+        recorded = self._store.put_listing_seen(
             {
                 "directory": listing.directory,
                 "name": listing.name,
@@ -1183,6 +1183,20 @@ class KnockService:
             keep_since=now - SEEN_RETENTION_SECS,
             now=now,
         )
+        if not recorded:
+            # One event per directory and day (its id is stable), with the
+            # directory's name only: no listing content.
+            await self._engine.emit(
+                None,
+                "listing_marks_full",
+                cause=f"listing_marks_full/{listing.directory}/{now // 86_400}",
+                directory=listing.directory,
+            )
+            msg = (
+                "this runtime keeps as many rollback marks for that directory as it allows; "
+                "a new listing from it isn't recorded or shown until older marks expire"
+            )
+            raise ApiError(409, "directory_marks_full", msg)
         return {
             "domain": domain,
             "state": state,

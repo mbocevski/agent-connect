@@ -39,7 +39,7 @@ use crate::pyjson::{self, Json};
 /// The events only the human sees, never an adapter (`HUMAN_EVENTS`): the
 /// safety policy's own, the rule set's shape, a knock until its group is
 /// the agent's, the short-code ceremony's, and where deliveries stand.
-pub const HUMAN_EVENTS: [&str; 38] = [
+pub const HUMAN_EVENTS: [&str; 39] = [
     "adapter_available",
     "adapter_unavailable",
     "auto_approved",
@@ -60,6 +60,7 @@ pub const HUMAN_EVENTS: [&str; 38] = [
     "knock_expired",
     "knock_received",
     "knock_rejected",
+    "listing_marks_full",
     "message_failed",
     "message_held",
     "owner_domain_check_failed",

@@ -19,6 +19,11 @@ use crate::platform::{SqlValue, StorageError, Tx};
 
 /// The most listings kept that no knock or group pins.
 pub const MAX_LISTINGS_SEEN: i64 = 1024;
+/// The live rollback marks (a token that could still be checked against
+/// them) one directory may make this runtime keep: past it, a new listing from
+/// that directory is refused, never evicting a live mark (that would let the
+/// directory replay an older version of its own listing).
+pub const MAX_LIVE_MARKS: i64 = 4096;
 
 /// A listing this runtime saw.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,7 +97,11 @@ pub fn seen(tx: &dyn Tx, directory: &str, name: &str) -> Result<Option<SeenRow>,
         .transpose()
 }
 
-/// Record a listing this runtime saw (`put_listing_seen`). The listings it
+/// Record a listing this runtime saw (`put_listing_seen`); `false`, and
+/// nothing written, when it is a new listing whose live rollback mark would be
+/// one more than [`MAX_LIVE_MARKS`] of its directory's (marks that nothing
+/// pins: a listing knocked on or in a group with is never refused). A listing
+/// already recorded is updated at the limit. The listings it
 /// knocked on (a knock row is kept a week after it ends) or is in a group
 /// with are kept, and so is every listing whose rollback mark could still
 /// be checked against a live token (SPEC 13.2.2: issued less than the
@@ -109,8 +118,41 @@ pub fn put_seen(
     row: &SeenRow,
     keep_since: i64,
     now: i64,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
+    put_seen_limited(tx, row, keep_since, now, MAX_LIVE_MARKS)
+}
+
+/// [`put_seen`] with the directory's limit of live marks as `live_limit`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn put_seen_limited(
+    tx: &mut dyn Tx,
+    row: &SeenRow,
+    keep_since: i64,
+    now: i64,
+    live_limit: i64,
+) -> Result<bool, StorageError> {
     let spent_at = now.saturating_sub(MAX_TOKEN_LIFETIME);
+    if row.hw_issued_at.is_some_and(|mark| mark > spent_at)
+        && seen(tx, &row.directory, &row.name)?.is_none()
+        && !pinned(tx, &row.directory, &row.name)?
+    {
+        let counted = tx.query(
+            &format!(
+                "SELECT COUNT(*) FROM listings_seen WHERE directory = ? AND hw_issued_at > ? \
+                 AND {UNPINNED}"
+            ),
+            &[t(&row.directory), SqlValue::Integer(spent_at)],
+        )?;
+        let count = counted
+            .first()
+            .map_or(Ok(0), |r| int(&r[0], "count(listings_seen)"))?;
+        if count >= live_limit {
+            return Ok(false);
+        }
+    }
     tx.execute(
         &format!(
             "INSERT OR REPLACE INTO listings_seen ({SEEN_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -143,8 +185,19 @@ pub fn put_seen(
             SqlValue::Integer(spent_at),
             SqlValue::Integer(MAX_LISTINGS_SEEN),
         ],
-    )
-    .map(drop)
+    )?;
+    Ok(true)
+}
+
+/// Whether a knock or a group's peer names this listing.
+fn pinned(tx: &dyn Tx, directory: &str, name: &str) -> Result<bool, StorageError> {
+    Ok(!tx
+        .query(
+            "SELECT 1 FROM knocks WHERE directory = ? AND name = ? UNION ALL \
+             SELECT 1 FROM listed_peers WHERE directory = ? AND name = ?",
+            &[t(directory), t(name), t(directory), t(name)],
+        )?
+        .is_empty())
 }
 
 /// A knock approval's `rule_hash` once its rule withdrew it (removed, or

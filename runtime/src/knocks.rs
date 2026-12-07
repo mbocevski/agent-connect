@@ -142,6 +142,11 @@ pub trait KnockerHost: Send + Sync {
     type Storage: Storage;
     /// The daemon database.
     fn store(&self) -> &Store<Self::Storage>;
+    /// A new listing from `directory` was refused: it already has as many
+    /// live rollback marks as this runtime keeps. The host tells the human
+    /// once for the directory and the day, with the directory's name only
+    /// (the `listing_marks_full` event).
+    fn directory_marks_full(&self, directory: &str);
     /// The time, in seconds.
     fn now(&self) -> i64;
     /// This runtime's identity (`ac:v0:...`).
@@ -231,6 +236,7 @@ fn signed(at: u64) -> i64 {
 pub struct Lookups<H> {
     host: H,
     inspected: Mutex<Vec<Checked>>,
+    live_mark_limit: i64,
 }
 
 impl<H> std::fmt::Debug for Lookups<H> {
@@ -245,7 +251,17 @@ impl<H: KnockerHost> Lookups<H> {
         Self {
             host,
             inspected: Mutex::new(Vec::new()),
+            live_mark_limit: table::MAX_LIVE_MARKS,
         }
+    }
+
+    /// These lookups, with `limit` live rollback marks a directory may make
+    /// them keep instead of [`table::MAX_LIVE_MARKS`]: for a test that fills
+    /// a directory without 4096 listings.
+    #[must_use]
+    pub fn with_live_mark_limit(mut self, limit: i64) -> Self {
+        self.live_mark_limit = limit;
+        self
     }
 
     /// The host.
@@ -430,9 +446,24 @@ impl<H: KnockerHost> Lookups<H> {
             latest: history.latest.map(|l| result_name(l.result).to_owned()),
             seen_at: now,
         };
-        self.host
-            .store()
-            .transaction(|tx| table::put_seen(tx, &row, now - SEEN_RETENTION_SECS, now))?;
+        let recorded = self.host.store().transaction(|tx| {
+            table::put_seen_limited(
+                tx,
+                &row,
+                now - SEEN_RETENTION_SECS,
+                now,
+                self.live_mark_limit,
+            )
+        })?;
+        if !recorded {
+            self.host.directory_marks_full(&p.directory);
+            return Err(api(
+                409,
+                "directory_marks_full",
+                "this runtime keeps as many rollback marks for that directory as it allows; a new \
+                 listing from it isn't recorded or shown until older marks expire",
+            ));
+        }
         Ok(json!({
             "domain": domain,
             "state": state.as_str(),

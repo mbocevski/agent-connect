@@ -325,6 +325,90 @@ def test_a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days(
     s.close()
 
 
+def _seen_limited(s: Store, directory: str, name: str, mark: int | None, limit: int) -> bool:
+    return s.put_listing_seen(
+        {"directory": directory, "name": name, "hw_issued_at": mark, "seen_at": SEEN_NOW},
+        keep_since=SEEN_KEEP_SINCE,
+        now=SEEN_NOW,
+        live_limit=limit,
+    )
+
+
+def test_a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """Live rollback marks are never pruned (a token could still be checked
+    against them), so one directory can't keep more than the limit: a new
+    listing from it is refused instead of evicting a mark, which would let
+    that directory replay an older version of its own listing."""
+    _, _, s = _store(tmp_path, rng)
+    live = SEEN_NOW - 3_600
+    for i in range(5):
+        assert _seen_limited(s, "evil.example", f"live-{i}", live, 5)
+    # The sixth new listing is refused: nothing written, nothing removed.
+    assert not _seen_limited(s, "evil.example", "one-more", live, 5)
+    assert s.listing_seen("evil.example", "one-more") is None
+    for i in range(5):
+        assert s.listing_seen("evil.example", f"live-{i}") is not None
+    # A listing it already has is updated, not refused, at the limit.
+    assert s.put_listing_seen(
+        {
+            "directory": "evil.example",
+            "name": "live-0",
+            "hw_issued_at": live + 60,
+            "seen_at": SEEN_NOW + 1,
+        },
+        keep_since=SEEN_KEEP_SINCE,
+        now=SEEN_NOW,
+        live_limit=5,
+    )
+    seen = s.listing_seen("evil.example", "live-0")
+    assert seen is not None
+    assert (seen["hw_issued_at"], seen["seen_at"]) == (live + 60, SEEN_NOW + 1)
+    # Another directory's listings are unaffected.
+    assert _seen_limited(s, "other.example", "fine", live, 5)
+    s.close()
+
+
+def test_the_limit_counts_only_live_marks_that_nothing_pins(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A listing with no mark, or one whose token can no longer be live, takes
+    nothing from the limit (it is pruned as before); and a listing the human
+    knocked on or is in a group with is never refused for it."""
+    _, _, s = _store(tmp_path, rng)
+    live, lifetime = SEEN_NOW - 3_600, 90 * 86_400
+    for i in range(3):
+        assert _seen_limited(s, "d", f"live-{i}", live, 3)
+    assert _seen_limited(s, "d", "unmarked", None, 3)
+    assert _seen_limited(s, "d", "spent", SEEN_NOW - lifetime, 3)
+    assert not _seen_limited(s, "d", "live-extra", live, 3)
+    # A knock on a listing pins it: its mark is recorded at the limit.
+    s.add_knock(
+        {
+            "knock_id": "k1",
+            "directory": "d",
+            "name": "pinned",
+            "identity": "ac:v0:alice",
+            "door_id": "door",
+            "listing": b"{}",
+            "listing_sha256": "00",
+            "owner_domain": None,
+            "owner_state": "unclaimed",
+            "display_name": "me",
+            "msg_id": "m1",
+            "ts": 100,
+            "gives_up_at": 4000,
+            "created_at": 100,
+            "status": "queued",
+        },
+        b"secret",
+    )
+    assert _seen_limited(s, "d", "pinned", live, 3)
+    assert s.listing_seen("d", "pinned") is not None
+    s.close()
+
+
 @pytest.fixture(scope="module")
 def migrated(tmp_path_factory: pytest.TempPathFactory, session_seed: int) -> tuple[bytes, bytes]:
     """A key and an empty, migrated database under it, made once: making one

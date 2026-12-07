@@ -275,6 +275,9 @@ HUMAN_EVENTS = (
             # (ADR-007 Decision 3): which domains the human trusts.
             "owner_domain_revoked",
             "owner_domain_check_failed",
+            # A directory serves more listings than this runtime keeps rollback
+            # marks for: its new listings are refused (the directory's name only).
+            "listing_marks_full",
             # Who vouched for whom (ADR-007 Decision 5): the rule set's shape.
             "introduction_received",
             "introduction_used",
