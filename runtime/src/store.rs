@@ -12,6 +12,15 @@
 //! Every table has free functions over a [`Tx`], so a path composes reads
 //! and writes in one transaction (ADR-004), and [`Store`] wraps each in a
 //! transaction of its own for a caller that needs just that one.
+//!
+//! A stored value a reader can't interpret is [`StorageError::Corrupt`],
+//! and fails what reads it rather than being retried: reading it again
+//! finds the same. That is safe only because both runtimes refuse a file
+//! at a schema version they don't know ([`schema`]). So a change that
+//! writes a value an older reader would refuse (a new state, a column's new
+//! type or JSON shape) raises the schema version, in both stores, even
+//! when no table changes: such a value must only ever meet a reader that
+//! knows it.
 
 use serde_json::Value;
 

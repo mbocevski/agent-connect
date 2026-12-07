@@ -308,7 +308,7 @@ fn an_entry_whose_message_isnt_json_fails_the_read() {
     assert!(
         matches!(
             &got,
-            Err(agentconnect_runtime::platform::StorageError::Backend(_))
+            Err(agentconnect_runtime::platform::StorageError::Corrupt(_))
         ),
         "{got:?}"
     );

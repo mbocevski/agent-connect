@@ -126,6 +126,34 @@ fn the_recording_writes_in_the_transaction_and_asks_the_engine_the_rest() {
     assert_eq!((engine.woken.get(), engine.pulsed.get()), (1, 1));
 }
 
+/// An event row the store can't read (a blob where its flag goes) fails
+/// what reads it alone: reading it again finds the same.
+#[test]
+fn an_event_row_the_store_cant_read_is_not_retried() {
+    let (_dir, store) = store();
+    let engine = Engine::default();
+    let failure = store
+        .transaction(|tx| {
+            let r = crate::emit::InTx {
+                tx: RefCell::new(tx),
+                engine: &engine,
+                now: 7,
+            };
+            r.add_event(None, "listing_published", &Json::Null, 7, "e1", true, false)
+                .unwrap();
+            r.tx.borrow_mut().execute(
+                "UPDATE events SET notified = X'01' WHERE event_id = 'e1'",
+                &[],
+            )?;
+            Ok(r.event_notified("e1").unwrap_err())
+        })
+        .unwrap();
+    assert_eq!(
+        (failure.kind, failure.reason.as_str()),
+        (Kind::Fails, "CorruptRow")
+    );
+}
+
 #[test]
 fn a_store_failure_is_retried_and_debug_shows_nothing() {
     let failure = stored(StorageError::Backend("locked".into()));
