@@ -328,9 +328,13 @@ the directory served, whatever the directory claims:
 5. that it doesn't roll back to an older listing for the name than one this
    daemon saw before (`listing_rolled_back`): a lower `seq` or an older
    token. The daemon keeps what it saw of a listing while a token it could
-   be checked against can still be valid (90 days from the newest one), and
-   while it has a knock on it or shares a group with it. Inspecting other
-   listings, on that directory or another, doesn't push it out.
+   be checked against can still be valid (up to the 90-day token lifetime,
+   from the newest one), and while it has a knock on it or shares a group
+   with it. Of the other listings it inspected, it keeps the 1024 most
+   recent of each directory, but that cap doesn't evict a mark a live token
+   could still need: evicting it would let the directory serve an older
+   listing for that name again. Inspecting other listings, on that
+   directory or another, doesn't push it out.
 
 A listing that fails 1, 2, 3 or 5 exits with code 7: the directory may be
 lying, which is different from "no answer". Nothing is built or sent before
