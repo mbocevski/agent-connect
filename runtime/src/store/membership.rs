@@ -303,12 +303,16 @@ pub const ENDED_INVITES: [&str; 3] = ["revoked", "expired", "exhausted"];
 ///
 /// [`StorageError::Backend`].
 pub fn forget_ended_invite(tx: &mut dyn Tx, invite_id: &str) -> Result<(), StorageError> {
-    tx.execute(
-        "DELETE FROM join_ledger WHERE invite_id = ?",
-        &[t(invite_id)],
-    )?;
-    tx.execute("DELETE FROM invites WHERE invite_id = ?", &[t(invite_id)])
-        .map(drop)
+    // Both or neither on the caller's transaction, even if it commits after
+    // an error.
+    super::savepoint(tx, |tx| {
+        tx.execute(
+            "DELETE FROM join_ledger WHERE invite_id = ?",
+            &[t(invite_id)],
+        )?;
+        tx.execute("DELETE FROM invites WHERE invite_id = ?", &[t(invite_id)])
+            .map(drop)
+    })
 }
 
 /// Forget a group entirely: its row, its data ([`delete_data`]) and the
