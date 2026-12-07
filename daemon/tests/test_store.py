@@ -2,14 +2,14 @@
 
 import random
 import stat
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agentconnect.runtime.engine import _own_confirmed_key
-from agentconnect.store import GroupRow, OpenConnectionError, Store
+from agentconnect.store import GroupRow, OpenConnectionError, SqlParam, Store
 
 Opener = Callable[[Path], Store]
 
@@ -592,16 +592,40 @@ def test_attempts_are_counted_per_key_and_forgotten(tmp_path: Path, opened: Open
     assert (s.attempt_count("a"), s.attempt_count("never")) == (0, 0)
 
 
-@pytest.mark.timeout(120)
+def _plans(s: Store, call: Callable[[], object]) -> list[list[str]]:
+    """The query plans of the statements ``call`` runs: what SQLite reads
+    for them (an index search or a scan, and a sort or not), which doesn't
+    depend on the time they take."""
+    seen: list[tuple[str, list[SqlParam]]] = []
+    execute = s._db.execute
+
+    def spy(sql: str, params: Sequence[SqlParam] = ()) -> Any:
+        seen.append((sql, list(params)))
+        return execute(sql, params)
+
+    s._db.execute = spy  # type: ignore[method-assign]
+    try:
+        call()
+    finally:
+        s._db.execute = execute  # type: ignore[method-assign]
+    return [
+        [str(row[3]) for row in s._db._db.query("EXPLAIN QUERY PLAN " + sql, values)]
+        for sql, values in seen
+    ]
+
+
 def test_a_wake_costs_the_same_however_much_is_pending(tmp_path: Path, opened: Opener) -> None:
     """With one adapter far behind, what a delivery wake reads (the next
     rows the healthy adapter has not taken, after the last it took, and the
-    group's pending load) doesn't grow with what is pending."""
+    group's pending load) doesn't grow with what is pending: SQLite searches
+    the (state, group_id, seq) index for the rows after ``last``, takes them
+    in its order without a sort, and the plans are the same at either size.
+    That is the plan, not a time, so it holds on a loaded machine too."""
     s = opened(tmp_path / "d.sqlite3")
     s.add_group(group())
-    cost = {}
+    plans = {}
     seq = 0
-    for n in (1000, 16000):
+    for n in (100, 3000):
         with s.tx():
             while seq < n:
                 seq += 1
@@ -610,15 +634,87 @@ def test_a_wake_costs_the_same_however_much_is_pending(tmp_path: Path, opened: O
         for row in s.pending_deliveries("g1"):
             s.mark_delivered(row.seq, "a2a", ["a2a", "webhook"])
             last = row.seq
-        best = float("inf")
-        for _ in range(5):
-            start = time.perf_counter()
+
+        def wake(last: int = last) -> None:
             assert s.pending_deliveries("g1", limit=100, adapter="a2a", after=last) == []
-            assert s.pending_load("g1") == (s.pending_load("g1")[0], 5)
-            best = min(best, time.perf_counter() - start)
-        cost[n] = best
+            assert s.pending_load("g1")[1] == 5
+
+        plans[n] = _plans(s, wake)
     assert s.pending_load("g1")[0] > 0
-    assert cost[16000] < 0.005, cost
+    assert plans[100] == plans[3000]
+    rows_query = plans[3000][0]
+    assert any(
+        "USING INDEX inbox_pending (state=? AND group_id=? AND seq>?)" in d for d in rows_query
+    ), rows_query
+    assert not any("TEMP B-TREE" in d or d.startswith("SCAN inbox") for d in rows_query), rows_query
+    for plan in plans[3000][1:]:
+        assert not any(d.startswith("SCAN") for d in plan), plan
+
+
+# The query pending_deliveries ran before it was split by whether a group is
+# given: the reference the new one has to agree with, row for row.
+_OLD_PENDING_DELIVERIES = (
+    "SELECT seq, sender, msg_id, group_id, delivery, state FROM inbox "
+    "WHERE state = 'pending' AND (? IS NULL OR (group_id = ? AND delivery IS NOT NULL)) "
+    "AND seq > ? AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM inbox_acks a "
+    "WHERE a.inbox_seq = inbox.seq AND a.adapter = ?)) "
+    "ORDER BY seq LIMIT ?"
+)
+
+
+def test_pending_deliveries_returns_the_rows_the_old_query_did(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """Every way of asking (a group, a group with none, no group; an adapter
+    or none; from a seq; with a limit) gets exactly the rows the old single
+    query gave, over rows of every state, group, delivery and adapter ack."""
+    s = opened(tmp_path / "d.sqlite3")
+    for gid in ("g1", "g2"):
+        s.add_group(group(gid))
+    seqs = []
+    for n, (gid, state, has_delivery) in enumerate(
+        (g, st, d)
+        for g in ("g1", "g2", None)
+        for st in ("pending", "done", "dropped")
+        for d in (True, False)
+        for _ in range(2)
+    ):
+        s.record_inbox(
+            "ac:v0:bob",
+            f"m{n}",
+            gid,
+            state,
+            5,
+            delivery={"x": n} if has_delivery else None,
+        )
+        seqs.append(n + 1)
+    # Some pending rows taken by one adapter, some by the other, some by both.
+    taken = [r for r in s.pending_deliveries() if r.group_id is not None]
+    for i, row in enumerate(taken):
+        if i % 3 != 2:
+            s.mark_delivered(row.seq, "a2a", ["a2a", "webhook"])
+        if i % 3 != 0:
+            s.mark_delivered(row.seq, "webhook", ["a2a", "webhook", "extra"])
+    asked = 0
+    for group_id in ("g1", "g2", "nobody", None):
+        for adapter in (None, "a2a", "webhook", "extra"):
+            for after in (0, seqs[3], seqs[-1], seqs[-1] + 10):
+                for limit in (-1, 0, 1, 3, 100):
+                    got = s.pending_deliveries(group_id, limit, adapter=adapter, after=after)
+                    want = s._all(
+                        _OLD_PENDING_DELIVERIES, group_id, group_id, after, adapter, adapter, limit
+                    )
+                    assert [(r.seq, r.sender, r.msg_id, r.group_id, r.state) for r in got] == [
+                        (w[0], w[1], w[2], w[3], w[5]) for w in want
+                    ], (group_id, adapter, after, limit)
+                    asked += 1
+    assert asked == 4 * 4 * 4 * 5
+    # The data isn't trivially empty, and an adapter's acks do hide rows.
+    every = s.pending_deliveries("g1")
+    assert every
+    assert len(s.pending_deliveries("g1", adapter="a2a")) < len(every)
+    assert s.pending_deliveries("g1", adapter="extra") == every
+    assert s.pending_deliveries(None)
 
 
 def test_the_purge_keeps_a_human_revoke_while_its_group_is_known(
