@@ -105,6 +105,7 @@ pub mod schemas;
 pub mod send;
 pub mod settle;
 pub mod store;
+pub mod succession;
 pub mod tier;
 pub mod tokens;
 pub mod trust;

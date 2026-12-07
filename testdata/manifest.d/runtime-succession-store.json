@@ -1,0 +1,4 @@
+{
+  "description": "The Python store's calls on the succession_votes table (agentconnect.store, ADR-008), call by call on a copy of testdata/data-dir/daemon.sqlite3: put_succession_vote (replacing a voter's earlier vote about the same owner), succession_votes, delete_succession_vote, purge_succession_votes and next_succession_expiry, with what each answered and the table as stored now and then. Written by scripts/gen_succession_vectors.py and recomputed by daemon/tests/test_succession_vectors.py; the Rust runtime replays it (runtime/tests/succession_store_vectors.rs).",
+  "suites": ["rust", "python"]
+}
