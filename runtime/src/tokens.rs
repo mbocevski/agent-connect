@@ -385,4 +385,54 @@ mod tests {
             assert!(!same(&digest.0, &other), "byte {i}");
         }
     }
+
+    /// A token file that can't be read is an I/O error naming why, never a
+    /// token: the data directory missing, a token that isn't text, a token
+    /// path that is a directory, and a path through a file.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_token_that_cant_be_read_is_an_io_error() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        assert!(matches!(Tokens::load(&gone), Err(TokenError::Io(_))));
+
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let private = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let binary = dir.path().join("binary");
+        std::fs::write(&binary, [0xff, 0xfe]).unwrap();
+        private(&binary, 0o600);
+        match load_token(&binary, me) {
+            Err(TokenError::Io(why)) => assert_eq!(why, "binary is not text"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        private(&folder, 0o700);
+        assert!(matches!(load_token(&folder, me), Err(TokenError::Io(_))));
+
+        let through = binary.join("token");
+        assert!(matches!(load_token(&through, me), Err(TokenError::Io(_))));
+    }
+
+    /// A token that can't be put in place leaves no stray file beside it.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_token_that_cant_be_put_in_place_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory that isn't empty can't be renamed over.
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("inside"), b"x").unwrap();
+        assert!(write_private(&taken, b"token").is_err());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["taken"]);
+    }
 }
