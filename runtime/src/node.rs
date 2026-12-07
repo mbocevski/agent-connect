@@ -30,7 +30,9 @@ use crate::platform::{
 use crate::relay::{
     FRAME_QUEUE, FRAME_QUEUE_BYTES, FrameReceiver, RelayError, RelayLink, frame_channel,
 };
+use crate::tokens::{TokenError, Tokens};
 
+pub mod api;
 mod apply;
 mod event;
 mod events;
@@ -96,6 +98,9 @@ pub enum NodeError {
     /// The randomness.
     #[error("no randomness: {0}")]
     Rng(String),
+    /// The local API's token files.
+    #[error(transparent)]
+    Tokens(#[from] TokenError),
 }
 
 /// A data directory's open databases, and its lock: the lock is released
@@ -158,6 +163,7 @@ pub struct Node<T: Transport, M: Timer> {
     events: events::EventsState,
     /// The received introductions' rates (`Introductions`).
     introductions: Mutex<crate::introductions::Introductions>,
+    tokens: Tokens,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -227,6 +233,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let instance = load_instance(keys, &identity, options.testing, clock.as_ref())?;
         let dir: &Path = &config.data_dir;
         load_db_key(keys, &[&dir.join(MLS_DB), &dir.join(DAEMON_DB)])?;
+        // Before the databases: a refused token file releases the lock as a
+        // failed database does.
+        let tokens = Tokens::load(dir)?;
         let DataDir { mls, daemon } = DataDir::open(dir, keys)?;
         // The client gets its own copy of the instance, from its secret, as
         // the Python's `open_core_client` makes it.
@@ -279,6 +288,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             inbound: inbound::InboundState::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             introductions: Mutex::new(crate::introductions::Introductions::new()),
+            tokens,
         })
     }
 
