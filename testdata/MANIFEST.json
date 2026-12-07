@@ -182,6 +182,7 @@
     },
     "runtime-outbox.json": {
       "description": "The Python store's outbox calls (agentconnect.store: enqueue, update_outbox, next_outbox, outbox_lanes, outbox_row, outbox, outbox_state_of, fail_queued_add, knock_add_built, drop_queued_sas, queued_removals) on a copy of testdata/data-dir/daemon.sqlite3: scripted calls for the rarer answers (built and unbuilt Adds, ceremony messages dropped, lanes named by every JSON type, answered payloads scrubbed to each id they may keep), then a seeded random order; each call's arguments (a payload as its JSON text) and answer, or that it raised, and every 50 calls the outbox rows as stored. Written by scripts/gen_send_vectors.py and recomputed by daemon/tests/test_send_vectors.py; the Rust store replays it (runtime/tests/outbox_vectors.rs).",
+      "generated_by": ["scripts/gen_send_vectors.py"],
       "suites": ["rust", "python"]
     },
     "runtime-owner-domains.json": {

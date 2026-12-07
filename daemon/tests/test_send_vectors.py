@@ -1,25 +1,15 @@
-"""Contract vectors ``testdata/runtime-outbox.json``,
-``testdata/runtime-outbox-schedule.json``,
-``testdata/runtime-send-app.json``, ``testdata/runtime-send-commit.json``,
-``testdata/runtime-send-frame.json``, ``testdata/runtime-outbox-worker.json``
-and ``testdata/runtime-queue-message.json``: what the Python runtime's send
-path answers for a set of inputs, which the Rust runtime must answer too
-(``runtime/tests/outbox_vectors.rs``,
-``runtime/tests/outbox_schedule_vectors.rs``,
-``runtime/tests/send_app_vectors.rs``,
-``runtime/tests/send_commit_vectors.rs``,
-``runtime/tests/send_frame_vectors.rs``,
-``runtime/tests/outbox_worker_vectors.rs``,
-``runtime/tests/queue_message_vectors.rs``, ADR-011). This test recomputes
-every answer from the Python modules, so the files can't drift from them:
-after a change to the store's outbox, the engine's outbox scheduling, how
-it seals and sends an application message, builds, sends and confirms a
-commit, sends a frame, runs the outbox worker's turns, or queues a message,
-run ``scripts/gen_send_vectors.py``."""
+"""Contract vectors of the send path: every file ``scripts/gen_send_vectors.py``
+writes, which ``scripts/send_vector_names.py`` lists and whose entries in
+``testdata/`` say ``generated_by`` the script, each with the Rust test that
+checks it. This test recomputes every answer from the Python modules, so the
+files can't drift from them: after a change to the store's outbox or to how the
+engine schedules, seals, sends or queues what it sends, run
+``scripts/gen_send_vectors.py``."""
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -39,3 +29,35 @@ def test_the_send_vectors_are_what_the_python_answers() -> None:
     for path, text in gen.outputs().items():
         committed = path.read_text(encoding="utf-8")
         assert committed == text, f"{path.name} is stale: run scripts/gen_send_vectors.py"
+
+
+def _names() -> set[str]:
+    spec = importlib.util.spec_from_file_location(
+        "send_vector_names", ROOT / "scripts" / "send_vector_names.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return set(module.output_names(ROOT / "scripts"))
+
+
+def _declared() -> set[str]:
+    """The files whose manifest entry or sidecar says this generator writes them."""
+    testdata = ROOT / "testdata"
+    entries = json.loads((testdata / "MANIFEST.json").read_text(encoding="utf-8"))["files"]
+    for sidecar in (testdata / "manifest.d").glob("*.json"):
+        entries[sidecar.name] = json.loads(sidecar.read_text(encoding="utf-8"))
+    return {
+        name
+        for name, entry in entries.items()
+        if entry.get("generated_by", [""])[0] == "scripts/gen_send_vectors.py"
+    }
+
+
+def test_the_generator_writes_the_files_the_manifest_says_it_does() -> None:
+    """A file one side lists and the other doesn't is one no test reads: the
+    generator's files, the list ``check_manifest`` asks for and the entries that
+    name the generator are the same."""
+    written = {path.name for path in gen.outputs()}
+    assert written == _names() == _declared()
