@@ -599,7 +599,8 @@ pub fn transcript_bytes(tx: &dyn Tx, group_id: Option<&str>) -> Result<i64, Stor
         .map_or(Ok(0), |row| int(&row[0], "transcript_bytes.bytes"))
 }
 
-/// Keep one transcript entry, and trim (`transcript_add`): its sender keeps
+/// Keep one transcript entry, and trim (`transcript_add`), all or nothing:
+/// its sender keeps
 /// its newest `keep.sender_rows` in the group, the group its newest
 /// `keep.rows` and `keep.group_bytes`, and over `keep.total_bytes` for all
 /// groups the group holding the most gives way first, oldest entries first:
@@ -611,6 +612,15 @@ pub fn transcript_bytes(tx: &dyn Tx, group_id: Option<&str>) -> Result<i64, Stor
 ///
 /// [`StorageError::Backend`].
 pub fn transcript_add(
+    tx: &mut dyn Tx,
+    row: &TranscriptRow<'_>,
+    keep: TranscriptKeep,
+) -> Result<(), StorageError> {
+    super::savepoint(tx, |tx| add_and_trim(tx, row, keep))
+}
+
+/// [`transcript_add`]'s writes, in its savepoint.
+fn add_and_trim(
     tx: &mut dyn Tx,
     row: &TranscriptRow<'_>,
     keep: TranscriptKeep,
