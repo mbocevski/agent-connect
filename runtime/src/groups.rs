@@ -1000,6 +1000,37 @@ pub fn refuse_if_ending(
     Ok(group)
 }
 
+/// SPEC 10.3's trip (`_loop_guard`): a received message's hop past the
+/// group's `max_turns` when the agent wasn't triggered pauses the group
+/// once. The data of the human's `loop_guard` event, or `None` when the
+/// group is paused already. The caller raises the event and queues the
+/// group's internal `control.pause` (reason `loop_guard`, replying to
+/// `msg_id`), a refusal of which it lets pass.
+///
+/// # Errors
+///
+/// The store's.
+pub fn loop_guard(
+    tx: &mut dyn crate::platform::Tx,
+    group_id: &str,
+    msg_id: &str,
+    sender: &str,
+    hop: i64,
+    max_turns: u64,
+) -> Result<Option<Json>, crate::platform::StorageError> {
+    let key = format!("loop_paused/{group_id}");
+    if crate::store::kv::get(&*tx, &key)?.as_deref() == Some("1") {
+        return Ok(None);
+    }
+    crate::store::kv::set(tx, &key, "1")?;
+    Ok(Some(object(vec![
+        ("msg_id", Json::String(msg_id.to_owned())),
+        ("sender", Json::String(sender.to_owned())),
+        ("hop", Json::Number(hop.into())),
+        ("max_agent_turns", Json::Number(max_turns.into())),
+    ])))
+}
+
 /// A human `control.resume`, sent or received, starts the loop guard again
 /// (`_reset_loop_guard`, SPEC 10.3): all three keys or none.
 ///

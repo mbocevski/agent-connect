@@ -248,3 +248,29 @@ fn nothing_is_sent_to_a_group_gone_or_with_its_connections_ending() {
         })
         .unwrap();
 }
+
+#[test]
+fn the_loop_guard_trips_once_until_resumed() {
+    use agentconnect_runtime::groups::loop_guard;
+    use agentconnect_runtime::pyjson;
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            let tripped = loop_guard(tx, GROUP, "m1", "ac:v0:bob", 21, 20)?.unwrap();
+            assert_eq!(
+                pyjson::dumps(&tripped),
+                r#"{"msg_id": "m1", "sender": "ac:v0:bob", "hop": 21, "max_agent_turns": 20}"#
+            );
+            assert_eq!(
+                kv::get(&*tx, &format!("loop_paused/{GROUP}"))?.as_deref(),
+                Some("1")
+            );
+            // Paused already: not again.
+            assert!(loop_guard(tx, GROUP, "m2", "ac:v0:bob", 22, 20)?.is_none());
+            // Until a human control.resume starts it again.
+            reset_loop_guard(tx, GROUP)?;
+            assert!(loop_guard(tx, GROUP, "m3", "ac:v0:bob", 23, 20)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+}
