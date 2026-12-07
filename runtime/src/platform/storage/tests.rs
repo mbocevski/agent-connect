@@ -200,7 +200,7 @@ fn it_opens_only_an_existing_file_under_its_key() {
     );
     // A cleartext SQLite file is no encrypted database.
     let plain = dir.path().join("plain.sqlite3");
-    rusqlite::Connection::open(&plain)
+    agentconnect_core::db::open_connection(&plain, rusqlite::OpenFlags::default())
         .unwrap()
         .execute_batch("CREATE TABLE x (y)")
         .unwrap();
@@ -317,7 +317,7 @@ fn open_in_a_vfs_opens_only_an_existing_file_under_its_key() {
         Some(StorageError::WrongKey)
     );
     let plain = dir.path().join("plain.sqlite3");
-    rusqlite::Connection::open(&plain)
+    agentconnect_core::db::open_connection(&plain, rusqlite::OpenFlags::default())
         .unwrap()
         .execute_batch("CREATE TABLE x (y)")
         .unwrap();
@@ -380,7 +380,7 @@ fn busy_timeout(conn: &Connection) -> i64 {
 /// once.
 #[test]
 fn without_waiting_restores_the_busy_timeout_however_it_ends() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = agentconnect_core::db::open_memory().unwrap();
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .unwrap();
     let seen = without_waiting(&conn, |c| {

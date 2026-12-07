@@ -1,0 +1,1 @@
+- Opening the first database from several threads at once no longer fails now and then with SQLCipher's "PRAGMA key requires a key of one or more characters" for a good key: SQLCipher's own set-up now finishes in one thread before another opens a connection.

@@ -35,7 +35,10 @@ ANY_OPEN = re.compile(
 #: What would open a connection out of ``ANY_OPEN``'s sight.
 HIDDEN = re.compile(r"\brusqlite::[^;]*\bConnection as (?!_)|\bsqlite3_open")
 FUNCTION = re.compile(r"\n[ \t]*(?:pub(?:\([^)]*\))? )?(?:const )?(?:async )?(?:unsafe )?fn ")
-CALL = "init_sqlite();"
+#: What must come before a connection opens: the core's helpers call
+#: ``init_sqlite()``; the relay's openers take the answer of
+#: ``init_sqlite_checked()`` as ``ready`` and refuse on an error.
+CALLS = ("init_sqlite();", "ready.map_err(")
 
 
 def _production(path: Path) -> str:
@@ -72,8 +75,28 @@ def test_init_sqlite_sets_openssl_up_without_its_exit_cleanup() -> None:
         'feature = "sqlite",',
         'not(all(target_family = "wasm", target_os = "unknown"))',
         "))]",
+        "{",
         "openssl_sys::init();",
+        "let _ = first_open(&FIRST_OPEN, Connection::open_in_memory);",
+        "}",
     ]
+
+
+def test_init_sqlite_finishes_sqlcipher_initialisation_before_any_thread_opens() -> None:
+    """SQLite marks itself initialised before SQLCipher's own initialisation
+    ran, so a second thread opening a connection meanwhile gets SQLCipher's
+    "PRAGMA key requires a key of one or more characters" for a good key
+    (result code 1). ``init_sqlite`` runs the first open to its end under a
+    ``Once`` that every other thread waits for. Only a run of many starts
+    under load shows the fault, so this checks the code is there."""
+    body = _sources()[HELPERS].split("pub fn init_sqlite() {\n", 1)[1].split("\n}\n", 1)[0]
+    assert "first_open(&FIRST_OPEN, Connection::open_in_memory)" in body
+    assert body.index("openssl_sys::init()") < body.index("first_open(")
+    # And the outcome is recorded, so a failure there is every later open's.
+    assert "OnceLock" in _sources()[HELPERS]
+    for helper in ("open_connection", "open_connection_in", "open_memory"):
+        fn = _sources()[HELPERS].split(f"pub fn {helper}(", 1)[1].split("\n}\n", 1)[0]
+        assert "initialised()?;" in fn, helper
 
 
 def _code(text: str) -> str:
@@ -89,12 +112,40 @@ def test_every_path_that_opens_a_connection_sets_openssl_up_first() -> None:
             if found is None or body.lstrip().startswith(("//", "use ")):
                 continue
             name = f"{rel}: {body.split('(', 1)[0].strip()}"
+            if name == f"{HELPERS}: init_sqlite":
+                # The function that does the setting up: its own open comes
+                # after OpenSSL's set-up, which the test above pins.
+                continue
             opening.append(name)
-            if CALL not in body[: found.start()]:
+            if not any(call in body[: found.start()] for call in CALLS):
                 missing.append(name)
     # The helpers, the relay's store and its backup.
     assert len(opening) >= 4, opening
     assert missing == [], f"call agentconnect_core::db::init_sqlite() before connecting: {missing}"
+
+
+def test_the_relay_passes_its_openers_the_checked_answer() -> None:
+    """``init_sqlite`` throws the first open's result away, so a relay that
+    called it would open its pools on an SQLite that failed to initialise."""
+    for rel in ("relay/src/sqlite.rs", "relay/src/backup.rs"):
+        code = _code(_production(ROOT / rel))
+        assert "agentconnect_core::db::init_sqlite_checked()" in code, rel
+        assert "agentconnect_core::db::init_sqlite();" not in code, rel
+
+
+def test_test_code_opens_connections_through_the_helpers_too() -> None:
+    """A test that opens a raw connection can be the first in its process and
+    race SQLCipher's one-time set-up against the tests that went through
+    `init_sqlite`: the flake it closes comes back in CI."""
+    offenders = []
+    for top in SOURCES:
+        for path in sorted((ROOT / top.rsplit("/", 1)[0]).rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel == HELPERS or "target" in path.parts or "fuzz" in path.parts:
+                continue
+            if OPEN.search(_code(path.read_text(encoding="utf-8"))):
+                offenders.append(rel)
+    assert offenders == [], f"open the connection with agentconnect_core::db's helpers: {offenders}"
 
 
 def test_nothing_opens_a_connection_another_way() -> None:

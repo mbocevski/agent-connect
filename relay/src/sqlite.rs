@@ -98,8 +98,15 @@ impl SqliteStore {
     pub async fn open(spec: &str) -> StoreResult<Self> {
         // Before the first connection: a build whose SQLite is SQLCipher
         // (the tests, with the core's `sqlite`) runs it on OpenSSL, whose
-        // exit-time cleanup must stay off (`init_sqlite` says why).
-        agentconnect_core::db::init_sqlite();
+        // exit-time cleanup must stay off (`init_sqlite` says why), and
+        // whose first open must have worked.
+        Self::open_when(spec, agentconnect_core::db::init_sqlite_checked()).await
+    }
+
+    /// [`Self::open`] after SQLite's own set-up gave `ready`: an error
+    /// there is the relay's, and no pool opens on it.
+    async fn open_when(spec: &str, ready: Result<(), String>) -> StoreResult<Self> {
+        ready.map_err(|why| StoreError(format!("SQLite could not initialise: {why}")))?;
         let opts = if spec.starts_with("sqlite:") {
             SqliteConnectOptions::from_str(spec)?
         } else {
@@ -1740,6 +1747,26 @@ impl Store for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_sqlite_set_up_refuses_the_store_before_any_pool_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("relay.db");
+        let Err(err) =
+            SqliteStore::open_when(db.to_str().unwrap(), Err("result code 1".to_owned())).await
+        else {
+            panic!("a failed set-up is refused");
+        };
+        assert!(err.to_string().contains("could not initialise"), "{err}");
+        assert!(err.to_string().contains("result code 1"), "{err}");
+        // No pool opened, so the file was never created.
+        assert!(!db.exists());
+        // The same store opens once the set-up is good.
+        SqliteStore::open_when(db.to_str().unwrap(), Ok(()))
+            .await
+            .unwrap();
+        assert!(db.exists());
+    }
 
     #[test]
     fn a_purge_batch_is_bounded_by_bytes_and_never_empty() {

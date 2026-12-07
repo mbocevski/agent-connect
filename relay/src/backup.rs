@@ -199,7 +199,12 @@ async fn copy_and_place(
     let copy_text = copy
         .to_str()
         .ok_or_else(|| "the backup path must be valid UTF-8".to_owned())?;
-    vacuum_into(source, copy_text).await?;
+    vacuum_into(
+        source,
+        copy_text,
+        agentconnect_core::db::init_sqlite_checked(),
+    )
+    .await?;
     still_the_same(parent, parent_id)?;
     place(copy, target)?;
     std::fs::metadata(target)
@@ -266,9 +271,14 @@ fn exists(target: &Path) -> String {
     format!("{} exists; back up to a new path", target.display())
 }
 
-async fn vacuum_into(source: &Path, copy: &str) -> Result<(), String> {
-    // As the store before its first connection (`init_sqlite` says why).
-    agentconnect_core::db::init_sqlite();
+async fn vacuum_into(
+    source: &Path,
+    copy: &str,
+    // As the store before its first connection (`init_sqlite` says why): the
+    // set-up's answer, and no connection opens on an error.
+    ready: Result<(), String>,
+) -> Result<(), String> {
+    ready.map_err(|why| format!("SQLite could not initialise: {why}"))?;
     let mut conn = SqliteConnectOptions::new()
         .filename(source)
         .read_only(true)
@@ -290,6 +300,23 @@ async fn vacuum_into(source: &Path, copy: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_sqlite_set_up_refuses_the_backup_before_it_opens_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy.db");
+        let err = vacuum_into(
+            &dir.path().join("missing.db"),
+            copy.to_str().unwrap(),
+            Err("result code 1".to_owned()),
+        )
+        .await
+        .unwrap_err();
+        // The set-up's error, not "cannot open": nothing was opened.
+        assert!(err.contains("could not initialise"), "{err}");
+        assert!(!err.contains("cannot open"), "{err}");
+        assert!(!copy.exists());
+    }
 
     #[test]
     fn placing_never_replaces_or_follows_what_is_at_the_target() {
