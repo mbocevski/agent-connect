@@ -72,6 +72,12 @@ pub trait Tx {
     ///
     /// [`StorageError::Backend`].
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<Executed, StorageError>;
+
+    /// Nothing this transaction wrote may be kept: its commit fails, with
+    /// [`StorageError::Aborted`], and it rolls back. For a step inside it
+    /// whose writes couldn't be undone ([`crate::store::savepoint`]). A
+    /// wrapper passes it on to the transaction it wraps.
+    fn poison(&mut self);
 }
 
 /// Where the runtime keeps its records. The processing journal (ADR-004)
@@ -95,6 +101,9 @@ pub trait Storage: Send + Sync {
     ) -> Result<R, StorageError>;
 }
 
+/// Why a poisoned transaction ([`Tx::poison`]) didn't commit.
+pub const POISONED: &str = "a step's writes couldn't be rolled back, so nothing is kept";
+
 /// One SQLite connection behind a lock: what both implementations are.
 #[cfg(feature = "sqlite")]
 struct Sql {
@@ -102,12 +111,16 @@ struct Sql {
 }
 
 #[cfg(feature = "sqlite")]
-struct SqlTx<'c>(&'c rusqlite::Transaction<'c>);
+struct SqlTx<'c> {
+    tx: &'c rusqlite::Transaction<'c>,
+    /// A step's writes couldn't be undone: the transaction won't commit.
+    poisoned: bool,
+}
 
 #[cfg(feature = "sqlite")]
 impl Tx for SqlTx<'_> {
     fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, StorageError> {
-        let mut stmt = self.0.prepare_cached(sql).map_err(backend)?;
+        let mut stmt = self.tx.prepare_cached(sql).map_err(backend)?;
         let width = stmt.column_count();
         let mut rows = stmt.query(params_from_iter(params)).map_err(backend)?;
         let mut out = Vec::new();
@@ -123,13 +136,17 @@ impl Tx for SqlTx<'_> {
     }
 
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<Executed, StorageError> {
-        let mut stmt = self.0.prepare_cached(sql).map_err(backend)?;
+        let mut stmt = self.tx.prepare_cached(sql).map_err(backend)?;
         let mut rows = stmt.query(params_from_iter(params)).map_err(backend)?;
         while rows.next().map_err(backend)?.is_some() {}
         Ok(Executed {
-            changes: self.0.changes(),
-            last_insert_rowid: self.0.last_insert_rowid(),
+            changes: self.tx.changes(),
+            last_insert_rowid: self.tx.last_insert_rowid(),
         })
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
     }
 }
 
@@ -159,7 +176,15 @@ impl Sql {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(backend)?;
-        let out = f(&mut SqlTx(&tx))?;
+        let mut sql_tx = SqlTx {
+            tx: &tx,
+            poisoned: false,
+        };
+        let out = f(&mut sql_tx)?;
+        if sql_tx.poisoned {
+            // Dropped: it rolls back.
+            return Err(StorageError::Aborted(POISONED.into()));
+        }
         tx.commit().map_err(backend)?;
         Ok(out)
     }
