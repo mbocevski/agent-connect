@@ -225,12 +225,29 @@ fn it_needs_the_files_and_the_key() {
         Err(StorageError::Backend(m)) if m.contains("missing from the keystore")
     ));
 
-    let (dir, keys) = fixture();
-    keys.put(DB_KEY, b"short").unwrap();
-    assert!(matches!(
-        DataDir::open(dir.path(), &keys),
-        Err(StorageError::Backend(_))
-    ));
+    // A key that isn't 32 bytes, an empty one included, is refused with a
+    // clear error before SQLCipher sees it, and no file is touched.
+    for bad in [&b""[..], b"short", &[7u8; 31], &[7u8; 33]] {
+        let (dir, keys) = fixture();
+        let before: Vec<Vec<u8>> = [MLS_DB, DAEMON_DB]
+            .iter()
+            .map(|name| std::fs::read(dir.path().join(name)).unwrap())
+            .collect();
+        keys.put(DB_KEY, bad).unwrap();
+        assert!(
+            matches!(
+                DataDir::open(dir.path(), &keys),
+                Err(StorageError::Backend(m)) if m.contains("32 bytes")
+            ),
+            "{} bytes",
+            bad.len()
+        );
+        let after: Vec<Vec<u8>> = [MLS_DB, DAEMON_DB]
+            .iter()
+            .map(|name| std::fs::read(dir.path().join(name)).unwrap())
+            .collect();
+        assert_eq!(before, after, "{} bytes", bad.len());
+    }
 
     // A missing file is made, as the Python runtime makes it.
     for name in [MLS_DB, DAEMON_DB] {

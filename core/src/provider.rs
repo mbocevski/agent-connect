@@ -954,12 +954,33 @@ fn apply_key(conn: &Connection, key: &DbKey) -> Result<()> {
     if cipher.is_none_or(|v| v.is_empty()) {
         return Err(Error::Internal("SQLite build without SQLCipher"));
     }
-    conn.execute_batch(&key.pragma("key")).map_err(storage)?;
+    conn.execute_batch(&key.pragma("key"))
+        .map_err(key_setup_failed)?;
     conn.query_row("SELECT count(*) FROM sqlite_master", (), |r| {
         r.get::<_, i64>(0)
     })
     .map_err(keyed_err)?;
     Ok(())
+}
+
+/// What a failed `PRAGMA key` says, with the result code SQLCipher gave.
+///
+/// The key is always 32 bytes here ([`DbKey`]), so it is never empty. But
+/// SQLCipher answers every failure of its key setup (its own set-up not
+/// finished, an allocation or an OpenSSL context that failed) with the one
+/// message "PRAGMA key requires a key of one or more characters", which
+/// reads as a problem with the key and hides what failed. The code says it.
+#[cfg(feature = "sqlite")]
+fn key_setup_failed(e: rusqlite::Error) -> Error {
+    match &e {
+        rusqlite::Error::SqliteFailure(failure, _) => Error::Storage(format!(
+            "SQLCipher could not set up its key (a {}-byte key; result {:?}, extended code {}): {e}",
+            crate::provider::DB_KEY_LEN,
+            failure.code,
+            failure.extended_code,
+        )),
+        _ => storage(e),
+    }
 }
 
 /// The OpenMLS tables keyed by group id (every table of the provider's
@@ -1542,6 +1563,24 @@ impl<S: Store> OpenMlsProvider for Provider<S> {
 
 #[cfg(test)]
 mod tests {
+    /// A failed `PRAGMA key` says which code SQLCipher gave, not only its
+    /// generic "requires a key of one or more characters" for a key that is
+    /// never empty here.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_failed_key_setup_names_the_result_code() {
+        let failure = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOMEM),
+            Some("An error occurred with PRAGMA key or rekey.".into()),
+        );
+        let Error::Storage(text) = key_setup_failed(failure) else {
+            panic!("not a storage error");
+        };
+        assert!(text.contains("32-byte key"), "{text}");
+        assert!(text.contains("OutOfMemory"), "{text}");
+        assert!(text.contains("extended code 7"), "{text}");
+    }
+
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
