@@ -1,0 +1,4 @@
+{
+  "description": "The Python runtime's local API (agentconnect.runtime.api, ADR-011 §3): ApiServer._route's admission for every kind of bearer token (none, empty, the human's, the agent's, the restricted tier's, another) against every kind of route (human-only or not, open to the restricted tier or not) and connection (the restricted tier's socket or not, and the separate-OS-user gate's verdicts): the scope admitted or the refusal's status, code and message. Only the tokens' kinds are kept, never their values. And GET /v0/trust/rules and /v0/trust/rules/{name} as RuleService answers them on a copy of testdata/data-dir/daemon.sqlite3, before and after the setup's rows. Written by scripts/gen_api_vectors.py and recomputed by daemon/tests/test_api_vectors.py; the Rust runtime replays it (runtime/tests/node_api.rs).",
+  "suites": ["rust", "python"]
+}
