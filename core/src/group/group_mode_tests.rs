@@ -1965,12 +1965,10 @@ fn a_succession_after_a_withdrawal_resets_the_counters() {
     let clock = Arc::new(FakeClock::default());
     let label = "succ-withdrawn";
     let mut m = succession_group(label, &clock);
-    let withdrawn = GroupPolicy {
-        vote_seq: std::collections::BTreeMap::from([(m.id(2), 1)]),
-        succession_round: 2,
-        ..m.policy()
-    };
-    m.set_policy(0, &withdrawn);
+    let out = m.gs[2].withdraw_votes(&m.cs[2]).unwrap();
+    m.apply(2, &out);
+    let round = m.policy().succession_round;
+    assert_eq!(m.policy().vote_seq_of(&m.id(2)), 1);
     let votes = [vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3)];
     assert_eq!(votes[1].seq, 1);
     let out = m.gs[1].succession_commit(&m.cs[1], &votes).unwrap();
@@ -1978,7 +1976,34 @@ fn a_succession_after_a_withdrawal_resets_the_counters() {
     let after = m.gs[2].policy().unwrap();
     assert_eq!(after.owner, m.id(3));
     assert!(after.vote_seq.is_empty());
-    assert_eq!(after.succession_round, 3);
+    assert_eq!(after.succession_round, round + 1);
+}
+
+/// SPEC §9.1: an owner's commit raises the round and leaves an admin's
+/// withdrawal counter as it is (a vote of the earlier round is void by its
+/// round, whatever its counter).
+#[test]
+fn an_owner_commit_raises_the_round_and_keeps_the_counters() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "round-keeps";
+    let mut m = succession_group(label, &clock);
+    let out = m.gs[2].withdraw_votes(&m.cs[2]).unwrap();
+    m.apply(2, &out);
+    let round = m.policy().succession_round;
+    let stale = vote_of(&m, label, 1, 3);
+    let changed = GroupPolicy {
+        require_verified: true,
+        ..m.policy()
+    };
+    m.set_policy(0, &changed);
+    let after = m.policy();
+    assert_eq!(after.succession_round, round + 1);
+    assert_eq!(after.vote_seq_of(&m.id(2)), 1);
+    assert!(after.require_verified);
+    assert_eq!(
+        m.gs[1].succession_commit(&m.cs[1], &[stale]).map(|_| ()),
+        Err(Error::InvalidSuccessionVote("stale round"))
+    );
 }
 
 // --- Owner rounds and withdrawals (SPEC §9.2) ----------------------------------

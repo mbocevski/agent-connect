@@ -1880,10 +1880,18 @@ and an entry is never 0.
   never revives a vote from an earlier period: its round is over.
 - **`vote_seq`** holds a counter per voting identity. A vote must name its
   voter's current counter, so an admin withdraws every vote it made by
-  raising its own entry (§9.2). No entry ever goes down, and none is
-  removed while it is above 0, except that the succession commit resets the
-  map to `{}` along with raising the round. Receivers MUST reject any other
-  commit that lowers `succession_round` or a `vote_seq` entry.
+  raising its own entry (§9.2). The succession commit sets `vote_seq` to
+  `{}` along with raising the round. A commit by the owner that raises
+  `succession_round` may leave `vote_seq` as it is (what an owner writes in
+  this version) or set it to `{}`, and receivers MUST accept both: a vote
+  names its round, so every vote of an earlier round is void whatever its
+  counter, and no counter has to outlive its round. The entries of
+  identities that voted and left otherwise stay for the life of the group
+  and grow the policy toward the 16 KiB limit on a value (§3.2); a later
+  version will have the owner write `{}` and receivers require it, once
+  every supported version accepts both. Any other commit leaves every entry
+  as it is, and receivers MUST reject one that lowers or removes an entry,
+  or that lowers `succession_round`.
 
 Limits: `max_members` is 1 to 50 (the relay's group size, §8.3), and
 `loop_guard.max_agent_turns` is 0 to 100. `admins` has no duplicates.
@@ -1927,7 +1935,7 @@ and SHOULD leave the group if the honest members can't converge.
 | Remove self | The leaving member sends a Remove proposal for its own leaf (as a `PrivateMessage`); any other member commits it. The owner's last instance may not leave until it has transferred ownership. A sole remaining member only deletes its local state. |
 | Policy change (GroupContextExtensions) | Owner. Admins may change `floor`, `floor_pinned` and `floor_moderator` only. Any committer allowed to make the Add may apply the §9.1 floor switch. A change that sets or changes `freshness` needs `freshness.identities` below the number of identities after the commit. |
 | Owner transfer | Owner. The new owner must keep an instance that was in the group before the commit; one the commit adds doesn't count. |
-| Raise `succession_round` | Whenever `succession` is set in the policy in force or in the one the commit sets: every commit by an instance of the owner, in its GroupContextExtensions proposal (with whatever policy change the commit also makes). An owner commit that doesn't raise it by exactly one is rejected, and so is any commit that lowers it. A "present" commit is a GroupContextExtensions proposal that changes nothing but the round. Every owner commit carries such a proposal then: an Add, a Remove, an Update or a commit of pending leaves too. A knock's new group starts without `succession` (§6.6.4); its owner may set it afterwards. |
+| Raise `succession_round` | Whenever `succession` is set in the policy in force or in the one the commit sets: every commit by an instance of the owner, in its GroupContextExtensions proposal (with whatever policy change the commit also makes). An owner commit that doesn't raise it by exactly one is rejected, and so is any commit that lowers it. The commit may also set `vote_seq` to `{}` (§9.1); receivers accept it with the counters left as they are, too. A "present" commit is a GroupContextExtensions proposal that changes nothing but the round. Every owner commit carries such a proposal then: an Add, a Remove, an Update or a commit of pending leaves too. A knock's new group starts without `succession` (§6.6.4); its owner may set it afterwards. |
 | Withdraw votes (raise one's own `vote_seq`) | While `succession` is set: any admin, with a GroupContextExtensions proposal that raises only its own identity's entry, by exactly one, and nothing else. |
 | Succession | While `succession` is set: any admin, with valid votes from `quorum` distinct identities ("Succession" below). |
 | Update (own leaf) | The instance itself |

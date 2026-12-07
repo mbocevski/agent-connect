@@ -691,13 +691,18 @@ fn authorize_policy_change(
     if new == old {
         return Ok(());
     }
-    // SPEC §9.1: the succession round and each voter's counter never go
-    // down, so no policy change revives a vote that ended; and the commit
-    // that turns succession on raises the round. (The succession commit's
-    // reset of `vote_seq` is its own rule, §9.2.)
-    if new.succession_round < old.succession_round
-        || old.vote_seq.iter().any(|(id, &n)| new.vote_seq_of(id) < n)
-    {
+    // SPEC §9.1: the succession round never goes down, and each voter's
+    // counter never goes down or away, so no policy change revives a vote
+    // that ended; but a commit that raises the round may also empty the
+    // counters (a vote names its round, so the earlier round's votes are void
+    // already), and one that raises it and leaves them is as accepted. And the
+    // commit that turns succession on raises the round. (The succession
+    // commit's reset of `vote_seq` is its own rule, §9.2.)
+    if new.succession_round < old.succession_round {
+        return Err(Error::Unauthorized("succession counter lowered"));
+    }
+    let emptied_by_a_raise = new.succession_round > old.succession_round && new.vote_seq.is_empty();
+    if !emptied_by_a_raise && old.vote_seq.iter().any(|(id, &n)| new.vote_seq_of(id) < n) {
         return Err(Error::Unauthorized("succession counter lowered"));
     }
     if old.succession.is_none()
@@ -1174,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn succession_counters_never_go_down() {
+    fn succession_counters_never_go_down_but_a_round_raise_may_empty_them() {
         let id = ids(3);
         let on = GroupPolicy {
             admins: vec![id[1].clone(), id[2].clone()],
@@ -1190,14 +1195,33 @@ mod tests {
             authorize(old, &f)
         };
         let lowered = Err(Error::Unauthorized("succession counter lowered"));
-        // Off, raising the round: accepted.
+        // Off, raising the round: accepted with the counters kept (what an
+        // owner writes) and with them emptied (SPEC §9.1).
         let off = GroupPolicy {
             succession: None,
             succession_round: 4,
             ..on.clone()
         };
         change(&on, off.clone()).unwrap();
-        // While off, the round can't go back, nor a voter's counter.
+        let emptied = GroupPolicy {
+            vote_seq: BTreeMap::new(),
+            ..off.clone()
+        };
+        change(&on, emptied.clone()).unwrap();
+        // Any other change to the counters while raising is the old rule:
+        // one lowered is refused, one raised or added is not.
+        let partly = GroupPolicy {
+            vote_seq: BTreeMap::from([(id[2].clone(), 1)]),
+            ..off.clone()
+        };
+        assert_eq!(change(&on, partly), lowered);
+        let more = GroupPolicy {
+            vote_seq: BTreeMap::from([(id[1].clone(), 3), (id[2].clone(), 1)]),
+            ..off.clone()
+        };
+        change(&on, more).unwrap();
+        // Without a raise no counter goes down or away, and the round can't
+        // go back.
         let back = GroupPolicy {
             succession_round: 0,
             ..off.clone()
@@ -1208,12 +1232,8 @@ mod tests {
             ..off.clone()
         };
         assert_eq!(change(&off, seq_back), lowered);
-        let seq_gone = GroupPolicy {
-            vote_seq: BTreeMap::new(),
-            ..off.clone()
-        };
-        assert_eq!(change(&off, seq_gone), lowered);
-        // On again: only with a new round.
+        assert_eq!(change(&off, emptied.clone()), lowered);
+        // On again: only with a new round, emptied or not.
         let same_round = GroupPolicy {
             succession: on.succession,
             ..off.clone()
@@ -1224,12 +1244,54 @@ mod tests {
                 "succession turned on without a new round"
             ))
         );
-        let on_again = GroupPolicy {
-            succession: on.succession,
-            succession_round: 5,
-            ..off.clone()
+        for vote_seq in [off.vote_seq.clone(), BTreeMap::new()] {
+            let on_again = GroupPolicy {
+                succession: on.succession,
+                succession_round: 5,
+                vote_seq,
+                ..off.clone()
+            };
+            change(&off, on_again).unwrap();
+        }
+    }
+
+    /// SPEC §9.1: a policy full of departed voters' counters, at the limit,
+    /// accepts a round raise that empties them, and then the next admin's
+    /// withdrawal fits. (Owners don't write that raise yet; receivers take it.)
+    #[test]
+    fn a_policy_full_of_departed_voters_counters_accepts_an_emptying_raise() {
+        let all = ids(u64::from(MAX_GROUP_SIZE) + 261);
+        let owner = &all[0];
+        let admins: Vec<String> = all[1..=MAX_GROUP_SIZE as usize].to_vec();
+        let departed = &all[MAX_GROUP_SIZE as usize + 1..];
+        let full = GroupPolicy {
+            admins: admins.clone(),
+            succession: Some(Succession { quorum: 2 }),
+            succession_round: 1,
+            vote_seq: departed.iter().map(|id| (id.clone(), 1)).collect(),
+            ..GroupPolicy::default_for(owner)
         };
-        change(&off, on_again).unwrap();
+        // The next admin's first withdrawal would not be written.
+        assert_eq!(
+            full.withdrawn(&admins[0]).validate_to_write(),
+            Err(Error::InvalidGroupContext("policy too long"))
+        );
+        let raised = GroupPolicy {
+            succession_round: 2,
+            vote_seq: BTreeMap::new(),
+            ..full.clone()
+        };
+        raised.validate_to_write().unwrap();
+        let mut f = facts(owner);
+        f.identities_after = all.iter().cloned().collect();
+        f.new_policy = Some(raised.clone());
+        authorize(&full, &f).unwrap();
+        let withdrawn = raised.withdrawn(&admins[0]);
+        withdrawn.validate_to_write().unwrap();
+        let mut f = facts(&admins[0]);
+        f.identities_after = all.iter().cloned().collect();
+        f.new_policy = Some(withdrawn);
+        authorize(&raised, &f).unwrap();
     }
 
     #[test]
