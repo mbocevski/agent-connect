@@ -2555,6 +2555,15 @@ def _run_knock_step(
             out["result"] = asyncio.run(
                 service.search(step.get("directory"), step.get("q"), step.get("skill"))
             )
+        elif step["op"] == "fill":
+            # Listings of another directory, inspected (none pinned).
+            for i in range(step["count"]):
+                store.put_listing_seen(
+                    {"directory": step["directory"], "name": f"filler-{i}", "seen_at": clock[0]},
+                    keep_since=clock[0] - knocks_module().SEEN_RETENTION_SECS,
+                    now=clock[0],
+                )
+            out["result"] = None
         else:
             entry, name = service._ref(step["ref"])
             out["result"] = [entry.host, name]
@@ -2617,6 +2626,16 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
         {"name": "no_door", "steps": [inspect("no_door")]},
         # A directory that serves an older listing than one seen.
         {"name": "rolled_back", "steps": [inspect("newer"), inspect("plain", at=now + 60)]},
+        # Inspecting 1024 listings of another directory in between leaves
+        # the mark, its token still live: the older listing is refused.
+        {
+            "name": "rolled_back_after_many",
+            "steps": [
+                inspect("newer"),
+                {"op": "fill", "directory": "evil.example", "count": 1024, "at": now + 30},
+                inspect("plain", at=now + 60),
+            ],
+        },
         {"name": "moved_forward", "steps": [inspect("plain"), inspect("newer", at=now + 60)]},
         # The owner file: vouching, for another listing, forged for another
         # identity, revoking, malformed, failing; stale, then failed, with time.

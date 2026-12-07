@@ -13,6 +13,8 @@
 //! that doesn't need it.
 
 use super::{bad, int, opt_int, opt_text, t, text};
+use agentconnect_core::listing::MAX_TOKEN_LIFETIME_SECS;
+
 use crate::platform::{SqlValue, StorageError, Tx};
 
 /// The most listings kept that no knock or group pins.
@@ -92,15 +94,23 @@ pub fn seen(tx: &dyn Tx, directory: &str, name: &str) -> Result<Option<SeenRow>,
 
 /// Record a listing this runtime saw (`put_listing_seen`). The listings it
 /// knocked on (a knock row is kept a week after it ends) or is in a group
-/// with are kept; of the others (inspected only), the
-/// [`MAX_LISTINGS_SEEN`] most recent, none seen before `keep_since`. So
-/// inspecting many listings can't push out the rollback mark of one that
-/// matters.
+/// with are kept, and so is every listing whose rollback mark could still
+/// be checked against a live token (SPEC 13.2.2: issued less than the
+/// longest token lifetime before `now`). Of the others (inspected only),
+/// each directory keeps its [`MAX_LISTINGS_SEEN`] most recent, none seen
+/// before `keep_since`. So inspecting many listings can't push out the mark
+/// of one that matters, nor one directory's listings another's.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn put_seen(tx: &mut dyn Tx, row: &SeenRow, keep_since: i64) -> Result<(), StorageError> {
+pub fn put_seen(
+    tx: &mut dyn Tx,
+    row: &SeenRow,
+    keep_since: i64,
+    now: i64,
+) -> Result<(), StorageError> {
+    let spent_at = now.saturating_sub(MAX_TOKEN_LIFETIME);
     tx.execute(
         &format!(
             "INSERT OR REPLACE INTO listings_seen ({SEEN_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -120,15 +130,19 @@ pub fn put_seen(tx: &mut dyn Tx, row: &SeenRow, keep_since: i64) -> Result<(), S
         ],
     )?;
     tx.execute(
-        &format!("DELETE FROM listings_seen WHERE seen_at < ? AND {UNPINNED}"),
-        &[SqlValue::Integer(keep_since)],
+        &format!("DELETE FROM listings_seen WHERE seen_at < ? AND {UNPINNED} AND {SPENT}"),
+        &[SqlValue::Integer(keep_since), SqlValue::Integer(spent_at)],
     )?;
     tx.execute(
         &format!(
-            "DELETE FROM listings_seen WHERE {UNPINNED} AND rowid NOT IN (SELECT rowid FROM \
-             listings_seen WHERE {UNPINNED} ORDER BY seen_at DESC, rowid DESC LIMIT ?)"
+            "DELETE FROM listings_seen WHERE rowid IN (SELECT rowid FROM (SELECT rowid, \
+             ROW_NUMBER() OVER (PARTITION BY directory ORDER BY seen_at DESC, rowid DESC) AS n \
+             FROM listings_seen WHERE {UNPINNED} AND {SPENT}) WHERE n > ?)"
         ),
-        &[SqlValue::Integer(MAX_LISTINGS_SEEN)],
+        &[
+            SqlValue::Integer(spent_at),
+            SqlValue::Integer(MAX_LISTINGS_SEEN),
+        ],
     )
     .map(drop)
 }
@@ -198,6 +212,14 @@ pub const COLUMNS: &str = "request_id, knock_id, door_id, directory, name, ident
 fn opt_t(v: Option<&str>) -> SqlValue {
     v.map_or(SqlValue::Null, t)
 }
+
+/// A row's rollback mark no token can still be checked against: none, or
+/// one issued at or before `?` (the longest token lifetime before now).
+const SPENT: &str = "(hw_issued_at IS NULL OR hw_issued_at <= ?)";
+
+/// The longest a listing token is valid (`MAX_TOKEN_LIFETIME_SECS`).
+#[allow(clippy::cast_possible_wrap)] // 90 days
+const MAX_TOKEN_LIFETIME: i64 = MAX_TOKEN_LIFETIME_SECS as i64;
 
 fn opt_i(v: Option<i64>) -> SqlValue {
     v.map_or(SqlValue::Null, SqlValue::Integer)

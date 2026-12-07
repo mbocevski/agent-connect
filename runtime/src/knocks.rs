@@ -432,7 +432,7 @@ impl<H: KnockerHost> Lookups<H> {
         };
         self.host
             .store()
-            .transaction(|tx| table::put_seen(tx, &row, now - SEEN_RETENTION_SECS))?;
+            .transaction(|tx| table::put_seen(tx, &row, now - SEEN_RETENTION_SECS, now))?;
         Ok(json!({
             "domain": domain,
             "state": state.as_str(),

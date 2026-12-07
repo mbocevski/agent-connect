@@ -1685,9 +1685,32 @@ async def test_inspects_cant_evict_the_rollback_mark_of_a_listing_knocked_on(
         store.put_listing_seen(
             {"directory": DIR, "name": f"other-{i}", "seen_at": world.now + 1 + i},
             keep_since=0,
+            now=world.now + 1 + i,
         )
     assert store.listing_seen(DIR, NAME) is not None
     k.engine.store.end_knock(k.knocks.knocks()[0]["knock_id"], "lapsed", world.now)
+    world.directory.serve[NAME] = first
+    with pytest.raises(ApiError) as e:
+        await k.knocks.inspect(ref)
+    assert e.value.code == "listing_rolled_back"
+
+
+async def test_inspects_elsewhere_cant_evict_the_live_rollback_mark_of_one_inspected(
+    world: World,
+) -> None:
+    """A listing only inspected keeps its mark while its token could be
+    live, however many listings of another directory are inspected after."""
+    k, owner, door, ref = await ready(world)
+    first = world.directory.listed[NAME]
+    world.publish(owner, door, seq=5)
+    await k.knocks.inspect(ref)
+    store = k.engine.store
+    for i in range(MAX_LISTINGS_SEEN):
+        store.put_listing_seen(
+            {"directory": "evil.example", "name": f"filler-{i}", "seen_at": world.now},
+            keep_since=0,
+            now=world.now,
+        )
     world.directory.serve[NAME] = first
     with pytest.raises(ApiError) as e:
         await k.knocks.inspect(ref)

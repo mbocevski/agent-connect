@@ -1181,6 +1181,7 @@ class KnockService:
                 "seen_at": now,
             },
             keep_since=now - SEEN_RETENTION_SECS,
+            now=now,
         )
         return {
             "domain": domain,

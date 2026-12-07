@@ -241,6 +241,26 @@ async fn the_knockers_lookups_answer_as_the_pythons_do() {
                         )
                         .await
                 }
+                "fill" => {
+                    // Listings of another directory, inspected (none pinned).
+                    let at = step["at"].as_i64().unwrap();
+                    for i in 0..step["count"].as_u64().unwrap() {
+                        let row = table::SeenRow {
+                            directory: step["directory"].as_str().unwrap().into(),
+                            name: format!("filler-{i}"),
+                            seen_at: at,
+                            ..table::SeenRow::default()
+                        };
+                        lookups
+                            .host()
+                            .store
+                            .transaction(|tx| {
+                                table::put_seen(tx, &row, at - knocks::SEEN_RETENTION_SECS, at)
+                            })
+                            .unwrap();
+                    }
+                    Ok(Value::Null)
+                }
                 _ => lookups
                     .reference(reference)
                     .map(|(entry, name)| json!([entry.host, name])),

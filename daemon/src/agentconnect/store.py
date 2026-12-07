@@ -2669,17 +2669,24 @@ class Store:
         )
         return None if row is None else dict(zip(SEEN_COLUMNS, row, strict=True))
 
-    def put_listing_seen(self, row: dict[str, Any], *, keep_since: int) -> None:
+    def put_listing_seen(self, row: dict[str, Any], *, keep_since: int, now: int) -> None:
         """Record a listing this runtime saw. The listings it knocked on (a
         knock row is kept a week after it ends) or is in a group with are
-        kept; of the others (inspected only) the :data:`MAX_LISTINGS_SEEN`
-        most recent, none seen before ``keep_since``. So inspecting many
-        listings can't push out the rollback mark of one that matters."""
+        kept, and so is every listing whose rollback mark could still be
+        checked against a live token (SPEC 13.2.2: issued less than the
+        longest token lifetime before ``now``). Of the others (inspected
+        only), each directory keeps its :data:`MAX_LISTINGS_SEEN` most
+        recent, none seen before ``keep_since``. So inspecting many
+        listings can't push out the mark of one that matters, nor one
+        directory's listings another's."""
         unpinned = (
             "NOT EXISTS (SELECT 1 FROM knocks k WHERE k.directory = listings_seen.directory "
             "AND k.name = listings_seen.name) AND NOT EXISTS (SELECT 1 FROM listed_peers p "
             "WHERE p.directory = listings_seen.directory AND p.name = listings_seen.name)"
         )
+        # No mark, or one no token can still be issued after.
+        spent = "(hw_issued_at IS NULL OR hw_issued_at <= ?)"
+        spent_at = now - ac.MAX_TOKEN_LIFETIME_SECS
         with self.tx() as db:
             db.execute(
                 f"INSERT OR REPLACE INTO listings_seen ({', '.join(SEEN_COLUMNS)}) "  # noqa: S608
@@ -2687,14 +2694,14 @@ class Store:
                 [row.get(c) for c in SEEN_COLUMNS],
             )
             db.execute(
-                f"DELETE FROM listings_seen WHERE seen_at < ? AND {unpinned}",  # noqa: S608
-                (keep_since,),
+                f"DELETE FROM listings_seen WHERE seen_at < ? AND {unpinned} AND {spent}",  # noqa: S608
+                (keep_since, spent_at),
             )
             db.execute(
-                f"DELETE FROM listings_seen WHERE {unpinned} AND rowid NOT IN "  # noqa: S608
-                f"(SELECT rowid FROM listings_seen WHERE {unpinned} "
-                "ORDER BY seen_at DESC, rowid DESC LIMIT ?)",
-                (MAX_LISTINGS_SEEN,),
+                "DELETE FROM listings_seen WHERE rowid IN (SELECT rowid FROM (SELECT rowid, "  # noqa: S608
+                "ROW_NUMBER() OVER (PARTITION BY directory ORDER BY seen_at DESC, rowid DESC) "
+                f"AS n FROM listings_seen WHERE {unpinned} AND {spent}) WHERE n > ?)",
+                (spent_at, MAX_LISTINGS_SEEN),
             )
 
     # -- invites and approvals ---------------------------------------------
