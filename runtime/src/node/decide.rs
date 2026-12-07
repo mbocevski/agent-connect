@@ -1086,15 +1086,6 @@ mod tests {
                 "floor",
             ),
             (
-                "a floor grant the policy dropped, which still moves the register",
-                plain,
-                application(&inner_of(
-                    "control.floor",
-                    &json!({"holder": 5, "counter": 1}),
-                )),
-                "floor",
-            ),
-            (
                 "a moderated floor's triggers",
                 moderated,
                 application(&message()),

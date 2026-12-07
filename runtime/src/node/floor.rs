@@ -1,0 +1,337 @@
+//! The floor register on the node (ADR-011 phase 2e; `FloorService` in the
+//! engine): the host of [`crate::floor::register`] over one of the node's
+//! transactions, and the grant a received message carries
+//! ([`accept`], from the message's effects).
+//!
+//! The register lives in the store, so it goes back with its transaction.
+//! What it reads is the core's (the policy, the members, the epoch) and
+//! the store's; the events it raises are recorded in the transaction and
+//! handed on once it commits.
+//!
+//! What isn't on the node yet is a seam: the send path, which a copy of
+//! the floor for instances that joined, and a grant of this instance's,
+//! go out through (porter2). A seam records which port it hit
+//! ([`FloorHost::seam`]) and fails, so the transaction rolls back and the
+//! message waits for that port.
+
+use std::cell::{Cell, RefMut};
+use std::sync::PoisonError;
+
+use agentconnect_core::encoding::b64_decode;
+use serde_json::{Map, Value};
+
+use super::inbound::not_ported;
+use super::tx::InTx;
+use crate::floor::register::{self, ClientMember, Error, GrantError, Host};
+use crate::inbound::{Failure, Kind};
+use crate::limits::{self, MAX_PAYLOAD_DEPTH};
+use crate::platform::{Timer, Transport, Tx};
+use crate::pyjson::{self, Json};
+use crate::store::{MemberRow, groups, members, outbox};
+
+/// The send path: a copy of the floor, and a grant of this instance's.
+const SEND: &str = "send: porter2";
+
+/// The floor register's host over one of the node's transactions.
+pub(super) struct FloorHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    tx: RefMut<'b, &'a mut dyn Tx>,
+    me: String,
+    instance: String,
+    mailbox: String,
+    seam: Cell<Option<&'static str>>,
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorHost<'b, 'a, T, M> {
+    /// Over `t`, whose transaction it borrows until it is dropped.
+    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
+        Self {
+            t,
+            tx: t.lend(),
+            me: t.node.me(),
+            instance: format!("{:016x}", t.node.instance().instance_id()),
+            mailbox: t.node.mailbox(),
+            seam: Cell::new(None),
+        }
+    }
+
+    /// The port a seam hit, if one did: the first one.
+    pub(super) fn seam(&self) -> Option<&'static str> {
+        self.seam.get()
+    }
+
+    fn hit(&self, port: &'static str) -> String {
+        if self.seam.get().is_none() {
+            self.seam.set(Some(port));
+        }
+        format!("not_ported: {port}")
+    }
+
+    /// Run `f` on the group's core state.
+    fn group<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&agentconnect_core::Group) -> agentconnect_core::Result<R>,
+    ) -> Result<R, Error> {
+        let client = self
+            .t
+            .databases()
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let gid = b64_decode(group_id, "group_id").map_err(|e| core(&e))?;
+        let group = client
+            .load_group(&gid)
+            .map_err(|e| core(&e))?
+            .ok_or_else(|| Error::Host("unknown group".into()))?;
+        f(&group).map_err(|e| core(&e))
+    }
+}
+
+fn core(e: &agentconnect_core::Error) -> Error {
+    Error::Host(e.to_string())
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Host for FloorHost<'_, '_, T, M> {
+    fn tx(&mut self) -> &mut dyn Tx {
+        &mut **self.tx
+    }
+
+    fn me(&self) -> &str {
+        &self.me
+    }
+
+    fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    fn mailbox(&self) -> &str {
+        &self.mailbox
+    }
+
+    /// `json.loads(client.policy(gid))`: in the order the core wrote it.
+    fn policy(&mut self, group_id: &str) -> Result<Json, Error> {
+        let text = self.group(group_id, |g| g.policy()?.to_json())?;
+        pyjson::loads(&text, MAX_PAYLOAD_DEPTH).map_err(|_| Error::Host("policy".into()))
+    }
+
+    fn client_members(&mut self, group_id: &str) -> Result<Vec<ClientMember>, Error> {
+        let members = self.group(group_id, agentconnect_core::Group::members)?;
+        Ok(members
+            .into_iter()
+            .map(|m| ClientMember {
+                identity: m.identity,
+                mailbox_id: m.mailbox_id,
+                leaf_index: u64::from(m.leaf_index),
+            })
+            .collect())
+    }
+
+    fn epoch(&mut self, group_id: &str) -> Result<u64, Error> {
+        self.group(group_id, |g| Ok(g.epoch()))
+    }
+
+    fn members(&mut self, group_id: &str) -> Result<Vec<MemberRow>, Error> {
+        Ok(members::of(&**self.tx, group_id)?)
+    }
+
+    fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error> {
+        Ok(groups::get(&**self.tx, group_id)?.map(|g| g.status))
+    }
+
+    fn groups(&mut self) -> Result<Vec<(String, String)>, Error> {
+        Ok(groups::all(&**self.tx)?
+            .into_iter()
+            .map(|g| (g.group_id, g.status))
+            .collect())
+    }
+
+    fn outbox_state(&mut self, msg_id: &str) -> Result<Option<String>, Error> {
+        Ok(outbox::state_of(&**self.tx, msg_id)?)
+    }
+
+    /// Recorded in the transaction and handed on once it commits.
+    fn emit(&mut self, group_id: &str, kind: &str, data: Json) -> Result<(), Error> {
+        self.t
+            .emit_with(&mut **self.tx, Some(group_id), kind, None, &data)
+            .map_err(|f| Error::Host(f.reason))
+    }
+
+    /// Recorded in the transaction and handed on once it commits: nothing
+    /// is left for the caller to tell.
+    fn record(
+        &mut self,
+        group_id: &str,
+        kind: &str,
+        cause: &str,
+        data: Json,
+    ) -> Result<Value, Error> {
+        self.t
+            .emit_with(&mut **self.tx, Some(group_id), kind, Some(cause), &data)
+            .map_err(|f| Error::Host(f.reason))?;
+        Ok(Value::Null)
+    }
+
+    /// The send path: its port.
+    fn queue_copy(&mut self, _: &str, _: Json, _: Vec<String>) -> Result<String, Error> {
+        Err(Error::Host(self.hit(SEND)))
+    }
+
+    /// The send path: its port.
+    fn queue_grant(&mut self, _: &str, _: Json, _: &str) -> Result<String, GrantError> {
+        Err(GrantError::Failed(Error::Host(self.hit(SEND))))
+    }
+}
+
+/// The grant a received application event carries, if it is a
+/// `control.floor` within the SPEC §7.2 bounds (`_floor_inner`): one
+/// outside them is malformed and moves nothing.
+pub(super) fn floor_inner(event: &Value) -> Option<Map<String, Value>> {
+    let inner = limits::parse_inner(&super::event::plaintext(event))?;
+    let floor = inner.get("kind").and_then(Value::as_str) == Some(crate::floor::FLOOR_KIND);
+    (floor && limits::inner_problem(&inner).is_none()).then_some(inner)
+}
+
+/// A received grant, in its message's transaction (`FloorService.accept`,
+/// SPEC §9.3): whatever this member's own delivery policy decided, it moves
+/// the group's floor register if it is valid.
+pub(super) fn accept<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    event: &Value,
+    inner: &Map<String, Value>,
+) -> Result<(), Failure> {
+    let sender = &event["sender"];
+    let text = |k: &str| sender.get(k).and_then(Value::as_str).unwrap_or_default();
+    let (identity, instance) = (text("identity"), text("instance_id_hex"));
+    let epoch = event
+        .get("epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let mut host = FloorHost::new(t);
+    // A seam it hit is the message's to wait for, whatever it failed as.
+    register::accept(&mut host, group_id, epoch, identity, instance, inner).map_err(|e| {
+        host.seam()
+            .map_or_else(|| failure(group_id, &e), not_ported)
+    })
+}
+
+/// The register's failure as the node reports it: the store's is
+/// transient, the rest fail the message alone.
+fn failure(group_id: &str, e: &Error) -> Failure {
+    let (kind, reason) = match e {
+        Error::Storage(_) => (Kind::Transient, "StorageError"),
+        Error::State(_) => (Kind::Fails, "FloorState"),
+        Error::Host(_) => (Kind::Fails, "FloorError"),
+    };
+    Failure {
+        kind,
+        group_id: Some(group_id.to_owned()),
+        reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::node::test_support::node;
+    use crate::platform::{SqlValue, Storage as _, StorageError};
+
+    /// The host's own answers, over the fixture's group: the core's policy
+    /// in its order, its members and epoch, the store's groups and outbox;
+    /// the send path a seam that fails.
+    #[tokio::test]
+    async fn the_host_answers_for_the_node() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let mut host = FloorHost::new(t);
+            assert_eq!(host.mailbox(), node.mailbox());
+            assert_eq!(host.me(), node.me());
+            assert_eq!(
+                host.instance(),
+                format!("{:016x}", node.instance().instance_id())
+            );
+            let policy = Value::from(&host.policy(&group).unwrap());
+            assert_eq!(policy["floor"], "free");
+            let members = host.client_members(&group).unwrap();
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].identity, node.me());
+            assert_eq!(host.epoch(&group).unwrap(), 0);
+            assert_eq!(host.groups().unwrap(), [(group.clone(), "active".into())]);
+            assert_eq!(host.outbox_state("nothing").unwrap(), None);
+            assert_eq!(
+                host.group_status(&group).unwrap().as_deref(),
+                Some("active")
+            );
+            assert_eq!(host.members(&group).unwrap().len(), 1);
+            let recorded = host.record(&group, "floor_changed", "c", Json::Object(Vec::new()));
+            assert_eq!(recorded.unwrap(), Value::Null);
+            assert!(matches!(host.epoch("AAAA"), Err(Error::Host(_))));
+            assert!(matches!(host.epoch("not base64!"), Err(Error::Host(_))));
+            assert!(host.queue_copy(&group, Json::Null, Vec::new()).is_err());
+            assert!(host.queue_grant(&group, Json::Null, "human").is_err());
+            assert_eq!(host.seam(), Some(SEND));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A stored floor state of a shape the Python wouldn't write fails the
+    /// message alone; the store's failure would be transient.
+    #[tokio::test]
+    async fn an_unreadable_register_fails_the_message() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE floor_state SET state = '{\"facts\": 5}' WHERE group_id = ?",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let me = node.me();
+        let inner = json!({"kind": "control.floor", "body": {"holder": me, "counter": 1}});
+        let event = json!({"epoch": 0, "sender": {"identity": me, "instance_id_hex": "00"}});
+        let got = node
+            .transact(None, |t| {
+                accept(t, &group, &event, inner.as_object().unwrap())
+            })
+            .unwrap_err();
+        assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, "FloorState"));
+        assert_eq!(got.group_id.as_deref(), Some(group.as_str()));
+        let storage = failure(&group, &Error::Storage(StorageError::Backend("x".into())));
+        assert_eq!(
+            (storage.kind, storage.reason.as_str()),
+            (Kind::Transient, "StorageError")
+        );
+        let host = failure(&group, &Error::Host("x".into()));
+        assert_eq!(host.reason, "FloorError");
+    }
+
+    /// An event the host can't record fails the register's call, as the
+    /// host's failure.
+    #[tokio::test]
+    async fn an_event_that_cant_be_recorded_fails_the_call() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE events", &[]).map(drop))
+            .unwrap();
+        node.transact(None, |t| {
+            let mut host = FloorHost::new(t);
+            let data = || Json::Object(Vec::new());
+            let told = host.emit(&group, "floor_changed", data());
+            assert!(matches!(told, Err(Error::Host(_))), "{told:?}");
+            let recorded = host.record(&group, "floor_changed", "c", data());
+            assert!(matches!(recorded, Err(Error::Host(_))), "{recorded:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+}
