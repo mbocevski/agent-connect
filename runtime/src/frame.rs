@@ -216,3 +216,15 @@ pub async fn run_frame<H: FrameHost + ?Sized>(host: &H, row: &OutboxRow) -> Resu
     }
     Ok(Ran::Done)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_now_is_the_refusals_answer() {
+        assert_eq!(not_now(Refused::Pause), Err(Stop::RateLimited));
+        assert_eq!(not_now(Refused::Postpone), Err(Stop::Transient));
+        assert_eq!(not_now(Refused::Fail), Ok(()));
+    }
+}

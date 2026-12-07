@@ -241,8 +241,13 @@ pub async fn step<H: WorkerHost + ?Sized>(host: &H, sched: &mut dyn Sched) -> Re
                     host.pulse();
                     Ok(())
                 }
-                Ok(None) => Err(Stop::Error(e.to_string())),
-                Err(e) => Err(Stop::Error(e.to_string())),
+                // No row to fail is the read's own error; a failure to fail
+                // one is its.
+                failed => Err(Stop::Error(
+                    failed
+                        .err()
+                        .map_or_else(|| e.to_string(), |f| f.to_string()),
+                )),
             };
         }
     };

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use agentconnect_core::encoding::b64;
+use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::commit::{
     Built, CommitHost, CoreError, Discard, NotBuilt, Refusal, run_commit,
 };
@@ -95,6 +95,9 @@ struct Host<'a> {
     kv: Mutex<BTreeMap<String, String>>,
     ids: Mutex<u32>,
     scheduler: Mutex<Scheduler>,
+    /// The bytes of the last commit sent to the relay: a discard must be of
+    /// these very bytes.
+    sent: Mutex<Option<Vec<u8>>>,
 }
 
 fn ready<'a, T: Send + 'a>(t: T) -> BoxFuture<'a, T> {
@@ -292,7 +295,14 @@ impl CommitHost for Host<'_> {
         self.call(format!("discard_pending_commit:{group_id}"));
     }
 
-    fn discard_pending_unless_merged(&self, group_id: &str, _commit: &[u8]) -> Discard {
+    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard {
+        // Only the commit the relay refused, checked and discarded as the
+        // same bytes.
+        assert_eq!(
+            self.sent.lock().unwrap().as_deref(),
+            Some(commit),
+            "the discard is of the bytes sent"
+        );
         // A merge landing between the check before and this discard.
         if self.case["merges_before_discard"]
             .as_bool()
@@ -362,6 +372,14 @@ impl CommitHost for Host<'_> {
             "request:{}:{msg_id}:{answer}",
             pyjson::dumps(&frame)
         ));
+        // A Welcome goes out only once its commit was taken, so the last
+        // send before a discard is the commit's.
+        if frame.get("t") == Some(&Json::String("send".into()))
+            && let Some(env) = frame.get("env")
+            && let Some(Json::String(ct)) = env.get("ct")
+        {
+            *self.sent.lock().unwrap() = b64_decode(ct, "ct").ok();
+        }
         ready(Ok(if answer == "ok" {
             Ok(())
         } else {
@@ -568,6 +586,7 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             kv: Mutex::new(kv),
             ids: Mutex::new(0),
             scheduler: Mutex::new(scheduler),
+            sent: Mutex::default(),
         };
         let row = OutboxRow {
             seq: 1,
@@ -689,6 +708,7 @@ fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
         kv: Mutex::new(kv),
         ids: Mutex::new(0),
         scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+        sent: Mutex::default(),
     };
     let row = OutboxRow {
         seq: 1,
@@ -781,4 +801,78 @@ fn a_commit_that_merges_while_its_refusal_is_handled_is_finished_as_accepted() {
             .any(|c| c.starts_with("discard_pending_commit:"))
     );
     assert!(!calls.iter().any(|c| c.starts_with("on_group_refused:")));
+}
+
+#[test]
+fn a_refused_commit_whose_stored_bytes_cant_be_read_stops() {
+    // A case where the relay refuses the commit and it is discarded, with
+    // its stored envelope's `ct` no longer base64 (a corrupt row): the run
+    // stops with an error, as the Python's b64decode raises, and nothing is
+    // discarded on bytes it couldn't read.
+    let cases = cases();
+    let ordered_cases = ordered_cases();
+    let (i, c) = cases
+        .iter()
+        .enumerate()
+        .find(|(_, c)| {
+            let stored = loads(c["case"]["payload_text"].as_str().unwrap());
+            stored.get("env").and_then(|e| e.get("ct")).is_some()
+                && c["calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|x| x.as_str().unwrap().starts_with("discard_pending_commit:"))
+        })
+        .expect("a case that discards a refused commit");
+    let case = &c["case"];
+    let ordered = ordered::at(&ordered_cases[i], "case").clone();
+    let mut payload = loads(case["payload_text"].as_str().unwrap());
+    let Json::Object(members) = &mut payload else {
+        panic!("an object");
+    };
+    let env = members
+        .iter_mut()
+        .find(|(k, _)| k == "env")
+        .expect("a stored envelope");
+    let Json::Object(env) = &mut env.1 else {
+        panic!("an object");
+    };
+    env.iter_mut().find(|(k, _)| k == "ct").expect("its ct").1 = Json::String("!!".into());
+    let kv = case["kv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p[0].as_str().unwrap().into(), p[1].as_str().unwrap().into()))
+        .collect();
+    let host = Host {
+        case,
+        ordered,
+        calls: Mutex::default(),
+        taken: Mutex::default(),
+        kv: Mutex::new(kv),
+        ids: Mutex::new(0),
+        scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+        sent: Mutex::default(),
+    };
+    let row = OutboxRow {
+        seq: 1,
+        kind: "commit".into(),
+        group_id: Some(GROUP.into()),
+        payload,
+        state: "queued".into(),
+    };
+    let group = group_row(&json!({}), case["built_epoch"].as_i64().unwrap());
+    let result = block_on(run_commit(&host, &row, &group));
+    assert!(
+        matches!(&result, Err(Stop::Error(e)) if e.contains("ct")),
+        "{result:?}"
+    );
+    assert!(
+        !host
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|x| x.starts_with("discard_pending_commit:"))
+    );
 }
