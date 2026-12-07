@@ -225,9 +225,9 @@ impl Tokens {
         let me = std::fs::metadata(dir)
             .map_err(|e| TokenError::Io(e.to_string()))?
             .uid();
-        let human = load_token(&dir.join(HUMAN_TOKEN_FILE), me)?;
-        let agent = load_token(&dir.join(API_TOKEN_FILE), me)?;
-        let restricted = load_token(&dir.join(RESTRICTED_TOKEN_FILE), me)?;
+        let human = load_token(&dir.join(HUMAN_TOKEN_FILE), me, os_bytes)?;
+        let agent = load_token(&dir.join(API_TOKEN_FILE), me, os_bytes)?;
+        let restricted = load_token(&dir.join(RESTRICTED_TOKEN_FILE), me, os_bytes)?;
         Ok(Self {
             human: HumanDigest::new(&human),
             agent: AgentDigest::new(&agent),
@@ -236,11 +236,23 @@ impl Tokens {
     }
 }
 
-/// The token at `path`, made (0600, 256 random bits, base64url) if missing.
-/// An existing file must be this user's (`me`), with no group or other
-/// bits.
+/// 256 bits from the OS's randomness, for a new token.
 #[cfg(feature = "native")]
-fn load_token(path: &std::path::Path, me: u32) -> Result<Zeroizing<String>, TokenError> {
+fn os_bytes() -> agentconnect_core::Result<Zeroizing<[u8; 32]>> {
+    agentconnect_core::rng::Rng::os()?
+        .array()
+        .map(Zeroizing::new)
+}
+
+/// The token at `path`, made (0600, 256 bits from `fresh`, base64url) if
+/// missing: randomness that fails is an error, never a weaker token. An
+/// existing file must be this user's (`me`), with no group or other bits.
+#[cfg(feature = "native")]
+fn load_token(
+    path: &std::path::Path,
+    me: u32,
+    fresh: fn() -> agentconnect_core::Result<Zeroizing<[u8; 32]>>,
+) -> Result<Zeroizing<String>, TokenError> {
     use std::os::unix::fs::MetadataExt as _;
 
     let name = path
@@ -258,12 +270,7 @@ fn load_token(path: &std::path::Path, me: u32) -> Result<Zeroizing<String>, Toke
             Ok(Zeroizing::new(text.trim().to_owned()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let rng =
-                agentconnect_core::rng::Rng::os().map_err(|e| TokenError::Io(e.to_string()))?;
-            let bytes = Zeroizing::new(
-                rng.array::<32>()
-                    .map_err(|e| TokenError::Io(e.to_string()))?,
-            );
+            let bytes = fresh().map_err(|e| TokenError::Io(e.to_string()))?;
             let token = Zeroizing::new(agentconnect_core::encoding::b64(&*bytes));
             write_private(path, token.as_bytes()).map_err(|e| TokenError::Io(e.to_string()))?;
             Ok(token)
@@ -405,18 +412,25 @@ mod tests {
         let binary = dir.path().join("binary");
         std::fs::write(&binary, [0xff, 0xfe]).unwrap();
         private(&binary, 0o600);
-        match load_token(&binary, me) {
-            Err(TokenError::Io(why)) => assert_eq!(why, "binary is not text"),
-            other => panic!("{:?}", other.map(|_| ())),
-        }
+        let got = load_token(&binary, me, os_bytes).map(|_| ());
+        assert!(
+            matches!(&got, Err(TokenError::Io(why)) if why == "binary is not text"),
+            "{got:?}"
+        );
 
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
         private(&folder, 0o700);
-        assert!(matches!(load_token(&folder, me), Err(TokenError::Io(_))));
+        assert!(matches!(
+            load_token(&folder, me, os_bytes),
+            Err(TokenError::Io(_))
+        ));
 
         let through = binary.join("token");
-        assert!(matches!(load_token(&through, me), Err(TokenError::Io(_))));
+        assert!(matches!(
+            load_token(&through, me, os_bytes),
+            Err(TokenError::Io(_))
+        ));
     }
 
     /// A token that can't be put in place leaves no stray file beside it.
@@ -434,5 +448,26 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["taken"]);
+    }
+
+    /// A new token whose randomness fails is an error, and no token file is
+    /// made: never a weaker token, a zeroed one or a panic.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_new_token_whose_randomness_fails_is_an_error_and_makes_no_file() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        fn failing() -> agentconnect_core::Result<Zeroizing<[u8; 32]>> {
+            Err(agentconnect_core::Error::Rng)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let path = dir.path().join(HUMAN_TOKEN_FILE);
+        let got = load_token(&path, me, failing).map(|_| ());
+        assert!(
+            matches!(&got, Err(TokenError::Io(why)) if *why == agentconnect_core::Error::Rng.to_string()),
+            "{got:?}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
