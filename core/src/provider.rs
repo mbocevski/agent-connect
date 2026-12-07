@@ -2195,7 +2195,10 @@ mod tests {
     }
 
     fn unencrypted(dir: &tempfile::TempDir) -> SqliteStore {
-        SqliteStore::from_connection(Connection::open(db(dir)).unwrap()).unwrap()
+        SqliteStore::from_connection(
+            crate::db::open_connection(&db(dir), OpenFlags::default()).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2251,7 +2254,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         populate(SqliteStore::open(&db(&dir), &key("right")).unwrap());
         // A reader that applies no key sees no database.
-        let plain = Connection::open(db(&dir)).unwrap();
+        let plain = crate::db::open_connection(&db(&dir), OpenFlags::default()).unwrap();
         let err = plain
             .query_row("SELECT count(*) FROM sqlite_master", (), |r| {
                 r.get::<_, i64>(0)

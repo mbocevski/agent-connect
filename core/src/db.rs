@@ -61,14 +61,66 @@ pub fn init_sqlite() {
         not(all(target_family = "wasm", target_os = "unknown"))
     ))]
     {
-        static READY: std::sync::Once = std::sync::Once::new();
         openssl_sys::init();
-        READY.call_once(|| {
-            // Opening a connection runs SQLite's initialisation, SQLCipher's
-            // included, to its end in this thread.
-            drop(Connection::open_in_memory());
-        });
+        // Opening a connection runs SQLite's initialisation, SQLCipher's
+        // included, to its end in this thread, while every other thread waits
+        // for the answer.
+        let _ = first_open(&FIRST_OPEN, Connection::open_in_memory);
     }
+}
+
+/// What the process's first connection found: it opened, or why it didn't.
+/// Recorded, so that a failure there is every later open's failure and not
+/// one that lets them go on against an SQLCipher whose set-up never finished.
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+type FirstOpen = std::sync::OnceLock<std::result::Result<(), String>>;
+
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+static FIRST_OPEN: FirstOpen = FirstOpen::new();
+
+/// Runs `open` once in `cell`, whichever thread asks first, and answers with
+/// what it found to every caller.
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+fn first_open(
+    cell: &FirstOpen,
+    open: impl FnOnce() -> rusqlite::Result<Connection>,
+) -> rusqlite::Result<()> {
+    match cell.get_or_init(|| open().map(drop).map_err(|e| e.to_string())) {
+        Ok(()) => Ok(()),
+        Err(why) => Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!("SQLite could not initialise: {why}")),
+        )),
+    }
+}
+
+/// [`init_sqlite`], and the answer of the process's first open: an error if
+/// SQLite or SQLCipher could not initialise, which every later open then
+/// gives too.
+#[cfg(all(
+    feature = "sqlite",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+fn initialised() -> rusqlite::Result<()> {
+    init_sqlite();
+    first_open(&FIRST_OPEN, Connection::open_in_memory)
+}
+
+/// [`init_sqlite`] where there is no first open to record (the browser).
+#[cfg(all(feature = "sqlite", target_family = "wasm", target_os = "unknown"))]
+#[allow(clippy::unnecessary_wraps)]
+fn initialised() -> rusqlite::Result<()> {
+    init_sqlite();
+    Ok(())
 }
 
 /// Opens a SQLite connection at `path`, after [`init_sqlite`].
@@ -79,6 +131,7 @@ pub fn init_sqlite() {
 #[cfg(feature = "sqlite")]
 pub fn open_connection(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     init_sqlite();
+    initialised()?;
     Connection::open_with_flags(path, flags)
 }
 
@@ -91,6 +144,7 @@ pub fn open_connection(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connec
 #[cfg(feature = "sqlite")]
 pub fn open_connection_in(name: &str, flags: OpenFlags, vfs: &str) -> rusqlite::Result<Connection> {
     init_sqlite();
+    initialised()?;
     Connection::open_with_flags_and_vfs(name, flags, vfs)
 }
 
@@ -102,6 +156,7 @@ pub fn open_connection_in(name: &str, flags: OpenFlags, vfs: &str) -> rusqlite::
 #[cfg(feature = "sqlite")]
 pub fn open_memory() -> rusqlite::Result<Connection> {
     init_sqlite();
+    initialised()?;
     Connection::open_in_memory()
 }
 
@@ -333,6 +388,40 @@ mod tests {
     /// Every variant, with the extremes a conversion could lose (the
     /// integer bounds, the largest and smallest floats, empty and
     /// non-ASCII text with a NUL, empty blobs), comes back as it went in.
+    /// The process's first open failing is every open's failure: a later one
+    /// isn't let through against an SQLCipher whose set-up never finished, and
+    /// the opener isn't run again.
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[test]
+    fn a_failed_first_open_is_the_failure_of_every_open_after_it() {
+        let cell = FirstOpen::new();
+        let calls = std::cell::Cell::new(0);
+        let first = first_open(&cell, || {
+            calls.set(calls.get() + 1);
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOMEM),
+                None,
+            ))
+        })
+        .unwrap_err();
+        assert!(
+            first.to_string().contains("could not initialise"),
+            "{first}"
+        );
+        // Even an opener that would work isn't tried, and answers the same.
+        let later = first_open(&cell, || {
+            calls.set(calls.get() + 1);
+            Connection::open_in_memory()
+        })
+        .unwrap_err();
+        assert_eq!(first.to_string(), later.to_string());
+        assert_eq!(calls.get(), 1);
+        // And a first open that works is the answer for the later ones.
+        let ok = FirstOpen::new();
+        first_open(&ok, Connection::open_in_memory).unwrap();
+        first_open(&ok, || panic!("opened again")).unwrap();
+    }
+
     #[test]
     fn every_value_comes_back_exactly() {
         let dir = tempfile::tempdir().unwrap();
@@ -429,7 +518,7 @@ mod tests {
         // The control for the test above: the same rows written by plain
         // SQLite (no key) are visible on disk.
         let dir = tempfile::tempdir().unwrap();
-        let conn = Connection::open(path(&dir)).unwrap();
+        let conn = open_connection(&path(&dir), OpenFlags::default()).unwrap();
         let db = EncryptedDb {
             conn: Mutex::new(Some(conn)),
         };

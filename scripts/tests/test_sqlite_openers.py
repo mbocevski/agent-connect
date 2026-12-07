@@ -73,11 +73,8 @@ def test_init_sqlite_sets_openssl_up_without_its_exit_cleanup() -> None:
         'not(all(target_family = "wasm", target_os = "unknown"))',
         "))]",
         "{",
-        "static READY: std::sync::Once = std::sync::Once::new();",
         "openssl_sys::init();",
-        "READY.call_once(|| {",
-        "drop(Connection::open_in_memory());",
-        "});",
+        "let _ = first_open(&FIRST_OPEN, Connection::open_in_memory);",
         "}",
     ]
 
@@ -90,8 +87,13 @@ def test_init_sqlite_finishes_sqlcipher_initialisation_before_any_thread_opens()
     ``Once`` that every other thread waits for. Only a run of many starts
     under load shows the fault, so this checks the code is there."""
     body = _sources()[HELPERS].split("pub fn init_sqlite() {\n", 1)[1].split("\n}\n", 1)[0]
-    assert "READY.call_once" in body
-    assert body.index("openssl_sys::init()") < body.index("READY.call_once")
+    assert "first_open(&FIRST_OPEN, Connection::open_in_memory)" in body
+    assert body.index("openssl_sys::init()") < body.index("first_open(")
+    # And the outcome is recorded, so a failure there is every later open's.
+    assert "OnceLock" in _sources()[HELPERS]
+    for helper in ("open_connection", "open_connection_in", "open_memory"):
+        fn = _sources()[HELPERS].split(f"pub fn {helper}(", 1)[1].split("\n}\n", 1)[0]
+        assert "initialised()?;" in fn, helper
 
 
 def _code(text: str) -> str:
@@ -117,6 +119,21 @@ def test_every_path_that_opens_a_connection_sets_openssl_up_first() -> None:
     # The helpers, the relay's store and its backup.
     assert len(opening) >= 4, opening
     assert missing == [], f"call agentconnect_core::db::init_sqlite() before connecting: {missing}"
+
+
+def test_test_code_opens_connections_through_the_helpers_too() -> None:
+    """A test that opens a raw connection can be the first in its process and
+    race SQLCipher's one-time set-up against the tests that went through
+    `init_sqlite`: the flake it closes comes back in CI."""
+    offenders = []
+    for top in SOURCES:
+        for path in sorted((ROOT / top.rsplit("/", 1)[0]).rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel == HELPERS or "target" in path.parts or "fuzz" in path.parts:
+                continue
+            if OPEN.search(_code(path.read_text(encoding="utf-8"))):
+                offenders.append(rel)
+    assert offenders == [], f"open the connection with agentconnect_core::db's helpers: {offenders}"
 
 
 def test_nothing_opens_a_connection_another_way() -> None:
