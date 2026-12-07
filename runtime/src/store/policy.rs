@@ -655,8 +655,13 @@ fn add_and_trim(
             "SELECT group_id FROM transcript_bytes ORDER BY bytes DESC, group_id LIMIT 1",
             &[],
         )?;
-        // Over the total, so some group holds bytes: the total is theirs.
-        drop_oldest_transcript(tx, &text_of(&biggest[0][0])?)?;
+        // None left, yet still over: a limit below nothing. The trim stops,
+        // as the Python's does; each turn before it took an entry or a
+        // total, so it never spins.
+        let Some(biggest) = biggest.first() else {
+            break;
+        };
+        drop_oldest_transcript(tx, &text_of(&biggest[0])?)?;
     }
     Ok(())
 }
