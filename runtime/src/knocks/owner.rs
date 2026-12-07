@@ -1056,7 +1056,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     /// rejection looks like no answer. It takes the human's proof, so an
     /// agent's request can't reach it:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0061
     /// use agentconnect_runtime::knocks::owner::{KnockOwnerHost, OwnerKnocks};
     ///
     /// fn agent<H: KnockOwnerHost>(owner: &OwnerKnocks<H>) {
@@ -1066,7 +1066,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     ///
     /// nor decide a request some other way from outside the runtime:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0624
     /// use agentconnect_runtime::knocks::owner::{KnockOwnerHost, OwnerKnocks};
     /// use agentconnect_runtime::store::knocks::KnockRequestRow;
     ///
