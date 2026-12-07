@@ -1,0 +1,5 @@
+{
+  "description": "The human's decisions on join requests as the Python engine makes them (SPEC 6.2, ADR-007 Decision 1): seeded runs of approve, reject, the re-check of a rule's approval before its Add (_check_rule_still_approves) and the list of requests waiting (join_approvals) on a copy of testdata/data-dir/daemon.sqlite3 with seeded invites, approvals, inbox rows, rule connections, a rule and outbox rows, each call with the room the group service answered, what the engine asked of the services it doesn't own, its answer or refusal, and a digest of the tables after it. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/approvals.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/approvals_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

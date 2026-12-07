@@ -1,0 +1,385 @@
+//! The human's decisions on join requests (SPEC 6.2; the Python engine's
+//! `approve`, `reject`, `_approve_join`, `_check_rule_still_approves` and
+//! `join_approvals`): approving one reserves a use of its invite and queues
+//! its Add, after checks in the Python's order (the request pending, the
+//! mailbox it came from, the hour it waits, the invite open, room in the
+//! group); a rule's approval is checked again before its Add is built
+//! (ADR-007 Decision 1).
+//!
+//! Everything runs in the caller's transaction. A refusal keeps the status
+//! it wrote on the way (a request that expired, an invite that closed), as
+//! the Python's does; a failure of the store's leaves nothing of the step.
+
+use crate::envelope::inbox_sender;
+use crate::errors::{ApiError, status_for};
+use crate::evaluation::still_approves;
+use crate::groups::GroupError;
+use crate::platform::{StorageError, Tx};
+use crate::pyjson::Json;
+use crate::store::invites::{self, Approval, InviteRow};
+use crate::store::{self, inbox, outbox, savepoint};
+use crate::trust::{Introduced, Request, identity_fingerprint};
+
+/// How long a join request waits for the human: past it, the request
+/// expires (`APPROVAL_TIMEOUT_SECS`).
+pub const APPROVAL_TIMEOUT_SECS: i64 = 3600;
+
+/// What the approvals ask of the rest of the runtime: the services the
+/// Python engine reaches through `self` that they don't own.
+pub trait ApproveHost {
+    /// The time now, in seconds.
+    fn now(&self) -> i64;
+
+    /// Whether the standing rules may decide (`RuleService.active`).
+    fn rules_active(&self) -> bool;
+
+    /// How many more members the group's policy admits (`GroupService.room`),
+    /// or `None` with no limit.
+    ///
+    /// # Errors
+    ///
+    /// The group service's.
+    fn room(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, GroupError>;
+
+    /// The introduction a decision used, for its re-check
+    /// (`introductions.used_by`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn used_by(&self, tx: &dyn Tx, intro_id: Option<&str>)
+    -> Result<Vec<Introduced>, StorageError>;
+
+    /// Withdraw a join a rule approved whose lifetime passed
+    /// (`RuleService.withdraw_join`), in this transaction.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn withdraw_join(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        identity: &str,
+        request_id: &str,
+    ) -> Result<(), StorageError>;
+
+    /// A row was queued: the outbox looks again once the transaction
+    /// commits (`_outbox_wake`).
+    fn wake_outbox(&self);
+}
+
+/// A refusal with `code` and `message`, at its code's status.
+fn refuse(code: &str, message: &str) -> GroupError {
+    GroupError::Refused(ApiError::new(status_for(code), code, message))
+}
+
+/// A step's failure, in a savepoint: the store's, or the group service's.
+struct Failed(GroupError);
+
+impl From<StorageError> for Failed {
+    fn from(e: StorageError) -> Self {
+        Failed(failed(&e))
+    }
+}
+
+fn failed(e: &StorageError) -> GroupError {
+    GroupError::Failed(e.to_string())
+}
+
+/// A step whose refusals keep what it wrote: run in a savepoint that only a
+/// failure rolls back.
+fn step<R>(
+    tx: &mut dyn Tx,
+    f: impl FnOnce(&mut dyn Tx) -> Result<Result<R, GroupError>, Failed>,
+) -> Result<R, GroupError> {
+    savepoint(tx, f).map_err(|Failed(e)| e)?
+}
+
+/// Whether `invite` takes no more joins: not open, expired, or every use
+/// taken, counting approvals under way (`_invite_closed`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn invite_closed(tx: &dyn Tx, invite: &InviteRow, now: i64) -> Result<bool, StorageError> {
+    Ok(invite.status != "open"
+        || now >= invite.expires_at
+        || invites::uses_taken(tx, &invite.invite_id)? >= invite.max_uses)
+}
+
+/// The human approves join request `request_id` (`approve`, after its
+/// check for a knock, which is the knock service's): its Add is queued, and
+/// a revoke of the human's no longer holds this identity's next joins here.
+/// `purpose` is for knocks only.
+///
+/// # Errors
+///
+/// A refusal of [`approve_join`]'s, `bad_request` for a purpose, or a
+/// failure.
+pub fn approve(
+    h: &dyn ApproveHost,
+    tx: &mut dyn Tx,
+    request_id: &str,
+    purpose: Option<&str>,
+) -> Result<Json, GroupError> {
+    if purpose.is_some() {
+        return Err(refuse("bad_request", "purpose is for knocks only"));
+    }
+    step(tx, |tx| {
+        let approval = match approved(h, tx, request_id) {
+            Ok(approval) => approval,
+            Err(refused @ GroupError::Refused(_)) => return Ok(Err(refused)),
+            Err(e @ GroupError::Failed(_)) => return Err(Failed(e)),
+        };
+        // The human lets this identity back in: a revoke of theirs no
+        // longer holds its next joins here (a rule's included).
+        store::trust::forget_revoked(tx, &approval.group_id, &approval.identity)?;
+        Ok(Ok(Json::Object(vec![(
+            "status".into(),
+            Json::String("approving".into()),
+        )])))
+    })
+}
+
+/// The human rejects join request `request_id` (`reject`, after its check
+/// for a knock). The peer isn't told.
+///
+/// # Errors
+///
+/// `not_found` unless it is pending, or the store's failure.
+pub fn reject(tx: &mut dyn Tx, request_id: &str) -> Result<Json, GroupError> {
+    let pending = invites::approval(&*tx, request_id)
+        .map_err(|e| failed(&e))?
+        .is_some_and(|a| a.status == "pending");
+    if !pending {
+        return Err(refuse("not_found", "no such pending request"));
+    }
+    invites::set_approval_status(tx, request_id, "rejected").map_err(|e| failed(&e))?;
+    Ok(Json::Object(vec![(
+        "status".into(),
+        Json::String("rejected".into()),
+    )]))
+}
+
+/// Commit the Add of a verified join request (`_approve_join`): it reserves
+/// one of the invite's uses before its Add is queued (SPEC 6.2 step 1), so a
+/// single-use link admits one joiner even when two redemptions arrive
+/// together. A request that expired, or whose invite closed, is marked so
+/// and refused; a full group refuses and leaves it pending.
+///
+/// # Errors
+///
+/// `not_found`, `expired`, `invite_not_open`, `removal_pending` or
+/// `group_full`, or a failure.
+pub fn approve_join(
+    h: &dyn ApproveHost,
+    tx: &mut dyn Tx,
+    request_id: &str,
+) -> Result<(), GroupError> {
+    approved(h, tx, request_id).map(drop)
+}
+
+/// [`approve_join`], and the approval it approved.
+fn approved(
+    h: &dyn ApproveHost,
+    tx: &mut dyn Tx,
+    request_id: &str,
+) -> Result<Approval, GroupError> {
+    step(tx, |tx| {
+        let approval = match invites::approval(&*tx, request_id)? {
+            Some(a) if a.status == "pending" => a,
+            _ => return Ok(Err(refuse("not_found", "no such pending request"))),
+        };
+        if !from_its_mailbox(&*tx, &approval)? {
+            invites::set_approval_status(tx, request_id, "expired")?;
+            let msg = "the request didn't come from the mailbox it names";
+            return Ok(Err(refuse("expired", msg)));
+        }
+        let now = h.now();
+        if now.saturating_sub(approval.received_at) > APPROVAL_TIMEOUT_SECS {
+            invites::set_approval_status(tx, request_id, "expired")?;
+            let msg = "the approval window (1 hour) has passed";
+            return Ok(Err(refuse("expired", msg)));
+        }
+        let open = match invites::invite(&*tx, &approval.invite_id)? {
+            Some(invite) => !invite_closed(&*tx, &invite, now)?,
+            None => false,
+        };
+        if !open {
+            invites::set_approval_status(tx, request_id, "rejected")?;
+            let msg = "the invite has no uses left or expired";
+            return Ok(Err(refuse("invite_not_open", msg)));
+        }
+        let room = h.room(&*tx, &approval.group_id).map_err(Failed)?;
+        if room.is_some_and(|r| r < 1) {
+            // The core would refuse the Add (SPEC 9.2). The request stays
+            // pending: removing a member makes room before it lapses.
+            return Ok(Err(if removal_pending(&*tx, &approval.group_id)? {
+                let msg = "a removal from the group isn't merged yet: approve again once it is";
+                refuse("removal_pending", msg)
+            } else {
+                let msg = "the group is full (its policy's max_members): remove someone first";
+                refuse("group_full", msg)
+            }));
+        }
+        invites::set_approval_status(tx, request_id, "approving")?;
+        let intent = Json::Object(vec![
+            ("type".into(), Json::String("add".into())),
+            ("request_id".into(), Json::String(request_id.into())),
+        ]);
+        let payload = Json::Object(vec![("intent".into(), intent)]);
+        outbox::enqueue(tx, "commit", Some(&approval.group_id), &payload, now)?;
+        h.wake_outbox();
+        Ok(Ok(approval))
+    })
+}
+
+/// Whether a join request came from the mailbox it names
+/// (`_check_approval_sender`, SPEC 6.2 step 3): its inbox row is keyed by
+/// the envelope's sender in the join requests' key space, or, recorded by a
+/// daemon before that key space, by the mailbox alone.
+fn from_its_mailbox(tx: &dyn Tx, approval: &Approval) -> Result<bool, StorageError> {
+    let envelope = serde_json::json!({"kind": "join_request", "sender": approval.mailbox_id});
+    let sender = inbox_sender(&envelope);
+    Ok(inbox::state(tx, &sender, &approval.request_id)?.is_some()
+        || inbox::state(tx, &approval.mailbox_id, &approval.request_id)?.is_some())
+}
+
+/// Whether this instance queued a removal from `group_id` that isn't merged
+/// yet (`_removal_pending`): a queued commit whose intent is a removal.
+fn removal_pending(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    for row in outbox::in_state(tx, "queued")? {
+        if row.kind != "commit" || row.group_id.as_deref() != Some(group_id) {
+            continue;
+        }
+        // `(payload.get("intent") or {}).get("type")`: no intent, or a
+        // falsy one, is none; anything else that isn't an object is the
+        // Python's failure.
+        let kind = match row.payload.get("intent") {
+            Some(intent @ Json::Object(_)) => intent.get("type"),
+            None | Some(Json::Null | Json::Bool(false)) => None,
+            Some(Json::Number(n)) if n.as_f64() == Some(0.0) => None,
+            Some(Json::String(s)) if s.is_empty() => None,
+            Some(Json::Array(a)) if a.is_empty() => None,
+            Some(_) => return Err(StorageError::Backend("outbox.payload intent".into())),
+        };
+        if matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Before the Add of a join a standing rule approved is built
+/// (`_check_rule_still_approves`): the rule must still approve it, as it was
+/// when it decided (ADR-007 Decision 1). A connection whose lifetime passed
+/// is withdrawn; one the rule no longer approves (disabled, narrowed or
+/// replaced while the commit waited) goes back to the human, the reserved
+/// use of the invite with it, its connection ended and its queued Add
+/// failed, all together.
+///
+/// # Errors
+///
+/// `lifetime` or `rule_withdrawn`, or a failure.
+pub fn rule_still_approves(
+    h: &dyn ApproveHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    approval: &Approval,
+) -> Result<(), GroupError> {
+    step(tx, |tx| {
+        let (request_id, identity) = (&approval.request_id, &approval.identity);
+        let auto = store::trust::autos(&*tx, group_id)?.remove(identity.as_str());
+        let Some(auto) = auto.filter(|a| &a.request_id == request_id && a.ended_at.is_none())
+        else {
+            return Ok(Ok(()));
+        };
+        let now = h.now();
+        if auto.expires_at.is_some_and(|at| now >= at) {
+            // Its lifetime passed before the Add: the connection is over.
+            h.withdraw_join(tx, group_id, identity, request_id)?;
+            let msg = "the connection's lifetime passed before its Add";
+            return Ok(Err(refuse("lifetime", msg)));
+        }
+        let request = join_request_of(h, &*tx, approval, auto.intro_id.as_deref())?;
+        let active = h.rules_active();
+        if still_approves(&*tx, &request, &auto.rule, &auto.rule_hash, active, false)? {
+            return Ok(Ok(()));
+        }
+        invites::set_approval_status(tx, request_id, "pending")?;
+        store::trust::end_auto(tx, group_id, identity, now)?;
+        // In the same step: the intent can't stay queued for a retry to
+        // build.
+        outbox::fail_queued_add(tx, request_id)?;
+        tracing::info!("join_rule_withdrawn");
+        Ok(Err(refuse(
+            "rule_withdrawn",
+            "the rule no longer approves this request",
+        )))
+    })
+}
+
+/// A rule's view of an approved join, as it decided on it
+/// (`_join_request_of`): its invite's `--pinned-only` included. An invite
+/// gone since reads as an ordinary one, which the `pinned` rule doesn't
+/// cover, so the re-check fails closed.
+fn join_request_of(
+    h: &dyn ApproveHost,
+    tx: &dyn Tx,
+    approval: &Approval,
+    intro_id: Option<&str>,
+) -> Result<Request, StorageError> {
+    let invite = invites::invite(tx, &approval.invite_id)?;
+    Ok(Request {
+        via: "join".into(),
+        identity: approval.identity.clone(),
+        invite_id: Some(approval.invite_id.clone()),
+        pinned_only: invite.as_ref().is_some_and(|i| i.pinned_only),
+        or_introduced: invite.as_ref().is_some_and(|i| i.or_introduced),
+        introductions: h.used_by(tx, intro_id)?,
+        ..Request::default()
+    })
+}
+
+/// The join requests waiting for the human (`join_approvals`), oldest
+/// first; one waiting past the hour expires instead. Each with how many
+/// requests on its invite claim its identity: more than one means someone
+/// else may hold one of its KeyPackages (docs/groups.md).
+///
+/// # Errors
+///
+/// A failure, also for an identity that isn't one.
+pub fn join_approvals(h: &dyn ApproveHost, tx: &mut dyn Tx) -> Result<Vec<Json>, GroupError> {
+    step(tx, |tx| {
+        let now = h.now();
+        let mut out = Vec::new();
+        for a in invites::approvals(&*tx, "pending")? {
+            if now.saturating_sub(a.received_at) > APPROVAL_TIMEOUT_SECS {
+                invites::set_approval_status(tx, &a.request_id, "expired")?;
+                continue;
+            }
+            let fingerprint = identity_fingerprint(&a.identity)
+                .map_err(|e| StorageError::Backend(format!("approvals.identity: {e}")))?;
+            let since = now.saturating_sub(APPROVAL_TIMEOUT_SECS);
+            let claims = invites::pending_approvals_of(&*tx, &a.invite_id, &a.identity, since)?;
+            out.push(Json::Object(vec![
+                ("request_id".into(), Json::String(a.request_id)),
+                ("group_id".into(), Json::String(a.group_id)),
+                ("identity".into(), Json::String(a.identity)),
+                ("display_name".into(), Json::String(a.display_name)),
+                ("received_at".into(), Json::Number(a.received_at.into())),
+                ("mailbox_id".into(), Json::String(a.mailbox_id)),
+                (
+                    "instance_id".into(),
+                    a.instance_id.map_or(Json::Null, Json::String),
+                ),
+                ("kind".into(), Json::String("join".into())),
+                ("display_name_verified".into(), Json::Bool(false)),
+                ("fingerprint".into(), Json::String(fingerprint)),
+                ("identity_requests".into(), Json::Number(claims.into())),
+            ]));
+        }
+        Ok(Ok(out))
+    })
+}
