@@ -143,6 +143,10 @@ mod tests {
             }
             self.tx.execute(sql, params)
         }
+
+        fn poison(&mut self) {
+            self.tx.poison();
+        }
     }
 
     fn item(key: &str) -> Item {

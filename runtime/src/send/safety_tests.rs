@@ -21,6 +21,8 @@ impl Tx for NoTx {
     fn execute(&mut self, _sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
         unreachable!("no reader here writes the store")
     }
+
+    fn poison(&mut self) {}
 }
 
 fn outbound(group_id: &str, kind: &str, size: usize) -> Outbound {

@@ -33,7 +33,7 @@ pub use spawn::TokioSpawn;
 pub use spawn::{LocalSpawn, Spawn, Task};
 #[cfg(feature = "native")]
 pub(crate) use storage::private_file;
-pub use storage::{Executed, Rows, SqlValue, Storage, StorageError, Tx};
+pub use storage::{Executed, POISONED, Rows, SqlValue, Storage, StorageError, Tx};
 #[cfg(feature = "sqlite")]
 pub use storage::{MemoryStorage, SqlCipherStorage};
 #[cfg(feature = "native")]
