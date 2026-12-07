@@ -20,6 +20,7 @@ use crate::config::{MAX_KNOCK_FAILURES_PER_HOUR, MAX_KNOCKS_OPENED_PER_MINUTE};
 use crate::emit::{self, Causes, Event, InTx, Recording, stored};
 use crate::envelope::inbox_sender;
 use crate::errors::ApiError;
+use crate::evaluation;
 use crate::inbound::{Failure, Kind};
 use crate::ledger::{self, Ledger, LedgerError};
 use crate::owner_domains::{self, Rule};
@@ -150,30 +151,6 @@ pub struct OwnerLimits {
     pub max_pending: u64,
     /// Knocks the replay ledger remembers at most.
     pub ledger_capacity: usize,
-}
-
-/// What a standing rule approved (`Decision.approval`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuleApproval {
-    /// The rule's name.
-    pub rule: String,
-    /// The anchor that held (`open`, `owner_domain`, ...).
-    pub anchor: String,
-    /// The rule's hash when it decided.
-    pub hash: String,
-}
-
-/// The standing rules' decision on a knock (`evaluation.Decision`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Ruled {
-    /// A rule approves it.
-    pub approval: Option<RuleApproval>,
-    /// Only an open door matched, and it is full: dropped.
-    pub drop: bool,
-    /// Rules at a cap, told to the human after the commit: (rule, cap).
-    pub capped: Vec<(String, &'static str)>,
-    /// A rule waits for its owner domain's fetch.
-    pub pending: bool,
 }
 
 /// One metadata-only audit row for a knock (`audit_knock`): never the
@@ -344,7 +321,12 @@ pub trait KnockOwnerHost: Send + Sync {
     /// # Errors
     ///
     /// The store's.
-    fn decide(&self, tx: &mut dyn Tx, request: &Request, now: i64) -> Result<Ruled, StorageError>;
+    fn decide(
+        &self,
+        tx: &mut dyn Tx,
+        request: &Request,
+        now: i64,
+    ) -> Result<evaluation::Decision, StorageError>;
     /// Whether `rule` still approves `request` as it did at `digest`
     /// (`evaluation.still_approves`).
     ///
@@ -891,7 +873,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         tx: &mut dyn Tx,
         batch: &mut Vec<Event>,
         a: &Arrival<'_>,
-        (ruled, check, intro_id): (Ruled, Option<&'static str>, Option<String>),
+        (ruled, check, intro_id): (evaluation::Decision, Option<&'static str>, Option<String>),
         now: i64,
     ) -> Result<Outcome, Abort> {
         let host = &self.host;
@@ -1008,7 +990,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         capped: &mut Vec<(String, &'static str)>,
         owner_domain: Option<&str>,
         (ts, request_id): (i64, &str),
-    ) -> Result<(Ruled, Option<&'static str>, Option<String>), StorageError> {
+    ) -> Result<(evaluation::Decision, Option<&'static str>, Option<String>), StorageError> {
         let host = &self.host;
         let (identity, directory, name) = knocker;
         let introductions = host.introductions(tx, identity, now, ts)?;

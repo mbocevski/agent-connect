@@ -14,9 +14,10 @@ use agentconnect_core::ledger::{MemoryLedger, ReplayLedger};
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::emit::{self, Causes, Event, Recording};
+use agentconnect_runtime::evaluation::{Approval, Decision};
 use agentconnect_runtime::inbound::Failure;
 use agentconnect_runtime::knocks::owner::{
-    KnockAudit, KnockOwnerHost, Knocked, OwnerError, OwnerKnocks, OwnerLimits, RuleApproval, Ruled,
+    KnockAudit, KnockOwnerHost, Knocked, OwnerError, OwnerKnocks, OwnerLimits,
 };
 use agentconnect_runtime::owner_domains::Rule;
 use agentconnect_runtime::platform::{
@@ -343,15 +344,20 @@ impl KnockOwnerHost for Host {
             })
             .collect())
     }
-    fn decide(&self, _: &mut dyn Tx, request: &Request, now: i64) -> Result<Ruled, StorageError> {
+    fn decide(
+        &self,
+        _: &mut dyn Tx,
+        request: &Request,
+        now: i64,
+    ) -> Result<Decision, StorageError> {
         self.log(json!(["decide", request_json(request), now]));
         let d = self.step("decision");
-        let approval = d["approval"].as_object().map(|a| RuleApproval {
+        let approval = d["approval"].as_object().map(|a| Approval {
             rule: a["rule"].as_str().unwrap().into(),
             anchor: a["anchor"].as_str().unwrap().into(),
             hash: a["hash"].as_str().unwrap().into(),
         });
-        Ok(Ruled {
+        Ok(Decision {
             approval,
             drop: d["drop"] == true,
             capped: capped(&d["capped"]),
