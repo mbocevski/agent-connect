@@ -1,8 +1,10 @@
-//! Contract vector `testdata/runtime-rule-connections.json`: the rule
-//! service's connection paths (`agentconnect.runtime.trust.RuleService`,
-//! ADR-007) and `agentconnect_runtime::rules::connections` answer the same,
+//! Contract vectors `testdata/runtime-rule-connections.json` and
+//! `testdata/runtime-rule-revoke.json`: the rule service's connection
+//! paths, revokes, owner-domain re-checks and caps
+//! (`agentconnect.runtime.trust.RuleService`, ADR-007) and
+//! `agentconnect_runtime::rules::{connections, revoke}` answer the same,
 //! make the same calls to the rest of the runtime in the same order, and
-//! leave the same trust tables, step by step, on the same copy of the
+//! leave the same tables, step by step, on the same copy of the
 //! data-directory fixture. The host here answers each call as the Python's
 //! stand-in did, and refuses one it didn't make. The Python side is
 //! `daemon/tests/test_rule_connections_vectors.py`.
@@ -11,6 +13,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use agentconnect_core::encoding::b64;
+use agentconnect_core::rng::Rng;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError, Tx,
@@ -19,14 +23,29 @@ use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::rules::connections::{
     self, Audit, ConnectionsHost, Instance, JoinApproval, Leaf, Member,
 };
+use agentconnect_runtime::rules::revoke::{self, QueuedRemoval, RevokeError, RevokeHost};
 use agentconnect_runtime::store::Store;
 use agentconnect_runtime::store::trust;
+use agentconnect_runtime::tokens::{Human, HumanDigest};
+use agentconnect_runtime::trust::Introduced;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const TABLES: [(&str, &str); 2] = [
-    ("trust_rules", "name"),
-    ("auto_connections", "group_id, identity"),
+/// Each table the vectors digest, with the rest of its query.
+const TABLES: &[(&str, &str)] = &[
+    ("trust_rules", "ORDER BY name"),
+    ("auto_connections", "ORDER BY group_id, identity"),
+];
+
+const REVOKE_TABLES: &[(&str, &str)] = &[
+    ("trust_rules", "ORDER BY name"),
+    ("auto_connections", "ORDER BY group_id, identity"),
+    ("owner_domain_fetches", "ORDER BY domain"),
+    (
+        "owner_domain_history",
+        "ORDER BY domain, identity, directory, name",
+    ),
+    ("kv", "WHERE key LIKE 'rules/%' ORDER BY key"),
 ];
 
 fn testdata(name: &str) -> PathBuf {
@@ -55,6 +74,9 @@ fn cell(v: &SqlValue) -> Value {
         SqlValue::Null => Value::Null,
         SqlValue::Integer(n) => json!(n),
         SqlValue::Text(s) => json!(s),
+        SqlValue::Blob(b) => {
+            json!({"hex": b.iter().map(|x| format!("{x:02x}")).collect::<String>()})
+        }
         other => panic!("a column these tables don't hold: {other:?}"),
     }
 }
@@ -65,18 +87,27 @@ fn sql_value(v: &Value) -> SqlValue {
         Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
         Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
         Value::String(s) => SqlValue::Text(s.clone()),
+        Value::Object(o) => {
+            let hex = o["hex"].as_str().unwrap();
+            SqlValue::Blob(
+                (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect(),
+            )
+        }
         other => panic!("a setup value: {other}"),
     }
 }
 
-fn tables(tx: &dyn Tx) -> Value {
+fn tables(tx: &dyn Tx, which: &[(&str, &str)]) -> Value {
     let mut out = serde_json::Map::new();
-    for (table, order) in TABLES {
+    for (table, rest) in which {
         let rows = tx
-            .query(&format!("SELECT * FROM {table} ORDER BY {order}"), &[])
+            .query(&format!("SELECT * FROM {table} {rest}"), &[])
             .unwrap();
         out.insert(
-            table.into(),
+            (*table).into(),
             Value::Array(
                 rows.iter()
                     .map(|r| Value::Array(r.iter().map(cell).collect()))
@@ -290,13 +321,91 @@ impl ConnectionsHost for Replay {
         Ok(self.call("tier_lifetime", json!([group_id])).as_i64())
     }
 
-    fn add_failed(&self, request_id: &str, reason: &str) -> Result<(), StorageError> {
+    fn add_failed(
+        &self,
+        _: &mut dyn Tx,
+        request_id: &str,
+        reason: &str,
+    ) -> Result<(), StorageError> {
         self.call("add_failed", json!([request_id, reason]));
         Ok(())
     }
 
     fn audit_retention_days(&self) -> i64 {
         self.retention
+    }
+}
+
+impl RevokeHost for Replay {
+    fn pinned_only(&self, _: &dyn Tx, invite_id: &str) -> Result<bool, StorageError> {
+        Ok(self
+            .call("pinned_only", json!([invite_id]))
+            .as_bool()
+            .unwrap())
+    }
+
+    fn introduction_candidates(
+        &self,
+        _: &dyn Tx,
+        identity: &str,
+        now: i64,
+    ) -> Result<Vec<Introduced>, StorageError> {
+        let rows = self.call("introduction_candidates", json!([identity, now]));
+        Ok(rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| Introduced {
+                intro_id: s(&i["intro_id"]).unwrap(),
+                introducer: s(&i["introducer"]).unwrap(),
+                origin: s(&i["origin"]).unwrap(),
+                verified: i["verified"].as_bool().unwrap(),
+                eligible: i["eligible"].as_bool().unwrap(),
+            })
+            .collect())
+    }
+
+    fn queued_removals(
+        &self,
+        _: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<Vec<QueuedRemoval>, StorageError> {
+        let rows = self.call("queued_removals", json!([group_id, identity]));
+        Ok(rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| QueuedRemoval {
+                seq: r[0].as_i64().unwrap(),
+                built: r[1].as_bool().unwrap(),
+            })
+            .collect())
+    }
+
+    fn fail_outbox(&self, _: &mut dyn Tx, seq: i64) -> Result<(), StorageError> {
+        self.call("fail_outbox", json!([seq]));
+        Ok(())
+    }
+
+    fn void_from(
+        &self,
+        _: &mut dyn Tx,
+        group_id: &str,
+        introducer: &str,
+    ) -> Result<(), StorageError> {
+        self.call("void_from", json!([group_id, introducer]));
+        Ok(())
+    }
+
+    fn void_introductions(&self, _: &mut dyn Tx, introducer: &str) -> Result<(), StorageError> {
+        self.call("void_introductions", json!([introducer]));
+        Ok(())
+    }
+
+    fn emit(&self, kind: &str, data: &Json) -> Result<(), StorageError> {
+        self.call("emit", json!([kind, Value::from(data)]));
+        Ok(())
     }
 }
 
@@ -321,8 +430,30 @@ fn connection(tx: &dyn Tx, group_id: &Value, identity: &Value) -> trust::AutoCon
         .unwrap()
 }
 
+/// The human's proof, from a token derived from the run's seed: the
+/// revokes are human-only.
+fn human() -> Human<'static> {
+    static TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        b64(&Rng::for_test("rule-revoke/human").array::<32>().unwrap())
+    });
+    HumanDigest::for_tests(&TOKEN).admit(&TOKEN).unwrap()
+}
+
+/// How a step stopped: refused as the local API refuses, or otherwise.
+#[derive(Debug)]
+enum Failed {
+    Api(u16, String),
+    Other(#[allow(dead_code, reason = "shown when a step fails")] StorageError),
+}
+
+impl From<StorageError> for Failed {
+    fn from(e: StorageError) -> Self {
+        Self::Other(e)
+    }
+}
+
 /// One step through the Rust: what it answered, as the vectors keep it.
-fn step(h: &Replay, s: &Value) -> Result<Value, StorageError> {
+fn step(h: &Replay, s: &Value) -> Result<Value, Failed> {
     let a = &s["args"];
     let text = |i: usize| a[i].as_str().unwrap();
     let in_tx = |f: &mut dyn FnMut(&mut dyn Tx) -> Result<Value, StorageError>| {
@@ -334,7 +465,85 @@ fn step(h: &Replay, s: &Value) -> Result<Value, StorageError> {
         Ok::<_, StorageError>(out)
     };
     let events = |e: Vec<Json>| Value::Array(e.iter().map(Value::from).collect());
-    match s["op"].as_str().unwrap() {
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let answer = |r: Result<agentconnect_runtime::pyjson::Json, RevokeError>| match r {
+        Ok(j) => Ok(Value::from(&j)),
+        Err(RevokeError::Api(e)) => Err(Failed::Api(e.status, e.code)),
+        Err(RevokeError::Storage(e)) => Err(Failed::Other(e)),
+    };
+    Ok(match s["op"].as_str().unwrap() {
+        "revoke" => {
+            return answer(revoke::revoke(
+                &human(),
+                h,
+                text(0),
+                a[1].as_str(),
+                a[2].as_bool().unwrap(),
+                a[3].as_bool().unwrap(),
+            ));
+        }
+        "revoke_introduced" => {
+            return answer(revoke::revoke_introduced(
+                &human(),
+                h,
+                text(0),
+                &strings(&a[1]),
+            ));
+        }
+        "introduced_by" => Value::Array(
+            revoke::introduced_by(&human(), h, text(0))?
+                .iter()
+                .map(Value::from)
+                .collect(),
+        ),
+        "recheck" => {
+            revoke::recheck_owner_domains(h, &strings(&a[0]).into_iter().collect())?;
+            Value::Null
+        }
+        "quota" => {
+            revoke::relay_quota_reached(h, text(0))?;
+            Value::Null
+        }
+        "capped" => {
+            let capped: Vec<(String, String)> = a[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| {
+                    (
+                        x[0].as_str().unwrap().to_owned(),
+                        x[1].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            revoke::tell_capped(h, &capped)?;
+            Value::Null
+        }
+        op => connection_step(h, s, op, &in_tx, &events)?,
+    })
+}
+
+/// Run `f` in a transaction of the host's, and what it answered.
+type InTx<'a> = dyn Fn(&mut dyn FnMut(&mut dyn Tx) -> Result<Value, StorageError>) -> Result<Value, StorageError>
+    + 'a;
+
+/// A connection path's step.
+fn connection_step(
+    h: &Replay,
+    s: &Value,
+    op: &str,
+    in_tx: &InTx<'_>,
+    events: &dyn Fn(Vec<Json>) -> Value,
+) -> Result<Value, StorageError> {
+    let a = &s["args"];
+    let text = |i: usize| a[i].as_str().unwrap();
+    match op {
         "tick" | "end" => Ok(Value::Null),
         "sql" => {
             let params: Vec<SqlValue> = a[1].as_array().unwrap().iter().map(sql_value).collect();
@@ -375,12 +584,9 @@ fn step(h: &Replay, s: &Value) -> Result<Value, StorageError> {
     }
 }
 
-#[test]
-fn the_connection_paths_are_the_pythons_step_by_step() {
-    let v: Value = serde_json::from_str(
-        &std::fs::read_to_string(testdata("runtime-rule-connections.json")).unwrap(),
-    )
-    .unwrap();
+/// Replay the vectors in `file`, digesting `which` tables after each step.
+fn replay(file: &str, which: &'static [(&str, &str)]) {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(testdata(file)).unwrap()).unwrap();
     let (_dir, store) = open();
     store
         .transaction(|tx| {
@@ -400,14 +606,25 @@ fn the_connection_paths_are_the_pythons_step_by_step() {
     };
     let steps = v["steps"].as_array().unwrap();
     assert!(steps.len() > 300);
-    let mut refused = 0;
+    let (mut refused, mut answered) = (0, 0);
     for (i, s) in steps.iter().enumerate() {
         *host.now.lock().unwrap() = s["now"].as_i64().unwrap();
         *host.calls.lock().unwrap() = s["calls"].as_array().unwrap().iter().cloned().collect();
         let got = step(&host, s);
-        match (&got, s.get("error")) {
+        match (&got, s["error"].as_str()) {
             (Ok(value), None) => assert_eq!(value, &s["result"], "step {i}: {s}"),
-            (Err(_), Some(_)) => refused += 1,
+            (Err(Failed::Api(status, code)), Some("ApiError")) => {
+                assert_eq!(
+                    (status, code.as_str()),
+                    (
+                        &s["status"].as_u64().unwrap().try_into().unwrap(),
+                        s["code"].as_str().unwrap()
+                    ),
+                    "step {i}: {s}"
+                );
+                answered += 1;
+            }
+            (Err(Failed::Other(_)), Some(e)) if e != "ApiError" => refused += 1,
             (got, want) => panic!("step {i}: {got:?}, the Python: {want:?}: {s}"),
         }
         let left: Vec<Value> = host.calls.lock().unwrap().drain(..).collect();
@@ -415,13 +632,26 @@ fn the_connection_paths_are_the_pythons_step_by_step() {
             left.is_empty(),
             "step {i}: calls the Rust didn't make: {left:?}"
         );
-        let rows = host.store.transaction(|tx| Ok(tables(tx))).unwrap();
+        let rows = host.store.transaction(|tx| Ok(tables(tx, which))).unwrap();
         assert_eq!(digest(&rows), s["digest"], "step {i}: the tables' digest");
         if let Some(expected) = s.get("tables") {
             assert_eq!(&rows, expected, "step {i}: tables");
         }
     }
     assert!(refused > 0, "no step reads a row the store wouldn't write");
+    if which == REVOKE_TABLES {
+        assert!(answered > 0, "no step is refused as the API refuses it");
+    }
+}
+
+#[test]
+fn the_connection_paths_are_the_pythons_step_by_step() {
+    replay("runtime-rule-connections.json", TABLES);
+}
+
+#[test]
+fn the_revokes_rechecks_and_caps_are_the_pythons_step_by_step() {
+    replay("runtime-rule-revoke.json", REVOKE_TABLES);
 }
 
 /// A host for the lifetime cases: no tier, and each call as `Replay` takes
@@ -552,5 +782,25 @@ fn an_approval_whose_audit_fails_tells_no_one() {
     assert!(
         h.calls.lock().unwrap().is_empty(),
         "the audit was asked for"
+    );
+}
+
+/// A rule whose fields aren't its kind's shape (an empty pin list) fails
+/// the list of rules that still match a connection, as the Python's
+/// `match` raises on it: never a rule left out of what the human is told.
+#[test]
+fn a_rule_whose_fields_arent_its_kinds_shape_fails_the_still_matching_list() {
+    let (_dir, h) = lifetime_host("{}");
+    *h.calls.lock().unwrap() = [json!(["introduction_candidates", ["ac:v0:x", 1000], []])].into();
+    let got = h
+        .store
+        .transaction(|tx| {
+            let c = trust::autos(tx, "g")?.remove("ac:v0:x").unwrap();
+            Ok(revoke::still_matching(&h, tx, &c))
+        })
+        .unwrap();
+    assert!(
+        matches!(&got, Err(StorageError::Backend(why)) if why == "unreadable rule fields"),
+        "{got:?}"
     );
 }

@@ -1,9 +1,11 @@
-"""Contract vector ``testdata/runtime-rule-connections.json``: what the
-Python runtime's ``RuleService`` (``agentconnect.runtime.trust``, ADR-007)
-does with the connections the standing rules made, step by step in a seeded
-run: each operation's answer, the calls it makes to the rest of the runtime
-with what they answered, and the trust tables. The Rust runtime must do the
-same (``runtime/tests/rule_connections_vectors.rs``, ADR-011). This test
+"""Contract vectors ``testdata/runtime-rule-connections.json`` and
+``testdata/runtime-rule-revoke.json``: what the Python runtime's
+``RuleService`` (``agentconnect.runtime.trust``, ADR-007) does with the
+connections the standing rules made, and when the human revokes them, owner
+files are fetched again or a rule meets a cap, step by step in seeded runs:
+each operation's answer, the calls it makes to the rest of the runtime with
+what they answered, and the tables. The Rust runtime must do the same
+(``runtime/tests/rule_connections_vectors.rs``, ADR-011). This test
 recomputes the file from the Python, so it can't drift from it: after a
 change to the service, run ``scripts/gen_connections_vectors.py``."""
 

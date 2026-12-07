@@ -12,9 +12,11 @@
 //! (the knocks, a connection's ending, events, the audit row) are the
 //! host's.
 //!
-//! And what happens to the connections the rules made ([`connections`]).
+//! And what happens to the connections the rules made ([`connections`]),
+//! and the human's revokes of them ([`revoke`]).
 
 pub mod connections;
+pub mod revoke;
 
 use std::collections::BTreeSet;
 use std::fmt;
