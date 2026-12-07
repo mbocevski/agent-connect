@@ -38,8 +38,8 @@ pub(super) const DELIVERIES: &str = "deliveries: porter2";
 /// The send path's (`Engine._queue_card`).
 pub(super) const CARD: &str = "agent card: porter2";
 
-fn failure(e: &crate::inbound::Failure) -> StorageError {
-    StorageError::Backend(e.reason.clone())
+fn failure(e: crate::inbound::Failure) -> StorageError {
+    StorageError::Backend(e.reason)
 }
 
 /// A limit of the config's policy (`Config::policy_limits`).
@@ -236,7 +236,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
     ) -> Result<Option<Json>, StorageError> {
         self.t
             .emit_with(tx, None, kind, Some(cause), data)
-            .map_err(|e| failure(&e))?;
+            .map_err(failure)?;
         Ok(None)
     }
 
@@ -335,7 +335,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RevokeHost for ApiHost<'_, '_, 
     }
 
     fn emit(&self, kind: &str, data: &Json) -> Result<(), StorageError> {
-        self.t.emit(None, kind, None, data).map_err(|e| failure(&e))
+        self.t.emit(None, kind, None, data).map_err(failure)
     }
 }
 
@@ -417,7 +417,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
         self.host
             .t
             .emit_with(&mut **self.tx, None, kind, None, &data)
-            .map_err(|e| failure(&e))
+            .map_err(failure)
     }
 
     /// The human's rule change (`Safety.audit` from `RuleService._record`).
@@ -443,4 +443,137 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
     /// yet, and the one the knocks port brings scans when it starts
     /// ("knocks: porter").
     fn wake_knocks(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::node::apply::tests::{Native, node};
+    use crate::platform::{Executed, Rows, SqlValue};
+    use crate::rules::connections::Audit;
+
+    /// `f` over a host on a node transaction that then rolls back.
+    fn within(node: &Native, f: impl FnOnce(&ApiHost<'_, '_, NativeHost, NativeTimer>)) {
+        let _ = node.transact(None, |t| {
+            f(&ApiHost::new(t));
+            Err::<(), _>(crate::node::inbound::not_ported("test: roll back"))
+        });
+    }
+
+    type NativeHost = crate::platform::NativeTransport;
+    type NativeTimer = crate::platform::TokioTimer;
+
+    fn count(tx: &dyn Tx, sql: &str) -> usize {
+        tx.query(sql, &[]).unwrap().len()
+    }
+
+    /// A transaction whose every write fails.
+    struct NoWrites<'a>(&'a mut dyn Tx);
+
+    impl Tx for NoWrites<'_> {
+        fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, StorageError> {
+            self.0.query(sql, params)
+        }
+        fn execute(&mut self, _: &str, _: &[SqlValue]) -> Result<Executed, StorageError> {
+            Err(StorageError::Backend("no writes".into()))
+        }
+        fn poison(&mut self) {
+            self.0.poison();
+        }
+    }
+
+    /// An instance's field reads as the Python's `str()` of it.
+    #[test]
+    fn a_stored_instances_field_reads_as_the_pythons_str() {
+        assert_eq!(field(&json!({}), "k"), None);
+        assert_eq!(field(&json!({"k": null}), "k"), None);
+        assert_eq!(field(&json!({"k": "s"}), "k"), Some("s".into()));
+        assert_eq!(field(&json!({"k": 5}), "k"), Some("5".into()));
+    }
+
+    /// The connections' host writes where the Python's does: an audit row
+    /// of the route's time, the voided introductions; the knock service's
+    /// part is a seam, and the first seam hit is the one named.
+    #[tokio::test]
+    async fn the_connections_host_writes_where_the_pythons_does() {
+        let (_dir, node, group) = node();
+        within(&node, |host| {
+            let mut tx = host.t.lend();
+            let before = count(&**tx, "SELECT 1 FROM audit");
+            let entry = Audit {
+                group_id: group.clone(),
+                direction: "in".into(),
+                sender: "ac:v0:p".into(),
+                msg_id: "m".into(),
+                kind: "join".into(),
+                size: 0,
+                decision: "auto_approved".into(),
+                reason: "pinned".into(),
+            };
+            host.audit(&mut **tx, &entry).unwrap();
+            let rows = tx
+                .query(
+                    "SELECT at, kind, decision FROM audit ORDER BY seq DESC LIMIT 1",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(count(&**tx, "SELECT 1 FROM audit"), before + 1);
+            assert_eq!(
+                rows[0],
+                [
+                    SqlValue::Integer(host.t.now_secs()),
+                    SqlValue::Text("join".into()),
+                    SqlValue::Text("auto_approved".into())
+                ]
+            );
+            host.void_instances(&mut **tx, &group, &[]).unwrap();
+            assert_eq!(host.seam(), None);
+            assert!(host.add_failed(&mut **tx, "r", "why").is_err());
+            assert_eq!(host.seam(), Some(KNOCKS));
+            // A later seam doesn't replace the first.
+            let _ = host.hit(CARD);
+            assert_eq!(host.seam(), Some(KNOCKS));
+        });
+    }
+
+    /// An event the route's transaction can't record is the store's
+    /// failure, for the connections' host and the revokes' alike.
+    #[tokio::test]
+    async fn an_event_that_cant_be_recorded_is_the_stores_failure() {
+        let (_dir, node, _group) = node();
+        within(&node, |host| {
+            let mut tx = host.t.lend();
+            let data = Json::Object(vec![]);
+            let told = host.told(&mut NoWrites(&mut **tx), "connection_ended", "c", &data);
+            assert!(matches!(told, Err(StorageError::Backend(_))), "{told:?}");
+        });
+        within(&node, |host| {
+            host.emit("rule_changed", &Json::Object(vec![])).unwrap();
+        });
+    }
+
+    /// The rules' host reads and writes the knocks over the lent
+    /// transaction, and ends a connection when the rule's lifetime says.
+    #[tokio::test]
+    async fn the_rules_host_reads_the_knocks_over_the_lent_transaction() {
+        let (_dir, node, group) = node();
+        within(&node, |host| {
+            let mut rules = RulesNode::new(host);
+            assert_eq!(rules.knock_status("no such knock").unwrap(), None);
+            rules
+                .withdraw_knock_approval("no such knock", "rule")
+                .unwrap();
+            let c = AutoConnection {
+                group_id: group.clone(),
+                identity: "ac:v0:p".into(),
+                rule: "gone".into(),
+                approved_at: 1,
+                expires_at: Some(10),
+                ..AutoConnection::default()
+            };
+            assert_eq!(rules.ends_at(&c).unwrap(), Some(10));
+        });
+    }
 }

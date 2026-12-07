@@ -430,7 +430,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::node) mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
@@ -449,11 +449,11 @@ mod tests {
         Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, SqlValue, TokioTimer,
     };
 
-    type Native = Node<NativeTransport, TokioTimer>;
+    pub(in crate::node) type Native = Node<NativeTransport, TokioTimer>;
 
     /// A node over a copy of the Python runtime's data directory
     /// (`testdata/data-dir/`); its group's id.
-    fn node() -> (tempfile::TempDir, Native, String) {
+    pub(in crate::node) fn node() -> (tempfile::TempDir, Native, String) {
         let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
         let expected: Value =
             serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
