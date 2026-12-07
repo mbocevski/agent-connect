@@ -49,6 +49,10 @@ impl Tx for Failing<'_> {
         }
         self.inner.execute(sql, params)
     }
+
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
 }
 
 fn tables(tx: &dyn Tx) -> Vec<Rows> {
@@ -234,4 +238,319 @@ fn a_step_through_a_lending_host_is_all_or_nothing() {
         })
         .unwrap();
     assert_eq!(kept[2].len(), 1, "the step's write is kept");
+}
+
+fn fresh_store(keys: &MemoryKeyStore) -> (tempfile::TempDir, SqlStore) {
+    let dir = tempfile::tempdir().unwrap();
+    for f in ["mls.sqlite3", "daemon.sqlite3"] {
+        std::fs::copy(testdata("data-dir").join(f), dir.path().join(f)).unwrap();
+    }
+    let store = DataDir::open(dir.path(), keys).unwrap().daemon;
+    (dir, store)
+}
+
+type SqlStore = agentconnect_runtime::platform::SqlCipherStorage;
+
+fn test_keys() -> MemoryKeyStore {
+    let keys = MemoryKeyStore::new();
+    keys.put(
+        DB_KEY,
+        &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+    )
+    .unwrap();
+    keys
+}
+
+/// A transcript entry whose trim fails between deleting the entry and
+/// lowering its group's byte total, after which the caller commits: the
+/// totals still match the rows kept.
+#[test]
+fn a_failed_trim_leaves_the_byte_totals_matching_the_rows() {
+    /// Fails the first lowering of a byte total (a negative delta).
+    struct FailLowering<'a> {
+        inner: &'a mut dyn Tx,
+        armed: bool,
+    }
+    impl Tx for FailLowering<'_> {
+        fn query(&self, sql: &str, p: &[SqlValue]) -> Result<Rows, StorageError> {
+            self.inner.query(sql, p)
+        }
+        fn execute(&mut self, sql: &str, p: &[SqlValue]) -> Result<Executed, StorageError> {
+            if self.armed
+                && sql.starts_with("INSERT INTO transcript_bytes")
+                && matches!(p.get(1), Some(SqlValue::Integer(n)) if *n < 0)
+            {
+                self.armed = false;
+                return Err(StorageError::Backend("injected".into()));
+            }
+            self.inner.execute(sql, p)
+        }
+        fn poison(&mut self) {
+            self.inner.poison();
+        }
+    }
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    let keep = TranscriptKeep {
+        rows: 2,
+        sender_rows: 100,
+        group_bytes: 1 << 20,
+        total_bytes: 1 << 30,
+    };
+    let inner = Json::Object(vec![("text".into(), Json::String("hello".into()))]);
+    let add = |tx: &mut dyn Tx, n: i64| {
+        let msg_id = format!("m{n}");
+        policy::transcript_add(
+            tx,
+            &TranscriptRow {
+                group_id: "gD",
+                at: n,
+                direction: "in",
+                sender: "ac:v0:s",
+                msg_id: &msg_id,
+                kind: "a2a.message",
+                inner: &inner,
+            },
+            keep,
+        )
+    };
+    store
+        .transaction(|tx| {
+            tx.execute("DELETE FROM transcript", &[])?;
+            tx.execute("DELETE FROM transcript_bytes", &[])?;
+            add(tx, 1)?;
+            add(tx, 2)?;
+            // The third entry trims the first; lowering the total fails.
+            let mut failing = FailLowering {
+                inner: tx,
+                armed: true,
+            };
+            assert!(add(&mut failing, 3).is_err());
+            Ok(())
+        })
+        .unwrap();
+    let (rows, sum, total) = store
+        .transaction(|tx| {
+            let n = |q: &str| match &tx.query(q, &[]).unwrap()[0][0] {
+                SqlValue::Integer(n) => *n,
+                other => panic!("{other:?}"),
+            };
+            Ok((
+                n("SELECT COUNT(*) FROM transcript WHERE group_id = 'gD'"),
+                n("SELECT COALESCE(SUM(size), 0) FROM transcript WHERE group_id = 'gD'"),
+                policy::transcript_bytes(tx, Some("gD"))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(rows, 2, "the failed entry isn't kept, nor its trim");
+    assert_eq!(sum, total, "the byte total is the rows' sizes");
+}
+
+/// The caller's transaction, failing every write of the key "boom" and the
+/// first `ROLLBACK TO`.
+struct RollbackFails<'a> {
+    inner: &'a mut dyn Tx,
+    rollbacks_failed: usize,
+}
+
+impl Tx for RollbackFails<'_> {
+    fn query(&self, sql: &str, p: &[SqlValue]) -> Result<Rows, StorageError> {
+        self.inner.query(sql, p)
+    }
+    fn execute(&mut self, sql: &str, p: &[SqlValue]) -> Result<Executed, StorageError> {
+        if sql.starts_with("ROLLBACK TO") && self.rollbacks_failed == 0 {
+            self.rollbacks_failed += 1;
+            return Err(StorageError::Backend("rollback failed".into()));
+        }
+        if matches!(p.first(), Some(SqlValue::Text(k)) if k == "boom") {
+            return Err(StorageError::Backend("injected".into()));
+        }
+        self.inner.execute(sql, p)
+    }
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
+}
+
+fn put(tx: &mut dyn Tx, key: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO kv (key, value) VALUES (?, 'v')",
+        &[SqlValue::Text(key.into())],
+    )
+    .map(drop)
+}
+
+/// A step that can't be rolled back, alone or inside another: the step
+/// answers that the transaction is aborted, the caller's commit fails, and
+/// nothing is kept, the caller's own writes included.
+#[test]
+fn a_step_that_cant_be_rolled_back_keeps_nothing() {
+    use agentconnect_runtime::platform::POISONED;
+    use agentconnect_runtime::store::savepoint;
+    let keys = test_keys();
+    for nested in [false, true] {
+        let (_dir, store) = fresh_store(&keys);
+        let committed = store.transaction(|tx| {
+            put(tx, "probe/caller")?;
+            let mut bad = RollbackFails {
+                inner: tx,
+                rollbacks_failed: 0,
+            };
+            let step: Result<(), StorageError> = if nested {
+                savepoint(&mut bad, |tx| {
+                    put(tx, "probe/outer")?;
+                    savepoint(tx, |tx| {
+                        put(tx, "probe/inner")?;
+                        put(tx, "boom")
+                    })
+                })
+            } else {
+                savepoint(&mut bad, |tx| {
+                    put(tx, "probe/one")?;
+                    put(tx, "boom")
+                })
+            };
+            assert!(
+                matches!(&step, Err(StorageError::Aborted(why)) if why == POISONED),
+                "nested={nested}: {step:?}"
+            );
+            // The caller goes on, and commits.
+            Ok(())
+        });
+        assert!(
+            matches!(&committed, Err(StorageError::Aborted(why)) if why == POISONED),
+            "nested={nested}: {committed:?}"
+        );
+        let kept = store
+            .transaction(|tx| tx.query("SELECT key FROM kv WHERE key LIKE 'probe/%'", &[]))
+            .unwrap();
+        assert!(kept.is_empty(), "nested={nested}: {kept:?}");
+    }
+}
+
+/// The statements a transaction ran.
+struct Recording<'a> {
+    inner: &'a mut dyn Tx,
+    ran: Vec<String>,
+}
+
+impl Tx for Recording<'_> {
+    fn query(&self, sql: &str, p: &[SqlValue]) -> Result<Rows, StorageError> {
+        self.inner.query(sql, p)
+    }
+    fn execute(&mut self, sql: &str, p: &[SqlValue]) -> Result<Executed, StorageError> {
+        if bookkeeping(sql) {
+            self.ran.push(sql.to_owned());
+        }
+        if matches!(p.first(), Some(SqlValue::Text(k)) if k == "boom") {
+            return Err(StorageError::Backend("injected".into()));
+        }
+        self.inner.execute(sql, p)
+    }
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
+}
+
+/// Each step has its own savepoint: a step inside another closes its own,
+/// never the outer one's, and an outer step that fails after an inner one
+/// failed rolls back its own writes.
+#[test]
+fn nested_steps_each_close_their_own_savepoint() {
+    use agentconnect_runtime::store::savepoint;
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    let ran = store
+        .transaction(|tx| {
+            put(tx, "probe/caller")?;
+            let mut rec = Recording {
+                inner: tx,
+                ran: Vec::new(),
+            };
+            let step: Result<(), StorageError> = savepoint(&mut rec, |tx| {
+                put(tx, "probe/outer")?;
+                let inner = savepoint(tx, |tx| {
+                    put(tx, "probe/inner")?;
+                    put(tx, "boom")
+                });
+                assert!(inner.is_err());
+                put(tx, "boom")
+            });
+            assert!(step.is_err());
+            Ok(rec.ran)
+        })
+        .unwrap();
+    let name = |s: &str| s.rsplit(' ').next().unwrap().to_owned();
+    assert_eq!(ran.len(), 6, "{ran:?}");
+    let (outer, inner) = (name(&ran[0]), name(&ran[1]));
+    assert_ne!(outer, inner, "{ran:?}");
+    assert_eq!(
+        ran,
+        [
+            format!("SAVEPOINT {outer}"),
+            format!("SAVEPOINT {inner}"),
+            format!("ROLLBACK TO {inner}"),
+            format!("RELEASE {inner}"),
+            format!("ROLLBACK TO {outer}"),
+            format!("RELEASE {outer}"),
+        ]
+    );
+    let kept = store
+        .transaction(|tx| tx.query("SELECT key FROM kv WHERE key LIKE 'probe/%'", &[]))
+        .unwrap();
+    assert_eq!(
+        kept,
+        [[SqlValue::Text("probe/caller".into())]],
+        "only the caller's write is kept"
+    );
+}
+
+/// The caller's transaction, failing the first `RELEASE`.
+struct ReleaseFails<'a> {
+    inner: &'a mut dyn Tx,
+    failed: bool,
+}
+
+impl Tx for ReleaseFails<'_> {
+    fn query(&self, sql: &str, p: &[SqlValue]) -> Result<Rows, StorageError> {
+        self.inner.query(sql, p)
+    }
+    fn execute(&mut self, sql: &str, p: &[SqlValue]) -> Result<Executed, StorageError> {
+        if sql.starts_with("RELEASE") && !self.failed {
+            self.failed = true;
+            return Err(StorageError::Backend("release failed".into()));
+        }
+        self.inner.execute(sql, p)
+    }
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
+}
+
+/// A step whose writes succeeded but whose savepoint couldn't be released
+/// answers the error, and its writes aren't kept when the caller commits.
+#[test]
+fn a_step_that_cant_be_released_keeps_nothing() {
+    use agentconnect_runtime::store::savepoint;
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    store
+        .transaction(|tx| {
+            put(tx, "probe/caller")?;
+            let mut bad = ReleaseFails {
+                inner: tx,
+                failed: false,
+            };
+            let step: Result<(), StorageError> = savepoint(&mut bad, |tx| put(tx, "probe/step"));
+            assert!(
+                matches!(&step, Err(StorageError::Backend(why)) if why == "release failed"),
+                "{step:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let kept = store
+        .transaction(|tx| tx.query("SELECT key FROM kv WHERE key LIKE 'probe/%'", &[]))
+        .unwrap();
+    assert_eq!(kept, [[SqlValue::Text("probe/caller".into())]]);
 }

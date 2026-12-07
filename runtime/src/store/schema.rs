@@ -330,6 +330,8 @@ mod tests {
                 last_insert_rowid: 0,
             })
         }
+
+        fn poison(&mut self) {}
     }
 
     impl Storage for Canned {

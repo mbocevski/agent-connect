@@ -15,7 +15,9 @@
 
 use serde_json::Value;
 
-use crate::platform::{SqlValue, Storage, StorageError, Tx};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::platform::{POISONED, SqlValue, Storage, StorageError, Tx};
 
 /// A row the store couldn't read as its table's type: a column the Python
 /// store would never write so.
@@ -72,36 +74,69 @@ fn opt_json(v: &SqlValue, what: &str) -> Result<Option<Value>, StorageError> {
     }
 }
 
-/// Open a savepoint in `tx`: the start of one step's writes.
-fn open_step(tx: &mut dyn Tx) -> Result<(), StorageError> {
-    tx.execute("SAVEPOINT store_step", &[]).map(drop)
+/// Open a savepoint in `tx`, named for this step alone so that a step
+/// inside it never closes it: the start of one step's writes.
+fn open_step(tx: &mut dyn Tx) -> Result<String, StorageError> {
+    static STEPS: AtomicU64 = AtomicU64::new(0);
+    let name = format!("store_step_{}", STEPS.fetch_add(1, Ordering::Relaxed));
+    tx.execute(&format!("SAVEPOINT {name}"), &[])?;
+    Ok(name)
 }
 
 /// Close the step: kept (released), or rolled back to where it began and
-/// released; the caller's own writes stay either way.
-fn close_step(tx: &mut dyn Tx, kept: bool) -> Result<(), StorageError> {
-    if !kept {
-        tx.execute("ROLLBACK TO store_step", &[])?;
+/// released; the caller's own writes stay either way. When it answers an
+/// error, nothing the step wrote is kept: a step whose release failed is
+/// rolled back, and one that can't be rolled back poisons the transaction
+/// ([`Tx::poison`]) and answers [`StorageError::Aborted`].
+fn close_step(tx: &mut dyn Tx, name: &str, kept: bool) -> Result<(), StorageError> {
+    let mut failed = None;
+    if kept {
+        match tx.execute(&format!("RELEASE {name}"), &[]) {
+            Ok(_) => return Ok(()),
+            Err(e) => failed = Some(e),
+        }
     }
-    tx.execute("RELEASE store_step", &[]).map(drop)
+    if tx.execute(&format!("ROLLBACK TO {name}"), &[]).is_err() {
+        tx.poison();
+        return Err(StorageError::Aborted(POISONED.into()));
+    }
+    let released = tx.execute(&format!("RELEASE {name}"), &[]).map(drop);
+    failed.map_or(released, Err)
+}
+
+/// What a step answers: `f`'s answer, unless closing it failed; then the
+/// failure, which wins over `f`'s own error only when the transaction is
+/// poisoned (else `f`'s error says more).
+fn step_answer<R, E: From<StorageError>>(
+    out: Result<R, E>,
+    closed: Result<(), StorageError>,
+) -> Result<R, E> {
+    match (out, closed) {
+        (out, Ok(())) => out,
+        (Ok(_), Err(e)) | (Err(_), Err(e @ StorageError::Aborted(_))) => Err(e.into()),
+        (Err(e), Err(_)) => Err(e),
+    }
 }
 
 /// Run `f`'s writes in the caller's transaction as one step: a savepoint
 /// that is released when `f` succeeds, and rolled back (then released) when
 /// it fails, so a helper that writes more than once is all or nothing even
-/// when the caller goes on and commits. Steps nest.
+/// when the caller goes on and commits. Steps nest. A step that can't be
+/// rolled back poisons the transaction: its commit fails, and nothing in it
+/// is kept.
 ///
 /// # Errors
 ///
-/// What `f` returned, or the savepoint's [`StorageError`].
+/// What `f` returned, or the savepoint's [`StorageError`]
+/// ([`StorageError::Aborted`] when the transaction is poisoned).
 pub fn savepoint<R, E: From<StorageError>>(
     tx: &mut dyn Tx,
     f: impl FnOnce(&mut dyn Tx) -> Result<R, E>,
 ) -> Result<R, E> {
-    open_step(tx)?;
+    let name = open_step(tx)?;
     let out = f(tx);
-    close_step(tx, out.is_ok())?;
-    out
+    let closed = close_step(tx, &name, out.is_ok());
+    step_answer(out, closed)
 }
 
 /// [`savepoint`] for a helper that reaches the transaction through a host
@@ -110,16 +145,17 @@ pub fn savepoint<R, E: From<StorageError>>(
 ///
 /// # Errors
 ///
-/// What `f` returned, or the savepoint's [`StorageError`].
+/// What `f` returned, or the savepoint's [`StorageError`]
+/// ([`StorageError::Aborted`] when the transaction is poisoned).
 pub fn lent_savepoint<C: ?Sized, R, E: From<StorageError>>(
     ctx: &mut C,
     tx: fn(&mut C) -> &mut dyn Tx,
     f: impl FnOnce(&mut C) -> Result<R, E>,
 ) -> Result<R, E> {
-    open_step(tx(ctx))?;
+    let name = open_step(tx(ctx))?;
     let out = f(ctx);
-    close_step(tx(ctx), out.is_ok())?;
-    out
+    let closed = close_step(tx(ctx), &name, out.is_ok());
+    step_answer(out, closed)
 }
 
 fn t(s: &str) -> SqlValue {
