@@ -42,8 +42,8 @@ pub const SPEC_FRAME_TEXT: usize = 2 << 20;
 pub const DELIVER_WRAPPER: usize = r#"{"t":"deliver","env":}"#.len();
 /// The longest frame the link hands to the engine: the longest envelope a relay
 /// takes, in its `deliver` frame. A longer one can't come from a relay that
-/// keeps SPEC §8.3, so it is dropped, and the relay redelivers what it holds
-/// after a reconnect.
+/// keeps SPEC §8.3, so it is dropped (and logged once per connection, by its
+/// length), and the relay redelivers what it holds after a reconnect.
 pub const MAX_FRAME: usize = SPEC_FRAME_TEXT + DELIVER_WRAPPER;
 /// How long to wait for the relay to answer a request, or a step of the
 /// handshake.
@@ -479,6 +479,8 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         let mut slot: Option<Room<'_>> = None;
         // The engine dropped its end: its frames are dropped from then on.
         let mut engine_gone = false;
+        // A frame longer than a relay sends was dropped on this connection.
+        let mut too_long_logged = false;
         loop {
             // A connection reads and writes with `&mut`: each turn waits for
             // either, and a read cut short by a write is read again next turn
@@ -502,6 +504,15 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     None => engine_gone = true,
                 },
                 got = conn.recv(), if can_read => match got {
+                    Ok(Some(raw)) if raw.len() > MAX_FRAME => {
+                        // Not what a relay that keeps SPEC §8.3 sends: dropped
+                        // unread, and said once per connection (its length
+                        // only, never what it holds).
+                        if !too_long_logged {
+                            too_long_logged = true;
+                            tracing::warn!(length = raw.len(), max = MAX_FRAME, "relay_frame_too_long");
+                        }
+                    }
                     Ok(Some(raw)) => match self.route(&raw) {
                         Route::Engine(frame) => {
                             if let Some(room) = slot.take() {
@@ -578,11 +589,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     /// Where a frame goes: decided under the link's lock, which is released
     /// before anything waits.
     fn route(&self, raw: &str) -> Route {
-        // Longer than a relay sends, not UTF-8 JSON, nested too deep, or not an
-        // object: dropped.
-        if raw.len() > MAX_FRAME {
-            return Route::Dropped;
-        }
+        // Not UTF-8 JSON, nested too deep, or not an object: dropped.
         let Ok(Value::Object(mut frame)) = loads(raw.as_bytes(), MAX_PAYLOAD_DEPTH) else {
             return Route::Dropped;
         };

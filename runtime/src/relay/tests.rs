@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -922,6 +923,71 @@ async fn a_frame_one_byte_over_the_longest_is_dropped() {
     assert_eq!(frames.recv().await.unwrap()["seq"], 1);
     assert_eq!(frames.recv().await.unwrap()["seq"], 3);
     link.stop();
+}
+
+/// A channel smaller than one frame still delivers a full-size one: the byte
+/// bound is raised to the longest frame, or no frame could ever be reserved.
+#[tokio::test]
+async fn a_byte_bound_below_one_frame_still_delivers_a_full_size_frame() {
+    let w = world("relay-tiny-bound");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, mut frames) = frame_channel(1, 1);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-tiny-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    let running = tokio::spawn(async move { runner.run().await });
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    peer.to_runtime.send(frame_of(MAX_FRAME, 1)).unwrap();
+    assert_eq!(frames.recv().await.unwrap()["seq"], 1);
+    link.stop();
+    running.await.unwrap();
+}
+
+/// A frame longer than a relay sends is logged once per connection, by its
+/// length alone.
+#[tokio::test]
+async fn a_dropped_long_frame_is_logged_once_by_its_length() {
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&records);
+    let collector = crate::log::Collector::new(tracing::Level::WARN, move |r| {
+        sink.lock().unwrap().push(r);
+    });
+    let _guard = tracing::subscriber::set_default(collector);
+    let w = world("relay-long-log");
+    let (link, mut incoming, mut frames) = running(&w);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for seq in 0..3 {
+        peer.to_runtime
+            .send(frame_of(MAX_FRAME + 1 + seq, seq))
+            .unwrap();
+    }
+    say(&peer, &json!({"t": "deliver", "seq": 9}));
+    assert_eq!(frames.recv().await.unwrap()["seq"], 9);
+    link.stop();
+    let logged = records.lock().unwrap();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].event, "relay_frame_too_long");
+    assert_eq!(
+        logged[0].fields,
+        vec![
+            ("length".into(), json!(MAX_FRAME + 1)),
+            ("max".into(), json!(MAX_FRAME)),
+        ]
+    );
 }
 
 /// While the engine is slow, what the link has queued stays within the byte
