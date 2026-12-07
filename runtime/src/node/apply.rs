@@ -1,0 +1,1055 @@
+//! A processed group message's effects on the node, in one transaction
+//! (MAR-389, N3b; `Engine._apply`, `_effects`, ADR-004): the host of
+//! [`effects::effects`] over that transaction.
+//!
+//! The effects are recorded in one transaction of the runtime database
+//! ([`Node::transact`]): what any piece defers runs only once it commits,
+//! and is dropped if it rolls back.
+//! The effects must not suspend (they touch the store and the core and emit
+//! events, which are batched), so they are polled once inside the
+//! transaction; one that suspends rolls it back (`_run_to_end`,
+//! `BodySuspendedError`). The events they raise are recorded in the
+//! transaction, under the message's `/apply` scope, and handed to the
+//! events worker once it commits; the delivery workers are woken then.
+//!
+//! What the node doesn't run yet fails closed, each naming its port, so the
+//! transaction rolls back and the message waits unacked: the floor
+//! (porter3), a message the daemon keeps to itself
+//! (`daemon_only`: introductions and succession votes, the implementer; the
+//! SAS ceremony, porter3), the delivery and its decision, the audit, the
+//! violations and the transcript (N3b), a hold (porter3), the loop guard
+//! and what a commit, a removal or a leave proposal does to the groups
+//! (porter2).
+
+use std::cell::RefMut;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use serde_json::Value;
+
+use super::Node;
+use super::inbound::{not_ported, storage};
+use super::introductions::IntroHost;
+use super::tx::InTx;
+use crate::commit::own_confirmed_key;
+use crate::effects::{self, Effects};
+use crate::envelope;
+use crate::forkwatch::{self, ForkHost};
+use crate::inbound::{BoxFuture, Failure, Kind};
+use crate::introductions::Sender;
+use crate::limits::{self, MAX_PAYLOAD_DEPTH};
+use crate::make::Made;
+use crate::platform::{StorageError, Tx};
+use crate::platform::{Timer, Transport};
+use crate::policy::Decision;
+use crate::pyjson;
+use crate::pyjson::Json;
+use crate::sas::SAS_KINDS;
+use crate::store::{MemberRow, inbox, kv, members, membership};
+
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Drive `future` to its end without suspending (`_run_to_end`): `None` if
+/// it would suspend.
+fn run_to_end<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
+    Box::pin(async move { value })
+}
+
+/// One message's effects, over the transaction recording them.
+struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
+    t: &'a InTx<'t, T, M>,
+    group_id: &'a str,
+    sender: &'a str,
+    msg_id: &'a str,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T, M> {
+    fn record(
+        &self,
+        state: &str,
+        delivery: Option<&Json>,
+        hop: Option<u64>,
+    ) -> Result<(), Failure> {
+        let hop = hop.and_then(|h| i64::try_from(h).ok());
+        let now = self.t.now_secs();
+        self.t.stored(|tx| {
+            inbox::record(
+                tx,
+                self.sender,
+                self.msg_id,
+                Some(self.group_id),
+                state,
+                now,
+                delivery,
+                hop,
+            )
+        })
+    }
+
+    fn emit<'a>(&'a self, kind: &'a str, data: Json) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(self.t.emit(Some(self.group_id), kind, None, &data))
+    }
+
+    fn bump_messages(&self) -> Result<(), Failure> {
+        self.t
+            .stored(|tx| membership::bump_messages(tx, self.group_id))
+    }
+
+    /// The fork watch hears the message's sender in its epoch
+    /// (`forks.heard`), over the message's transaction: the watch's row and
+    /// any `relay_misbehaviour` it raises commit with the effects. The
+    /// mailbox is the core-verified MLS sender's, from the event, never the
+    /// envelope's.
+    fn heard<'a>(
+        &'a self,
+        mailbox_id: &'a str,
+        epoch: u64,
+        replayed: bool,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let mut forks = Forks {
+            t: self.t,
+            tx: self.t.lend(),
+            mailbox: self.t.node.mailbox(),
+        };
+        let heard = forkwatch::heard(&mut forks, self.group_id, mailbox_id, epoch, replayed)
+            .map_err(|e| fork_failure(self.group_id, &e));
+        ready(heard)
+    }
+
+    /// A message the daemon keeps to itself, never delivered to an adapter
+    /// (`_daemon_only`): an introduction, a succession vote or a SAS
+    /// ceremony message, each only within the SPEC §7.2 bounds (one outside
+    /// them is any other message, which the delivery drops as malformed).
+    /// A replayed one is the daemon's but not handled again. An
+    /// introduction goes to the introductions; a succession vote and a
+    /// ceremony message wait for their ports, never answered "not the
+    /// daemon's".
+    fn daemon_only(&self, event: &Value) -> Result<bool, Failure> {
+        let plaintext = super::event::plaintext(event);
+        let Some(inner) = limits::parse_inner(&plaintext) else {
+            return Ok(false);
+        };
+        if limits::inner_problem(&inner).is_some() {
+            return Ok(false);
+        }
+        let kind = inner
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let daemons = match kind {
+            "control.introduction" => DaemonOnly::Introduction,
+            "control.succession_vote" => DaemonOnly::SuccessionVote,
+            k if SAS_KINDS.contains(&k) => DaemonOnly::Ceremony,
+            _ => return Ok(false),
+        };
+        if event
+            .get("replayed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+        match daemons {
+            DaemonOnly::Introduction => self.introduction(event, &plaintext)?,
+            DaemonOnly::SuccessionVote => return Err(not_ported("succession: the implementer")),
+            DaemonOnly::Ceremony => return Err(not_ported("SAS ceremony: porter3")),
+        }
+        Ok(true)
+    }
+
+    /// The delivery and its decision (`Safety::admit`): N3b.
+    fn make_delivery(&self, _: &Value, _: bool) -> Result<Made, Failure> {
+        Err(not_ported("MAR-389 N3b"))
+    }
+
+    /// The audit: N3b.
+    fn audit(&self, _: &str, _: &str, _: usize, _: &Decision) -> Result<(), Failure> {
+        Err(not_ported("MAR-389 N3b"))
+    }
+
+    /// Asked only once a delivery was made, which waits for its port; 0
+    /// until then, so the loop guard (also waiting) would trip on any hop.
+    fn max_turns(&self) -> u64 {
+        0
+    }
+
+    /// The loop guard: porter2.
+    fn loop_guard<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(Err(not_ported("loop guard: porter2")))
+    }
+
+    /// Asked only once a delivery was made, which waits for its port.
+    fn floor_grant(&self, _: &Value) -> Option<Value> {
+        None
+    }
+
+    /// The floor: porter3.
+    fn accept_floor<'a>(&'a self, _: &'a Value, _: Value) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(Err(not_ported("floor: porter3")))
+    }
+
+    /// The violations: N3b.
+    fn violation(&self, _: &str, _: &str) -> Result<Option<Json>, Failure> {
+        Err(not_ported("MAR-389 N3b"))
+    }
+
+    /// A hold: porter3.
+    fn hold<'a>(&'a self, _: &'a Json, _: usize) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(Err(not_ported("holds: porter3")))
+    }
+
+    /// The transcript: N3b.
+    fn transcribe(&self, _: &str, _: &Json) -> Result<(), Failure> {
+        Err(not_ported("MAR-389 N3b"))
+    }
+
+    fn defer_wake(&self) {
+        self.t.wake_delivery();
+    }
+
+    /// `close_pending/{group}` is the message's id until the human answers.
+    fn close_pending(&self) -> Result<(), Failure> {
+        let key = format!("close_pending/{}", self.group_id);
+        self.t.stored(|tx| kv::set(tx, &key, self.msg_id))
+    }
+
+    fn own_confirmed(&self) -> Result<(), Failure> {
+        let key = own_confirmed_key(self.group_id);
+        self.t.stored(|tx| kv::set(tx, &key, self.msg_id))
+    }
+
+    /// What a commit does to the group: porter2.
+    fn after_commit<'a>(&'a self, _: &'a Value, _: bool) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(Err(not_ported("groups: porter2")))
+    }
+
+    /// This instance's removal: porter2.
+    fn removed<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(Err(not_ported("groups: porter2")))
+    }
+
+    /// A leave proposal: porter2.
+    fn leave_proposed<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(Err(not_ported("groups: porter2")))
+    }
+}
+
+/// The kinds of message the daemon keeps to itself.
+enum DaemonOnly {
+    Introduction,
+    SuccessionVote,
+    Ceremony,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
+    /// A received `control.introduction` (`introductions.on_message`), over
+    /// the message's transaction; its sender as MLS authenticated it.
+    fn introduction(&self, event: &Value, plaintext: &[u8]) -> Result<(), Failure> {
+        let sender = &event["sender"];
+        let text = |k: &str| {
+            sender
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let sender = Sender {
+            identity: text("identity"),
+            instance_id_hex: text("instance_id_hex"),
+            signature_key: sender
+                .get("signature_key")
+                .and_then(Value::as_str)
+                .and_then(|k| agentconnect_core::encoding::b64_decode(k, "signature_key").ok()),
+        };
+        let inner = pyjson::loads(plaintext, MAX_PAYLOAD_DEPTH).map_err(|_| Failure {
+            kind: Kind::Fails,
+            group_id: Some(self.group_id.to_owned()),
+            reason: "ValueError".into(),
+        })?;
+        let host = IntroHost::new(self.t);
+        let mut tx = self.t.lend();
+        let handled = self.t.node.introductions().on_message(
+            &host,
+            &mut **tx,
+            self.group_id,
+            &sender,
+            &inner,
+        );
+        // A seam the service hit rolls it back whatever it answered: a
+        // value-returning stub lets it carry on, on a placeholder.
+        match (handled, host.seam()) {
+            (_, Some(port)) => Err(not_ported(port)),
+            (Ok(()), None) => Ok(()),
+            (Err(e), None) => Err(storage(e)),
+        }
+    }
+}
+
+/// The fork watch's host over the message's transaction, lent whole.
+struct Forks<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    tx: RefMut<'b, &'a mut dyn Tx>,
+    mailbox: String,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> ForkHost for Forks<'_, '_, T, M> {
+    fn tx(&mut self) -> &mut dyn Tx {
+        &mut **self.tx
+    }
+
+    fn now(&self) -> i64 {
+        self.t.now_secs()
+    }
+
+    fn mailbox(&self) -> &str {
+        &self.mailbox
+    }
+
+    fn drained(&self) -> bool {
+        self.t.node.link_drained()
+    }
+
+    fn members(&mut self, group_id: &str) -> Result<Vec<MemberRow>, forkwatch::Error> {
+        members::of(&**self.tx, group_id).map_err(forkwatch::Error::Storage)
+    }
+
+    fn emit(
+        &mut self,
+        group_id: &str,
+        kind: &str,
+        cause: &str,
+        data: Json,
+    ) -> Result<(), forkwatch::Error> {
+        self.t
+            .emit_with(&mut **self.tx, Some(group_id), kind, Some(cause), &data)
+            .map_err(|f| forkwatch::Error::Storage(StorageError::Backend(f.reason)))
+    }
+}
+
+/// What a fork watch failure means for the message: a store failure is
+/// retried; a stored watch that isn't the Python's shape fails the message
+/// alone (never read as no watch).
+fn fork_failure(group_id: &str, e: &forkwatch::Error) -> Failure {
+    Failure {
+        kind: if e.transient() {
+            Kind::Transient
+        } else {
+            Kind::Fails
+        },
+        group_id: Some(group_id.to_owned()),
+        reason: if e.transient() {
+            "StorageError".into()
+        } else {
+            "ForkWatchState".into()
+        },
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `_apply` of a message's effects: `body` in one transaction, under
+    /// the message's `/apply` scope; `None` from it (the effects would
+    /// suspend) rolls it back (`BodySuspendedError`).
+    fn apply(
+        &self,
+        path: &str,
+        env: &Value,
+        body: impl FnOnce(&Applying<'_, '_, T, M>) -> Option<Result<String, Failure>>,
+    ) -> Result<String, Failure> {
+        let (group_id, sender, msg_id) = (
+            text(env, "group_id"),
+            text(env, "sender"),
+            text(env, "msg_id"),
+        );
+        let scope = format!("{}/apply", envelope::journal_key(sender, msg_id));
+        self.transact(Some(&scope), |t| {
+            let applying = Applying {
+                t,
+                group_id,
+                sender,
+                msg_id,
+            };
+            body(&applying).unwrap_or_else(|| {
+                tracing::error!(path, "transaction_body_suspended");
+                Err(Failure {
+                    kind: Kind::Fails,
+                    group_id: Some(group_id.to_owned()),
+                    reason: "BodySuspendedError".into(),
+                })
+            })
+        })
+    }
+
+    /// A message's effects (`_effects`) in one transaction (`_apply`).
+    pub(super) fn apply_effects(
+        &self,
+        path: &str,
+        env: &Value,
+        event: &Value,
+    ) -> Result<String, Failure> {
+        let size = super::event::plaintext(event).len();
+        self.apply(path, env, |applying| {
+            run_to_end(effects::effects(applying, env, event, size))
+        })
+    }
+
+    /// A message whose group is no longer active: recorded dropped, in its
+    /// own transaction (`_finish`'s `dropped`).
+    pub(super) fn apply_dropped(&self, path: &str, env: &Value) -> Result<String, Failure> {
+        self.apply(path, env, |applying| {
+            Some(
+                applying
+                    .record("dropped", None, None)
+                    .map(|()| "dropped".to_owned()),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::config::Config;
+    use crate::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+    use crate::emit;
+    use crate::identity::Seeded;
+    use crate::node::Options;
+    use crate::platform::Storage as _;
+    use crate::platform::{
+        Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, SqlValue, TokioTimer,
+    };
+
+    type Native = Node<NativeTransport, TokioTimer>;
+
+    /// A node over a copy of the Python runtime's data directory
+    /// (`testdata/data-dir/`); its group's id.
+    fn node() -> (tempfile::TempDir, Native, String) {
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
+        let expected: Value =
+            serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for name in [MLS_DB, DAEMON_DB] {
+            std::fs::copy(testdata.join("data-dir").join(name), dir.path().join(name)).unwrap();
+        }
+        let keys = MemoryKeyStore::new();
+        keys.put(
+            DB_KEY,
+            &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+        )
+        .unwrap();
+        let mut cfg = Config::from_tables(
+            &serde_json::Map::new(),
+            false,
+            Path::new("/c/config.toml"),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        cfg.data_dir = dir.path().to_owned();
+        cfg.relay_url = "ws://127.0.0.1:9".into();
+        cfg.relay_host = "relay.test".into();
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let node = Node::open(
+            &cfg,
+            &keys,
+            clock,
+            Arc::new(TokioTimer),
+            Arc::new(NativeTransport::new().unwrap()),
+            Options {
+                testing: Some(Seeded::new(expected["seed"].as_u64().unwrap())),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        (dir, node, expected["group_id"].as_str().unwrap().to_owned())
+    }
+
+    fn query(node: &Native, sql: &str) -> Vec<Vec<SqlValue>> {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query(sql, &[]))
+            .unwrap()
+    }
+
+    fn env(group: &str, msg_id: &str) -> Value {
+        json!({"group_id": group, "sender": "mb-peer", "msg_id": msg_id})
+    }
+
+    /// What the effects record commits together, and only then are the
+    /// events handed on and the delivery workers woken.
+    #[tokio::test]
+    async fn what_the_effects_record_commits_then_is_handed_on() {
+        let (_dir, node, group) = node();
+        let (wakes, notified) = (node.event_wakes(), node.delivery_wakes());
+        let state = node
+            .apply("receive", &env(&group, "m-1"), |a| {
+                let reason = Json::Object(vec![("reason".into(), Json::String("r".into()))]);
+                Some(
+                    run_to_end(a.emit("relay_misbehaviour", reason))
+                        .unwrap()
+                        .and_then(|()| a.close_pending())
+                        .and_then(|()| a.own_confirmed())
+                        .and_then(|()| a.record("pending", None, Some(1)))
+                        .map(|()| {
+                            a.defer_wake();
+                            "pending".to_owned()
+                        }),
+                )
+            })
+            .unwrap();
+        assert_eq!(state, "pending");
+        assert_eq!(
+            query(&node, "SELECT sender, msg_id, state, hop FROM inbox"),
+            [vec![
+                SqlValue::Text("mb-peer".into()),
+                SqlValue::Text("m-1".into()),
+                SqlValue::Text("pending".into()),
+                SqlValue::Integer(1),
+            ]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT key, value FROM kv WHERE key LIKE 'close_pending/%' \
+                 OR key LIKE 'own-commit-confirmed/%' ORDER BY key"
+            ),
+            [
+                vec![
+                    SqlValue::Text(format!("close_pending/{group}")),
+                    SqlValue::Text("m-1".into())
+                ],
+                vec![
+                    SqlValue::Text(format!("own-commit-confirmed/{group}")),
+                    SqlValue::Text("m-1".into())
+                ],
+            ]
+        );
+        // Its event, under the message's /apply scope, then handed on.
+        let event = query(
+            &node,
+            "SELECT type, event_id FROM events WHERE type = 'relay_misbehaviour'",
+        );
+        let mut causes = emit::Causes::default();
+        causes.enter(&format!(
+            "{}/apply",
+            envelope::journal_key("mb-peer", "m-1")
+        ));
+        let reason = Json::Object(vec![("reason".into(), Json::String("r".into()))]);
+        let id = emit::event_id(
+            Some(&group),
+            "relay_misbehaviour",
+            None,
+            &reason,
+            &mut causes,
+            &agentconnect_core::rng::Rng::for_test("unused"),
+        )
+        .unwrap();
+        assert_eq!(
+            event,
+            [vec![
+                SqlValue::Text("relay_misbehaviour".into()),
+                SqlValue::Text(id)
+            ]]
+        );
+        assert_eq!(
+            node.event_wakes(),
+            wakes + 2,
+            "the events worker is told when it is recorded, and when handed on"
+        );
+        assert_eq!(
+            node.delivery_wakes(),
+            notified + 1,
+            "the delivery workers wake"
+        );
+    }
+
+    /// Nothing deferred, nobody woken; an event of a group hidden from the
+    /// agent is the human's, read in the same transaction.
+    #[tokio::test]
+    async fn a_hidden_groups_event_is_the_humans_and_nothing_deferred_wakes_nobody() {
+        let (_dir, node, group) = node();
+        let notified = node.delivery_wakes();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("UPDATE groups SET hidden = 1", &[]).map(drop))
+            .unwrap();
+        node.apply("receive", &env(&group, "m-4"), |a| {
+            let reason = Json::Object(vec![("reason".into(), Json::String("h".into()))]);
+            Some(
+                run_to_end(a.emit("relay_misbehaviour", reason))
+                    .unwrap()
+                    .map(|()| "done".into()),
+            )
+        })
+        .unwrap();
+        assert_eq!(node.delivery_wakes(), notified, "nothing deferred");
+        assert_eq!(
+            query(
+                &node,
+                r#"SELECT agent_seq IS NULL, notified FROM events WHERE data = '{"reason": "h"}'"#
+            ),
+            [vec![SqlValue::Integer(1), SqlValue::Integer(1)]]
+        );
+    }
+
+    /// A host that asks for the transaction whole borrows it ([`InTx::lend`])
+    /// and raises events through it ([`InTx::emit_with`]): they commit with
+    /// what it wrote, and roll back with it.
+    #[tokio::test]
+    async fn events_raised_through_a_lent_transaction_follow_it() {
+        let (_dir, node, group) = node();
+        let reason = Json::Object(vec![("reason".into(), Json::String("lent".into()))]);
+        let raise = |t: &InTx<'_, NativeTransport, TokioTimer>, key: &str| {
+            let mut tx = t.lend();
+            kv::set(&mut **tx, key, "v").unwrap();
+            t.emit_with(
+                &mut **tx,
+                Some(&group),
+                "relay_misbehaviour",
+                Some(key),
+                &reason,
+            )
+        };
+        let wakes = node.event_wakes();
+        node.transact(None, |t| raise(t, "lent/kept")).unwrap();
+        let failed = node
+            .transact(None, |t| {
+                raise(t, "lent/rolled-back")?;
+                Err::<(), _>(not_ported("test"))
+            })
+            .unwrap_err();
+        assert_eq!(failed.reason, "not_ported");
+        assert_eq!(
+            query(&node, "SELECT key FROM kv WHERE key LIKE 'lent/%'"),
+            [vec![SqlValue::Text("lent/kept".into())]]
+        );
+        // Its id from the cause given (`Engine._record`).
+        let id = emit::event_id(
+            Some(&group),
+            "relay_misbehaviour",
+            Some("lent/kept"),
+            &reason,
+            &mut emit::Causes::default(),
+            &agentconnect_core::rng::Rng::for_test("unused"),
+        )
+        .unwrap();
+        assert_eq!(
+            query(
+                &node,
+                r#"SELECT event_id FROM events WHERE data = '{"reason": "lent"}'"#
+            ),
+            [vec![SqlValue::Text(id)]]
+        );
+        assert_eq!(
+            node.event_wakes(),
+            wakes + 3,
+            "recorded twice, handed on once"
+        );
+    }
+
+    /// The fork watch hears a message's sender over its transaction: a
+    /// survivor heard in the watched epoch leaves the watch, committed with
+    /// the effects; a stored watch that isn't the Python's shape fails the
+    /// message alone, never read as no watch.
+    #[tokio::test]
+    async fn the_fork_watch_hears_over_the_messages_transaction() {
+        let (_dir, node, group) = node();
+        let watch = |text: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| kv::set(tx, &forkwatch::key(&group), text))
+                .unwrap();
+        };
+        watch(
+            r#"{"alerted": false, "epoch": 1, "since": 0, "survivors": {"mb-a": null, "mb-b": null}}"#,
+        );
+        node.apply("receive", &env(&group, "m-1"), |a| {
+            Some(
+                run_to_end(a.heard("mb-a", 1, false))
+                    .unwrap()
+                    .map(|()| "done".into()),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            query(&node, "SELECT value FROM kv WHERE key LIKE 'fork-watch/%'"),
+            [vec![SqlValue::Text(
+                r#"{"alerted": false, "epoch": 1, "since": 0, "survivors": {"mb-b": null}}"#.into()
+            )]]
+        );
+        watch("{}");
+        let failed = node
+            .apply("receive", &env(&group, "m-2"), |a| {
+                Some(
+                    run_to_end(a.heard("mb-b", 1, false))
+                        .unwrap()
+                        .map(|()| "done".into()),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Fails);
+        assert_eq!(failed.reason, "ForkWatchState");
+    }
+
+    /// An application event from a peer, its inner message `inner`.
+    fn event_of(inner: &Value, replayed: bool) -> Value {
+        let plaintext = serde_json::to_vec(inner).unwrap();
+        json!({"type": "application", "epoch": 0, "replayed": replayed,
+            "sender": {"identity": "ac:v0:peer", "instance_id_hex": "00", "mailbox_id": "mb-peer"},
+            "plaintext": agentconnect_core::encoding::b64(&plaintext)})
+    }
+
+    fn inner_of(kind: &str, body: &Value) -> Value {
+        json!({"v": 0, "seq": 1, "sender": "ac:v0:peer", "instance_id": "00", "to": ["*"],
+            "hop": 0, "origin": "agent", "kind": kind, "body": body})
+    }
+
+    /// What the daemon keeps to itself, by kind, within the SPEC §7.2
+    /// bounds: an introduction goes to the introductions (whose refusal's
+    /// audit row waits for its port), a succession vote and a SAS ceremony
+    /// message wait for theirs; replayed, each is the daemon's and isn't
+    /// handled again. Nothing else is the daemon's: an agent message, one
+    /// whose body names a daemon kind, a daemon kind outside the bounds (the
+    /// delivery drops it as malformed), or a kind spelled differently.
+    #[tokio::test]
+    async fn the_daemon_keeps_its_own_messages_by_kind() {
+        let (_dir, node, group) = node();
+        let daemon_only = |inner: Value, replayed: bool| {
+            let event = event_of(&inner, replayed);
+            let mut answer = None;
+            let _ = node.apply("receive", &env(&group, "m"), |a| {
+                answer = Some(a.daemon_only(&event));
+                Some(Err(not_ported("test: roll back")))
+            });
+            answer.unwrap()
+        };
+        let waits = |answer: Result<bool, Failure>, port: &str| {
+            let failure = answer.unwrap_err();
+            assert_eq!(failure.kind, Kind::WaitsUnbounded, "{port}");
+        };
+        let intro = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
+        waits(daemon_only(intro.clone(), false), "audit");
+        assert!(daemon_only(intro, true).unwrap(), "replayed: the daemon's");
+        let vote = inner_of("control.succession_vote", &json!({}));
+        waits(daemon_only(vote.clone(), false), "succession");
+        assert!(daemon_only(vote, true).unwrap());
+        for kind in crate::sas::SAS_KINDS {
+            let ceremony = inner_of(kind, &json!({}));
+            waits(daemon_only(ceremony.clone(), false), "SAS");
+            assert!(daemon_only(ceremony, true).unwrap());
+        }
+        let agent = inner_of("a2a.message", &json!({"kind": "control.introduction"}));
+        assert!(!daemon_only(agent, false).unwrap(), "an agent message");
+        let mut outside = inner_of("control.introduction", &json!({}));
+        outside["to"] = json!("not a list");
+        assert!(!daemon_only(outside, false).unwrap(), "outside the bounds");
+        let spelled = inner_of("Control.Introduction", &json!({}));
+        assert!(!daemon_only(spelled, false).unwrap(), "another kind");
+        assert!(!daemon_only(json!("not an object"), false).unwrap());
+    }
+
+    /// Every effect not ported yet is a seam: a body that records the
+    /// message and then reaches one rolls back whole, the record with it,
+    /// and the message waits. The effects a seam's port will decide on in
+    /// the meantime answer the least trusting value.
+    #[tokio::test]
+    async fn each_unported_effect_rolls_the_message_back() {
+        use crate::policy::Decision;
+        let (_dir, node, group) = node();
+        let inbox = |node: &Native| query(node, "SELECT COUNT(*) FROM inbox");
+        let before = inbox(&node);
+        macro_rules! seam {
+            ($name:literal, |$a:ident| $call:expr) => {{
+                let failed = node
+                    .apply("receive", &env(&group, $name), |$a| {
+                        $a.record("done", None, None).unwrap();
+                        Some($call.map(|_| "done".to_owned()))
+                    })
+                    .unwrap_err();
+                assert_eq!(failed.kind, Kind::WaitsUnbounded, $name);
+                assert!(failed.reason.starts_with("not_ported"), $name);
+                assert_eq!(inbox(&node), before, $name);
+            }};
+        }
+        seam!("make_delivery", |a| a.make_delivery(&json!({}), false));
+        seam!("audit", |a| a.audit(
+            "ac:v0:p",
+            "k",
+            0,
+            &Decision::drop("r")
+        ));
+        seam!("loop_guard", |a| run_to_end(a.loop_guard("ac:v0:p", 9))
+            .unwrap());
+        seam!("accept_floor", |a| run_to_end(
+            a.accept_floor(&json!({}), json!({}))
+        )
+        .unwrap());
+        seam!("violation", |a| a.violation("ac:v0:p", "r"));
+        seam!("hold", |a| run_to_end(a.hold(&Json::Null, 0)).unwrap());
+        seam!("transcribe", |a| a.transcribe("ac:v0:p", &Json::Null));
+        seam!("after_commit", |a| run_to_end(
+            a.after_commit(&json!({}), false)
+        )
+        .unwrap());
+        seam!("removed", |a| run_to_end(a.removed(&json!({}))).unwrap());
+        seam!("leave_proposed", |a| run_to_end(
+            a.leave_proposed(&json!({}))
+        )
+        .unwrap());
+        node.apply("receive", &env(&group, "values"), |a| {
+            assert_eq!(a.max_turns(), 0, "the loop guard would trip on any hop");
+            assert_eq!(a.floor_grant(&json!({})), None);
+            Some(Err(not_ported("test")))
+        })
+        .unwrap_err();
+    }
+
+    /// The introduction's parser allows deeper nesting than the inner
+    /// message's bound (`MAX_PAYLOAD_DEPTH` over `MAX_DEPTH`), so whatever
+    /// the bound lets through reaches the introductions, never the parse
+    /// error after it: an introduction at the deepest nesting allowed goes
+    /// to the service (its drop waits for the audit's port), and one a level
+    /// deeper isn't the daemon's at all (the delivery drops it).
+    #[tokio::test]
+    async fn the_deepest_introduction_the_bound_allows_reaches_the_service() {
+        const { assert!(MAX_PAYLOAD_DEPTH > limits::MAX_DEPTH) };
+        let (_dir, node, group) = node();
+        // The inner object is one level; its body adds `levels` more.
+        let nested = |levels: usize| {
+            let mut body = json!("x");
+            for _ in 0..levels {
+                body = json!({"n": body});
+            }
+            inner_of("control.introduction", &body)
+        };
+        let deepest = nested(limits::MAX_DEPTH - 1);
+        assert!(limits::parse_inner(&serde_json::to_vec(&deepest).unwrap()).is_some());
+        let event = event_of(&deepest, false);
+        let failed = node
+            .apply("receive", &env(&group, "m-deep"), |a| {
+                Some(a.daemon_only(&event).map(|_| "done".to_owned()))
+            })
+            .unwrap_err();
+        // The service's drop, waiting for the audit's port; not the parse
+        // error (`Fails`, `ValueError`).
+        assert_eq!(failed.kind, Kind::WaitsUnbounded, "{failed:?}");
+        let deeper = nested(limits::MAX_DEPTH);
+        assert!(limits::parse_inner(&serde_json::to_vec(&deeper).unwrap()).is_none());
+        let event = event_of(&deeper, false);
+        node.apply("receive", &env(&group, "m-deeper"), |a| {
+            assert!(!a.daemon_only(&event).unwrap(), "not the daemon's");
+            Some(Err(not_ported("test")))
+        })
+        .unwrap_err();
+    }
+
+    /// A received introduction whose store can't be read fails as the
+    /// store's failure (retried), its transaction rolled back: no seam was
+    /// hit, so it isn't taken as waiting for a port.
+    #[tokio::test]
+    async fn an_introduction_whose_store_fails_is_retried() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE members", &[]).map(drop))
+            .unwrap();
+        let inner = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
+        let event = event_of(&inner, false);
+        let failed = node
+            .apply("receive", &env(&group, "m-intro"), |a| {
+                Some(a.daemon_only(&event).map(|_| "done".to_owned()))
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
+        assert_eq!(failed.reason, "StorageError");
+    }
+
+    /// The introductions' host: the receive side reads the transaction and
+    /// records what it tells the human in it; the audit of a drop and the
+    /// sending side are seams, the first one hit named, each refusing or
+    /// answering a placeholder.
+    #[tokio::test]
+    async fn the_introductions_host_reads_the_transaction_and_names_its_seams() {
+        use crate::introductions::IntroductionsHost;
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let host = IntroHost::new(t);
+            let mut tx = t.lend();
+            assert!(!host.rules_active());
+            assert_eq!(host.me(), node.me());
+            assert_eq!(host.now(), t.now_secs());
+            assert_eq!(
+                host.group_status(&**tx, &group).unwrap().as_deref(),
+                Some("active")
+            );
+            assert_eq!(host.group_status(&**tx, "no such group").unwrap(), None);
+            assert_ne!(host.members(&**tx, &group).unwrap().len(), 0);
+            let data = Json::Object(vec![("k".into(), Json::String("v".into()))]);
+            assert_eq!(
+                host.told(&mut **tx, "introduction_dropped", "c-1", &data)
+                    .unwrap(),
+                None
+            );
+            host.notify_soon(Vec::new());
+            assert_eq!(host.seam(), None);
+            assert!(host.audit_drop(&mut **tx, &group, "ac:v0:p", "r").is_err());
+            assert_eq!(host.seam(), Some("audit: the implementer"));
+            assert_eq!(host.refuse_if_ending(&group).unwrap_err().status, 501);
+            assert!(host.is_stale(&group));
+            assert_eq!(host.require_rules_active().unwrap_err().status, 501);
+            assert!(
+                host.create_introduction(
+                    b"g",
+                    "r",
+                    "i",
+                    0,
+                    0,
+                    agentconnect_core::introduction::Origin::Human
+                )
+                .is_err()
+            );
+            assert_eq!(host.inner("k", &Json::Null, &[], "agent", 0), Json::Null);
+            assert_eq!(host.msg_id(), "");
+            assert!(
+                host.enqueue_app(&mut **tx, &group, &Json::Null, "m")
+                    .is_err()
+            );
+            assert!(host.transaction(&mut |_| Ok(())).is_err());
+            assert_eq!(host.seam(), Some("audit: the implementer"), "the first one");
+            Err::<(), _>(not_ported("test"))
+        })
+        .unwrap_err();
+        assert_eq!(super::super::introductions::instance_id(&json!({})), "None");
+        assert_eq!(
+            super::super::introductions::instance_id(&json!({"instance_id": 5})),
+            "5"
+        );
+    }
+
+    /// The fork watch's host over the lent transaction: its clock, this
+    /// instance's mailbox, whether the drain is done, the members, and its
+    /// report raised through the transaction. A store failure is retried.
+    #[tokio::test]
+    async fn the_fork_watchs_host_works_over_the_lent_transaction() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let mut forks = Forks {
+                t,
+                tx: t.lend(),
+                mailbox: node.mailbox(),
+            };
+            assert_eq!(ForkHost::now(&forks), t.now_secs());
+            assert_eq!(forks.mailbox(), node.mailbox());
+            assert!(!forks.drained(), "not connected");
+            assert_ne!(forks.members(&group).unwrap().len(), 0);
+            let data = Json::Object(vec![("reason".into(), Json::String("r".into()))]);
+            forks
+                .emit(&group, "relay_misbehaviour", "c-fork", data)
+                .unwrap();
+            let _ = forks.tx();
+            Ok(())
+        })
+        .unwrap();
+        let failure = fork_failure(
+            &group,
+            &forkwatch::Error::Storage(StorageError::Backend("x".into())),
+        );
+        assert_eq!(
+            (failure.kind, failure.reason.as_str()),
+            (Kind::Transient, "StorageError")
+        );
+    }
+
+    /// What recording an event reads and writes goes through the
+    /// transaction, lent or not: who may see it, whether it is the agent's
+    /// or notified, marking it notified.
+    #[tokio::test]
+    async fn recording_reads_and_writes_through_the_transaction() {
+        use crate::emit::{HUMAN_EVENTS, Recording};
+        let (_dir, node, group) = node();
+        let data = Json::Object(Vec::new());
+        node.transact(None, |t| {
+            t.emit(None, HUMAN_EVENTS[0], Some("c-human"), &data)?;
+            t.emit(None, HUMAN_EVENTS[0], Some("c-human"), &data)?;
+            let id = "an-event";
+            Recording::add_event(t, Some(&group), "k", &data, 0, id, true, false)?;
+            assert!(Recording::agent_visible(t, id)?);
+            assert!(!Recording::event_notified(t, id)?);
+            Recording::mark_notified(t, id)?;
+            assert!(Recording::event_notified(t, id)?);
+            Recording::pulse(t);
+            assert!(!Recording::hidden_from_agent(t, None)?);
+            assert!(!Recording::hidden_from_agent(t, Some(&group))?);
+            assert!(!Recording::visible_to_restricted(t, &group)?);
+            assert_eq!(Recording::now(t), t.now_secs());
+            Recording::wake_events(t);
+            let mut tx = t.lend();
+            t.emit_with(&mut **tx, None, HUMAN_EVENTS[0], Some("c-lent"), &data)?;
+            Ok(())
+        })
+        .unwrap();
+        // Settling a message the journal has no entry for leaves nothing.
+        let settled = env(&group, "m-settle");
+        crate::receive::Finishing::settle_recorded(&node, &settled).await;
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-settle'"
+            ),
+            [vec![SqlValue::Integer(0)]]
+        );
+    }
+
+    /// A failure, or a body that would suspend, rolls the whole of it back:
+    /// nothing it recorded is kept, and nothing is handed on.
+    #[tokio::test]
+    async fn a_failed_or_suspended_body_rolls_back() {
+        let (_dir, node, group) = node();
+        let notified = node.delivery_wakes();
+        let failed = node
+            .apply("receive", &env(&group, "m-2"), |a| {
+                a.record("done", None, None).unwrap();
+                a.defer_wake();
+                Some(Err(not_ported("test")))
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::WaitsUnbounded);
+        let suspended = node
+            .apply("receive", &env(&group, "m-3"), |a| {
+                a.record("done", None, None).unwrap();
+                run_to_end(std::future::pending::<Result<String, Failure>>())
+            })
+            .unwrap_err();
+        assert_eq!(suspended.kind, Kind::Fails);
+        assert_eq!(suspended.reason, "BodySuspendedError");
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox"),
+            [vec![SqlValue::Integer(0)]]
+        );
+        assert_eq!(node.delivery_wakes(), notified, "nobody woken");
+    }
+}

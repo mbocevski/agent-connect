@@ -319,7 +319,7 @@ impl Finishing for Finisher<'_> {
         Ok("dropped".into())
     }
 
-    fn apply_effects(&self, _: &str, _: &Value, _: bool) -> Result<String, Failure> {
+    fn apply_effects(&self, _: &str, _: &Value, _: &Value, _: bool) -> Result<String, Failure> {
         self.record("apply");
         self.record("effects");
         self.outcome()
@@ -331,6 +331,7 @@ impl Finishing for Finisher<'_> {
 
     fn fail_message<'a>(
         &'a self,
+        _: &'a Value,
         _: &'a Value,
         failure: Failure,
     ) -> BoxFuture<'a, Result<String, Failure>> {
@@ -383,7 +384,10 @@ async fn finishing_a_message_makes_the_pythons_calls() {
             calls: std::sync::Mutex::new(Vec::new()),
         };
         let from_relay = case["from_relay"].as_bool().unwrap();
-        if finish(&f, &env, from_relay, "receive").await.is_err() {
+        if finish(&f, &env, &Value::Null, from_relay, "receive")
+            .await
+            .is_err()
+        {
             f.record("raised");
         }
         let want: Vec<String> = case["calls"]

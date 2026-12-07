@@ -3007,7 +3007,8 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:  # noq
     calls: list[str] = []
 
     async def emit(_g: Any, kind: str, **data: Any) -> None:
-        calls.append(f"emit:{kind}:{json.dumps(data, sort_keys=True)}")
+        # Unsorted: an event's data is stored in its keys' order.
+        calls.append(f"emit:{kind}:{json.dumps(data)}")
 
     def record_inbox(
         _s: str, _m: str, _g: Any, state: str, _now: int, *, delivery: Any = None, hop: Any = None

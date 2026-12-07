@@ -39,6 +39,8 @@ pub(super) struct InboundState {
     gave_up: AtomicU64,
     /// Wakes the delivery workers (N4).
     delivery_wake: Notify,
+    /// The delivery workers' wake-ups, for the node's own checks.
+    delivery_wakes: AtomicU64,
     /// The acks sent to the relay, for the node's own checks.
     acks: AtomicU64,
     /// The frames given up, for the node's own checks.
@@ -106,10 +108,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.inbound.caught_up.load(Ordering::SeqCst)
     }
 
+    /// Connected, with the reconnect's drain handled (`Engine.drained`):
+    /// what arrives now arrives when the relay sends it.
+    pub(super) fn link_drained(&self) -> bool {
+        self.link.connected() && self.drained() == self.link.connections()
+    }
+
     /// How many frames the node has given up for now.
     #[must_use]
     pub fn given_up(&self) -> u64 {
         self.inbound.given_up.load(Ordering::SeqCst)
+    }
+
+    /// How many times the delivery workers were woken.
+    #[must_use]
+    pub fn delivery_wakes(&self) -> u64 {
+        self.inbound.delivery_wakes.load(Ordering::SeqCst)
     }
 
     /// How many acks the node has sent to the relay.
@@ -377,6 +391,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
     }
 
     fn wake_delivery(&self) {
+        self.inbound.delivery_wakes.fetch_add(1, Ordering::SeqCst);
         self.inbound.delivery_wake.notify_one();
     }
 

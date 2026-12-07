@@ -30,9 +30,13 @@ use crate::platform::{
 };
 use crate::relay::{FRAME_QUEUE, RelayError, RelayLink};
 
+mod apply;
+mod event;
 mod events;
 mod inbound;
+mod introductions;
 mod route;
+mod tx;
 
 /// The supervisor's backoff after a worker ended, 1 s up to 60 s
 /// (`Engine._supervised`).
@@ -150,6 +154,8 @@ pub struct Node<T: Transport, M: Timer> {
     running: watch::Sender<usize>,
     inbound: inbound::InboundState,
     events: events::EventsState,
+    /// The received introductions' rates (`Introductions`).
+    introductions: Mutex<crate::introductions::Introductions>,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -270,7 +276,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             running: watch::Sender::new(0),
             inbound: inbound::InboundState::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
+            introductions: Mutex::new(crate::introductions::Introductions::new()),
         })
+    }
+
+    /// The received introductions' rates.
+    pub(crate) fn introductions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::introductions::Introductions> {
+        lock(&self.introductions)
+    }
+
+    /// This instance's mailbox at the relay.
+    #[must_use]
+    pub fn mailbox(&self) -> String {
+        self.instance.mailbox_id()
     }
 
     /// This node's identity (`ac:v0:…`).

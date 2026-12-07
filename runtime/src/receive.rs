@@ -788,21 +788,29 @@ pub trait Finishing {
     /// The transaction's failure.
     fn apply_dropped(&self, path: &str, env: &Value) -> Result<String, Failure>;
 
-    /// In one transaction (`_apply`): the message's effects (`_effects`);
-    /// the inbox state recorded.
+    /// In one transaction (`_apply`): the effects (`_effects`) of `event`,
+    /// the core's for the message; the inbox state recorded.
     ///
     /// # Errors
     ///
     /// The effects' failure; they rolled back.
-    fn apply_effects(&self, path: &str, env: &Value, from_relay: bool) -> Result<String, Failure>;
+    fn apply_effects(
+        &self,
+        path: &str,
+        env: &Value,
+        event: &Value,
+        from_relay: bool,
+    ) -> Result<String, Failure>;
 
     /// The cached view follows the core again (`_refresh`), whatever fails.
     fn refresh(&self, group_id: &str);
 
-    /// The message fails alone (`_fail_message`); the state recorded.
+    /// The message fails alone (`_fail_message`), `event` the core's for
+    /// it; the state recorded.
     fn fail_message<'a>(
         &'a self,
         env: &'a Value,
+        event: &'a Value,
         failure: Failure,
     ) -> BoxFuture<'a, Result<String, Failure>>;
 
@@ -850,11 +858,11 @@ pub async fn ack_recorded<F: Finishing + ?Sized>(
     f.ack(msg_id).await;
 }
 
-/// Record what a processed group message means, once, then consume its
-/// journal entry and ack the relay (`Engine._finish`, ADR-004). The inbox
-/// row is written in the same transaction as every other effect, so it
-/// marks the entry as applied: a replay after a crash that followed that
-/// transaction only consumes the entry.
+/// Record what `event`, the core's for a group message, means, once, then
+/// consume its journal entry and ack the relay (`Engine._finish`,
+/// ADR-004). The inbox row is written in the same transaction as every
+/// other effect, so it marks the entry as applied: a replay after a crash
+/// that followed that transaction only consumes the entry.
 ///
 /// # Errors
 ///
@@ -863,6 +871,7 @@ pub async fn ack_recorded<F: Finishing + ?Sized>(
 pub async fn finish<F: Finishing + ?Sized>(
     f: &F,
     env: &Value,
+    event: &Value,
     from_relay: bool,
     path: &str,
 ) -> Result<(), Failure> {
@@ -877,7 +886,7 @@ pub async fn finish<F: Finishing + ?Sized>(
     } else if !f.group_active(group_id)? {
         state = Some(f.apply_dropped(path, env)?);
     } else {
-        state = Some(match f.apply_effects(path, env, from_relay) {
+        state = Some(match f.apply_effects(path, env, event, from_relay) {
             Ok(state) => state,
             Err(failure) => {
                 // The effects rolled back, but the cached view must follow
@@ -887,7 +896,7 @@ pub async fn finish<F: Finishing + ?Sized>(
                     return Err(failure);
                 }
                 // It would fail the same way on every retry and replay.
-                f.fail_message(env, failure).await?
+                f.fail_message(env, event, failure).await?
             }
         });
     }

@@ -31,8 +31,8 @@ use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{MessageHeader, peek_header};
 use serde_json::Value;
 
-use super::Node;
 use super::inbound::{not_ported, storage};
+use super::{Node, event};
 use crate::envelope;
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::journal;
@@ -339,23 +339,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
                 .ok_or(agentconnect_core::Error::Malformed("unknown group id"))?;
             group
                 .process_journaled(&client, &key, sender, &context, ct)
-                .map(|journaled| journaled.value)
+                .map(|journaled| event::event_value(&journaled.value, journaled.replayed))
         })
     }
 
-    fn finish<'a>(&'a self, env: &'a Value, _: Value) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(receive::finish(self, env, true, "receive"))
+    fn finish<'a>(&'a self, env: &'a Value, event: Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move { receive::finish(self, env, &event, true, "receive").await })
     }
 }
 
 /// Run a call into the core: its event as JSON, or its refusal by kind. A
 /// panic in the core is `transient` (`CoreError` in the Python): the
 /// message is retried, unacked, never taken as refused.
-fn guarded(
-    call: impl FnOnce() -> agentconnect_core::Result<agentconnect_core::group::Event>,
-) -> Result<Value, CoreRefusal> {
+fn guarded(call: impl FnOnce() -> agentconnect_core::Result<Value>) -> Result<Value, CoreRefusal> {
     match catch_unwind(AssertUnwindSafe(call)) {
-        Ok(Ok(event)) => Ok(serde_json::to_value(&event).unwrap_or(Value::Null)),
+        Ok(Ok(event)) => Ok(event),
         Ok(Err(e)) => Err(CoreRefusal {
             kind: Some(e.kind().as_str().to_owned()),
         }),
@@ -380,14 +378,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
             .is_some_and(|g| g.status == "active"))
     }
 
-    /// Recording a message whose group is no longer active: N3b.
-    fn apply_dropped(&self, _: &str, _: &Value) -> Result<String, Failure> {
-        Err(not_ported("MAR-389 N3b"))
+    fn apply_dropped(&self, path: &str, env: &Value) -> Result<String, Failure> {
+        Node::apply_dropped(self, path, env)
     }
 
-    /// A message's effects: N3b.
-    fn apply_effects(&self, _: &str, _: &Value, _: bool) -> Result<String, Failure> {
-        Err(not_ported("MAR-389 N3b"))
+    fn apply_effects(
+        &self,
+        path: &str,
+        env: &Value,
+        event: &Value,
+        _: bool,
+    ) -> Result<String, Failure> {
+        Node::apply_effects(self, path, env, event)
     }
 
     /// The node keeps no view of a group apart from the core and the store.
@@ -396,6 +398,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
     /// A message failing alone: N3b.
     fn fail_message<'a>(
         &'a self,
+        _: &'a Value,
         _: &'a Value,
         _: Failure,
     ) -> BoxFuture<'a, Result<String, Failure>> {
