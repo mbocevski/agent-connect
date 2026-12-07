@@ -33,7 +33,8 @@ case "$1 $2" in
     --format=%s) echo "subject of $4" ;;
     --format=%b) echo "body of $4" ;;
     esac ;;
-"push -u") echo "ssh=${GIT_SSH_COMMAND:-}" >>"$LOG" ;;
+"push -u") echo "ssh=${GIT_SSH_COMMAND:-}" >>"$LOG"
+    echo "skips=${SKIP_CHANGELOG-unset},${SKIP_DOCS-unset},${SKIP_README-unset}" >>"$LOG" ;;
 "config --get") if [ -n "${SSH_CONFIGURED:-}" ]; then echo "$SSH_CONFIGURED"; fi ;;
 esac
 """
@@ -68,7 +69,11 @@ def _bin(tmp_path: Path) -> Path:
 
 
 def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # Nothing of a push that these tests run inside: a train exports the SKIP_
+    # variables for its own pushes, and the hook runner the PRE_COMMIT_ ones.
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "SKIP_", "PRE_COMMIT_"))
+    }
     env["PATH"] = f"{_bin(tmp_path)}{os.pathsep}{env['PATH']}"
     env["LOG"] = str(tmp_path / "calls")
     return env | extra
@@ -123,6 +128,34 @@ def test_a_pull_request_without_labels_is_opened_as_before(tmp_path: Path) -> No
     assert "gh pr create --title subject of c1 --body body of c1 --base main --head feat/x" in calls
     assert not any(c.startswith("gh label list") for c in calls)
     assert result.stdout.strip() == "https://example.com/pull/9"
+
+
+@pytest.mark.parametrize(
+    ("labels", "skips"),
+    [
+        ((), "skips=unset,unset,unset"),
+        (("skip-changelog",), "skips=true,unset,unset"),
+        (("skip-docs",), "skips=unset,true,unset"),
+        (("skip-readme",), "skips=unset,unset,true"),
+        (("skip-changelog", "skip-docs", "skip-readme"), "skips=true,true,true"),
+        (("do-not-merge",), "skips=unset,unset,unset"),
+    ],
+)
+def test_a_skip_label_given_to_just_pr_waives_its_check_for_that_push(
+    tmp_path: Path, labels: tuple[str, ...], skips: str
+) -> None:
+    """The pre-push hook reads the labels from the pull request, and on the first
+    push there is none yet: the label is on the command line."""
+    result = _pr(tmp_path, *labels)
+    assert result.returncode == 0, result.stderr
+    assert skips in _calls(tmp_path)
+
+
+@pytest.mark.parametrize("value", ["false", "true", ""])
+def test_a_variable_set_by_hand_is_not_changed_by_a_label(tmp_path: Path, value: str) -> None:
+    result = _pr(tmp_path, "skip-changelog", "skip-docs", SKIP_CHANGELOG=value)
+    assert result.returncode == 0, result.stderr
+    assert f"skips={value},true,unset" in _calls(tmp_path)
 
 
 def test_every_label_goes_on_the_create_call(tmp_path: Path) -> None:
@@ -367,3 +400,15 @@ def test_a_listing_that_cant_be_read_or_may_be_cut_off_is_not_guessed_from(
     assert cut.returncode == 1
     assert "200 or more open PRs" in cut.stderr
     assert not any(c.startswith("gh pr create") for c in _calls(full))
+
+
+def test_the_tests_dont_inherit_a_pushs_own_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run from a train's pre-push hook, with every check waived there, a test of
+    the unset case must still see it unset."""
+    for name in ("SKIP_CHANGELOG", "SKIP_DOCS", "SKIP_README", "PRE_COMMIT_REMOTE_BRANCH"):
+        monkeypatch.setenv(name, "true")
+    env = _env(tmp_path)
+    assert not [name for name in env if name.startswith(("SKIP_", "PRE_COMMIT_", "GIT_"))]
+    assert _env(tmp_path, SKIP_DOCS="false")["SKIP_DOCS"] == "false"

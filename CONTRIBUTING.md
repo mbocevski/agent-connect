@@ -276,6 +276,15 @@ skip-changelog`). If you add one after a check has already failed, re-run
 the failed jobs (`gh run rerun <run-id> --failed`, or the Actions tab): a
 re-run reads the current labels.
 
+The `pre-push` hook reads the same labels: it looks up the open pull request
+of the branch being pushed and waives what its labels waive
+(`scripts/hooks/with-pr-labels.sh`), so a labelled PR is pushed again without
+anything set by hand. The first push of a branch has no pull request yet:
+`just pr skip-changelog` waives the check for its own push as well as putting
+the label on the PR it opens. A variable that is set always wins, either way
+(`SKIP_CHANGELOG`, `SKIP_DOCS`, `SKIP_README`, each `true` or `false`), and
+when GitHub can't be asked nothing is waived.
+
 ### Docs that must change with code
 
 `docs/MAP.toml` has three parts. Each rule maps user-facing code to the docs
@@ -296,8 +305,8 @@ none of that rule's docs changed anywhere on the branch. Commits of type
 `docs`, `test`, `ci`, `chore`, `build` or `style` don't count, and merge
 commits are ignored. When a change leaves the docs correct, for
 example a refactor inside `cli.py`, add the `skip-docs` label to the PR (CI
-sets `SKIP_DOCS=true` from it; set it yourself to skip the pre-push hook for
-that push).
+sets `SKIP_DOCS=true` from it, and so does the pre-push hook; `just pr
+skip-docs` covers the push that opens the PR).
 
 The components are the inventory behind the README's Status section. Each
 `[[component]]` has a name, `paths` and a `doc`, and exactly one bullet in
