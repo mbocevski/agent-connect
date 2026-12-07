@@ -19,13 +19,6 @@ use crate::tier;
 /// have several, the Python takes the first in row order; this takes the
 /// most restrictive of their profiles, key by key, so the answer doesn't
 /// depend on an order, and logs the anomaly (with no identity).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the node's safety policy and the local API read it"
-    )
-)]
 pub(super) fn tier_profile(
     tx: &dyn Tx,
     group_id: &str,
@@ -69,10 +62,6 @@ pub(super) fn tier_profile(
 }
 
 /// The rules whose connections are in a tier group, by name.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the node's budgets count against it")
-)]
 pub(super) fn tier_rules(tx: &dyn Tx, group_id: &str) -> Result<BTreeSet<String>, StorageError> {
     Ok(trust::autos(tx, group_id)?
         .into_values()

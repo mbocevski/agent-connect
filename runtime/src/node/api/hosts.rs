@@ -259,7 +259,10 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
     }
 
     fn tier_lifetime(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
-        super::tier::lifetime(tx, group_id)
+        // The node reads a tier's profile one way: the most restrictive
+        // across its rules' connections, the shortest lifetime with several.
+        Ok(super::super::tier::tier_profile(tx, group_id)?
+            .and_then(|profile| profile.get("lifetime_secs").copied()))
     }
 
     /// A seam ([`KNOCKS`]): the knock service's, which always has work.

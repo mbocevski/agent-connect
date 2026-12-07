@@ -11,7 +11,6 @@
 //! cross into the host, so a proof never outlives the request that gave it.
 
 pub(super) mod hosts;
-mod tier;
 pub mod trust;
 
 use std::cell::Cell;
