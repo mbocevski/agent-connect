@@ -1,3 +1,22 @@
-//! The inviter's side of a join request.
-//!
-//! Not ported yet (ADR-011).
+//! The inviter's side of a join request (SPEC §6.2): receiving and
+//! verifying one ([`receive`]). Approving one is `crate::approvals`'.
+
+pub mod receive;
+
+/// Join requests claiming one identity that wait per invite
+/// (`MAX_PENDING_PER_IDENTITY`, docs/groups.md).
+pub const MAX_PENDING_PER_IDENTITY: i64 = 4;
+
+/// Too many requests claim one identity (`JOIN_IDENTITY_FULL`).
+pub const JOIN_IDENTITY_FULL: &str = "join_identity_full";
+
+/// Requests with a wrong invite MAC (`JOIN_FAILURES`).
+pub const JOIN_FAILURES: &str = "join_failures";
+
+/// Requests from a mailbox other than the one they name, never seen from
+/// it (`JOIN_FORGED`).
+pub const JOIN_FORGED: &str = "join_forged";
+
+/// Copies of requests already taken, delivered under another mailbox
+/// (`JOIN_RESENT`).
+pub const JOIN_RESENT: &str = "join_resent";

@@ -1,0 +1,7 @@
+{
+  "description": "Receiving JoinRequests in agentconnect.runtime.engine (Engine._on_join_request, with _verify_join, _is_resent_copy, _count_join_failure, _tell_join_flood and _invite_closed), the real methods bound to a recording stand-in engine: 130 random cases and one scripted one, each a sequence of up to twelve requests for one invite on one engine, the clock moving on between them, so the failed requests counted carry from one to the next. The cases vary the request's msg_id (canonical or not), its bytes (JSON naming the invite and a mailbox, or malformed), the invite (unknown, closed, expired, used up, without its secret), the sender, and the core's answers (verified, or refused with each of its join-request errors, again as from the mailbox the request names), whether the replay ledger or an approval holds the KeyPackage, and the failures limit. The scripted case goes on failing past the first notice: told at the limit, not again within the interval, then with the interval doubled, and as new after a quiet window. Each request records every call in order (the inbox row, the invite and its secret, the uses taken, the core's verifications, the audit of a bad signature, the resent-copy checks, the human's flood events, and the request's transaction). Written by scripts/gen_join_vectors.py and recomputed by daemon/tests/test_join_vectors.py; the Rust runtime checks it (runtime/tests/join_receive_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
