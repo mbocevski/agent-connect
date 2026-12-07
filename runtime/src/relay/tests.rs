@@ -1,10 +1,11 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentconnect_core::Identity;
 use agentconnect_core::clock::FakeClock;
 use agentconnect_core::rng::Rng;
-use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 use crate::platform::{HttpResponse, ManualTimer, MemoryTransport, Peer, TransportError};
@@ -38,13 +39,7 @@ type Link = RelayLink<MemoryTransport, ManualTimer>;
 
 /// A link on a memory transport, running; the connections it opens and the
 /// frames it hands over.
-fn running(
-    w: &World,
-) -> (
-    Arc<Link>,
-    UnboundedReceiver<(String, Peer)>,
-    Receiver<Value>,
-) {
+fn running(w: &World) -> (Arc<Link>, UnboundedReceiver<(String, Peer)>, FrameReceiver) {
     running_for(w, HOST)
 }
 
@@ -52,14 +47,10 @@ fn running(
 fn running_for(
     w: &World,
     host: &str,
-) -> (
-    Arc<Link>,
-    UnboundedReceiver<(String, Peer)>,
-    Receiver<Value>,
-) {
+) -> (Arc<Link>, UnboundedReceiver<(String, Peer)>, FrameReceiver) {
     let (transport, incoming) =
         MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
-    let (frames_tx, frames) = mpsc::channel(FRAME_QUEUE);
+    let (frames_tx, frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
     let backoff = Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-backoff")).unwrap();
     let link = Arc::new(
         RelayLink::new(
@@ -826,7 +817,7 @@ fn a_relay_url_is_secure_unless_the_relay_is_this_machine() {
     let w = world("relay-url");
     let (transport, _incoming) = MemoryTransport::new(|_| json_answer(200, &json!({})));
     let transport = Arc::new(transport);
-    let (frames, _rx) = mpsc::channel(1);
+    let (frames, _rx) = frame_channel(1, FRAME_QUEUE_BYTES);
     let link = RelayLink::new(
         "ws://relay.example.org/v0/ws",
         HOST,
@@ -856,7 +847,7 @@ async fn a_full_channel_holds_the_link_and_loses_nothing() {
     let w = world("relay-full");
     let (transport, mut incoming) =
         MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
-    let (frames_tx, mut frames) = mpsc::channel(2);
+    let (frames_tx, mut frames) = frame_channel(2, FRAME_QUEUE_BYTES);
     let link = Arc::new(
         RelayLink::new(
             URL,
@@ -891,6 +882,157 @@ async fn a_full_channel_holds_the_link_and_loses_nothing() {
     }
     for _ in 0..32 {
         tokio::task::yield_now().await;
+    }
+    link.stop();
+    running.await.unwrap();
+}
+
+/// A frame text of exactly `len` bytes: a `deliver` frame whose envelope pads
+/// out to it.
+fn frame_of(len: usize, seq: usize) -> String {
+    let head = format!(r#"{{"t":"deliver","seq":{seq},"env":""#);
+    let tail = r#""}"#;
+    format!("{head}{}{tail}", "a".repeat(len - head.len() - tail.len()))
+}
+
+#[test]
+fn the_longest_frame_covers_the_longest_envelope_a_relay_takes() {
+    // SPEC 8.3: 2 MiB of JSON text, in a `deliver` frame.
+    assert_eq!(SPEC_FRAME_TEXT, 2 << 20);
+    assert_eq!(DELIVER_WRAPPER, r#"{"t":"deliver","env":}"#.len());
+    assert_eq!(MAX_FRAME, SPEC_FRAME_TEXT + DELIVER_WRAPPER);
+    // The largest padded application message, base64url-encoded, with 64 KiB
+    // for the envelope's other fields, is within what a relay takes.
+    let bucket = *agentconnect_core::padding::BUCKETS.last().unwrap();
+    assert!(bucket.div_ceil(3) * 4 + (64 << 10) <= SPEC_FRAME_TEXT);
+    // The byte bound holds at least the longest frame.
+    const { assert!(FRAME_QUEUE_BYTES >= MAX_FRAME) };
+}
+
+/// The longest frame is handed to the engine; one byte more is dropped, and the
+/// link goes on.
+#[tokio::test]
+async fn a_frame_one_byte_over_the_longest_is_dropped() {
+    let w = world("relay-max-frame");
+    let (link, mut incoming, mut frames) = running(&w);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    peer.to_runtime.send(frame_of(MAX_FRAME, 1)).unwrap();
+    peer.to_runtime.send(frame_of(MAX_FRAME + 1, 2)).unwrap();
+    say(&peer, &json!({"t": "deliver", "seq": 3}));
+    assert_eq!(frames.recv().await.unwrap()["seq"], 1);
+    assert_eq!(frames.recv().await.unwrap()["seq"], 3);
+    link.stop();
+}
+
+/// A channel smaller than one frame still delivers a full-size one: the byte
+/// bound is raised to the longest frame, or no frame could ever be reserved.
+#[tokio::test]
+async fn a_byte_bound_below_one_frame_still_delivers_a_full_size_frame() {
+    let w = world("relay-tiny-bound");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, mut frames) = frame_channel(1, 1);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-tiny-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    let running = tokio::spawn(async move { runner.run().await });
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    peer.to_runtime.send(frame_of(MAX_FRAME, 1)).unwrap();
+    assert_eq!(frames.recv().await.unwrap()["seq"], 1);
+    link.stop();
+    running.await.unwrap();
+}
+
+/// A frame longer than a relay sends is logged once per connection, by its
+/// length alone.
+#[tokio::test]
+async fn a_dropped_long_frame_is_logged_once_by_its_length() {
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&records);
+    let collector = crate::log::Collector::new(tracing::Level::WARN, move |r| {
+        sink.lock().unwrap().push(r);
+    });
+    let _guard = tracing::subscriber::set_default(collector);
+    let w = world("relay-long-log");
+    let (link, mut incoming, mut frames) = running(&w);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for seq in 0..3 {
+        peer.to_runtime
+            .send(frame_of(MAX_FRAME + 1 + seq, seq))
+            .unwrap();
+    }
+    say(&peer, &json!({"t": "deliver", "seq": 9}));
+    assert_eq!(frames.recv().await.unwrap()["seq"], 9);
+    link.stop();
+    let logged = records.lock().unwrap();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].event, "relay_frame_too_long");
+    assert_eq!(
+        logged[0].fields,
+        vec![
+            ("length".into(), json!(MAX_FRAME + 1)),
+            ("max".into(), json!(MAX_FRAME)),
+        ]
+    );
+}
+
+/// While the engine is slow, what the link has queued stays within the byte
+/// bound, however many frames the count bound would allow; every frame is
+/// delivered once the engine takes them, in order.
+#[tokio::test]
+async fn long_frames_wait_within_the_byte_bound_and_all_arrive() {
+    const LEN: usize = 1 << 20;
+    const BOUND: usize = 3 * MAX_FRAME;
+    let w = world("relay-bytes");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, mut frames) = frame_channel(FRAME_QUEUE, BOUND);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-bytes-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    let running = tokio::spawn(async move { runner.run().await });
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for seq in 0..20 {
+        peer.to_runtime.send(frame_of(LEN, seq)).unwrap();
+    }
+    for _ in 0..2000 {
+        tokio::task::yield_now().await;
+    }
+    // What is queued is within the bound, and the link stopped reading because
+    // room for the longest frame was no longer left, not before.
+    let queued = frames.len();
+    assert!(queued > 0, "the link stalled");
+    assert!(queued * LEN <= BOUND, "{queued} frames queued");
+    assert!(BOUND - queued * LEN < MAX_FRAME, "{queued} frames queued");
+    assert!(queued < 20, "nothing held back");
+    for seq in 0..20 {
+        assert_eq!(frames.recv().await.unwrap()["seq"], seq);
     }
     link.stop();
     running.await.unwrap();
@@ -1079,7 +1221,7 @@ async fn a_write_that_never_finishes_ends_at_the_deadline() {
     let w = world("relay-stuck");
     let (transport, mut incoming) =
         MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
-    let (frames_tx, _frames) = mpsc::channel(FRAME_QUEUE);
+    let (frames_tx, _frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
     let link = Arc::new(
         RelayLink::new(
             URL,

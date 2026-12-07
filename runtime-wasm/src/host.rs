@@ -15,9 +15,7 @@ use std::sync::Arc;
 use agentconnect_core::clock::Clock;
 use agentconnect_core::{Instance, VfsFiles};
 use agentconnect_runtime::backoff::Backoff;
-use agentconnect_runtime::relay::{RelayError, RelayLink, RelayRest};
-use serde_json::Value;
-use tokio::sync::mpsc;
+use agentconnect_runtime::relay::{FrameSender, RelayError, RelayLink, RelayRest};
 
 use crate::keystore::BrowserKeyStore;
 use crate::storage::BrowserDataDir;
@@ -100,7 +98,7 @@ impl BrowserHost {
         instance: Arc<Instance>,
         clock: Arc<dyn Clock>,
         backoff: Backoff,
-        frames: mpsc::Sender<Value>,
+        frames: FrameSender,
     ) -> Result<RelayLink<BrowserTransport, BrowserTimer>, HostError> {
         self.ready()?;
         Ok(RelayLink::new(

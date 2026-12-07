@@ -18,8 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use agentconnect_core::provider::SqliteStore;
 use agentconnect_core::{Client, Identity, Instance, Rng};
-use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::backoff::Backoff;
 use crate::config::Config;
@@ -28,7 +27,9 @@ use crate::identity::{IdentityError, Seeded, load_db_key, load_identity, load_in
 use crate::platform::{
     Clock, KeyStore, Spawn, SqlCipherStorage, StorageError, Task, Timer, Transport,
 };
-use crate::relay::{FRAME_QUEUE, RelayError, RelayLink};
+use crate::relay::{
+    FRAME_QUEUE, FRAME_QUEUE_BYTES, FrameReceiver, RelayError, RelayLink, frame_channel,
+};
 
 mod apply;
 mod event;
@@ -145,7 +146,7 @@ pub struct Node<T: Transport, M: Timer> {
     instance: Arc<Instance>,
     databases: Mutex<Option<Arc<Databases>>>,
     link: Arc<RelayLink<T, M>>,
-    frames: Mutex<Option<mpsc::Receiver<Value>>>,
+    frames: Mutex<Option<FrameReceiver>>,
     clock: Arc<dyn Clock>,
     timer: Arc<M>,
     keystore_kind: &'static str,
@@ -247,7 +248,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             child(&backoff_rng),
         )
         .expect("constant settings");
-        let (frames_tx, frames) = mpsc::channel(FRAME_QUEUE);
+        let (frames_tx, frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
         let link = RelayLink::new(
             url,
             config.relay_host.clone(),
@@ -319,7 +320,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The frames the link received, once: the inbound worker takes them.
-    pub fn take_frames(&self) -> Option<mpsc::Receiver<Value>> {
+    pub fn take_frames(&self) -> Option<FrameReceiver> {
         lock(&self.frames).take()
     }
 
@@ -347,7 +348,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The inbound worker (`Engine._inbound`): the processing journal's
     /// replay first, then each frame the link delivers, in order, under
     /// the failure rules of [`crate::inbound::Inbound`].
-    async fn inbound(&self, frames: &tokio::sync::Mutex<mpsc::Receiver<Value>>) {
+    async fn inbound(&self, frames: &tokio::sync::Mutex<FrameReceiver>) {
         let clock = ClockRef(Arc::clone(&self.clock));
         let counter = crate::inbound::Counter::new(self, &clock);
         let backoff = Backoff::new(

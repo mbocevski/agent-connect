@@ -16,7 +16,6 @@ use agentconnect_runtime::backoff::Backoff;
 use agentconnect_runtime::platform::{NativeTransport, TokioTimer};
 use agentconnect_runtime::relay::{RelayLink, RelayRest};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 /// The relay's host, as both sides sign it (SPEC §8.1.1).
 const HOST: &str = "relay.test";
@@ -51,7 +50,10 @@ async fn the_relay_client_talks_to_the_real_relay() {
     );
     let transport = Arc::new(NativeTransport::new().unwrap());
     let timer = Arc::new(TokioTimer);
-    let (frames_tx, mut frames) = mpsc::channel(agentconnect_runtime::relay::FRAME_QUEUE);
+    let (frames_tx, mut frames) = agentconnect_runtime::relay::frame_channel(
+        agentconnect_runtime::relay::FRAME_QUEUE,
+        agentconnect_runtime::relay::FRAME_QUEUE_BYTES,
+    );
     let link = Arc::new(
         RelayLink::new(
             format!("ws://{addr}/v0/ws"),
