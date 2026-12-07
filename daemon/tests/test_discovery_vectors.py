@@ -35,6 +35,7 @@ def test_the_script_writes_every_discovery_vector_file() -> None:
         "runtime-directory.json",
         "runtime-drafts.json",
         "runtime-knock-lookups.json",
+        "runtime-knock-owner.json",
         "runtime-knock-requests.json",
         "runtime-listing-plans.json",
         "runtime-listing-publish.json",
@@ -56,3 +57,14 @@ def test_the_knock_vectors_leave_the_knock_module_as_they_found_it() -> None:
 
     gen.knock_lookup_vectors()
     assert knocks.DirectoryClient is DirectoryClient
+
+
+def test_the_knock_owner_vectors_leave_the_evaluation_as_they_found_it() -> None:
+    """The owner's vectors script the rules' evaluation by replacing the
+    knock module's ``decide`` and ``still_approves``; the tests that run
+    after them in the same process must get the real ones back."""
+    from agentconnect.runtime import evaluation, knocks  # noqa: PLC0415
+
+    gen.knock_owner_vectors()
+    assert knocks.decide is evaluation.decide
+    assert knocks.still_approves is evaluation.still_approves
