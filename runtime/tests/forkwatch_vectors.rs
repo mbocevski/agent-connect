@@ -256,6 +256,32 @@ fn a_stored_watch_that_isnt_the_pythons_is_refused() {
         .unwrap();
 }
 
+/// A watch row the store can't read at all (a blob where its text goes)
+/// isn't retried either: reading it again finds the same.
+#[test]
+fn a_watch_row_the_store_cant_read_is_not_retried() {
+    use agentconnect_runtime::platform::SqlValue;
+    let (_dir, store) = open();
+    let world = json!({"now": 0, "drained": true, "members": {}});
+    let failed = store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO kv (key, value) VALUES (?, X'00')",
+                &[SqlValue::Text(forkwatch::key(GROUP))],
+            )?;
+            let mut h = Host {
+                tx,
+                world: &world,
+                events: Vec::new(),
+            };
+            Ok(forkwatch::heard(&mut h, GROUP, "mb-a1", 4, false).err())
+        })
+        .unwrap();
+    let e = failed.expect("a read that fails");
+    assert!(matches!(&e, Error::Storage(s) if s.is_corrupt()), "{e}");
+    assert!(!e.transient());
+}
+
 /// A storage failure is transient (retried); a state error isn't.
 #[test]
 fn a_storage_failure_is_retried_and_shown() {

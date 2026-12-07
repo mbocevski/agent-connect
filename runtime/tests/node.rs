@@ -1301,6 +1301,72 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
     node.stop().await;
 }
 
+/// A row the store can't read fails the message that reads it, once, and
+/// alone: reading it again finds the same, so it isn't retried (the
+/// Python's store raises, and the message fails). The next message is
+/// handled. A store that fails is retried (above).
+#[tokio::test]
+async fn a_corrupt_row_fails_its_message_alone() {
+    use agentconnect_runtime::inbound::Kind;
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    use agentconnect_runtime::receive::Dispatching;
+    use agentconnect_runtime::store::inbox;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let databases = node.databases().unwrap();
+    let env = |msg_id: &str| {
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "ac:v0:peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q"})
+    };
+    let store = |sql: &str, args: &[SqlValue]| {
+        databases
+            .store()
+            .transaction(|tx| tx.execute(sql, args).map(drop))
+            .unwrap();
+    };
+    // The inbox's row for m-1 with a state the Python never writes.
+    databases
+        .store()
+        .transaction(|tx| {
+            inbox::record(tx, "ac:v0:peer", "m-1", Some(&group), "done", 1, None, None)
+        })
+        .unwrap();
+    // A blob: a TEXT column keeps it as one.
+    store("UPDATE inbox SET state = X'07' WHERE msg_id = 'm-1'", &[]);
+    let failed = node.handle_env(&env("m-1")).await.unwrap_err();
+    assert_eq!(
+        (failed.kind, failed.reason.as_str()),
+        (Kind::Fails, "CorruptRow")
+    );
+    assert!(!failed.retried());
+    // The next message is handled: whatever the core makes of it, no
+    // unreadable row stops it.
+    let next = node.handle_env(&env("m-2")).await;
+    assert!(
+        next.as_ref().err().is_none_or(|f| f.reason != "CorruptRow"),
+        "{next:?}"
+    );
+    // A group policy that isn't JSON: a message whose route reads its
+    // group's row (a malformed envelope's group, read before it is
+    // dropped) fails alone too.
+    store(
+        "UPDATE groups SET policy = 'not json' WHERE group_id = ?",
+        &[SqlValue::Text(group.clone())],
+    );
+    let mut malformed = env("m-3");
+    malformed["epoch"] = json!("not a number");
+    let failed = node.handle_env(&malformed).await.unwrap_err();
+    assert_eq!(
+        (failed.kind, failed.reason.as_str()),
+        (Kind::Fails, "CorruptRow")
+    );
+    drop(databases);
+    node.stop().await;
+}
+
 /// Every path the node doesn't run yet fails closed: the message waits,
 /// unacked, retried without being counted, and the log names the port that
 /// fills it. A malformed commit of a held group is reported, then waits for

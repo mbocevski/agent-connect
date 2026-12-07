@@ -795,10 +795,11 @@ pub fn purge(tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
     store::purge(tx, now.saturating_sub(LEDGER_GRACE_SECS)).map(drop)
 }
 
-fn strings(raw: &str, what: &str) -> Result<Vec<Json>, StorageError> {
+/// The list a `kv` key keeps; one that isn't a list is unreadable.
+fn strings(raw: &str, key: &str) -> Result<Vec<Json>, StorageError> {
     match pyjson::loads(raw.as_bytes(), raw.len()) {
         Ok(Json::Array(items)) => Ok(items),
-        _ => Err(backend(format!("{what}: not a list"))),
+        _ => Err(crate::store::corrupt_kv(key)),
     }
 }
 
@@ -851,9 +852,7 @@ pub fn allow_agent(
                 .into_iter()
                 .map(|g| match g {
                     Json::String(s) => Ok(s),
-                    _ => Err(backend(format!(
-                        "{AGENT_ALLOWED_KEY}: not a list of groups"
-                    ))),
+                    _ => Err(crate::store::corrupt_kv(AGENT_ALLOWED_KEY)),
                 })
                 .collect::<Result<_, _>>()?,
         };
@@ -888,10 +887,8 @@ fn sent(tx: &dyn Tx, group_id: &str, now: i64) -> Result<Vec<i64>, StorageError>
     strings(&raw, &key)?
         .iter()
         .map(|t| match t {
-            Json::Number(n) => n
-                .as_i64()
-                .ok_or_else(|| backend(format!("{key}: not a time"))),
-            _ => Err(backend(format!("{key}: not a time"))),
+            Json::Number(n) => n.as_i64().ok_or_else(|| crate::store::corrupt_kv(&key)),
+            _ => Err(crate::store::corrupt_kv(&key)),
         })
         .filter(|t| t.as_ref().map_or(true, |t| *t > since))
         .collect()

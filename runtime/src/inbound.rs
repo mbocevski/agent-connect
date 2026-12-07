@@ -88,6 +88,27 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// A step that went through the store and failed there, by its type
+    /// only: a row the store can't read fails the message alone (reading
+    /// it again finds the same; logged by its table and column, never its
+    /// value), and any other failure of the store's is retried.
+    #[must_use]
+    pub fn of_storage(e: &crate::platform::StorageError) -> Self {
+        if let crate::platform::StorageError::Corrupt(what) = e {
+            tracing::warn!(what = %what, "store_row_unreadable");
+            return Self {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: "CorruptRow".into(),
+            };
+        }
+        Self {
+            kind: Kind::Transient,
+            group_id: None,
+            reason: "StorageError".into(),
+        }
+    }
+
     /// Whether it is retried rather than failed alone (`_retried`).
     #[must_use]
     pub fn retried(&self) -> bool {

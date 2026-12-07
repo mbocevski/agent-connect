@@ -52,7 +52,7 @@ pub struct Decision {
 }
 
 fn bad(what: &str) -> StorageError {
-    StorageError::Backend(format!("unreadable {what}"))
+    StorageError::Corrupt(what.to_owned())
 }
 
 /// A rule as the Python store hands it out (`Store._rule`), for its hash.

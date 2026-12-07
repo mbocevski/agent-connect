@@ -169,7 +169,7 @@ fn rows_decode_the_python_stores_encodings_and_refuse_others() {
             })
             .unwrap();
         assert!(
-            matches!(fresh.group(&gid), Err(StorageError::Backend(_))),
+            matches!(fresh.group(&gid), Err(StorageError::Corrupt(_))),
             "{bad}"
         );
     }
@@ -224,7 +224,7 @@ fn a_verified_member_keeps_its_epoch_and_bad_instances_are_refused() {
         (true, Some(7))
     );
     add("{}");
-    assert!(matches!(store.members(&gid), Err(StorageError::Backend(_))));
+    assert!(matches!(store.members(&gid), Err(StorageError::Corrupt(_))));
 }
 
 /// Inbox rows the Python store wouldn't write are refused, not misread: a
@@ -261,7 +261,7 @@ fn inbox_rows_the_python_store_wouldnt_write_are_refused() {
             .unwrap();
         let read = store.transaction(|tx| inbox::get(tx, seq));
         assert!(
-            matches!(read, Err(StorageError::Backend(_))),
+            matches!(read, Err(StorageError::Corrupt(_))),
             "{msg_id}: {read:?}"
         );
     }
@@ -278,7 +278,7 @@ fn inbox_rows_the_python_store_wouldnt_write_are_refused() {
     for group in [gid, "g-bytes"] {
         let load = store.transaction(|tx| inbox::pending_load(tx, group));
         assert!(
-            matches!(load, Err(StorageError::Backend(_))),
+            matches!(load, Err(StorageError::Corrupt(_))),
             "{group}: {load:?}"
         );
     }
@@ -306,10 +306,10 @@ fn event_rows_the_python_store_wouldnt_write_are_refused() {
         })
         .unwrap();
     let read = store.transaction(|tx| events::unnotified(tx));
-    assert!(matches!(read, Err(StorageError::Backend(_))), "{read:?}");
+    assert!(matches!(read, Err(StorageError::Corrupt(_))), "{read:?}");
     let purged = store.transaction(|tx| events::purged(tx));
     assert!(
-        matches!(purged, Err(StorageError::Backend(_))),
+        matches!(purged, Err(StorageError::Corrupt(_))),
         "{purged:?}"
     );
     store
@@ -344,17 +344,17 @@ fn event_numbers_that_arent_integers_are_refused() {
         .unwrap();
     let numbered = store.transaction(|tx| events::number_agent_events(tx, &[]));
     assert!(
-        matches!(numbered, Err(StorageError::Backend(_))),
+        matches!(numbered, Err(StorageError::Corrupt(_))),
         "{numbered:?}"
     );
     let notified = store.transaction(|tx| events::notified(tx, "e-a"));
     assert!(
-        matches!(notified, Err(StorageError::Backend(_))),
+        matches!(notified, Err(StorageError::Corrupt(_))),
         "{notified:?}"
     );
     let purged = store.transaction(|tx| events::purge(tx, 0, 0));
     assert!(
-        matches!(purged, Err(StorageError::Backend(_))),
+        matches!(purged, Err(StorageError::Corrupt(_))),
         "{purged:?}"
     );
 }
@@ -409,13 +409,13 @@ fn queue_and_feed_rows_the_python_store_wouldnt_write_are_refused() {
         })
         .unwrap();
     let read = store.transaction(|tx| queue::of(tx, "a", None, 10));
-    assert!(matches!(read, Err(StorageError::Backend(_))), "{read:?}");
+    assert!(matches!(read, Err(StorageError::Corrupt(_))), "{read:?}");
     let rows = store.transaction(|tx| queue::rows(tx, "a", None, &[], 10, false, None));
-    assert!(matches!(rows, Err(StorageError::Backend(_))), "{rows:?}");
+    assert!(matches!(rows, Err(StorageError::Corrupt(_))), "{rows:?}");
     let fed = store.transaction(|tx| queue::feed_since(tx, Audience::Agent, 0, None, 10));
-    assert!(matches!(fed, Err(StorageError::Backend(_))), "{fed:?}");
+    assert!(matches!(fed, Err(StorageError::Corrupt(_))), "{fed:?}");
     let mark = store.transaction(|tx| queue::feed_purged(tx, Audience::Restricted));
-    assert!(matches!(mark, Err(StorageError::Backend(_))), "{mark:?}");
+    assert!(matches!(mark, Err(StorageError::Corrupt(_))), "{mark:?}");
     store
         .transaction(|tx| kv::set(tx, "feed_purged_restricted", ""))
         .unwrap();
@@ -483,12 +483,12 @@ fn event_numbers_the_python_store_wouldnt_write_are_refused() {
         .unwrap();
     let notified = store.transaction(|tx| events::notified(tx, "e-2"));
     assert!(
-        matches!(notified, Err(StorageError::Backend(_))),
+        matches!(notified, Err(StorageError::Corrupt(_))),
         "{notified:?}"
     );
     let numbered = store.transaction(|tx| events::number_agent_events(tx, &[]));
     assert!(
-        matches!(numbered, Err(StorageError::Backend(_))),
+        matches!(numbered, Err(StorageError::Corrupt(_))),
         "{numbered:?}"
     );
 }

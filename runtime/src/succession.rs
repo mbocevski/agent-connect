@@ -332,7 +332,7 @@ fn verify(
 
 fn kv_json(tx: &dyn Tx, key: &str) -> Result<Option<Json>, StorageError> {
     kv::get(tx, key)?
-        .map(|raw| loads(raw.as_bytes(), key))
+        .map(|raw| loads(raw.as_bytes(), key).map_err(|_| crate::store::corrupt_kv(key)))
         .transpose()
 }
 
@@ -462,7 +462,8 @@ fn kept(
 ) -> Result<Option<(SuccessionVote, Vec<u8>)>, StorageError> {
     store::get(tx, group_id, voter, old_owner)?
         .map(|row| {
-            let vote = SuccessionVote::from_json(&row.vote).map_err(backend)?;
+            let vote = SuccessionVote::from_json(&row.vote)
+                .map_err(|_| StorageError::Corrupt("succession_votes.vote".into()))?;
             Ok((vote, row.vote))
         })
         .transpose()

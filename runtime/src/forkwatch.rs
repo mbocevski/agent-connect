@@ -58,10 +58,11 @@ pub enum Error {
 }
 
 impl Error {
-    /// Whether trying again may succeed (a store failure).
+    /// Whether trying again may succeed: a store failure, but not a row it
+    /// can't read.
     #[must_use]
     pub fn transient(&self) -> bool {
-        matches!(self, Self::Storage(_))
+        matches!(self, Self::Storage(e) if !e.is_corrupt())
     }
 }
 

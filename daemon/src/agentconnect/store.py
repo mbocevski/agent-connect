@@ -179,7 +179,11 @@ def _scrubbed(payload: dict[str, Any]) -> dict[str, Any]:
 # the file's `user_version`, so the Rust runtime (ADR-011), which doesn't
 # migrate, can refuse a file it doesn't know. Raise it with every schema
 # change; `testdata/store-schema.json` records each version's schema, and
-# `test_store_schema.py` fails a change that doesn't.
+# `test_store_schema.py` fails a change that doesn't. Raise it too for a
+# change that writes a value an older reader would refuse (a new state, a
+# column's new type or JSON shape), with no change to the tables: the Rust
+# runtime fails a message on a row it can't read rather than retrying it,
+# so such a value must only ever meet a reader that knows it.
 SCHEMA_VERSION = 2
 
 

@@ -12,6 +12,15 @@
 //! Every table has free functions over a [`Tx`], so a path composes reads
 //! and writes in one transaction (ADR-004), and [`Store`] wraps each in a
 //! transaction of its own for a caller that needs just that one.
+//!
+//! A stored value a reader can't interpret is [`StorageError::Corrupt`],
+//! and fails what reads it rather than being retried: reading it again
+//! finds the same. That is safe only because both runtimes refuse a file
+//! at a schema version they don't know ([`schema`]). So a change that
+//! writes a value an older reader would refuse (a new state, a column's new
+//! type or JSON shape) raises the schema version, in both stores, even
+//! when no table changes: such a value must only ever meet a reader that
+//! knows it.
 
 use serde_json::Value;
 
@@ -22,7 +31,15 @@ use crate::platform::{POISONED, SqlValue, Storage, StorageError, Tx};
 /// A row the store couldn't read as its table's type: a column the Python
 /// store would never write so.
 fn bad(what: &str) -> StorageError {
-    StorageError::Backend(format!("unreadable row: {what}"))
+    StorageError::Corrupt(what.to_owned())
+}
+
+/// A `kv` value its reader can't interpret, named by its key's first two
+/// segments: a key's later segments name a group, which the error (and
+/// the log it reaches) doesn't carry.
+pub(crate) fn corrupt_kv(key: &str) -> StorageError {
+    let name: Vec<&str> = key.splitn(3, '/').take(2).collect();
+    StorageError::Corrupt(format!("kv.{}", name.join("/")))
 }
 
 fn text(v: &SqlValue, what: &str) -> Result<String, StorageError> {
@@ -503,5 +520,27 @@ impl<S: Storage> Store<S> {
     /// [`StorageError::Backend`].
     pub fn members(&self, group_id: &str) -> Result<Vec<MemberRow>, StorageError> {
         self.transaction(|tx| members::of(tx, group_id))
+    }
+}
+
+#[cfg(test)]
+mod corrupt_tests {
+    use super::*;
+
+    /// A `kv` value no retry can read is named by its key's first two
+    /// segments, never the group a later one names.
+    #[test]
+    fn a_corrupt_kv_value_is_named_without_its_group() {
+        let named = |key: &str| corrupt_kv(key);
+        assert_eq!(
+            named("introductions/agent_sent/fIdXQ_h9VnIUKzSKeIp6xw"),
+            StorageError::Corrupt("kv.introductions/agent_sent".into())
+        );
+        assert_eq!(
+            named("introductions/agent_allowed"),
+            StorageError::Corrupt("kv.introductions/agent_allowed".into())
+        );
+        assert!(named("x").is_corrupt());
+        assert!(!StorageError::Backend("disk".into()).is_corrupt());
     }
 }
