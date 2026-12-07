@@ -98,6 +98,7 @@ impl Daemon {
             settings: &self.settings,
             limiter: &mut self.limiter,
             budget: None,
+            refund: None,
         }
         .inbound(m, &mut hold, &mut || drained)
     }
@@ -108,6 +109,7 @@ impl Daemon {
             settings: &self.settings,
             limiter: &mut self.limiter,
             budget: None,
+            refund: None,
         }
         .outbound(m, &mut hold)
     }
@@ -240,6 +242,7 @@ fn a_changed_card_is_held_only_while_approval_is_on() {
         settings: &d.settings,
         limiter: &mut d.limiter,
         budget: None,
+        refund: None,
     }
     .inbound(&card, &mut full, &mut || false);
     assert_eq!(refused, Decision::drop("hold_overflow"));
@@ -259,6 +262,7 @@ fn a_full_hold_queue_drops_a_task_update_without_a_violation() {
         settings: &d.settings,
         limiter: &mut d.limiter,
         budget: None,
+        refund: None,
     };
     assert_eq!(
         policy.inbound(&unrequested, &mut full, &mut || false),
@@ -448,6 +452,7 @@ fn the_drain_exemption_is_asked_for_only_where_it_counts() {
             settings: &d.settings,
             limiter: &mut d.limiter,
             budget: None,
+            refund: None,
         }
         .admit(m, &mut { ask })
     };
@@ -798,6 +803,7 @@ fn the_policy_shows_its_settings_in_debug() {
         settings: &d.settings,
         limiter: &mut d.limiter,
         budget: None,
+        refund: None,
     };
     assert!(format!("{p:?}").starts_with("Policy"));
 }
@@ -816,6 +822,7 @@ fn a_held_queue_that_declines_lets_the_rest_of_the_policy_decide() {
         settings: &d.settings,
         limiter: &mut d.limiter,
         budget: None,
+        refund: None,
     };
     assert_eq!(
         policy.inbound(&card, &mut decline, &mut || false),

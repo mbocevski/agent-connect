@@ -804,6 +804,7 @@ pub struct Policy<'a> {
     settings: &'a Settings,
     limiter: &'a mut RateLimiter,
     budget: Option<&'a mut TierBudget<'a>>,
+    refund: Option<&'a mut TierRefund<'a>>,
 }
 
 /// A message a restricted tier's daily budgets may take (ADR-007
@@ -832,6 +833,11 @@ impl Budgeted<'_> {
 /// everything passes.
 pub type TierBudget<'b> = dyn FnMut(Budgeted<'_>) -> bool + 'b;
 
+/// Gives back what a tier group's daily budgets took for a message that then
+/// wasn't kept ([`crate::budget::tier_refund`]): one dropped because the
+/// group's held queue is full. Without one, nothing is given back.
+pub type TierRefund<'b> = dyn FnMut(Budgeted<'_>) + 'b;
+
 impl<'a> Policy<'a> {
     /// The policy over a group's settings and the daemon's rate windows.
     #[cfg(not(any(test, feature = "testing")))]
@@ -840,6 +846,7 @@ impl<'a> Policy<'a> {
             settings,
             limiter,
             budget: None,
+            refund: None,
         }
     }
 
@@ -852,7 +859,23 @@ impl<'a> Policy<'a> {
             settings,
             limiter,
             budget: None,
+            refund: None,
         }
+    }
+
+    /// This policy, with `refund` to give a tier budget slot back for a
+    /// message dropped as held-queue full.
+    #[must_use]
+    pub(crate) fn with_refund(mut self, refund: &'a mut TierRefund<'a>) -> Self {
+        self.refund = Some(refund);
+        self
+    }
+
+    /// The same, public for the policy's own tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_refund_for_testing(self, refund: &'a mut TierRefund<'a>) -> Self {
+        self.with_refund(refund)
     }
 
     /// This policy, with the restricted tier's daily budgets `budget`.
@@ -875,6 +898,30 @@ impl<'a> Policy<'a> {
     /// Whether the tier's budgets take `m` (`SafetyPolicy.tier_budget`).
     fn budget_takes(&mut self, m: Budgeted<'_>) -> bool {
         self.budget.as_mut().is_none_or(|take| take(m))
+    }
+
+    /// The held queue's answer on `m`, with the slot `m` took from the tier's
+    /// budgets given back if the answer is a drop: a message dropped because
+    /// the queue is full wasn't kept, so it doesn't spend a slot, and a peer
+    /// whose messages are dropped this way can't use up the budget. A held or
+    /// delivered message keeps its slot. `taken` says whether `m` took one.
+    fn held(
+        &mut self,
+        hold: &mut Hold<'_>,
+        request: &HoldRequest<'_>,
+        m: Budgeted<'_>,
+        taken: bool,
+    ) -> Option<Decision> {
+        let decision = hold(request);
+        if taken
+            && decision
+                .as_ref()
+                .is_some_and(|d| d.verdict == Verdict::Drop)
+            && let Some(refund) = self.refund.as_mut()
+        {
+            refund(m);
+        }
+        decision
     }
 }
 
@@ -975,7 +1022,7 @@ impl Policy<'_> {
         };
         if kind == "a2a.agent_card" && m.card_changed {
             if settings.approve_inbound() {
-                match hold(&request(false)) {
+                match self.held(hold, &request(false), Budgeted::In(m), !m.replayed) {
                     Some(d) if d.verdict != Verdict::HoldForApproval => return d,
                     Some(_) => return Decision::hold("card_changed"),
                     None => {}
@@ -987,7 +1034,7 @@ impl Policy<'_> {
             return Decision::as_context("not_content");
         }
         if settings.approve_inbound() && HOLDABLE_KINDS.contains(&kind) {
-            let mut decision = hold(&request(m.trigger));
+            let mut decision = self.held(hold, &request(m.trigger), Budgeted::In(m), !m.replayed);
             if (unrequested || m.trigger)
                 && decision
                     .as_ref()
@@ -1057,7 +1104,7 @@ impl Policy<'_> {
                 trigger: false,
                 direction: "out",
             };
-            if let Some(d) = hold(&request) {
+            if let Some(d) = self.held(hold, &request, Budgeted::Out(m), true) {
                 return d;
             }
         }
