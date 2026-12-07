@@ -826,6 +826,7 @@
 "test_store.py::test_old_handled_ids_are_cleared_once" = "uses Store from agentconnect.store"
 "test_store.py::test_outbox_is_ordered_and_survives_reopen" = "uses Store from agentconnect.store"
 "test_store.py::test_pending_deliveries_and_events_filter_by_group_in_sql" = "uses Store from agentconnect.store"
+"test_store.py::test_pending_deliveries_returns_the_rows_the_old_query_did" = "uses Store from agentconnect.store"
 "test_store.py::test_the_purge_keeps_a_human_revoke_while_its_group_is_known" = "uses Store from agentconnect.store"
 "test_store.py::test_the_restricted_tiers_events_have_their_own_sequence_and_purge" = "uses Store from agentconnect.store"
 "test_store.py::test_transactions_nest_as_savepoints" = "uses Store from agentconnect.store"

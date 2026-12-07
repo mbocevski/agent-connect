@@ -651,6 +651,72 @@ def test_a_wake_costs_the_same_however_much_is_pending(tmp_path: Path, opened: O
         assert not any(d.startswith("SCAN") for d in plan), plan
 
 
+# The query pending_deliveries ran before it was split by whether a group is
+# given: the reference the new one has to agree with, row for row.
+_OLD_PENDING_DELIVERIES = (
+    "SELECT seq, sender, msg_id, group_id, delivery, state FROM inbox "
+    "WHERE state = 'pending' AND (? IS NULL OR (group_id = ? AND delivery IS NOT NULL)) "
+    "AND seq > ? AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM inbox_acks a "
+    "WHERE a.inbox_seq = inbox.seq AND a.adapter = ?)) "
+    "ORDER BY seq LIMIT ?"
+)
+
+
+def test_pending_deliveries_returns_the_rows_the_old_query_did(
+    tmp_path: Path, opened: Opener
+) -> None:
+    """Every way of asking (a group, a group with none, no group; an adapter
+    or none; from a seq; with a limit) gets exactly the rows the old single
+    query gave, over rows of every state, group, delivery and adapter ack."""
+    s = opened(tmp_path / "d.sqlite3")
+    for gid in ("g1", "g2"):
+        s.add_group(group(gid))
+    seqs = []
+    for n, (gid, state, has_delivery) in enumerate(
+        (g, st, d)
+        for g in ("g1", "g2", None)
+        for st in ("pending", "done", "dropped")
+        for d in (True, False)
+        for _ in range(2)
+    ):
+        s.record_inbox(
+            "ac:v0:bob",
+            f"m{n}",
+            gid,
+            state,
+            5,
+            delivery={"x": n} if has_delivery else None,
+        )
+        seqs.append(n + 1)
+    # Some pending rows taken by one adapter, some by the other, some by both.
+    taken = [r for r in s.pending_deliveries() if r.group_id is not None]
+    for i, row in enumerate(taken):
+        if i % 3 != 2:
+            s.mark_delivered(row.seq, "a2a", ["a2a", "webhook"])
+        if i % 3 != 0:
+            s.mark_delivered(row.seq, "webhook", ["a2a", "webhook", "extra"])
+    asked = 0
+    for group_id in ("g1", "g2", "nobody", None):
+        for adapter in (None, "a2a", "webhook", "extra"):
+            for after in (0, seqs[3], seqs[-1], seqs[-1] + 10):
+                for limit in (-1, 0, 1, 3, 100):
+                    got = s.pending_deliveries(group_id, limit, adapter=adapter, after=after)
+                    want = s._all(
+                        _OLD_PENDING_DELIVERIES, group_id, group_id, after, adapter, adapter, limit
+                    )
+                    assert [(r.seq, r.sender, r.msg_id, r.group_id, r.state) for r in got] == [
+                        (w[0], w[1], w[2], w[3], w[5]) for w in want
+                    ], (group_id, adapter, after, limit)
+                    asked += 1
+    assert asked == 4 * 4 * 4 * 5
+    # The data isn't trivially empty, and an adapter's acks do hide rows.
+    every = s.pending_deliveries("g1")
+    assert every
+    assert len(s.pending_deliveries("g1", adapter="a2a")) < len(every)
+    assert s.pending_deliveries("g1", adapter="extra") == every
+    assert s.pending_deliveries(None)
+
+
 def test_the_purge_keeps_a_human_revoke_while_its_group_is_known(
     tmp_path: Path, opened: Opener
 ) -> None:
