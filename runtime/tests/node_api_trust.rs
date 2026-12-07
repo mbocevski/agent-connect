@@ -400,6 +400,12 @@ const PEER: &str = "ac:v0:apybwpSls8gO1BsjpcNkCLoX5Nx98dh75roPuPef7Rg";
 const RULE_CAPS: &str =
     r#"{"lifetime_secs": null, "new_per_day": 20, "new_per_hour": 10, "open_at_once": 50}"#;
 
+/// The `pinned` rule's fields: the peer, pinned (fields of its kind's
+/// shape, which the rules that still match read).
+fn pins() -> String {
+    format!(r#"{{"entries": [{{"identity": "{PEER}", "label": null}}]}}"#)
+}
+
 /// A rule as the store keeps it.
 fn rule_row(name: &str, kind: &str, fields: &str) -> (&'static str, Vec<SqlValue>) {
     (
@@ -495,7 +501,7 @@ async fn a_knock_to_fail(status: &str) {
     run_sql(
         &node,
         &[
-            rule_row("pinned", "pinned", r#"{"entries": []}"#),
+            rule_row("pinned", "pinned", &pins()),
             (
                 "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, \
                  identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, rule) \
@@ -526,7 +532,7 @@ async fn a_knock_to_fail(status: &str) {
 #[tokio::test]
 async fn a_delivery_waiting_rolls_the_revoke_back() {
     let (_dir, node, token, group) = opened_with_rules();
-    let mut setup = vec![rule_row("pinned", "pinned", r#"{"entries": []}"#)];
+    let mut setup = vec![rule_row("pinned", "pinned", &pins())];
     setup.extend(connection(&group, None));
     setup.push((
         "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
@@ -549,7 +555,7 @@ async fn a_delivery_waiting_rolls_the_revoke_back() {
 #[tokio::test]
 async fn a_held_card_rolls_the_abandon_back() {
     let (_dir, node, token, group) = opened_with_rules();
-    let mut setup = vec![rule_row("pinned", "pinned", r#"{"entries": []}"#)];
+    let mut setup = vec![rule_row("pinned", "pinned", &pins())];
     setup.extend(connection(&group, Some("revoked")));
     setup.push((
         "INSERT INTO kv (key, value) VALUES (?, '1')",
@@ -662,7 +668,7 @@ async fn a_listing_to_withdraw_is_refused_once_the_rule_is_off() {
 #[tokio::test]
 async fn a_held_card_stays_while_another_connection_ends() {
     let (_dir, node, token, group) = opened_with_rules();
-    let mut setup = vec![rule_row("pinned", "pinned", r#"{"entries": []}"#)];
+    let mut setup = vec![rule_row("pinned", "pinned", &pins())];
     setup.extend(connection(&group, Some("revoked")));
     setup.push((
         "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
@@ -705,7 +711,7 @@ async fn a_held_card_stays_while_another_connection_ends() {
 #[tokio::test]
 async fn an_unreadable_tier_profile_stops_the_connections_listing() {
     let (_dir, node, token, group) = opened_with_rules();
-    let mut setup = vec![rule_row("pinned", "pinned", r#"{"entries": []}"#)];
+    let mut setup = vec![rule_row("pinned", "pinned", &pins())];
     setup.extend(connection(&group, None));
     setup.push((
         "UPDATE groups SET tier = 1 WHERE group_id = ?",
