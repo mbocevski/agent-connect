@@ -461,8 +461,9 @@ pub fn transcript_purge(tx: &mut dyn Tx, group_id: &str, before: i64) -> Result<
 }
 
 /// A transcript entry: the whole message, kept while the group has its
-/// transcript on (`Safety.transcribe`'s arguments).
-#[derive(Clone, Copy, Debug)]
+/// transcript on (`Safety.transcribe`'s arguments). Its `Debug` leaves the
+/// message out.
+#[derive(Clone, Copy)]
 pub struct TranscriptRow<'a> {
     /// The group.
     pub group_id: &'a str,
@@ -478,6 +479,19 @@ pub struct TranscriptRow<'a> {
     pub kind: &'a str,
     /// The inner message.
     pub inner: &'a crate::pyjson::Json,
+}
+
+impl std::fmt::Debug for TranscriptRow<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscriptRow")
+            .field("group_id", &self.group_id)
+            .field("at", &self.at)
+            .field("direction", &self.direction)
+            .field("sender", &self.sender)
+            .field("msg_id", &self.msg_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How much of a transcript is kept (`transcript_add`'s limits): a sender's
