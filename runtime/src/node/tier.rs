@@ -184,4 +184,40 @@ mod tests {
         let rules = db.transaction(|tx| tier_rules(tx, "g")).unwrap();
         assert_eq!(rules.into_iter().next().as_deref(), Some("rule-a"));
     }
+
+    /// A rule whose stored caps aren't valid counts as the defaults, never
+    /// as nothing: next to a rule allowing 900 a day it still holds the
+    /// group to the default 100.
+    #[test]
+    fn an_invalid_rule_counts_as_the_defaults_never_as_nothing() {
+        let db = MemoryStorage::new();
+        crate::store::schema::prepare(&db).unwrap();
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO groups (group_id, name, purpose, adapter, created_at, \
+                 last_own_commit_at, tier) VALUES ('g', 'n', 'p', 'a2a', 0, 0, 1)",
+                &[],
+            )?;
+            rule(
+                tx,
+                "rule-bad",
+                r#"{"restricted": {"connection_messages_per_day": "lots"}}"#,
+            )?;
+            connect(tx, "rule-bad", "ac:v0:a")?;
+            rule(
+                tx,
+                "rule-loose",
+                r#"{"restricted": {"connection_messages_per_day": 900}}"#,
+            )?;
+            connect(tx, "rule-loose", "ac:v0:b")
+        })
+        .unwrap();
+        let profile = profile(&db).unwrap();
+        assert_eq!(profile["connection_messages_per_day"], 100);
+        assert_eq!(
+            tier::restricted_limits(None).unwrap()["connection_messages_per_day"],
+            100,
+            "the default"
+        );
+    }
 }
