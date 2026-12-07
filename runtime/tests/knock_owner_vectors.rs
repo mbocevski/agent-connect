@@ -27,6 +27,7 @@ use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::Store;
 use agentconnect_runtime::store::knocks::{self, KnockRequestRow};
 use agentconnect_runtime::store::{doors, owner_domains, trust};
+use agentconnect_runtime::tokens::{Human, HumanDigest};
 use agentconnect_runtime::trust::{Introduced, Request};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -591,6 +592,13 @@ fn host(store: Store<SqlCipherStorage>, setup: &Value) -> Host {
     }
 }
 
+/// The human's proof, as the local API admits it with the human's token.
+fn human() -> Human<'static> {
+    static DIGEST: std::sync::LazyLock<HumanDigest> =
+        std::sync::LazyLock::new(|| HumanDigest::for_tests("the human's token"));
+    DIGEST.admit("the human's token").unwrap()
+}
+
 /// What the step answered, as the Python records it.
 async fn run(owner: &OwnerKnocks<Host>, step: &Value) -> (Value, Option<Value>) {
     let store = owner.host().store();
@@ -634,7 +642,7 @@ async fn run(owner: &OwnerKnocks<Host>, step: &Value) -> (Value, Option<Value>) 
                 .unwrap();
             (Value::Null, None)
         }
-        "reject" => match owner.reject(id) {
+        "reject" => match owner.reject(&human(), id) {
             Ok(v) => (v, None),
             Err(OwnerError::Api(e)) => (
                 Value::Null,
@@ -645,12 +653,12 @@ async fn run(owner: &OwnerKnocks<Host>, step: &Value) -> (Value, Option<Value>) 
         "decide" => {
             let status = step["status"].as_str().unwrap();
             owner
-                .decide(&get(id), status, step["kind"].as_str().unwrap())
+                .decide_for_tests(&get(id), status, step["kind"].as_str().unwrap())
                 .unwrap();
             (Value::Null, None)
         }
         "to_human" => {
-            owner.to_human(&get(id)).unwrap();
+            owner.to_human_for_tests(&get(id)).unwrap();
             (Value::Null, None)
         }
         "request_of" => {
@@ -957,7 +965,7 @@ fn a_failed_event_rolls_the_decision_back() {
     exec(&owner, "DROP TABLE events");
     script(&owner, &json!({}));
     assert!(matches!(
-        owner.reject("kn-held"),
+        owner.reject(&human(), "kn-held"),
         Err(OwnerError::Failed(_))
     ));
     assert_eq!(statuses(&owner), json!([["kn-held", "pending"]]));
@@ -977,6 +985,25 @@ fn a_stored_identity_that_is_not_one_stays_the_rules() {
         .transaction(|tx| knocks::get(tx, "kn-odd"))
         .unwrap()
         .unwrap();
-    assert!(owner.to_human(&row).is_err());
+    assert!(owner.to_human_for_tests(&row).is_err());
     assert_eq!(statuses(&owner), json!([["kn-odd", "auto"]]));
+}
+
+/// Only the human rejects a knock: the local API admits the proof with the
+/// human's token alone, and `reject` takes it.
+#[test]
+fn only_the_humans_proof_rejects_a_knock() {
+    let (_dir, store) = open();
+    let owner = owner_of(store);
+    let me = owner.host().me.clone();
+    seed(&owner, "kn-held", &me, "pending");
+    let digest = HumanDigest::for_tests("the human's token");
+    assert!(digest.admit("an agent's token").is_none());
+    let human = digest.admit("the human's token").unwrap();
+    script(&owner, &json!({}));
+    assert_eq!(
+        owner.reject(&human, "kn-held").unwrap(),
+        json!({"status": "rejected"})
+    );
+    assert_eq!(statuses(&owner), json!([["kn-held", "rejected"]]));
 }

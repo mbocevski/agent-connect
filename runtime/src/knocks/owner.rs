@@ -30,6 +30,7 @@ use crate::pyjson::Json;
 use crate::store::Store;
 use crate::store::knocks::{self, Decision, KnockRequestRow};
 use crate::store::{doors, inbox};
+use crate::tokens::Human;
 use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
 
 /// Senders and doors with a rate window, at most (`MAX_TRACKED`).
@@ -1052,12 +1053,32 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     }
 
     /// **Human-only.** Nothing is sent to the knocker (SPEC 6.6.4): a
-    /// rejection looks like no answer.
+    /// rejection looks like no answer. It takes the human's proof, so an
+    /// agent's request can't reach it:
+    ///
+    /// ```compile_fail
+    /// use agentconnect_runtime::knocks::owner::{KnockOwnerHost, OwnerKnocks};
+    ///
+    /// fn agent<H: KnockOwnerHost>(owner: &OwnerKnocks<H>) {
+    ///     let _ = owner.reject("kn-1");
+    /// }
+    /// ```
+    ///
+    /// nor decide a request some other way from outside the runtime:
+    ///
+    /// ```compile_fail
+    /// use agentconnect_runtime::knocks::owner::{KnockOwnerHost, OwnerKnocks};
+    /// use agentconnect_runtime::store::knocks::KnockRequestRow;
+    ///
+    /// fn agent<H: KnockOwnerHost>(owner: &OwnerKnocks<H>, row: &KnockRequestRow) {
+    ///     let _ = owner.decide(row, "rejected", "knock_rejected");
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
     /// `404 not_found` for no pending request of that id; the store's.
-    pub fn reject(&self, request_id: &str) -> Result<Value, OwnerError> {
+    pub fn reject(&self, _human: &Human<'_>, request_id: &str) -> Result<Value, OwnerError> {
         let row = in_tx(&self.host, |tx, _| Ok(knocks::get(tx, request_id)?))?;
         let Some(row) = row.filter(|r| r.status == "pending") else {
             return Err(ApiError::new(404, "not_found", "no such pending request").into());
@@ -1072,7 +1093,12 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     /// # Errors
     ///
     /// The store's, or the event's.
-    pub fn decide(&self, row: &KnockRequestRow, status: &str, kind: &str) -> Result<(), Failure> {
+    pub(crate) fn decide(
+        &self,
+        row: &KnockRequestRow,
+        status: &str,
+        kind: &str,
+    ) -> Result<(), Failure> {
         let host = &self.host;
         let request_id = row.request_id.as_str();
         in_tx(host, |tx, batch| {
@@ -1115,7 +1141,11 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     /// # Errors
     ///
     /// The store's, or the event's.
-    pub fn to_human(&self, row: &KnockRequestRow) -> Result<(), Failure> {
+    #[allow(
+        dead_code,
+        reason = "a rule's knock the re-checks stop goes to the human"
+    )]
+    pub(crate) fn to_human(&self, row: &KnockRequestRow) -> Result<(), Failure> {
         let host = &self.host;
         let request_id = row.request_id.as_str();
         in_tx(host, |tx, batch| {
@@ -1137,6 +1167,35 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         })?;
         host.wake();
         Ok(())
+    }
+
+    /// [`Self::decide`], for the tests (the `testing` feature): never in a
+    /// production build.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decide`].
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn decide_for_tests(
+        &self,
+        row: &KnockRequestRow,
+        status: &str,
+        kind: &str,
+    ) -> Result<(), Failure> {
+        self.decide(row, status, kind)
+    }
+
+    /// [`Self::to_human`], for the tests (the `testing` feature): never in
+    /// a production build.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::to_human`].
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn to_human_for_tests(&self, row: &KnockRequestRow) -> Result<(), Failure> {
+        self.to_human(row)
     }
 
     /// A knock request as the rules see it after the decision
