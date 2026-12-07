@@ -3333,7 +3333,7 @@ fn succession_vote_vectors() {
         }
     };
     let mut out = header(
-        "ADR-008 succession votes: a SuccessionVote is JCS with exactly v, group_id, voter, old_owner, new_owner, round, seq, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the voter's IK, 'agentconnect/v0/succession-vote' || JCS(without sig)), under the key the voter identity names. `policy` is the group's ac_group_policy (JCS) and `group_id` the group. Each `valid` vote passes the clock-free checks and, at `now`, the received checks; `commit` is a valid ac_succession_votes set and the pair it carries. Each `invalid` case fails at `where` (parse, check, received at its `now`, or commit) with `error` and `kind`, under its own `policy` where it has one: the last two follow succession turned off, then on again, by owner commits that each raised succession_round, which never goes down. Each `policy_changes` case is an owner commit from `old` to `new` that changes only the policy (`facts` as the commit authorisation reads them), with its `result`, \"ok\" or the error: succession_round and every vote_seq entry never go down, and the commit that turns succession on raises the round.",
+        "ADR-008 succession votes: a SuccessionVote is JCS with exactly v, group_id, voter, old_owner, new_owner, round, seq, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the voter's IK, 'agentconnect/v0/succession-vote' || JCS(without sig)), under the key the voter identity names. `policy` is the group's ac_group_policy (JCS) and `group_id` the group. Each `valid` vote passes the clock-free checks and, at `now`, the received checks; `commit` is a valid ac_succession_votes set and the pair it carries. Each `invalid` case fails at `where` (parse, check, received at its `now`, or commit) with `error` and `kind`, under its own `policy` where it has one: the last two follow succession turned off, then on again, by owner commits that each raised succession_round, which never goes down. Each `policy_changes` case is an owner commit from `old` to `new` that changes only the policy (`facts` as the commit authorisation reads them), with its `result`, \"ok\" or the error: succession_round never goes down; a commit that raises it may empty vote_seq or leave it as it is, and an owner writes the second form for now; without a raise no vote_seq entry goes down or away; and the commit that turns succession on raises the round.",
         &seed,
     );
     out["identities"] =
@@ -3452,16 +3452,31 @@ fn succession_vote_vectors() {
         vote_seq: BTreeMap::from([(b.id(), seq)]),
         ..policy.clone()
     };
+    // The same, with the counters emptied: a raise a receiver accepts as it
+    // does one that leaves them (SPEC §9.1).
+    let reset_at = |round: u64| GroupPolicy {
+        vote_seq: BTreeMap::new(),
+        ..off_at(round, 0)
+    };
     let round = policy.succession_round;
-    let on_at = |round: u64| GroupPolicy {
+    let on_at = |round: u64, reset: bool| GroupPolicy {
         succession: policy.succession,
-        ..off_at(round, 2)
+        ..if reset {
+            reset_at(round)
+        } else {
+            off_at(round, 2)
+        }
     };
     let changes: Vec<(&str, GroupPolicy, GroupPolicy)> = vec![
         (
             "turning succession off, raising the round",
             policy.clone(),
             off_at(round + 1, 2),
+        ),
+        (
+            "turning succession off, raising the round and emptying the counters",
+            policy.clone(),
+            reset_at(round + 1),
         ),
         (
             "lowering the round while off",
@@ -3474,14 +3489,24 @@ fn succession_vote_vectors() {
             off_at(round + 1, 1),
         ),
         (
+            "dropping a voter's counter without raising the round",
+            off_at(round + 1, 2),
+            reset_at(round + 1),
+        ),
+        (
             "turning succession on without a new round",
             off_at(round + 1, 2),
-            on_at(round + 1),
+            on_at(round + 1, false),
         ),
         (
             "turning succession on with a new round",
             off_at(round + 1, 2),
-            on_at(round + 2),
+            on_at(round + 2, false),
+        ),
+        (
+            "turning succession on with a new round and emptying the counters",
+            off_at(round + 1, 2),
+            on_at(round + 2, true),
         ),
     ];
     out["policy_changes"] = changes
