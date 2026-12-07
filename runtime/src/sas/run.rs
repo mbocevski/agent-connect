@@ -40,10 +40,11 @@ use agentconnect_core::sas::SasNonce;
 use serde_json::{Map, Value};
 
 use super::{
-    ALWAYS_WARNING, BUDGET, BUDGET_WINDOW_SECS, HELD_TTL_SECS, MAX_EPOCH, MAX_RESTARTS, NONCE_LEN,
-    OWN_ENDS, PROPOSAL_PENDING, REPLICAS_TEXT, RUN_TIMEOUT_SECS, SAME_WINDOW_SECS, SAS_CANCEL,
-    SAS_COMMIT, SAS_REVEAL, SIBLING_WINDOW_SECS, STOP_TEXT, UNPAIRED_NOTICE_SECS, UNPAIRED_TEXT,
-    UPDATE_DEFER_SECS, WARNING_STOP, WARNING_TEXT, canonical_b64, canonical_identity, label,
+    ALWAYS_WARNING, BUDGET, BUDGET_WINDOW_SECS, ENDED_KEEP_SECS, HELD_TTL_SECS, MAX_EPOCH,
+    MAX_RESTARTS, NONCE_LEN, OWN_ENDS, PROPOSAL_PENDING, REPLICAS_TEXT, RUN_TIMEOUT_SECS,
+    SAME_WINDOW_SECS, SAS_CANCEL, SAS_COMMIT, SAS_REVEAL, SIBLING_WINDOW_SECS, STOP_TEXT,
+    UNPAIRED_NOTICE_SECS, UNPAIRED_TEXT, UPDATE_DEFER_SECS, WARNING_STOP, WARNING_TEXT,
+    canonical_b64, canonical_identity, label,
 };
 use crate::errors::{ApiError, status_for};
 use crate::platform::{StorageError, Tx};
@@ -298,6 +299,10 @@ pub struct Runs {
     budgets: BTreeMap<SenderKey, VecDeque<i64>>,
     /// group -> since when this instance defers commits that can wait.
     defer_since: BTreeMap<String, i64>,
+    /// (group, run id) -> (peer, forgotten at): the tombstones of runs that
+    /// showed a code, kept for [`ENDED_KEEP_SECS`]. Keyed by the group too,
+    /// so one is found only in its own group.
+    ended: BTreeMap<(String, String), (String, i64)>,
 }
 
 impl Runs {
@@ -484,16 +489,28 @@ fn end(h: &mut dyn Host, runs: &mut Runs, i: usize, reason: &str) -> Result<(), 
 
 /// `_warn`: count a warning with the run's peer, persisted; at
 /// [`WARNING_STOP`] the runs with it stop.
+/// One more warning with `peer`, persisted (`_count_warning`): the count
+/// and the committers.
+fn count_warning(
+    h: &mut dyn Host,
+    group_id: &str,
+    peer: &str,
+    committer: Option<&str>,
+) -> Result<(i64, Vec<String>), Error> {
+    let (count, mut committers) = store::sas::warnings(h.tx(), group_id, peer)?;
+    if let Some(c) = committer {
+        committers.push(c.to_owned());
+    }
+    store::sas::set_warnings(h.tx(), group_id, peer, count + 1, &committers)?;
+    Ok((count + 1, committers))
+}
+
 fn warn(h: &mut dyn Host, runs: &mut Runs, i: usize, committer: Option<&str>) -> Result<(), Error> {
     runs.all[i].warning = true;
     let (group_id, peer) = (runs.all[i].group_id.clone(), runs.all[i].peer.clone());
     close_same(runs, &group_id, &peer);
-    let (count, mut committers) = store::sas::warnings(h.tx(), &group_id, &peer)?;
-    if let Some(c) = committer {
-        committers.push(c.to_owned());
-    }
-    store::sas::set_warnings(h.tx(), &group_id, &peer, count + 1, &committers)?;
-    if count + 1 >= WARNING_STOP {
+    let (count, committers) = count_warning(h, &group_id, &peer, committer)?;
+    if count >= WARNING_STOP {
         let text_ = stop_text(h, &group_id, &peer, &committers)?;
         event(
             h,
@@ -1038,7 +1055,26 @@ pub fn labels(
     theirs: (&str, &str),
 ) -> Result<Json, RunError> {
     group_or_refuse(h, group_id)?;
-    let i = lookup(runs, group_id, run_id, "no such comparison")?;
+    let Some(i) = runs.of_group(group_id, run_id) else {
+        let key = (group_id.to_owned(), run_id.to_owned());
+        if let Some((peer, at)) = runs.ended.get(&key).cloned()
+            && h.now() - at < ENDED_KEEP_SECS
+        {
+            // Forgotten after it showed a code: no replicas can be checked any
+            // more, so codes that differ, with the peer it recorded.
+            count_warning(h, group_id, &peer, None)?;
+            return Ok(Json::Object(vec![("outcome".into(), text("mismatch"))]));
+        }
+        // Never known (or long gone): nothing to act on, and a mistyped id
+        // must not leave the group; the human can still report it.
+        return Err(refused(
+            "not_found",
+            format!(
+                "no such comparison (runs end with a restart): if the codes or the labels \
+                 differ, report the mismatch (POST /v0/groups/{group_id}/sas/mismatch)"
+            ),
+        ));
+    };
     let run = &runs.all[i];
     let Some((paired, _)) = run.paired.clone() else {
         return Err(refused("not_done", "this comparison has no code"));
@@ -1625,16 +1661,12 @@ fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec
 pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     let now = h.now();
     let mut due = Vec::new();
-    let under_way: Vec<String> = runs
-        .all
-        .iter()
-        .filter(|r| r.under_way())
-        .map(|r| r.id.clone())
+    // By index: a pass only ever adds runs (a restart), never removes one.
+    let under_way: Vec<usize> = (0..runs.all.len())
+        .filter(|&i| runs.all[i].under_way())
         .collect();
-    for id in under_way {
-        if let Some(i) = runs.find(&id) {
-            due.extend(step_run(h, runs, i, now)?);
-        }
+    for i in under_way {
+        due.extend(step_run(h, runs, i, now)?);
     }
     runs.held.retain(|(_, held)| {
         let keep = now - held.at < HELD_TTL_SECS;
@@ -1651,10 +1683,32 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     });
     runs.siblings
         .retain(|_, (_, at)| now - *at < SIBLING_WINDOW_SECS);
-    // Ended runs are kept for their answers, then forgotten.
-    runs.all
-        .retain(|r| r.under_way() || now - r.started_at < 2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS);
+    due.extend(forget(runs, now));
     Ok(due.into_iter().min())
+}
+
+/// `_forget`: ended runs are kept for their answers, then forgotten; one
+/// that showed a code leaves a tombstone for a later labels report. When
+/// the tombstones kept are due to go.
+fn forget(runs: &mut Runs, now: i64) -> Vec<i64> {
+    let mut tombstones = Vec::new();
+    runs.all.retain(|r| {
+        let keep = r.under_way() || now - r.started_at < 2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS;
+        if !keep && r.state == "done" {
+            tombstones.push(((r.group_id.clone(), r.id.clone()), (r.peer.clone(), now)));
+        }
+        keep
+    });
+    runs.ended.extend(tombstones);
+    let mut due = Vec::new();
+    runs.ended.retain(|_, (_, at)| {
+        let keep = now - *at < ENDED_KEEP_SECS;
+        if keep {
+            due.push(*at + ENDED_KEEP_SECS);
+        }
+        keep
+    });
+    due
 }
 
 /// Whether to defer this instance's cadence Update in `group_id` (SPEC

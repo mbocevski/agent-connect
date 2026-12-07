@@ -923,6 +923,36 @@ def _story_revealed_abort(st: Story) -> None:
     st.human("view", run)
 
 
+def _story_revealed_epoch(st: Story) -> None:
+    """An epoch change after this instance's reveal ends the run, as a
+    warning, and doesn't start it again: the nonce is spent."""
+    run, inst = st.start(), st.insts[0]
+    st.commit(inst)
+    st.sent(run)
+    st.sealed(run)
+    st.epoch(st.peer)
+    st.step()
+    st.human("view", run)
+
+
+def _story_epoch_after_begin(st: Story) -> None:
+    """A run waiting on an own commit begins once it merges; the epoch
+    change, told after that, leaves the run (already in the new epoch) under
+    way. Paired, a timer pass then only looks at its deadline."""
+    sc, w = st.sc, st.w
+    w.pending_commit = True
+    run = st.start()
+    w.pending_commit = False
+    w.epoch += 1
+    w.nonces.clear()
+    st.step()
+    st.svc.on_epoch_changed(w.group, w.me)
+    sc.record("on_epoch_changed", {"committer": w.me}, None)
+    st.commit(st.insts[0])
+    st.step()
+    st.human("view", run)
+
+
 def _story_replay(st: Story) -> None:
     """An answered commitment is never answered again: received again it is
     neither held (no prompt) nor paired with a new run."""
@@ -1047,8 +1077,9 @@ def _story_same_window(st: Story) -> None:
 def _story_unknowns(st: Story) -> None:
     """Calls about what isn't there, or isn't so any more: a run, an active
     group, an epoch in a run's range, instance ids stored as no string, a
-    member gone before its code is confirmed or its labels reported; and
-    labels for a run paired but without a code."""
+    member gone before its code is confirmed or its labels reported, a
+    confirm naming another member; and labels for a run paired but without
+    a code."""
     sc, w, svc, g = st.sc, st.w, st.svc, st.w.group
     sc.human("view", {"run": "nope"}, lambda: svc.view(g, "nope"))
     w.status = "left"
@@ -1072,6 +1103,9 @@ def _story_unknowns(st: Story) -> None:
     st.sealed(run)
     st.sealed(run)  # sealed again: nothing more
     st.reveal(run, inst)
+    # A confirm that names another member than the run's: refused.
+    other = w.me
+    sc.human("confirm", {"run": rid, "peer": other}, lambda: svc.confirm(g, rid, other))
     del w.members[st.peer]
     st.human("confirm", run)
     # Labels for a peer that has gone since its code was shown: codes that
@@ -1196,8 +1230,11 @@ def _story_timeout(st: Story) -> None:
     st.step()
     st.tick(1)
     st.step()
+    # Told once: a later pass while still unpaired says nothing more.
+    st.tick(1)
+    st.step()
     st.peer_started(run)
-    st.tick(540)
+    st.tick(539)
     st.step()
     st.human("view", run)
 
@@ -1401,6 +1438,35 @@ def _story_group_gone_before_begin(st: Story) -> None:
     st.human("view", run)
 
 
+def _story_tombstones(st: Story) -> None:
+    """A run that showed a code is forgotten after twice its timeout and the
+    same-code window, and leaves a tombstone: a labels report for it then
+    counts a warning with its peer and answers a mismatch. A run that ended
+    without a code leaves none, so neither it nor an id never known is
+    acted on (not_found, pointing at the mismatch route), and nor is a
+    tombstone past ENDED_KEEP_SECS."""
+    sc, g = st.sc, st.w.group
+    cancelled = st.start()
+    st.human("cancel", cancelled)
+    run = st.start()
+    st.done(run, st.insts[0])
+
+    def labels(rid: str) -> None:
+        args = {"run": rid, "theirs": ["a", "b"]}
+        sc.human("labels", args, lambda: st.svc.labels(g, rid, ("a", "b")))
+
+    st.tick(2 * sas.RUN_TIMEOUT_SECS + sas.SAME_WINDOW_SECS)
+    st.step()
+    labels(run.run_id)
+    labels(cancelled.run_id)
+    labels("never-known")
+    # Past the keep, gone even before the timer drops it.
+    st.tick(sas.ENDED_KEEP_SECS)
+    labels(run.run_id)
+    st.step()
+    labels(run.run_id)
+
+
 STORIES = (
     _story_shapes,
     _story_no_restart_when_stopped,
@@ -1431,6 +1497,9 @@ STORIES = (
     _story_restart_limit,
     _story_reveal_past_the_budget,
     _story_group_gone_before_begin,
+    _story_tombstones,
+    _story_revealed_epoch,
+    _story_epoch_after_begin,
 )
 
 
