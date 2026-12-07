@@ -698,3 +698,40 @@ async fn a_held_card_stays_while_another_connection_ends() {
     assert_eq!(held.len(), 1, "the card stays held");
     node.stop().await;
 }
+
+/// A tier group whose profile can't be read stops the route (`500
+/// internal`): it is never taken for a group with no tier, which would list
+/// the connection without its restricted lifetime.
+#[tokio::test]
+async fn an_unreadable_tier_profile_stops_the_connections_listing() {
+    let (_dir, node, token, group) = opened_with_rules();
+    let mut setup = vec![rule_row("pinned", "pinned", r#"{"entries": []}"#)];
+    setup.extend(connection(&group, None));
+    setup.push((
+        "UPDATE groups SET tier = 1 WHERE group_id = ?",
+        vec![txt(&group)],
+    ));
+    run_sql(&node, &setup);
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    // Readable: the connection is listed, within the tier's lifetime.
+    let listed = Value::from(&node.trust_connections(&human).unwrap());
+    let ends = listed["connections"][0]["expires_at"].as_i64();
+    assert!(ends.is_some(), "{listed}");
+    // The group's tier flag unreadable: the listing stops.
+    run_sql(
+        &node,
+        &[(
+            "UPDATE groups SET tier = 'yes' WHERE group_id = ?",
+            vec![txt(&group)],
+        )],
+    );
+    let stopped = node.trust_connections(&human).unwrap_err();
+    assert_eq!(
+        refusal(&stopped),
+        json!({"status": 500, "code": "internal", "message": "internal error"})
+    );
+    node.stop().await;
+}
