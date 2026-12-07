@@ -1,0 +1,11 @@
+{
+  "description": "Epoch freshness's rules and its hearing of a beacon (SPEC 9.5, ADR-009), from the Python FreshnessService (agentconnect.runtime.freshness) over a scripted engine: seeded worlds of groups, members, instances and stored states, and steps on each (is_stale, the stale groups, anchor_problem, anchor_warning, countable, counted, credited, holds, would_hold, on_beacon) with the answer or error and what each wrote, told and woke, in order. Written by scripts/runtime_vector_sections/freshness.py; the Rust runtime checks it (runtime/tests/freshness_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ],
+  "generated_by": [
+    "scripts/gen_runtime_vectors.py",
+    "scripts/runtime_vector_sections"
+  ]
+}

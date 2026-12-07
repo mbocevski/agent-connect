@@ -200,6 +200,18 @@ pub trait FreshRead {
 
 type Result<T, E = StorageError> = std::result::Result<T, E>;
 
+/// Python's `str()` of a JSON value (an instance id, an anchor): a number
+/// as JSON spells it.
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// The group's identities other than this instance's own (`_identities`).
 ///
 /// # Errors
@@ -297,10 +309,7 @@ pub fn instances(host: &dyn FreshRead, group_id: &str) -> Result<BTreeSet<(Strin
     let mut out = BTreeSet::new();
     for m in host.members(group_id)? {
         for i in &m.instances {
-            let id = match &i["instance_id"] {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
+            let id = py_str(&i["instance_id"]);
             if !(m.identity == me && id == own) {
                 out.insert((m.identity.clone(), id));
             }
@@ -376,10 +385,7 @@ pub fn anchor_warning(
     let Some(anchor) = f.get("anchor") else {
         return Ok(None);
     };
-    let anchor_id = match anchor {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
+    let anchor_id = py_str(anchor);
     if anchor_id == group_id {
         return Err(bad("a group's freshness can't anchor to the group"));
     }
@@ -606,20 +612,13 @@ pub async fn on_beacon(
     let Some((interval, k)) = settings(&group.policy) else {
         return Ok(());
     };
-    let number = |key: &str| match body {
-        Json::Object(fields) => fields
-            .iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, v)| match v {
-                Json::Number(n) => Some(n.clone()),
-                _ => None,
-            }),
-        _ => None,
-    };
-    let said = number("epoch").and_then(|n| n.as_i64());
-    let Some(at) = number("at").and_then(|n| n.as_f64()) else {
+    // The checked body's numbers (SPEC 7.3): a body without them earns
+    // nothing.
+    let (Some(Json::Number(said)), Some(Json::Number(at))) = (body.get("epoch"), body.get("at"))
+    else {
         return Ok(());
     };
+    let (said, at) = (said.as_i64(), at.as_f64().unwrap_or(f64::NAN));
     if identity == host.me() || said != Some(epoch) {
         // SPEC 7.3: a beacon's epoch is the one it was sealed in.
         return Ok(());
@@ -652,19 +651,19 @@ pub async fn on_beacon(
     let credit = state.credits.entry(identity.to_owned()).or_insert(0.0);
     *credit = credit.max(until);
     if state.countable.contains(identity) {
-        let waiting: Vec<String> = state.newcomers.keys().cloned().collect();
-        for newcomer in waiting {
-            let Some((added, heard)) = state.newcomers.get_mut(&newcomer) else {
-                continue;
-            };
+        let mut fresh_again = Vec::new();
+        for (newcomer, (added, heard)) in &mut state.newcomers {
             if newcomer != identity && epoch >= *added {
                 heard.insert(identity.to_owned());
                 if i64::try_from(heard.len()).unwrap_or(i64::MAX) >= k {
-                    // Fresh again without it: it counts from now on.
-                    state.newcomers.remove(&newcomer);
-                    state.countable.insert(newcomer);
+                    fresh_again.push(newcomer.clone());
                 }
             }
+        }
+        // Fresh again without them: they count from now on.
+        for newcomer in fresh_again {
+            state.newcomers.remove(&newcomer);
+            state.countable.insert(newcomer);
         }
     }
     settle(host, group, &mut state, now).await
@@ -763,4 +762,188 @@ pub async fn tell(host: &dyn FreshHost, group: &GroupRow, state: &State) -> Resu
         ("needed", int(k)),
     ]);
     host.emit(gid, "group_stale", &cause, told).await
+}
+
+#[cfg(test)]
+mod tests {
+    //! What the vectors can't reach: states and bodies this runtime and the
+    //! checks before it wouldn't write, and a store that fails.
+
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// One group with `freshness`, two peers, a store that may fail.
+    struct Host {
+        kv: Mutex<BTreeMap<String, String>>,
+        fails: bool,
+        told: Mutex<Vec<String>>,
+    }
+
+    fn host(fails: bool) -> Host {
+        Host {
+            kv: Mutex::new(BTreeMap::new()),
+            fails,
+            told: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn group(policy: Value) -> GroupRow {
+        GroupRow {
+            group_id: "g".into(),
+            name: String::new(),
+            purpose: String::new(),
+            policy,
+            adapter: String::new(),
+            status: "active".into(),
+            out_of_sync: false,
+            out_of_sync_reason: None,
+            epoch: 2,
+            created_at: 0,
+            last_own_commit_at: 0,
+            msgs_since_commit: 0,
+            hidden: false,
+            origin: None,
+            adapters: None,
+            tier: false,
+        }
+    }
+
+    impl FreshRead for Host {
+        fn kv_get(&self, key: &str) -> Result<Option<String>> {
+            Ok(self.kv.lock().unwrap().get(key).cloned())
+        }
+        fn group(&self, _: &str) -> Result<Option<GroupRow>> {
+            Ok(None)
+        }
+        fn groups(&self) -> Result<Vec<GroupRow>> {
+            Ok(Vec::new())
+        }
+        fn members(&self, _: &str) -> Result<Vec<MemberRow>> {
+            Ok(["ac:v0:ann", "ac:v0:bob"]
+                .into_iter()
+                .map(|i| MemberRow {
+                    identity: i.into(),
+                    display_name: None,
+                    role: "member".into(),
+                    verified: false,
+                    instances: vec![json!({"instance_id": 7})],
+                    verified_epoch: None,
+                })
+                .collect())
+        }
+        fn me(&self) -> String {
+            "ac:v0:me".into()
+        }
+        fn instance_id_hex(&self) -> String {
+            "00".into()
+        }
+        fn now(&self) -> f64 {
+            1_000.0
+        }
+    }
+
+    impl FreshHost for Host {
+        fn kv_set(&self, key: &str, value: &str) -> Result<()> {
+            if self.fails {
+                return Err(StorageError::Backend("full".into()));
+            }
+            self.kv.lock().unwrap().insert(key.into(), value.into());
+            Ok(())
+        }
+        fn emit<'a>(
+            &'a self,
+            _: &'a str,
+            kind: &'a str,
+            _: &'a str,
+            _: Json,
+        ) -> BoxFuture<'a, Result<(), Failure>> {
+            self.told.lock().unwrap().push(kind.into());
+            Box::pin(async { Ok(()) })
+        }
+        fn wake_outbox(&self) {}
+    }
+
+    /// Drive a future that never waits.
+    fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn a_state_this_runtime_wouldnt_write_is_none_or_an_error() {
+        for raw in [
+            r#"{"countable": [], "members": [], "newcomers": {"a": [1, 2]}, "credits": {}, "stale": true}"#,
+            r#"{"countable": [], "members": [], "newcomers": {}, "credits": {"a": "x"}, "stale": true}"#,
+        ] {
+            assert_eq!(State::from_json(raw), None);
+        }
+        let h = host(false);
+        h.kv.lock()
+            .unwrap()
+            .insert(format!("{KEY}g"), "not json".into());
+        assert!(load(&h, "g").is_err());
+    }
+
+    #[test]
+    fn an_instance_id_that_isnt_a_string_reads_as_pythons_str() {
+        let ids: Vec<String> = instances(&host(false), "g")
+            .unwrap()
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        assert_eq!(ids, ["7", "7"]);
+        assert_eq!(py_str(&Value::Null), "None");
+        assert_eq!(py_str(&json!(true)), "True");
+        assert_eq!(py_str(&json!(false)), "False");
+    }
+
+    #[test]
+    fn a_body_without_its_numbers_earns_nothing() {
+        let h = host(false);
+        let g = group(json!({"freshness": {"interval": 60, "identities": 1}}));
+        for body in [
+            json!({}),
+            json!({"epoch": 2}),
+            json!({"epoch": 2, "at": "x"}),
+        ] {
+            block(on_beacon(&h, &g, "ac:v0:ann", 2, &Json::from(&body))).unwrap();
+        }
+        assert!(h.kv.lock().unwrap().is_empty());
+        // One with them is heard: the group is fresh, and told so.
+        let body = Json::from(&json!({"epoch": 2, "at": 1_000}));
+        block(on_beacon(&h, &g, "ac:v0:ann", 2, &body)).unwrap();
+        assert!(h.kv.lock().unwrap().contains_key(&format!("{KEY}g")));
+        assert_eq!(*h.told.lock().unwrap(), ["group_fresh"]);
+        // Nothing here is anchored to a group this host holds.
+        assert!(stale(&h).unwrap().is_empty());
+        let anchored = group(json!({"freshness": {"anchor": "a", "identities": 1}}));
+        assert_eq!(
+            anchor_problem(&h, &anchored).unwrap(),
+            Some(json!({"reason": "anchor_missing", "anchor": "a"}))
+        );
+    }
+
+    #[test]
+    fn a_group_without_freshness_is_neither_settled_nor_told() {
+        let h = host(false);
+        let g = group(json!({}));
+        let mut state = State::default();
+        block(settle(&h, &g, &mut state, 1_000.0)).unwrap();
+        block(tell(&h, &g, &state)).unwrap();
+        assert!(h.kv.lock().unwrap().is_empty());
+        assert!(h.told.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_store_that_fails_fails_the_beacon() {
+        let h = host(true);
+        let g = group(json!({"freshness": {"interval": 60, "identities": 1}}));
+        let body = Json::from(&json!({"epoch": 2, "at": 1_000}));
+        let failed = block(on_beacon(&h, &g, "ac:v0:ann", 2, &body)).unwrap_err();
+        assert_eq!(failed.kind, crate::inbound::Kind::Transient);
+    }
 }

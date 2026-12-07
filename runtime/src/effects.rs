@@ -297,8 +297,9 @@ async fn application<E: Effects + ?Sized>(
             _ => String::new(),
         };
         // The identity as the delivery has it (`delivery.sender.identity`).
-        let sender = field(&delivery, "sender")
-            .and_then(|s| field(s, "identity"))
+        let sender = delivery
+            .get("sender")
+            .and_then(|s| s.get("identity"))
             .cloned()
             .unwrap_or(Json::Null);
         e.emit(
@@ -323,37 +324,25 @@ async fn beacon<E: Effects + ?Sized>(
     event: &Value,
     identity: &str,
 ) -> Result<Option<String>, Failure> {
-    if let Some(delivery) = &made.delivery
-        && field(delivery, "kind") == Some(&Json::String(BEACON.into()))
+    let Some(delivery) = &made.delivery else {
+        return Ok(None);
+    };
+    if delivery.get("kind") != Some(&Json::String(BEACON.into())) {
+        return Ok(None);
+    }
+    if let Some(epoch) = event.get("epoch").and_then(Value::as_u64)
+        && let Some(body) = delivery.get("body")
+        && let Some(Json::Number(said)) = body.get("epoch")
+        && said.as_u64() == Some(epoch)
     {
-        let epoch = event.get("epoch").and_then(Value::as_u64);
-        let body = field(delivery, "body");
-        let said = body.and_then(|b| field(b, "epoch")).and_then(|n| match n {
-            Json::Number(n) => n.as_u64(),
-            _ => None,
-        });
-        match (said, epoch, body) {
-            (Some(said), Some(epoch), Some(body)) if said == epoch => {
-                // SPEC 9.5: counted against the rates above, then the
-                // daemon's own: no delivery, no audit row, nobody triggered.
-                e.on_beacon(identity, epoch, body).await?;
-                e.record("done", None, None)?;
-                return Ok(Some("done".into()));
-            }
-            _ => {
-                // SPEC 7.3: a beacon names the epoch it was sealed in.
-                made.delivery = None;
-                made.decision = Decision::drop("malformed");
-            }
-        }
+        // SPEC 9.5: counted against the rates above, then the daemon's
+        // own: no delivery, no audit row, nobody triggered.
+        e.on_beacon(identity, epoch, body).await?;
+        e.record("done", None, None)?;
+        return Ok(Some("done".into()));
     }
+    // SPEC 7.3: a beacon names the epoch it was sealed in.
+    made.delivery = None;
+    made.decision = Decision::drop("malformed");
     Ok(None)
-}
-
-/// The field `key` of a JSON object.
-fn field<'a>(v: &'a Json, key: &str) -> Option<&'a Json> {
-    match v {
-        Json::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
 }
