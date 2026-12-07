@@ -124,7 +124,8 @@ pub trait Holding {
         data: &Json,
     ) -> Result<Option<Json>, Failure>;
 
-    /// Wake the held-items timer.
+    /// Wake the held-items timer: after the outermost commit, dropped on a
+    /// rollback, so a hold rolled back with its savepoint wakes nothing.
     fn wake(&self);
 
     /// Hand an event to the adapters.
