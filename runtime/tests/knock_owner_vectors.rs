@@ -275,6 +275,9 @@ impl KnockOwnerHost for Host {
         self.step("door").as_bool().unwrap_or(true)
     }
     fn open_knock(&self, door_id: &str, sealed: &[u8], now: i64) -> Option<Result<(), CoreError>> {
+        if self.step("vanished") == true {
+            return None;
+        }
         self.log(json!(["open_knock", door_id, sealed.len(), now]));
         Some(match self.step("opened").as_str() {
             None | Some("ok") => Ok(()),
@@ -575,6 +578,19 @@ fn limits(v: &Value) -> OwnerLimits {
     }
 }
 
+fn host(store: Store<SqlCipherStorage>, setup: &Value) -> Host {
+    Host {
+        store,
+        now: AtomicI64::new(setup["now"].as_i64().unwrap()),
+        me: setup["ids"]["me"].as_str().unwrap().to_owned(),
+        limits: limits(&setup["limits"]),
+        step: Mutex::new(Value::Null),
+        log: Mutex::new(Vec::new()),
+        engine: Engine,
+        rng: Rng::seeded([7; 32]),
+    }
+}
+
 /// What the step answered, as the Python records it.
 async fn run(owner: &OwnerKnocks<Host>, step: &Value) -> (Value, Option<Value>) {
     let store = owner.host().store();
@@ -661,17 +677,7 @@ async fn the_owner_receives_and_decides_knocks_as_the_python_does() {
     let v = vectors();
     let (_dir, store) = open();
     setup(&store, &v["setup"]);
-    let host = Host {
-        store,
-        now: AtomicI64::new(v["setup"]["now"].as_i64().unwrap()),
-        me: v["setup"]["ids"]["me"].as_str().unwrap().to_owned(),
-        limits: limits(&v["setup"]["limits"]),
-        step: Mutex::new(Value::Null),
-        log: Mutex::new(Vec::new()),
-        engine: Engine,
-        rng: Rng::seeded([7; 32]),
-    };
-    let owner = OwnerKnocks::new(host).unwrap();
+    let owner = OwnerKnocks::new(host(store, &v["setup"])).unwrap();
     for (i, step) in v["steps"].as_array().unwrap().iter().enumerate() {
         let host = owner.host();
         if let Some(at) = step["at"].as_i64() {
@@ -739,4 +745,238 @@ async fn the_owner_receives_and_decides_knocks_as_the_python_does() {
         let got = host.store.transaction(|tx| Ok(tables(tx))).unwrap();
         assert_eq!(got, step["tables"], "step {i}: the tables");
     }
+}
+
+// -- what the vectors can't reach ------------------------------------------------
+
+/// The owner over the vectors' setup, with no step scripted yet.
+fn owner_of(store: Store<SqlCipherStorage>) -> OwnerKnocks<Host> {
+    let v = vectors();
+    setup(&store, &v["setup"]);
+    OwnerKnocks::new(host(store, &v["setup"])).unwrap()
+}
+
+/// The vectors' first knock held for the human, on `door_id`.
+fn held_knock(door_id: &str) -> Value {
+    let v = vectors();
+    let mut step = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["op"] == "knock" && s["env"]["msg_id"] == "m-20")
+        .unwrap()
+        .clone();
+    step["env"]["door_id"] = json!(door_id);
+    step
+}
+
+fn script(owner: &OwnerKnocks<Host>, step: &Value) {
+    *owner.host().step.lock().unwrap() = step.clone();
+    owner.host().log.lock().unwrap().clear();
+}
+
+fn statuses(owner: &OwnerKnocks<Host>) -> Value {
+    owner
+        .host()
+        .store
+        .transaction(|tx| {
+            Ok(rows(
+                tx,
+                "SELECT request_id, status FROM knock_requests ORDER BY request_id",
+            ))
+        })
+        .unwrap()
+}
+
+fn exec(owner: &OwnerKnocks<Host>, sql: &str) {
+    owner
+        .host()
+        .store
+        .transaction(|tx| tx.execute(sql, &[]).map(drop))
+        .unwrap();
+}
+
+fn door_a() -> String {
+    vectors()["setup"]["doors"]["a"][0]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A request row as a rule left it, for the decisions.
+fn seed(owner: &OwnerKnocks<Host>, request_id: &str, identity: &str, status: &str) {
+    let row = KnockRequestRow {
+        request_id: request_id.into(),
+        knock_id: format!("k-{request_id}"),
+        door_id: door_a(),
+        directory: "directory.example.org".into(),
+        name: "alice".into(),
+        identity: identity.into(),
+        mailbox_id: "mb-x".into(),
+        kp_ref: format!("kp-{request_id}"),
+        ts: 1,
+        lapses_at: i64::MAX,
+        received_at: 1,
+        status: status.into(),
+        ..KnockRequestRow::default()
+    };
+    owner
+        .host()
+        .store
+        .transaction(|tx| knocks::add(tx, &row, &[9; 40]))
+        .unwrap();
+}
+
+/// A knock the core opened and verified reads, through [`Knocked`], as the
+/// core has it, and is remembered in the ledger once.
+#[test]
+fn a_verified_knock_reads_as_the_core_has_it() {
+    use std::sync::Arc;
+
+    use agentconnect_core::clock::{Clock, FakeClock};
+    use agentconnect_core::knock::{Door, VerifiedKnock};
+    use agentconnect_core::{Client, Identity, MemoryStore};
+
+    let clock = Arc::new(FakeClock::default());
+    let client = |label: &str| {
+        let rng = Rng::for_test(label);
+        let id = Identity::generate(&rng).unwrap();
+        let instance = id.create_instance(&rng, &*clock).unwrap();
+        Client::new(MemoryStore::new(), rng, instance, clock.clone()).unwrap()
+    };
+    let (owner, knocker) = (client("owner-knock-owner"), client("owner-knock-knocker"));
+    let now = clock.unix_millis() / 1000;
+    let door = Door::generate(&Rng::for_test("owner-knock-door"), now + 86_400).unwrap();
+    let (sealed, sent) = knocker
+        .create_knock(door.id(), door.public_key(), "bob's agent", Some("hello"))
+        .unwrap();
+    let opened = door.open_knock(door.id(), &sealed, now).unwrap();
+    let v: VerifiedKnock = owner.verify_knock(opened).unwrap();
+    let k: &dyn Knocked = &v;
+    assert_eq!(k.identity(), v.identity());
+    assert_eq!(k.knock_id(), &sent.knock_id);
+    assert_eq!(k.key_package_ref(), v.key_package_ref());
+    assert_eq!(k.forget_after(), v.forget_after());
+    assert_eq!(k.mailbox_id(), sent.mailbox_id);
+    assert_eq!(k.display_name(), "bob's agent");
+    assert_eq!(k.note(), Some("hello"));
+    assert_eq!(k.ts(), sent.ts);
+    assert_eq!(k.lapses_at(), sent.lapses_at());
+    assert_eq!(k.owner_domain(), None);
+    assert_eq!(k.fingerprint(), v.fingerprint());
+    assert_eq!(*k.to_secret_bytes(), *v.to_secret_bytes());
+    let mut ledger = MemoryLedger::with_capacity(4);
+    k.remember_in(&mut ledger).unwrap();
+    assert!(k.remember_in(&mut ledger).is_err(), "a replay");
+}
+
+/// A ledger the runtime can't read stops it from starting: a row the core
+/// refuses, or no table.
+#[test]
+fn an_unreadable_ledger_stops_the_start() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO knock_ledger (knock_id, kp_ref, forget_after) VALUES (?, ?, ?)",
+                &[
+                    SqlValue::Text(b64(&[1; 8])),
+                    SqlValue::Text(b64(&[2; 32])),
+                    SqlValue::Integer(i64::MAX),
+                ],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let setup = &vectors()["setup"];
+    assert!(OwnerKnocks::new(host(store, setup)).is_err());
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| tx.execute("DROP TABLE knock_ledger", &[]).map(drop))
+        .unwrap();
+    assert!(OwnerKnocks::new(host(store, setup)).is_err());
+}
+
+/// A door withdrawn between the lookup and the opening is a door this
+/// runtime doesn't keep; one whose row is gone too.
+#[tokio::test]
+async fn a_door_gone_meanwhile_is_unknown() {
+    let (_dir, store) = open();
+    let owner = owner_of(store);
+    let mut step = held_knock(&door_a());
+    step["vanished"] = json!(true);
+    script(&owner, &step);
+    owner.on_knock(&step["env"]).await.unwrap();
+    let log = owner.host().log.lock().unwrap().clone();
+    assert_eq!(log[0][5], "knock_check:unknown_door");
+    assert_eq!(
+        log[0][1],
+        format!("mailbox:{}", step["env"]["sender"].as_str().unwrap())
+    );
+    let missing = b64(&[9; 16]);
+    let step = held_knock(&missing);
+    script(&owner, &step);
+    owner.on_knock(&step["env"]).await.unwrap();
+    let log = owner.host().log.lock().unwrap().clone();
+    let audit = log.iter().find(|e| e[0] == "audit").unwrap();
+    assert_eq!(audit[5], "knock_check:unknown_door");
+    assert_eq!(owner.dropped(), 2);
+    assert_eq!(statuses(&owner), json!([]));
+}
+
+/// A store failure in the knock's transaction stores nothing, isn't acked,
+/// and is retried; the ledger is loaded again (here it can't be, and the
+/// owner carries on with what it had).
+#[tokio::test]
+async fn a_store_failure_rolls_the_knock_back() {
+    let (_dir, store) = open();
+    let owner = owner_of(store);
+    exec(&owner, "DROP TABLE knock_ledger");
+    let step = held_knock(&door_a());
+    script(&owner, &step);
+    assert!(owner.on_knock(&step["env"]).await.is_err());
+    assert!(
+        !owner
+            .host()
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e[0] == "ack")
+    );
+    assert_eq!(statuses(&owner), json!([]));
+}
+
+/// An event that can't be recorded rolls its decision back.
+#[test]
+fn a_failed_event_rolls_the_decision_back() {
+    let (_dir, store) = open();
+    let owner = owner_of(store);
+    let me = owner.host().me.clone();
+    seed(&owner, "kn-held", &me, "pending");
+    exec(&owner, "DROP TABLE events");
+    script(&owner, &json!({}));
+    assert!(matches!(
+        owner.reject("kn-held"),
+        Err(OwnerError::Failed(_))
+    ));
+    assert_eq!(statuses(&owner), json!([["kn-held", "pending"]]));
+}
+
+/// A stored identity that isn't one can't be shown to the human: the
+/// knock stays the rule's.
+#[test]
+fn a_stored_identity_that_is_not_one_stays_the_rules() {
+    let (_dir, store) = open();
+    let owner = owner_of(store);
+    seed(&owner, "kn-odd", "not-an-identity", "auto");
+    script(&owner, &json!({}));
+    let row = owner
+        .host()
+        .store
+        .transaction(|tx| knocks::get(tx, "kn-odd"))
+        .unwrap()
+        .unwrap();
+    assert!(owner.to_human(&row).is_err());
+    assert_eq!(statuses(&owner), json!([["kn-odd", "auto"]]));
 }

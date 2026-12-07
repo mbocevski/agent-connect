@@ -91,10 +91,10 @@ impl Windows {
             self.order.remove(&old);
         }
         self.order.insert(stamp, key.to_owned());
-        while self.seen.len() >= self.tracked && !self.seen.contains_key(key) {
-            let Some((_, oldest)) = self.order.pop_first() else {
-                break;
-            };
+        while self.seen.len() >= self.tracked
+            && !self.seen.contains_key(key)
+            && let Some((_, oldest)) = self.order.pop_first()
+        {
             self.seen.remove(&oldest);
         }
         let window = self.seen.entry(key.to_owned()).or_insert_with(|| Window {
@@ -456,15 +456,6 @@ enum Abort {
 impl From<StorageError> for Abort {
     fn from(e: StorageError) -> Self {
         Self::Storage(e)
-    }
-}
-
-impl From<Abort> for Failure {
-    fn from(a: Abort) -> Self {
-        match a {
-            Abort::Storage(e) => stored(e),
-            Abort::Event(f) => f,
-        }
     }
 }
 
