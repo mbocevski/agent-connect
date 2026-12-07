@@ -20,10 +20,12 @@ pub const MAX_BODY: usize = 4 << 20;
 /// connection: only a relay set well past the spec, or a hostile one, sends
 /// one, and either can already stop delivery by closing the connection.
 ///
-/// What it allows: a transport buffers one message of up to this size at a
-/// time, per connection (a browser holds it in the page's memory before the
-/// transport sees it), on top of the link's queue to the engine
-/// (`relay::FRAME_QUEUE_BYTES`).
+/// What it allows: the native transport buffers one message of up to this
+/// size at a time, per connection, on top of the link's queue to the engine
+/// (`relay::FRAME_QUEUE_BYTES`). It does not bound memory in a browser: the
+/// browser buffers the whole message before the transport can see its size
+/// (at 4 MiB as at 8), so there the cap only decides which messages are
+/// delivered, not what a hostile relay can make the page hold.
 pub const MAX_WS_MESSAGE: usize = 8 << 20;
 
 /// A transport failure.

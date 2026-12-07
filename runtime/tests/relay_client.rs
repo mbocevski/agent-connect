@@ -319,8 +319,6 @@ async fn the_native_transport_reads_up_to_the_cap_and_refuses_a_frame_past_it() 
 /// reconnects (as documented on `MAX_WS_MESSAGE`).
 #[tokio::test]
 async fn a_long_frame_is_dropped_on_a_live_connection_and_one_past_the_cap_closes_it() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use agentconnect_runtime::platform::MAX_WS_MESSAGE;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -341,12 +339,14 @@ async fn a_long_frame_is_dropped_on_a_live_connection_and_one_past_the_cap_close
     let mailbox = instance.mailbox_id();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&accepted);
+    // Each connection the fake relay accepts, by its number.
+    let (accepted, mut connections) = tokio::sync::mpsc::unbounded_channel::<usize>();
     tokio::spawn(async move {
+        let mut n = 0;
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+            n += 1;
+            let _ = accepted.send(n);
             let mailbox = mailbox.clone();
             tokio::spawn(async move {
                 let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -412,12 +412,20 @@ async fn a_long_frame_is_dropped_on_a_live_connection_and_one_past_the_cap_close
         first["seq"], 2,
         "the long frame is dropped, the next arrives"
     );
-    assert_eq!(accepted.load(Ordering::SeqCst), 1, "on the same connection");
+    assert_eq!(connections.recv().await, Some(1));
+    assert!(
+        connections.try_recv().is_err(),
+        "the frame after the long one came on the same connection"
+    );
     // Then a frame past the cap: the server's second connection.
     link.kick();
+    // The second connection sends the frame past the cap, which closes it;
+    // the link connects a third time. The timeout only guards a hang.
     tokio::time::timeout(wait(20), async {
-        while accepted.load(Ordering::SeqCst) < 3 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Some(n) = connections.recv().await {
+            if n >= 3 {
+                break;
+            }
         }
     })
     .await
