@@ -1173,6 +1173,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MAX_LISTING_BYTES", listing::MAX_LISTING_BYTES)?;
     m.add("MAX_OWNER_FILE_BYTES", listing::MAX_OWNER_FILE_BYTES)?;
     m.add("MAX_DOOR_LIFETIME_SECS", listing::MAX_DOOR_LIFETIME_SECS)?;
+    m.add("MAX_TOKEN_LIFETIME_SECS", listing::MAX_TOKEN_LIFETIME_SECS)?;
     m.add("DOOR_GRACE_SECS", knock::DOOR_GRACE_SECS)?;
     m.add("KNOCK_LIFETIME_SECS", knock::KNOCK_LIFETIME_SECS)?;
     m.add("KNOCK_FUTURE_SECS", knock::KNOCK_FUTURE_SECS)?;

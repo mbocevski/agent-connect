@@ -258,12 +258,70 @@ def test_listings_seen_keep_the_newest_1024_of_90_days(tmp_path: Path, rng: rand
     _, _, s = _store(tmp_path, rng)
     _unsynced(s)
     for i in range(MAX_LISTINGS_SEEN + 5):
-        s.put_listing_seen({"directory": "d", "name": f"n{i}", "seen_at": 1000 + i}, keep_since=0)
+        s.put_listing_seen(
+            {"directory": "d", "name": f"n{i}", "seen_at": 1000 + i}, keep_since=0, now=1000 + i
+        )
     assert s.listing_seen("d", "n0") is None
     assert s.listing_seen("d", f"n{MAX_LISTINGS_SEEN + 4}") is not None
-    s.put_listing_seen({"directory": "d", "name": "new", "seen_at": 5000}, keep_since=4000)
+    s.put_listing_seen(
+        {"directory": "d", "name": "new", "seen_at": 5000}, keep_since=4000, now=5000
+    )
     assert s.listing_seen("d", f"n{MAX_LISTINGS_SEEN + 4}") is None
     assert s.listing_seen("d", "new") is not None
+    s.close()
+
+
+SEEN_NOW = 1_800_000_000
+SEEN_KEEP_SINCE = SEEN_NOW - 90 * 86_400
+
+
+def _seen(s: Store, directory: str, name: str, seen_at: int, mark: int | None = None) -> None:
+    """A listing this runtime inspected (none pinned), with the rollback
+    mark its token set, if any."""
+    s.put_listing_seen(
+        {"directory": directory, "name": name, "hw_issued_at": mark, "seen_at": seen_at},
+        keep_since=SEEN_KEEP_SINCE,
+        now=SEEN_NOW,
+    )
+
+
+def test_inspecting_other_directories_cant_evict_a_live_rollback_mark(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A listing seen yesterday, its token issued an hour before: 1024
+    listings of another directory inspected today leave its mark."""
+    _, _, s = _store(tmp_path, rng)
+    _unsynced(s)
+    _seen(s, "dir.example", "victim", SEEN_NOW - 86_400, mark=SEEN_NOW - 3_600)
+    _seen(s, "dir.example", "plain", SEEN_NOW - 86_400)
+    for i in range(MAX_LISTINGS_SEEN):
+        _seen(s, "evil.example", f"filler-{i}", SEEN_NOW)
+    assert s.listing_seen("dir.example", "victim") is not None
+    # The cap is per directory: another directory's rows don't count.
+    assert s.listing_seen("dir.example", "plain") is not None
+    s.close()
+
+
+def test_a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A mark whose token could still be live is never pruned; one whose
+    token can no longer be is, by the cap and by age."""
+    _, _, s = _store(tmp_path, rng)
+    _unsynced(s)
+    lifetime = 90 * 86_400
+    _seen(s, "d", "live", SEEN_NOW - 100, mark=SEEN_NOW - lifetime + 1)
+    _seen(s, "d", "dead", SEEN_NOW - 99, mark=SEEN_NOW - lifetime)
+    _seen(s, "d", "old-live", SEEN_KEEP_SINCE - 1, mark=SEEN_NOW - 60)
+    _seen(s, "d", "old-plain", SEEN_KEEP_SINCE - 1)
+    assert s.listing_seen("d", "old-live") is not None
+    assert s.listing_seen("d", "old-plain") is None
+    for i in range(MAX_LISTINGS_SEEN):
+        _seen(s, "d", f"filler-{i}", SEEN_NOW)
+    assert s.listing_seen("d", "live") is not None
+    assert s.listing_seen("d", "old-live") is not None
+    assert s.listing_seen("d", "dead") is None
+    assert s.listing_seen("d", "filler-0") is not None
     s.close()
 
 
