@@ -1,6 +1,9 @@
 //! The runs of one engine (`agentconnect.runtime.sas.SasService`, SPEC
 //! §11.3): the human's side, pairing and the reveal, the code, received
-//! ceremony messages and the outbox's answers.
+//! ceremony messages, the outbox's answers, epoch changes, the timer's pass
+//! ([`step`]), the cadence Update's deferral ([`defer`]) and the start-up
+//! recovery ([`recover`]). The host runs [`step`] when it is due, or when
+//! woken ([`Host::wake`]).
 //!
 //! What a run keeps:
 //!
@@ -37,9 +40,10 @@ use agentconnect_core::sas::SasNonce;
 use serde_json::{Map, Value};
 
 use super::{
-    ALWAYS_WARNING, BUDGET, BUDGET_WINDOW_SECS, MAX_EPOCH, MAX_RESTARTS, NONCE_LEN, OWN_ENDS,
-    PROPOSAL_PENDING, REPLICAS_TEXT, RUN_TIMEOUT_SECS, SAME_WINDOW_SECS, SAS_CANCEL, SAS_COMMIT,
-    SAS_REVEAL, SIBLING_WINDOW_SECS, STOP_TEXT, UNPAIRED_TEXT, WARNING_STOP, WARNING_TEXT,
+    ALWAYS_WARNING, BUDGET, BUDGET_WINDOW_SECS, ENDED_KEEP_SECS, HELD_TTL_SECS, MAX_EPOCH,
+    MAX_RESTARTS, NONCE_LEN, OWN_ENDS, PROPOSAL_PENDING, REPLICAS_TEXT, RUN_TIMEOUT_SECS,
+    SAME_WINDOW_SECS, SAS_CANCEL, SAS_COMMIT, SAS_REVEAL, SIBLING_WINDOW_SECS, STOP_TEXT,
+    UNPAIRED_NOTICE_SECS, UNPAIRED_TEXT, UPDATE_DEFER_SECS, WARNING_STOP, WARNING_TEXT,
     canonical_b64, canonical_identity, label,
 };
 use crate::errors::{ApiError, status_for};
@@ -212,6 +216,13 @@ pub trait Host {
     fn tell(&mut self, group_id: &str, kind: &str, data: Json);
     /// Wake the SAS timer.
     fn wake(&mut self);
+    /// Fail the queued ceremony messages of runs a restart ended
+    /// (`Store.drop_queued_sas`): never sent.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn drop_queued_sas(&mut self) -> Result<(), Error>;
 }
 
 /// One run of this instance with `peer` (SPEC §11.3): the Python's
@@ -286,6 +297,12 @@ pub struct Runs {
     /// last committed to that peer.
     siblings: BTreeMap<(String, String), (u64, i64)>,
     budgets: BTreeMap<SenderKey, VecDeque<i64>>,
+    /// group -> since when this instance defers commits that can wait.
+    defer_since: BTreeMap<String, i64>,
+    /// (group, run id) -> (peer, forgotten at): the tombstones of runs that
+    /// showed a code, kept for [`ENDED_KEEP_SECS`]. Keyed by the group too,
+    /// so one is found only in its own group.
+    ended: BTreeMap<(String, String), (String, i64)>,
 }
 
 impl Runs {
@@ -472,16 +489,28 @@ fn end(h: &mut dyn Host, runs: &mut Runs, i: usize, reason: &str) -> Result<(), 
 
 /// `_warn`: count a warning with the run's peer, persisted; at
 /// [`WARNING_STOP`] the runs with it stop.
+/// One more warning with `peer`, persisted (`_count_warning`): the count
+/// and the committers.
+fn count_warning(
+    h: &mut dyn Host,
+    group_id: &str,
+    peer: &str,
+    committer: Option<&str>,
+) -> Result<(i64, Vec<String>), Error> {
+    let (count, mut committers) = store::sas::warnings(h.tx(), group_id, peer)?;
+    if let Some(c) = committer {
+        committers.push(c.to_owned());
+    }
+    store::sas::set_warnings(h.tx(), group_id, peer, count + 1, &committers)?;
+    Ok((count + 1, committers))
+}
+
 fn warn(h: &mut dyn Host, runs: &mut Runs, i: usize, committer: Option<&str>) -> Result<(), Error> {
     runs.all[i].warning = true;
     let (group_id, peer) = (runs.all[i].group_id.clone(), runs.all[i].peer.clone());
     close_same(runs, &group_id, &peer);
-    let (count, mut committers) = store::sas::warnings(h.tx(), &group_id, &peer)?;
-    if let Some(c) = committer {
-        committers.push(c.to_owned());
-    }
-    store::sas::set_warnings(h.tx(), &group_id, &peer, count + 1, &committers)?;
-    if count + 1 >= WARNING_STOP {
+    let (count, committers) = count_warning(h, &group_id, &peer, committer)?;
+    if count >= WARNING_STOP {
         let text_ = stop_text(h, &group_id, &peer, &committers)?;
         event(
             h,
@@ -1026,7 +1055,26 @@ pub fn labels(
     theirs: (&str, &str),
 ) -> Result<Json, RunError> {
     group_or_refuse(h, group_id)?;
-    let i = lookup(runs, group_id, run_id, "no such comparison")?;
+    let Some(i) = runs.of_group(group_id, run_id) else {
+        let key = (group_id.to_owned(), run_id.to_owned());
+        if let Some((peer, at)) = runs.ended.get(&key).cloned()
+            && h.now() - at < ENDED_KEEP_SECS
+        {
+            // Forgotten after it showed a code: no replicas can be checked any
+            // more, so codes that differ, with the peer it recorded.
+            count_warning(h, group_id, &peer, None)?;
+            return Ok(Json::Object(vec![("outcome".into(), text("mismatch"))]));
+        }
+        // Never known (or long gone): nothing to act on, and a mistyped id
+        // must not leave the group; the human can still report it.
+        return Err(refused(
+            "not_found",
+            format!(
+                "no such comparison (runs end with a restart): if the codes or the labels \
+                 differ, report the mismatch (POST /v0/groups/{group_id}/sas/mismatch)"
+            ),
+        ));
+    };
     let run = &runs.all[i];
     let Some((paired, _)) = run.paired.clone() else {
         return Err(refused("not_done", "this comparison has no code"));
@@ -1524,6 +1572,200 @@ pub fn stale(runs: &Runs, meta: &Value, epoch: u64) -> bool {
     }
     let (run, kind) = meta_run(runs, meta);
     kind == Some(SAS_REVEAL) && run.is_none_or(|i| !runs.all[i].under_way())
+}
+
+/// A commit merged in `group_id` (another member's or this instance's own,
+/// by `committer`): the runs of the earlier epoch end, held commitments
+/// with them, and a run that ended before its reveal starts again in the
+/// new epoch.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn on_epoch_changed(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    committer: Option<&str>,
+) -> Result<(), Error> {
+    let epoch = h.core_epoch(group_id);
+    if committer == Some(h.me()) {
+        runs.defer_since.remove(group_id); // what waited went out
+    }
+    runs.held
+        .retain(|((g, _, _), held)| g != group_id || held.epoch == epoch);
+    store::sas::forget_answered(h.tx(), group_id, epoch)?;
+    store::sas::forget_sent_before(h.tx(), group_id, epoch)?;
+    let under_way: Vec<String> = runs
+        .all
+        .iter()
+        .filter(|r| r.group_id == group_id && r.under_way())
+        .map(|r| r.id.clone())
+        .collect();
+    for id in under_way {
+        let Some(i) = runs.find(&id) else { continue };
+        let run = &runs.all[i];
+        if run.state == "starting" {
+            continue; // begins in the new epoch
+        }
+        if run.epoch.is_some_and(|e| e != epoch) {
+            let again = !run.revealed;
+            abort(h, runs, i, "epoch_changed", committer)?;
+            if again {
+                restart(h, runs, i)?;
+            }
+        }
+    }
+    h.wake();
+    Ok(())
+}
+
+/// One run's timers (`_step_run`); returns when it next needs a look.
+fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec<i64>, Error> {
+    if runs.all[i].state == "starting" {
+        begin(h, runs, i)?;
+    }
+    let run = &runs.all[i];
+    let deadline = run.started_at + RUN_TIMEOUT_SECS;
+    if now >= deadline {
+        send_cancel(h, runs, i)?;
+        abort(h, runs, i, "timed_out", None)?;
+        return Ok(Vec::new());
+    }
+    let mut due = vec![deadline];
+    if run.state == "starting" {
+        due.push(now + 1);
+    }
+    if run.paired.is_none() {
+        let notice = run.started_at + UNPAIRED_NOTICE_SECS;
+        if now < notice {
+            due.push(notice);
+        } else if !run.unpaired_told {
+            let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
+            runs.all[i].unpaired_told = true;
+            let peer_name = name(h, &group_id, &peer)?;
+            let t = format_text(UNPAIRED_TEXT, &[("name", &peer_name)]);
+            event(h, runs, i, "sas_unpaired", vec![("text".into(), text(&t))])?;
+        }
+    }
+    Ok(due)
+}
+
+/// The SAS timer's pass: timeouts, the unpaired notice, held expiry and
+/// runs waiting for an own commit; ended runs are forgotten once their
+/// answers can't come any more. Returns the next time something is due.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
+    let now = h.now();
+    let mut due = Vec::new();
+    // By index: a pass only ever adds runs (a restart), never removes one.
+    let under_way: Vec<usize> = (0..runs.all.len())
+        .filter(|&i| runs.all[i].under_way())
+        .collect();
+    for i in under_way {
+        due.extend(step_run(h, runs, i, now)?);
+    }
+    runs.held.retain(|(_, held)| {
+        let keep = now - held.at < HELD_TTL_SECS;
+        if keep {
+            due.push(held.at + HELD_TTL_SECS);
+        }
+        keep
+    });
+    runs.budgets.retain(|_, times| {
+        while times.front().is_some_and(|t| now - t >= BUDGET_WINDOW_SECS) {
+            times.pop_front();
+        }
+        !times.is_empty()
+    });
+    runs.siblings
+        .retain(|_, (_, at)| now - *at < SIBLING_WINDOW_SECS);
+    due.extend(forget(runs, now));
+    Ok(due.into_iter().min())
+}
+
+/// `_forget`: ended runs are kept for their answers, then forgotten; one
+/// that showed a code leaves a tombstone for a later labels report. When
+/// the tombstones kept are due to go.
+fn forget(runs: &mut Runs, now: i64) -> Vec<i64> {
+    let mut tombstones = Vec::new();
+    runs.all.retain(|r| {
+        let keep = r.under_way() || now - r.started_at < 2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS;
+        if !keep && r.state == "done" {
+            tombstones.push(((r.group_id.clone(), r.id.clone()), (r.peer.clone(), now)));
+        }
+        keep
+    });
+    runs.ended.extend(tombstones);
+    let mut due = Vec::new();
+    runs.ended.retain(|_, (_, at)| {
+        let keep = now - *at < ENDED_KEEP_SECS;
+        if keep {
+            due.push(*at + ENDED_KEEP_SECS);
+        }
+        keep
+    });
+    due
+}
+
+/// Whether to defer this instance's cadence Update in `group_id` (SPEC
+/// §3.1, §11.3): only while it takes part in a run, its code waiting for an
+/// answer included, and for at most [`UPDATE_DEFER_SECS`] in all until
+/// this instance's next commit. A held commitment doesn't defer it.
+pub fn defer(h: &mut dyn Host, runs: &mut Runs, group_id: &str) -> bool {
+    let now = h.now();
+    let taking_part = runs
+        .all
+        .iter()
+        .any(|r| r.group_id == group_id && (r.under_way() || answerable(r, now)));
+    if !taking_part {
+        runs.defer_since.remove(group_id);
+        return false;
+    }
+    let since = *runs.defer_since.entry(group_id.to_owned()).or_insert(now);
+    now - since < UPDATE_DEFER_SECS
+}
+
+/// On start: runs don't survive a restart, so their queued messages are
+/// dropped, and every commitment sent in the last [`HELD_TTL_SECS`] and not
+/// yet revealed is cancelled, so its peer doesn't pair with it.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn recover(h: &mut dyn Host) -> Result<(), Error> {
+    h.drop_queued_sas()?;
+    let now = h.now();
+    for row in store::sas::sent(h.tx())? {
+        if h.group_status(&row.group_id)?.as_deref() == Some("active")
+            && now - row.at < HELD_TTL_SECS
+            && row.epoch == h.core_epoch(&row.group_id)
+        {
+            let body = Json::Object(vec![
+                ("commitment".into(), text(&b64(&row.commitment))),
+                ("epoch".into(), Json::Number(row.epoch.into())),
+            ]);
+            let meta = Json::Object(vec![
+                ("run".into(), text("")),
+                ("kind".into(), text(SAS_CANCEL)),
+                ("epoch".into(), Json::Number(row.epoch.into())),
+            ]);
+            let msg_id = h.random_id();
+            h.enqueue(
+                &row.group_id,
+                SAS_CANCEL,
+                body,
+                vec![row.peer],
+                msg_id,
+                meta,
+            )?;
+        }
+    }
+    store::sas::forget_all_sent(h.tx())?;
+    Ok(())
 }
 
 #[cfg(test)]

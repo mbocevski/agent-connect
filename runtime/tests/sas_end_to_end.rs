@@ -326,6 +326,10 @@ impl Host for RealHost<'_> {
     }
 
     fn wake(&mut self) {}
+
+    fn drop_queued_sas(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// Run `f` as `side`, in a transaction of `store`.

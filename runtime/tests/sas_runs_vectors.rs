@@ -98,6 +98,8 @@ struct StandIn<'a> {
     script: VecDeque<Value>,
     calls: Vec<Value>,
     at: String,
+    /// Another group, active too (the replay's stories have one group).
+    other: Option<&'a str>,
 }
 
 impl StandIn<'_> {
@@ -159,6 +161,9 @@ impl Host for StandIn<'_> {
     }
 
     fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error> {
+        if self.other == Some(group_id) {
+            return Ok(Some("active".into()));
+        }
         if group_id != self.group() {
             return Ok(None);
         }
@@ -318,6 +323,11 @@ impl Host for StandIn<'_> {
     fn wake(&mut self) {
         self.calls.push(json!(["wake"]));
     }
+
+    fn drop_queued_sas(&mut self) -> Result<(), Error> {
+        self.calls.push(json!(["drop_queued_sas"]));
+        Ok(())
+    }
 }
 
 fn answer<T>(got: Result<T, RunError>, ok: impl FnOnce(T) -> Value) -> Result<Value, Error> {
@@ -398,64 +408,160 @@ fn step(
         }
         "stale" => run::stale(runs, &args["meta"], args["epoch"].as_u64().unwrap()).into(),
         "tick" => Value::Null,
+        "on_epoch_changed" => {
+            run::on_epoch_changed(h, runs, g, s("committer").as_deref())?;
+            Value::Null
+        }
+        "step" => run::step(h, runs)?.into(),
+        "defer" => run::defer(h, runs, g).into(),
+        "recover" => {
+            // The daemon starts again: runs don't survive it.
+            *runs = Runs::new();
+            run::recover(h)?;
+            Value::Null
+        }
         other => panic!("unknown op {other}"),
     })
 }
 
+/// Replay `scenario`'s steps before `until` (all of them if `None`), each
+/// checked against the Python's answer, calls and tables. Answers the runs
+/// and the last world.
+fn replay<'v>(
+    human: &Human<'_>,
+    store: &Store<SqlCipherStorage>,
+    n: usize,
+    scenario: &'v Value,
+    until: Option<usize>,
+) -> (Runs, &'v Value) {
+    let start = &scenario["start"];
+    let mut world = &Value::Null;
+    let mut expected = scenario["tables"].clone();
+    let mut runs = Runs::new();
+    let steps = scenario["steps"].as_array().unwrap();
+    for (i, st) in steps.iter().enumerate().take(until.unwrap_or(steps.len())) {
+        if let Some(w) = st.get("world") {
+            world = w;
+        }
+        if let Some(t) = st.get("tables") {
+            expected = t.clone();
+        }
+        let op = st["op"].as_str().unwrap();
+        let at = format!("scenario {n} step {i} ({op} {})", st["args"]);
+        let script: VecDeque<Value> = st["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c[0] == "core" || c[0] == "id")
+            .cloned()
+            .collect();
+        let (result, calls, rows) = store
+            .transaction(|tx| {
+                let mut host = StandIn {
+                    tx,
+                    start,
+                    world,
+                    script,
+                    calls: Vec::new(),
+                    at: at.clone(),
+                    other: None,
+                };
+                let result = step(human, &mut host, &mut runs, op, &st["args"])
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert!(
+                    host.script.is_empty(),
+                    "{at}: the Python made more core calls"
+                );
+                let calls = std::mem::take(&mut host.calls);
+                Ok((result, calls, tables(host.tx)))
+            })
+            .unwrap();
+        assert_eq!(result, st["result"], "{at}: result");
+        assert_eq!(Value::from(calls), st["calls"], "{at}: calls");
+        assert_eq!(rows, expected, "{at}: tables");
+    }
+    (runs, world)
+}
+
+fn runs_vectors() -> Value {
+    serde_json::from_str(&std::fs::read_to_string(testdata("runtime-sas-runs.json")).unwrap())
+        .unwrap()
+}
+
+fn human_token() -> String {
+    b64(&Rng::for_test("sas-runs/human").array::<32>().unwrap())
+}
+
 #[test]
 fn the_runs_do_what_the_python_does_step_by_step() {
-    let v: Value =
-        serde_json::from_str(&std::fs::read_to_string(testdata("runtime-sas-runs.json")).unwrap())
-            .unwrap();
+    let v = runs_vectors();
     let scenarios = v["scenarios"].as_array().unwrap();
     assert!(scenarios.len() > 10);
-    let token = b64(&Rng::for_test("sas-runs/human").array::<32>().unwrap());
+    let token = human_token();
     let human = HumanDigest::for_tests(&token).admit(&token).unwrap();
     for (n, scenario) in scenarios.iter().enumerate() {
         let (_dir, store) = open();
-        let start = &scenario["start"];
-        let mut world = &Value::Null;
-        let mut expected = scenario["tables"].clone();
-        let mut runs = Runs::new();
-        for (i, st) in scenario["steps"].as_array().unwrap().iter().enumerate() {
-            if let Some(w) = st.get("world") {
-                world = w;
-            }
-            if let Some(t) = st.get("tables") {
-                expected = t.clone();
-            }
-            let op = st["op"].as_str().unwrap();
-            let at = format!("scenario {n} step {i} ({op} {})", st["args"]);
-            let script: VecDeque<Value> = st["calls"]
+        replay(&human, &store, n, scenario, None);
+    }
+}
+
+/// A tombstone is found only in its own group: a labels report in another
+/// active group, with the same run id, is `not_found` and counts no
+/// warning there (nor with the forgotten run's peer). Its own group's, the
+/// control, is acted on.
+#[test]
+fn a_tombstone_is_not_found_from_another_group() {
+    let v = runs_vectors();
+    let scenarios = v["scenarios"].as_array().unwrap();
+    let token = human_token();
+    let human = HumanDigest::for_tests(&token).admit(&token).unwrap();
+    // The tombstone story: the one that reports an id never known.
+    let (n, scenario) = scenarios
+        .iter()
+        .enumerate()
+        .find(|(_, sc)| {
+            sc["steps"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|c| c[0] == "core" || c[0] == "id")
-                .cloned()
-                .collect();
-            let (result, calls, rows) = store
-                .transaction(|tx| {
-                    let mut host = StandIn {
-                        tx,
-                        start,
-                        world,
-                        script,
-                        calls: Vec::new(),
-                        at: at.clone(),
-                    };
-                    let result = step(&human, &mut host, &mut runs, op, &st["args"])
-                        .unwrap_or_else(|e| panic!("{at}: {e}"));
-                    assert!(
-                        host.script.is_empty(),
-                        "{at}: the Python made more core calls"
-                    );
-                    let calls = std::mem::take(&mut host.calls);
-                    Ok((result, calls, tables(host.tx)))
-                })
-                .unwrap();
-            assert_eq!(result, st["result"], "{at}: result");
-            assert_eq!(Value::from(calls), st["calls"], "{at}: calls");
-            assert_eq!(rows, expected, "{at}: tables");
-        }
-    }
+                .any(|st| st["op"] == "labels" && st["args"]["run"] == "never-known")
+        })
+        .expect("the tombstone story");
+    let steps = scenario["steps"].as_array().unwrap();
+    // Its first labels report is the tombstone's, acted on.
+    let first = steps.iter().position(|st| st["op"] == "labels").unwrap();
+    assert_eq!(
+        steps[first]["result"],
+        json!({"ok": {"outcome": "mismatch"}})
+    );
+    let run_id = steps[first]["args"]["run"].as_str().unwrap();
+    let (_dir, store) = open();
+    let (mut runs, world) = replay(&human, &store, n, scenario, Some(first));
+    let other = "another-group";
+    let probe = |runs: &mut Runs, group: &str| {
+        store
+            .transaction(|tx| {
+                let mut host = StandIn {
+                    tx,
+                    start: &scenario["start"],
+                    world,
+                    script: VecDeque::new(),
+                    calls: Vec::new(),
+                    at: format!("labels in {group}"),
+                    other: Some(other),
+                };
+                let got = run::labels(&human, &mut host, runs, group, run_id, ("a", "b"));
+                let got = answer(got, |j: Json| Value::from(&j)).unwrap();
+                Ok((got, tables(host.tx)))
+            })
+            .unwrap()
+    };
+    let before = store.transaction(|tx| Ok(tables(tx))).unwrap();
+    let (got, after) = probe(&mut runs, other);
+    assert_eq!(got["error"][0], "not_found", "{got}");
+    assert_eq!(after, before, "nothing counted from another group");
+    let own = scenario["start"]["group_id"].as_str().unwrap();
+    let (got, after) = probe(&mut runs, own);
+    assert_eq!(got, steps[first]["result"]);
+    assert_ne!(after, before, "the control counts its warning");
 }

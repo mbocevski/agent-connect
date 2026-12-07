@@ -58,6 +58,10 @@ pub const BUDGET_WINDOW_SECS: i64 = 60;
 /// How long, in all, a run may defer this instance's cadence Update (SPEC
 /// §3.1, §11.3), in seconds.
 pub const UPDATE_DEFER_SECS: i64 = 600;
+/// How long a run that showed a code leaves a tombstone (its group and
+/// peer) once forgotten, so a labels report for it can still be acted on
+/// (SPEC §11.5; `ENDED_KEEP_SECS`).
+pub const ENDED_KEEP_SECS: i64 = 7 * 24 * 3600;
 /// The greatest epoch a run is carried in (a JSON-safe integer).
 pub const MAX_EPOCH: u64 = (1 << 53) - 1;
 /// A nonce's and a commitment's length in bytes.
