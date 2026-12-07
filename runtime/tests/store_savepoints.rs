@@ -554,3 +554,62 @@ fn a_step_that_cant_be_released_keeps_nothing() {
         .unwrap();
     assert_eq!(kept, [[SqlValue::Text("probe/caller".into())]]);
 }
+
+/// The caller's transaction, failing the first `RELEASE` and every write
+/// of the key "boom".
+struct BoomAndReleaseFail<'a> {
+    inner: &'a mut dyn Tx,
+    releases: usize,
+}
+
+impl Tx for BoomAndReleaseFail<'_> {
+    fn query(&self, sql: &str, p: &[SqlValue]) -> Result<Rows, StorageError> {
+        self.inner.query(sql, p)
+    }
+    fn execute(&mut self, sql: &str, p: &[SqlValue]) -> Result<Executed, StorageError> {
+        if sql.starts_with("RELEASE") {
+            self.releases += 1;
+            if self.releases == 1 {
+                return Err(StorageError::Backend("release failed".into()));
+            }
+        }
+        if matches!(p.first(), Some(SqlValue::Text(k)) if k == "boom") {
+            return Err(StorageError::Backend("injected".into()));
+        }
+        self.inner.execute(sql, p)
+    }
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
+}
+
+/// A step that fails, and whose savepoint, rolled back, then can't be
+/// released: it answers its own error, which says more than the release's,
+/// and keeps nothing.
+#[test]
+fn a_failed_step_answers_its_own_error_when_its_release_fails_too() {
+    use agentconnect_runtime::store::savepoint;
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    store
+        .transaction(|tx| {
+            let mut bad = BoomAndReleaseFail {
+                inner: tx,
+                releases: 0,
+            };
+            let step: Result<(), StorageError> = savepoint(&mut bad, |tx| {
+                put(tx, "probe/step")?;
+                put(tx, "boom")
+            });
+            assert!(
+                matches!(&step, Err(StorageError::Backend(why)) if why == "injected"),
+                "{step:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let kept = store
+        .transaction(|tx| tx.query("SELECT key FROM kv WHERE key LIKE 'probe/%'", &[]))
+        .unwrap();
+    assert!(kept.is_empty(), "{kept:?}");
+}

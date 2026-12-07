@@ -217,3 +217,99 @@ fn a_transcript_entry_debug_leaves_the_message_out() {
     assert!(shown.contains("m1"), "{shown}");
     assert!(!shown.contains(body) && !shown.contains("inner"), "{shown}");
 }
+
+fn fixture_store() -> (
+    tempfile::TempDir,
+    agentconnect_runtime::platform::SqlCipherStorage,
+) {
+    let keys = MemoryKeyStore::new();
+    keys.put(
+        DB_KEY,
+        &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for f in ["mls.sqlite3", "daemon.sqlite3"] {
+        std::fs::copy(testdata("data-dir").join(f), dir.path().join(f)).unwrap();
+    }
+    let store = DataDir::open(dir.path(), &keys).unwrap().daemon;
+    store
+        .transaction(|tx| {
+            tx.execute("DELETE FROM transcript", &[])?;
+            tx.execute("DELETE FROM transcript_bytes", &[]).map(drop)
+        })
+        .unwrap();
+    (dir, store)
+}
+
+/// A group's total that no entries back (a store an older daemon left
+/// stale) is dropped once trimming has deleted every entry it has, as the
+/// Python's `_drop_oldest_transcript` does: the trim ends, and nothing of
+/// that group is left.
+#[test]
+fn a_stale_total_with_no_entries_left_is_dropped() {
+    let (_dir, store) = fixture_store();
+    let inner = Json::Object(vec![("v".into(), Json::Number(0.into()))]);
+    let keep = TranscriptKeep {
+        rows: 100,
+        sender_rows: 100,
+        group_bytes: 1_000,
+        total_bytes: 1 << 30,
+    };
+    let left = store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO transcript_bytes (group_id, bytes) VALUES ('g', 1000000)",
+                &[],
+            )?;
+            policy::transcript_add(
+                tx,
+                &TranscriptRow {
+                    group_id: "g",
+                    at: 1,
+                    direction: "in",
+                    sender: "ac:v0:a",
+                    msg_id: "m1",
+                    kind: "a2a.message",
+                    inner: &inner,
+                },
+                keep,
+            )?;
+            Ok((
+                one(&*tx, "SELECT count(*) FROM transcript"),
+                one(&*tx, "SELECT count(*) FROM transcript_bytes"),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        left,
+        (
+            vec![vec![SqlValue::Integer(0)]],
+            vec![vec![SqlValue::Integer(0)]]
+        )
+    );
+}
+
+/// An entry whose stored message isn't JSON is the store's failure when
+/// read, never an entry with its message left out.
+#[test]
+fn an_entry_whose_message_isnt_json_fails_the_read() {
+    let (_dir, store) = fixture_store();
+    let got = store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, inner, \
+                 size) VALUES ('g', 1, 'in', 'ac:v0:a', 'm1', 'a2a.message', '{not json', 9)",
+                &[],
+            )?;
+            Ok(policy::transcript(&*tx, "g", 0, 10))
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            &got,
+            Err(agentconnect_runtime::platform::StorageError::Backend(_))
+        ),
+        "{got:?}"
+    );
+}
