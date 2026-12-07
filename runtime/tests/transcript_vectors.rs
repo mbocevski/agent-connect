@@ -71,6 +71,56 @@ fn digest(tables: &Value) -> String {
     ))
 }
 
+fn one(tx: &dyn Tx, sql: &str) -> Vec<Vec<SqlValue>> {
+    tx.query(sql, &[]).unwrap()
+}
+
+fn n(v: &SqlValue) -> i64 {
+    match v {
+        SqlValue::Integer(n) => *n,
+        other => panic!("a count: {other:?}"),
+    }
+}
+
+/// The byte totals are a recount of the rows, kept in the same transaction
+/// as the entry and its trims, and no group, sender or total is over its
+/// limit.
+fn kept_within(tx: &dyn Tx, keep: TranscriptKeep, step: usize) {
+    let recount = one(
+        tx,
+        "SELECT group_id, SUM(size) FROM transcript GROUP BY group_id ORDER BY group_id",
+    );
+    let kept = one(
+        tx,
+        "SELECT group_id, bytes FROM transcript_bytes ORDER BY group_id",
+    );
+    assert_eq!(kept, recount, "step {step}: the totals are a recount");
+    for row in one(
+        tx,
+        "SELECT COUNT(*), SUM(size) FROM transcript GROUP BY group_id",
+    ) {
+        assert!(n(&row[0]) <= keep.rows, "step {step}: a group's rows");
+        assert!(
+            n(&row[1]) <= keep.group_bytes,
+            "step {step}: a group's bytes"
+        );
+    }
+    for row in one(
+        tx,
+        "SELECT COUNT(*) FROM transcript GROUP BY group_id, sender",
+    ) {
+        assert!(
+            n(&row[0]) <= keep.sender_rows,
+            "step {step}: a sender's rows"
+        );
+    }
+    let total = one(tx, "SELECT COALESCE(SUM(size), 0) FROM transcript");
+    assert!(
+        n(&total[0][0]) <= keep.total_bytes,
+        "step {step}: all groups' bytes"
+    );
+}
+
 #[test]
 fn the_transcript_is_the_pythons_after_every_entry() {
     let v: Value = serde_json::from_str(
@@ -116,6 +166,12 @@ fn the_transcript_is_the_pythons_after_every_entry() {
                 })
                 .unwrap();
             assert_eq!(digest(&now), step["digest"].as_str().unwrap(), "step {i}");
+            store
+                .transaction(|tx| {
+                    kept_within(&*tx, keep, i);
+                    Ok(())
+                })
+                .unwrap();
         }
         let (end, total, read) = store
             .transaction(|tx| {
@@ -137,4 +193,27 @@ fn the_transcript_is_the_pythons_after_every_entry() {
         assert_eq!(json!(total), story["bytes"]);
         assert_eq!(Value::Object(read), story["read"]);
     }
+}
+
+/// A transcript entry holds a whole message: its `Debug` names the entry
+/// and never shows the message.
+#[test]
+fn a_transcript_entry_debug_leaves_the_message_out() {
+    let body = "the body nobody logs";
+    let inner = Json::Object(vec![(
+        "body".into(),
+        Json::Object(vec![("text".into(), Json::String(body.into()))]),
+    )]);
+    let row = TranscriptRow {
+        group_id: "g",
+        at: 1,
+        direction: "in",
+        sender: "ac:v0:a",
+        msg_id: "m1",
+        kind: "a2a.message",
+        inner: &inner,
+    };
+    let shown = format!("{row:?}");
+    assert!(shown.contains("m1"), "{shown}");
+    assert!(!shown.contains(body) && !shown.contains("inner"), "{shown}");
 }
