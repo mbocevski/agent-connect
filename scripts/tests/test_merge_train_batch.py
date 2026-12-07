@@ -32,9 +32,18 @@ MERGE = SCRIPTS / "merge.sh"
 ROOT = SCRIPTS.parent
 # A test here drives both scripts end to end, which is several hundred processes
 # (some thirty to fifty of them this file's fake `gh`, a Python start each). The
-# macOS runners start a process three to five times slower than Linux, and the
-# suite allows a test 10 s: keep each test to the fewest PRs and rounds that show
-# the behaviour (two PRs is about 1.2 s on Linux).
+# macOS runners start a process three to five times slower than Linux: keep each
+# test to the fewest PRs and rounds that show the behaviour (two PRs is about
+# 1.2 s on Linux).
+#
+# The time limit. The suite allows a test 10 s, which is sized for tests that
+# run in one process. The largest test here starts some 500 processes, and how
+# long a process takes to start has no bound on a machine that is busy with
+# other work: at 10 s these tests failed pushes whenever it was. Nothing in a
+# test waits on a clock (the train's `sleep` is a fake that returns at once, and
+# its own deadline is set far beyond this one), so the limit is here only to
+# stop a test that hangs, and is set well clear of the work: HANG_LIMIT.
+HANG_LIMIT = 120
 # Skipped on macOS: these tests start hundreds of processes each, which took a
 # third of the macOS job's Python time. What macOS adds for the train's scripts
 # is its bash, 3.2, and the `train-tests` job runs these files under that bash on
@@ -49,6 +58,7 @@ pytestmark = [
         sys.platform == "darwin",
         reason="run under bash 3.2 on Linux instead (the train-tests job)",
     ),
+    pytest.mark.timeout(HANG_LIMIT),
 ]
 
 # Signs like gpg as far as git can tell, so `git commit -S` works without a key.
@@ -419,7 +429,9 @@ class World:
     def main_files(self) -> set[str]:
         return set(self.og("ls-tree", "--name-only", "refs/heads/main").split())
 
-    def train(self, *args: str, timeout: int = 60, **env: str) -> subprocess.CompletedProcess[str]:
+    def train(
+        self, *args: str, timeout: int = 10 * HANG_LIMIT, **env: str
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(TRAIN), *args],
             cwd=self.repo,
@@ -1394,7 +1406,8 @@ def test_an_interrupted_train_deletes_its_train_branch(world: World) -> None:
         assert proc.stdout.readline().startswith("batch train/")
         assert len(world.train_branches()) == 1
         proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=8) == 143
+        # However long the machine takes to end it: the test's own limit bounds this.
+        assert proc.wait() == 143
     finally:
         proc.kill()
         proc.communicate()

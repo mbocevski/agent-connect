@@ -205,3 +205,15 @@ def test_the_three_files_are_skipped_on_macos_and_nothing_else_is() -> None:
         if re.search(r"skipif\(\s*sys\.platform == \"darwin\"", path.read_text(encoding="utf-8"))
     )
     assert skipping == sorted(TRAIN_TESTS)
+
+
+def test_the_batch_tests_time_limit_is_a_hang_guard_not_the_suites_ten_seconds() -> None:
+    """They start hundreds of processes each, and a busy machine starts them
+    slowly: at the suite's limit they failed pushes that had nothing wrong."""
+    text = (SCRIPTS / "tests" / "test_merge_train_batch.py").read_text(encoding="utf-8")
+    (limit,) = re.findall(r"^HANG_LIMIT = (\d+)$", text, flags=re.M)
+    assert int(limit) >= 6 * 10  # six times the suite's
+    assert "    pytest.mark.timeout(HANG_LIMIT),\n" in text
+    # Nothing in a test stops a wait earlier than that.
+    assert not re.search(r"\.wait\(timeout=|communicate\(timeout=", text)
+    assert "timeout: int = 10 * HANG_LIMIT" in text
