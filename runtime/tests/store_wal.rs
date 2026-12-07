@@ -99,25 +99,20 @@ fn another_connection_makes_it_give_up_at_once() {
 }
 
 /// Inside a transaction of the same store it answers `false` (the next pass
-/// tries), never waits for the lock its own transaction holds. Run on a
-/// thread of its own, so a checkpoint that did wait fails the test rather
-/// than hang it.
+/// tries), never waits for the lock its own transaction holds. On the
+/// test's own thread, so nothing outlives the test: a checkpoint that did
+/// wait would hang here, and the test runner's time limit fails it.
 #[test]
 fn inside_a_transaction_it_waits_for_the_next_pass() {
     let dir = tempfile::tempdir().unwrap();
-    let db = std::sync::Arc::new(DataDir::open(dir.path(), &keys()).unwrap().daemon);
-    hold_and_decide(&db);
-    let (done, finished) = mpsc::channel();
-    let inner = std::sync::Arc::clone(&db);
-    std::thread::spawn(move || {
-        let inside = inner.transaction(|_tx| inner.checkpoint()).unwrap();
-        done.send(inside).unwrap();
-    });
-    let inside = finished
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the checkpoint waited for its own transaction's lock");
+    let data = DataDir::open(dir.path(), &keys()).unwrap();
+    hold_and_decide(&data.daemon);
+    let inside = data
+        .daemon
+        .transaction(|_tx| data.daemon.checkpoint())
+        .unwrap();
     assert!(!inside);
     assert!(wal(dir.path()) > 0);
-    assert!(db.checkpoint().unwrap());
+    assert!(data.daemon.checkpoint().unwrap());
     assert_eq!(wal(dir.path()), 0);
 }
