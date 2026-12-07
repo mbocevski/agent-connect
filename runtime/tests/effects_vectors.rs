@@ -87,6 +87,19 @@ impl Effects for Runtime<'_> {
         Ok(self.case["daemon_only"].as_bool().unwrap_or(false))
     }
 
+    fn on_beacon<'a>(
+        &'a self,
+        identity: &'a str,
+        epoch: u64,
+        body: &'a Json,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        self.record_call(format!(
+            "on_beacon:{identity}:{epoch}:{}",
+            pyjson::dumps_sorted(body)
+        ));
+        Box::pin(async { Ok(()) })
+    }
+
     fn make_delivery(&self, _: &Value, replayed: bool) -> Result<Made, Failure> {
         self.record_call(format!("make_delivery:{}", py_bool(replayed)));
         let made = &self.case["made"];
