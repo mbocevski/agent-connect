@@ -119,15 +119,28 @@ pub fn put_seen(
     keep_since: i64,
     now: i64,
 ) -> Result<bool, StorageError> {
-    put_seen_limited(tx, row, keep_since, now, MAX_LIVE_MARKS)
+    put_seen_within(tx, row, keep_since, now, MAX_LIVE_MARKS)
 }
 
-/// [`put_seen`] with the directory's limit of live marks as `live_limit`.
+/// [`put_seen`] with the directory's limit of live marks as `live_limit`:
+/// public for tests only, so no caller can set a limit that lifts the cap.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
+#[cfg(any(test, feature = "testing"))]
 pub fn put_seen_limited(
+    tx: &mut dyn Tx,
+    row: &SeenRow,
+    keep_since: i64,
+    now: i64,
+    live_limit: i64,
+) -> Result<bool, StorageError> {
+    put_seen_within(tx, row, keep_since, now, live_limit)
+}
+
+/// [`put_seen`] with the directory's limit of live marks as `live_limit`.
+pub(crate) fn put_seen_within(
     tx: &mut dyn Tx,
     row: &SeenRow,
     keep_since: i64,

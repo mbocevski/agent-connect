@@ -2680,11 +2680,10 @@ class Store:
         *,
         keep_since: int,
         now: int,
-        live_limit: int | None = None,
     ) -> bool:
         """Record a listing this runtime saw; ``False``, and nothing written,
         when it is a new listing whose live rollback mark would be one more
-        than ``live_limit`` (:data:`MAX_LIVE_MARKS`) of its directory's (marks
+        than :data:`MAX_LIVE_MARKS` of its directory's (marks
         that nothing pins: a
         listing knocked on or in a group with is never refused). Live marks
         are never pruned, so a directory that serves thousands of listings
@@ -2722,7 +2721,7 @@ class Store:
                 directory,
                 spent_at,
             ) or (0,)
-            if count >= (MAX_LIVE_MARKS if live_limit is None else live_limit):
+            if count >= MAX_LIVE_MARKS:
                 return False
         with self.tx() as db:
             db.execute(

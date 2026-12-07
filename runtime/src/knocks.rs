@@ -257,7 +257,9 @@ impl<H: KnockerHost> Lookups<H> {
 
     /// These lookups, with `limit` live rollback marks a directory may make
     /// them keep instead of [`table::MAX_LIVE_MARKS`]: for a test that fills
-    /// a directory without 4096 listings.
+    /// a directory without 4096 listings, and only for tests, so no caller
+    /// can set a limit that lifts the cap.
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_live_mark_limit(mut self, limit: i64) -> Self {
         self.live_mark_limit = limit;
@@ -447,7 +449,7 @@ impl<H: KnockerHost> Lookups<H> {
             seen_at: now,
         };
         let recorded = self.host.store().transaction(|tx| {
-            table::put_seen_limited(
+            table::put_seen_within(
                 tx,
                 &row,
                 now - SEEN_RETENTION_SECS,

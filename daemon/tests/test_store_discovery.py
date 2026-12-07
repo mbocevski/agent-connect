@@ -325,28 +325,28 @@ def test_a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days(
     s.close()
 
 
-def _seen_limited(s: Store, directory: str, name: str, mark: int | None, limit: int) -> bool:
+def _seen_limited(s: Store, directory: str, name: str, mark: int | None) -> bool:
     return s.put_listing_seen(
         {"directory": directory, "name": name, "hw_issued_at": mark, "seen_at": SEEN_NOW},
         keep_since=SEEN_KEEP_SINCE,
         now=SEEN_NOW,
-        live_limit=limit,
     )
 
 
 def test_a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted(
-    tmp_path: Path, rng: random.Random
+    tmp_path: Path, rng: random.Random, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Live rollback marks are never pruned (a token could still be checked
     against them), so one directory can't keep more than the limit: a new
     listing from it is refused instead of evicting a mark, which would let
     that directory replay an older version of its own listing."""
+    monkeypatch.setattr("agentconnect.store.MAX_LIVE_MARKS", 5)
     _, _, s = _store(tmp_path, rng)
     live = SEEN_NOW - 3_600
     for i in range(5):
-        assert _seen_limited(s, "evil.example", f"live-{i}", live, 5)
+        assert _seen_limited(s, "evil.example", f"live-{i}", live)
     # The sixth new listing is refused: nothing written, nothing removed.
-    assert not _seen_limited(s, "evil.example", "one-more", live, 5)
+    assert not _seen_limited(s, "evil.example", "one-more", live)
     assert s.listing_seen("evil.example", "one-more") is None
     for i in range(5):
         assert s.listing_seen("evil.example", f"live-{i}") is not None
@@ -360,29 +360,29 @@ def test_a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted(
         },
         keep_since=SEEN_KEEP_SINCE,
         now=SEEN_NOW,
-        live_limit=5,
     )
     seen = s.listing_seen("evil.example", "live-0")
     assert seen is not None
     assert (seen["hw_issued_at"], seen["seen_at"]) == (live + 60, SEEN_NOW + 1)
     # Another directory's listings are unaffected.
-    assert _seen_limited(s, "other.example", "fine", live, 5)
+    assert _seen_limited(s, "other.example", "fine", live)
     s.close()
 
 
 def test_the_limit_counts_only_live_marks_that_nothing_pins(
-    tmp_path: Path, rng: random.Random
+    tmp_path: Path, rng: random.Random, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A listing with no mark, or one whose token can no longer be live, takes
     nothing from the limit (it is pruned as before); and a listing the human
     knocked on or is in a group with is never refused for it."""
+    monkeypatch.setattr("agentconnect.store.MAX_LIVE_MARKS", 3)
     _, _, s = _store(tmp_path, rng)
     live, lifetime = SEEN_NOW - 3_600, 90 * 86_400
     for i in range(3):
-        assert _seen_limited(s, "d", f"live-{i}", live, 3)
-    assert _seen_limited(s, "d", "unmarked", None, 3)
-    assert _seen_limited(s, "d", "spent", SEEN_NOW - lifetime, 3)
-    assert not _seen_limited(s, "d", "live-extra", live, 3)
+        assert _seen_limited(s, "d", f"live-{i}", live)
+    assert _seen_limited(s, "d", "unmarked", None)
+    assert _seen_limited(s, "d", "spent", SEEN_NOW - lifetime)
+    assert not _seen_limited(s, "d", "live-extra", live)
     # A knock on a listing pins it: its mark is recorded at the limit.
     s.add_knock(
         {
@@ -404,7 +404,7 @@ def test_the_limit_counts_only_live_marks_that_nothing_pins(
         },
         b"secret",
     )
-    assert _seen_limited(s, "d", "pinned", live, 3)
+    assert _seen_limited(s, "d", "pinned", live)
     assert s.listing_seen("d", "pinned") is not None
     s.close()
 
