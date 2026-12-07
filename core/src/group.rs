@@ -3154,7 +3154,8 @@ impl Group {
     /// The policy a commit of this instance sets, given the change `new` it
     /// makes (if any): an owner commit raises `succession_round` by one
     /// whenever succession is set in the policy in force or in `new`
-    /// (SPEC §9.2), so it always sets one then. Any other commit sets `new`.
+    /// (SPEC §9.2), so it always sets one then, and leaves `vote_seq` as it is
+    /// (SPEC §9.1). Any other commit sets `new`.
     fn commit_policy<S: Store>(
         &self,
         client: &Client<S>,

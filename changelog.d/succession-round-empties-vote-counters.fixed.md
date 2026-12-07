@@ -1,0 +1,1 @@
+- A group member now accepts an owner commit that raises the succession round and empties the group's `vote_seq` counters, as well as one that leaves them; owners still write the second form, so a group with members of an earlier version is unaffected. Any other removal or lowering of a counter is still rejected.
