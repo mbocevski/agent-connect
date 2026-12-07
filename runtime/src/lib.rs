@@ -54,6 +54,7 @@
 #![recursion_limit = "256"]
 
 pub mod after_commit;
+pub mod approvals;
 pub mod backoff;
 pub mod budget;
 pub mod commit;
