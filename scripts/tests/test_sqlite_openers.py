@@ -72,8 +72,26 @@ def test_init_sqlite_sets_openssl_up_without_its_exit_cleanup() -> None:
         'feature = "sqlite",',
         'not(all(target_family = "wasm", target_os = "unknown"))',
         "))]",
+        "{",
+        "static READY: std::sync::Once = std::sync::Once::new();",
         "openssl_sys::init();",
+        "READY.call_once(|| {",
+        "drop(Connection::open_in_memory());",
+        "});",
+        "}",
     ]
+
+
+def test_init_sqlite_finishes_sqlcipher_initialisation_before_any_thread_opens() -> None:
+    """SQLite marks itself initialised before SQLCipher's own initialisation
+    ran, so a second thread opening a connection meanwhile gets SQLCipher's
+    "PRAGMA key requires a key of one or more characters" for a good key
+    (result code 1). ``init_sqlite`` runs the first open to its end under a
+    ``Once`` that every other thread waits for. Only a run of many starts
+    under load shows the fault, so this checks the code is there."""
+    body = _sources()[HELPERS].split("pub fn init_sqlite() {\n", 1)[1].split("\n}\n", 1)[0]
+    assert "READY.call_once" in body
+    assert body.index("openssl_sys::init()") < body.index("READY.call_once")
 
 
 def _code(text: str) -> str:
@@ -89,6 +107,10 @@ def test_every_path_that_opens_a_connection_sets_openssl_up_first() -> None:
             if found is None or body.lstrip().startswith(("//", "use ")):
                 continue
             name = f"{rel}: {body.split('(', 1)[0].strip()}"
+            if name == f"{HELPERS}: init_sqlite":
+                # The function that does the setting up: its own open comes
+                # after OpenSSL's set-up, which the test above pins.
+                continue
             opening.append(name)
             if CALL not in body[: found.start()]:
                 missing.append(name)

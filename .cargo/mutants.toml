@@ -18,13 +18,15 @@ sharding = "round-robin"
 # Mutants that can't change behaviour, each with the reason. Never list one
 # that a test could catch.
 exclude_re = [
-    # `init_sqlite` only calls `openssl_sys::init()`, so that OpenSSL registers
-    # no atexit cleanup. Leaving it out causes a double free at exit now and
-    # then, which no safe deterministic test can observe: seeing whether the
-    # handler was registered takes code that runs after the exit handlers,
-    # which is unsafe, and the crate forbids that in its tests too.
-    # scripts/tests/test_sqlite_openers.py guards it instead: the call, and
-    # that every path that opens a SQLite connection makes it first.
+    # `init_sqlite` calls `openssl_sys::init()`, so that OpenSSL registers
+    # no atexit cleanup, and finishes SQLCipher's own set-up in one thread
+    # before another opens a connection. Leaving either out causes a fault
+    # now and then (a double free at exit; SQLCipher's generic key error at
+    # a first open under load), which no safe deterministic test can observe:
+    # seeing whether the handler was registered takes code that runs after the
+    # exit handlers, which is unsafe, and the crate forbids that in its tests
+    # too. scripts/tests/test_sqlite_openers.py guards it instead: the calls,
+    # and that every path that opens a SQLite connection makes it first.
     'core/src/db\.rs:.*: replace init_sqlite with \(\)$',
     # Any seed is a valid one; a run can't tell which one it was given.
     'core/src/rng\.rs:.*: replace test_seed -> u64 with ',

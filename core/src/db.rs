@@ -45,13 +45,30 @@ use crate::provider::{DbKey, open_keyed};
 /// is never registered and the process frees nothing at exit. It must run
 /// before anything else initialises OpenSSL, which SQLCipher does when it
 /// opens a connection.
+///
+/// It also finishes SQLCipher's own initialisation before it returns, in
+/// whichever thread gets there first, while every other thread waits. SQLite
+/// marks itself initialised before SQLCipher's `SQLITE_EXTRA_INIT` has run, and
+/// runs that outside its mutex, so a thread that opens a connection while
+/// another is still in it finds SQLite ready, keys the file, and gets
+/// SQLCipher's generic "PRAGMA key requires a key of one or more characters"
+/// (result code 1) for a good 32-byte key. Seen about once in 1,500 starts of
+/// a test binary under heavy load, in two of its parallel tests at once.
 pub fn init_sqlite() {
     // In the browser SQLCipher doesn't use OpenSSL (`sqlite-wasm-rs`).
     #[cfg(all(
         feature = "sqlite",
         not(all(target_family = "wasm", target_os = "unknown"))
     ))]
-    openssl_sys::init();
+    {
+        static READY: std::sync::Once = std::sync::Once::new();
+        openssl_sys::init();
+        READY.call_once(|| {
+            // Opening a connection runs SQLite's initialisation, SQLCipher's
+            // included, to its end in this thread.
+            drop(Connection::open_in_memory());
+        });
+    }
 }
 
 /// Opens a SQLite connection at `path`, after [`init_sqlite`].
