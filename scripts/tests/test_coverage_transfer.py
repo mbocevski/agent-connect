@@ -182,15 +182,13 @@ def test_the_check_names_each_problem(tmp_path: Path) -> None:
 
 STALE_NOTES = [
     "pinned by the knocker port (not merged yet): flip it when it merges",
-    "the knocker's vectors pin it once they're merged",
-    "pinned once the port isn't merged any more",
     "the unmerged knocker port pins it",
     "flip to covered when it lands",
     "covered once it has landed",
     "it hasn't landed yet",
     "landing with the knocker port",
     "pinned, but not on main",
-    "Pinned once it\u2019s MERGED",
+    "it hasn\u2019t LANDED",
     "not\u00a0merged\tyet",
     "not   on\n main",
 ]
@@ -202,6 +200,10 @@ FINE_NOTES = [
     "a rule yet to decide leaves the knock waiting",
     "an island of groups keeps its members",
     "the mainline order is kept",
+    "a merged commit is marked out of sync",
+    "merge_pending_commit runs once",
+    "after the commit merges the epoch moves",
+    "it merges the pending commit",
 ]
 
 

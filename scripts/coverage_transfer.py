@@ -250,8 +250,12 @@ def _case_names(value: object) -> set[str]:
 
 #: Whether a port has merged or landed, or is on main: true the day it is
 #: written and stale the day the port lands, with nothing then telling the
-#: reader. The domain's own words ("pending", "not yet") aren't in it.
-PORT_STATUS = re.compile(r"\bmerg|\bunmerged\b|\blands?\b|\blanded\b|\blanding\b|\bon main\b")
+#: reader. Merging alone isn't in it: a commit merges in MLS ("a merged
+#: commit", `merge_pending_commit`). Nor are the domain's own words
+#: ("pending", "not yet").
+PORT_STATUS = re.compile(
+    r"\bunmerged\b|\bnot merged\b|\blands?\b|\blanded\b|\blanding\b|\bon main\b"
+)
 
 
 def says_port_status(note: str) -> bool:
