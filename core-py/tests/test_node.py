@@ -130,17 +130,43 @@ def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:
         )
 
 
-def _refused_relay_url(tmp_path: Path, url: str) -> str:
-    tables = {"relay": {"url": url, "host": "relay.example.org"}}
+def _refused_relay_url(tmp_path: Path, url: str, *, from_environ: bool = False) -> str:
+    relay = {"host": "relay.example.org"} if from_environ else {"url": url}
+    relay["host"] = "relay.example.org"
     with pytest.raises(ValueError, match="relay url") as refused:
         ac.Node.open(
-            json.dumps(tables),
+            json.dumps({"relay": relay}),
             config_path=tmp_path / "config.toml",
             root_owned=False,
-            environ={},
+            environ={"AC_RELAY_URL": url} if from_environ else {},
             volatile_keys={},
         )
     return str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        " wss://agent:{secret}@relay.example.org/v0",
+        "\twss://agent:{secret}@relay.example.org/v0",
+        "\nwss://agent:{secret}@relay.example.org/v0",
+        "_wss://agent:{secret}@relay.example.org/v0 ",
+        "wss:/agent:{secret}@relay.example.org/v0",
+        "wss://agent:{secret}@relay.example.org/v0?token=it's ",
+    ],
+)
+@pytest.mark.parametrize("from_environ", [False, True])
+def test_a_refused_url_is_redacted_whatever_surrounds_it(
+    tmp_path: Path, url: str, from_environ: bool
+) -> None:
+    """The error's text isn't parsed for URLs: the config's own value is
+    found in it, so a leading space, a control character, a character before
+    the scheme, a missing slash or a quote inside it changes nothing, from
+    the tables or from the environment."""
+    secret = "pw-" + "x" * 8
+    text = _refused_relay_url(tmp_path, url.format(secret=secret), from_environ=from_environ)
+    for kept_out in (secret, "agent", "relay.example.org/v0"):
+        assert kept_out not in text, text
 
 
 @pytest.mark.parametrize("inside", ["", "/", "?", "#", "'", " ", '"', "'\\\"", "@"])

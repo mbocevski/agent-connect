@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agentconnect_core::clock::SystemClock;
-use agentconnect_runtime::config::Config;
+use agentconnect_runtime::config::{Config, py_repr};
 use agentconnect_runtime::data_dir::Holder;
 use agentconnect_runtime::identity::IdentityError;
 use agentconnect_runtime::node::api::Isolation;
@@ -29,6 +29,7 @@ use agentconnect_runtime::platform::{
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
+use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use crate::{DataDirLockedError, SchemaTooNewError};
@@ -68,45 +69,40 @@ fn open_error(e: &NodeError) -> PyErr {
     }
 }
 
-/// `text` with each URL it quotes shown as the transport's `Debug` shows
-/// one ([`url_origin`]): its scheme and host when it is well formed and has
-/// no `@` after the scheme, else `<redacted>`. A config error quotes the
-/// value it refused as Python's `repr` does, and a relay or webhook URL may
-/// carry a password (`user:pass@`) or a token in its query. A refused URL
-/// is often malformed, so the value is taken whole, to the quote that
-/// closes it, and its parts are never guessed. Every URL the config's
-/// errors name is quoted.
-fn redact_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let scheme_at = rest[..at]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |i| i + 1);
-        let quote = rest[..scheme_at].chars().next_back();
-        let Some(quote @ ('\'' | '"')) = quote else {
-            // Prose ("must be ws:// or wss://"), not a quoted value.
-            out.push_str(&rest[..at + 3]);
-            rest = &rest[at + 3..];
-            continue;
-        };
-        // The value runs to the quote that closes it; a backslash escapes
-        // the character after it. Unclosed, it runs to the end.
-        let mut end = rest.len();
-        let mut chars = rest[scheme_at..].char_indices();
-        while let Some((i, c)) = chars.next() {
-            if c == '\\' {
-                chars.next();
-            } else if c == quote {
-                end = scheme_at + i;
-                break;
-            }
+/// `text` with each of the config's URL-like values shown as the
+/// transport's `Debug` shows a URL ([`url_origin`]): its scheme and host
+/// when it is well formed and has no `@` after the scheme, else
+/// `<redacted>` or `<not a URL>`. A config error quotes the value it
+/// refused (as Python's `repr` does, [`py_repr`]), and a relay, webhook or
+/// directory URL may carry a password (`user:pass@`) or a token in its
+/// query. The message is never parsed: every string in the tables and the
+/// environment that holds `://` or `@` is replaced wherever it appears,
+/// quoted or not, longest first.
+fn redact_urls(
+    text: &str,
+    tables: &Map<String, Value>,
+    environ: &BTreeMap<String, String>,
+) -> String {
+    fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+        match value {
+            Value::String(s) => out.push(s),
+            Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+            Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+            _ => {}
         }
-        out.push_str(&rest[..scheme_at]);
-        out.push_str(&url_origin(&rest[scheme_at..end]));
-        rest = &rest[end..];
     }
-    out.push_str(rest);
+    let mut values = Vec::new();
+    tables.values().for_each(|v| strings(v, &mut values));
+    values.extend(environ.values().map(String::as_str));
+    values.retain(|v| v.contains("://") || v.contains('@'));
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values.dedup();
+    let mut out = text.to_owned();
+    for value in values {
+        let shown = url_origin(value);
+        out = out.replace(&py_repr(value), &py_repr(&shown));
+        out = out.replace(value, &shown);
+    }
     out
 }
 
@@ -180,7 +176,7 @@ impl Node {
         let tables: serde_json::Map<String, serde_json::Value> = serde_json::from_str(tables_json)
             .map_err(|_| PyValueError::new_err("tables_json is a JSON object"))?;
         let config = Config::from_tables(&tables, root_owned, &config_path, &environ)
-            .map_err(|e| PyValueError::new_err(redact_urls(&e.to_string())))?;
+            .map_err(|e| PyValueError::new_err(redact_urls(&e.to_string(), &tables, &environ)))?;
         let keys: Arc<dyn KeyStore> = Arc::new(volatile(volatile_keys)?);
         let options = Options {
             testing: None,
