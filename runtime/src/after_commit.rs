@@ -97,6 +97,29 @@ impl Drop for Savepoint {
     }
 }
 
+/// Run `step`, a savepoint in the transaction open on this thread (the
+/// store's [`crate::store::savepoint`]): the actions it queues are dropped
+/// if it fails or panics, as its writes are rolled back, else they wait for
+/// the transaction. Outside a transaction it only runs `step`.
+///
+/// # Errors
+///
+/// `step`'s.
+pub fn step<R, E>(step: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
+    let Some(at) = QUEUE.with(|queue| queue.borrow().as_ref().map(Vec::len)) else {
+        return step();
+    };
+    let savepoint = Savepoint {
+        at,
+        released: false,
+    };
+    let out = step();
+    if out.is_ok() {
+        savepoint.release();
+    }
+    out
+}
+
 /// Run `commit`, a database transaction, with an after-commit queue: the
 /// actions it queues run after it returns `Ok`, and are dropped if it
 /// returns an error or panics. Inside a transaction already, it is a

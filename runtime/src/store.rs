@@ -140,7 +140,9 @@ fn step_answer<R, E: From<StorageError>>(
 /// it fails, so a helper that writes more than once is all or nothing even
 /// when the caller goes on and commits. Steps nest. A step that can't be
 /// rolled back poisons the transaction: its commit fails, and nothing in it
-/// is kept.
+/// is kept. What the step leaves for after the commit
+/// ([`crate::after_commit`]) goes with its writes: dropped if it is rolled
+/// back, else it waits for the transaction.
 ///
 /// # Errors
 ///
@@ -150,10 +152,13 @@ pub fn savepoint<R, E: From<StorageError>>(
     tx: &mut dyn Tx,
     f: impl FnOnce(&mut dyn Tx) -> Result<R, E>,
 ) -> Result<R, E> {
-    let name = open_step(tx)?;
-    let out = f(tx);
-    let closed = close_step(tx, &name, out.is_ok());
-    step_answer(out, closed)
+    // What the step leaves for after the commit goes with its writes.
+    crate::after_commit::step(|| {
+        let name = open_step(tx)?;
+        let out = f(tx);
+        let closed = close_step(tx, &name, out.is_ok());
+        step_answer(out, closed)
+    })
 }
 
 /// [`savepoint`] for a helper that reaches the transaction through a host
@@ -169,10 +174,12 @@ pub fn lent_savepoint<C: ?Sized, R, E: From<StorageError>>(
     tx: fn(&mut C) -> &mut dyn Tx,
     f: impl FnOnce(&mut C) -> Result<R, E>,
 ) -> Result<R, E> {
-    let name = open_step(tx(ctx))?;
-    let out = f(ctx);
-    let closed = close_step(tx(ctx), &name, out.is_ok());
-    step_answer(out, closed)
+    crate::after_commit::step(|| {
+        let name = open_step(tx(ctx))?;
+        let out = f(ctx);
+        let closed = close_step(tx(ctx), &name, out.is_ok());
+        step_answer(out, closed)
+    })
 }
 
 fn t(s: &str) -> SqlValue {
