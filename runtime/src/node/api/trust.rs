@@ -120,12 +120,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// rule is stopped in one transaction, and the listing withdrawn after
     /// it commits, where asked and it is this daemon's. A withdrawal that
     /// can't run here is refused only once the rule is off: the answer says
-    /// the rule is disabled and its listing still published.
+    /// the rule is disabled and its listing still published. So does a
+    /// listings read that fails then, with the listing's state unknown.
     ///
     /// # Errors
     ///
     /// The rule service's refusal, `501 not_ported` (a seam, or the
-    /// listing's withdrawal after the rule stopped), or `500 internal`.
+    /// listing's withdrawal after the rule stopped), `503 listing_unknown`
+    /// (the rule is off, the listing couldn't be read), or `500 internal`.
     pub fn trust_rule_disable(
         &self,
         human: &Human<'_>,
@@ -146,7 +148,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         // `_withdraw`: this daemon's withdrawable listing, if it is the open
         // rule's, is withdrawn; anything else is no withdrawal (`None`).
-        let listings = self.api_tx(|tx| listings::all(tx))?;
+        // A listings read that fails here leaves the rule off: the answer
+        // says so, with the listing's state unknown, never `500 internal`,
+        // which would read as nothing done.
+        let listings = self.tx(|tx| listings::all(tx)).map_err(|failure| {
+            tracing::warn!(reason = failure.reason, "rule_disabled_listing_unknown");
+            ApiError::new(
+                503,
+                "listing_unknown",
+                "the rule is disabled, but this daemon couldn't read its listing, so whether \
+                 it is still published is unknown: check `agentconnect listing status`",
+            )
+        })?;
         let ours = withdrawable(&listings)
             .is_some_and(|row| row.directory == directory && row.name == name);
         if ours {

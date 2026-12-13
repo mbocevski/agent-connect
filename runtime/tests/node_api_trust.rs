@@ -768,3 +768,57 @@ async fn an_unreadable_agent_allowance_stops_the_introductions_route() {
     assert_eq!(store_tables(&node), before, "nothing kept");
     node.stop().await;
 }
+
+/// The listings read after the rule is off fails: the rule stays off, and
+/// the answer says so, with the listing's state unknown, never a bare
+/// `500 internal` that would read as nothing done.
+#[tokio::test]
+async fn a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off() {
+    let (_dir, node, token, _group) = opened_with_rules();
+    let door = r#"{"directory": "directory.example.org", "name": "door"}"#;
+    run_sql(&node, &[rule_row("door", "open", door)]);
+    run_sql(
+        &node,
+        &[(
+            "INSERT INTO listings (directory, name, state, content, token, \
+             token_expires_at, created_at, updated_at) \
+             VALUES ('directory.example.org', 'door', 'published', '{}', ?, 'soon', ?, ?)",
+            vec![
+                txt(&b64(&Rng::for_test("node-api-trust/unreadable")
+                    .array::<16>()
+                    .unwrap())),
+                SqlValue::Integer(START),
+                SqlValue::Integer(START),
+            ],
+        )],
+    );
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let withdraw = DisableOptions {
+        end_connections: false,
+        withdraw_listing: true,
+        withdraw: false,
+    };
+    let e = node
+        .trust_rule_disable(&human, "door", withdraw)
+        .expect_err("the listing's state is unknown");
+    assert_eq!(
+        (e.status, e.code.as_str()),
+        (503, "listing_unknown"),
+        "{e:?}"
+    );
+    assert!(
+        e.message.contains("disabled") && e.message.contains("unknown"),
+        "{e:?}"
+    );
+    let enabled = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT enabled FROM trust_rules WHERE name = 'door'", &[]))
+        .unwrap();
+    assert_eq!(enabled[0][0], SqlValue::Integer(0), "the rule is off");
+    node.stop().await;
+}
