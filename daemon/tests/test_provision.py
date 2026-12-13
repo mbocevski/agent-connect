@@ -309,6 +309,37 @@ def test_a_failed_write_leaves_no_file(
     assert not (tmp_path / "id.export").exists()
 
 
+def test_a_failed_sync_leaves_no_file(
+    source: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The export holds the identity's secret: it is synced before the export
+    is reported, and one that could not be synced is removed, not left to be
+    read half-written after a crash."""
+
+    def full(_fd: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(provision.os, "fsync", full)
+    with pytest.raises(ProvisionError, match="No space") as e:
+        provision.export_identity(source, tmp_path / "id.export")
+    assert e.value.code == "cannot_write"
+    assert not (tmp_path / "id.export").exists()
+
+
+def test_the_export_is_synced_once_it_is_fully_written(
+    source: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sizes: list[int] = []
+
+    def spy(fd: int) -> None:
+        sizes.append(os.fstat(fd).st_size)
+
+    monkeypatch.setattr(provision.os, "fsync", spy)
+    out = tmp_path / "id.export"
+    provision.export_identity(source, out)
+    assert sizes == [len(out.read_bytes())]
+
+
 def test_the_cli_refuses_a_file_that_is_no_export_before_asking(tmp_path: Path) -> None:
     junk = tmp_path / "junk"
     junk.write_bytes(b"not an export")
