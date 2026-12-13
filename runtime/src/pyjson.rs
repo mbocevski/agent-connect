@@ -411,6 +411,13 @@ fn float(f: f64, out: &mut String) {
     }
 }
 
+/// Python's `repr` (and `str`) of a finite float, as [`float`] writes it.
+pub(crate) fn float_repr(f: f64) -> String {
+    let mut out = String::new();
+    float(f, &mut out);
+    out
+}
+
 /// A string as `json.dumps` writes it with `ensure_ascii`.
 fn string(s: &str, out: &mut String) {
     out.push('"');
