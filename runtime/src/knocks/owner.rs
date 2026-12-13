@@ -34,8 +34,10 @@ use crate::store::{doors, inbox};
 use crate::tokens::Human;
 use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
 
+mod add;
 mod approve;
 
+pub use add::BuildError;
 pub use approve::{ADD_MARGIN_SECS, GIVE_UP_SECS, add_failed};
 
 /// Senders and doors with a rate window, at most (`MAX_TRACKED`).
@@ -469,6 +471,34 @@ pub trait KnockOwnerHost: Send + Sync {
         group_id: &str,
         request_id: &str,
     ) -> Result<Vec<Event>, StorageError>;
+    /// Restore the stored knock `secret` and add its knocker to the fresh
+    /// group `group_id`, on the runtime's clock (`client.restore_knock`,
+    /// `client.add_knock`, under `_core_clock`): the commit, its Welcome
+    /// wrapped under the knock's key.
+    ///
+    /// # Errors
+    ///
+    /// The core's: a `KeyPackage` used already, a knock past its deadline.
+    fn add_knock(&self, group_id: &[u8], secret: &[u8]) -> Result<crate::commit::Built, CoreError>;
+    /// This instance's mailbox at the relay (`Engine.mailbox`).
+    fn mailbox(&self) -> String;
+    /// Send `frame` and wait for the relay's answer (`Engine._request`).
+    ///
+    /// # Errors
+    ///
+    /// A [`crate::send::Stop`]: the link is down, or anything else.
+    fn request<'a>(
+        &'a self,
+        frame: Json,
+        msg_id: &'a str,
+    ) -> crate::send::BoxFuture<'a, Result<Result<(), crate::commit::Refusal>, crate::send::Stop>>;
+    /// The group is the agent's from now on (`reveal_to_agent`), in `tx`:
+    /// its events so far that the agent may see, to tell once it commits.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn reveal_to_agent(&self, tx: &mut dyn Tx, group_id: &str) -> Result<Vec<Event>, StorageError>;
 }
 
 /// What became of a received knock (`_record`'s outcome).

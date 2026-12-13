@@ -1,0 +1,7 @@
+{
+  "description": "An approved knock's Add and its Welcome in the Python KnockService (agentconnect.runtime.knocks: build_add, after_add, _refused_after_add) on a copy of the data-directory fixture: the Add built from the stored knock or refused as gone, the Welcome sent once (a retry the relay asks for, a failpoint after it went out, a refusal for good, a knocker that stopped waiting, one already sent), and a rule's knock shown to the agent or removed again (its rule no longer approving, withdrawn, past its lifetime). Each step has its result or error, every call to the runtime around it in order, and the knock_requests, groups, members, outbox, auto_connections and invites rows as stored. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/knock_add_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

@@ -421,6 +421,30 @@ impl KnockOwnerHost for Host {
         self.log(json!(["approved", group_id, "knock", request_id]));
         Ok(Vec::new())
     }
+    // An approved knock's Add: runtime/tests/knock_add_vectors.rs.
+    fn add_knock(
+        &self,
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<agentconnect_runtime::commit::Built, CoreError> {
+        unreachable!("no Add is built here")
+    }
+    fn mailbox(&self) -> String {
+        unreachable!("no Add is built here")
+    }
+    fn request<'a>(
+        &'a self,
+        _: Json,
+        _: &'a str,
+    ) -> agentconnect_runtime::send::BoxFuture<
+        'a,
+        Result<Result<(), agentconnect_runtime::commit::Refusal>, agentconnect_runtime::send::Stop>,
+    > {
+        unreachable!("no Add is built here")
+    }
+    fn reveal_to_agent(&self, _: &mut dyn Tx, _: &str) -> Result<Vec<Event>, StorageError> {
+        unreachable!("no Add is built here")
+    }
 }
 
 fn cell(v: &SqlValue) -> Value {
