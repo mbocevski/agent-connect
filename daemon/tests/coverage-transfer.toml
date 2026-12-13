@@ -1044,8 +1044,10 @@ note = ""
 ["test_directory_client.py::test_a_listing_is_fetched_as_its_exact_bytes"]
 area = "directory_client"
 reaches = "uses DirectoryClient from agentconnect.directory_client"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+]
 candidates = [
     "testdata/listings.json",
     "core/src/vectors.rs::listing_vectors",
@@ -1056,8 +1058,10 @@ note = ""
 ["test_directory_client.py::test_a_name_that_isnt_one_is_never_requested"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+]
 candidates = [
     "runtime/tests/data_dir_lock.rs::a_note_that_isnt_a_runtimes_names_nobody",
     "runtime/tests/relay_client.rs::the_native_transport_reports_what_fails_and_skips_what_isnt_text",
@@ -1068,8 +1072,10 @@ note = ""
 ["test_directory_client.py::test_a_search_sends_its_terms_and_reads_the_answer"]
 area = "directory_client"
 reaches = "uses DirectoryClient from agentconnect.directory_client"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+]
 candidates = [
     "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
     "core/src/healthcheck.rs::an_answer_longer_than_a_kilobyte_is_read_to_its_ok",
@@ -1080,20 +1086,20 @@ note = ""
 ["test_directory_client.py::test_a_search_the_directory_refuses_or_garbles_is_an_error"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/runtime-directory.json",
     "core/src/provider.rs::a_directory_that_cant_be_flushed_is_an_error",
     "runtime/tests/directory_vectors.rs::errors_are_classified_as_the_python_classifies_them",
 ]
-note = ""
+note = "The directory vectors pin a search answer that is not a JSON object, or not application/json, as unreadable, and a search refusal keeping the code for the first six known codes only. A search refused with internal keeping that code is not pinned. The generator should draw every known directory code in a refusal body, internal included."
 
 ["test_directory_client.py::test_an_https_directory_is_dialled_at_a_public_address_only"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/ownerfile_vectors.rs::a_directory_is_dialled_as_the_python_dials_it"]
 candidates = [
     "runtime/tests/ownerfile_vectors.rs::a_loopback_directory_is_dialled_only_on_loopback",
     "testdata/runtime-directory.json",
@@ -1104,8 +1110,11 @@ note = ""
 ["test_directory_client.py::test_fetch_failures"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+    "runtime/tests/directory_vectors.rs::errors_are_classified_as_the_python_classifies_them",
+]
 candidates = [
     "runtime/src/inbound/tests.rs::which_failures_are_retried",
     "harness/tests/test_fail_alone.py::test_a_failure_is_logged_by_its_type_only",
@@ -1116,8 +1125,11 @@ note = ""
 ["test_directory_client.py::test_no_answer_is_unreachable"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/ownerfile_vectors.rs::a_directory_is_dialled_as_the_python_dials_it",
+    "runtime/src/directory.rs::a_failed_request_is_unreachable",
+]
 candidates = [
     "runtime/src/directory.rs::a_failed_request_is_unreachable",
     "harness/tests/test_group_release.py::test_the_relays_answers_to_a_release",
@@ -1128,16 +1140,16 @@ note = ""
 ["test_directory_client.py::test_only_known_codes_come_through"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = ["runtime/src/errors.rs::an_unknown_code_is_409"]
-note = ""
+note = "The directory vectors pin unknown, malformed and over-long codes read as directory, the detail cleaned and cut to 200 characters, a malformed kind dropped and maybe_accepted false. owner_revoked coming through a refusal as itself is not pinned, because the generator draws only the first six known codes. A new case must refuse with owner_revoked and show the code kept."
 
 ["test_directory_client.py::test_owner_states_are_the_specs_or_unknown"]
 area = "directory_client"
 reaches = "uses owner_state from agentconnect.directory_client"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/directory_vectors.rs::owner_states_are_read_as_the_python_reads_them"]
 candidates = [
     "runtime/tests/directory_vectors.rs::owner_states_are_read_as_the_python_reads_them",
     "core/src/listing/owner.rs::owner_states_follow_the_fetch_history",
@@ -1148,20 +1160,22 @@ note = ""
 ["test_directory_client.py::test_refusals_carry_the_code_of_the_directory"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/runtime-directory.json",
     "runtime/src/directory.rs::a_refusal_doesnt_echo_the_url",
     "runtime/tests/join_add.rs::a_refusal_is_taken_by_its_code_as_the_commit_runner_takes_it",
 ]
-note = ""
+note = "The directory vectors pin conflict and rate_limited kept, a body with no code read as unreadable, a detail that is not a string emptied, the kind kept, and the transient flag for every code and status. name_held, token_revoked and unavailable coming through a refusal as themselves are not pinned, because the generator draws only the first six known codes. A new case must send each known code in a refusal body and show it kept with its status."
 
 ["test_directory_client.py::test_writes_return_the_answer_of_the_directory"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+]
 candidates = [
     "testdata/runtime-directory.json",
     "runtime/tests/freshness_vectors.rs::freshness_answers_writes_and_tells_as_the_python_does",
@@ -6690,8 +6704,11 @@ note = ""
 ["test_open_door.py::test_a_listing_that_says_a_human_approves_refuses_an_open_rule"]
 area = "open_door"
 reaches = "uses OPEN_DOOR_SENTENCE from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-trust-service.json#one_hop_and_open",
+    "runtime/tests/drafts_vectors.rs::what_a_listing_promises_is_read_as_the_python_reads_it",
+]
 candidates = [
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
     "harness/tests/test_sas_runs.py::test_the_human_api_refuses_what_it_should",
@@ -6702,20 +6719,20 @@ note = ""
 ["test_open_door.py::test_a_listing_with_the_open_door_sentence_takes_an_open_rule"]
 area = "open_door"
 reaches = "uses OPEN_DOOR_SENTENCE from agentconnect.runtime.trust"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "testdata/listings.json",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
 ]
-note = ""
+note = "No vector previews an open rule while its listing carries the open door sentence, and says_human_approves is not drawn on that sentence. A new case must store a published listing whose description has the sentence and show the open rule's preview accepted."
 
 ["test_open_door.py::test_a_restricted_rule_stops_approving_without_its_tier"]
 area = "open_door"
 reaches = "uses Request from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-trust-evaluation.json#still"]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -6726,8 +6743,11 @@ note = ""
 ["test_open_door.py::test_an_open_rule_changes_narrowly_and_stays_restricted"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::widening_is_the_pythons",
+    "runtime/tests/trust_rules_vectors.rs::profiles_purposes_and_kinds_are_checked_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
@@ -6738,8 +6758,11 @@ note = ""
 ["test_open_door.py::test_an_open_rule_has_the_designs_caps_and_the_restricted_profile"]
 area = "open_door"
 reaches = "uses PROBING_WARNING from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-trust-service.json#one_hop_and_open",
+    "runtime/tests/trust_rules_vectors.rs::the_constants_are_the_pythons",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
@@ -6750,8 +6773,8 @@ note = ""
 ["test_open_door.py::test_an_open_rule_holds_for_a_knock_on_its_listing_only"]
 area = "open_door"
 reaches = "uses Request from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does"]
 candidates = [
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
@@ -6762,8 +6785,10 @@ note = ""
 ["test_open_door.py::test_an_open_rule_is_always_restricted"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::profiles_purposes_and_kinds_are_checked_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
@@ -6774,32 +6799,32 @@ note = ""
 ["test_open_door.py::test_an_open_rule_names_one_listing"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/listing/mod.rs::listing_names_are_ascii_slugs",
     "testdata/listings.json",
     "harness/tests/test_envelope_validation.py::test_a_malformed_welcome_names_only_a_join_it_opens_with",
 ]
-note = ""
+note = "The trust-rules validate vectors pin a missing name, a bad name and an empty directory refused with 400 bad_request. Not drawn: an extra key beside directory and name, an empty object, and a directory with a path. A new case must refuse each with 400 bad_request."
 
 ["test_open_door.py::test_an_open_rule_needs_a_restricted_endpoint_and_the_mode"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
 ]
-note = ""
+note = "each refusal is pinned alone (no restricted endpoint, the mode off); with both missing the rule must be refused needs_isolation, and that order is unpinned"
 
 ["test_open_door.py::test_an_open_rules_caps_stop_at_their_ceilings"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::caps_are_kept_or_refused_as_the_python_does"]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "core/src/knock.rs::the_owner_checks_stop_at_their_bounds",
@@ -6810,8 +6835,8 @@ note = ""
 ["test_open_door.py::test_disabling_with_withdraw_takes_the_listing_back_too"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-trust-service.json#disable_and_remove"]
 candidates = [
     "testdata/listings.json",
     "core/src/build.rs::development_versions_take_the_release_spelling_too",
@@ -6822,20 +6847,22 @@ note = ""
 ["test_open_door.py::test_one_open_rule_per_listing"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/listings.json",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
 ]
-note = ""
+note = "A second open rule on the same listing refused with listing_has_open_rule is pinned by the trust-service vectors. An open rule on another listing being accepted while the first stands is not. A new step must preview an open rule on another listing next to an existing one and show it accepted."
 
 ["test_open_door.py::test_the_listing_gate_matches_what_it_documents"]
 area = "open_door"
 reaches = "uses says_human_approves from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/drafts_vectors.rs::what_a_listing_promises_is_read_as_the_python_reads_it",
+]
 candidates = [
     "testdata/listings.json",
     "core/src/vectors.rs::listing_vectors",
@@ -6846,8 +6873,8 @@ note = ""
 ["test_open_door.py::test_the_open_kind_is_registered"]
 area = "open_door"
 reaches = "uses OPEN from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::the_constants_are_the_pythons"]
 candidates = [
     "runtime/src/limits/tests.rs::part_kinds",
     "core/src/error.rs::discovery_reasons_have_kinds",
@@ -6858,8 +6885,10 @@ note = ""
 ["test_open_door.py::test_with_no_listing_there_is_nothing_to_withdraw"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
+]
 candidates = [
     "runtime/tests/store_savepoints.rs::a_listing_seen_is_all_or_nothing",
     "testdata/listings.json",
@@ -6870,8 +6899,11 @@ note = ""
 ["test_open_door.py::test_withdraw_leaves_another_listing_and_needs_an_open_rule"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-trust-service.json#disable_and_remove",
+    "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
+]
 candidates = [
     "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
     "harness/tests/test_daemon_flows.py::test_leave_rules_and_removal",
@@ -9627,8 +9659,10 @@ note = ""
 ["test_store_discovery.py::test_a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted"]
 area = "store_discovery"
 reaches = "patches agentconnect.store.MAX_LIVE_MARKS"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
+]
 candidates = [
     "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
     "runtime/tests/knock_lookups_vectors.rs::a_new_listing_from_a_directory_at_its_mark_limit_is_refused",
@@ -9639,8 +9673,11 @@ note = ""
 ["test_store_discovery.py::test_a_group_keeps_its_hidden_state_and_origin"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/groups_vectors.rs::a_groups_records_are_written_as_the_python_writes_them",
+    "runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python",
+]
 candidates = [
     "core/src/provider.rs::deleting_a_group_keeps_the_others",
     "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
@@ -9651,20 +9688,22 @@ note = ""
 ["test_store_discovery.py::test_a_listed_peer_goes_with_its_group"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
     "runtime/tests/tls_post_quantum.rs::a_peer_without_the_hybrid_group_gets_x25519",
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
 ]
-note = ""
+note = "the row is pinned deleted with its group; writing and reading a listed peer is the knocker port's (not merged yet): flip to covered when it merges"
 
 ["test_store_discovery.py::test_a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days"]
 area = "store_discovery"
 reaches = "uses MAX_LISTINGS_SEEN from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_seen.rs::a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days",
+]
 candidates = [
     "runtime/tests/listings_seen.rs::a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days",
     "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
@@ -9675,8 +9714,10 @@ note = ""
 ["test_store_discovery.py::test_inspecting_other_directories_cant_evict_a_live_rollback_mark"]
 area = "store_discovery"
 reaches = "uses MAX_LISTINGS_SEEN from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_seen.rs::inspecting_other_directories_cant_evict_a_live_rollback_mark",
+]
 candidates = [
     "runtime/tests/listings_seen.rs::inspecting_other_directories_cant_evict_a_live_rollback_mark",
     "runtime/tests/listings_seen.rs::a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days",
@@ -9687,8 +9728,10 @@ note = ""
 ["test_store_discovery.py::test_knock_requests_lose_their_secret_and_text_when_decided"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_requests_vectors.rs::knock_requests_answer_and_store_what_the_python_does",
+]
 candidates = [
     "core/src/knock.rs::doors_knocks_and_secrets_print_their_ids_only",
     "harness/tests/test_expiry.py::test_expired_invites_and_joins_lose_their_secrets",
@@ -9699,8 +9742,10 @@ note = ""
 ["test_store_discovery.py::test_listings_seen_keep_the_newest_1024_of_90_days"]
 area = "store_discovery"
 reaches = "uses MAX_LISTINGS_SEEN from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_seen.rs::a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days",
+]
 candidates = [
     "runtime/tests/store_savepoints.rs::a_listing_seen_is_all_or_nothing",
     "testdata/listings.json",
@@ -9711,20 +9756,20 @@ note = ""
 ["test_store_discovery.py::test_sent_knocks_lose_their_secret_when_they_end"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::doors_knocks_and_secrets_print_their_ids_only",
     "harness/tests/test_expiry.py::test_expired_invites_and_joins_lose_their_secrets",
     "testdata/knocks.json",
 ]
-note = ""
+note = "The knocker's store calls on the knocks table (add, read, count, end, joined, purge) are not on main. The knocker port (not merged yet) compares the knocks rows, with whether the secret is kept, after a knock is sent, ends, ends again and is joined from the journal: flip that part to covered when it merges. Still unpinned there: purging the knocks that ended before a time."
 
 ["test_store_discovery.py::test_the_agents_events_get_a_sequence_of_their_own"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python"]
 candidates = [
     "runtime/tests/store_savepoints.rs::nested_steps_each_close_their_own_savepoint",
     "runtime/tests/store.rs::a_purge_of_events_the_agent_never_saw_moves_only_the_overall_mark",
@@ -9735,20 +9780,20 @@ note = ""
 ["test_store_discovery.py::test_the_ledger_and_its_table_agree_with_a_reference"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/floor_store_vectors.rs::the_floor_tables_are_the_pythons_call_by_call",
     "runtime/tests/introductions_store_vectors.rs::the_introductions_table_is_the_pythons_call_by_call",
     "runtime/tests/sas_store_vectors.rs::the_sas_tables_are_the_pythons_call_by_call",
 ]
-note = ""
+note = "the knock ledger and its table must agree with a reference model across transactions that roll back; the ledger vectors roll nothing back"
 
 ["test_store_discovery.py::test_the_limit_counts_only_live_marks_that_nothing_pins"]
 area = "store_discovery"
 reaches = "patches agentconnect.store.MAX_LIVE_MARKS"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/listings_seen.rs::the_limit_counts_only_live_marks_that_nothing_pins"]
 candidates = [
     "runtime/tests/listings_seen.rs::the_limit_counts_only_live_marks_that_nothing_pins",
     "runtime/tests/store_savepoints.rs::a_security_rows_trim_and_its_count_are_all_or_nothing",
@@ -9759,8 +9804,12 @@ note = ""
 ["test_store_discovery.py::test_the_tables_appear_in_an_existing_database_and_survive_reopening"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_vectors.rs::listing_and_door_calls_answer_and_store_what_the_python_store_does",
+    "runtime/tests/listings_vectors.rs::an_update_names_a_column_it_may_set",
+    "testdata/runtime-store-schema.json#version_1",
+]
 candidates = [
     "runtime/tests/floor_store_vectors.rs::the_floor_tables_are_the_pythons_call_by_call",
     "runtime/tests/introductions_store_vectors.rs::the_introductions_table_is_the_pythons_call_by_call",
