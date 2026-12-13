@@ -1594,10 +1594,13 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
     held: dict[str, Any] = {"decision": None}
     cases: list[dict[str, Any]] = []
 
-    def knock(n: int, who: str = "alice", door: str = "a", **over: Any) -> dict[str, Any]:
+    def knock(
+        n: int, who: str = "alice", door: str = "a", *, name: str, **over: Any
+    ) -> dict[str, Any]:
         env_over = over.pop("env", {})
         fields = world.knock_fields(who, n, **over.pop("fields", {}))
         return {
+            "name": name,
             "op": "knock",
             "env": _owner_env(world, n, door, **env_over),
             "knock": fields,
@@ -1606,28 +1609,37 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
 
     flood = {"sender": "mb-flood"}
     # Dropped before the knock is opened.
-    cases.append(knock(1, env={"ct": "!!"}, at=now))
-    cases.append(knock(2, at=now + 1) | {"door": False})
+    cases.append(knock(1, name="bad_ct_dropped", env={"ct": "!!"}, at=now))
+    cases.append(knock(2, name="door_unknown_dropped", at=now + 1) | {"door": False})
     # One sender's knocks fail twice this hour: the next go unopened.
-    cases.append(knock(3, env=flood, opened="malformed", at=now + 2))
-    cases.append(knock(4, env=flood, verify="key_package_reused", at=now + 3))
-    cases.append(knock(5, env=flood, at=now + 4))
-    cases.append(knock(6, env=flood, verify="credential_mismatch", at=now + 5))
+    cases.append(
+        knock(3, name="sender_unopenable_fails", env=flood, opened="malformed", at=now + 2)
+    )
+    cases.append(
+        knock(4, name="sender_kp_reused_fails", env=flood, verify="key_package_reused", at=now + 3)
+    )
+    cases.append(knock(5, name="sender_cut_off_after_two_failures", env=flood, at=now + 4))
+    cases.append(
+        knock(6, name="sender_still_cut_off", env=flood, verify="credential_mismatch", at=now + 5)
+    )
     # Not about the knock: retried, nothing recorded.
-    cases.append(knock(8, verify="transient", at=now + 70))
-    cases.append(knock(9, verify="other", at=now + 71))
+    cases.append(knock(8, name="transient_failure_retried", verify="transient", at=now + 70))
+    cases.append(knock(9, name="other_failure_retried", verify="other", at=now + 71))
     # A door opens 3 knocks a minute (those that failed count too).
-    cases.append(knock(10, verify="malformed", at=now + 72))
-    cases.append(knock(11, verify="malformed", at=now + 73))
+    cases.append(knock(10, name="door_third_open_this_minute", verify="malformed", at=now + 72))
+    cases.append(knock(11, name="door_rate_limit_drops_unopened", verify="malformed", at=now + 73))
     # Held for the human.
-    cases.append(knock(20, at=now + 200) | held)
+    cases.append(knock(20, name="held_for_human", at=now + 200) | held)
     # The same knock again: a replay, dropped by the ledger before anything.
-    cases.append(knock(20, at=now + 201, env={"msg_id": "m-20b"}) | held)
+    cases.append(
+        knock(20, name="replay_dropped_by_ledger", at=now + 201, env={"msg_id": "m-20b"}) | held
+    )
     # From this runtime itself.
-    cases.append(knock(21, who="me", at=now + 202) | held)
+    cases.append(knock(21, who="me", name="own_knock_dropped", at=now + 202) | held)
     # A request already stored under this knock's id.
     cases.append(
         {
+            "name": "seed_request_under_knock_id",
             "op": "seed",
             "row": {
                 "request_id": knocks_module().knock_request_id(bytes([22]) * 15 + bytes([0])),
@@ -1645,20 +1657,23 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
             },
         }
     )
-    cases.append(knock(22, who="bob", at=now + 400) | held)
+    cases.append(knock(22, who="bob", name="request_id_stored_dropped", at=now + 400) | held)
     # alice has a knock waiting on the listing: the policy drops another.
-    cases.append(knock(23, at=now + 600) | held)
+    cases.append(knock(23, name="second_wait_on_listing_dropped", at=now + 600) | held)
     # The door's waiting knocks reach the limit (4).
-    cases.append(knock(26, who="carol", at=now + 1_000) | held)
-    cases.append(knock(27, who="bob", at=now + 1_001) | held)
-    cases.append(knock(28, who="dave", at=now + 1_002) | held)
-    cases.append(knock(29, who="erin", at=now + 1_100) | held)
+    cases.append(knock(26, who="carol", name="door_waiting_carol_held", at=now + 1_000) | held)
+    cases.append(knock(27, who="bob", name="door_waiting_bob_held", at=now + 1_001) | held)
+    cases.append(knock(28, who="dave", name="door_waiting_reaches_limit", at=now + 1_002) | held)
+    cases.append(knock(29, who="erin", name="door_waiting_full_dropped", at=now + 1_100) | held)
     # A rule at a cap, the human told; an open door that is full.
     cases.append(
-        knock(24, who="carol", door="b", at=now + 800)
+        knock(24, who="carol", door="b", name="rule_capped_human_told", at=now + 800)
         | {"decision": {"capped": [["r-cap", "per_day"]]}}
     )
-    cases.append(knock(25, who="bob", door="b", at=now + 801) | {"decision": {"drop": True}})
+    cases.append(
+        knock(25, who="bob", door="b", name="open_door_full_dropped", at=now + 801)
+        | {"decision": {"drop": True}}
+    )
     # A rule approves: an open door, with an introduction it used.
     approval = {"rule": "r-open", "anchor": "open", "hash": "h-open"}
     intro = {
@@ -1669,51 +1684,142 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
         "eligible": True,
     }
     cases.append(
-        knock(30, who="bob", door="b", at=now + 1_200)
+        knock(30, who="bob", door="b", name="rule_approves_with_introduction", at=now + 1_200)
         | {"decision": {"approval": approval}, "introductions": [intro], "pick": "in-1"}
     )
     # A rule waits for its owner domain's fetch; the claim is checked.
     cases.append(
-        {"op": "fetch", "domain": OWNER_DOMAIN, "fetched_at": now + 1_300, "failure": "unreachable"}
+        {
+            "name": "owner_domain_fetch_unreachable",
+            "op": "fetch",
+            "domain": OWNER_DOMAIN,
+            "fetched_at": now + 1_300,
+            "failure": "unreachable",
+        }
     )
     cases.append(
-        knock(31, who="dave", door="b", at=now + 1_400, fields={"owner_domain": OWNER_DOMAIN})
+        knock(
+            31,
+            who="dave",
+            door="b",
+            name="rule_waits_for_owner_domain",
+            at=now + 1_400,
+            fields={"owner_domain": OWNER_DOMAIN},
+        )
         | {"decision": {"pending": True}}
     )
     # The rules are off: the claim isn't checked.
     cases.append(
-        knock(32, who="erin", door="c", at=now + 1_500, fields={"owner_domain": OWNER_DOMAIN})
+        knock(
+            32,
+            who="erin",
+            door="c",
+            name="rules_off_claim_unchecked",
+            at=now + 1_500,
+            fields={"owner_domain": OWNER_DOMAIN},
+        )
         | held
         | {"active": False}
     )
     # A rule's approval, with a claim of a domain no rule allows.
     cases.append(
-        knock(33, who="frank", door="c", at=now + 1_600, fields={"owner_domain": "other.org"})
+        knock(
+            33,
+            who="frank",
+            door="c",
+            name="rule_approves_unallowed_claim",
+            at=now + 1_600,
+            fields={"owner_domain": "other.org"},
+        )
         | {"decision": {"approval": {"rule": "r-pin", "anchor": "pinned", "hash": "h-pin"}}}
     )
     # Rolled back by a failure in the transaction: the knock is not
     # remembered, and passes when it comes again.
-    cases.append(knock(34, who="grace", door="c", at=now + 1_700, fail_in_tx=True) | held)
-    cases.append(knock(34, who="grace", door="c", at=now + 1_701) | held)
+    cases.append(
+        knock(
+            34,
+            who="grace",
+            door="c",
+            name="tx_failure_rolls_knock_back",
+            at=now + 1_700,
+            fail_in_tx=True,
+        )
+        | held
+    )
+    cases.append(
+        knock(34, who="grace", door="c", name="rolled_back_knock_passes", at=now + 1_701) | held
+    )
     # The ledger fills (16): the next knocks are dropped.
-    cases.extend(knock(40 + i, door="c", at=now + 1_800 + 61 * i) | held for i in range(4))
+    ledger = (
+        "ledger_last_slot_held",
+        "ledger_full_dropped",
+        "ledger_full_dropped_again",
+        "ledger_full_dropped_third",
+    )
+    cases.extend(
+        knock(40 + i, door="c", name=ledger[i], at=now + 1_800 + 61 * i) | held for i in range(4)
+    )
     # The human's decisions.
     pending = knocks_module().knock_request_id(bytes([20]) * 15 + bytes([0]))
     auto = knocks_module().knock_request_id(bytes([30]) * 15 + bytes([0]))
     checking = knocks_module().knock_request_id(bytes([31]) * 15 + bytes([0]))
     cases += [
-        {"op": "reject", "request_id": pending, "at": now + 2_000},
-        {"op": "reject", "request_id": pending, "at": now + 2_001},
-        {"op": "reject", "request_id": "kn-none", "at": now + 2_002},
-        {"op": "request_of", "request_id": auto, "used_by": [intro], "at": now + 2_003},
-        {"op": "request_of", "request_id": checking, "at": now + 2_004},
-        {"op": "rule_stands", "request_id": auto, "stands": True, "at": now + 2_005},
-        {"op": "rule_stands", "request_id": checking, "stands": False, "at": now + 2_006},
-        {"op": "expired", "request_id": auto, "at": now + 2_007},
-        {"op": "expired", "request_id": checking, "at": now + 2_007},
-        {"op": "to_human", "request_id": auto, "at": now + 2_008},
-        {"op": "to_human", "request_id": auto, "at": now + 2_009},
+        {"name": "reject_pending", "op": "reject", "request_id": pending, "at": now + 2_000},
         {
+            "name": "reject_again_not_found",
+            "op": "reject",
+            "request_id": pending,
+            "at": now + 2_001,
+        },
+        {
+            "name": "reject_unknown_not_found",
+            "op": "reject",
+            "request_id": "kn-none",
+            "at": now + 2_002,
+        },
+        {
+            "name": "request_of_with_introduction",
+            "op": "request_of",
+            "request_id": auto,
+            "used_by": [intro],
+            "at": now + 2_003,
+        },
+        {
+            "name": "request_of_owner_domain",
+            "op": "request_of",
+            "request_id": checking,
+            "at": now + 2_004,
+        },
+        {
+            "name": "rule_still_stands",
+            "op": "rule_stands",
+            "request_id": auto,
+            "stands": True,
+            "at": now + 2_005,
+        },
+        {
+            "name": "rule_no_longer_stands",
+            "op": "rule_stands",
+            "request_id": checking,
+            "stands": False,
+            "at": now + 2_006,
+        },
+        {"name": "auto_not_expired", "op": "expired", "request_id": auto, "at": now + 2_007},
+        {
+            "name": "checking_not_expired",
+            "op": "expired",
+            "request_id": checking,
+            "at": now + 2_007,
+        },
+        {"name": "auto_to_human", "op": "to_human", "request_id": auto, "at": now + 2_008},
+        {
+            "name": "to_human_again_only_wakes",
+            "op": "to_human",
+            "request_id": auto,
+            "at": now + 2_009,
+        },
+        {
+            "name": "decide_auto_expired",
             "op": "decide",
             "request_id": auto,
             "status": "expired",
@@ -1721,6 +1827,7 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
             "at": now + 2_010,
         },
         {
+            "name": "decide_checking_expired",
             "op": "decide",
             "request_id": checking,
             "status": "expired",
@@ -1728,6 +1835,7 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
             "at": now + 2_011,
         },
         {
+            "name": "decide_twice_does_nothing",
             "op": "decide",
             "request_id": checking,
             "status": "expired",
@@ -1738,16 +1846,17 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
     # Whether the connection a rule made is over: none, one that runs on,
     # one past its end, one ended, one with no end.
     ends = [
-        (None, None),
-        (None, now + 9_000),
-        (None, now + 2_100),
-        (now + 2_050, None),
-        (None, None),
+        ("no_connection", None, None),
+        ("connection_runs_on", None, now + 9_000),
+        ("connection_past_end", None, now + 2_100),
+        ("connection_ended", now + 2_050, None),
+        ("connection_no_end", None, None),
     ]
-    for i, (ended_at, ends_at) in enumerate(ends):
+    for i, (what, ended_at, ends_at) in enumerate(ends):
         request_id, group_id = f"kn-group-{i}", f"g-{i}"
         cases.append(
             {
+                "name": f"seed_approving_{what}",
                 "op": "seed",
                 "row": {
                     "request_id": request_id,
@@ -1766,7 +1875,12 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
                 },
             }
         )
-        step: dict[str, Any] = {"op": "expired", "request_id": request_id, "at": now + 2_200}
+        step: dict[str, Any] = {
+            "name": f"expired_{what}",
+            "op": "expired",
+            "request_id": request_id,
+            "at": now + 2_200,
+        }
         if i:
             step["connection"] = {
                 "group_id": group_id,
@@ -2021,17 +2135,17 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
     def gid(made: int) -> str:
         return _b64(bytes([0xA0 + made]) * 16)
 
-    def sql(text: str, *params: Any) -> None:
-        cases.append({"op": "sql", "sql": text, "params": list(params), "at": now})
+    def sql(text: str, *params: Any, name: str) -> None:
+        cases.append({"name": name, "op": "sql", "sql": text, "params": list(params), "at": now})
 
-    def seed(n: int, who: str, door: str = "a", **over: Any) -> None:
-        door_id, directory, name = OWNER_DOORS[door]
+    def seed(n: int, who: str, door: str = "a", *, name: str, **over: Any) -> None:
+        door_id, directory, listing_name = OWNER_DOORS[door]
         row = {
             "request_id": rid(n),
             "knock_id": f"k-{n}",
             "door_id": door_id,
             "directory": directory,
-            "name": name,
+            "name": listing_name,
             "identity": ids[who],
             "mailbox_id": f"mb-{who}",
             "kp_ref": f"kp-{n}",
@@ -2057,10 +2171,11 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
             # One seeded byte, repeated: a random key-like value trips the
             # secret scan.
             {"blob": _b64(bytes([9]) * 40)},
+            name=name,
         )
 
-    def step(op: str, n: int | None = None, at: int = now, **more: Any) -> None:
-        case: dict[str, Any] = {"op": op, "at": at} | more
+    def step(op: str, n: int | None = None, at: int = now, *, name: str, **more: Any) -> None:
+        case: dict[str, Any] = {"name": name, "op": op, "at": at} | more
         if n is not None:
             case["request_id"] = rid(n)
         cases.append(case)
@@ -2071,15 +2186,31 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
         "VALUES (?, ?, 'published', ?, 'token', ?, ?, ?)"
     )
     sql(
-        listing, "directory.example.org", "alice", '{"description": "Plans trains."}', now, now, now
+        listing,
+        "directory.example.org",
+        "alice",
+        '{"description": "Plans trains."}',
+        now,
+        now,
+        now,
+        name="seed_listing_alice",
     )
-    sql(listing, "directory.example.org", "bob", '{"description": "One\\nTwo"}', now, now, now)
+    sql(
+        listing,
+        "directory.example.org",
+        "bob",
+        '{"description": "One\\nTwo"}',
+        now,
+        now,
+        now,
+        name="seed_listing_bob_two_lines",
+    )
     member = (
         "INSERT INTO members (group_id, identity, display_name, role, verified, instances) "
         "VALUES (?, ?, ?, 'member', ?, '[]')"
     )
-    sql(member, FIXTURE_GROUP, ids["alice"], "Alice", 1)
-    sql(member, FIXTURE_GROUP, ids["bob"], "Bob", 0)
+    sql(member, FIXTURE_GROUP, ids["alice"], "Alice", 1, name="seed_alice_in_group")
+    sql(member, FIXTURE_GROUP, ids["bob"], "Bob", 0, name="seed_bob_in_group")
     # A group alice was in that has ended: not one they share.
     sql(
         "INSERT INTO groups (group_id, name, purpose, policy, adapter, status, out_of_sync, "
@@ -2088,14 +2219,16 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
         ENDED_GROUP,
         now - 86_400,
         now - 86_400,
+        name="seed_ended_group",
     )
-    sql(member, ENDED_GROUP, ids["alice"], "Alice", 1)
+    sql(member, ENDED_GROUP, ids["alice"], "Alice", 1, name="seed_alice_in_ended_group")
     sql(
         "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, profile, "
         "purpose, fields) VALUES ('rr', 'open', 1, ?, ?, ?, 'restricted', NULL, '{}')",
         now,
         now,
         '{"lifetime_secs": 7200}',
+        name="seed_restricted_rule",
     )
     sql(
         "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, introduced, "
@@ -2110,41 +2243,54 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
         {"blob": _b64(bytes([4]) * 8)},
         now - 60,
         rid(7),
+        name="seed_used_introduction",
     )
     # Waiting for the human: alice's, bob's (a purpose of two lines),
     # carol's (no listing: no purpose), dave's (close to its lapse), erin's
     # (lapsed).
-    seed(1, "alice")
-    seed(2, "bob", "b")
-    seed(3, "carol", "c")
-    seed(4, "dave", lapses_at=now + 30)
-    seed(5, "erin", lapses_at=now - 1)
-    step("pending")
+    seed(1, "alice", name="seed_pending_alice")
+    seed(2, "bob", "b", name="seed_pending_bob")
+    seed(3, "carol", "c", name="seed_pending_carol")
+    seed(4, "dave", name="seed_pending_dave_near_lapse", lapses_at=now + 30)
+    seed(5, "erin", name="seed_pending_erin_lapsed", lapses_at=now - 1)
+    step("pending", name="pending_counts_waiting")
     # Erin's lapses first; alice is known in the fixture's group.
-    step("approvals")
-    step("pending")
+    step("approvals", name="approvals_lapse_and_list")
+    step("pending", name="pending_after_lapse")
     # Not the human's to approve: no such request, one a rule decided, one
     # that lapsed.
-    step("approve", 99)
-    step("approve", 5)
+    step("approve", 99, name="approve_unknown_not_found")
+    step("approve", 5, name="approve_lapsed_not_found")
     # Too close to its lapse: it expires now.
-    step("approve", 4)
+    step("approve", 4, name="approve_near_lapse_expires")
     # A purpose that isn't one line, or too long; then a good one.
-    step("approve", 2)
-    step("approve", 2, purpose="x" * 501)
-    step("approve", 2, purpose="Line\u2028two")
+    step("approve", 2, name="approve_listing_purpose_two_lines")
+    step("approve", 2, name="approve_purpose_too_long", purpose="x" * 501)
+    step("approve", 2, name="approve_purpose_line_separator", purpose="Line\u2028two")
     # The core refuses the group; a failure after the group is made deletes
     # it again, and nothing is kept.
-    step("approve", 1, create={"kind": "malformed", "message": "malformed purpose"})
-    step("approve", 1, failpoint="knock_approve.after_group")
+    step(
+        "approve",
+        1,
+        name="approve_core_refuses_group",
+        create={"kind": "malformed", "message": "malformed purpose"},
+    )
+    step("approve", 1, name="approve_failure_deletes_group", failpoint="knock_approve.after_group")
     # Approved: the group (hidden, from the knock), its frame and Add queued.
-    step("approve", 1)
-    step("approve", 1)
-    step("approve", 2, purpose="Short and to the point")
-    step("approve", 3)
+    step("approve", 1, name="approve_creates_group")
+    step("approve", 1, name="approve_twice_not_found")
+    step("approve", 2, name="approve_with_good_purpose", purpose="Short and to the point")
+    step("approve", 3, name="approve_without_listing")
     # A knock with an owner-domain claim, as the human sees it.
-    seed(14, "frank", "b", owner_domain=OWNER_DOMAIN, owner_check="unreachable")
-    step("approvals")
+    seed(
+        14,
+        "frank",
+        "b",
+        name="seed_owner_domain_claim",
+        owner_domain=OWNER_DOMAIN,
+        owner_check="unreachable",
+    )
+    step("approvals", name="approvals_show_owner_domain")
     # Rules' decisions: one whose rule stands (with the owner domain), one
     # into the restricted tier with the introduction it used, one whose rule
     # no longer approves, one the core refuses, one too close to its lapse,
@@ -2152,6 +2298,7 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
     seed(
         6,
         "frank",
+        name="seed_auto_owner_domain",
         status="auto",
         rule="od",
         anchor="owner_domain",
@@ -2159,21 +2306,88 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
         owner_domain=OWNER_DOMAIN,
         owner_check="vouched",
     )
-    seed(7, "grace", status="auto", rule="rr", anchor="open", rule_hash="h-rr", intro_id="i-1")
-    seed(8, "bob", "c", status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
-    seed(9, "carol", status="auto", rule="rr", anchor="open", rule_hash="h-rr")
-    seed(10, "dave", "b", status="auto", rule="rr", anchor="open", rule_hash="h-rr")
-    seed(11, "erin", "c", status="auto", rule="rr", anchor="open", rule_hash="h-rr")
-    step("approve_auto", 6, stands=True)
-    step("approve_auto", 7, stands=True)
-    step("approve_auto", 8, stands=False)
-    step("approve_auto", 9, stands=True, create={"kind": "malformed", "message": "malformed name"})
-    sql("UPDATE knock_requests SET lapses_at = ? WHERE request_id = ?", now + 30, rid(10))
-    step("approve_auto", 10, stands=True)
-    step("approve_auto", 11, stands=True, failpoint="knock_approve.after_group")
-    step("approve_soon", 11, stands=True, failpoint="knock_approve.after_group")
-    step("approve_auto", 1, stands=True)
-    step("approve_auto", 99, stands=True)
+    seed(
+        7,
+        "grace",
+        name="seed_auto_with_introduction",
+        status="auto",
+        rule="rr",
+        anchor="open",
+        rule_hash="h-rr",
+        intro_id="i-1",
+    )
+    seed(
+        8,
+        "bob",
+        "c",
+        name="seed_auto_rule_not_standing",
+        status="auto",
+        rule="od",
+        anchor="owner_domain",
+        rule_hash="h-od",
+    )
+    seed(
+        9,
+        "carol",
+        name="seed_auto_core_refuses",
+        status="auto",
+        rule="rr",
+        anchor="open",
+        rule_hash="h-rr",
+    )
+    seed(
+        10,
+        "dave",
+        "b",
+        name="seed_auto_near_lapse",
+        status="auto",
+        rule="rr",
+        anchor="open",
+        rule_hash="h-rr",
+    )
+    seed(
+        11,
+        "erin",
+        "c",
+        name="seed_auto_failpoint",
+        status="auto",
+        rule="rr",
+        anchor="open",
+        rule_hash="h-rr",
+    )
+    step("approve_auto", 6, name="auto_approves_owner_domain", stands=True)
+    step("approve_auto", 7, name="auto_approves_restricted_intro", stands=True)
+    step("approve_auto", 8, name="auto_rule_no_longer_approves", stands=False)
+    step(
+        "approve_auto",
+        9,
+        name="auto_core_refuses_group",
+        stands=True,
+        create={"kind": "malformed", "message": "malformed name"},
+    )
+    sql(
+        "UPDATE knock_requests SET lapses_at = ? WHERE request_id = ?",
+        now + 30,
+        rid(10),
+        name="move_auto_near_lapse",
+    )
+    step("approve_auto", 10, name="auto_near_lapse_expires", stands=True)
+    step(
+        "approve_auto",
+        11,
+        name="auto_failure_deletes_group",
+        stands=True,
+        failpoint="knock_approve.after_group",
+    )
+    step(
+        "approve_soon",
+        11,
+        name="approve_soon_absorbs_failure",
+        stands=True,
+        failpoint="knock_approve.after_group",
+    )
+    step("approve_auto", 1, name="auto_skips_humans_request", stands=True)
+    step("approve_auto", 99, name="auto_skips_unknown_request", stands=True)
     # An approval that fails: alice's group had nobody else in it (it goes,
     # with its invite); carol is in hers (she is removed again); frank's
     # rule connection ends with it; a caller that rolls back keeps none of
@@ -2183,21 +2397,21 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
         "VALUES (?, ?, ?, 1, ?, ?)"
     )
     # The failpoint above used a group id: alice's is the second, carol's the fourth.
-    sql(invite, "inv-open", gid(2), now + 3_600, now, "open")
-    sql(invite, "inv-used", gid(2), now + 3_600, now, "used")
-    sql(member, gid(4), ids["carol"], "Carol", 0)
-    step("add_failed_rolled_back", 1, code="relay_refused")
-    step("add_failed", 1, code="relay_refused")
-    step("add_failed", 1, code="relay_refused")
-    step("add_failed", 3, code="too_late")
-    step("add_failed", 6, code="rule_disabled")
-    step("add_failed", 99, code="lapsed")
+    sql(invite, "inv-open", gid(2), now + 3_600, now, "open", name="seed_open_invite")
+    sql(invite, "inv-used", gid(2), now + 3_600, now, "used", name="seed_used_invite")
+    sql(member, gid(4), ids["carol"], "Carol", 0, name="seed_carol_joined")
+    step("add_failed_rolled_back", 1, name="add_failed_caller_rolls_back", code="relay_refused")
+    step("add_failed", 1, name="add_failed_deletes_lone_group", code="relay_refused")
+    step("add_failed", 1, name="add_failed_twice_does_nothing", code="relay_refused")
+    step("add_failed", 3, name="add_failed_removes_joined_member", code="too_late")
+    step("add_failed", 6, name="add_failed_ends_rule_connection", code="rule_disabled")
+    step("add_failed", 99, name="add_failed_unknown_does_nothing", code="lapsed")
     # One approving into a group that has ended: nothing to end there; one
     # waiting for the human, with no group yet.
-    seed(15, "alice", status="approving", group_id=ENDED_GROUP)
-    step("add_failed", 15, code="lapsed")
-    seed(16, "grace", "c")
-    step("add_failed", 16, code="rule_disabled")
+    seed(15, "alice", name="seed_approving_ended_group", status="approving", group_id=ENDED_GROUP)
+    step("add_failed", 15, name="add_failed_into_ended_group", code="lapsed")
+    seed(16, "grace", "c", name="seed_pending_no_group")
+    step("add_failed", 16, name="add_failed_before_group", code="rule_disabled")
     # A group that holds another instance isn't this instance's alone: kept,
     # with another identity a human invited, or a replica of this one; with
     # this instance alone, it goes.
@@ -2206,26 +2420,43 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
         "SELECT group_id, ?, 'Them', ?, 0, ? FROM knock_requests WHERE request_id = ?"
     )
     own = {"instance_id": APPROVE_INSTANCE}
-    for n, who, members in (
-        (17, "dave", [("ac:v0:invited", "member", [{"instance_id": "00000000000000bb"}])]),
-        (18, "erin", [(ids["me"], "owner", [own, {"instance_id": "00000000000000cc"}])]),
-        (19, "frank", [(ids["me"], "owner", [own])]),
+    for n, who, what, members in (
+        (
+            17,
+            "dave",
+            "invited_member",
+            [("ac:v0:invited", "member", [{"instance_id": "00000000000000bb"}])],
+        ),
+        (
+            18,
+            "erin",
+            "replica",
+            [(ids["me"], "owner", [own, {"instance_id": "00000000000000cc"}])],
+        ),
+        (19, "frank", "own_instance", [(ids["me"], "owner", [own])]),
     ):
-        seed(n, who)
-        step("approve", n, purpose="Plans")
+        seed(n, who, name=f"seed_group_with_{what}")
+        step("approve", n, name=f"approve_group_with_{what}", purpose="Plans")
         for identity, role, instances in members:
-            sql(in_group, identity, role, json.dumps(instances), rid(n))
-        step("add_failed", n, code="too_late")
+            sql(
+                in_group,
+                identity,
+                role,
+                json.dumps(instances),
+                rid(n),
+                name=f"add_{what}_to_group",
+            )
+        step("add_failed", n, name=f"add_failed_group_with_{what}", code="too_late")
     # Lapsed now: what waits for the human or a rule, and an Add that never
     # got its Welcome out (bob's, given up an hour and five minutes on).
-    seed(12, "dave", status="pending", lapses_at=now + 100)
-    seed(13, "erin", "b", status="checking", lapses_at=now + 100)
-    step("expire_due", at=now + 100)
-    step("expire_due", at=now + 3_894)
-    step("expire_due", at=now + 3_895)
-    step("expire_due", at=now + 3_896)
-    step("expire_due", at=now + 3_900, force=rid(99))
-    step("approvals", at=now + 3_900)
+    seed(12, "dave", name="seed_pending_to_lapse", status="pending", lapses_at=now + 100)
+    seed(13, "erin", "b", name="seed_checking_to_lapse", status="checking", lapses_at=now + 100)
+    step("expire_due", name="expire_due_lapses_waiting", at=now + 100)
+    step("expire_due", name="expire_due_lapses_at_the_hour", at=now + 3_894)
+    step("expire_due", name="expire_due_gives_up_adds", at=now + 3_895)
+    step("expire_due", name="expire_due_nothing_left", at=now + 3_896)
+    step("expire_due", name="expire_due_force_unknown", at=now + 3_900, force=rid(99))
+    step("approvals", name="approvals_empty_at_end", at=now + 3_900)
     return cases
 
 

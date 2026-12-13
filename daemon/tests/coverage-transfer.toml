@@ -3073,6 +3073,7 @@ status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
     "testdata/runtime-config.json#no file: every default",
+    "testdata/runtime-knock-owner.json#door_waiting_full_dropped",
     "runtime/tests/config_vectors.rs::every_case_matches_the_python",
 ]
 candidates = [
@@ -3368,6 +3369,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#rule_approves_unallowed_claim",
     "runtime/tests/owner_domain_schedule_vectors.rs::which_domains_are_due_is_the_pythons",
 ]
 candidates = [
@@ -3410,6 +3412,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#add_failed_caller_rolls_back",
     "runtime/tests/knock_approve_vectors.rs::an_approval_failed_in_a_step_rolled_back_tells_nothing",
 ]
 candidates = [
@@ -3425,6 +3428,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#add_failed_group_with_replica",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again",
@@ -3439,6 +3443,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#add_failed_group_with_invited_member",
 ]
 candidates = [
     "core/src/group/knock_tests.rs::a_welcome_from_another_identity_than_the_listing_is_refused",
@@ -3517,6 +3522,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#ledger_full_dropped",
     "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
 ]
 candidates = [
@@ -3556,6 +3562,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#own_knock_dropped",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
@@ -3570,6 +3577,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#add_failed_deletes_lone_group",
 ]
 candidates = [
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
@@ -3584,6 +3592,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#request_id_stored_dropped",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
@@ -3625,6 +3634,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#door_unknown_dropped",
     "runtime/tests/knock_owner_vectors.rs::a_door_gone_meanwhile_is_unknown",
 ]
 candidates = [
@@ -3655,6 +3665,7 @@ covered_by = [
     "testdata/runtime-trust-evaluation.json#per_identity",
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-knock-owner.json#open_door_full_dropped",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
@@ -3729,6 +3740,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#add_failed_removes_joined_member",
 ]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
@@ -4011,6 +4023,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#replay_dropped_by_ledger",
     "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
 ]
 candidates = [
@@ -4150,6 +4163,8 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#tx_failure_rolls_knock_back",
+    "testdata/runtime-knock-owner.json#rolled_back_knock_passes",
     "runtime/tests/knock_owner_vectors.rs::a_store_failure_rolls_the_knock_back",
 ]
 candidates = [
@@ -4189,6 +4204,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#auto_rule_no_longer_approves",
 ]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -4215,6 +4231,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#auto_rule_no_longer_approves",
 ]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -4253,6 +4270,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#auto_core_refuses_group",
 ]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -4267,6 +4285,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#auto_near_lapse_expires",
 ]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -4385,6 +4404,9 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#sender_unopenable_fails",
+    "testdata/runtime-knock-owner.json#sender_kp_reused_fails",
+    "testdata/runtime-knock-owner.json#sender_cut_off_after_two_failures",
     "runtime/src/knocks/owner.rs::a_window_forgets_what_is_a_span_old",
 ]
 candidates = [
@@ -4400,6 +4422,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#sender_kp_reused_fails",
 ]
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_used_key_package",
@@ -4427,6 +4450,7 @@ status = "covered"
 covered_by = [
     "runtime/tests/knock_requests_vectors.rs::knock_requests_answer_and_store_what_the_python_does",
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#expire_due_lapses_waiting",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
@@ -4567,6 +4591,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#add_failed_deletes_lone_group",
 ]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
@@ -4583,6 +4608,7 @@ covered_by = [
     "testdata/runtime-trust-evaluation.json#restricted",
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-knock-approve.json#auto_approves_restricted_intro",
 ]
 candidates = [
     "testdata/knocks.json",
@@ -4621,6 +4647,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#approve_near_lapse_expires",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
@@ -4647,6 +4674,9 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#expire_due_gives_up_adds",
+    "testdata/runtime-knock-approve.json#add_failed_twice_does_nothing",
+    "testdata/runtime-knock-approve.json#add_failed_unknown_does_nothing",
 ]
 candidates = [
     "core/src/knock.rs::knock_welcome_wrap",
@@ -4720,8 +4750,9 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
-    "testdata/runtime-trust-evaluation.json#order",
+    "testdata/runtime-knock-owner.json#rule_approves_with_introduction",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approved_knock_finishes_after_a_restart",
@@ -4903,6 +4934,7 @@ status = "covered"
 covered_by = [
     "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#held_for_human",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
@@ -5011,6 +5043,8 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#door_unknown_dropped",
+    "testdata/runtime-knock-owner.json#sender_unopenable_fails",
     "runtime/tests/knock_owner_vectors.rs::a_door_gone_meanwhile_is_unknown",
 ]
 candidates = [
@@ -5163,6 +5197,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#door_rate_limit_drops_unopened",
     "runtime/src/knocks/owner.rs::a_window_forgets_what_is_a_span_old",
     "runtime/src/knocks/owner.rs::a_full_window_counts_nothing_more",
 ]
@@ -5280,6 +5315,8 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#second_wait_on_listing_dropped",
+    "testdata/runtime-knock-owner.json#door_waiting_full_dropped",
 ]
 candidates = [
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
@@ -5332,6 +5369,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#rules_off_claim_unchecked",
     "runtime/tests/owner_domain_schedule_vectors.rs::which_domains_are_due_is_the_pythons",
 ]
 candidates = [
@@ -5381,6 +5419,7 @@ covered_by = [
     "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-knock-owner.json#rule_capped_human_told",
 ]
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
@@ -5453,6 +5492,8 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#reject_pending",
+    "testdata/runtime-knock-owner.json#reject_again_not_found",
 ]
 candidates = [
     "core/src/policy.rs::a_succession_drops_the_old_owner_from_the_admins_and_nobody_else",
@@ -5589,6 +5630,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#approvals_lapse_and_list",
 ]
 candidates = [
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused",
@@ -5822,8 +5864,10 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "testdata/runtime-knock-owner.json#held_for_human",
     "runtime/tests/knock_owner_vectors.rs::a_verified_knock_reads_as_the_core_has_it",
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#approvals_lapse_and_list",
 ]
 candidates = [
     "core/src/vectors.rs::knock_vectors",
@@ -5958,6 +6002,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-knock-approve.json#auto_rule_no_longer_approves",
     "testdata/runtime-trust-service.json#disable_and_remove",
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
 ]
