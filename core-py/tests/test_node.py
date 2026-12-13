@@ -153,6 +153,9 @@ def _refused_relay_url(tmp_path: Path, url: str, *, from_environ: bool = False) 
         "_wss://agent:{secret}@relay.example.org/v0 ",
         "wss:/agent:{secret}@relay.example.org/v0",
         "wss://agent:{secret}@relay.example.org/v0?token=it's ",
+        "relay.example.org/v0?token={secret} ",
+        "wss:/relay.example.org/v0?token={secret} ",
+        "relay.example.org/{secret} ",
     ],
 )
 @pytest.mark.parametrize("from_environ", [False, True])
@@ -161,12 +164,41 @@ def test_a_refused_url_is_redacted_whatever_surrounds_it(
 ) -> None:
     """The error's text isn't parsed for URLs: the config's own value is
     found in it, so a leading space, a control character, a character before
-    the scheme, a missing slash or a quote inside it changes nothing, from
-    the tables or from the environment."""
+    the scheme, a missing slash, a missing scheme or a quote inside it
+    changes nothing, from the tables or from the environment."""
     secret = "pw-" + "x" * 8
     text = _refused_relay_url(tmp_path, url.format(secret=secret), from_environ=from_environ)
     for kept_out in (secret, "agent", "relay.example.org/v0"):
         assert kept_out not in text, text
+
+
+@pytest.mark.parametrize(
+    ("tables", "refusal"),
+    [
+        (
+            {"webhook": {"callback_url": "ftp://hooks.example.org/{secret}?token={secret}"}},
+            "webhook",
+        ),
+        ({"webhook": {"callback_url": "hooks.example.org/{secret} "}}, "webhook"),
+        ({"a2a": {"local_agent_url": "ftp://localhost/{secret}"}}, "local_agent_url"),
+        ({"a2a": {"local_agent_url": "https://agent.example.org/{secret}"}}, "local_agent_url"),
+    ],
+)
+def test_every_url_key_is_redacted(
+    tmp_path: Path, tables: dict[str, dict[str, str]], refusal: str
+) -> None:
+    """The webhook's and the local agent's URLs are redacted as the relay's
+    is, whatever they hold."""
+    secret = "pw-" + "x" * 8
+    with pytest.raises(ValueError, match=refusal) as refused:
+        ac.Node.open(
+            json.dumps(tables).replace("{secret}", secret),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+    assert secret not in str(refused.value), str(refused.value)
 
 
 @pytest.mark.parametrize("inside", ["", "/", "?", "#", "'", " ", '"', "'\\\"", "@"])

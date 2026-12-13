@@ -69,39 +69,55 @@ fn open_error(e: &NodeError) -> PyErr {
     }
 }
 
-/// `text` with each of the config's URL-like values shown as the
-/// transport's `Debug` shows a URL ([`url_origin`]): its scheme and host
-/// when it is well formed and has no `@` after the scheme, else
-/// `<redacted>` or `<not a URL>`. A config error quotes the value it
-/// refused (as Python's `repr` does, [`py_repr`]), and a relay, webhook or
-/// directory URL may carry a password (`user:pass@`) or a token in its
-/// query. The message is never parsed: every string in the tables and the
-/// environment that holds `://` or `@` is replaced wherever it appears,
-/// quoted or not, longest first.
+/// `text` with each of the config's URL values shown as the transport's
+/// `Debug` shows a URL ([`url_origin`]): its scheme and host when it is
+/// well formed and has no `@` after the scheme, else `<redacted>` or
+/// `<not a URL>`. A config error quotes the value it refused (as Python's
+/// `repr` does, [`py_repr`]), and a relay, webhook, agent or directory URL
+/// may carry a password (`user:pass@`) or a token in its path or query,
+/// even when it is too malformed to look like a URL. The message is never
+/// parsed. Each value is replaced wherever it appears, quoted, and bare
+/// unless it is a plain word, longest first. The values replaced are:
+/// - every value of a URL key in the tables (`url`, or a key ending in
+///   `_url`, at any depth);
+/// - every value of an environment variable ending in `_URL`;
+/// - any other string in either that holds `://`, `@`, `?` or `#`.
 fn redact_urls(
     text: &str,
     tables: &Map<String, Value>,
     environ: &BTreeMap<String, String>,
 ) -> String {
-    fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    fn url_like(v: &str) -> bool {
+        v.contains("://") || v.contains(['@', '?', '#'])
+    }
+    fn strings<'a>(key: &str, value: &'a Value, out: &mut Vec<&'a str>) {
         match value {
-            Value::String(s) => out.push(s),
-            Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
-            Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+            Value::String(s) if key == "url" || key.ends_with("_url") || url_like(s) => {
+                out.push(s);
+            }
+            Value::Array(items) => items.iter().for_each(|v| strings(key, v, out)),
+            Value::Object(map) => map.iter().for_each(|(k, v)| strings(k, v, out)),
             _ => {}
         }
     }
     let mut values = Vec::new();
-    tables.values().for_each(|v| strings(v, &mut values));
-    values.extend(environ.values().map(String::as_str));
-    values.retain(|v| v.contains("://") || v.contains('@'));
+    tables.iter().for_each(|(k, v)| strings(k, v, &mut values));
+    values.extend(
+        environ
+            .iter()
+            .filter(|(k, v)| k.ends_with("_URL") || url_like(v))
+            .map(|(_, v)| v.as_str()),
+    );
+    values.retain(|v| !v.is_empty());
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     values.dedup();
     let mut out = text.to_owned();
     for value in values {
         let shown = url_origin(value);
         out = out.replace(&py_repr(value), &py_repr(&shown));
-        out = out.replace(value, &shown);
+        if value.contains(|c: char| !c.is_alphanumeric()) {
+            out = out.replace(value, &shown);
+        }
     }
     out
 }
