@@ -141,12 +141,18 @@ fn unix(at: f64) -> SystemTime {
 /// How a revocation's failure reads to the pass: the relay's answer by its
 /// code, as the Python's `RelayError`; what never reached the relay (a `ts`
 /// that couldn't be stored, a request that couldn't be signed: the
-/// Python's store error and `CoreError`) a failure that fails the pass, to
-/// be tried again, never a code the pass would take as revoked.
+/// Python's store error and `CoreError`; a link that was down, a request
+/// still pending, which the REST client doesn't answer today) a failure
+/// that fails the pass, to be tried again, never a code the pass would
+/// take as revoked.
 fn revoke_failure(e: RelayError) -> RevokeFailure {
     match e {
-        RelayError::TsNotKept(why) | RelayError::NotSigned(why) => RevokeFailure::Other(why),
-        e => RevokeFailure::Relay(e.code().to_owned()),
+        RelayError::TsNotKept(why)
+        | RelayError::NotSigned(why)
+        | RelayError::NotConnected(why)
+        | RelayError::Pending(why) => RevokeFailure::Other(why),
+        // The relay's own answer, by its code.
+        RelayError::Refused { code, .. } => RevokeFailure::Relay(code),
     }
 }
 
@@ -463,6 +469,8 @@ mod tests {
         for local in [
             RelayError::TsNotKept("disk full".into()),
             RelayError::NotSigned("bad host".into()),
+            RelayError::NotConnected("down".into()),
+            RelayError::Pending("m-1".into()),
         ] {
             assert!(matches!(revoke_failure(local), RevokeFailure::Other(_)));
         }
@@ -474,10 +482,6 @@ mod tests {
                 retry_after: None,
             }),
             RevokeFailure::Relay("invite_not_open".into())
-        );
-        assert_eq!(
-            revoke_failure(RelayError::NotConnected("down".into())),
-            RevokeFailure::Relay("not_connected".into())
         );
     }
 
