@@ -7316,7 +7316,7 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_the_opt_in_transcript_is_kept_encrypted",
     "runtime/tests/store_savepoints.rs::a_transcript_entry_is_all_or_nothing",
 ]
-note = "The store's transcript is ported; the node's transcribe (the effects' host, N3b) is still a seam. When it lands, a test that a group's message is transcribed only once its transcript setting is on."
+note = "The store's transcript is ported; the node's transcribe (the effects' host) is still a seam. When it lands, a test that a group's message is transcribed only once its transcript setting is on."
 
 ["test_policy.py::test_verification_gate"]
 area = "policy"
