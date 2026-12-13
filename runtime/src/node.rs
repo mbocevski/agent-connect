@@ -139,6 +139,10 @@ pub enum NodeError {
     /// The local API's token files.
     #[error(transparent)]
     Tokens(#[from] TokenError),
+    /// The pinned Agent Card keys file (`a2a.card_keys_file`) can't be used,
+    /// as the Python runtime doesn't start on it.
+    #[error(transparent)]
+    CardKeys(#[from] crate::card_keys::KeysError),
 }
 
 /// A data directory's open databases, and its lock: the lock is released
@@ -263,6 +267,8 @@ pub struct Node<T: Transport, M: Timer> {
     /// Wakes the group timer (`GroupService.wake`).
     group_wake: Arc<tokio::sync::Notify>,
     tokens: Tokens,
+    /// The pinned Agent Card signing keys (`a2a.card_keys_file`).
+    card_keys: crate::card_keys::CardKeys,
     isolation: std::sync::OnceLock<api::Isolation>,
     /// Whether the rules that count for nothing here were told this start
     /// (`rules_inert_told`).
@@ -358,6 +364,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // Before the databases: a refused token file releases the lock as a
         // failed database does.
         let tokens = Tokens::load(dir)?;
+        // Pinned card-signing keys (SPEC §10.5), checked on every received
+        // card; a file the Python can't load stops the start here too.
+        let card_keys = crate::card_keys::CardKeys::load(config.a2a_card_keys_file.as_deref())?;
         let DataDir { mls, daemon } = DataDir::open(dir, keys.as_ref())?;
         // The last `ts` a REST request used, so a restart in the same second
         // never signs the same input again; one that isn't a number is a
@@ -450,6 +459,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             group_wake: Arc::new(tokio::sync::Notify::new()),
             tokens,
+            card_keys,
             isolation: std::sync::OnceLock::new(),
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
             sas: Mutex::new(crate::sas::run::Runs::new()),
@@ -483,6 +493,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The listing manager, once started ([`Node::start_listings`]).
     pub(crate) fn listings(&self) -> Option<&Arc<dyn listing::ListingPort>> {
         self.listings.get()
+    }
+
+    /// The pinned Agent Card signing keys.
+    pub(crate) fn card_keys(&self) -> &crate::card_keys::CardKeys {
+        &self.card_keys
     }
 
     /// The received introductions' rates.

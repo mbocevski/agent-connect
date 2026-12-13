@@ -1,0 +1,5 @@
+{
+  "description": "A received Agent Card's signatures as the Python runtime checks them (agentconnect.a2a_adapter.cards.load_jwks and signature_status, a2a.utils.signing's verifier, PyJWT): JWKS documents and the keys the loader keeps with their algorithms (or what it raises), and cards signed with keys from the seed, each with its status and problem under a keyset, and the Rust runtime's answer where it deliberately differs. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/agent_card_sig.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/agent_card_sig_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

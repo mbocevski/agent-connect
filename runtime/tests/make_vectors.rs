@@ -127,7 +127,7 @@ impl Making for Runtime<'_> {
     fn card_changed(&self, _: &str, _: &Map<String, Value>) -> bool {
         self.a["card_changed"].as_bool().unwrap()
     }
-    fn card_problem(&self, _: &Map<String, Value>) -> String {
+    fn card_problem(&self, _: &Map<String, Value>, _: &[u8]) -> String {
         self.a["card_problem"].as_str().unwrap().into()
     }
     fn floor_ignores(&self, epoch: u64, identity: &str, _: &str, _: &Map<String, Value>) -> bool {

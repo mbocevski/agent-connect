@@ -98,6 +98,21 @@ pub(super) fn max_turns(tx: &dyn Tx, group: &GroupRow) -> u64 {
 }
 
 /// The delivery decision's host over a message's transaction.
+/// A received card's problem under `keys`, from the message's text: its
+/// `body` read in order ([`crate::pyjson`]), parsed as the A2A types parse
+/// it, and its signatures checked.
+fn card_problem(keys: &crate::card_keys::CardKeys, plaintext: &[u8]) -> &'static str {
+    let inner = crate::pyjson::loads(plaintext, crate::limits::MAX_PAYLOAD_DEPTH).ok();
+    let card = inner
+        .as_ref()
+        .and_then(|inner| inner.get("body"))
+        .and_then(crate::agent_card::parse_card);
+    match card {
+        Some(card) => crate::card_keys::problem(keys, &card),
+        None => "malformed",
+    }
+}
+
 pub(super) struct Deciding<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
     group: GroupRow,
@@ -469,14 +484,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         self.or_strict(true, |tx| self.card_changed_in(tx, identity, body))
     }
 
-    /// A card's parsing and its pinned keys' signatures aren't ported: a
-    /// card is never let through unchecked.
-    fn card_problem(&self, inner: &Map<String, Value>) -> String {
-        if inner.get("kind").and_then(Value::as_str) == Some("a2a.agent_card") {
-            "card_unchecked".into()
-        } else {
-            String::new()
+    /// `_card_problem`: a card the A2A types can't read is `malformed` (its
+    /// signatures couldn't be checked, so it is never let through
+    /// unchecked); one whose signatures fail against a pinned key is
+    /// `bad_signature` (SPEC §10.5). The card is read as received, its
+    /// keys in their order.
+    fn card_problem(&self, inner: &Map<String, Value>, plaintext: &[u8]) -> String {
+        if inner.get("kind").and_then(Value::as_str) != Some("a2a.agent_card") {
+            return String::new();
         }
+        card_problem(self.t.node.card_keys(), plaintext).into()
     }
 
     /// Judging a grant on its epoch's facts is the floor register's.
@@ -1501,7 +1518,7 @@ mod tests {
     /// An Agent Card is never let through unchecked; whether it changed is
     /// read against the card kept, as values.
     #[tokio::test]
-    async fn an_agent_card_is_dropped_unchecked_and_compared_with_the_one_kept() {
+    async fn an_agent_card_is_compared_with_the_one_kept() {
         let (_dir, node, group) = node();
         let card = json!({"name": "Peer", "description": "d", "version": "1"});
         let inner = inner_of("a2a.agent_card", &card);
@@ -1515,19 +1532,88 @@ mod tests {
         assert!(!changed(&node), "the same card");
         assert!(!decided(&node, &group, |d| d
             .card_changed(PEER, message().as_object().unwrap())));
+        // No keys pinned: a card that parses has no problem.
+        let text = serde_json::to_vec(&inner).unwrap();
+        assert_eq!(decided(&node, &group, |d| d.card_problem(&map, &text)), "");
+        // A body the A2A types can't read is malformed.
+        let unread = inner_of("a2a.agent_card", &json!({"capabilities": ["streaming"]}));
+        let unread_text = serde_json::to_vec(&unread).unwrap();
+        let unread_map = unread.as_object().unwrap().clone();
         assert_eq!(
-            decided(&node, &group, |d| d.card_problem(&map)),
-            "card_unchecked"
+            decided(&node, &group, |d| d.card_problem(&unread_map, &unread_text)),
+            "malformed"
         );
-        receive(&node, &group, "card-1", &event_of(&inner, false), true)
+    }
+
+    /// A card signed with a pinned key (`a2a.card_keys_file`) is delivered;
+    /// the same card changed after it was signed is dropped as
+    /// `bad_signature`, with its audit row; an unsigned one isn't checked.
+    #[tokio::test]
+    async fn a_card_signed_with_a_pinned_key_is_delivered_and_a_bad_one_dropped() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+        let seed: [u8; 32] = agentconnect_core::Rng::for_test("card-key")
+            .array()
+            .unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let b64 = agentconnect_core::encoding::b64;
+        let jwks = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k1",
+            "x": b64(key.public_key().as_ref())}]});
+        let keys_dir = tempfile::tempdir().unwrap();
+        let keys_file = keys_dir.path().join("card-keys.json");
+        std::fs::write(&keys_file, jwks.to_string()).unwrap();
+        let clock = Arc::new(crate::platform::FakeClock::new(
+            std::time::Duration::from_hours(482_136),
+        ));
+        let (_dir, node, group) = crate::node::test_support::node_configured(
+            clock,
+            Arc::new(crate::platform::TokioTimer),
+            |cfg| cfg.a2a_card_keys_file = Some(keys_file.clone()),
+        );
+        let card = json!({"name": "Peer", "description": "d", "version": "1"});
+        let canonical =
+            crate::agent_card::parse_card(&pyjson::loads(card.to_string().as_bytes(), 16).unwrap())
+                .unwrap()
+                .canonical()
+                .unwrap();
+        let protected = b64(br#"{"alg":"EdDSA","kid":"k1"}"#);
+        let input = format!("{protected}.{}", b64(canonical.as_bytes()));
+        let sig = b64(key.sign(input.as_bytes()).as_ref());
+        let signed = |description: &str| {
+            json!({"name": "Peer", "description": description, "version": "1",
+                "signatures": [{"protected": protected, "signature": sig}]})
+        };
+        let problem = |body: &Value| {
+            let inner = inner_of("a2a.agent_card", body);
+            let text = serde_json::to_vec(&inner).unwrap();
+            decided(&node, &group, |d| {
+                d.card_problem(inner.as_object().unwrap(), &text)
+            })
+        };
+        assert_eq!(problem(&signed("d")), "", "verified");
+        assert_eq!(problem(&signed("changed")), "bad_signature");
+        assert_eq!(problem(&card), "", "unsigned");
+        let bad = inner_of("a2a.agent_card", &signed("changed"));
+        receive(&node, &group, "card-bad", &event_of(&bad, false), true)
             .await
             .unwrap();
         assert_eq!(
             one(
                 &node,
-                "SELECT decision, reason FROM audit WHERE msg_id = 'card-1'"
+                "SELECT decision, reason FROM audit WHERE msg_id = 'card-bad'"
             ),
-            ["drop", "card_unchecked"].map(|s| SqlValue::Text(s.into()))
+            ["drop", "bad_signature"].map(|s| SqlValue::Text(s.into()))
+        );
+        let good = inner_of("a2a.agent_card", &signed("d"));
+        receive(&node, &group, "card-good", &event_of(&good, false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            query(
+                &node,
+                "SELECT reason FROM audit WHERE msg_id = 'card-good' AND decision = 'drop'"
+            ),
+            Vec::<Vec<SqlValue>>::new(),
+            "not dropped"
         );
     }
 

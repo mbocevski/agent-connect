@@ -58,6 +58,8 @@ pub mod agent_card;
 pub mod approvals;
 pub mod backoff;
 pub mod budget;
+#[cfg(feature = "native")]
+pub mod card_keys;
 pub mod commit;
 pub mod config;
 #[cfg(feature = "native")]

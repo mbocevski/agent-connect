@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 agentconnect-core = { path = "core", default-features = false }
 agentconnect-runtime = { path = "runtime", default-features = false }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 base64ct = { version = "1.8.3", features = ["alloc"] }

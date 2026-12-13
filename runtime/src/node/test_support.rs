@@ -40,6 +40,24 @@ pub(crate) fn node_on_keys<M: crate::platform::Timer + 'static>(
     timer: Arc<M>,
     keys: Arc<dyn KeyStore>,
 ) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
+    node_set_up(clock, timer, keys, |_| {})
+}
+
+/// [`node_on`] with its config changed by `configure` before it opens.
+pub(crate) fn node_configured<M: crate::platform::Timer + 'static>(
+    clock: Arc<FakeClock>,
+    timer: Arc<M>,
+    configure: impl FnOnce(&mut Config),
+) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
+    node_set_up(clock, timer, Arc::new(MemoryKeyStore::new()), configure)
+}
+
+fn node_set_up<M: crate::platform::Timer + 'static>(
+    clock: Arc<FakeClock>,
+    timer: Arc<M>,
+    keys: Arc<dyn KeyStore>,
+    configure: impl FnOnce(&mut Config),
+) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
     let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
     let expected: Value =
         serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
@@ -63,6 +81,7 @@ pub(crate) fn node_on_keys<M: crate::platform::Timer + 'static>(
     cfg.data_dir = dir.path().to_owned();
     cfg.relay_url = "ws://127.0.0.1:9".into();
     cfg.relay_host = "relay.test".into();
+    configure(&mut cfg);
     let clock: Arc<dyn Clock> = clock;
     let node = Node::open(
         &cfg,
