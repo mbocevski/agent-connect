@@ -8621,14 +8621,16 @@ note = ""
 ["test_restricted_profile.py::test_a_tier_groups_loop_guard_is_its_profiles"]
 area = "restricted_profile"
 reaches = "uses _max_turns from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/decide.rs::the_loop_guard_limit_is_the_group_policy_within_a_tier_profile",
+]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "harness/tests/test_instance_hint.py::test_the_loop_guard_holds_for_hinted_replies",
 ]
-note = "A tier group's loop guard is the smaller of its policy's max_agent_turns and its profile's. The node's max_turns is a fail-closed placeholder (0) until the effects read the policy (N3b); add the tier's minimum with it."
+note = ""
 
 ["test_restricted_profile.py::test_a_tier_groups_settings_are_clamped_to_its_profile"]
 area = "restricted_profile"
