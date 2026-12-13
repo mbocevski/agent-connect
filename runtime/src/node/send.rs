@@ -622,10 +622,18 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
             failure: RefCell::new(None),
         };
         let queued = send::queue_message(&sender, m);
-        if let Some(port) = sender.seam.get() {
+        sender.answer(queued)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
+    /// What queueing answered, unless a seam was hit or a question met a
+    /// store failure on the way: then that, whatever it answered.
+    fn answer(self, queued: Result<(String, &'static str), QueueError>) -> Result<Queued, Failure> {
+        if let Some(port) = self.seam.get() {
             return Err(not_ported(port));
         }
-        if let Some(failure) = sender.failure.into_inner() {
+        if let Some(failure) = self.failure.into_inner() {
             return Err(failure);
         }
         match queued {
@@ -656,7 +664,7 @@ mod tests {
     use super::*;
     use crate::inbound::Kind;
     use crate::node::test_support::{Native, node, query};
-    use crate::platform::{SqlValue, Storage as _};
+    use crate::platform::{NativeTransport, SqlValue, Storage as _, TokioTimer};
 
     fn control(group_id: &str, kind: &str, body: &Value) -> Message {
         Message {
@@ -1186,6 +1194,123 @@ mod tests {
             .queue_message(&agents(&group, "a2a.message", &text()))
             .unwrap_err();
         assert_eq!(failed.kind, Kind::Transient);
+    }
+
+    fn sender<'b, 'a>(
+        t: &'b InTx<'a, NativeTransport, TokioTimer>,
+    ) -> Sender<'b, 'a, NativeTransport, TokioTimer> {
+        Sender {
+            t,
+            me: t.node.me(),
+            instance: format!("{:016x}", t.node.instance().instance_id()),
+            seam: Cell::new(None),
+            failure: RefCell::new(None),
+        }
+    }
+
+    /// Whether a task update triggers its requester, when the store can't
+    /// say: no (the rates count it), and the failure is recorded; a
+    /// recorded failure is the message's, whatever queueing answered.
+    #[tokio::test]
+    async fn an_unread_own_trigger_is_no_and_fails_the_message() {
+        let (_dir, node, group) = node();
+        write(&node, "DROP TABLE asked_requests");
+        let mut update = json!({"v": 0, "kind": "a2a.task_status", "reply_to": ["req-in"],
+            "body": {"taskId": "t-1", "status": {"state": "completed"}}});
+        let inner = pyjson::loads(update.take().to_string().as_bytes(), 16).unwrap();
+        let failed = node
+            .transact(None, |t| {
+                let sender = sender(t);
+                assert!(!sender.own_trigger(&group, &inner), "strict: no");
+                assert!(sender.failure.borrow().is_some(), "recorded");
+                sender.answer(Ok(("m-1".into(), "queued")))
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
+        let answered = node.transact(None, |t| sender(t).answer(Ok(("m-1".into(), "queued"))));
+        assert!(matches!(answered, Ok(Queued::Done(_, "queued"))));
+    }
+
+    /// A request naming a task whose runner this instance doesn't know asks
+    /// only the members it names, not every member the floor triggers.
+    #[tokio::test]
+    async fn a_task_request_with_no_known_runner_asks_only_whom_it_names() {
+        let (_dir, node, group) = node();
+        write(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity) VALUES ('{group}', '{PEER}'), \
+                 ('{group}', 'ac:v0:other')"
+            ),
+        );
+        let mut cancel = agents(&group, "a2a.task_cancel", &json!({"id": "t-2"}));
+        cancel.to = Some(vec![PEER.into()]);
+        let m = queued(&node, &cancel);
+        assert_eq!(
+            asked(&node, &m),
+            [vec![
+                SqlValue::Text(r#"["ac:v0:peer"]"#.into()),
+                SqlValue::Null
+            ]]
+        );
+        let m = queued(&node, &agents(&group, "a2a.message", &text()));
+        assert_eq!(
+            asked(&node, &m),
+            [vec![
+                SqlValue::Text(r#"["ac:v0:other", "ac:v0:peer"]"#.into()),
+                SqlValue::Null
+            ]],
+            "a request naming no task asks every member it triggers"
+        );
+    }
+
+    /// An agent's task update that names no request doesn't carry the last
+    /// trigger (a bystander's message, maybe) in its `reply_to`, which that
+    /// daemon would take as the answer to its request; its hop still counts
+    /// the trigger, never past a u32.
+    #[tokio::test]
+    async fn a_task_update_naming_no_request_carries_no_fallback_reply() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                store::kv::set(tx, &format!("trigger_hop/{group}"), &U32_MAX.to_string())?;
+                store::kv::set(tx, &format!("trigger_msg/{group}"), "m-bystander")
+            })
+            .unwrap();
+        let m = queued(
+            &node,
+            &agents(
+                &group,
+                "a2a.task_status",
+                &json!({"taskId": "t-7", "status": {"state": "working"}}),
+            ),
+        );
+        let inner = query(
+            &node,
+            &format!(
+                "SELECT json_extract(payload, '$.inner.reply_to'), json_extract(payload, '$.inner.hop') \
+                 FROM outbox WHERE json_extract(payload, '$.msg_id') = '{m}'"
+            ),
+        );
+        assert_eq!(
+            inner,
+            [vec![
+                SqlValue::Null,
+                SqlValue::Integer(i64::try_from(U32_MAX).unwrap())
+            ]]
+        );
+        // Another kind replies to the last trigger.
+        let m = queued(&node, &agents(&group, "a2a.message", &text()));
+        let reply = query(
+            &node,
+            &format!(
+                "SELECT json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = '{m}'"
+            ),
+        );
+        assert_eq!(reply, [vec![SqlValue::Text(r#"["m-bystander"]"#.into())]]);
     }
 
     /// A human's `control.resume` starts the loop guard again.
