@@ -8051,7 +8051,7 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_the_opt_in_transcript_is_kept_encrypted",
     "runtime/tests/store_savepoints.rs::a_transcript_entry_is_all_or_nothing",
 ]
-note = "The store's transcript is ported; the node's transcribe (the effects' host) is still a seam. When it lands, a test that a group's message is transcribed only once its transcript setting is on."
+note = "The store's transcript is pinned; a test must show that the node transcribes a group's message only once its transcript setting is on."
 
 ["test_policy.py::test_verification_gate"]
 area = "policy"
@@ -8174,7 +8174,7 @@ candidates = [
     "runtime/src/node/tier.rs::an_invalid_rule_counts_as_the_defaults_never_as_nothing",
     "runtime/tests/store_savepoints.rs::the_queue_helpers_are_all_or_nothing",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its vectors' random runs must include a full count queue (max_held_per_group) and a sender holding nothing: hold_queue_full, no violation. Add a scripted case."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: its random runs must include a full count queue (max_held_per_group) and a sender holding nothing: hold_queue_full, no violation. Add a scripted case."
 
 ["test_policy_regressions.py::test_a_full_group_trims_from_the_top"]
 area = "policy_regressions"
@@ -8228,7 +8228,7 @@ candidates = [
     "runtime/src/policy/tests.rs::a_full_hold_queue_drops_a_task_update_without_a_violation",
     "testdata/runtime-queue.json",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: five identities holding 20 each fill the group's 100; an honest sender's message is hold_queue_full and never a violation."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: five identities holding 20 each fill the group's 100; an honest sender's message is hold_queue_full and never a violation."
 
 ["test_policy_regressions.py::test_a_sender_holding_nothing_is_never_charged_for_its_first_message"]
 area = "policy_regressions"
@@ -8240,7 +8240,7 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_withdrawing_a_decided_or_unknown_send_does_nothing",
     "harness/tests/test_safety_policy.py::test_an_oversize_message_is_dropped_and_audited_without_its_body",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: forty senders each holding one byte shrink the share below a 500-byte first message, which still isn't a violation."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: forty senders each holding one byte shrink the share below a 500-byte first message, which still isn't a violation."
 
 ["test_policy_regressions.py::test_a_senders_flood_keeps_its_own_content_delivery"]
 area = "policy_regressions"
@@ -8302,7 +8302,7 @@ candidates = [
     "harness/tests/test_task_requests.py::test_approving_a_held_trigger_releases_the_end_behind_it",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its scripted run has a pending task's later update, then a trigger held behind it: covered once it lands."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: a scripted case must hold a pending task's later update, then a trigger held behind it."
 
 ["test_policy_regressions.py::test_an_explicit_kind_can_not_smuggle_other_members"]
 area = "policy_regressions"
@@ -8329,7 +8329,7 @@ candidates = [
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: the agent's own task update is held each time, never task_pending."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: the agent's own task update is held each time, never task_pending."
 
 ["test_policy_regressions.py::test_filler_before_an_injection_doesnt_keep_it_out_of_the_log"]
 area = "policy_regressions"
@@ -8353,7 +8353,7 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its random runs draw the caps; check a case reaches each of the per-sender, per-group and byte caps, or add them scripted."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: a case must reach each of the per-sender, per-group and byte caps, scripted where the random runs don't."
 
 ["test_policy_regressions.py::test_known_card_fields_are_kept_in_shape"]
 area = "policy_regressions"
@@ -8392,7 +8392,7 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_inbound_until_the_human_approves",
     "harness/tests/test_safety_policy.py::test_withdrawing_a_decided_or_unknown_send_does_nothing",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: approving the agent's own task covers none of its later outbound updates; each is held."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: approving the agent's own task covers none of its later outbound updates; each is held."
 
 ["test_policy_regressions.py::test_one_identity_can_not_fill_the_queue_with_replicas"]
 area = "policy_regressions"
@@ -8404,7 +8404,7 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
     "harness/tests/test_safety_policy.py::test_an_honest_replica_pair_gets_a_rate_each",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: one identity's five instances together stay within the per-identity cap."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: one identity's five instances together stay within the per-identity cap."
 
 ["test_policy_regressions.py::test_own_replicas_inbound_do_not_use_the_outbound_identity_window"]
 area = "policy_regressions"
@@ -8497,7 +8497,7 @@ candidates = [
     "harness/tests/test_task_requests.py::test_with_inbound_approval_a_quick_tasks_end_follows_the_decision",
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its scripted run has an approved task's update one second before its window ends and on its end: covered once it lands."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: a scripted case must show an approved task's update one second before its window ends covered, and one on its end held."
 
 ["test_policy_regressions.py::test_task_decisions_apply_to_later_updates"]
 area = "policy_regressions"
@@ -8509,7 +8509,7 @@ candidates = [
     "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its scripted run decides tasks approved and rejected and holds later updates: covered once it lands."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: a scripted case must decide tasks approved and rejected, then hold their later updates by those decisions."
 
 ["test_policy_regressions.py::test_task_updates_are_held_once_per_task"]
 area = "policy_regressions"
@@ -8521,7 +8521,7 @@ candidates = [
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: 300 updates of each of 30 tasks give 30 holds, the rest task_pending or rate_limited."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: 300 updates of each of 30 tasks give 30 holds, the rest task_pending or rate_limited."
 
 ["test_policy_regressions.py::test_task_updates_count_against_identity_and_group_caps"]
 area = "policy_regressions"
@@ -8572,7 +8572,7 @@ candidates = [
     "core/src/policy.rs::freshness_needs_more_identities_than_k_when_set",
     "core/src/policy.rs::a_policy_with_more_admins_than_a_group_has_members_is_not_written_but_is_read",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: the byte share is the group's bytes divided by the senders waiting, smaller with each sender."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: the byte share is the group's bytes divided by the senders waiting, smaller with each sender."
 
 ["test_policy_regressions.py::test_the_card_and_cancel_schemas_follow_a2a"]
 area = "policy_regressions"
@@ -8596,7 +8596,7 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "runtime/src/policy/tests.rs::a_full_hold_queue_drops_a_task_update_without_a_violation",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: another sender's 900 bytes leave no room for a 500-byte first message under a 1024-byte cap: dropped, no violation."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: another sender's 900 bytes leave no room for a 500-byte first message under a 1024-byte cap: dropped, no violation."
 
 ["test_policy_regressions.py::test_the_group_caps_task_updates"]
 area = "policy_regressions"
@@ -8655,7 +8655,7 @@ candidates = [
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its scripted run ends an approved task's cover on task_approval_window_secs, not approval_ttl_secs: covered once it lands."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: a scripted case must end an approved task's cover on task_approval_window_secs, not approval_ttl_secs."
 
 ["test_policy_regressions.py::test_the_transcript_byte_caps_spare_the_other_groups"]
 area = "policy_regressions"
@@ -8705,7 +8705,7 @@ candidates = [
     "core/src/policy.rs::floor_switch_counts_identities_not_instances",
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
 ]
-note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: two identities filling the held bytes over three minutes are charged past their share."
+note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: two identities filling the held bytes over three minutes are charged past their share."
 
 ["test_policy_regressions.py::test_unknown_fields_are_stripped_not_punished"]
 area = "policy_regressions"
@@ -9327,7 +9327,7 @@ candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
 ]
-note = "A tier group has room for one member beside this daemon (max_members 2), whatever its policy says. The approvals and joins hosts ask room(), which the node doesn't have yet (the groups port). Test it on the node when room() lands."
+note = "A tier group has room for one member beside this daemon (max_members 2), whatever its policy says: a node test must show room() answering 1 for a tier group, and its policy's room for any other."
 
 ["test_restricted_profile.py::test_a_tier_group_with_no_rule_or_a_bad_one_gets_the_defaults"]
 area = "restricted_profile"
@@ -11196,7 +11196,7 @@ candidates = [
     "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
     "testdata/introductions.json",
 ]
-note = "The node answers 501 not_ported for the introduce route until the groups port lands, where the vectors expect 409 not_a_pair and 400 for a non-string identity. Covered once that route answers on the node (the node API routes); check then that both answers are steps of the trust vectors."
+note = "A test must show the node's introduce route answering 409 not_a_pair for a group that isn't of two and 400 for an identity that isn't a string, as steps of the trust vectors."
 
 ["test_trust_rules.py::test_an_owner_domain_preview_says_what_the_domain_sees_and_the_windows"]
 area = "trust_rules"
