@@ -1269,7 +1269,7 @@ mod tests {
     /// daemon would take as the answer to its request; its hop still counts
     /// the trigger, never past a u32.
     #[tokio::test]
-    async fn a_task_update_naming_no_request_carries_no_fallback_reply() {
+    async fn a_task_update_never_carries_a_bystanders_msg_id() {
         let (_dir, node, group) = node();
         node.databases()
             .unwrap()
