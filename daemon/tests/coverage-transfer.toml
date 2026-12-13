@@ -6060,6 +6060,7 @@ status = "covered"
 covered_by = [
     "runtime/src/limits/tests.rs::content_problems",
     "runtime/tests/leaf_vectors.rs::inner_and_content_problems",
+    "runtime/tests/leaf_vectors.rs::the_default_limits_are_the_pythons",
     "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
 ]
 candidates = [
@@ -6067,7 +6068,7 @@ candidates = [
     "runtime/tests/leaf_vectors.rs::inner_and_content_problems",
     "runtime/src/policy/tests.rs::outbound_content_and_rate",
 ]
-note = "The same fifteen messages get the same problem (part_kind, malformed, unknown_kind, too_large one byte past MAX_MESSAGE_BYTES, None), and the policy vectors pin the default max_message_bytes at 262144."
+note = "The same fifteen messages get the same problem (part_kind, malformed, unknown_kind, too_large one byte past MAX_MESSAGE_BYTES, None), and the default max_message_bytes is the Python's, 262144 (the default limits vector)."
 
 ["test_limits.py::test_deep_json_is_refused_on_a_small_thread_stack"]
 area = "limits"
@@ -6250,6 +6251,7 @@ status = "covered"
 covered_by = [
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
     "runtime/tests/leaf_vectors.rs::rate_window_sequences",
+    "runtime/tests/leaf_vectors.rs::the_default_limits_are_the_pythons",
     "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
 ]
 candidates = [
@@ -6257,7 +6259,7 @@ candidates = [
     "runtime/src/policy/tests.rs::rates_per_sender_with_an_override",
     "runtime/src/policy/tests.rs::the_group_rate",
 ]
-note = "30 a minute per sender in a group, groups apart, the window sliding after 60 s, and 120 a minute for the group across senders; the policy vectors pin the defaults 30 and 120, and the leaves vectors replay limiter sequences."
+note = "30 a minute per sender in a group, groups apart, the window sliding after 60 s, and 120 a minute for the group across senders; the default limits are the Python's (the default limits vector), and the leaves vectors replay limiter sequences."
 
 ["test_limits.py::test_reconnecting_doesnt_refill_a_senders_drain_exemption"]
 area = "limits"
@@ -6281,6 +6283,7 @@ status = "covered"
 covered_by = [
     "runtime/src/limits/tests.rs::task_updates_have_their_own_budget",
     "runtime/tests/leaf_vectors.rs::rate_window_sequences",
+    "runtime/tests/leaf_vectors.rs::the_default_limits_are_the_pythons",
     "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
 ]
 candidates = [
@@ -6288,7 +6291,7 @@ candidates = [
     "runtime/src/policy/tests.rs::task_updates_have_their_own_budget",
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
 ]
-note = "A task's updates get 300 a minute of their own, the first counted as a message, and a missing, non-string or oversized taskId is an ordinary message; the policy vectors pin the default 300 and the 256/257-character taskId bound the same MAX_TASK_ID sets."
+note = "A task's updates get 300 a minute of their own, the first counted as a message, and a missing, non-string or oversized taskId is an ordinary message; the default limits are the Python's (the default limits vector), and the policy vectors pin the 256/257-character taskId bound the same MAX_TASK_ID sets."
 
 ["test_limits.py::test_the_depth_scan_agrees_with_the_parser"]
 area = "limits"

@@ -108,6 +108,24 @@ fn limits_of(overrides: &Value) -> Limits {
     limits
 }
 
+/// The limits a message is held to when nothing overrides them are the
+/// Python's, field for field: none missing, none added, none drifted.
+#[test]
+fn the_default_limits_are_the_pythons() {
+    let d = Limits::default();
+    let ours = serde_json::json!({
+        "max_message_bytes": d.max_message_bytes,
+        "sender_per_minute": d.sender_per_minute,
+        "group_per_minute": d.group_per_minute,
+        "identity_rate_multiple": d.identity_rate_multiple,
+        "task_per_minute": d.task_per_minute,
+        "group_task_per_minute": d.group_task_per_minute,
+        "allow_files": d.allow_files,
+        "max_file_bytes": d.max_file_bytes,
+    });
+    assert_eq!(ours, vectors()["default_limits"]);
+}
+
 #[test]
 fn inner_and_content_problems() {
     let v = vectors();

@@ -716,7 +716,8 @@ def vectors() -> dict[str, Any]:
         "description": (
             "What the Python runtime's leaf modules (agentconnect.backoff, agentconnect.limits, "
             "agentconnect.identity's test seeding) "
-            "answer for these inputs; the Rust runtime must answer the same (ADR-011). Written by "
+            "answer for these inputs, and the default limits (default_limits, every field of "
+            "Limits()); the Rust runtime must answer the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
         "backoff": backoff(),
@@ -728,6 +729,9 @@ def vectors() -> dict[str, Any]:
         "rates": rates(rng),
         "drains": drains(rng),
         "identities": identities(rng),
+        # The limits a message is held to when nothing overrides them: every
+        # field and its value, so a default that drifts on either side shows.
+        "default_limits": dataclasses.asdict(Limits()),
     }
 
 
