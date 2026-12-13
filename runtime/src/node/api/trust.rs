@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::errors::ApiError;
 use crate::introductions::{self, Asker};
+use crate::listing::manager::ListingError;
 use crate::listing::plan::withdrawable;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
@@ -39,6 +40,23 @@ fn rule_json(r: RuleRow) -> Json {
         ("purpose".into(), r.purpose.map_or(Json::Null, Json::String)),
         ("fields".into(), r.fields),
     ])
+}
+
+/// A withdrawal after a disable that didn't finish: the manager's refusal
+/// is the answer, as the Python's; anything else leaves the rule off and
+/// the listing's state unknown.
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+fn withdrawal_failed(e: ListingError) -> ApiError {
+    if let ListingError::Api(e) = e {
+        return e;
+    }
+    tracing::warn!("rule_disabled_withdrawal_unfinished");
+    ApiError::new(
+        503,
+        "listing_unknown",
+        "the rule is disabled, but withdrawing its listing didn't finish, so whether it is \
+         still published is unknown: check `agentconnect listing status`",
+    )
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -135,7 +153,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The rule service's refusal, `501 not_ported` (a seam, or the
     /// listing's withdrawal after the rule stopped), `503 listing_unknown`
     /// (the rule is off, the listing couldn't be read), or `500 internal`.
-    pub fn trust_rule_disable(
+    pub async fn trust_rule_disable(
         &self,
         human: &Human<'_>,
         name: &str,
@@ -169,7 +187,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })?;
         let ours = withdrawable(&listings)
             .is_some_and(|row| row.directory == directory && row.name == name);
-        if ours {
+        if !ours {
+            rule["withdrawal"] = Value::Null;
+            return Ok(Json::from(&rule));
+        }
+        // Withdrawn by the node's listing manager, once the rule's
+        // transaction has committed, never inside it.
+        let Some(listings) = self.listings() else {
             tracing::warn!(port = LISTING, "api_not_ported");
             return Err(ApiError::new(
                 501,
@@ -177,8 +201,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 "the rule is disabled, but its listing is still published: withdrawing a \
                  listing isn't ported to this runtime yet",
             ));
-        }
-        rule["withdrawal"] = Value::Null;
+        };
+        let withdrawn = listings
+            .withdraw(false, true)
+            .await
+            .map_err(withdrawal_failed)?;
+        rule["withdrawal"] = Value::from(&super::super::listing::withdrawn_json(&withdrawn));
         Ok(Json::from(&rule))
     }
 
@@ -845,5 +873,22 @@ mod tests {
                 .verify_member(&human, &group, "ac:v0:nobody", false, None)
                 .unwrap_err(),
         );
+    }
+
+    /// A withdrawal after a disable: the manager's refusal is the answer;
+    /// any other failure leaves the listing's state unknown.
+    #[test]
+    fn a_withdrawal_that_failed_answers_with_the_listing_unknown() {
+        let refused = ApiError::new(409, "not_withdrawing", "no");
+        assert_eq!(
+            withdrawal_failed(ListingError::Api(refused.clone())),
+            refused
+        );
+        let unknown = withdrawal_failed(ListingError::NoDoorKey);
+        assert_eq!(
+            (unknown.status, unknown.code.as_str()),
+            (503, "listing_unknown")
+        );
+        assert!(unknown.message.contains("disabled"), "{unknown:?}");
     }
 }

@@ -285,15 +285,18 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
             "connections" => node.trust_connections(&human),
             "preview" => node.trust_rule_preview(&human, &Json::from(&a["body"])),
             "commit" => node.trust_rule_commit(&human, &Json::from(&a["body"])),
-            "disable" => node.trust_rule_disable(
-                &human,
-                s("name"),
-                DisableOptions {
-                    end_connections: flag("end_connections"),
-                    withdraw_listing: flag("withdraw_listing"),
-                    withdraw: flag("withdraw"),
-                },
-            ),
+            "disable" => {
+                node.trust_rule_disable(
+                    &human,
+                    s("name"),
+                    DisableOptions {
+                        end_connections: flag("end_connections"),
+                        withdraw_listing: flag("withdraw_listing"),
+                        withdraw: flag("withdraw"),
+                    },
+                )
+                .await
+            }
             "remove" => node.trust_rule_remove(&human, s("name")),
             "agent_introductions" => node.agent_introductions(&human, s("group_id"), flag("allow")),
             "revoke" => node.trust_revoke(
@@ -693,7 +696,12 @@ async fn a_listing_to_withdraw_is_refused_once_the_rule_is_off() {
             .clone()
     };
     // No listing of this daemon's: disabled, and no withdrawal.
-    let answer = Value::from(&node.trust_rule_disable(&human, "door", withdraw).unwrap());
+    let answer = Value::from(
+        &node
+            .trust_rule_disable(&human, "door", withdraw)
+            .await
+            .unwrap(),
+    );
     assert_eq!(answer["enabled"], json!(false));
     assert_eq!(answer["withdrawal"], Value::Null);
     // Another listing published here, not the rule's: no withdrawal either.
@@ -719,7 +727,12 @@ async fn a_listing_to_withdraw_is_refused_once_the_rule_is_off() {
             ),
         ],
     );
-    let answer = Value::from(&node.trust_rule_disable(&human, "door", withdraw).unwrap());
+    let answer = Value::from(
+        &node
+            .trust_rule_disable(&human, "door", withdraw)
+            .await
+            .unwrap(),
+    );
     assert_eq!(answer["withdrawal"], Value::Null);
     run_sql(&node, &[("DELETE FROM listings", vec![])]);
     // Its listing published here: still disabled, and said to be published.
@@ -748,6 +761,7 @@ async fn a_listing_to_withdraw_is_refused_once_the_rule_is_off() {
     );
     let e = node
         .trust_rule_disable(&human, "door", withdraw)
+        .await
         .expect_err("the withdrawal isn't ported");
     assert_eq!((e.status, e.code.as_str()), (501, "not_ported"));
     assert!(
@@ -898,6 +912,7 @@ async fn a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off() {
     };
     let e = node
         .trust_rule_disable(&human, "door", withdraw)
+        .await
         .expect_err("the listing's state is unknown");
     assert_eq!(
         (e.status, e.code.as_str()),
