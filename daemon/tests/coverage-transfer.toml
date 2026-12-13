@@ -3179,6 +3179,34 @@ candidates = [
 ]
 note = ""
 
+["test_knocks.py::test_a_failed_approval_keeps_a_group_a_replica_is_in"]
+area = "knocks"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
+candidates = [
+    "harness/tests/test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again",
+    "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
+    "runtime/tests/knock_approve_vectors.rs::an_approval_failed_in_a_step_rolled_back_tells_nothing",
+]
+note = ""
+
+["test_knocks.py::test_a_failed_approval_keeps_a_group_another_identity_is_in"]
+area = "knocks"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
+candidates = [
+    "core/src/group/knock_tests.rs::a_welcome_from_another_identity_than_the_listing_is_refused",
+    "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
+    "harness/tests/test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again",
+]
+note = ""
+
 ["test_knocks.py::test_a_failed_approvals_group_stays_gone_past_the_purge"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
