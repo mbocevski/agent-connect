@@ -161,6 +161,12 @@ pub enum RelayError {
     /// send again only if it ends in [`RelayError::NotConnected`].
     #[error("request pending: {0}")]
     Pending(String),
+    /// A signed REST request that wasn't signed or sent: the `ts` it would
+    /// use couldn't be stored first, so a restart could sign the same input
+    /// again (the Python's store error, raised out of `_ts`). Not the
+    /// relay's answer: nothing reached it.
+    #[error("ts not kept: {0}")]
+    TsNotKept(String),
     /// The relay's `error` frame, or a REST error (SPEC §8.4).
     #[error("{code}: {detail}")]
     Refused {
@@ -236,6 +242,7 @@ impl RelayError {
         match self {
             Self::NotConnected(_) => "not_connected",
             Self::Pending(_) => "request_pending",
+            Self::TsNotKept(_) => "ts_not_kept",
             Self::Refused { code, .. } => code,
         }
     }
@@ -782,7 +789,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
 }
 
 /// Stores each REST `ts` before its request goes out.
-type OnTs = dyn Fn(u64) + Send + Sync;
+type OnTs = dyn Fn(u64) -> Result<(), String> + Send + Sync;
 
 /// Signed REST calls to the relay (SPEC §8.1.1): a fresh `ts` for every one.
 pub struct RelayRest<T: Transport, M: Timer> {
@@ -841,7 +848,12 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
     /// signature, and stored (`on_ts`) before the request goes out. One far
     /// ahead of the clock (it was wrong once, then put right) is dropped:
     /// the relay refuses a `ts` more than 300 s off.
-    pub fn next_ts(&self) -> u64 {
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::TsNotKept`] when `on_ts` couldn't store it: it is
+    /// never used, and the next one is later still.
+    pub fn next_ts(&self) -> Result<u64, RelayError> {
         let now = unix_seconds(self.clock.as_ref());
         let mut last = self.last_ts.lock().unwrap_or_else(PoisonError::into_inner);
         let mut following = *last + 1;
@@ -852,23 +864,23 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
         *last = ts;
         drop(last);
         if let Some(on_ts) = &self.on_ts {
-            on_ts(ts);
+            on_ts(ts).map_err(RelayError::TsNotKept)?;
         }
-        ts
+        Ok(ts)
     }
 
     /// The `authorization` header for a request (SPEC §8.1.1).
     ///
     /// # Errors
     ///
-    /// The core refuses the relay host.
+    /// The core refuses the relay host, or [`RelayError::TsNotKept`].
     pub fn authorization(
         &self,
         method: &str,
         path: &str,
         body: &[u8],
     ) -> Result<String, RelayError> {
-        let ts = self.next_ts();
+        let ts = self.next_ts()?;
         let sig = self
             .instance
             .sign_relay_request(method, path, ts, body, &self.host)

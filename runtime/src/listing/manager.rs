@@ -247,7 +247,7 @@ type Result<T, E = ListingError> = std::result::Result<T, E>;
 fn detail(e: &RelayError) -> &str {
     match e {
         RelayError::Refused { detail, .. } => detail,
-        RelayError::NotConnected(d) | RelayError::Pending(d) => d,
+        RelayError::NotConnected(d) | RelayError::Pending(d) | RelayError::TsNotKept(d) => d,
     }
 }
 

@@ -25,10 +25,10 @@ use crate::config::Config;
 use crate::data_dir::{DAEMON_DB, DataDir, DataDirLock, Holder, LockError, MLS_DB};
 use crate::identity::{IdentityError, Seeded, load_db_key, load_identity, load_instance};
 use crate::platform::{
-    Clock, KeyStore, Spawn, SqlCipherStorage, StorageError, Task, Timer, Transport,
+    Clock, KeyStore, Spawn, SqlCipherStorage, Storage as _, StorageError, Task, Timer, Transport,
 };
 use crate::relay::{
-    FRAME_QUEUE, FRAME_QUEUE_BYTES, FrameReceiver, RelayError, RelayLink, frame_channel,
+    FRAME_QUEUE, FRAME_QUEUE_BYTES, FrameReceiver, RelayError, RelayLink, RelayRest, frame_channel,
 };
 use crate::tokens::{TokenError, Tokens};
 
@@ -152,9 +152,21 @@ impl Databases {
     }
 }
 
+/// The kv key of the last `ts` a REST request used (`REST_TS_KEY`).
+pub const REST_TS_KEY: &str = "relay/rest_ts";
+
 /// A runtime on one data directory.
 pub struct Node<T: Transport, M: Timer> {
     identity: Identity,
+    /// The keystore it opened with: invite and join secrets are read and
+    /// deleted through it while it runs.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the invites' timer and the join's Add read it")
+    )]
+    keys: Arc<dyn KeyStore>,
+    /// Signed REST calls to the relay (`Engine.rest`).
+    rest: Arc<RelayRest<T, M>>,
     instance: Arc<Instance>,
     databases: Mutex<Option<Arc<Databases>>>,
     link: Arc<RelayLink<T, M>>,
@@ -228,7 +240,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// [`NodeError`]; the data directory is released.
     pub fn open(
         config: &Config,
-        keys: &dyn KeyStore,
+        keys: Arc<dyn KeyStore>,
         clock: Arc<dyn Clock>,
         timer: Arc<M>,
         transport: Arc<T>,
@@ -242,7 +254,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     fn open_locked(
         config: &Config,
-        keys: &dyn KeyStore,
+        keys: Arc<dyn KeyStore>,
         clock: Arc<dyn Clock>,
         timer: Arc<M>,
         transport: Arc<T>,
@@ -250,14 +262,24 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         held: DataDirLock,
     ) -> Result<Self, NodeError> {
         let url = config.relay_ws().ok_or(NodeError::NoRelay)?;
-        let identity = load_identity(keys, options.testing)?;
-        let instance = load_instance(keys, &identity, options.testing, clock.as_ref())?;
+        let rest_base = config.relay_http().ok_or(NodeError::NoRelay)?;
+        let identity = load_identity(keys.as_ref(), options.testing)?;
+        let instance = load_instance(keys.as_ref(), &identity, options.testing, clock.as_ref())?;
         let dir: &Path = &config.data_dir;
-        load_db_key(keys, &[&dir.join(MLS_DB), &dir.join(DAEMON_DB)])?;
+        load_db_key(keys.as_ref(), &[&dir.join(MLS_DB), &dir.join(DAEMON_DB)])?;
         // Before the databases: a refused token file releases the lock as a
         // failed database does.
         let tokens = Tokens::load(dir)?;
-        let DataDir { mls, daemon } = DataDir::open(dir, keys)?;
+        let DataDir { mls, daemon } = DataDir::open(dir, keys.as_ref())?;
+        // The last `ts` a REST request used, so a restart in the same second
+        // never signs the same input again; one that isn't a number is a
+        // corrupt row, as the Python's int() of it raises.
+        let last_ts = match daemon.transaction(|tx| crate::store::kv::get(tx, REST_TS_KEY))? {
+            None => 0,
+            Some(text) => text
+                .parse::<u64>()
+                .map_err(|_| StorageError::Corrupt("kv.relay/rest_ts".into()))?,
+        };
         // The client gets its own copy of the instance, from its secret, as
         // the Python's `open_core_client` makes it.
         let own = Instance::from_secret_bytes(&instance.to_secret_bytes()?)?;
@@ -286,19 +308,43 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Arc::clone(&instance),
             Arc::clone(&clock),
             Arc::clone(&timer),
-            transport,
+            Arc::clone(&transport),
             link_backoff,
             frames_tx,
+        )?;
+        let databases = Arc::new(Databases {
+            client: Some(Mutex::new(client)),
+            store: Some(daemon),
+            lock: held,
+        });
+        // Held weakly: a node that stopped lets its databases and the data
+        // directory's lock go, whatever the REST client keeps. A `ts` it
+        // can't store (a stopped node's, or a failed write) is never signed.
+        let stored = Arc::downgrade(&databases);
+        let on_ts = move |ts: u64| -> Result<(), String> {
+            let databases = stored.upgrade().ok_or("stopped")?;
+            databases
+                .store()
+                .transaction(|tx| crate::store::kv::set(tx, REST_TS_KEY, &ts.to_string()))
+                .map_err(|e| e.to_string())
+        };
+        let rest = RelayRest::new(
+            &rest_base,
+            config.relay_host.clone(),
+            Arc::clone(&instance),
+            Arc::clone(&clock),
+            Arc::clone(&timer),
+            transport,
+            last_ts,
+            Some(Box::new(on_ts)),
         )?;
         let policy = safety::safety(config, Arc::clone(&clock));
         Ok(Self {
             identity,
+            keys,
+            rest: Arc::new(rest),
             instance,
-            databases: Mutex::new(Some(Arc::new(Databases {
-                client: Some(Mutex::new(client)),
-                store: Some(daemon),
-                lock: held,
-            }))),
+            databases: Mutex::new(Some(databases)),
             link: Arc::new(link),
             frames: Mutex::new(Some(frames)),
             clock,
@@ -319,6 +365,27 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             kept: safety::Kept::of(config),
             violations: Mutex::new(crate::violations::Violations::default()),
         })
+    }
+
+    /// The keystore the node opened with.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the invites' timer and the join's Add read it")
+    )]
+    pub(crate) fn keys(&self) -> &dyn KeyStore {
+        self.keys.as_ref()
+    }
+
+    /// Signed REST calls to the relay.
+    #[must_use]
+    pub fn rest(&self) -> &RelayRest<T, M> {
+        &self.rest
+    }
+
+    /// The REST client, for a worker that outlives a call to the node.
+    #[must_use]
+    pub fn rest_handle(&self) -> Arc<RelayRest<T, M>> {
+        Arc::clone(&self.rest)
     }
 
     /// The received introductions' rates.
@@ -517,6 +584,16 @@ mod tests {
 
     use super::*;
     use crate::platform::ManualTimer;
+
+    /// The node keeps the keystore it opened with.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_node_reads_the_keystore_it_opened_with() {
+        let (_dir, node, _) = test_support::node();
+        let key = node.keys().get(crate::data_dir::DB_KEY).unwrap();
+        assert!(key.is_some_and(|k| !k.is_empty()));
+        assert_eq!(node.keys().get("invite/none").unwrap(), None);
+        node.stop().await;
+    }
 
     /// A worker that returns is started again after the backoff, each time,
     /// until the node stops.

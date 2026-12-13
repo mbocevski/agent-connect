@@ -339,10 +339,53 @@ fn rest(
         Arc::clone(&w.timer),
         Arc::new(transport),
         last_ts,
-        Some(Box::new(move |ts| keep.lock().unwrap().push(ts))),
+        Some(Box::new(move |ts| {
+            keep.lock().unwrap().push(ts);
+            Ok(())
+        })),
     )
     .unwrap();
     (r, stored)
+}
+
+/// A `ts` `on_ts` couldn't store is never signed: the request isn't sent,
+/// and the next `ts` is later still.
+#[tokio::test]
+async fn a_ts_that_isnt_stored_is_never_signed() {
+    let w = world("rest-unkept");
+    let now = unix_seconds(w.clock.as_ref());
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fails = Arc::clone(&failing);
+    let (transport, _incoming) = MemoryTransport::new(|_| json_answer(204, &json!({})));
+    let r = RelayRest::new(
+        "https://relay.example.org/",
+        HOST,
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        Arc::new(transport),
+        0,
+        Some(Box::new(move |_| {
+            if fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("disk full".into());
+            }
+            Ok(())
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        r.revoke_invite("i").await,
+        Err(RelayError::TsNotKept("disk full".into()))
+    );
+    assert_eq!(
+        r.authorization("GET", "/v0/x", b"").unwrap_err().code(),
+        "ts_not_kept"
+    );
+    assert!(r.transport.requests().is_empty(), "nothing sent");
+    failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.next_ts(), Ok(now + 2), "never one it couldn't store");
+    assert_eq!(r.revoke_invite("i").await, Ok(()));
+    assert_eq!(r.transport.requests().len(), 1);
 }
 
 // A responder's answer: every responder returns a `Result`.
@@ -360,18 +403,18 @@ fn rest_ts_is_strictly_increasing_stored_and_reset_when_far_ahead() {
     let w = world("rest-ts");
     let now = unix_seconds(w.clock.as_ref());
     let (r, stored) = rest(&w, 0, |_| json_answer(200, &json!({})));
-    assert_eq!(r.next_ts(), now);
-    assert_eq!(r.next_ts(), now + 1, "never the same ts twice");
+    assert_eq!(r.next_ts(), Ok(now));
+    assert_eq!(r.next_ts(), Ok(now + 1), "never the same ts twice");
     assert_eq!(*stored.lock().unwrap(), [now, now + 1]);
 
     // A restart in the same second starts above the last one stored.
     let (r, _) = rest(&w, now + 5, |_| json_answer(200, &json!({})));
-    assert_eq!(r.next_ts(), now + 6);
+    assert_eq!(r.next_ts(), Ok(now + 6));
     // One far ahead of the clock (it was wrong once) is dropped.
     let (r, _) = rest(&w, now + REST_TS_LEAD_SECS + 10, |_| {
         json_answer(200, &json!({}))
     });
-    assert_eq!(r.next_ts(), now);
+    assert_eq!(r.next_ts(), Ok(now));
 }
 
 #[tokio::test]

@@ -39,7 +39,7 @@ pub(crate) fn node_on<M: crate::platform::Timer + 'static>(
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata.join("data-dir").join(name), dir.path().join(name)).unwrap();
     }
-    let keys = MemoryKeyStore::new();
+    let keys = Arc::new(MemoryKeyStore::new());
     keys.put(
         DB_KEY,
         &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
@@ -58,7 +58,7 @@ pub(crate) fn node_on<M: crate::platform::Timer + 'static>(
     let clock: Arc<dyn Clock> = clock;
     let node = Node::open(
         &cfg,
-        &keys,
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
         clock,
         timer,
         Arc::new(NativeTransport::new().unwrap()),

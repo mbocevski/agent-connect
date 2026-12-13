@@ -77,7 +77,7 @@ fn write_private(path: &Path, text: &str) {
 
 /// A copy of the fixture with `tokens` in its token files (none written
 /// when `None`), its keystore holding the database key.
-fn fixture(tokens: Option<&Tokens>) -> (tempfile::TempDir, MemoryKeyStore) {
+fn fixture(tokens: Option<&Tokens>) -> (tempfile::TempDir, Arc<MemoryKeyStore>) {
     let dir = tempfile::tempdir().unwrap();
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
@@ -90,7 +90,7 @@ fn fixture(tokens: Option<&Tokens>) -> (tempfile::TempDir, MemoryKeyStore) {
         write_private(&dir.path().join(API_TOKEN_FILE), &t.agent);
         write_private(&dir.path().join(RESTRICTED_TOKEN_FILE), &t.restricted);
     }
-    let keys = MemoryKeyStore::new();
+    let keys = Arc::new(MemoryKeyStore::new());
     keys.put(
         DB_KEY,
         &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
@@ -99,7 +99,7 @@ fn fixture(tokens: Option<&Tokens>) -> (tempfile::TempDir, MemoryKeyStore) {
     (dir, keys)
 }
 
-fn open(dir: &Path, keys: &MemoryKeyStore) -> Result<Native, NodeError> {
+fn open(dir: &Path, keys: &Arc<MemoryKeyStore>) -> Result<Native, NodeError> {
     let mut cfg = Config::from_tables(
         &serde_json::Map::new(),
         false,
@@ -112,7 +112,7 @@ fn open(dir: &Path, keys: &MemoryKeyStore) -> Result<Native, NodeError> {
     cfg.relay_host = "relay.test".to_owned();
     Node::open(
         &cfg,
-        keys,
+        Arc::clone(keys) as Arc<dyn KeyStore>,
         Arc::new(FakeClock::new(Duration::from_secs(1_735_689_600))) as Arc<dyn Clock>,
         Arc::new(TokioTimer),
         Arc::new(NativeTransport::new().unwrap()),
@@ -308,7 +308,7 @@ async fn missing_token_files_are_made_private_and_a_readable_one_is_refused() {
     assert!(!DataDirLock::probe(dir.path()).unwrap().0);
     // And refused before the databases opened: with a wrong database key,
     // the token file is what is refused.
-    let wrong = MemoryKeyStore::new();
+    let wrong = Arc::new(MemoryKeyStore::new());
     wrong.put(DB_KEY, &Sha256::digest(b"another key")).unwrap();
     assert!(matches!(
         open(dir.path(), &wrong),

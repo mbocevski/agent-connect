@@ -36,12 +36,12 @@ fn expected() -> Value {
 }
 
 /// A copy of the fixture, its keystore holding the database key.
-fn fixture() -> (tempfile::TempDir, MemoryKeyStore) {
+fn fixture() -> (tempfile::TempDir, Arc<MemoryKeyStore>) {
     let dir = tempfile::tempdir().unwrap();
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
     }
-    let keys = MemoryKeyStore::new();
+    let keys = Arc::new(MemoryKeyStore::new());
     keys.put(DB_KEY, &Sha256::digest(DB_KEY_LABEL)).unwrap();
     (dir, keys)
 }
@@ -87,10 +87,14 @@ fn records() -> &'static Mutex<Vec<Record>> {
     })
 }
 
-fn open(cfg: &Config, keys: &MemoryKeyStore, clock: &Arc<FakeClock>) -> Result<Native, NodeError> {
+fn open(
+    cfg: &Config,
+    keys: &Arc<MemoryKeyStore>,
+    clock: &Arc<FakeClock>,
+) -> Result<Native, NodeError> {
     Node::open(
         cfg,
-        keys,
+        Arc::clone(keys) as Arc<dyn KeyStore>,
         clock.clone() as Arc<dyn Clock>,
         Arc::new(TokioTimer),
         Arc::new(NativeTransport::new().unwrap()),
@@ -114,7 +118,7 @@ async fn the_node_opens_the_python_data_directory_and_holds_it_until_stopped() {
     // Its identity and instance are stored now: the same again, unseeded.
     let again = Node::<NativeTransport, TokioTimer>::open(
         &cfg,
-        &keys,
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
         clock.clone() as Arc<dyn Clock>,
         Arc::new(TokioTimer),
         Arc::new(NativeTransport::new().unwrap()),
@@ -142,7 +146,7 @@ async fn the_node_opens_the_python_data_directory_and_holds_it_until_stopped() {
 async fn a_node_starts_on_a_new_data_directory() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    let keys = MemoryKeyStore::new();
+    let keys = Arc::new(MemoryKeyStore::new());
     let clock = clock();
     let node = open(&config(&data, Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     assert_eq!(
@@ -240,6 +244,120 @@ async fn a_stopped_node_hands_the_directory_over() {
     second.stop().await;
 }
 
+/// The REST client's last `ts` is stored as it is used (`relay/rest_ts`)
+/// and read at the next open, so a restart in the same second never signs
+/// the same input again. One that isn't a number is a corrupt row: the node
+/// doesn't open on it, and the data directory is released.
+#[tokio::test]
+async fn the_rest_clients_last_ts_outlives_a_restart() {
+    use agentconnect_runtime::node::REST_TS_KEY;
+    use agentconnect_runtime::platform::{SqlValue, Storage as _, StorageError};
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let clock = clock();
+    let stored = |node: &Native| {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT value FROM kv WHERE key = ?",
+                    &[SqlValue::Text(REST_TS_KEY.into())],
+                )
+            })
+            .unwrap()
+    };
+    let first = open(&cfg, &keys, &clock).unwrap();
+    assert!(stored(&first).is_empty(), "nothing signed yet");
+    let ts = first.rest_handle().next_ts().unwrap();
+    assert_eq!(
+        stored(&first),
+        vec![vec![SqlValue::Text(ts.to_string())]],
+        "stored as it is used"
+    );
+    first.stop().await;
+    // The clock hasn't moved: the next `ts` follows the stored one.
+    let again = open(&cfg, &keys, &clock).unwrap();
+    assert_eq!(again.rest().next_ts().unwrap(), ts + 1);
+    again
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE kv SET value = 'soon' WHERE key = ?",
+                &[SqlValue::Text(REST_TS_KEY.into())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    again.stop().await;
+    let refused = open(&cfg, &keys, &clock);
+    assert!(
+        matches!(refused, Err(NodeError::Storage(StorageError::Corrupt(_)))),
+        "{refused:?}"
+    );
+    assert!(!DataDirLock::probe(dir.path()).unwrap().0, "released");
+}
+
+/// A `ts` the node can't store is never signed: the request isn't sent
+/// (the relay here is unreachable, so one sent would fail as
+/// `relay_unreachable`), as the Python's store error, raised out of `_ts`,
+/// stops it. The next request uses a later `ts`, never the unstored one.
+/// A handle that outlives a stopped node can't store one either.
+#[tokio::test]
+async fn a_ts_the_node_cant_store_is_never_signed() {
+    use agentconnect_runtime::node::REST_TS_KEY;
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let clock = clock();
+    let node = open(&cfg, &keys, &clock).unwrap();
+    let execute = |sql: &str| {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    };
+    // An injected failure of the kv write that stores it.
+    for event in ["INSERT", "UPDATE"] {
+        execute(&format!(
+            "CREATE TRIGGER ts_{event} BEFORE {event} ON kv WHEN NEW.key = '{REST_TS_KEY}' \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        ));
+    }
+    let refused = node.rest().revoke_invite("an-invite").await.unwrap_err();
+    assert_eq!(refused.code(), "ts_not_kept", "{refused:?}");
+    let stored = |node: &Native| {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT value FROM kv WHERE key = ?",
+                    &[SqlValue::Text(REST_TS_KEY.into())],
+                )
+            })
+            .unwrap()
+    };
+    assert!(stored(&node).is_empty(), "nothing stored");
+    let handle = node.rest_handle();
+    let unstored = handle.next_ts().unwrap_err();
+    assert_eq!(unstored.code(), "ts_not_kept");
+
+    for event in ["INSERT", "UPDATE"] {
+        execute(&format!("DROP TRIGGER ts_{event}"));
+    }
+    let now = clock.unix_millis() / 1000;
+    let ts = handle.next_ts().unwrap();
+    assert_eq!(ts, now + 2, "after the two it couldn't store");
+    assert_eq!(stored(&node), vec![vec![SqlValue::Text(ts.to_string())]]);
+
+    node.stop().await;
+    assert_eq!(handle.next_ts().unwrap_err().code(), "ts_not_kept");
+}
+
 /// The client is the core's over the MLS store, a node's randomness may
 /// come from the caller, and neither shows a secret in its debug output.
 #[tokio::test]
@@ -249,7 +367,7 @@ async fn the_databases_hand_out_the_core_client() {
     let clock = clock();
     let node = Native::open(
         &cfg,
-        &keys,
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
         clock.clone() as Arc<dyn Clock>,
         Arc::new(TokioTimer),
         Arc::new(NativeTransport::new().unwrap()),
@@ -293,7 +411,7 @@ async fn a_node_that_cant_open_releases_the_data_directory() {
     assert!(matches!(no_relay, Err(NodeError::NoRelay)), "{no_relay:?}");
     assert!(!DataDirLock::probe(dir.path()).unwrap().0);
     // A wrong database key: refused, and released too.
-    let wrong = MemoryKeyStore::new();
+    let wrong = Arc::new(MemoryKeyStore::new());
     wrong.put(DB_KEY, &Sha256::digest(b"another key")).unwrap();
     let refused = open(
         &config(dir.path(), Some("ws://127.0.0.1:9")),
