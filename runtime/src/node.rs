@@ -77,6 +77,8 @@ mod introductions;
     )
 )]
 mod joins;
+#[allow(dead_code, reason = "the node's commit worker calls the knock hooks")]
+mod knocks;
 mod listing;
 mod route;
 mod safety;
