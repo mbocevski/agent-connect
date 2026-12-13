@@ -4,9 +4,11 @@
 # The ruleset on main asks for signed commits, but nothing before a merge
 # looked: a commit made without its signature (a signing key that wasn't
 # unlocked, a missing temporary directory for gpg) looks like any other until
-# the ruleset refuses it, or never, when the PR is squash-merged. A good
-# signature is G, or U (good, but this machine doesn't trust the key); any
-# other state, none included, stops the push.
+# the ruleset refuses it, or never, when the PR is squash-merged. What passes
+# is a commit that carries a signature this check has no reason to refuse:
+# G (good), U (good, but this machine doesn't trust the key) and E (the key
+# isn't in this machine's keyring, as for a commit GitHub or Dependabot
+# signed). N (none), B (bad), X and Y (expired) and R (revoked) stop the push.
 #
 # Reads what is pushed from the environment the hook runner gives a pre-push
 # hook: PRE_COMMIT_TO_REF (the commit pushed) and PRE_COMMIT_REMOTE_NAME.
@@ -32,7 +34,7 @@ fi
 unsigned=""
 while read -r sha state subject; do
     case "$state" in
-    G | U) ;;
+    G | U | E) ;;
     *) unsigned+="  ${sha:0:12} [$state] $subject"$'\n' ;;
     esac
 done < <(git log --format='%H %G? %s' "$main..$new")

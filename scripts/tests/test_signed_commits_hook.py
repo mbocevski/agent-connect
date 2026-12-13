@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -138,6 +139,41 @@ def test_a_tampered_signed_commit_stops_the_push(work: Work) -> None:
     done = work.hook()
     assert done.returncode == 1
     assert "[B]" in done.stderr
+
+
+@pytest.mark.skipif(shutil.which("gpg") is None, reason="needs gpg")
+def test_a_commit_signed_by_a_key_this_machine_lacks_passes(work: Work) -> None:
+    """What GitHub and Dependabot sign is state E here (the key isn't in the
+    keyring), not U: it must not be refused."""
+    home = Path(tempfile.mkdtemp(prefix="ac-gpg-", dir="/tmp"))
+    empty = Path(tempfile.mkdtemp(prefix="ac-gpg-", dir="/tmp"))
+    try:
+        home.chmod(0o700)
+        empty.chmod(0o700)
+        gpg = ["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", ""]
+        env = work.env | {"GNUPGHOME": str(home)}
+        subprocess.run(
+            [*gpg, "--quick-generate-key", "T <t@example.com>", "ed25519", "sign", "never"],
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        work.git("config", "gpg.format", "openpgp")
+        work.git("config", "user.signingkey", "t@example.com")
+        work.env["GNUPGHOME"] = str(home)
+        work.commit("signed by a key we then lose", signed=True)
+        work.env["GNUPGHOME"] = str(empty)
+        assert work.git("log", "-1", "--format=%G?") == "E"
+        done = work.hook()
+        assert done.returncode == 0, done.stderr
+    finally:
+        for d in (home, empty):
+            subprocess.run(
+                ["gpgconf", "--homedir", str(d), "--kill", "gpg-agent"],
+                capture_output=True,
+                check=False,
+            )
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def test_without_the_remotes_main_it_stops_and_says_to_fetch(work: Work) -> None:
