@@ -225,6 +225,7 @@ def test_the_batch_tests_time_limit_is_a_hang_guard_not_the_suites_ten_seconds()
     assert not re.search(r"\.wait\(timeout=|communicate\(timeout=", text)
     assert "timeout: int = 10 * HANG_LIMIT" in text
 
+
 def test_the_lock_tests_that_the_job_runs_skip_themselves_without_flock() -> None:
     """Why the job insists on `flock`: this is the skip it must never meet."""
     for name in LOCK_TESTS:
