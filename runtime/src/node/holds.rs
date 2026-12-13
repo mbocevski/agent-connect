@@ -475,4 +475,37 @@ mod tests {
         })
         .unwrap();
     }
+
+    /// Settings without the task window read it as no window: an approved
+    /// task's next update is held again, never let through for good.
+    #[tokio::test]
+    async fn a_missing_task_window_never_lets_an_approved_task_through() {
+        use crate::policy::{HoldRequest, Settings};
+        let (_dir, node, group) = node();
+        let settings =
+            Settings::default().replaced("task_approval_window_secs", serde_json::Value::Null);
+        let inner = json!({"kind": "a2a.task_status",
+            "body": {"taskId": "t-1", "status": {"state": "w"}}});
+        let got = node.transact(None, |t| {
+            let now = t.now_secs();
+            t.stored(|tx| {
+                tasks::set_task_state(tx, &group, "ac:v0:peer", "t-1", "approved", now)?;
+                let request = HoldRequest {
+                    group_id: &group,
+                    sender: "ac:v0:peer",
+                    instance: "00000000000000aa",
+                    inner: inner.as_object().unwrap(),
+                    size: 10,
+                    settings: &settings,
+                    trigger: false,
+                    direction: "in",
+                };
+                held::hold_for_approval(tx, now, &request)
+            })
+        });
+        assert_eq!(
+            got.unwrap().map(|d| d.reason),
+            Some("require_approval".into())
+        );
+    }
 }
