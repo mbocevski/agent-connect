@@ -1,10 +1,10 @@
 //! Epoch freshness (SPEC 9.5, ADR-009), ported from the Python runtime's
-//! `agentconnect.runtime.freshness`: so far, its rules. Whether a group is
+//! `agentconnect.runtime.freshness`: its rules, and the service that hears
+//! beacons, follows commits and sends this instance's own. Whether a group is
 //! stale for this instance now (from the beacons heard and when, or for an
 //! anchored group, from its anchor), what the outbox holds while it is, the
 //! stored per-group state, and the checks before an anchored `freshness` is
-//! set. The service that hears beacons, follows commits and sends this
-//! instance's own beacons comes next.
+//! set; and the timer ([`Timer`]) and the hooks the node calls.
 //!
 //! In a group whose policy sets `freshness = {interval: T, identities: k}`,
 //! the instance is fresh while beacons that count come from at least `k`
@@ -21,6 +21,10 @@ use crate::platform::StorageError;
 use crate::pyjson::{self, Json};
 use crate::store::outbox::OutboxRow;
 use crate::store::{GroupRow, MemberRow};
+
+mod timer;
+
+pub use timer::{SendError, Timer, TimerHost, after_commit, entered_epoch, seal, settle_anchored};
 
 /// The beacon's kind.
 pub const BEACON: &str = "control.beacon";
