@@ -61,6 +61,15 @@ OK = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\
 OK += b"connection: close\r\n\r\n{}"
 
 
+@pytest.fixture(autouse=True)
+def no_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Creating a certificate syncs three files to disk. On a disk that other
+    processes are writing to the syncs dominate (one creation took up to
+    27 s under load, past the 10 s test limit). Durability isn't under test
+    here: the certificates only have to exist."""
+    monkeypatch.setattr(os, "fsync", lambda _fd: None)
+
+
 @pytest.fixture
 def data_dir() -> Iterator[Path]:
     d = Path(tempfile.mkdtemp(prefix="ac-tls-"))

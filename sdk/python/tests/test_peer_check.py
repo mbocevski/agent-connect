@@ -81,10 +81,19 @@ async def test_attach_refuses_another_users_socket(
 
 
 async def test_attach_over_tcp_refuses_a_server_without_the_pinned_certificate(
-    isolated_env: None, data_dir: Path, short_dir: Path
+    isolated_env: None,
+    data_dir: Path,
+    short_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The daemon's certificate is pinned in the data directory; a squatter
     # on the port presents another one and gets nothing.
+    #
+    # Writing a certificate syncs three files to disk. On a disk that other
+    # processes are writing to, the syncs dominate: creating one certificate
+    # took up to 27 s, so the two here can pass this test's 10 s limit.
+    # Durability isn't under test: the certificates only have to exist.
+    monkeypatch.setattr(os, "fsync", lambda _fd: None)
     ensure_certificate(data_dir, SystemClock().now())
     ensure_certificate(short_dir, SystemClock().now())
     listener = socket.create_server(("127.0.0.1", 0))
