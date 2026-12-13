@@ -557,8 +557,10 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
         self.stored(|tx| audit_add(tx, &row, keep))
     }
 
+    /// A random id; if the random source fails, the message fails
+    /// (retried), never sent under a fixed id.
     fn new_msg_id(&self) -> String {
-        self.t.node.new_msg_id()
+        self.msg_id_or_fail(self.t.node.try_new_msg_id())
     }
 
     /// The steps run on the caller's transaction, lent whole, as one step
@@ -627,6 +629,17 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
+    /// `id`, or, recording the failure, an empty one the message never
+    /// goes out under.
+    fn msg_id_or_fail(&self, id: Option<String>) -> String {
+        id.unwrap_or_else(|| {
+            self.failure
+                .borrow_mut()
+                .get_or_insert(storage("randomness"));
+            String::new()
+        })
+    }
+
     /// What queueing answered, unless a seam was hit or a question met a
     /// store failure on the way: then that, whatever it answered.
     fn answer(self, queued: Result<(String, &'static str), QueueError>) -> Result<Queued, Failure> {
@@ -1311,6 +1324,25 @@ mod tests {
             ),
         );
         assert_eq!(reply, [vec![SqlValue::Text(r#"["m-bystander"]"#.into())]]);
+    }
+
+    /// A message id the random source can't give is none, never a fixed
+    /// one (two sends would share it at the relay); a queued message then
+    /// fails, nothing written.
+    #[tokio::test]
+    async fn a_msg_id_the_random_source_cant_give_fails_the_message() {
+        assert_eq!(super::super::events::msg_id_of::<()>(Err(())), None);
+        let id = super::super::events::msg_id_of(Ok::<_, ()>([7_u8; 16])).unwrap();
+        assert_eq!(id.len(), 22, "16 bytes, base64url");
+        let (_dir, node, _) = node();
+        let failed = node
+            .transact(None, |t| {
+                let sender = sender(t);
+                assert_eq!(sender.msg_id_or_fail(None), String::new());
+                sender.answer(Ok((String::new(), "queued")))
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
     }
 
     /// A human's `control.resume` starts the loop guard again.
