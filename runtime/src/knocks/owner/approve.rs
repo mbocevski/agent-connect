@@ -1,0 +1,651 @@
+//! The door owner's approval of a knock (`KnockService`'s approvals, SPEC
+//! 6.6.4): what waits for the human, the human's and a standing rule's
+//! approval (a new group, hidden until the knocker is in, its Add queued),
+//! what lapses, and an approval that can't be completed.
+
+use std::cell::Cell;
+
+use agentconnect_core::encoding::{b64, b64_decode};
+use serde_json::Value;
+
+use super::{
+    Abort, KnockAudit, KnockOwnerHost, OwnerError, OwnerKnocks, event, in_tx, n, obj, opt, s,
+};
+use crate::errors::ApiError;
+use crate::inbound::Failure;
+use crate::introductions;
+use crate::platform::{StorageError, Tx};
+use crate::pyjson::Json;
+use crate::rules::connections;
+use crate::store::knocks::{self, Decision, KnockRequestRow};
+use crate::store::membership::{self, NewGroup};
+use crate::store::trust::{self as trust_store, AutoConnection};
+use crate::store::{groups, invites, listings, members, outbox, savepoint};
+use crate::tokens::Human;
+use crate::trust::{MAX_PURPOSE_CHARS, identity_fingerprint, one_line};
+
+/// No Add, and no Welcome, this close to a deadline (`ADD_MARGIN_SECS`).
+pub const ADD_MARGIN_SECS: i64 = 60;
+
+/// How long after its `ts` a knocker waits for its Welcome (`GIVE_UP_SECS`,
+/// SPEC 6.6.6: the knock's lifetime and the clock skew it allows).
+pub const GIVE_UP_SECS: i64 = 3_900;
+
+/// The failpoint between the core's new group and its rows.
+const AFTER_GROUP: &str = "knock_approve.after_group";
+
+fn api(status: u16, code: &str, message: &str) -> OwnerError {
+    ApiError::new(status, code, message).into()
+}
+
+fn not_pending() -> OwnerError {
+    api(404, "not_found", "no such pending request")
+}
+
+/// A stored value that can't be what it is: the row fails, never retried.
+fn corrupt(what: &str) -> StorageError {
+    StorageError::Corrupt(what.to_owned())
+}
+
+/// An event that could not be recorded, as the store's failure: the
+/// caller's transaction is rolled back with it.
+fn aborted(a: Abort) -> StorageError {
+    match a {
+        Abort::Storage(e) => e,
+        Abort::Event(f) => StorageError::Backend(f.reason),
+    }
+}
+
+/// A listing's description, the default purpose of its group (`_purpose`):
+/// none for no description.
+fn description(content: &str) -> Result<String, StorageError> {
+    let parsed: Value = serde_json::from_str(content).map_err(|_| corrupt("listings.content"))?;
+    match parsed.as_object().map(|o| o.get("description")) {
+        Some(None) => Ok(String::new()),
+        Some(Some(Value::String(d))) => Ok(d.clone()),
+        _ => Err(corrupt("listings.content")),
+    }
+}
+
+/// What this runtime already knows about a knocker (`_known`): the active
+/// groups it shares with it, and those where the human verified it.
+fn known(tx: &dyn Tx, identity: &str) -> Result<Json, StorageError> {
+    let (mut shared, mut verified) = (0_i64, Vec::new());
+    for g in groups::all(tx)? {
+        if g.status != "active" {
+            continue;
+        }
+        let Some(member) = members::of(tx, &g.group_id)?
+            .into_iter()
+            .find(|m| m.identity == identity)
+        else {
+            continue;
+        };
+        shared += 1;
+        if member.verified {
+            verified.push(s(&g.name));
+        }
+    }
+    Ok(obj(vec![
+        ("groups", n(shared)),
+        ("verified_in", Json::Array(verified)),
+    ]))
+}
+
+/// A knock's audit row: metadata only (`_audit`).
+fn audit<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    row: &KnockRequestRow,
+    decision: &str,
+    reason: &str,
+) -> Result<(), StorageError> {
+    host.audit_knock(
+        tx,
+        &KnockAudit {
+            sender: &row.identity,
+            msg_id: "",
+            size: 0,
+            decision,
+            reason,
+        },
+    )
+}
+
+/// Close this instance's open invites of a group that is gone
+/// (`GroupService.close_invites`): `revoking`, so the timer revokes them at
+/// the relay.
+fn close_invites<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    group_id: &str,
+) -> Result<(), StorageError> {
+    let ids: Vec<String> = invites::invites(tx, "open")?
+        .into_iter()
+        .filter(|i| i.group_id == group_id)
+        .map(|i| i.invite_id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for invite_id in &ids {
+        invites::set_invite_status(tx, invite_id, "revoking")?;
+    }
+    host.wake_invites();
+    Ok(())
+}
+
+/// The approved knock can't be completed (`add_failed`): the approval
+/// fails, its secret goes, and its group is ended (or, if the knocker was
+/// added, it is removed again). The human hears of it; the knocker
+/// doesn't. Nothing for a request that is gone or already decided.
+///
+/// It runs in the caller's transaction, all of it or none: a rule change's
+/// recheck, say, commits with it. The core's delete of the group and the
+/// event's notice go once that transaction commits, never on a rollback.
+///
+/// # Errors
+///
+/// The store's, or the event's as the store's.
+pub fn add_failed<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    request_id: &str,
+    code: &str,
+) -> Result<(), StorageError> {
+    savepoint(tx, |tx| fail(host, tx, request_id, code))
+}
+
+/// [`add_failed`]'s reads and writes, in its savepoint.
+fn fail<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    request_id: &str,
+    code: &str,
+) -> Result<(), StorageError> {
+    let Some(req) = knocks::get(tx, request_id)? else {
+        return Ok(());
+    };
+    let group = match req.group_id.as_deref() {
+        None => None,
+        Some(group_id) => groups::get(tx, group_id)?,
+    };
+    let added = match &group {
+        None => false,
+        Some(g) => members::of(tx, &g.group_id)?
+            .iter()
+            .any(|m| m.identity == req.identity),
+    };
+    let now = host.now();
+    let decision = Decision {
+        expect: &["pending", "auto", "approving"],
+        ..Decision::default()
+    };
+    if !knocks::decide(tx, request_id, "failed", now, &decision)? {
+        return Ok(());
+    }
+    audit(
+        host,
+        tx,
+        &req,
+        "drop",
+        &format!("knock_approval_failed:{code}"),
+    )?;
+    let mut gone = None;
+    if let Some(g) = &group {
+        trust_store::end_auto(tx, &g.group_id, &req.identity, now)?;
+        if g.status == "active" {
+            if added {
+                let payload = obj(vec![(
+                    "intent",
+                    obj(vec![("type", s("remove")), ("identity", s(&req.identity))]),
+                )]);
+                outbox::enqueue(tx, "commit", Some(&g.group_id), &payload, now)?;
+                host.wake_outbox();
+            } else {
+                // Nobody else was ever in it: it goes, here and in the
+                // core. Any invite it had is closed like a leaver's.
+                membership::delete(tx, &g.group_id)?;
+                close_invites(host, tx, &g.group_id)?;
+                gone = Some(
+                    b64_decode(&g.group_id, "group_id")
+                        .map_err(|_| corrupt("knock_requests.group_id"))?,
+                );
+            }
+        }
+    }
+    let mut batch = Vec::new();
+    let data = obj(vec![
+        ("request_id", s(request_id)),
+        ("group_id", opt(req.group_id.as_deref())),
+        ("code", s(code)),
+    ]);
+    let cause = format!("knock={request_id}/failed");
+    event(host, tx, &mut batch, "knock_approval_failed", &cause, &data).map_err(aborted)?;
+    // Only once the failure is kept: the core's delete can't be undone.
+    if let Some(gid) = gone {
+        host.delete_group_soon(&gid);
+    }
+    host.notify_soon(batch);
+    tracing::info!(code, "knock_approval_failed");
+    Ok(())
+}
+
+impl<H: KnockOwnerHost> OwnerKnocks<H> {
+    /// **Human-only.** Knocks waiting for the human, oldest first, with
+    /// what the human decides on (`approvals`). The name and the note are
+    /// the knocker's claims (`*_verified: false`). Lapsed ones expire
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// The store's, also for a request whose identity isn't one.
+    pub fn approvals(&self, _human: &Human<'_>) -> Result<Vec<Json>, Failure> {
+        self.expire_due(None)?;
+        in_tx(&self.host, |tx, _| {
+            let mut out = Vec::new();
+            for r in knocks::in_states(tx, &["pending"])? {
+                let fingerprint = identity_fingerprint(&r.identity)
+                    .map_err(|_| corrupt("knock_requests.identity"))?;
+                let mut fields = vec![
+                    ("kind", s("knock")),
+                    ("request_id", s(&r.request_id)),
+                    ("group_id", Json::Null),
+                    ("identity", s(&r.identity)),
+                    ("display_name", s(r.display_name.as_deref().unwrap_or(""))),
+                    ("display_name_verified", Json::Bool(false)),
+                    ("fingerprint", s(&fingerprint)),
+                    ("received_at", n(r.received_at)),
+                    (
+                        "listing",
+                        obj(vec![("directory", s(&r.directory)), ("name", s(&r.name))]),
+                    ),
+                    ("note", opt(r.note.as_deref())),
+                    ("note_verified", Json::Bool(false)),
+                    ("ts", n(r.ts)),
+                    ("lapses_at", n(r.lapses_at)),
+                    ("known", known(tx, &r.identity)?),
+                ];
+                if let Some(domain) = r.owner_domain.as_deref() {
+                    fields.push(("owner_domain", s(domain)));
+                    fields.push(("owner_domain_check", opt(r.owner_check.as_deref())));
+                }
+                out.push(obj(fields));
+            }
+            Ok(out)
+        })
+    }
+
+    /// How many knocks wait for the human (`pending`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn pending(&self) -> Result<usize, Failure> {
+        in_tx(&self.host, |tx, _| {
+            Ok(knocks::in_states(tx, &["pending"])?.len())
+        })
+    }
+
+    /// A request in `status` that may still be approved
+    /// (`_pending_request`): one this close to its lapse expires now.
+    fn pending_request(
+        &self,
+        request_id: &str,
+        status: &str,
+    ) -> Result<KnockRequestRow, OwnerError> {
+        let row = in_tx(&self.host, |tx, _| Ok(knocks::get(tx, request_id)?))?;
+        let Some(row) = row.filter(|r| r.status == status) else {
+            return Err(not_pending());
+        };
+        if self.host.now() >= row.lapses_at.saturating_sub(ADD_MARGIN_SECS) {
+            self.expire_due(Some(request_id))?;
+            return Err(api(
+                409,
+                "expired",
+                "the knock lapsed (an hour after it was sent)",
+            ));
+        }
+        Ok(row)
+    }
+
+    /// The group's purpose (`_purpose`): the one given, or the listing's
+    /// description; one line of at most [`MAX_PURPOSE_CHARS`] characters.
+    fn purpose(&self, row: &KnockRequestRow, purpose: Option<&str>) -> Result<String, OwnerError> {
+        let purpose = match purpose {
+            Some(p) => p.to_owned(),
+            None => in_tx(&self.host, |tx, _| {
+                match listings::get(tx, &row.directory, &row.name)? {
+                    None => Ok(String::new()),
+                    Some(listing) => Ok(description(&listing.content)?),
+                }
+            })?,
+        };
+        if purpose.chars().count() > MAX_PURPOSE_CHARS || !one_line(&purpose) {
+            let msg = format!("purpose must be one line of at most {MAX_PURPOSE_CHARS} characters");
+            return Err(api(400, "bad_request", &msg));
+        }
+        Ok(purpose)
+    }
+
+    /// **Human-only.** Create the new group for an approved knock and
+    /// queue its Add (`approve`, SPEC 6.6.4). The group is named after the
+    /// listing, and its purpose (the scope the knocker's agent sees)
+    /// defaults to the listing's description. It stays hidden from the
+    /// agent until the knocker is in.
+    ///
+    /// Only the human approves a knock; the agent can't, without the
+    /// human's proof:
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::knocks::owner::{KnockOwnerHost, OwnerKnocks};
+    ///
+    /// fn agent<H: KnockOwnerHost>(owner: &OwnerKnocks<H>) {
+    ///     let _ = owner.approve("kn-1", None);
+    /// }
+    /// ```
+    ///
+    /// nor approve one as a rule would:
+    ///
+    /// ```compile_fail,E0624
+    /// use agentconnect_runtime::knocks::owner::{KnockOwnerHost, OwnerKnocks};
+    ///
+    /// fn agent<H: KnockOwnerHost>(owner: &OwnerKnocks<H>) {
+    ///     let _ = owner.approve_as("kn-1", None, true);
+    /// }
+    /// ```
+    ///
+    /// nor list what waits for the human:
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::knocks::owner::{KnockOwnerHost, OwnerKnocks};
+    ///
+    /// fn agent<H: KnockOwnerHost>(owner: &OwnerKnocks<H>) {
+    ///     let _ = owner.approvals();
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found` for no pending request of that id, `409 expired`
+    /// for one about to lapse, `400 bad_request` for a purpose that isn't
+    /// one line of at most 500 characters or a group the core refuses; the
+    /// store's.
+    pub fn approve(
+        &self,
+        _human: &Human<'_>,
+        request_id: &str,
+        purpose: Option<&str>,
+    ) -> Result<Json, OwnerError> {
+        self.approve_as(request_id, purpose, false)
+    }
+
+    /// [`Self::approve`], by the human or (`auto`) for a standing rule's
+    /// decision, the knocker `auto` in the group then.
+    fn approve_as(
+        &self,
+        request_id: &str,
+        purpose: Option<&str>,
+        auto: bool,
+    ) -> Result<Json, OwnerError> {
+        let host = &self.host;
+        let status = if auto { "auto" } else { "pending" };
+        let row = self.pending_request(request_id, status)?;
+        let purpose = self.purpose(&row, purpose)?;
+        let gid = host
+            .create_group(&row.name, &purpose)
+            .map_err(|e| api(400, "bad_request", &e.to_string()))?;
+        let group_id = b64(&gid);
+        if let Err(e) = self.record_approval(&row, &purpose, &group_id, auto) {
+            host.delete_group(&gid);
+            return Err(e);
+        }
+        tracing::info!("knock_approved");
+        host.wake();
+        Ok(obj(vec![
+            ("status", s("approving")),
+            ("group_id", s(&group_id)),
+        ]))
+    }
+
+    /// The new group's rows, its frame and Add queued, the request
+    /// `approving`, and the approval recorded, in one transaction.
+    fn record_approval(
+        &self,
+        row: &KnockRequestRow,
+        purpose: &str,
+        group_id: &str,
+        auto: bool,
+    ) -> Result<(), OwnerError> {
+        let host = &self.host;
+        host.failpoint(AFTER_GROUP).map_err(|e| {
+            OwnerError::Failed(crate::emit::stored(StorageError::Backend(e.to_string())))
+        })?;
+        let status = if auto { "auto" } else { "pending" };
+        let request_id = row.request_id.as_str();
+        let lost = Cell::new(false);
+        let done = in_tx(host, |tx, batch| {
+            let now = host.now();
+            let tier = auto && Self::restricted_rule(tx, row.rule.as_deref())?;
+            membership::add(
+                tx,
+                &NewGroup {
+                    group_id: group_id.to_owned(),
+                    name: row.name.clone(),
+                    purpose: purpose.to_owned(),
+                    policy: Json::Object(Vec::new()),
+                    adapter: host.default_adapter(),
+                    status: "active".into(),
+                    out_of_sync: false,
+                    out_of_sync_reason: None,
+                    epoch: 0,
+                    created_at: now,
+                    last_own_commit_at: now,
+                    msgs_since_commit: 0,
+                    // The agent's once the knocker is in.
+                    hidden: true,
+                    origin: Some(obj(vec![
+                        ("kind", s("knock")),
+                        ("directory", s(&row.directory)),
+                        ("name", s(&row.name)),
+                    ])),
+                    adapters: None,
+                    // A rule with the restricted profile connects into the
+                    // restricted tier: never the main agent's (ADR-007
+                    // Decision 6).
+                    tier,
+                },
+            )?;
+            host.refresh(tx, group_id)?;
+            membership::set_display_name(tx, group_id, &host.me(), &host.display_name())?;
+            let msg_id = host.new_msg_id();
+            let frame = obj(vec![
+                (
+                    "frame",
+                    obj(vec![
+                        ("t", s("group.create")),
+                        ("group_id", s(group_id)),
+                        ("epoch", n(0)),
+                        ("msg_id", s(&msg_id)),
+                    ]),
+                ),
+                ("msg_id", s(&msg_id)),
+            ]);
+            outbox::enqueue(tx, "frame", None, &frame, now)?;
+            host.wake_outbox();
+            let add = obj(vec![(
+                "intent",
+                obj(vec![
+                    ("type", s("knock_add")),
+                    ("request_id", s(request_id)),
+                ]),
+            )]);
+            outbox::enqueue(tx, "commit", Some(group_id), &add, now)?;
+            host.wake_outbox();
+            let decision = Decision {
+                expect: &[status],
+                keep_secret: true,
+                group_id: Some(group_id),
+                purpose: Some(purpose),
+                ..Decision::default()
+            };
+            if !knocks::decide(tx, request_id, "approving", now, &decision)? {
+                lost.set(true);
+                return Err(StorageError::Backend("decided meanwhile".into()).into());
+            }
+            if auto {
+                Self::add_connection(tx, row, group_id, now)?;
+                batch.extend(host.rule_approved(tx, group_id, request_id)?);
+            } else {
+                self.audit(tx, row, "approved", "")?;
+            }
+            let cause = format!("knock={request_id}/approved");
+            let data = obj(vec![
+                ("request_id", s(request_id)),
+                ("group_id", s(group_id)),
+            ]);
+            event(host, tx, batch, "knock_approved", &cause, &data)
+        });
+        match done {
+            Err(_) if lost.get() => Err(not_pending()),
+            Err(f) => Err(f.into()),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// The knocker's connection a rule made (`add_auto_connection`): its
+    /// lifetime from the rule, and what it keeps of the introduction it
+    /// used.
+    fn add_connection(
+        tx: &mut dyn Tx,
+        row: &KnockRequestRow,
+        group_id: &str,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        let rule = row
+            .rule
+            .clone()
+            .ok_or_else(|| corrupt("knock_requests.rule"))?;
+        let anchor = row
+            .anchor
+            .clone()
+            .ok_or_else(|| corrupt("knock_requests.anchor"))?;
+        let rule_hash = row
+            .rule_hash
+            .clone()
+            .ok_or_else(|| corrupt("knock_requests.rule_hash"))?;
+        let kept = introductions::kept(tx, row.intro_id.as_deref())?;
+        let expires_at = connections::expiry(tx, &rule, now)?;
+        let connection = AutoConnection {
+            group_id: group_id.to_owned(),
+            identity: row.identity.clone(),
+            owner_domain: if anchor == "owner_domain" {
+                row.owner_domain.clone()
+            } else {
+                None
+            },
+            rule,
+            anchor,
+            via: "knock".into(),
+            request_id: row.request_id.clone(),
+            rule_hash,
+            approved_at: now,
+            expires_at,
+            ended_at: None,
+            display_name: row.display_name.clone(),
+            note: row.note.clone(),
+            directory: Some(row.directory.clone()),
+            name: Some(row.name.clone()),
+            ending: None,
+            instances: None,
+            mailbox_id: Some(row.mailbox_id.clone()),
+            introducer: kept.as_ref().map(|k| k.introducer.clone()),
+            intro_id: kept.as_ref().map(|k| k.intro_id.clone()),
+            intro_group: kept.and_then(|k| k.intro_group),
+        };
+        if trust_store::add_auto(tx, &connection)? {
+            Ok(())
+        } else {
+            // Its hold, lifetime and revocation would be lost.
+            Err(StorageError::Backend("open_connection".into()))
+        }
+    }
+
+    /// Whether a rule's approval goes into the restricted tier
+    /// (`_restricted_rule`): a rule gone since it decided does too, until
+    /// `still_approves` stops the approval.
+    fn restricted_rule(tx: &dyn Tx, name: Option<&str>) -> Result<bool, StorageError> {
+        let rule = match name {
+            None => None,
+            Some(name) => trust_store::rule(tx, name)?,
+        };
+        Ok(rule.is_none_or(|r| r.profile == "restricted"))
+    }
+
+    /// Carry out a rule's decision now; if that fails, the timer does
+    /// (`_approve_soon`).
+    pub fn approve_soon(&self, request_id: &str) {
+        if self.approve_auto(request_id).is_err() {
+            tracing::warn!("knock_auto_approve_retry");
+            self.host.wake();
+        }
+    }
+
+    /// Carry out a standing rule's decision on a knock, as the human's
+    /// approval would (`approve_auto`, SPEC 6.6.4 "On approve"). A rule that
+    /// no longer approves it, or an approval that can't be made, leaves the
+    /// knock to the human; one about to lapse expires. Runs after the
+    /// decision commits, and again from the timer.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or the event's.
+    pub fn approve_auto(&self, request_id: &str) -> Result<(), Failure> {
+        let row = in_tx(&self.host, |tx, _| Ok(knocks::get(tx, request_id)?))?;
+        let Some(row) = row.filter(|r| r.status == "auto") else {
+            return Ok(());
+        };
+        if !in_tx(&self.host, |tx, _| Ok(self.rule_stands(tx, &row)?))? {
+            return self.to_human(&row);
+        }
+        match self.approve_as(request_id, None, true) {
+            Ok(_) => Ok(()),
+            Err(OwnerError::Api(e)) if e.code == "expired" => Ok(()),
+            Err(OwnerError::Api(e)) => {
+                tracing::info!(code = %e.code, "knock_auto_approve_failed");
+                self.to_human(&row)
+            }
+            Err(OwnerError::Failed(f)) => Err(f),
+        }
+    }
+
+    /// Lapse what is due (`expire_due`, SPEC 6.6.4): what waits for the
+    /// human or a rule at its `lapses_at` (`force`: this one now), and
+    /// approvals whose Add never got its Welcome out before the knocker
+    /// gave up.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or an event's.
+    pub fn expire_due(&self, force: Option<&str>) -> Result<(), Failure> {
+        let host = &self.host;
+        let now = host.now();
+        let waiting = in_tx(host, |tx, _| {
+            Ok(knocks::in_states(tx, &["pending", "auto", "checking"])?)
+        })?;
+        for r in waiting {
+            if now >= r.lapses_at || force == Some(r.request_id.as_str()) {
+                self.decide(&r, "expired", "knock_expired")?;
+            }
+        }
+        let approving = in_tx(host, |tx, _| Ok(knocks::in_states(tx, &["approving"])?))?;
+        for r in approving {
+            if now >= r.ts.saturating_add(GIVE_UP_SECS) {
+                in_tx(host, |tx, _| {
+                    Ok(add_failed(host, tx, &r.request_id, "lapsed")?)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}

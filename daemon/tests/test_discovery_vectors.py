@@ -34,6 +34,7 @@ def test_the_script_writes_every_discovery_vector_file() -> None:
     assert sorted(p.name for p in gen.outputs()) == [
         "runtime-directory.json",
         "runtime-drafts.json",
+        "runtime-knock-approve.json",
         "runtime-knock-lookups.json",
         "runtime-knock-owner.json",
         "runtime-knock-requests.json",
@@ -68,3 +69,15 @@ def test_the_knock_owner_vectors_leave_the_evaluation_as_they_found_it() -> None
     gen.knock_owner_vectors()
     assert knocks.decide is evaluation.decide
     assert knocks.still_approves is evaluation.still_approves
+
+
+def test_the_knock_approve_vectors_leave_the_knock_module_as_they_found_it() -> None:
+    """The approval vectors script the rules' evaluation and count message
+    ids by replacing the knock module's ``still_approves`` and ``new_msg_id``;
+    the tests that run after them in the same process must get the real
+    ones back."""
+    from agentconnect.runtime import engine, evaluation, knocks  # noqa: PLC0415
+
+    gen.knock_approve_vectors()
+    assert knocks.still_approves is evaluation.still_approves
+    assert knocks.new_msg_id is engine.new_msg_id

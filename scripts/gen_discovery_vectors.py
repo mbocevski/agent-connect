@@ -20,6 +20,10 @@ be checked against them.
   ``KnockService`` (a knock received, dropped, held or decided by a rule;
   the human's rejection and the decisions after), its surroundings scripted
   (``runtime/tests/knock_owner_vectors.rs``).
+* ``testdata/runtime-knock-approve.json``: the door owner's approval of a
+  knock (``KnockService``: the approvals the human sees, the human's and a
+  rule's approval, what lapses, and an approval that fails), its
+  surroundings scripted (``runtime/tests/knock_approve_vectors.rs``).
 * ``testdata/runtime-drafts.json``: the owner's listing drafts
   (``agentconnect.runtime.listing``): ``_draft`` and ``preview`` through a
   stand-in engine and store, ``trust.says_human_approves``, and the API's
@@ -127,6 +131,7 @@ OWNERFILE_OUT = ROOT / "testdata" / "runtime-ownerfile.json"
 LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 KNOCK_REQUESTS_OUT = ROOT / "testdata" / "runtime-knock-requests.json"
 KNOCK_OWNER_OUT = ROOT / "testdata" / "runtime-knock-owner.json"
+KNOCK_APPROVE_OUT = ROOT / "testdata" / "runtime-knock-approve.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 SCHEDULE_OUT = ROOT / "testdata" / "runtime-owner-domain-schedule.json"
@@ -1793,6 +1798,420 @@ def knock_owner_vectors() -> dict[str, Any]:
                 "now": OWNER_NOW,
             }
             steps = [_owner_step(world, step) for step in _owner_cases(world)]
+        finally:
+            store.close()
+    return {"setup": setup, "steps": steps}
+
+
+# -- the owner: approving a knock, and an approval that fails ------------------
+
+APPROVE_NOW = OWNER_NOW + 10 * 86_400
+APPROVE_CONFIG = {"default_adapter": "a2a", "display_name": "Owner"}
+FIXTURE_GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"
+ENDED_GROUP = "ZW5kZWQtZ3JvdXAtLS0tLQ"
+
+
+class _ApproveWorld(_OwnerWorld):
+    """The owner world, with what approving a knock needs besides: the
+    core's groups, the group's refresh, the outbox's and the invites' wakes
+    and the rules' approval scripted and logged; the outbox, the rules'
+    expiry, the introductions kept and the invites closed are the real ones
+    over the store."""
+
+    def __init__(self, store: Any) -> None:
+        from agentconnect.runtime.engine import Engine  # noqa: PLC0415
+        from agentconnect.runtime.groups import GroupService  # noqa: PLC0415
+        from agentconnect.runtime.introductions import IntroductionService  # noqa: PLC0415
+        from agentconnect.runtime.trust import RuleService  # noqa: PLC0415
+
+        super().__init__(store)
+        knocks = knocks_module()
+        log, world, engine = self.log, self, self.engine
+        self.made = 0
+        self.msg_ids = 0
+
+        def create_group(name: str, purpose: str) -> bytes:
+            log.append(["create_group", name, purpose])
+            failed = world.step.get("create")
+            if failed is not None:
+                e = ac.AgentConnectError(failed["message"])
+                e.kind = failed["kind"]  # the binding sets it too
+                raise e
+            world.made += 1
+            return bytes([0xA0 + world.made]) * 16
+
+        def delete_group(gid: bytes) -> None:
+            log.append(["delete_group", _b64(gid)])
+
+        def hit(name: str) -> None:
+            if world.step.get("failpoint") == name:
+                log.append(["failpoint", name])
+                msg = f"failpoint {name}"
+                raise RuntimeError(msg)
+
+        def approved(group_id: str, via: str, request_id: str) -> list[Any]:
+            log.append(["approved", group_id, via, request_id])
+            return []
+
+        engine.client.create_group = create_group
+        engine.client.delete_group = delete_group
+        engine.failpoints = types.SimpleNamespace(hit=hit)
+        engine.config.default_adapter = APPROVE_CONFIG["default_adapter"]
+        engine.config.display_name = APPROVE_CONFIG["display_name"]
+        engine._refresh = lambda group_id: log.append(["refresh", group_id])
+        engine._outbox_wake = types.SimpleNamespace(set=lambda: log.append(["wake_outbox"]))
+        engine._enqueue = types.MethodType(Engine._enqueue, engine)
+        engine._defer = lambda action: action()
+        engine.rules.approved = approved
+        engine.rules.expiry = types.MethodType(
+            RuleService.expiry, types.SimpleNamespace(_engine=engine)
+        )
+        engine.introductions.kept = types.MethodType(
+            IntroductionService.kept, types.SimpleNamespace(_store=self.store)
+        )
+        engine.groups = types.SimpleNamespace(
+            close_invites=types.MethodType(
+                GroupService.close_invites,
+                types.SimpleNamespace(_engine=engine, wake=lambda: log.append(["wake_invites"])),
+            )
+        )
+        s = self.service
+        for name in (
+            "_known",
+            "approvals",
+            "pending",
+            "_pending_request",
+            "_purpose",
+            "approve",
+            "_restricted_rule",
+            "_approve_soon",
+            "approve_auto",
+            "expire_due",
+            "add_failed",
+        ):
+            setattr(s, name, types.MethodType(getattr(knocks.KnockService, name), s))
+
+
+def _approve_tables(store: Any) -> dict[str, Any]:
+    db = store._db  # the vectors read the rows as stored
+
+    def rows(sql: str) -> list[list[Any]]:
+        return [[_cell(v) for v in row] for row in db.execute(sql)]
+
+    return {
+        "knock_requests": rows("SELECT * FROM knock_requests ORDER BY request_id"),
+        # The fixture's own group and the two rows it queued aside.
+        "groups": rows(
+            f"SELECT * FROM groups WHERE group_id != '{FIXTURE_GROUP}' ORDER BY group_id"  # noqa: S608 - a constant
+        ),
+        "members": rows(
+            f"SELECT * FROM members WHERE group_id != '{FIXTURE_GROUP}' "  # noqa: S608 - a constant
+            "ORDER BY group_id, identity"
+        ),
+        "outbox": rows("SELECT * FROM outbox WHERE seq > 2 ORDER BY seq"),
+        "auto_connections": rows("SELECT * FROM auto_connections ORDER BY group_id, identity"),
+        "invites": rows("SELECT invite_id, group_id, status FROM invites ORDER BY invite_id"),
+    }
+
+
+def _sql_param(value: Any) -> Any:
+    """A parameter of a ``sql`` step: ``{"blob": <b64>}`` for a BLOB."""
+    if isinstance(value, dict):
+        return _unb64(value["blob"])
+    return value
+
+
+def _approve_step(world: _ApproveWorld, step: dict[str, Any]) -> dict[str, Any]:
+    """Run one step with ``knocks.still_approves`` scripted and
+    ``knocks.new_msg_id`` counting, both put back after it."""
+    knocks = knocks_module()
+    real = (knocks.still_approves, knocks.new_msg_id)
+
+    def still_approves(  # noqa: PLR0913 - its signature
+        store: Any, request: Any, rule: str, digest: str, *, active: bool, restricted: bool
+    ) -> bool:
+        world.log.append(["still_approves", _request_json(request), rule, digest])
+        return bool(step.get("stands"))
+
+    def new_msg_id() -> str:
+        world.msg_ids += 1
+        return f"msg-{world.msg_ids}"
+
+    try:
+        setattr(knocks, "still_approves", still_approves)  # noqa: B010 - the scripted evaluation
+        setattr(knocks, "new_msg_id", new_msg_id)  # noqa: B010 - ids the file can keep
+        return _run_approve_step(world, step)
+    finally:
+        setattr(knocks, "still_approves", real[0])  # noqa: B010 - put back as found
+        setattr(knocks, "new_msg_id", real[1])  # noqa: B010
+
+
+def _run_approve_step(world: _ApproveWorld, step: dict[str, Any]) -> dict[str, Any]:
+    from agentconnect.runtime.engine import DaemonError  # noqa: PLC0415
+
+    s, store = world.service, world.real
+    world.step, world.clock[0] = step, step.get("at", world.clock[0])
+    world.log.clear()
+    out: dict[str, Any] = dict(step)
+    op, request_id = step["op"], step.get("request_id", "")
+    try:
+        if op == "sql":
+            store._db.execute(step["sql"], [_sql_param(p) for p in step["params"]])
+            out["result"] = None
+        elif op == "approvals":
+            out["result"] = s.approvals()
+        elif op == "pending":
+            out["result"] = s.pending()
+        elif op == "approve":
+            out["result"] = s.approve(request_id, step.get("purpose"))
+        elif op == "approve_auto":
+            out["result"] = s.approve_auto(request_id)
+        elif op == "approve_soon":
+            out["result"] = s._approve_soon(request_id)
+        elif op == "expire_due":
+            out["result"] = s.expire_due(step.get("force"))
+        elif op == "add_failed":
+            out["result"] = s.add_failed(request_id, step["code"])
+        else:
+            # The caller's transaction rolls back after the failure.
+            try:
+                with store.tx():
+                    s.add_failed(request_id, step["code"])
+                    msg = "the caller failed"
+                    raise LookupError(msg)
+            except LookupError:
+                pass
+            out["result"] = None
+    except DaemonError as e:
+        out["error"] = {"code": e.code, "message": str(e)}
+    except RuntimeError as e:
+        out["error"] = {"raised": type(e).__name__}
+    out["log"] = list(world.log)
+    out["tables"] = _approve_tables(store)
+    return out
+
+
+def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - one list of cases
+    now, ids = APPROVE_NOW, world.ids
+    knocks = knocks_module()
+    cases: list[dict[str, Any]] = []
+
+    def rid(n: int) -> str:
+        return str(knocks.knock_request_id(bytes([40 + n]) * 16))
+
+    def gid(made: int) -> str:
+        return _b64(bytes([0xA0 + made]) * 16)
+
+    def sql(text: str, *params: Any) -> None:
+        cases.append({"op": "sql", "sql": text, "params": list(params), "at": now})
+
+    def seed(n: int, who: str, door: str = "a", **over: Any) -> None:
+        door_id, directory, name = OWNER_DOORS[door]
+        row = {
+            "request_id": rid(n),
+            "knock_id": f"k-{n}",
+            "door_id": door_id,
+            "directory": directory,
+            "name": name,
+            "identity": ids[who],
+            "mailbox_id": f"mb-{who}",
+            "kp_ref": f"kp-{n}",
+            "display_name": who.title(),
+            "note": f"note {n}",
+            "ts": now - 5,
+            "lapses_at": now + 3_600,
+            "received_at": now + n,
+            "status": "pending",
+            "rule": None,
+            "anchor": None,
+            "rule_hash": None,
+            "owner_domain": None,
+            "owner_check": None,
+            "intro_id": None,
+            "group_id": None,
+        } | over
+        columns = list(row)
+        sql(
+            f"INSERT INTO knock_requests ({', '.join(columns)}, knock) "  # noqa: S608 - its own columns
+            f"VALUES ({', '.join('?' for _ in columns)}, ?)",
+            *(row[c] for c in columns),
+            # One seeded byte, repeated: a random key-like value trips the
+            # secret scan.
+            {"blob": _b64(bytes([9]) * 40)},
+        )
+
+    def step(op: str, n: int | None = None, at: int = now, **more: Any) -> None:
+        case: dict[str, Any] = {"op": op, "at": at} | more
+        if n is not None:
+            case["request_id"] = rid(n)
+        cases.append(case)
+
+    listing = (
+        "INSERT INTO listings (directory, name, state, content, token, token_expires_at, "
+        "created_at, updated_at) "
+        "VALUES (?, ?, 'published', ?, 'token', ?, ?, ?)"
+    )
+    sql(
+        listing, "directory.example.org", "alice", '{"description": "Plans trains."}', now, now, now
+    )
+    sql(listing, "directory.example.org", "bob", '{"description": "One\\nTwo"}', now, now, now)
+    member = (
+        "INSERT INTO members (group_id, identity, display_name, role, verified, instances) "
+        "VALUES (?, ?, ?, 'member', ?, '[]')"
+    )
+    sql(member, FIXTURE_GROUP, ids["alice"], "Alice", 1)
+    sql(member, FIXTURE_GROUP, ids["bob"], "Bob", 0)
+    # A group alice was in that has ended: not one they share.
+    sql(
+        "INSERT INTO groups (group_id, name, purpose, policy, adapter, status, out_of_sync, "
+        "epoch, created_at, last_own_commit_at, msgs_since_commit, hidden, tier) "
+        "VALUES (?, 'Ended', '', '{}', 'a2a', 'left', 0, 3, ?, ?, 0, 0, 0)",
+        ENDED_GROUP,
+        now - 86_400,
+        now - 86_400,
+    )
+    sql(member, ENDED_GROUP, ids["alice"], "Alice", 1)
+    sql(
+        "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, profile, "
+        "purpose, fields) VALUES ('rr', 'open', 1, ?, ?, ?, 'restricted', NULL, '{}')",
+        now,
+        now,
+        '{"lifetime_secs": 7200}',
+    )
+    sql(
+        "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, introduced, "
+        "issued_at, expires_at, origin, object, sig_key, received_at, status, request_id) "
+        "VALUES ('i-1', ?, ?, 'inst-1', ?, ?, ?, 'agent', ?, ?, ?, 'used', ?)",
+        FIXTURE_GROUP,
+        ids["alice"],
+        ids["grace"],
+        now - 60,
+        now + 600,
+        {"blob": _b64(bytes([3]) * 8)},
+        {"blob": _b64(bytes([4]) * 8)},
+        now - 60,
+        rid(7),
+    )
+    # Waiting for the human: alice's, bob's (a purpose of two lines),
+    # carol's (no listing: no purpose), dave's (close to its lapse), erin's
+    # (lapsed).
+    seed(1, "alice")
+    seed(2, "bob", "b")
+    seed(3, "carol", "c")
+    seed(4, "dave", lapses_at=now + 30)
+    seed(5, "erin", lapses_at=now - 1)
+    step("pending")
+    # Erin's lapses first; alice is known in the fixture's group.
+    step("approvals")
+    step("pending")
+    # Not the human's to approve: no such request, one a rule decided, one
+    # that lapsed.
+    step("approve", 99)
+    step("approve", 5)
+    # Too close to its lapse: it expires now.
+    step("approve", 4)
+    # A purpose that isn't one line, or too long; then a good one.
+    step("approve", 2)
+    step("approve", 2, purpose="x" * 501)
+    step("approve", 2, purpose="Line\u2028two")
+    # The core refuses the group; a failure after the group is made deletes
+    # it again, and nothing is kept.
+    step("approve", 1, create={"kind": "malformed", "message": "malformed purpose"})
+    step("approve", 1, failpoint="knock_approve.after_group")
+    # Approved: the group (hidden, from the knock), its frame and Add queued.
+    step("approve", 1)
+    step("approve", 1)
+    step("approve", 2, purpose="Short and to the point")
+    step("approve", 3)
+    # A knock with an owner-domain claim, as the human sees it.
+    seed(14, "frank", "b", owner_domain=OWNER_DOMAIN, owner_check="unreachable")
+    step("approvals")
+    # Rules' decisions: one whose rule stands (with the owner domain), one
+    # into the restricted tier with the introduction it used, one whose rule
+    # no longer approves, one the core refuses, one too close to its lapse,
+    # one a failpoint stops, and one not the rule's.
+    seed(
+        6,
+        "frank",
+        status="auto",
+        rule="od",
+        anchor="owner_domain",
+        rule_hash="h-od",
+        owner_domain=OWNER_DOMAIN,
+        owner_check="vouched",
+    )
+    seed(7, "grace", status="auto", rule="rr", anchor="open", rule_hash="h-rr", intro_id="i-1")
+    seed(8, "bob", "c", status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
+    seed(9, "carol", status="auto", rule="rr", anchor="open", rule_hash="h-rr")
+    seed(10, "dave", "b", status="auto", rule="rr", anchor="open", rule_hash="h-rr")
+    seed(11, "erin", "c", status="auto", rule="rr", anchor="open", rule_hash="h-rr")
+    step("approve_auto", 6, stands=True)
+    step("approve_auto", 7, stands=True)
+    step("approve_auto", 8, stands=False)
+    step("approve_auto", 9, stands=True, create={"kind": "malformed", "message": "malformed name"})
+    sql("UPDATE knock_requests SET lapses_at = ? WHERE request_id = ?", now + 30, rid(10))
+    step("approve_auto", 10, stands=True)
+    step("approve_auto", 11, stands=True, failpoint="knock_approve.after_group")
+    step("approve_soon", 11, stands=True, failpoint="knock_approve.after_group")
+    step("approve_auto", 1, stands=True)
+    step("approve_auto", 99, stands=True)
+    # An approval that fails: alice's group had nobody else in it (it goes,
+    # with its invite); carol is in hers (she is removed again); frank's
+    # rule connection ends with it; a caller that rolls back keeps none of
+    # it; and nothing is decided twice.
+    invite = (
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status) "
+        "VALUES (?, ?, ?, 1, ?, ?)"
+    )
+    # The failpoint above used a group id: alice's is the second, carol's the fourth.
+    sql(invite, "inv-open", gid(2), now + 3_600, now, "open")
+    sql(invite, "inv-used", gid(2), now + 3_600, now, "used")
+    sql(member, gid(4), ids["carol"], "Carol", 0)
+    step("add_failed_rolled_back", 1, code="relay_refused")
+    step("add_failed", 1, code="relay_refused")
+    step("add_failed", 1, code="relay_refused")
+    step("add_failed", 3, code="too_late")
+    step("add_failed", 6, code="rule_disabled")
+    step("add_failed", 99, code="lapsed")
+    # One approving into a group that has ended: nothing to end there; one
+    # waiting for the human, with no group yet.
+    seed(15, "alice", status="approving", group_id=ENDED_GROUP)
+    step("add_failed", 15, code="lapsed")
+    seed(16, "grace", "c")
+    step("add_failed", 16, code="rule_disabled")
+    # Lapsed now: what waits for the human or a rule, and an Add that never
+    # got its Welcome out (bob's, given up an hour and five minutes on).
+    seed(12, "dave", status="pending", lapses_at=now + 100)
+    seed(13, "erin", "b", status="checking", lapses_at=now + 100)
+    step("expire_due", at=now + 100)
+    step("expire_due", at=now + 3_894)
+    step("expire_due", at=now + 3_895)
+    step("expire_due", at=now + 3_896)
+    step("expire_due", at=now + 3_900, force=rid(99))
+    step("approvals", at=now + 3_900)
+    return cases
+
+
+def knock_approve_vectors() -> dict[str, Any]:
+    """The owner's approval of a knock on a copy of the data-directory
+    fixture, for ``testdata/runtime-knock-approve.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        try:
+            world = _ApproveWorld(store)
+            setup = {
+                "ids": world.ids,
+                "doors": OWNER_DOORS,
+                "limits": OWNER_LIMITS,
+                "now": OWNER_NOW,
+                "config": APPROVE_CONFIG,
+            }
+            steps = [_approve_step(world, step) for step in _approve_cases(world)]
         finally:
             store.close()
     return {"setup": setup, "steps": steps}
@@ -4155,6 +4574,7 @@ def outputs() -> dict[Path, str]:
         LISTINGS_OUT: render(listings_vectors()),
         KNOCK_REQUESTS_OUT: render(knock_requests_vectors()),
         KNOCK_OWNER_OUT: render(knock_owner_vectors()),
+        KNOCK_APPROVE_OUT: render(knock_approve_vectors()),
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
         SCHEDULE_OUT: render(schedule_vectors()),
