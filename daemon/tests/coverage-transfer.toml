@@ -5862,10 +5862,7 @@ note = ""
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
-covered_by = [
-    "testdata/runtime-listing-rounds.json#unreadable_key",
-    "testdata/runtime-listing-worker.json#step_sweep",
-]
+covered_by = ["testdata/runtime-listing-rounds.json#unreadable_key"]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "core/src/knock.rs::stored_doors_are_checked_on_load",
@@ -5922,10 +5919,7 @@ note = ""
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
-covered_by = [
-    "testdata/runtime-listing-rounds.json#relay_down",
-    "testdata/runtime-listing-worker.json#step_sweep",
-]
+covered_by = ["testdata/runtime-listing-rounds.json#relay_down"]
 candidates = [
     "runtime/tests/listings_vectors.rs::listing_and_door_calls_answer_and_store_what_the_python_store_does",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
@@ -5980,7 +5974,6 @@ covered_by = [
     "testdata/runtime-listing-rounds.json#renew_token_revoked",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "testdata/runtime-listing-worker.json#step_door_expired",
-    "testdata/runtime-listing-worker.json#step_sweep",
     "runtime/tests/listing_rounds_vectors.rs::the_limits_and_tables_are_the_pythons",
 ]
 candidates = [
@@ -6036,7 +6029,6 @@ status = "covered"
 covered_by = [
     "testdata/runtime-listing-rounds.json#relay_down",
     "testdata/runtime-listing-rounds.json#quota_twice",
-    "testdata/runtime-listing-worker.json#step_sweep",
     "runtime/tests/listing_rounds_vectors.rs::the_limits_and_tables_are_the_pythons",
 ]
 candidates = [
@@ -6286,13 +6278,10 @@ note = ""
 ["test_listing.py::test_catch_up_after_a_long_stop"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "covered"
-covered_by = [
-    "testdata/runtime-listing-worker.json#step_renews",
-    "testdata/runtime-listing-worker.json#step_sweep",
-]
+status = "gap"
+covered_by = []
 candidates = ["runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it"]
-note = ""
+note = "a step after a stop longer than a door lasts (nine days) must renew at once with a new current door, and the expired door and its key must be gone; the worker cases renew only when due"
 
 ["test_listing.py::test_directory_codes_and_owner_states_are_never_passed_through"]
 area = "listing"
@@ -6527,7 +6516,6 @@ covered_by = [
     "testdata/runtime-listing-worker.json#step_not_yet",
     "testdata/runtime-listing-worker.json#step_renews",
     "testdata/runtime-listing-rounds.json#renew",
-    "testdata/runtime-listing-worker.json#step_sweep",
     "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
 ]
 candidates = [
