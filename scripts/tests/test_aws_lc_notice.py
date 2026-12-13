@@ -7,8 +7,8 @@ recorded. Nothing here runs cargo: it takes a lock on the package cache that
 other builds hold for minutes, which timed this test out in a busy run.
 """
 
+import glob
 import os
-import re
 import tomllib
 from pathlib import Path
 
@@ -51,7 +51,7 @@ def test_the_shipped_text_is_the_crates_when_the_crate_is_downloaded() -> None:
     the crate's own file."""
     version = RECORDED.read_text(encoding="utf-8").strip()
     home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-    crates = sorted(home.glob(f"registry/src/*/aws-lc-sys-{re.escape(version)}/aws-lc/LICENSE"))
+    crates = sorted(home.glob(f"registry/src/*/aws-lc-sys-{glob.escape(version)}/aws-lc/LICENSE"))
     if not crates:
         return
     assert SHIPPED.read_text(encoding="utf-8") == crates[0].read_text(encoding="utf-8")
