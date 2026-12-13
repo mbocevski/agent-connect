@@ -140,7 +140,20 @@ pub fn put_seen_limited(
 }
 
 /// [`put_seen`] with the directory's limit of live marks as `live_limit`.
+/// The check of the limit, the row and the pruning are one step in the
+/// caller's transaction: if a write fails, none of them is kept.
 pub(crate) fn put_seen_within(
+    tx: &mut dyn Tx,
+    row: &SeenRow,
+    keep_since: i64,
+    now: i64,
+    live_limit: i64,
+) -> Result<bool, StorageError> {
+    super::savepoint(tx, |tx| put_and_prune(tx, row, keep_since, now, live_limit))
+}
+
+/// [`put_seen_within`]'s check and writes, in its savepoint.
+fn put_and_prune(
     tx: &mut dyn Tx,
     row: &SeenRow,
     keep_since: i64,
