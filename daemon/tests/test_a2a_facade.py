@@ -10,12 +10,10 @@ import importlib
 import json
 import os
 import random
-import shutil
 import socket
 import stat
-import tempfile
 import types
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, override
@@ -666,11 +664,8 @@ async def test_the_push_client_ignores_proxies_and_redirects(
 
 
 @pytest.fixture
-def sockdir() -> Iterator[Path]:
-    # /tmp, not $TMPDIR: socket paths are limited to about 100 bytes.
-    d = Path(tempfile.mkdtemp(prefix="ac-facade-", dir="/tmp"))
-    yield d
-    shutil.rmtree(d, ignore_errors=True)
+def sockdir(short_tmp: Path) -> Path:
+    return short_tmp
 
 
 async def socket_facade(sockdir: Path, tmp_path: Path) -> A2AAdapter:

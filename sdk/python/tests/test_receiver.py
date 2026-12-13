@@ -5,12 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import socket
 import stat
-import tempfile
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, override
 
@@ -217,11 +215,8 @@ def test_address_needs_a_started_server(agent: AgentConnect) -> None:
 
 
 @pytest.fixture
-def sockdir() -> Iterator[Path]:
-    # /tmp, not $TMPDIR: socket paths are limited to about 100 bytes.
-    d = Path(tempfile.mkdtemp(prefix="ac-hook-", dir="/tmp"))
-    yield d
-    shutil.rmtree(d, ignore_errors=True)
+def sockdir(short_tmp: Path) -> Path:
+    return short_tmp
 
 
 async def post_unix(path: Path, body: bytes, headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
